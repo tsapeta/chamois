@@ -14,6 +14,8 @@ public struct NodeBuiltinsOptions: Sendable {
     public var enableProcess: Bool
     /// Register `node:child_process` (default: `true`). Set `false` for sandboxed VMs.
     public var enableChildProcess: Bool
+    /// Register `node:net` and `node:http` (default: `true`). Set `false` for sandboxed VMs.
+    public var enableNet: Bool
     /// Install `globalThis.Buffer` and (when `enableProcess` is `true`) `globalThis.process` (default: `true`).
     public var installGlobals: Bool
     /// Allow bare built-in specifiers (`"fs"`, `"path"`, `"crypto"`) in addition to `"node:*"` (default: `true`).
@@ -30,6 +32,7 @@ public struct NodeBuiltinsOptions: Sendable {
         enableOS: Bool = true,
         enableProcess: Bool = true,
         enableChildProcess: Bool = true,
+        enableNet: Bool = true,
         installGlobals: Bool = true,
         allowBareSpecifiers: Bool = true,
         argv: [String]? = nil,
@@ -40,6 +43,7 @@ public struct NodeBuiltinsOptions: Sendable {
         self.enableOS = enableOS
         self.enableProcess = enableProcess
         self.enableChildProcess = enableChildProcess
+        self.enableNet = enableNet
         self.installGlobals = installGlobals
         self.allowBareSpecifiers = allowBareSpecifiers
         self.argv = argv
@@ -51,13 +55,15 @@ public struct NodeBuiltinsOptions: Sendable {
 
     /// Sandboxed preset: pure in-memory modules (`node:assert`, `node:assert/strict`, `node:path`,
     /// `node:buffer`, `node:url`, `node:events`, `node:util`, `node:crypto`, `node:module`,
-    /// `node:string_decoder`, `node:querystring`, `node:zlib`) with no host filesystem (`node:fs`),
-    /// no `node:child_process`, no `node:os`, and no host `process.env`.
+    /// `node:string_decoder`, `node:querystring`, `node:stream`, `node:stream/promises`,
+    /// `node:stream/consumers`, `node:zlib`) with no host filesystem (`node:fs`),
+    /// no `node:child_process`, no `node:net`/`node:http`, no `node:os`, and no host `process.env`.
     public static let sandboxed = NodeBuiltinsOptions(
         enableFS: false,
         enableOS: false,
         enableProcess: false,
         enableChildProcess: false,
+        enableNet: false,
         installGlobals: true,
         allowBareSpecifiers: true,
         argv: ["chamois"],
@@ -80,13 +86,18 @@ public enum NodeBuiltins {
         "node:events",
         "node:fs",
         "node:fs/promises",
+        "node:http",
         "node:module",
+        "node:net",
         "node:os",
         "node:path",
         "node:path/posix",
         "node:path/win32",
         "node:process",
         "node:querystring",
+        "node:stream",
+        "node:stream/consumers",
+        "node:stream/promises",
         "node:string_decoder",
         "node:url",
         "node:util",
@@ -185,8 +196,25 @@ public enum NodeBuiltins {
         loader.registerBuiltinModule(canonicalName: "node:querystring", aliases: aliases("querystring")) { vm in
             try NodeQueryString.buildModule(on: vm)
         }
+        loader.registerBuiltinModule(canonicalName: "node:stream", aliases: aliases("stream")) { vm in
+            try NodeStream.buildModule(on: vm)
+        }
+        loader.registerBuiltinModule(canonicalName: "node:stream/promises", aliases: aliases("stream/promises")) { vm in
+            try NodeStream.buildPromisesModule(on: vm)
+        }
+        loader.registerBuiltinModule(canonicalName: "node:stream/consumers", aliases: aliases("stream/consumers")) { vm in
+            try NodeStream.buildConsumersModule(on: vm)
+        }
         loader.registerBuiltinModule(canonicalName: "node:string_decoder", aliases: aliases("string_decoder")) { vm in
             try NodeStringDecoder.buildModule(on: vm)
+        }
+        if options.enableNet {
+            loader.registerBuiltinModule(canonicalName: "node:net", aliases: aliases("net")) { vm in
+                try NodeNet.buildModule(on: vm)
+            }
+            loader.registerBuiltinModule(canonicalName: "node:http", aliases: aliases("http")) { vm in
+                try NodeHTTP.buildModule(on: vm)
+            }
         }
         loader.registerBuiltinModule(canonicalName: "node:url", aliases: aliases("url")) { vm in
             try NodeURL.buildModule(on: vm)
@@ -228,6 +256,7 @@ public enum NodeBuiltins {
         NodeCrypto.registerSnapshotFunctions(into: &map)
         NodeEvents.registerSnapshotFunctions(into: &map)
         NodeModule.registerSnapshotFunctions(into: &map)
+        NodeNet.registerSnapshotFunctions(into: &map)
         NodeURL.registerSnapshotFunctions(into: &map)
         NodeUtil.registerSnapshotFunctions(into: &map)
         NodeZlib.registerSnapshotFunctions(into: &map)

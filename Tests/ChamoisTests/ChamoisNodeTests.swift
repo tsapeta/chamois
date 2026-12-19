@@ -50,6 +50,7 @@ struct ChamoisNodeTests {
             }
         }
         try loop.drain(on: vm)
+        #expect(loop.inFlightHostOpCount == 0)
         loader.clearCache(on: vm)
         if let rejectedErr { throw rejectedErr }
         return resultStr
@@ -290,12 +291,17 @@ struct ChamoisNodeTests {
         import qs from "node:querystring";
         import mod from "node:module";
         import zlib from "node:zlib";
+        import { Readable, Transform } from "node:stream";
+        import { pipeline } from "node:stream/promises";
+        import { text as streamText } from "node:stream/consumers";
 
         assert.strictEqual(path.posix.join("a", "b"), "a/b");
         const dec = new StringDecoder("utf8");
         const s = dec.write(Buffer.from("hi")) + dec.end();
         const parsed = qs.parse("k=v&k=2");
         const zOut = zlib.gunzipSync(zlib.gzipSync(s)).toString("utf8");
+        const up = new Transform({ transform(c, _e, cb) { cb(null, c.toString().toUpperCase()); } });
+        const streamOut = await streamText(Readable.from(["ab", "cd"], { objectMode: false }).pipe(up));
         const req = mod.createRequire("/virtual/entry.mjs");
         const reqPath = req("node:path");
         let fsReqBlocked = false;
@@ -305,19 +311,23 @@ struct ChamoisNodeTests {
             path.posix.join("a", "b"),
             createHash("sha1").update(zOut).digest("hex"),
             parsed.k.join(","),
+            streamOut,
             String(mod.isBuiltin("assert")),
             String(mod.isBuiltin("zlib")),
+            String(mod.isBuiltin("stream")),
             String(mod.isBuiltin("fs")),
             String(mod.isBuiltin("child_process")),
+            String(mod.isBuiltin("net")),
+            String(mod.isBuiltin("http")),
             String(reqPath === path),
             String(fsReqBlocked),
         ].join(":");
         """
         let res = try evalModuleSummary(source: pureSrc, options: .sandboxed)
-        #expect(res == "a/b:c22b5f9178342609428d6f51b2c5af4c0bde6a42:v,2:true:true:false:false:true:true")
+        #expect(res == "a/b:c22b5f9178342609428d6f51b2c5af4c0bde6a42:v,2:ABCD:true:true:true:false:false:false:false:true:true")
 
-        // Attempting to import node:fs, node:child_process, or node:os in sandboxed mode must throw
-        for blocked in ["node:fs", "node:child_process", "node:os", "node:process"] {
+        // Attempting to import node:fs, node:child_process, node:net, node:http, node:os, or node:process in sandboxed mode must throw
+        for blocked in ["node:fs", "node:child_process", "node:net", "node:http", "node:os", "node:process"] {
             let src = """
             import x from "\(blocked)";
             export const summary = String(typeof x);
@@ -545,8 +555,10 @@ struct ChamoisNodeTests {
             "mod:true:hi chamois:6:true:true",
         ].joined(separator: "|")
 
-        #expect(try evalModuleSummary(source: src, gcStress: false) == expected)
-        #expect(try evalModuleSummary(source: src, gcStress: true) == expected)
+        let actualNormal = try evalModuleSummary(source: src, gcStress: false)
+        #expect(actualNormal == expected)
+        let actualStress = try evalModuleSummary(source: src, gcStress: true)
+        #expect(actualStress == expected)
     }
 
     @Test("node:process EventEmitter/TTY/memoryUsage/exit lifecycle and node:child_process sync + async (normal + gcStress)")
@@ -634,8 +646,10 @@ struct ChamoisNodeTests {
             "exit:9:9:ERR_PROCESS_EXIT",
         ].joined(separator: "|")
 
-        #expect(try evalModuleSummary(source: src, gcStress: false) == expected)
-        #expect(try evalModuleSummary(source: src, gcStress: true) == expected)
+        let actualNormal = try evalModuleSummary(source: src, gcStress: false)
+        #expect(actualNormal == expected)
+        let actualStress = try evalModuleSummary(source: src, gcStress: true)
+        #expect(actualStress == expected)
 
         #if !os(Windows)
         // Regression test for Linux /bin/sh (bash) deferring SIGTERM while waiting on a child:
@@ -809,8 +823,423 @@ struct ChamoisNodeTests {
             "br:true:true",
         ].joined(separator: "|")
 
-        #expect(try evalModuleSummary(source: src, gcStress: false) == expected)
-        #expect(try evalModuleSummary(source: src, gcStress: true) == expected)
+        let actualNormal = try evalModuleSummary(source: src, gcStress: false)
+        #expect(actualNormal == expected)
+        let actualStress = try evalModuleSummary(source: src, gcStress: true)
+        #expect(actualStress == expected)
+    }
+
+    @Test("node:stream, stream/promises, stream/consumers, and fs/zlib stream pipelines (normal + gcStress)")
+    func testNodeStreamAndPipelines() throws {
+        let tmpRoot = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("chamois-node-stream-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let dirEsc = tmpRoot.path.replacingOccurrences(of: "\\", with: "\\\\")
+
+        let src = """
+        import Stream, { Readable, Writable, Duplex, Transform, PassThrough, pipeline, finished } from "node:stream";
+        import { pipeline as pipelineAsync, finished as finishedAsync } from "node:stream/promises";
+        import * as consumers from "node:stream/consumers";
+        import fs from "node:fs";
+        import path from "node:path";
+        import zlib from "node:zlib";
+
+        const base = "\(dirEsc)";
+
+        // 1. Subclassing Readable + setEncoding with split UTF-8 multi-byte emoji
+        const emojiBytes = Buffer.from("hi 😀!", "utf8");
+        let idx = 0;
+        class ByteReadable extends Readable {
+            _read() {
+                if (idx >= emojiBytes.length) { this.push(null); return; }
+                this.push(emojiBytes.subarray(idx, idx + 2));
+                idx += 2;
+            }
+        }
+        const utf8R = new ByteReadable();
+        utf8R.setEncoding("utf8");
+        let decodedStr = "";
+        for await (const piece of utf8R) decodedStr += piece;
+
+        // 2. Writable backpressure (highWaterMark + drain) + cork/uncork + _final
+        let drainCount = 0;
+        let finalRan = false;
+        const writtenParts = [];
+        const slowW = new Writable({
+            highWaterMark: 4,
+            write(chunk, _enc, cb) {
+                writtenParts.push(chunk.toString("utf8"));
+                Promise.resolve().then(() => cb(null));
+            },
+            final(cb) {
+                finalRan = true;
+                cb(null);
+            }
+        });
+        slowW.on("drain", () => { drainCount++; });
+        const bpOk = slowW.write("123456"); // 6 >= 4 -> returns false
+        if (!bpOk) await new Promise((r) => slowW.once("drain", r));
+        slowW.cork();
+        slowW.write("ab");
+        slowW.write("cd");
+        const corkedLen = slowW.writableLength;
+        slowW.uncork();
+        await new Promise((r) => slowW.end("!", r));
+
+        // 3. Duplex instanceof Readable & Writable + objectMode Transform + PassThrough
+        const dup = new Duplex({ read() { this.push(null); }, write(_c, _e, cb) { cb(); } });
+        const dupInstanceOk = (dup instanceof Stream) && (dup instanceof Readable) && (dup instanceof Writable);
+
+        const doubleObj = new Transform({
+            objectMode: true,
+            transform(n, _e, cb) { cb(null, n * 2); },
+            flush(cb) { cb(null, 99); }
+        });
+        const pt = new PassThrough({ objectMode: true });
+        const objs = [];
+        const collectObj = new Writable({
+            objectMode: true,
+            write(v, _e, cb) { objs.push(v); cb(null); }
+        });
+        async function* genNums() { yield 3; yield 5; yield 7; }
+        await pipelineAsync(Readable.from(genNums()), doubleObj, pt, collectObj);
+
+        // 4. stream/consumers (json, arrayBuffer) + pipeline error destruction
+        const jsonVal = await consumers.json(Readable.from(['{"ok":', '42}'], { objectMode: false }));
+        const ab = await consumers.arrayBuffer(Readable.from([Buffer.from([1, 2, 3])], { objectMode: false }));
+        let pipeErrCaught = "";
+        const badTr = new Transform({
+            transform(_c, _e, cb) { cb(new Error("boom-tr")); }
+        });
+        try {
+            await pipelineAsync(Readable.from(["x"], { objectMode: false }), badTr, new PassThrough());
+        } catch (e) {
+            pipeErrCaught = e.message + ":" + badTr.destroyed;
+        }
+
+        // 5. End-to-end fs.createReadStream -> zlib.createGzip -> fs.createWriteStream -> gunzip
+        const rawPath = path.join(base, "payload.txt");
+        const gzPath = path.join(base, "payload.txt.gz");
+        const bigText = "Chamois stream+zlib+fs line!\\n".repeat(400);
+        fs.writeFileSync(rawPath, bigText, "utf8");
+
+        await pipelineAsync(
+            fs.createReadStream(rawPath, { highWaterMark: 1024 }),
+            zlib.createGzip(),
+            fs.createWriteStream(gzPath)
+        );
+        const gzBytes = fs.readFileSync(gzPath);
+        const restored = await consumers.text(
+            fs.createReadStream(gzPath, { highWaterMark: 512 }).pipe(zlib.createGunzip())
+        );
+        const fsPipeOk = restored === bigText && gzBytes.length > 0 && gzBytes.length < bigText.length;
+
+        // 6. finishedAsync on a simple Readable
+        const finStream = Readable.from(["done"], { objectMode: false });
+        finStream.resume();
+        await finishedAsync(finStream);
+
+        export const summary = [
+            "utf8:" + decodedStr,
+            "bp:" + bpOk + ":" + (drainCount >= 1) + ":" + (corkedLen >= 4) + ":" + finalRan + ":" + writtenParts.join(""),
+            "dup:" + dupInstanceOk + ":" + objs.join(","),
+            "cons:" + jsonVal.ok + ":" + ab.byteLength + ":" + pipeErrCaught,
+            "fspipe:" + fsPipeOk + ":" + finStream.readableEnded,
+        ].join("|");
+        """
+
+        let expected = [
+            "utf8:hi 😀!",
+            "bp:false:true:true:true:123456abcd!",
+            "dup:true:6,10,14,99",
+            "cons:42:3:boom-tr:true",
+            "fspipe:true:true",
+        ].joined(separator: "|")
+
+        let actualNormal = try evalModuleSummary(source: src, gcStress: false)
+        #expect(actualNormal == expected)
+        let actualStress = try evalModuleSummary(source: src, gcStress: true)
+        #expect(actualStress == expected)
+    }
+
+    @Test("node:net TCP Server/Socket echo, pre-connect writes, large binary transfer, and EADDRINUSE/ECONNREFUSED (normal + gcStress)")
+    func testNodeNetTCPClientServer() throws {
+        let src = """
+        import net from "node:net";
+        import { createHash } from "node:crypto";
+
+        // 1. isIP / isIPv4 / isIPv6
+        const ipOk = net.isIP("127.0.0.1") === 4 && net.isIP("::1") === 6 && net.isIP("example.com") === 0
+            && net.isIPv4("255.0.10.1") === true && net.isIPv4("256.0.0.1") === false && net.isIPv4("01.2.3.4") === false
+            && net.isIPv6("2001:db8::1") === true && net.isIPv6("2001::db8::1") === false;
+
+        // 2. TCP echo server on ephemeral port 0
+        let connSeen = 0;
+        const server = net.createServer((socket) => {
+            connSeen++;
+            socket.setNoDelay(true);
+            socket.on("data", (chunk) => {
+                socket.write(chunk);
+            });
+        });
+
+        await new Promise((resolve, reject) => {
+            server.once("error", reject);
+            server.listen(0, "127.0.0.1", resolve);
+        });
+        const addr = server.address();
+        const addrOk = addr && addr.address === "127.0.0.1" && addr.family === "IPv4" && addr.port > 0;
+
+        // 3. Client with immediate write() + end() BEFORE 'connect' fires
+        const echo1 = await new Promise((resolve, reject) => {
+            const client = net.connect(addr.port, "127.0.0.1");
+            client.setNoDelay(true);
+            client.setKeepAlive(true);
+            const parts = [];
+            client.on("data", (c) => parts.push(c));
+            client.on("error", reject);
+            client.on("end", () => {
+                const body = Buffer.concat(parts).toString("utf8");
+                resolve(body + ":" + (client.bytesRead === 11) + ":" + (client.bytesWritten === 11) + ":" + (client.remotePort === addr.port));
+            });
+            client.write("hello ");
+            client.end("world");
+        });
+
+        // 4. 64 KiB binary round-trip across multiple chunks + SHA-256 verification
+        const bigBuf = Buffer.alloc(65536);
+        for (let i = 0; i < bigBuf.length; i++) bigBuf[i] = (i * 31 + 7) & 0xFF;
+        const expectedHash = createHash("sha256").update(bigBuf).digest("hex").slice(0, 12);
+        const bigHash = await new Promise((resolve, reject) => {
+            const c = net.createConnection({ host: "127.0.0.1", port: addr.port });
+            const chunks = [];
+            c.on("data", (d) => chunks.push(d));
+            c.on("error", reject);
+            c.on("end", () => {
+                const got = Buffer.concat(chunks);
+                resolve(got.length + ":" + createHash("sha256").update(got).digest("hex").slice(0, 12));
+            });
+            for (let off = 0; off < bigBuf.length; off += 4096) {
+                c.write(bigBuf.subarray(off, off + 4096));
+            }
+            c.end();
+        });
+
+        // 5. EADDRINUSE when binding a second server to the same active port
+        const dupErrCode = await new Promise((resolve) => {
+            const s2 = net.createServer();
+            s2.once("error", (err) => resolve(err.code));
+            s2.once("listening", () => { s2.close(); resolve("UNEXPECTED_LISTEN"); });
+            s2.listen(addr.port, "127.0.0.1");
+        });
+
+        // 6. Close server cleanly, then verify ECONNREFUSED on the now-closed port
+        const closedPort = addr.port;
+        await new Promise((resolve) => server.close(resolve));
+        const refusedCode = await new Promise((resolve) => {
+            const bad = net.connect({ host: "127.0.0.1", port: closedPort });
+            bad.once("error", (err) => resolve(err.code));
+            bad.once("connect", () => { bad.destroy(); resolve("UNEXPECTED_CONNECT"); });
+        });
+
+        export const summary = [
+            "ip:" + ipOk + ":" + addrOk,
+            "echo1:" + echo1,
+            "big:" + (bigHash === ("65536:" + expectedHash)),
+            "conns:" + connSeen,
+            "errs:" + dupErrCode + ":" + refusedCode,
+        ].join("|");
+        """
+
+        let expected = [
+            "ip:true:true",
+            "echo1:hello world:true:true:true",
+            "big:true",
+            "conns:2",
+            "errs:EADDRINUSE:ECONNREFUSED",
+        ].joined(separator: "|")
+
+        let actualNormal = try evalModuleSummary(source: src, gcStress: false)
+        #expect(actualNormal == expected)
+        let actualStress = try evalModuleSummary(source: src, gcStress: true)
+        #expect(actualStress == expected)
+    }
+
+    @Test("node:http Server & Client: JSON, chunked streaming, HEAD, 204, gzip pipeline, keep-alive Agent, and errors (normal + gcStress)")
+    func testNodeHTTPServerAndClient() throws {
+        let src = """
+        import http from "node:http";
+        import zlib from "node:zlib";
+        import { Readable } from "node:stream";
+        import * as consumers from "node:stream/consumers";
+
+        // 1. Metadata & header validation
+        const metaOk = http.METHODS.includes("GET") && http.METHODS.includes("POST")
+            && http.STATUS_CODES[200] === "OK" && http.STATUS_CODES[404] === "Not Found";
+        let badHdrErr = "";
+        try { http.validateHeaderName("Bad Header"); } catch (e) { badHdrErr = e.code; }
+        let badProtoErr = "";
+        try { http.get("https://127.0.0.1:443/"); } catch (e) { badProtoErr = e.code; }
+
+        // 2. Multi-route HTTP/1.1 server
+        let serverSockets = [];
+        const server = http.createServer(async (req, res) => {
+            serverSockets.push(req.socket);
+            if (req.method === "GET" && req.url.startsWith("/json")) {
+                res.setHeader("X-Custom", "chamois");
+                res.appendHeader("Set-Cookie", "a=1");
+                res.appendHeader("Set-Cookie", "b=2");
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ url: req.url, agentHdr: req.headers["x-client"] || "" }));
+            } else if (req.method === "POST" && req.url === "/chunked") {
+                const chunks = [];
+                for await (const c of req) chunks.push(c);
+                const body = Buffer.concat(chunks).toString("utf8");
+                res.writeHead(201, "Created", { "Content-Type": "text/plain" });
+                res.write("echo:");
+                res.write(body.toUpperCase());
+                res.end("!");
+            } else if (req.method === "HEAD" && req.url === "/head") {
+                res.writeHead(200, { "Content-Length": "1234", "X-Head": "yes" });
+                res.end();
+            } else if (req.method === "GET" && req.url === "/empty") {
+                res.writeHead(204);
+                res.end();
+            } else if (req.method === "GET" && req.url === "/gzip") {
+                res.writeHead(200, { "Content-Encoding": "gzip", "Content-Type": "text/plain" });
+                Readable.from(["gzipped ", "http ", "response!"], { objectMode: false })
+                    .pipe(zlib.createGzip())
+                    .pipe(res);
+            } else {
+                res.writeHead(404);
+                res.end("not-found");
+            }
+        });
+
+        await new Promise((resolve, reject) => {
+            server.once("error", reject);
+            server.listen(0, "127.0.0.1", resolve);
+        });
+        const port = server.address().port;
+
+        // 3. GET /json (single-shot Content-Length + multi Set-Cookie)
+        const jsonRes = await new Promise((resolve, reject) => {
+            const req = http.get(`http://127.0.0.1:${port}/json?x=1`, { headers: { "X-Client": "test" } }, async (res) => {
+                try {
+                    const data = await consumers.json(res);
+                    resolve({
+                        status: res.statusCode,
+                        custom: res.headers["x-custom"],
+                        cookies: (res.headers["set-cookie"] || []).join(";"),
+                        data,
+                    });
+                } catch (e) { reject(e); }
+            });
+            req.on("error", reject);
+        });
+
+        // 4. POST /chunked (chunked client request -> chunked server response)
+        const chunkedRes = await new Promise((resolve, reject) => {
+            const req = http.request({
+                hostname: "127.0.0.1",
+                port,
+                path: "/chunked",
+                method: "POST",
+                headers: { "Content-Type": "text/plain" },
+            }, async (res) => {
+                try {
+                    const txt = await consumers.text(res);
+                    resolve(res.statusCode + ":" + res.statusMessage + ":" + res.headers["transfer-encoding"] + ":" + txt);
+                } catch (e) { reject(e); }
+            });
+            req.on("error", reject);
+            req.write("part1-");
+            req.write("part2");
+            req.end();
+        });
+
+        // 5. HEAD + 204 No Content
+        const headRes = await new Promise((resolve, reject) => {
+            const req = http.request(`http://127.0.0.1:${port}/head`, { method: "HEAD" }, async (res) => {
+                const body = await consumers.text(res);
+                resolve(res.statusCode + ":" + res.headers["content-length"] + ":" + res.headers["x-head"] + ":" + body.length);
+            });
+            req.on("error", reject);
+            req.end();
+        });
+        const emptyRes = await new Promise((resolve, reject) => {
+            const req = http.get(`http://127.0.0.1:${port}/empty`, async (res) => {
+                const body = await consumers.text(res);
+                resolve(res.statusCode + ":" + body.length);
+            });
+            req.on("error", reject);
+        });
+
+        // 6. Gzipped streaming HTTP response piped straight into zlib.createGunzip()
+        const gzHttpOut = await new Promise((resolve, reject) => {
+            const req = http.get(`http://127.0.0.1:${port}/gzip`, async (res) => {
+                try {
+                    const txt = await consumers.text(res.pipe(zlib.createGunzip()));
+                    resolve(res.headers["content-encoding"] + ":" + txt);
+                } catch (e) { reject(e); }
+            });
+            req.on("error", reject);
+        });
+
+        // 7. HTTP/1.1 Keep-Alive connection reuse via http.Agent({ keepAlive: true })
+        const kaAgent = new http.Agent({ keepAlive: true });
+        const kaStartIdx = serverSockets.length;
+        const ka1 = await new Promise((resolve, reject) => {
+            const r = http.get(`http://127.0.0.1:${port}/json?ka=1`, { agent: kaAgent }, async (res) => {
+                await consumers.text(res);
+                resolve(r.reusedSocket);
+            });
+            r.on("error", reject);
+        });
+        const ka2 = await new Promise((resolve, reject) => {
+            const r = http.get(`http://127.0.0.1:${port}/json?ka=2`, { agent: kaAgent }, async (res) => {
+                await consumers.text(res);
+                resolve(r.reusedSocket);
+            });
+            r.on("error", reject);
+        });
+        const kaSameServerSock = serverSockets[kaStartIdx] === serverSockets[kaStartIdx + 1];
+        kaAgent.destroy();
+
+        // 8. Close server cleanly + verify ECONNREFUSED afterwards
+        await new Promise((resolve) => server.close(resolve));
+        const closedErr = await new Promise((resolve) => {
+            const req = http.get(`http://127.0.0.1:${port}/json`);
+            req.once("error", (err) => resolve(err.code));
+        });
+
+        export const summary = [
+            "meta:" + metaOk + ":" + badHdrErr + ":" + badProtoErr,
+            "json:" + jsonRes.status + ":" + jsonRes.custom + ":" + jsonRes.cookies + ":" + jsonRes.data.url + ":" + jsonRes.data.agentHdr,
+            "chunk:" + chunkedRes,
+            "head:" + headRes + ":" + emptyRes,
+            "gz:" + gzHttpOut,
+            "ka:" + ka1 + ":" + ka2 + ":" + kaSameServerSock,
+            "err:" + closedErr,
+        ].join("|");
+        """
+
+        let expected = [
+            "meta:true:ERR_INVALID_HTTP_TOKEN:ERR_INVALID_PROTOCOL",
+            "json:200:chamois:a=1;b=2:/json?x=1:test",
+            "chunk:201:Created:chunked:echo:PART1-PART2!",
+            "head:200:1234:yes:0:204:0",
+            "gz:gzip:gzipped http response!",
+            "ka:false:true:true",
+            "err:ECONNREFUSED",
+        ].joined(separator: "|")
+
+        let actualNormal = try evalModuleSummary(source: src, gcStress: false)
+        #expect(actualNormal == expected)
+        let actualStress = try evalModuleSummary(source: src, gcStress: true)
+        #expect(actualStress == expected)
     }
 
     @Test("ChamoisNode AOT UBSan parity and .chsnap snapshot save/restore round-trip")
@@ -847,6 +1276,9 @@ struct ChamoisNodeTests {
         import { parseArgs, stripVTControlCharacters, styleText } from "node:util";
         import { createRequire, isBuiltin } from "node:module";
         import zlib from "node:zlib";
+        import { Readable, Transform } from "node:stream";
+        import net from "node:net";
+        import http from "node:http";
 
         const ee = new EventEmitter();
         let count = 0;
@@ -858,7 +1290,15 @@ struct ChamoisNodeTests {
             ee.emit("bump", 3);
             assert.strictEqual(isBuiltin("node:assert"), true);
             assert.strictEqual(isBuiltin("node:zlib"), true);
-            const h = createHash("sha256").update(Buffer.from(input, "utf8")).digest("hex").slice(0, 8);
+            assert.strictEqual(isBuiltin("node:stream"), true);
+            assert.strictEqual(isBuiltin("node:net"), true);
+            assert.strictEqual(isBuiltin("node:http"), true);
+            assert.strictEqual(net.isIP("127.0.0.1"), 4);
+            assert.strictEqual(http.STATUS_CODES[200], "OK");
+            const r = new Readable({ read() {} });
+            r.push(input);
+            r.push(null);
+            const h = createHash("sha256").update(r.read()).digest("hex").slice(0, 8);
             const dec = new StringDecoder("utf8");
             const s = dec.write(Buffer.from(input)) + dec.end();
             const q = qs.parse("k=" + s).k;

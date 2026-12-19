@@ -56,6 +56,10 @@ enum NodeFS {
         try NodeHelper.defineMethod(on: o(), name: "cp", length: 4, snapshotKey: "chamois.node.fs.cp", vm: vm, callbackWrap(cpSyncFn))
         try NodeHelper.defineMethod(on: o(), name: "truncate", length: 3, snapshotKey: "chamois.node.fs.truncate", vm: vm, callbackWrap(truncateSyncFn))
 
+        // Streaming APIs (backed by node:stream)
+        try NodeHelper.defineMethod(on: o(), name: "createReadStream", length: 2, snapshotKey: "chamois.node.fs.createReadStream", vm: vm, createReadStreamFn)
+        try NodeHelper.defineMethod(on: o(), name: "createWriteStream", length: 2, snapshotKey: "chamois.node.fs.createWriteStream", vm: vm, createWriteStreamFn)
+
         let constants = try buildConstants(on: vm)
         let cIdx = vm.pushTempRoot(constants)
         try NodeHelper.setProp(on: o(), name: "constants", value: vm.tempRoot(at: cIdx), vm: vm)
@@ -202,6 +206,8 @@ enum NodeFS {
         map["chamois.node.fs.readlink"] = callbackWrap(readlinkSyncFn)
         map["chamois.node.fs.cp"] = callbackWrap(cpSyncFn)
         map["chamois.node.fs.truncate"] = callbackWrap(truncateSyncFn)
+        map["chamois.node.fs.createReadStream"] = createReadStreamFn
+        map["chamois.node.fs.createWriteStream"] = createWriteStreamFn
 
         map["chamois.node.fs.promises.readFile"] = promiseWrap(readFileSyncFn)
         map["chamois.node.fs.promises.writeFile"] = promiseWrap(writeFileSyncFn)
@@ -1107,5 +1113,172 @@ enum NodeFS {
             vm: vm
         )
         return .undefined
+    }
+
+    // MARK: - createReadStream / createWriteStream
+
+    private static let readStreamFactoryKey = "__ch_node_fs_readStreamFactory"
+    private static let writeStreamFactoryKey = "__ch_node_fs_writeStreamFactory"
+
+    private static func ensureReadStreamFactory(on vm: JSVM) throws -> JSValue {
+        let existing = vm.getGlobal(readStreamFactoryKey)
+        if vm.isCallable(existing) { return existing }
+        let fn = try vm.evaluate("""
+        (function makeFSReadStream(Readable, readFileSync, filePath, opts) {
+            var o = typeof opts === "string" ? { encoding: opts } : (opts || {});
+            var hwm = typeof o.highWaterMark === "number" && o.highWaterMark > 0 ? o.highWaterMark : 65536;
+            var start = typeof o.start === "number" && o.start >= 0 ? Math.floor(o.start) : 0;
+            var end = typeof o.end === "number" && o.end >= 0 ? Math.floor(o.end) : Infinity;
+            var rs = new Readable({ highWaterMark: hwm, encoding: o.encoding || null });
+            rs.path = filePath;
+            rs.bytesRead = 0;
+            var loaded = false;
+            var dataBuf = null;
+            var offset = 0;
+            rs._read = function(size) {
+                if (!loaded) {
+                    loaded = true;
+                    try {
+                        var raw = readFileSync(filePath);
+                        var sliceStart = Math.min(start, raw.length);
+                        var sliceEnd = end === Infinity ? raw.length : Math.min(end + 1, raw.length);
+                        dataBuf = sliceEnd > sliceStart ? raw.subarray(sliceStart, sliceEnd) : raw.subarray(0, 0);
+                        rs.emit("open", 0);
+                        rs.emit("ready");
+                    } catch (err) {
+                        rs.destroy(err);
+                        return;
+                    }
+                }
+                if (!dataBuf || offset >= dataBuf.length) {
+                    rs.push(null);
+                    return;
+                }
+                var take = Math.min(size || hwm, dataBuf.length - offset);
+                var chunk = dataBuf.subarray(offset, offset + take);
+                offset += take;
+                rs.bytesRead += take;
+                rs.push(chunk);
+                if (offset >= dataBuf.length) {
+                    rs.push(null);
+                }
+            };
+            return rs;
+        })
+        """, moduleName: "<node:fs:readStream>")
+        let mark = vm.pushTempRoot(fn)
+        defer { vm.popTempRoots(to: mark) }
+        try vm.defineBuiltin(.object(vm.globalObject), name: readStreamFactoryKey, value: vm.tempRoot(at: mark), attrs: .builtinMethod)
+        return vm.tempRoot(at: mark)
+    }
+
+    private static func ensureWriteStreamFactory(on vm: JSVM) throws -> JSValue {
+        let existing = vm.getGlobal(writeStreamFactoryKey)
+        if vm.isCallable(existing) { return existing }
+        let fn = try vm.evaluate("""
+        (function makeFSWriteStream(Writable, BufferCtor, writeFileSync, appendFileSync, filePath, opts) {
+            var o = typeof opts === "string" ? { encoding: opts } : (opts || {});
+            var flags = o.flags || "w";
+            var isAppend = flags.indexOf("a") >= 0;
+            var ws = new Writable({
+                highWaterMark: typeof o.highWaterMark === "number" ? o.highWaterMark : 16384,
+                defaultEncoding: o.encoding || "utf8"
+            });
+            ws.path = filePath;
+            ws.bytesWritten = 0;
+            var opened = false;
+            ws._write = function(chunk, encoding, cb) {
+                try {
+                    var buf = BufferCtor.isBuffer(chunk) ? chunk : BufferCtor.from(chunk, encoding || "utf8");
+                    if (!opened) {
+                        opened = true;
+                        if (isAppend) {
+                            appendFileSync(filePath, buf);
+                        } else {
+                            writeFileSync(filePath, buf);
+                        }
+                        ws.emit("open", 0);
+                        ws.emit("ready");
+                    } else {
+                        appendFileSync(filePath, buf);
+                    }
+                    ws.bytesWritten += buf.length;
+                    cb(null);
+                } catch (err) {
+                    cb(err);
+                }
+            };
+            ws._final = function(cb) {
+                try {
+                    if (!opened) {
+                        opened = true;
+                        if (isAppend) {
+                            appendFileSync(filePath, BufferCtor.alloc(0));
+                        } else {
+                            writeFileSync(filePath, BufferCtor.alloc(0));
+                        }
+                        ws.emit("open", 0);
+                        ws.emit("ready");
+                    }
+                    cb(null);
+                } catch (err) {
+                    cb(err);
+                }
+            };
+            return ws;
+        })
+        """, moduleName: "<node:fs:writeStream>")
+        let mark = vm.pushTempRoot(fn)
+        defer { vm.popTempRoots(to: mark) }
+        try vm.defineBuiltin(.object(vm.globalObject), name: writeStreamFactoryKey, value: vm.tempRoot(at: mark), attrs: .builtinMethod)
+        return vm.tempRoot(at: mark)
+    }
+
+    private nonisolated(unsafe) static let createReadStreamFn: NativeFunction = { vm, _, args in
+        let mark = vm.pushTempRoot(args.count >= 1 ? args[0] : .undefined)
+        let optIdx = vm.pushTempRoot(args.count >= 2 ? args[1] : .undefined)
+        defer { vm.popTempRoots(to: mark) }
+        let pathStr = try resolveFSPath(args.count >= 1 ? vm.tempRoot(at: mark) : nil, vm: vm)
+        let streamMod = try NodeStream.ensureStreamModule(on: vm)
+        let smIdx = vm.pushTempRoot(streamMod)
+        let readableCtor = try vm.getPropertyThrowing(vm.tempRoot(at: smIdx), atomId: vm.internAtom("Readable"))
+        let rIdx = vm.pushTempRoot(readableCtor)
+        let readFn = try vm.registerNativeFunction(readFileSyncFn, name: "readFileSync", length: 2, snapshotKey: "chamois.node.fs.readFileSync")
+        let rfIdx = vm.pushTempRoot(readFn)
+        let factory = try ensureReadStreamFactory(on: vm)
+        let fIdx = vm.pushTempRoot(factory)
+        let pVal = try vm.allocString(pathStr)
+        let pIdx = vm.pushTempRoot(pVal)
+        return try vm.call(
+            vm.tempRoot(at: fIdx),
+            thisVal: .undefined,
+            args: [vm.tempRoot(at: rIdx), vm.tempRoot(at: rfIdx), vm.tempRoot(at: pIdx), vm.tempRoot(at: optIdx)]
+        )
+    }
+
+    private nonisolated(unsafe) static let createWriteStreamFn: NativeFunction = { vm, _, args in
+        let mark = vm.pushTempRoot(args.count >= 1 ? args[0] : .undefined)
+        let optIdx = vm.pushTempRoot(args.count >= 2 ? args[1] : .undefined)
+        defer { vm.popTempRoots(to: mark) }
+        let pathStr = try resolveFSPath(args.count >= 1 ? vm.tempRoot(at: mark) : nil, vm: vm)
+        let streamMod = try NodeStream.ensureStreamModule(on: vm)
+        let smIdx = vm.pushTempRoot(streamMod)
+        let writableCtor = try vm.getPropertyThrowing(vm.tempRoot(at: smIdx), atomId: vm.internAtom("Writable"))
+        let wIdx = vm.pushTempRoot(writableCtor)
+        let bufCtor = try NodeBuffer.ensureInstalled(on: vm, installGlobal: false)
+        let bIdx = vm.pushTempRoot(bufCtor)
+        let writeFn = try vm.registerNativeFunction(writeFileSyncFn, name: "writeFileSync", length: 3, snapshotKey: "chamois.node.fs.writeFileSync")
+        let wfIdx = vm.pushTempRoot(writeFn)
+        let appendFn = try vm.registerNativeFunction(appendFileSyncFn, name: "appendFileSync", length: 3, snapshotKey: "chamois.node.fs.appendFileSync")
+        let afIdx = vm.pushTempRoot(appendFn)
+        let factory = try ensureWriteStreamFactory(on: vm)
+        let fIdx = vm.pushTempRoot(factory)
+        let pVal = try vm.allocString(pathStr)
+        let pIdx = vm.pushTempRoot(pVal)
+        return try vm.call(
+            vm.tempRoot(at: fIdx),
+            thisVal: .undefined,
+            args: [vm.tempRoot(at: wIdx), vm.tempRoot(at: bIdx), vm.tempRoot(at: wfIdx), vm.tempRoot(at: afIdx), vm.tempRoot(at: pIdx), vm.tempRoot(at: optIdx)]
+        )
     }
 }

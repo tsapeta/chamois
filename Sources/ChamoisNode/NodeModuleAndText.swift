@@ -64,6 +64,9 @@ enum NodeModule {
             "path/posix",
             "path/win32",
             "querystring",
+            "stream",
+            "stream/consumers",
+            "stream/promises",
             "string_decoder",
             "url",
             "util",
@@ -73,6 +76,10 @@ enum NodeModule {
         if options.enableFS {
             names.append("fs")
             names.append("fs/promises")
+        }
+        if options.enableNet {
+            names.append("http")
+            names.append("net")
         }
         if options.enableOS { names.append("os") }
         if options.enableProcess { names.append("process") }

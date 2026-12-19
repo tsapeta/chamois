@@ -42,6 +42,17 @@ enum NodeZlib {
         // CRC-32 (Node.js v22.2+)
         try NodeHelper.defineMethod(on: o(), name: "crc32", length: 2, snapshotKey: "chamois.node.zlib.crc32", vm: vm, crc32Fn)
 
+        // Transform stream factories (backed by node:stream)
+        try NodeHelper.defineMethod(on: o(), name: "createGzip", length: 1, snapshotKey: "chamois.node.zlib.createGzip", vm: vm, createGzipFn)
+        try NodeHelper.defineMethod(on: o(), name: "createGunzip", length: 1, snapshotKey: "chamois.node.zlib.createGunzip", vm: vm, createGunzipFn)
+        try NodeHelper.defineMethod(on: o(), name: "createDeflate", length: 1, snapshotKey: "chamois.node.zlib.createDeflate", vm: vm, createDeflateFn)
+        try NodeHelper.defineMethod(on: o(), name: "createInflate", length: 1, snapshotKey: "chamois.node.zlib.createInflate", vm: vm, createInflateFn)
+        try NodeHelper.defineMethod(on: o(), name: "createDeflateRaw", length: 1, snapshotKey: "chamois.node.zlib.createDeflateRaw", vm: vm, createDeflateRawFn)
+        try NodeHelper.defineMethod(on: o(), name: "createInflateRaw", length: 1, snapshotKey: "chamois.node.zlib.createInflateRaw", vm: vm, createInflateRawFn)
+        try NodeHelper.defineMethod(on: o(), name: "createUnzip", length: 1, snapshotKey: "chamois.node.zlib.createUnzip", vm: vm, createUnzipFn)
+        try NodeHelper.defineMethod(on: o(), name: "createBrotliCompress", length: 1, snapshotKey: "chamois.node.zlib.createBrotliCompress", vm: vm, createBrotliCompressFn)
+        try NodeHelper.defineMethod(on: o(), name: "createBrotliDecompress", length: 1, snapshotKey: "chamois.node.zlib.createBrotliDecompress", vm: vm, createBrotliDecompressFn)
+
         // Constants object + legacy top-level constants
         let constants = try buildConstants(on: vm)
         let cIdx = vm.pushTempRoot(constants)
@@ -72,6 +83,15 @@ enum NodeZlib {
         map["chamois.node.zlib.brotliCompress"] = callbackWrap(brotliCompressSyncFn)
         map["chamois.node.zlib.brotliDecompress"] = callbackWrap(brotliDecompressSyncFn)
         map["chamois.node.zlib.crc32"] = crc32Fn
+        map["chamois.node.zlib.createGzip"] = createGzipFn
+        map["chamois.node.zlib.createGunzip"] = createGunzipFn
+        map["chamois.node.zlib.createDeflate"] = createDeflateFn
+        map["chamois.node.zlib.createInflate"] = createInflateFn
+        map["chamois.node.zlib.createDeflateRaw"] = createDeflateRawFn
+        map["chamois.node.zlib.createInflateRaw"] = createInflateRawFn
+        map["chamois.node.zlib.createUnzip"] = createUnzipFn
+        map["chamois.node.zlib.createBrotliCompress"] = createBrotliCompressFn
+        map["chamois.node.zlib.createBrotliDecompress"] = createBrotliDecompressFn
     }
 
     private static let legacyTopLevelConstants: [(String, Int)] = [
@@ -408,5 +428,105 @@ enum NodeZlib {
             ch_zlib_crc32(initial, buf.baseAddress, buf.count)
         }
         return .number(Double(crc))
+    }
+
+    // MARK: - Streaming Transform Factories
+
+    private static let streamFactoryKey = "__ch_node_zlib_streamFactory"
+
+    private static func ensureStreamFactory(on vm: JSVM) throws -> JSValue {
+        let existing = vm.getGlobal(streamFactoryKey)
+        if vm.isCallable(existing) { return existing }
+        let fn = try vm.evaluate("""
+        (function makeZlibTransform(Transform, BufferCtor, syncFn, opts) {
+            var chunks = [];
+            var tr = new Transform(opts);
+            tr._transform = function(chunk, encoding, cb) {
+                if (typeof chunk === "string") {
+                    chunks.push(BufferCtor.from(chunk, encoding || "utf8"));
+                } else if (BufferCtor.isBuffer(chunk)) {
+                    chunks.push(chunk);
+                } else if (ArrayBuffer.isView(chunk)) {
+                    chunks.push(BufferCtor.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+                } else {
+                    chunks.push(BufferCtor.from(chunk));
+                }
+                cb(null);
+            };
+            tr._flush = function(cb) {
+                try {
+                    var input = chunks.length === 0 ? BufferCtor.alloc(0) : (chunks.length === 1 ? chunks[0] : BufferCtor.concat(chunks));
+                    chunks = [];
+                    var out = opts !== undefined ? syncFn(input, opts) : syncFn(input);
+                    if (out && out.buffer && !BufferCtor.isBuffer(out)) {
+                        cb(null, out.buffer);
+                    } else {
+                        cb(null, out);
+                    }
+                } catch (err) {
+                    cb(err);
+                }
+            };
+            return tr;
+        })
+        """, moduleName: "<node:zlib:stream>")
+        let mark = vm.pushTempRoot(fn)
+        defer { vm.popTempRoots(to: mark) }
+        try vm.defineBuiltin(.object(vm.globalObject), name: streamFactoryKey, value: vm.tempRoot(at: mark), attrs: .builtinMethod)
+        return vm.tempRoot(at: mark)
+    }
+
+    private static func makeZlibStream(
+        syncName: String,
+        syncSnapshotKey: String,
+        syncFn: @escaping NativeFunction,
+        optsVal: JSValue,
+        vm: JSVM
+    ) throws -> JSValue {
+        let optMark = vm.pushTempRoot(optsVal)
+        defer { vm.popTempRoots(to: optMark) }
+        let streamMod = try NodeStream.ensureStreamModule(on: vm)
+        let smIdx = vm.pushTempRoot(streamMod)
+        let transformCtor = try vm.getPropertyThrowing(vm.tempRoot(at: smIdx), atomId: vm.internAtom("Transform"))
+        let trIdx = vm.pushTempRoot(transformCtor)
+        let bufCtor = try NodeBuffer.ensureInstalled(on: vm, installGlobal: false)
+        let bIdx = vm.pushTempRoot(bufCtor)
+        let factory = try ensureStreamFactory(on: vm)
+        let fIdx = vm.pushTempRoot(factory)
+        let fnVal = try vm.registerNativeFunction(syncFn, name: syncName, length: 2, snapshotKey: syncSnapshotKey)
+        let fnIdx = vm.pushTempRoot(fnVal)
+        return try vm.call(
+            vm.tempRoot(at: fIdx),
+            thisVal: .undefined,
+            args: [vm.tempRoot(at: trIdx), vm.tempRoot(at: bIdx), vm.tempRoot(at: fnIdx), vm.tempRoot(at: optMark)]
+        )
+    }
+
+    private nonisolated(unsafe) static let createGzipFn: NativeFunction = { vm, _, args in
+        try makeZlibStream(syncName: "gzipSync", syncSnapshotKey: "chamois.node.zlib.gzipSync", syncFn: gzipSyncFn, optsVal: args.first ?? .undefined, vm: vm)
+    }
+    private nonisolated(unsafe) static let createGunzipFn: NativeFunction = { vm, _, args in
+        try makeZlibStream(syncName: "gunzipSync", syncSnapshotKey: "chamois.node.zlib.gunzipSync", syncFn: gunzipSyncFn, optsVal: args.first ?? .undefined, vm: vm)
+    }
+    private nonisolated(unsafe) static let createDeflateFn: NativeFunction = { vm, _, args in
+        try makeZlibStream(syncName: "deflateSync", syncSnapshotKey: "chamois.node.zlib.deflateSync", syncFn: deflateSyncFn, optsVal: args.first ?? .undefined, vm: vm)
+    }
+    private nonisolated(unsafe) static let createInflateFn: NativeFunction = { vm, _, args in
+        try makeZlibStream(syncName: "inflateSync", syncSnapshotKey: "chamois.node.zlib.inflateSync", syncFn: inflateSyncFn, optsVal: args.first ?? .undefined, vm: vm)
+    }
+    private nonisolated(unsafe) static let createDeflateRawFn: NativeFunction = { vm, _, args in
+        try makeZlibStream(syncName: "deflateRawSync", syncSnapshotKey: "chamois.node.zlib.deflateRawSync", syncFn: deflateRawSyncFn, optsVal: args.first ?? .undefined, vm: vm)
+    }
+    private nonisolated(unsafe) static let createInflateRawFn: NativeFunction = { vm, _, args in
+        try makeZlibStream(syncName: "inflateRawSync", syncSnapshotKey: "chamois.node.zlib.inflateRawSync", syncFn: inflateRawSyncFn, optsVal: args.first ?? .undefined, vm: vm)
+    }
+    private nonisolated(unsafe) static let createUnzipFn: NativeFunction = { vm, _, args in
+        try makeZlibStream(syncName: "unzipSync", syncSnapshotKey: "chamois.node.zlib.unzipSync", syncFn: unzipSyncFn, optsVal: args.first ?? .undefined, vm: vm)
+    }
+    private nonisolated(unsafe) static let createBrotliCompressFn: NativeFunction = { vm, _, args in
+        try makeZlibStream(syncName: "brotliCompressSync", syncSnapshotKey: "chamois.node.zlib.brotliCompressSync", syncFn: brotliCompressSyncFn, optsVal: args.first ?? .undefined, vm: vm)
+    }
+    private nonisolated(unsafe) static let createBrotliDecompressFn: NativeFunction = { vm, _, args in
+        try makeZlibStream(syncName: "brotliDecompressSync", syncSnapshotKey: "chamois.node.zlib.brotliDecompressSync", syncFn: brotliDecompressSyncFn, optsVal: args.first ?? .undefined, vm: vm)
     }
 }

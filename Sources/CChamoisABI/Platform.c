@@ -24,7 +24,10 @@
 #  include <dlfcn.h>
 #  include <errno.h>
 #  include <fcntl.h>
+#  include <netdb.h>
 #  include <netinet/in.h>
+#  include <netinet/tcp.h>
+#  include <poll.h>
 #  include <pthread.h>
 #  include <signal.h>
 #  include <sys/ioctl.h>
@@ -1924,5 +1927,625 @@ void ch_sock_shutdown_close(int64_t fd) {
 #else
     shutdown((int)fd, SHUT_RDWR);
     close((int)fd);
+#endif
+}
+
+/* -------------------------------------------------------------------------
+ * Extended Cross-Platform TCP Primitives (for node:net & node:http)
+ * ------------------------------------------------------------------------- */
+
+static int32_t ch_net_map_err(int err) {
+#if defined(_WIN32)
+    switch (err) {
+    case 0: return CH_NET_ERR_NONE;
+    case WSAEADDRINUSE: return CH_NET_ERR_EADDRINUSE;
+    case WSAECONNREFUSED: return CH_NET_ERR_ECONNREFUSED;
+    case WSAECONNRESET: return CH_NET_ERR_ECONNRESET;
+    case WSAESHUTDOWN: return CH_NET_ERR_EPIPE;
+    case WSAETIMEDOUT: return CH_NET_ERR_ETIMEDOUT;
+    case WSAEACCES: return CH_NET_ERR_EACCES;
+    case WSAEADDRNOTAVAIL: return CH_NET_ERR_EADDRNOTAVAIL;
+    case WSAHOST_NOT_FOUND:
+    case WSANO_DATA:
+    case WSATRY_AGAIN:
+        return CH_NET_ERR_ENOTFOUND;
+    case WSAEHOSTUNREACH: return CH_NET_ERR_EHOSTUNREACH;
+    case WSAENETUNREACH: return CH_NET_ERR_ENETUNREACH;
+    case WSAEINVAL: return CH_NET_ERR_EINVAL;
+    case WSAECONNABORTED: return CH_NET_ERR_ECONNABORTED;
+    default: return CH_NET_ERR_UNKNOWN;
+    }
+#else
+    switch (err) {
+    case 0: return CH_NET_ERR_NONE;
+    case EADDRINUSE: return CH_NET_ERR_EADDRINUSE;
+    case ECONNREFUSED: return CH_NET_ERR_ECONNREFUSED;
+    case ECONNRESET: return CH_NET_ERR_ECONNRESET;
+    case EPIPE: return CH_NET_ERR_EPIPE;
+    case ETIMEDOUT: return CH_NET_ERR_ETIMEDOUT;
+    case EACCES: return CH_NET_ERR_EACCES;
+    case EADDRNOTAVAIL: return CH_NET_ERR_EADDRNOTAVAIL;
+    case EHOSTUNREACH: return CH_NET_ERR_EHOSTUNREACH;
+    case ENETUNREACH: return CH_NET_ERR_ENETUNREACH;
+    case EINVAL: return CH_NET_ERR_EINVAL;
+    case ECONNABORTED: return CH_NET_ERR_ECONNABORTED;
+    default: return CH_NET_ERR_UNKNOWN;
+    }
+#endif
+}
+
+static void ch_tcp_fill_addr(const struct sockaddr *sa, ChTcpAddrInfo *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!sa) return;
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)sa;
+        inet_ntop(AF_INET, &s4->sin_addr, out->address, (socklen_t)sizeof(out->address));
+        out->port = ntohs(s4->sin_port);
+        out->family = 4;
+    } else if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)sa;
+        inet_ntop(AF_INET6, &s6->sin6_addr, out->address, (socklen_t)sizeof(out->address));
+        out->port = ntohs(s6->sin6_port);
+        out->family = 6;
+    }
+}
+
+static void ch_tcp_query_local(int64_t fd, ChTcpAddrInfo *out) {
+    if (!out || fd < 0) return;
+    struct sockaddr_storage ss;
+    socklen_t len = (socklen_t)sizeof(ss);
+#if defined(_WIN32)
+    if (getsockname((SOCKET)fd, (struct sockaddr *)&ss, &len) == 0) {
+        ch_tcp_fill_addr((const struct sockaddr *)&ss, out);
+    }
+#else
+    if (getsockname((int)fd, (struct sockaddr *)&ss, &len) == 0) {
+        ch_tcp_fill_addr((const struct sockaddr *)&ss, out);
+    }
+#endif
+}
+
+static void ch_tcp_query_peer(int64_t fd, ChTcpAddrInfo *out) {
+    if (!out || fd < 0) return;
+    struct sockaddr_storage ss;
+    socklen_t len = (socklen_t)sizeof(ss);
+#if defined(_WIN32)
+    if (getpeername((SOCKET)fd, (struct sockaddr *)&ss, &len) == 0) {
+        ch_tcp_fill_addr((const struct sockaddr *)&ss, out);
+    }
+#else
+    if (getpeername((int)fd, (struct sockaddr *)&ss, &len) == 0) {
+        ch_tcp_fill_addr((const struct sockaddr *)&ss, out);
+    }
+#endif
+}
+
+static int ch_tcp_set_nonblocking(int64_t fd, int nonblocking) {
+#if defined(_WIN32)
+    u_long mode = nonblocking ? 1u : 0u;
+    return ioctlsocket((SOCKET)fd, FIONBIO, &mode) == 0 ? 1 : 0;
+#else
+    int flags = fcntl((int)fd, F_GETFL, 0);
+    if (flags < 0) return 0;
+    if (nonblocking) flags |= O_NONBLOCK;
+    else flags &= ~O_NONBLOCK;
+    return fcntl((int)fd, F_SETFL, flags) == 0 ? 1 : 0;
+#endif
+}
+
+int64_t ch_tcp_listen(
+    const char *host,
+    uint16_t port,
+    int32_t backlog,
+    ChTcpAddrInfo *outLocal,
+    int32_t *outErrCode,
+    char *errBuf,
+    size_t errBufCap
+) {
+    if (outLocal) memset(outLocal, 0, sizeof(*outLocal));
+    if (outErrCode) *outErrCode = CH_NET_ERR_NONE;
+    if (!ch_sock_ensure_init()) {
+        if (outErrCode) *outErrCode = CH_NET_ERR_UNKNOWN;
+        ch_write_err(errBuf, errBufCap, "WSAStartup failed");
+        return -1;
+    }
+
+    struct sockaddr_storage bindSS;
+    socklen_t bindLen = 0;
+    int family = AF_INET;
+    int dualStack = 0;
+    memset(&bindSS, 0, sizeof(bindSS));
+
+    if (!host || host[0] == '\0' || strcmp(host, "0.0.0.0") == 0) {
+        struct sockaddr_in *s4 = (struct sockaddr_in *)&bindSS;
+        s4->sin_family = AF_INET;
+        s4->sin_addr.s_addr = htonl(INADDR_ANY);
+        s4->sin_port = htons(port);
+        family = AF_INET;
+        bindLen = (socklen_t)sizeof(*s4);
+    } else if (strcmp(host, "::") == 0) {
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&bindSS;
+        struct in6_addr any6 = IN6ADDR_ANY_INIT;
+        s6->sin6_family = AF_INET6;
+        s6->sin6_addr = any6;
+        s6->sin6_port = htons(port);
+        family = AF_INET6;
+        dualStack = 1;
+        bindLen = (socklen_t)sizeof(*s6);
+    } else if (strcmp(host, "127.0.0.1") == 0 || strcmp(host, "localhost") == 0) {
+        struct sockaddr_in *s4 = (struct sockaddr_in *)&bindSS;
+        s4->sin_family = AF_INET;
+        s4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        s4->sin_port = htons(port);
+        family = AF_INET;
+        bindLen = (socklen_t)sizeof(*s4);
+    } else if (strcmp(host, "::1") == 0) {
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&bindSS;
+        struct in6_addr lo6 = IN6ADDR_LOOPBACK_INIT;
+        s6->sin6_family = AF_INET6;
+        s6->sin6_addr = lo6;
+        s6->sin6_port = htons(port);
+        family = AF_INET6;
+        bindLen = (socklen_t)sizeof(*s6);
+    } else {
+        struct sockaddr_in *s4 = (struct sockaddr_in *)&bindSS;
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&bindSS;
+        if (inet_pton(AF_INET, host, &s4->sin_addr) == 1) {
+            s4->sin_family = AF_INET;
+            s4->sin_port = htons(port);
+            family = AF_INET;
+            bindLen = (socklen_t)sizeof(*s4);
+        } else if (inet_pton(AF_INET6, host, &s6->sin6_addr) == 1) {
+            s6->sin6_family = AF_INET6;
+            s6->sin6_port = htons(port);
+            family = AF_INET6;
+            bindLen = (socklen_t)sizeof(*s6);
+        } else {
+            char portStr[16];
+            snprintf(portStr, sizeof(portStr), "%u", (unsigned)port);
+            struct addrinfo hints;
+            memset(&hints, 0, sizeof(hints));
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            struct addrinfo *res = NULL;
+            int gai = getaddrinfo(host, portStr, &hints, &res);
+            if (gai != 0 || !res) {
+                if (outErrCode) *outErrCode = CH_NET_ERR_ENOTFOUND;
+#if defined(_WIN32)
+                ch_write_err(errBuf, errBufCap, gai_strerrorA(gai));
+#else
+                ch_write_err(errBuf, errBufCap, gai_strerror(gai));
+#endif
+                return -1;
+            }
+            if (res->ai_addrlen <= sizeof(bindSS)) {
+                memcpy(&bindSS, res->ai_addr, res->ai_addrlen);
+                bindLen = (socklen_t)res->ai_addrlen;
+                family = res->ai_family;
+            }
+            freeaddrinfo(res);
+            if (bindLen == 0) {
+                if (outErrCode) *outErrCode = CH_NET_ERR_EINVAL;
+                ch_write_err(errBuf, errBufCap, "unsupported bind address");
+                return -1;
+            }
+        }
+    }
+
+#if defined(_WIN32)
+    SOCKET s = socket(family, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+        int e = WSAGetLastError();
+        if (outErrCode) *outErrCode = ch_net_map_err(e);
+        ch_write_win_err(errBuf, errBufCap, "socket failed", (DWORD)e);
+        return -1;
+    }
+    if (family == AF_INET6 && dualStack) {
+        int zero = 0;
+        setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&zero, sizeof(zero));
+    }
+    /* Do not set SO_REUSEADDR on Windows: Winsock allows duplicate active binds under SO_REUSEADDR. */
+#else
+    int s = socket(family, SOCK_STREAM, 0);
+    if (s < 0) {
+        int e = errno;
+        if (outErrCode) *outErrCode = ch_net_map_err(e);
+        ch_write_err(errBuf, errBufCap, strerror(e));
+        return -1;
+    }
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, (socklen_t)sizeof(one));
+    if (family == AF_INET6 && dualStack) {
+        int zero = 0;
+        setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &zero, (socklen_t)sizeof(zero));
+    }
+    ch_sock_disable_sigpipe((int64_t)s);
+#endif
+
+    if (bind(s, (struct sockaddr *)&bindSS, bindLen) != 0) {
+#if defined(_WIN32)
+        int e = WSAGetLastError();
+        closesocket(s);
+        if (outErrCode) *outErrCode = ch_net_map_err(e);
+        ch_write_win_err(errBuf, errBufCap, "bind failed", (DWORD)e);
+#else
+        int e = errno;
+        close(s);
+        if (outErrCode) *outErrCode = ch_net_map_err(e);
+        ch_write_err(errBuf, errBufCap, strerror(e));
+#endif
+        return -1;
+    }
+
+    int effBacklog = backlog > 0 ? backlog : 511;
+    if (listen(s, effBacklog) != 0) {
+#if defined(_WIN32)
+        int e = WSAGetLastError();
+        closesocket(s);
+        if (outErrCode) *outErrCode = ch_net_map_err(e);
+        ch_write_win_err(errBuf, errBufCap, "listen failed", (DWORD)e);
+#else
+        int e = errno;
+        close(s);
+        if (outErrCode) *outErrCode = ch_net_map_err(e);
+        ch_write_err(errBuf, errBufCap, strerror(e));
+#endif
+        return -1;
+    }
+
+    ch_tcp_query_local((int64_t)s, outLocal);
+    return (int64_t)s;
+}
+
+int64_t ch_tcp_connect(
+    const char *host,
+    uint16_t port,
+    int32_t timeoutMs,
+    ChTcpAddrInfo *outLocal,
+    ChTcpAddrInfo *outPeer,
+    int32_t *outErrCode,
+    char *errBuf,
+    size_t errBufCap
+) {
+    if (outLocal) memset(outLocal, 0, sizeof(*outLocal));
+    if (outPeer) memset(outPeer, 0, sizeof(*outPeer));
+    if (outErrCode) *outErrCode = CH_NET_ERR_NONE;
+    if (!ch_sock_ensure_init()) {
+        if (outErrCode) *outErrCode = CH_NET_ERR_UNKNOWN;
+        ch_write_err(errBuf, errBufCap, "WSAStartup failed");
+        return -1;
+    }
+
+    const char *targetHost = (host && host[0] != '\0') ? host : "127.0.0.1";
+    char portStr[16];
+    snprintf(portStr, sizeof(portStr), "%u", (unsigned)port);
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(targetHost, portStr, &hints, &res);
+    if (gai != 0 || !res) {
+        if (outErrCode) *outErrCode = CH_NET_ERR_ENOTFOUND;
+#if defined(_WIN32)
+        ch_write_err(errBuf, errBufCap, gai_strerrorA(gai));
+#else
+        ch_write_err(errBuf, errBufCap, gai_strerror(gai));
+#endif
+        return -1;
+    }
+
+    int lastErr = 0;
+    int64_t connectedFd = -1;
+
+    /* Try IPv4 candidates first (pass 0), then IPv6/other (pass 1) so localhost matches IPv4 listeners fast. */
+    for (int pass = 0; pass < 2 && connectedFd < 0; pass++) {
+        for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+            if (pass == 0 && ai->ai_family != AF_INET) continue;
+            if (pass == 1 && ai->ai_family == AF_INET) continue;
+
+#if defined(_WIN32)
+            SOCKET s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            if (s == INVALID_SOCKET) {
+                lastErr = WSAGetLastError();
+                continue;
+            }
+            int64_t fd = (int64_t)s;
+#else
+            int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            if (s < 0) {
+                lastErr = errno;
+                continue;
+            }
+            ch_sock_disable_sigpipe((int64_t)s);
+            int64_t fd = (int64_t)s;
+#endif
+
+            int rc;
+            if (timeoutMs > 0) {
+                ch_tcp_set_nonblocking(fd, 1);
+                rc = connect(s, ai->ai_addr, (socklen_t)ai->ai_addrlen);
+                if (rc != 0) {
+#if defined(_WIN32)
+                    int ce = WSAGetLastError();
+                    if (ce == WSAEWOULDBLOCK || ce == WSAEINPROGRESS) {
+                        fd_set wfds, efds;
+                        FD_ZERO(&wfds);
+                        FD_ZERO(&efds);
+                        FD_SET(s, &wfds);
+                        FD_SET(s, &efds);
+                        struct timeval tv;
+                        tv.tv_sec = timeoutMs / 1000;
+                        tv.tv_usec = (timeoutMs % 1000) * 1000;
+                        int sel = select(0, NULL, &wfds, &efds, &tv);
+                        if (sel > 0) {
+                            int soErr = 0;
+                            int soLen = (int)sizeof(soErr);
+                            if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&soErr, &soLen) == 0 && soErr == 0) {
+                                rc = 0;
+                            } else {
+                                lastErr = soErr != 0 ? soErr : WSAECONNREFUSED;
+                            }
+                        } else if (sel == 0) {
+                            lastErr = WSAETIMEDOUT;
+                        } else {
+                            lastErr = WSAGetLastError();
+                        }
+                    } else {
+                        lastErr = ce;
+                    }
+#else
+                    int ce = errno;
+                    if (ce == EINPROGRESS) {
+                        struct pollfd pfd;
+                        pfd.fd = s;
+                        pfd.events = POLLOUT;
+                        pfd.revents = 0;
+                        int prc;
+                        do {
+                            prc = poll(&pfd, 1, timeoutMs);
+                        } while (prc < 0 && errno == EINTR);
+                        if (prc > 0) {
+                            int soErr = 0;
+                            socklen_t soLen = (socklen_t)sizeof(soErr);
+                            if (getsockopt(s, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0) {
+                                rc = 0;
+                            } else {
+                                lastErr = soErr != 0 ? soErr : ECONNREFUSED;
+                            }
+                        } else if (prc == 0) {
+                            lastErr = ETIMEDOUT;
+                        } else {
+                            lastErr = errno;
+                        }
+                    } else {
+                        lastErr = ce;
+                    }
+#endif
+                }
+                if (rc == 0) {
+                    ch_tcp_set_nonblocking(fd, 0);
+                }
+            } else {
+                rc = connect(s, ai->ai_addr, (socklen_t)ai->ai_addrlen);
+                if (rc != 0) {
+#if defined(_WIN32)
+                    lastErr = WSAGetLastError();
+#else
+                    lastErr = errno;
+#endif
+                }
+            }
+
+            if (rc == 0) {
+                connectedFd = fd;
+                break;
+            }
+            ch_tcp_close(fd);
+        }
+    }
+
+    freeaddrinfo(res);
+
+    if (connectedFd < 0) {
+        if (outErrCode) *outErrCode = ch_net_map_err(lastErr);
+#if defined(_WIN32)
+        ch_write_win_err(errBuf, errBufCap, "connect failed", (DWORD)lastErr);
+#else
+        ch_write_err(errBuf, errBufCap, lastErr != 0 ? strerror(lastErr) : "connect failed");
+#endif
+        return -1;
+    }
+
+    ch_tcp_query_local(connectedFd, outLocal);
+    ch_tcp_query_peer(connectedFd, outPeer);
+    return connectedFd;
+}
+
+int64_t ch_tcp_accept(
+    int64_t listenFd,
+    ChTcpAddrInfo *outLocal,
+    ChTcpAddrInfo *outPeer,
+    int32_t *outErrCode
+) {
+    if (outLocal) memset(outLocal, 0, sizeof(*outLocal));
+    if (outPeer) memset(outPeer, 0, sizeof(*outPeer));
+    if (outErrCode) *outErrCode = CH_NET_ERR_NONE;
+    if (listenFd < 0) {
+        if (outErrCode) *outErrCode = CH_NET_ERR_EINVAL;
+        return -1;
+    }
+
+    struct sockaddr_storage peerSS;
+    socklen_t peerLen = (socklen_t)sizeof(peerSS);
+    memset(&peerSS, 0, sizeof(peerSS));
+#if defined(_WIN32)
+    SOCKET c = accept((SOCKET)listenFd, (struct sockaddr *)&peerSS, &peerLen);
+    if (c == INVALID_SOCKET) {
+        if (outErrCode) *outErrCode = ch_net_map_err(WSAGetLastError());
+        return -1;
+    }
+    int64_t cfd = (int64_t)c;
+#else
+    int c;
+    do {
+        peerLen = (socklen_t)sizeof(peerSS);
+        c = accept((int)listenFd, (struct sockaddr *)&peerSS, &peerLen);
+    } while (c < 0 && errno == EINTR);
+    if (c < 0) {
+        if (outErrCode) *outErrCode = ch_net_map_err(errno);
+        return -1;
+    }
+    ch_sock_disable_sigpipe((int64_t)c);
+    int64_t cfd = (int64_t)c;
+#endif
+
+    ch_tcp_fill_addr((const struct sockaddr *)&peerSS, outPeer);
+    ch_tcp_query_local(cfd, outLocal);
+    return cfd;
+}
+
+int32_t ch_tcp_wait_readable(int64_t fd, int32_t timeoutMs) {
+    if (fd < 0) return -1;
+#if defined(_WIN32)
+    fd_set rfds, efds;
+    FD_ZERO(&rfds);
+    FD_ZERO(&efds);
+    FD_SET((SOCKET)fd, &rfds);
+    FD_SET((SOCKET)fd, &efds);
+    struct timeval tv;
+    tv.tv_sec = timeoutMs / 1000;
+    tv.tv_usec = (timeoutMs % 1000) * 1000;
+    int rc = select(0, &rfds, NULL, &efds, timeoutMs >= 0 ? &tv : NULL);
+    if (rc < 0) return -1;
+    return rc > 0 ? 1 : 0;
+#else
+    struct pollfd pfd;
+    pfd.fd = (int)fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int rc;
+    do {
+        rc = poll(&pfd, 1, timeoutMs);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) return -1;
+    if (rc == 0) return 0;
+    if ((pfd.revents & POLLNVAL) != 0) return -1;
+    return 1;
+#endif
+}
+
+int64_t ch_tcp_recv(int64_t fd, void *buf, size_t len, int32_t *outErrCode) {
+    if (outErrCode) *outErrCode = CH_NET_ERR_NONE;
+    if (fd < 0 || !buf || len == 0) {
+        if (outErrCode) *outErrCode = CH_NET_ERR_EINVAL;
+        return -1;
+    }
+#if defined(_WIN32)
+    int cap = len > 0x7fffffffu ? 0x7fffffff : (int)len;
+    int n = recv((SOCKET)fd, (char *)buf, cap, 0);
+    if (n < 0) {
+        if (outErrCode) *outErrCode = ch_net_map_err(WSAGetLastError());
+        return -1;
+    }
+    return (int64_t)n;
+#else
+    ssize_t n;
+    do {
+        n = recv((int)fd, buf, len, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        if (outErrCode) *outErrCode = ch_net_map_err(errno);
+        return -1;
+    }
+    return (int64_t)n;
+#endif
+}
+
+int64_t ch_tcp_send_all(int64_t fd, const void *buf, size_t len, int32_t *outErrCode) {
+    if (outErrCode) *outErrCode = CH_NET_ERR_NONE;
+    if (fd < 0 || (!buf && len > 0)) {
+        if (outErrCode) *outErrCode = CH_NET_ERR_EINVAL;
+        return -1;
+    }
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        size_t rem = len - sent;
+#if defined(_WIN32)
+        int chunk = rem > 0x7fffffffu ? 0x7fffffff : (int)rem;
+        int n = send((SOCKET)fd, (const char *)(p + sent), chunk, 0);
+        if (n <= 0) {
+            if (outErrCode) *outErrCode = ch_net_map_err(WSAGetLastError());
+            return -1;
+        }
+        sent += (size_t)n;
+#else
+        int flags = 0;
+#  if defined(MSG_NOSIGNAL)
+        flags = MSG_NOSIGNAL;
+#  endif
+        ssize_t n;
+        do {
+            n = send((int)fd, p + sent, rem, flags);
+        } while (n < 0 && errno == EINTR);
+        if (n <= 0) {
+            if (outErrCode) *outErrCode = ch_net_map_err(n < 0 ? errno : EPIPE);
+            return -1;
+        }
+        sent += (size_t)n;
+#endif
+    }
+    return (int64_t)sent;
+}
+
+void ch_tcp_shutdown_write(int64_t fd) {
+    if (fd < 0) return;
+#if defined(_WIN32)
+    shutdown((SOCKET)fd, SD_SEND);
+#else
+    shutdown((int)fd, SHUT_WR);
+#endif
+}
+
+void ch_tcp_shutdown_both(int64_t fd) {
+    if (fd < 0) return;
+#if defined(_WIN32)
+    shutdown((SOCKET)fd, SD_BOTH);
+#else
+    shutdown((int)fd, SHUT_RDWR);
+#endif
+}
+
+void ch_tcp_close(int64_t fd) {
+    if (fd < 0) return;
+#if defined(_WIN32)
+    closesocket((SOCKET)fd);
+#else
+    close((int)fd);
+#endif
+}
+
+int32_t ch_tcp_set_nodelay(int64_t fd, int32_t enable) {
+    if (fd < 0) return 0;
+    int val = enable ? 1 : 0;
+#if defined(_WIN32)
+    return setsockopt((SOCKET)fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&val, sizeof(val)) == 0 ? 1 : 0;
+#else
+    return setsockopt((int)fd, IPPROTO_TCP, TCP_NODELAY, &val, (socklen_t)sizeof(val)) == 0 ? 1 : 0;
+#endif
+}
+
+int32_t ch_tcp_set_keepalive(int64_t fd, int32_t enable) {
+    if (fd < 0) return 0;
+    int val = enable ? 1 : 0;
+#if defined(_WIN32)
+    return setsockopt((SOCKET)fd, SOL_SOCKET, SO_KEEPALIVE, (const char *)&val, sizeof(val)) == 0 ? 1 : 0;
+#else
+    return setsockopt((int)fd, SOL_SOCKET, SO_KEEPALIVE, &val, (socklen_t)sizeof(val)) == 0 ? 1 : 0;
 #endif
 }

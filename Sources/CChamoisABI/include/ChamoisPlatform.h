@@ -135,6 +135,64 @@ int64_t ch_sock_recv(int64_t fd, void *buf, size_t len);
 int64_t ch_sock_send(int64_t fd, const void *buf, size_t len);
 void ch_sock_shutdown_close(int64_t fd);
 
+/* Extended cross-platform TCP primitives (IPv4/IPv6, DNS, timeouts, half-close) for node:net & node:http */
+typedef struct ChTcpAddrInfo {
+    char address[64];
+    uint16_t port;
+    int32_t family; /* 4 for IPv4, 6 for IPv6, 0 for unknown */
+} ChTcpAddrInfo;
+
+enum {
+    CH_NET_ERR_NONE = 0,
+    CH_NET_ERR_EADDRINUSE = 1,
+    CH_NET_ERR_ECONNREFUSED = 2,
+    CH_NET_ERR_ECONNRESET = 3,
+    CH_NET_ERR_EPIPE = 4,
+    CH_NET_ERR_ETIMEDOUT = 5,
+    CH_NET_ERR_EACCES = 6,
+    CH_NET_ERR_EADDRNOTAVAIL = 7,
+    CH_NET_ERR_ENOTFOUND = 8,
+    CH_NET_ERR_EHOSTUNREACH = 9,
+    CH_NET_ERR_ENETUNREACH = 10,
+    CH_NET_ERR_EINVAL = 11,
+    CH_NET_ERR_ECONNABORTED = 12,
+    CH_NET_ERR_UNKNOWN = 99
+};
+
+int64_t ch_tcp_listen(
+    const char *host,
+    uint16_t port,
+    int32_t backlog,
+    ChTcpAddrInfo *outLocal,
+    int32_t *outErrCode,
+    char *errBuf,
+    size_t errBufCap
+);
+int64_t ch_tcp_connect(
+    const char *host,
+    uint16_t port,
+    int32_t timeoutMs,
+    ChTcpAddrInfo *outLocal,
+    ChTcpAddrInfo *outPeer,
+    int32_t *outErrCode,
+    char *errBuf,
+    size_t errBufCap
+);
+int64_t ch_tcp_accept(
+    int64_t listenFd,
+    ChTcpAddrInfo *outLocal,
+    ChTcpAddrInfo *outPeer,
+    int32_t *outErrCode
+);
+int32_t ch_tcp_wait_readable(int64_t fd, int32_t timeoutMs);
+int64_t ch_tcp_recv(int64_t fd, void *buf, size_t len, int32_t *outErrCode);
+int64_t ch_tcp_send_all(int64_t fd, const void *buf, size_t len, int32_t *outErrCode);
+void ch_tcp_shutdown_write(int64_t fd);
+void ch_tcp_shutdown_both(int64_t fd);
+void ch_tcp_close(int64_t fd);
+int32_t ch_tcp_set_nodelay(int64_t fd, int32_t enable);
+int32_t ch_tcp_set_keepalive(int64_t fd, int32_t enable);
+
 #ifdef __cplusplus
 }
 #endif
