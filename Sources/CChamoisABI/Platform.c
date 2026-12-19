@@ -1744,14 +1744,84 @@ static int ch_sock_ensure_init(void) {
 static int ch_sock_ensure_init(void) { return 1; }
 #endif
 
+#if defined(_WIN32)
+#  ifndef WSA_FLAG_NO_HANDLE_INHERIT
+#    define WSA_FLAG_NO_HANDLE_INHERIT 0x80
+#  endif
+static SOCKET ch_sock_create_win(int family, int type, int protocol) {
+    /* Create sockets atomically non-inheritable so concurrent CreateProcess(..., TRUE, ...)
+     * calls (e.g. Foundation.Process / node:child_process) never inherit open sockets. */
+    SOCKET s = WSASocketW(family, type, protocol, NULL, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    if (s == INVALID_SOCKET) {
+        int err = WSAGetLastError();
+        if (err == WSAEPROTOTYPE || err == WSAEINVAL) {
+            s = WSASocketW(family, type, protocol, NULL, 0, WSA_FLAG_OVERLAPPED);
+            if (s != INVALID_SOCKET) {
+                SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+    return s;
+}
+
+static void ch_sock_mark_no_inherit_win(SOCKET s) {
+    if (s != INVALID_SOCKET) {
+        SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+    }
+}
+#else
 static void ch_sock_disable_sigpipe(int64_t fd) {
-#if defined(__APPLE__)
+#  if defined(__APPLE__)
     int one = 1;
     setsockopt((int)fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
-#else
+#  else
     (void)fd;
-#endif
+#  endif
 }
+
+static void ch_sock_set_cloexec(int fd) {
+    if (fd < 0) return;
+    int flags = fcntl(fd, F_GETFD, 0);
+    if (flags >= 0 && (flags & FD_CLOEXEC) == 0) {
+        (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+}
+
+static int ch_sock_create_posix(int family, int type, int protocol) {
+#  if defined(SOCK_CLOEXEC)
+    int s = socket(family, type | SOCK_CLOEXEC, protocol);
+    if (s < 0 && (errno == EINVAL || errno == EPROTOTYPE)) {
+        s = socket(family, type, protocol);
+        if (s >= 0) ch_sock_set_cloexec(s);
+    }
+#  else
+    int s = socket(family, type, protocol);
+    if (s >= 0) ch_sock_set_cloexec(s);
+#  endif
+    if (s >= 0) ch_sock_disable_sigpipe((int64_t)s);
+    return s;
+}
+
+static int ch_sock_accept_posix(int listenFd, struct sockaddr *addr, socklen_t *addrLen) {
+    socklen_t origLen = addrLen ? *addrLen : 0;
+    int c;
+    do {
+        if (addrLen) *addrLen = origLen;
+#  if defined(__linux__) && defined(SOCK_CLOEXEC)
+        c = accept4(listenFd, addr, addrLen, SOCK_CLOEXEC);
+#  else
+        c = accept(listenFd, addr, addrLen);
+#  endif
+    } while (c < 0 && errno == EINTR);
+    if (c >= 0) {
+#  if !(defined(__linux__) && defined(SOCK_CLOEXEC))
+        ch_sock_set_cloexec(c);
+#  endif
+        ch_sock_disable_sigpipe((int64_t)c);
+    }
+    return c;
+}
+#endif
 
 int64_t ch_sock_listen_tcp(const char *host, uint16_t port, uint16_t *outBoundPort, char *errBuf, size_t errBufCap) {
     if (!ch_sock_ensure_init()) {
@@ -1759,7 +1829,7 @@ int64_t ch_sock_listen_tcp(const char *host, uint16_t port, uint16_t *outBoundPo
         return -1;
     }
 #if defined(_WIN32)
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    SOCKET s = ch_sock_create_win(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) {
         ch_write_win_err(errBuf, errBufCap, "socket failed", (DWORD)WSAGetLastError());
         return -1;
@@ -1767,14 +1837,13 @@ int64_t ch_sock_listen_tcp(const char *host, uint16_t port, uint16_t *outBoundPo
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
 #else
-    int s = socket(AF_INET, SOCK_STREAM, 0);
+    int s = ch_sock_create_posix(AF_INET, SOCK_STREAM, 0);
     if (s < 0) {
         ch_write_err(errBuf, errBufCap, strerror(errno));
         return -1;
     }
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, (socklen_t)sizeof(one));
-    ch_sock_disable_sigpipe((int64_t)s);
 #endif
 
     struct sockaddr_in addr;
@@ -1833,18 +1902,17 @@ int64_t ch_sock_connect_tcp(const char *host, uint16_t port, char *errBuf, size_
         return -1;
     }
 #if defined(_WIN32)
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    SOCKET s = ch_sock_create_win(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) {
         ch_write_win_err(errBuf, errBufCap, "socket failed", (DWORD)WSAGetLastError());
         return -1;
     }
 #else
-    int s = socket(AF_INET, SOCK_STREAM, 0);
+    int s = ch_sock_create_posix(AF_INET, SOCK_STREAM, 0);
     if (s < 0) {
         ch_write_err(errBuf, errBufCap, strerror(errno));
         return -1;
     }
-    ch_sock_disable_sigpipe((int64_t)s);
 #endif
 
     struct sockaddr_in addr;
@@ -1876,10 +1944,10 @@ int64_t ch_sock_accept(int64_t listenFd) {
     if (listenFd < 0) return -1;
 #if defined(_WIN32)
     SOCKET c = accept((SOCKET)listenFd, NULL, NULL);
+    ch_sock_mark_no_inherit_win(c);
     return (c == INVALID_SOCKET) ? -1 : (int64_t)c;
 #else
-    int c = accept((int)listenFd, NULL, NULL);
-    if (c >= 0) ch_sock_disable_sigpipe((int64_t)c);
+    int c = ch_sock_accept_posix((int)listenFd, NULL, NULL);
     return (c < 0) ? -1 : (int64_t)c;
 #endif
 }
@@ -2134,7 +2202,7 @@ int64_t ch_tcp_listen(
     }
 
 #if defined(_WIN32)
-    SOCKET s = socket(family, SOCK_STREAM, IPPROTO_TCP);
+    SOCKET s = ch_sock_create_win(family, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) {
         int e = WSAGetLastError();
         if (outErrCode) *outErrCode = ch_net_map_err(e);
@@ -2147,7 +2215,7 @@ int64_t ch_tcp_listen(
     }
     /* Do not set SO_REUSEADDR on Windows: Winsock allows duplicate active binds under SO_REUSEADDR. */
 #else
-    int s = socket(family, SOCK_STREAM, 0);
+    int s = ch_sock_create_posix(family, SOCK_STREAM, 0);
     if (s < 0) {
         int e = errno;
         if (outErrCode) *outErrCode = ch_net_map_err(e);
@@ -2160,7 +2228,6 @@ int64_t ch_tcp_listen(
         int zero = 0;
         setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &zero, (socklen_t)sizeof(zero));
     }
-    ch_sock_disable_sigpipe((int64_t)s);
 #endif
 
     if (bind(s, (struct sockaddr *)&bindSS, bindLen) != 0) {
@@ -2249,19 +2316,18 @@ int64_t ch_tcp_connect(
             if (pass == 1 && ai->ai_family == AF_INET) continue;
 
 #if defined(_WIN32)
-            SOCKET s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            SOCKET s = ch_sock_create_win(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
             if (s == INVALID_SOCKET) {
                 lastErr = WSAGetLastError();
                 continue;
             }
             int64_t fd = (int64_t)s;
 #else
-            int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            int s = ch_sock_create_posix(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
             if (s < 0) {
                 lastErr = errno;
                 continue;
             }
-            ch_sock_disable_sigpipe((int64_t)s);
             int64_t fd = (int64_t)s;
 #endif
 
@@ -2389,18 +2455,14 @@ int64_t ch_tcp_accept(
         if (outErrCode) *outErrCode = ch_net_map_err(WSAGetLastError());
         return -1;
     }
+    ch_sock_mark_no_inherit_win(c);
     int64_t cfd = (int64_t)c;
 #else
-    int c;
-    do {
-        peerLen = (socklen_t)sizeof(peerSS);
-        c = accept((int)listenFd, (struct sockaddr *)&peerSS, &peerLen);
-    } while (c < 0 && errno == EINTR);
+    int c = ch_sock_accept_posix((int)listenFd, (struct sockaddr *)&peerSS, &peerLen);
     if (c < 0) {
         if (outErrCode) *outErrCode = ch_net_map_err(errno);
         return -1;
     }
-    ch_sock_disable_sigpipe((int64_t)c);
     int64_t cfd = (int64_t)c;
 #endif
 

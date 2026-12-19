@@ -655,19 +655,22 @@ struct ChamoisNodeTests {
         #if !os(Windows)
         // Regression test for Linux /bin/sh (bash) deferring SIGTERM while waiting on a child:
         // timeout must escalate to SIGKILL and never trap on Process.terminationReason.
+        // Use a 250ms timeout so /bin/sh finishes installing `trap '' TERM` even under heavy parallel load,
+        // and `exec sleep 5` (SIG_IGN persists across execve) so SIGKILL reaps the process with no orphan.
         let stubbornSrc = """
         import { spawnSync, exec } from "node:child_process";
 
-        const syncRes = spawnSync("trap '' TERM; sleep 2", { shell: true, timeout: 80 });
+        const syncRes = spawnSync("trap '' TERM; exec sleep 5", { shell: true, timeout: 250 });
         const asyncRes = await new Promise((resolve) => {
-            exec("trap '' TERM; sleep 2", { timeout: 80 }, (err) => {
+            exec("trap '' TERM; exec sleep 5", { timeout: 250 }, (err) => {
                 resolve(err ? (err.code + ":" + err.signal) : "NONE");
             });
         });
 
         export const summary = (syncRes.error ? syncRes.error.code : "NONE") + ":" + syncRes.signal + "|" + asyncRes;
         """
-        #expect(try evalModuleSummary(source: stubbornSrc, gcStress: false) == "ETIMEDOUT:SIGKILL|ETIMEDOUT:SIGKILL")
+        let stubbornActual = try evalModuleSummary(source: stubbornSrc, gcStress: false)
+        #expect(stubbornActual == "ETIMEDOUT:SIGKILL|ETIMEDOUT:SIGKILL")
         #endif
 
         // Verify NodeBuiltins.finishProcess emits beforeExit -> exit and returns process.exitCode
@@ -967,9 +970,16 @@ struct ChamoisNodeTests {
 
     @Test("node:net TCP Server/Socket echo, pre-connect writes, large binary transfer, and EADDRINUSE/ECONNREFUSED (normal + gcStress)")
     func testNodeNetTCPClientServer() throws {
+        #if os(Windows)
+        let holdChildCmd = "echo ready & findstr /R ."
+        #else
+        let holdChildCmd = "echo ready; cat"
+        #endif
+
         let src = """
         import net from "node:net";
         import { createHash } from "node:crypto";
+        import { spawn } from "node:child_process";
 
         // 1. isIP / isIPv4 / isIPv6
         const ipOk = net.isIP("127.0.0.1") === 4 && net.isIP("::1") === 6 && net.isIP("example.com") === 0
@@ -1036,7 +1046,20 @@ struct ChamoisNodeTests {
             s2.listen(addr.port, "127.0.0.1");
         });
 
-        // 6. Close server cleanly, then verify ECONNREFUSED on the now-closed port
+        // 6. Spawn a live child process while listening, close server, and verify ECONNREFUSED
+        // while the child is still running (ensures listening sockets are not inherited across spawn).
+        const holder = spawn("\(holdChildCmd)", [], { shell: true });
+        holder.stdout.setEncoding("utf8");
+        const holderClosed = new Promise((resolve) => holder.once("close", resolve));
+        await new Promise((resolve, reject) => {
+            let out = "";
+            holder.once("error", reject);
+            holder.stdout.on("data", (chunk) => {
+                out += chunk;
+                if (out.includes("ready")) resolve();
+            });
+        });
+
         const closedPort = addr.port;
         await new Promise((resolve) => server.close(resolve));
         const refusedCode = await new Promise((resolve) => {
@@ -1044,6 +1067,8 @@ struct ChamoisNodeTests {
             bad.once("error", (err) => resolve(err.code));
             bad.once("connect", () => { bad.destroy(); resolve("UNEXPECTED_CONNECT"); });
         });
+        holder.stdin.end();
+        await holderClosed;
 
         export const summary = [
             "ip:" + ipOk + ":" + addrOk,
