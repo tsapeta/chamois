@@ -19183,4 +19183,52 @@ struct ChamoisTests {
             )
         }
     }
+
+    @Test("Lexical const/let captured inside its own initializer boxes into an UpvalCell")
+    func testLexicalSelfInitializerClosureCapture() throws {
+        let src = """
+        (function() {
+            let pending = null;
+            function register(cb) {
+                pending = cb;
+                return { tag: "ready", count: 42 };
+            }
+            const handle = register(() => handle.tag + ":" + handle.count);
+            const fromInitCb = pending();
+
+            const fact = (n) => (n <= 1 ? 1 : n * fact(n - 1));
+            const fact6 = fact(6);
+
+            let deferred = null;
+            function makeLet(cb) {
+                deferred = cb;
+                return "let-ok";
+            }
+            let val = makeLet(() => val);
+            const fromLetCb = deferred();
+
+            // Verify TDZ still throws if the closure executes synchronously before initialization finishes.
+            let tdzThrew = false;
+            function callNow(cb) {
+                try { cb(); } catch (e) { tdzThrew = (e instanceof ReferenceError); }
+                return 7;
+            }
+            const early = callNow(() => early);
+
+            return [fromInitCb, fact6, fromLetCb, tdzThrew, early].join("|");
+        })()
+        """
+        let expected = "ready:42|720|let-ok|true|7"
+        let vm = JSVM()
+        #expect(try vm.evaluate(src, as: String.self) == expected)
+
+        let vmStress = JSVM()
+        vmStress.heap.gcStress = true
+        #expect(try vmStress.evaluate(src, as: String.self) == expected)
+
+        let vmAOT = JSVM()
+        let (aotRes, lib) = try vmAOT.evaluateAOT(src, ubsan: true)
+        #expect(vmAOT.readString(aotRes) == expected)
+        withExtendedLifetime(lib) {}
+    }
 }

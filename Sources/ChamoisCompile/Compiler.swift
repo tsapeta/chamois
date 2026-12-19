@@ -988,10 +988,14 @@ public final class JSCompiler {
             case .expr(let e): scanExpr(e, inNested: inNested)
             case .varDecl(let kind, let name, let initE):
                 if kind == .varKind && initE != nil { mutatedIdents.insert(name) }
+                // Scan the initializer BEFORE checking `nestedIdents.contains(name)` so a closure
+                // created inside `name`'s own initializer (e.g. `const r = make(() => r)` or a
+                // recursive arrow `const f = (n) => f(n - 1)`) boxes `name` in an UpvalCell rather
+                // than capturing its pre-initialization TDZ/undefined register value.
+                if let initE { scanExpr(initE, inNested: inNested) }
                 if kind.isLexical && (!name.hasPrefix("__ch_") || name.hasPrefix("__ch_def")) && nestedIdents.contains(name) {
                     mutatedIdents.insert(name)
                 }
-                if let initE { scanExpr(initE, inNested: inNested) }
             case .block(let bs), .seq(let bs): bs.forEach { scanStmt($0, inNested: inNested) }
             case .labeled(_, let body): scanStmt(body, inNested: inNested)
             case .ifStmt(let c, let t, let e):
