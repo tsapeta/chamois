@@ -569,6 +569,112 @@ public extension JSVM {
         }
     }
 
+    /// Creates a new intrinsic ES `Promise` without touching user-modifiable `Promise` globals or `Promise.prototype.then`.
+    func createIntrinsicPromise() throws -> JSValue {
+        try withBoundary {
+            let fn = getGlobal("__ch_async_promise")
+            return try call(fn, thisVal: .undefined, args: [])
+        }
+    }
+
+    /// Settles an intrinsic ES `Promise` directly without looking up user-modifiable `Promise` properties.
+    func settleIntrinsicPromise(_ promise: JSValue, fulfilled: Bool, value: JSValue) throws {
+        try withBoundary {
+            let pMark = pushTempRoot(promise)
+            let vIdx = pushTempRoot(value)
+            defer { popTempRoots(to: pMark) }
+            if let hook = settlePromiseHook {
+                try hook(self, tempRoot(at: pMark), fulfilled ? 1 : 2, tempRoot(at: vIdx))
+            } else {
+                let fn = getGlobal(fulfilled ? "__ch_async_resolve" : "__ch_async_reject")
+                _ = try call(fn, thisVal: .undefined, args: [tempRoot(at: pMark), tempRoot(at: vIdx)])
+            }
+        }
+    }
+
+    /// ES spec `PerformPromiseThen` on an intrinsic `Promise`: attaches handlers without calling `Promise.prototype.then`
+    /// or `SpeciesConstructor`.
+    @discardableResult
+    func performPromiseThen(
+        _ promise: JSValue,
+        onFulfilled: JSValue = .undefined,
+        onRejected: JSValue = .undefined
+    ) throws -> JSValue {
+        try withBoundary {
+            let pMark = pushTempRoot(promise)
+            let fIdx = pushTempRoot(onFulfilled)
+            let rIdx = pushTempRoot(onRejected)
+            defer { popTempRoots(to: pMark) }
+            let fn = getGlobal("__ch_perform_promise_then")
+            return try call(fn, thisVal: .undefined, args: [
+                tempRoot(at: pMark),
+                tempRoot(at: fIdx),
+                tempRoot(at: rIdx)
+            ])
+        }
+    }
+
+    /// ES spec `SafePerformPromiseAll`: aggregates intrinsic `Promise`s using `PerformPromiseThen` directly,
+    /// without invoking `Promise.all` or `Promise.prototype.then`.
+    func safePerformPromiseAll(_ promiseRoots: [HostRoot]) throws -> JSValue {
+        try withBoundary {
+            let outP = try createIntrinsicPromise()
+            let outPin = pinRoot(outP)
+            if promiseRoots.isEmpty {
+                defer { unpinRoot(outPin) }
+                let arr = try allocSVArray(capacity: 0)
+                let aIdx = pushTempRoot(arr)
+                defer { popTempRoots(to: aIdx) }
+                try settleIntrinsicPromise(getRoot(outPin), fulfilled: true, value: tempRoot(at: aIdx))
+                return getRoot(outPin)
+            }
+            final class SafeAllState {
+                var remaining: Int
+                var settled = false
+                var outPin: HostRoot?
+                init(count: Int, outPin: HostRoot) {
+                    self.remaining = count
+                    self.outPin = outPin
+                }
+            }
+            let state = SafeAllState(count: promiseRoots.count, outPin: outPin)
+            let onFul = try registerNativeFunction({ vm, _, _ in
+                if state.settled { return .undefined }
+                state.remaining -= 1
+                if state.remaining == 0, let pPin = state.outPin {
+                    state.settled = true
+                    state.outPin = nil
+                    defer { vm.unpinRoot(pPin) }
+                    try vm.settleIntrinsicPromise(vm.getRoot(pPin), fulfilled: true, value: .undefined)
+                }
+                return .undefined
+            }, name: "", length: 1)
+            let fulPin = pinRoot(onFul)
+            defer { unpinRoot(fulPin) }
+            let onRej = try registerNativeFunction({ vm, _, args in
+                if state.settled { return .undefined }
+                state.settled = true
+                if let pPin = state.outPin {
+                    state.outPin = nil
+                    defer { vm.unpinRoot(pPin) }
+                    let reason = args.first ?? .undefined
+                    try vm.settleIntrinsicPromise(vm.getRoot(pPin), fulfilled: false, value: reason)
+                }
+                return .undefined
+            }, name: "", length: 1)
+            let rejPin = pinRoot(onRej)
+            defer { unpinRoot(rejPin) }
+            for pRoot in promiseRoots {
+                _ = try performPromiseThen(
+                    getRoot(pRoot),
+                    onFulfilled: getRoot(fulPin),
+                    onRejected: getRoot(rejPin)
+                )
+            }
+            return getRoot(outPin)
+        }
+    }
+
     /// Creates a new ES `Promise` and returns its pinned capability (`promiseRoot`, `resolveRoot`, `rejectRoot`).
     func createPromiseCapability() throws -> JSPromiseCapability {
         try withBoundary {

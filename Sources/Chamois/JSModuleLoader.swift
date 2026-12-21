@@ -900,18 +900,13 @@ public final class JSModuleLoader {
 
     private func evaluateModuleEntry(vm: JSVM, _ st: ModuleState) throws -> JSValue {
         let evalRes = try evaluateModule(vm: vm, st)
-        if evalRes.isObject {
+        if vm.inspectPromiseState(evalRes) != nil, let nsPin = st.nsRoot {
             let resPin = vm.pinRoot(evalRes)
             defer { vm.unpinRoot(resPin) }
-            let thenFn = try vm.getPropertyThrowing(vm.getRoot(resPin), atomId: vm.internAtom("then"))
-            let thenPin = vm.pinRoot(thenFn)
-            defer { vm.unpinRoot(thenPin) }
-            if vm.isCallable(vm.getRoot(thenPin)), let nsPin = st.nsRoot {
-                let returnNs = try vm.registerNativeFunction({ vm, _, _ in vm.getRoot(nsPin) }, name: "", length: 0)
-                let retNsPin = vm.pinRoot(returnNs)
-                defer { vm.unpinRoot(retNsPin) }
-                return try vm.call(vm.getRoot(thenPin), thisVal: vm.getRoot(resPin), args: [vm.getRoot(retNsPin)])
-            }
+            let returnNs = try vm.registerNativeFunction({ vm, _, _ in vm.getRoot(nsPin) }, name: "", length: 0)
+            let retNsPin = vm.pinRoot(returnNs)
+            defer { vm.unpinRoot(retNsPin) }
+            return try vm.performPromiseThen(vm.getRoot(resPin), onFulfilled: vm.getRoot(retNsPin))
         }
         return vm.getRoot(st.nsRoot!)
     }
@@ -988,6 +983,7 @@ public final class JSModuleLoader {
                 for p in depPromises { vm.unpinRoot(p) }
             }
             for req in compiled.requestedModules {
+                if req.phase == "source" { continue }
                 let dep = try self.depState(vm: vm, for: st, specifier: req.specifier, attributes: req.attributes)
                 if dep.evaluating && dep.onStack {
                     st.dfsAncestorIndex = min(st.dfsAncestorIndex, dep.dfsAncestorIndex)
@@ -1012,19 +1008,7 @@ public final class JSModuleLoader {
             }
             if depPromises.isEmpty { return .undefined }
             if depPromises.count == 1 { return vm.getRoot(depPromises[0]) }
-            let pArr = try vm.allocSVArray(capacity: depPromises.count)
-            let pArrPin = vm.pinRoot(pArr)
-            defer { vm.unpinRoot(pArrPin) }
-            for p in depPromises {
-                try vm.arrayPush(arrayVal: vm.getRoot(pArrPin), element: vm.getRoot(p))
-            }
-            let promiseCtor = try vm.getPropertyThrowing(.object(vm.globalObject), atomId: vm.internAtom("Promise"))
-            let pCtorPin = vm.pinRoot(promiseCtor)
-            defer { vm.unpinRoot(pCtorPin) }
-            let allFn = try vm.getPropertyThrowing(vm.getRoot(pCtorPin), atomId: vm.internAtom("all"))
-            let allPin = vm.pinRoot(allFn)
-            defer { vm.unpinRoot(allPin) }
-            return try vm.call(vm.getRoot(allPin), thisVal: vm.getRoot(pCtorPin), args: [vm.getRoot(pArrPin)])
+            return try vm.safePerformPromiseAll(depPromises)
         }, name: "__ch_mod_eval_deps", length: 0)
         let evalDepsPin = vm.pinRoot(evalDepsFn)
         defer { vm.unpinRoot(evalDepsPin) }

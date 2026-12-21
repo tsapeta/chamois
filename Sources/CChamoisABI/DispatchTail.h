@@ -193,6 +193,7 @@ static CH_PRESERVE_NONE int32_t ch_tc_switch_int(CH_TC_PARAMS);
 static CH_PRESERVE_NONE int32_t ch_tc_switch_str(CH_TC_PARAMS);
 static CH_PRESERVE_NONE int32_t ch_tc_new_obj_buf(CH_TC_PARAMS);
 static CH_PRESERVE_NONE int32_t ch_tc_new_arr_buf(CH_TC_PARAMS);
+static CH_PRESERVE_NONE int32_t ch_tc_tail_call(CH_TC_PARAMS);
 static CH_PRESERVE_NONE int32_t ch_tc_x_iter_step(CH_TC_PARAMS);
 
 /* ---- Shared cold exception unwind & backward-jump OSR/fuel/debug ---- */
@@ -2184,6 +2185,25 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_call_this(CH_TC_PARAMS) {
     const uint64_t callee = regs[reg];
     const uint64_t thisVal = regs[reg + 1u];
     CH_TC_PUSH_CLOSURE_FAST(callee, thisVal, dst, (uint8_t)(reg + 2u), argc, ip, ch_tc_call_this_slow);
+}
+
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_tail_call(CH_TC_PARAMS) {
+    const uint8_t tcBase = B_OF(w);
+    const uint8_t tcArgc = C_OF(w);
+    const int32_t tcSt = ch_interp_tail_call_frame(vm, fp, vm->entryFp, ip, tcBase, tcArgc);
+    if (__builtin_expect(tcSt == CH_INTERP_FRAME_PUSHED, 1)) {
+        cage = vm->cageBase;
+        fm = &vm->funcs[fp->fnId];
+        ip = fm->code;
+        regs = fp->regs;
+        ics = fm->ics;
+        CH_TC_DISPATCH();
+    }
+    if (__builtin_expect(tcSt != CH_DISPATCH_FALLBACK, 0)) {
+        CH_TC_HANDLE_STATUS(tcSt);
+    }
+    CH_TC_RELOAD_SLOW();
+    CH_TC_TAIL(ch_tc_call_this);
 }
 
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_call_method(CH_TC_PARAMS) {
@@ -4341,6 +4361,7 @@ static const ChTcHandler ch_tc_dispatch[CH_XOP_COUNT] = {
     [CH_OP_SWITCH_STR] = ch_tc_switch_str,
     [CH_OP_NEW_OBJ_BUF] = ch_tc_new_obj_buf,
     [CH_OP_NEW_ARR_BUF] = ch_tc_new_arr_buf,
+    [CH_OP_TAIL_CALL] = ch_tc_tail_call,
 
     [CH_XOP_LT_JF] = ch_tc_x_lt_jf,
     [CH_XOP_LE_JF] = ch_tc_x_le_jf,

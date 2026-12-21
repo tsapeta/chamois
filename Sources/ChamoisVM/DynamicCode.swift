@@ -184,6 +184,7 @@ extension JSVM {
         // checkpoint and in a fork, and a pinned value does not.
         let evalNativeId = nativeFunctionId(evalFn)
         try defineBuiltin(.object(globalObject), name: "eval", value: evalFn, attrs: .builtinMethod)
+        try defineBuiltin(.object(globalObject), name: "__ch_orig_eval", value: evalFn, attrs: .builtinMethod)
 
         let evalFlagsAtom = internAtom("__flags")
         let evalForbidAtom = internAtom("__forbid")

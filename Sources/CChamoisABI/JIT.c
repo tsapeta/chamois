@@ -1823,6 +1823,7 @@ static int jit_insn_reads_reg(uint32_t w, uint32_t reg) {
         case CH_OP_CALL: case CH_OP_CALL_METHOD: case CH_OP_CONSTRUCT:
             return (reg >= b) && (reg <= b + c);
         case CH_OP_CALL_THIS:
+        case CH_OP_TAIL_CALL:
             return (reg >= b) && (reg <= b + c + 1u);
         case CH_OP_SWITCH_INT:
         case CH_OP_SWITCH_STR:
@@ -1850,7 +1851,7 @@ static int jit_insn_kills_reg(uint32_t w, uint32_t reg, int hasTry) {
         case CH_OP_NEW_OBJECT: case CH_OP_NEW_ARRAY: case CH_OP_NEW_OBJ_BUF: case CH_OP_NEW_ARR_BUF: case CH_OP_GET_PROP:
         case CH_OP_GET_ELEM: case CH_OP_GET_LENGTH: case CH_OP_NEW_CLOSURE:
         case CH_OP_NEW_CELL: case CH_OP_LOAD_CELL: case CH_OP_GET_GLOBAL:
-        case CH_OP_CALL: case CH_OP_CALL_THIS: case CH_OP_CALL_METHOD: case CH_OP_CONSTRUCT:
+        case CH_OP_CALL: case CH_OP_CALL_THIS: case CH_OP_TAIL_CALL: case CH_OP_CALL_METHOD: case CH_OP_CONSTRUCT:
         case CH_OP_TYPEOF: case CH_OP_INSTANCEOF: case CH_OP_SUPER_INIT: case CH_OP_LOAD_ARGUMENTS:
             return !hasTry;
         default:
@@ -10364,7 +10365,7 @@ static int jit_reg_reused_as_obj_in_bb(
             if (((alias[rb >> 6] >> (rb & 63u)) & 1u) != 0u) alias[a >> 6] |= bit;
             else alias[a >> 6] &= ~bit;
         } else if (op == CH_OP_JMP || op == CH_OP_RET || op == CH_OP_THROW ||
-                   op == CH_OP_CALL || op == CH_OP_CALL_THIS || op == CH_OP_CONSTRUCT ||
+                   op == CH_OP_CALL || op == CH_OP_CALL_THIS || op == CH_OP_TAIL_CALL || op == CH_OP_CONSTRUCT ||
                    op == CH_OP_SET_PROTO || op == CH_OP_SUPER_INIT ||
                    op == CH_OP_SWITCH_INT || op == CH_OP_SWITCH_STR) {
             return 0;
@@ -10602,7 +10603,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 if (jc.hasInlineLeaf && jc.hasNestedInlineLeaf) break;
                 for (uint32_t r = 0; r < 256u; r++) scanGlob[r] = -1;
                 scanPeekValid[ra] = 0u;
-            } else if (op == CH_OP_CALL_THIS) {
+            } else if (op == CH_OP_CALL_THIS || op == CH_OP_TAIL_CALL) {
                 for (uint32_t r = 0; r < 256u; r++) scanGlob[r] = -1;
                 scanPeekValid[ra] = 0u;
             } else if (op != CH_OP_NOP && op != CH_OP_JMP && op != CH_OP_JMP_FALSE && op != CH_OP_JMP_TRUE &&
@@ -13107,7 +13108,8 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 break;
             }
 
-            case CH_OP_CALL_THIS: {
+            case CH_OP_CALL_THIS:
+            case CH_OP_TAIL_CALL: {
                 uint32_t coldIdx = jc.coldB.len;
                 e_mov64(&jc.coldB, 0, R_VM);
                 e_mov64(&jc.coldB, 1, R_FP);

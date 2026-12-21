@@ -689,6 +689,21 @@ extension JSVM {
         ) { vm, _ in
             try vm.installShadowRealmBuiltin()
         }
+        try defineLazyGroup(
+            on: .object(globalObject),
+            keys: [
+                ("__ch_dec_member", .builtinMethod),
+                ("__ch_dec_init", .builtinMethod),
+                ("__ch_dec_apply", .builtinMethod),
+                ("__ch_dec_field", .builtinMethod),
+                ("__ch_dec_inst_inits", .builtinMethod),
+                ("__ch_dec_finish", .builtinMethod),
+                ("__ch_dec_class", .builtinMethod),
+            ],
+            keyPrefix: "chamois.lazy.decorators"
+        ) { vm, _ in
+            try vm.installDecoratorHelpers()
+        }
     }
 
     private func installAbstractModuleSource() throws {
@@ -785,6 +800,7 @@ extension JSVM {
             return try vm.call(fn, thisVal: thisArg, args: callArgs)
         }, name: "__ch_direct_eval", length: 3)
         try defineBuiltin(.object(globalObject), name: "__ch_direct_eval", value: directEvalFallback, attrs: .builtinMethod)
+        try defineBuiltin(.object(globalObject), name: "__ch_orig_eval", value: .undefined, attrs: .builtinMethod)
 
         let directEvalSpreadFallback = try registerNativeFunction({ vm, _, args in
             guard args.count >= 4 else { return .undefined }
@@ -2476,7 +2492,16 @@ extension JSVM {
                             let nsOrPromise = try handler(vm, referrer, specStr, vm.getRoot(cleanOptPin), phase)
                             let nsIdx = vm.pushTempRoot(nsOrPromise)
                             defer { vm.popTempRoots(to: nsIdx) }
-                            _ = try vm.call(vm.getRoot(resPin), thisVal: .undefined, args: [vm.tempRoot(at: nsIdx)])
+                            let curVal = vm.tempRoot(at: nsIdx)
+                            if vm.inspectPromiseState(curVal) != nil {
+                                _ = try vm.performPromiseThen(
+                                    curVal,
+                                    onFulfilled: vm.getRoot(resPin),
+                                    onRejected: vm.getRoot(rejPin)
+                                )
+                            } else {
+                                _ = try vm.call(vm.getRoot(resPin), thisVal: .undefined, args: [curVal])
+                            }
                         } catch {
                             let errVal = try extractThrown(vm, error)
                             let eIdx = vm.pushTempRoot(errVal)
@@ -2500,6 +2525,510 @@ extension JSVM {
             }
         }, name: "__ch_dynamic_import", length: 5)
         try defineBuiltin(.object(globalObject), name: "__ch_dynamic_import", value: dynImportFn, attrs: .builtinMethod)
+    }
+
+    // MARK: - 6. Stage 3 ES Decorator Runtime Helpers
+
+    private func installDecoratorHelpers() throws {
+        let atomClassDecs = internAtom("classDecs")
+        let atomElemSpecs = internAtom("elemSpecs")
+        let atomName = internAtom("name")
+        let atomMetadata = internAtom("metadata")
+        let atomFieldInits = internAtom("fieldInits")
+        let atomInstInits = internAtom("instInits")
+        let atomStaticInits = internAtom("staticInits")
+        let atomClassInits = internAtom("classInits")
+        let atomKind = internAtom("kind")
+        let atomStatic = internAtom("static")
+        let atomPrivate = internAtom("private")
+        let atomAccess = internAtom("access")
+        let atomAddInit = internAtom("addInitializer")
+        let atomGet = internAtom("get")
+        let atomSet = internAtom("set")
+        let atomInit = internAtom("init")
+        let atomHas = internAtom("has")
+        let atomValue = internAtom("value")
+        let atomWritable = internAtom("writable")
+        let atomEnumerable = internAtom("enumerable")
+        let atomConfigurable = internAtom("configurable")
+        let atomPrototype = internAtom("prototype")
+
+        func makeAddInitializer(_ vm: JSVM, targetArr: JSValue) throws -> JSValue {
+            let arrPin = vm.pinRoot(targetArr)
+            return try vm.registerNativeFunction({ vm, _, args in
+                let fn = args.first ?? .undefined
+                guard vm.isCallable(fn) else {
+                    throw VMError.jsException("TypeError: Decorator initializer must be a function")
+                }
+                try vm.arrayPush(arrayVal: vm.getRoot(arrPin), element: fn)
+                return .undefined
+            }, name: "addInitializer", length: 1)
+        }
+
+        func applyClassDecs(_ vm: JSVM, className: JSValue, decsArr: JSValue, clsVal: JSValue, metaVal: JSValue) throws -> JSValue {
+            let mark = vm.pushTempRoot(className)
+            let decsIdx = vm.pushTempRoot(decsArr)
+            let clsIdx = vm.pushTempRoot(clsVal)
+            let metaIdx = vm.pushTempRoot(metaVal)
+            defer { vm.popTempRoots(to: mark) }
+
+            let classInits = try vm.allocSVArray(capacity: 2)
+            let ciIdx = vm.pushTempRoot(classInits)
+            let count = vm.getArrayLikeLength(vm.tempRoot(at: decsIdx))
+            var curCls = vm.tempRoot(at: clsIdx)
+            let curClsIdx = vm.pushTempRoot(curCls)
+
+            for i in stride(from: count - 1, through: 0, by: -1) {
+                let pair = vm.getIndexedElement(vm.tempRoot(at: decsIdx), index: i)
+                let pairIdx = vm.pushTempRoot(pair)
+                let thisArg = vm.getIndexedElement(vm.tempRoot(at: pairIdx), index: 0)
+                let decFn = vm.getIndexedElement(vm.tempRoot(at: pairIdx), index: 1)
+                let thisIdx = vm.pushTempRoot(thisArg)
+                let fnIdx = vm.pushTempRoot(decFn)
+                guard vm.isCallable(vm.tempRoot(at: fnIdx)) else {
+                    throw VMError.jsException("TypeError: Decorator is not a function")
+                }
+
+                let ctxPtr = try vm.allocObjectCell(inlineCap: 6)
+                let ctxIdx = vm.pushTempRoot(.object(ctxPtr))
+                let kindStr = try vm.allocString("class")
+                let ksIdx = vm.pushTempRoot(kindStr)
+                try vm.defineOwnProperty(vm.tempRoot(at: ctxIdx), atomId: atomKind, value: vm.tempRoot(at: ksIdx), attrs: .defaultData)
+                vm.popTempRoots(to: ksIdx)
+                try vm.defineOwnProperty(vm.tempRoot(at: ctxIdx), atomId: atomName, value: vm.tempRoot(at: mark), attrs: .defaultData)
+                let addInitFn = try makeAddInitializer(vm, targetArr: vm.tempRoot(at: ciIdx))
+                let aiIdx = vm.pushTempRoot(addInitFn)
+                try vm.defineOwnProperty(vm.tempRoot(at: ctxIdx), atomId: atomAddInit, value: vm.tempRoot(at: aiIdx), attrs: .defaultData)
+                vm.popTempRoots(to: aiIdx)
+                try vm.defineOwnProperty(vm.tempRoot(at: ctxIdx), atomId: atomMetadata, value: vm.tempRoot(at: metaIdx), attrs: .defaultData)
+
+                let ret = try vm.call(
+                    vm.tempRoot(at: fnIdx),
+                    thisVal: vm.tempRoot(at: thisIdx),
+                    args: [vm.tempRoot(at: curClsIdx), vm.tempRoot(at: ctxIdx)]
+                )
+                if !ret.isUndefined {
+                    guard vm.isCallable(ret) else {
+                        throw VMError.jsException("TypeError: Class decorator must return undefined or a function")
+                    }
+                    vm.tempRoots[curClsIdx] = ret
+                }
+                vm.popTempRoots(to: pairIdx)
+            }
+
+            let initCount = vm.getArrayLikeLength(vm.tempRoot(at: ciIdx))
+            for i in 0..<initCount {
+                let fn = vm.getIndexedElement(vm.tempRoot(at: ciIdx), index: i)
+                let fnIdx = vm.pushTempRoot(fn)
+                _ = try vm.call(vm.tempRoot(at: fnIdx), thisVal: vm.tempRoot(at: curClsIdx), args: [])
+                vm.popTempRoots(to: fnIdx)
+            }
+            curCls = vm.tempRoot(at: curClsIdx)
+            return curCls
+        }
+
+        // __ch_dec_member(base, prop) -> [base, base[prop]]
+        let memberFn = try registerNativeFunction({ vm, _, args in
+            let base = args.count > 0 ? args[0] : .undefined
+            let prop = args.count > 1 ? args[1] : .undefined
+            let mark = vm.pushTempRoot(base)
+            let pIdx = vm.pushTempRoot(prop)
+            defer { vm.popTempRoots(to: mark) }
+            let key = try vm.toPropertyKey(vm.tempRoot(at: pIdx))
+            let val = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(key))
+            let vIdx = vm.pushTempRoot(val)
+            let pair = try vm.allocSVArray(capacity: 2)
+            let pairIdx = vm.pushTempRoot(pair)
+            try vm.arrayPush(arrayVal: vm.tempRoot(at: pairIdx), element: vm.tempRoot(at: mark))
+            try vm.arrayPush(arrayVal: vm.tempRoot(at: pairIdx), element: vm.tempRoot(at: vIdx))
+            return vm.tempRoot(at: pairIdx)
+        }, name: "__ch_dec_member", length: 2)
+        try defineBuiltin(.object(globalObject), name: "__ch_dec_member", value: memberFn, attrs: .builtinMethod)
+
+        // __ch_dec_class(className, classDecs, cls) -> decoratedClass (fast path for class-only decorators)
+        let classOnlyFn = try registerNativeFunction({ vm, _, args in
+            let nameVal = args.count > 0 ? args[0] : .undefined
+            let decsVal = args.count > 1 ? args[1] : .undefined
+            let clsVal = args.count > 2 ? args[2] : .undefined
+            let mark = vm.pushTempRoot(nameVal)
+            let dIdx = vm.pushTempRoot(decsVal)
+            let cIdx = vm.pushTempRoot(clsVal)
+            defer { vm.popTempRoots(to: mark) }
+            let metaPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
+            let metaIdx = vm.pushTempRoot(.object(metaPtr))
+            return try applyClassDecs(
+                vm,
+                className: vm.tempRoot(at: mark),
+                decsArr: vm.tempRoot(at: dIdx),
+                clsVal: vm.tempRoot(at: cIdx),
+                metaVal: vm.tempRoot(at: metaIdx)
+            )
+        }, name: "__ch_dec_class", length: 3)
+        try defineBuiltin(.object(globalObject), name: "__ch_dec_class", value: classOnlyFn, attrs: .builtinMethod)
+
+        // __ch_dec_init(className, classDecs, elemSpecs) -> stateObj
+        let initFn = try registerNativeFunction({ vm, _, args in
+            let nameVal = args.count > 0 ? args[0] : .undefined
+            let classDecs = args.count > 1 ? args[1] : .undefined
+            let elemSpecs = args.count > 2 ? args[2] : .undefined
+            let mark = vm.pushTempRoot(nameVal)
+            let cdIdx = vm.pushTempRoot(classDecs)
+            let esIdx = vm.pushTempRoot(elemSpecs)
+            defer { vm.popTempRoots(to: mark) }
+
+            let stPtr = try vm.allocObjectCell(inlineCap: 8, proto: .null)
+            let stIdx = vm.pushTempRoot(.object(stPtr))
+            try vm.defineOwnProperty(vm.tempRoot(at: stIdx), atomId: atomName, value: vm.tempRoot(at: mark), attrs: .defaultData)
+            try vm.defineOwnProperty(vm.tempRoot(at: stIdx), atomId: atomClassDecs, value: vm.tempRoot(at: cdIdx), attrs: .defaultData)
+            try vm.defineOwnProperty(vm.tempRoot(at: stIdx), atomId: atomElemSpecs, value: vm.tempRoot(at: esIdx), attrs: .defaultData)
+            let metaPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
+            let tmpIdx = vm.pushTempRoot(.object(metaPtr))
+            try vm.defineOwnProperty(vm.tempRoot(at: stIdx), atomId: atomMetadata, value: vm.tempRoot(at: tmpIdx), attrs: .defaultData)
+            let fiArr = try vm.allocSVArray(capacity: 4)
+            vm.tempRoots[tmpIdx] = fiArr
+            try vm.defineOwnProperty(vm.tempRoot(at: stIdx), atomId: atomFieldInits, value: vm.tempRoot(at: tmpIdx), attrs: .defaultData)
+            let iiArr = try vm.allocSVArray(capacity: 2)
+            vm.tempRoots[tmpIdx] = iiArr
+            try vm.defineOwnProperty(vm.tempRoot(at: stIdx), atomId: atomInstInits, value: vm.tempRoot(at: tmpIdx), attrs: .defaultData)
+            let siArr = try vm.allocSVArray(capacity: 2)
+            vm.tempRoots[tmpIdx] = siArr
+            try vm.defineOwnProperty(vm.tempRoot(at: stIdx), atomId: atomStaticInits, value: vm.tempRoot(at: tmpIdx), attrs: .defaultData)
+            let ciArr = try vm.allocSVArray(capacity: 2)
+            vm.tempRoots[tmpIdx] = ciArr
+            try vm.defineOwnProperty(vm.tempRoot(at: stIdx), atomId: atomClassInits, value: vm.tempRoot(at: tmpIdx), attrs: .defaultData)
+            vm.popTempRoots(to: tmpIdx)
+            return vm.tempRoot(at: stIdx)
+        }, name: "__ch_dec_init", length: 3)
+        try defineBuiltin(.object(globalObject), name: "__ch_dec_init", value: initFn, attrs: .builtinMethod)
+
+        // __ch_dec_apply(stateObj, cls) -> applies element decorators and runs static addInitializer callbacks
+        // Each elemSpec is [kind, keyVal, isStatic, isPrivate, fieldIdx, decPairsArr]
+        let applyFn = try registerNativeFunction({ vm, _, args in
+            guard args.count >= 2 else { return .undefined }
+            let mark = vm.pushTempRoot(args[0])
+            let clsIdx = vm.pushTempRoot(args[1])
+            defer { vm.popTempRoots(to: mark) }
+
+            let elemSpecs = vm.getProperty(vm.tempRoot(at: mark), atomId: atomElemSpecs)
+            let esIdx = vm.pushTempRoot(elemSpecs)
+            let metaVal = vm.getProperty(vm.tempRoot(at: mark), atomId: atomMetadata)
+            let metaIdx = vm.pushTempRoot(metaVal)
+            let fieldInits = vm.getProperty(vm.tempRoot(at: mark), atomId: atomFieldInits)
+            let fiIdx = vm.pushTempRoot(fieldInits)
+            let instInits = vm.getProperty(vm.tempRoot(at: mark), atomId: atomInstInits)
+            let iiIdx = vm.pushTempRoot(instInits)
+            let staticInits = vm.getProperty(vm.tempRoot(at: mark), atomId: atomStaticInits)
+            let siIdx = vm.pushTempRoot(staticInits)
+
+            let clsProto = try vm.getPropertyThrowing(vm.tempRoot(at: clsIdx), atomId: atomPrototype)
+            let protoIdx = vm.pushTempRoot(clsProto)
+
+            let objGlobal = try vm.getPropertyThrowing(.object(vm.globalObject), atomId: vm.internAtom("Object"))
+            let objIdx = vm.pushTempRoot(objGlobal)
+            let getOwnDescFn = try vm.getPropertyThrowing(vm.tempRoot(at: objIdx), atomId: vm.internAtom("getOwnPropertyDescriptor"))
+            let godIdx = vm.pushTempRoot(getOwnDescFn)
+            let defPropFn = try vm.getPropertyThrowing(vm.tempRoot(at: objIdx), atomId: vm.internAtom("defineProperty"))
+            let dpIdx = vm.pushTempRoot(defPropFn)
+
+            let specCount = vm.getArrayLikeLength(vm.tempRoot(at: esIdx))
+            for i in 0..<specCount {
+                let spec = vm.getIndexedElement(vm.tempRoot(at: esIdx), index: i)
+                let spIdx = vm.pushTempRoot(spec)
+
+                let kindVal = vm.getIndexedElement(vm.tempRoot(at: spIdx), index: 0)
+                let kindStr = vm.readString(kindVal) ?? "method"
+                let keyVal = vm.getIndexedElement(vm.tempRoot(at: spIdx), index: 1)
+                let isStatic = vm.isTruthy(vm.getIndexedElement(vm.tempRoot(at: spIdx), index: 2))
+                let isPrivate = vm.isTruthy(vm.getIndexedElement(vm.tempRoot(at: spIdx), index: 3))
+                let fieldIdxVal = vm.getIndexedElement(vm.tempRoot(at: spIdx), index: 4)
+                let decsArr = vm.getIndexedElement(vm.tempRoot(at: spIdx), index: 5)
+
+                let keyIdx = vm.pushTempRoot(keyVal)
+                let decsIdx = vm.pushTempRoot(decsArr)
+                let targetIdx = isStatic ? clsIdx : protoIdx
+
+                // Prepare current decorated value (track accessor get/set separately so each decorator
+                // receives a fresh { get, set } target object without mutating objects captured by earlier wrappers)
+                var curVal: JSValue = .undefined
+                var curGet: JSValue = .undefined
+                var curSet: JSValue = .undefined
+                var origDesc: JSValue = .undefined
+                if !isPrivate && (kindStr == "method" || kindStr == "getter" || kindStr == "setter" || kindStr == "accessor") {
+                    origDesc = try vm.call(
+                        vm.tempRoot(at: godIdx),
+                        thisVal: vm.tempRoot(at: objIdx),
+                        args: [vm.tempRoot(at: targetIdx), vm.tempRoot(at: keyIdx)]
+                    )
+                    if origDesc.isObject {
+                        if kindStr == "method" {
+                            curVal = vm.getProperty(origDesc, atomId: atomValue)
+                        } else if kindStr == "getter" {
+                            curVal = vm.getProperty(origDesc, atomId: atomGet)
+                        } else if kindStr == "setter" {
+                            curVal = vm.getProperty(origDesc, atomId: atomSet)
+                        } else if kindStr == "accessor" {
+                            curGet = vm.getProperty(origDesc, atomId: atomGet)
+                            curSet = vm.getProperty(origDesc, atomId: atomSet)
+                        }
+                    }
+                }
+                let curValIdx = vm.pushTempRoot(curVal)
+                let curGetIdx = vm.pushTempRoot(curGet)
+                let curSetIdx = vm.pushTempRoot(curSet)
+                let origDescIdx = vm.pushTempRoot(origDesc)
+
+                let fieldInitFns = try vm.allocSVArray(capacity: 2)
+                let fInitIdx = vm.pushTempRoot(fieldInitFns)
+                let decCount = vm.getArrayLikeLength(vm.tempRoot(at: decsIdx))
+
+                for j in stride(from: decCount - 1, through: 0, by: -1) {
+                    let pair = vm.getIndexedElement(vm.tempRoot(at: decsIdx), index: j)
+                    let pairIdx = vm.pushTempRoot(pair)
+                    let thisArg = vm.getIndexedElement(vm.tempRoot(at: pairIdx), index: 0)
+                    let decFn = vm.getIndexedElement(vm.tempRoot(at: pairIdx), index: 1)
+                    let tIdx = vm.pushTempRoot(thisArg)
+                    let fIdx = vm.pushTempRoot(decFn)
+                    guard vm.isCallable(vm.tempRoot(at: fIdx)) else {
+                        throw VMError.jsException("TypeError: Decorator is not a function")
+                    }
+
+                    let ctxPtr = try vm.allocObjectCell(inlineCap: 8)
+                    let ctxIdx = vm.pushTempRoot(.object(ctxPtr))
+                    let kStr = try vm.allocString(kindStr)
+                    let ksIdx = vm.pushTempRoot(kStr)
+                    try vm.defineOwnProperty(vm.tempRoot(at: ctxIdx), atomId: atomKind, value: vm.tempRoot(at: ksIdx), attrs: .defaultData)
+                    vm.popTempRoots(to: ksIdx)
+                    try vm.defineOwnProperty(vm.tempRoot(at: ctxIdx), atomId: atomName, value: vm.tempRoot(at: keyIdx), attrs: .defaultData)
+                    try vm.defineOwnProperty(vm.tempRoot(at: ctxIdx), atomId: atomStatic, value: .bool(isStatic), attrs: .defaultData)
+                    try vm.defineOwnProperty(vm.tempRoot(at: ctxIdx), atomId: atomPrivate, value: .bool(isPrivate), attrs: .defaultData)
+                    let accPtr = try vm.allocObjectCell(inlineCap: 4)
+                    let accIdx = vm.pushTempRoot(.object(accPtr))
+                    if !isPrivate {
+                        let keyPin = vm.pinRoot(vm.tempRoot(at: keyIdx))
+                        let hasFn = try vm.registerNativeFunction({ vm, _, a in
+                            guard let obj = a.first, obj.isObject || obj.isClosure else { return .bool(false) }
+                            let oIdx = vm.pushTempRoot(obj)
+                            defer { vm.popTempRoots(to: oIdx) }
+                            let k = try vm.toPropertyKey(vm.getRoot(keyPin))
+                            return .bool(try vm.hasPropertyInThrowing(vm.tempRoot(at: oIdx), key: k))
+                        }, name: "has", length: 1)
+                        let hfIdx = vm.pushTempRoot(hasFn)
+                        try vm.defineOwnProperty(vm.tempRoot(at: accIdx), atomId: atomHas, value: vm.tempRoot(at: hfIdx), attrs: .defaultData)
+                        vm.popTempRoots(to: hfIdx)
+                        if kindStr != "setter" {
+                            let getFn = try vm.registerNativeFunction({ vm, _, a in
+                                let obj = a.first ?? .undefined
+                                let oIdx = vm.pushTempRoot(obj)
+                                defer { vm.popTempRoots(to: oIdx) }
+                                let k = try vm.toPropertyKey(vm.getRoot(keyPin))
+                                return try vm.getPropertyThrowing(vm.tempRoot(at: oIdx), atomId: vm.internAtom(k))
+                            }, name: "get", length: 1)
+                            let gfIdx = vm.pushTempRoot(getFn)
+                            try vm.defineOwnProperty(vm.tempRoot(at: accIdx), atomId: atomGet, value: vm.tempRoot(at: gfIdx), attrs: .defaultData)
+                            vm.popTempRoots(to: gfIdx)
+                        }
+                        if kindStr == "field" || kindStr == "setter" || kindStr == "accessor" {
+                            let setFn = try vm.registerNativeFunction({ vm, _, a in
+                                let obj = a.count > 0 ? a[0] : .undefined
+                                let v = a.count > 1 ? a[1] : .undefined
+                                let oIdx = vm.pushTempRoot(obj)
+                                let vIdx = vm.pushTempRoot(v)
+                                defer { vm.popTempRoots(to: oIdx) }
+                                let k = try vm.toPropertyKey(vm.getRoot(keyPin))
+                                try vm.setProperty(vm.tempRoot(at: oIdx), atomId: vm.internAtom(k), value: vm.tempRoot(at: vIdx), strict: true)
+                                return .undefined
+                            }, name: "set", length: 2)
+                            let sfIdx = vm.pushTempRoot(setFn)
+                            try vm.defineOwnProperty(vm.tempRoot(at: accIdx), atomId: atomSet, value: vm.tempRoot(at: sfIdx), attrs: .defaultData)
+                            vm.popTempRoots(to: sfIdx)
+                        }
+                    }
+                    try vm.defineOwnProperty(vm.tempRoot(at: ctxIdx), atomId: atomAccess, value: vm.tempRoot(at: accIdx), attrs: .defaultData)
+                    let addInit = try makeAddInitializer(vm, targetArr: vm.tempRoot(at: isStatic ? siIdx : iiIdx))
+                    let aiIdx = vm.pushTempRoot(addInit)
+                    try vm.defineOwnProperty(vm.tempRoot(at: ctxIdx), atomId: atomAddInit, value: vm.tempRoot(at: aiIdx), attrs: .defaultData)
+                    vm.popTempRoots(to: aiIdx)
+                    try vm.defineOwnProperty(vm.tempRoot(at: ctxIdx), atomId: atomMetadata, value: vm.tempRoot(at: metaIdx), attrs: .defaultData)
+
+                    let argValIdx: Int
+                    if kindStr == "accessor" && !isPrivate {
+                        let accTarget = try vm.allocObjectCell(inlineCap: 4)
+                        argValIdx = vm.pushTempRoot(.object(accTarget))
+                        try vm.defineOwnProperty(vm.tempRoot(at: argValIdx), atomId: atomGet, value: vm.tempRoot(at: curGetIdx), attrs: .defaultData)
+                        try vm.defineOwnProperty(vm.tempRoot(at: argValIdx), atomId: atomSet, value: vm.tempRoot(at: curSetIdx), attrs: .defaultData)
+                    } else {
+                        argValIdx = curValIdx
+                    }
+
+                    let ret = try vm.call(
+                        vm.tempRoot(at: fIdx),
+                        thisVal: vm.tempRoot(at: tIdx),
+                        args: [vm.tempRoot(at: argValIdx), vm.tempRoot(at: ctxIdx)]
+                    )
+                    if !ret.isUndefined {
+                        let rIdx = vm.pushTempRoot(ret)
+                        if kindStr == "field" {
+                            guard vm.isCallable(vm.tempRoot(at: rIdx)) else {
+                                throw VMError.jsException("TypeError: Field decorator must return undefined or a function")
+                            }
+                            try vm.arrayPush(arrayVal: vm.tempRoot(at: fInitIdx), element: vm.tempRoot(at: rIdx))
+                        } else if kindStr == "accessor" {
+                            guard vm.tempRoot(at: rIdx).isObject else {
+                                throw VMError.jsException("TypeError: Accessor decorator must return undefined or an object")
+                            }
+                            let newGet = try vm.getPropertyThrowing(vm.tempRoot(at: rIdx), atomId: atomGet)
+                            if !newGet.isUndefined {
+                                guard vm.isCallable(newGet) else {
+                                    throw VMError.jsException("TypeError: Accessor decorator 'get' must be a function")
+                                }
+                                vm.tempRoots[curGetIdx] = newGet
+                            }
+                            let newSet = try vm.getPropertyThrowing(vm.tempRoot(at: rIdx), atomId: atomSet)
+                            if !newSet.isUndefined {
+                                guard vm.isCallable(newSet) else {
+                                    throw VMError.jsException("TypeError: Accessor decorator 'set' must be a function")
+                                }
+                                vm.tempRoots[curSetIdx] = newSet
+                            }
+                            let newInit = try vm.getPropertyThrowing(vm.tempRoot(at: rIdx), atomId: atomInit)
+                            if !newInit.isUndefined {
+                                guard vm.isCallable(newInit) else {
+                                    throw VMError.jsException("TypeError: Accessor decorator 'init' must be a function")
+                                }
+                                let niIdx = vm.pushTempRoot(newInit)
+                                try vm.arrayPush(arrayVal: vm.tempRoot(at: fInitIdx), element: vm.tempRoot(at: niIdx))
+                                vm.popTempRoots(to: niIdx)
+                            }
+                        } else {
+                            guard vm.isCallable(vm.tempRoot(at: rIdx)) else {
+                                throw VMError.jsException("TypeError: Method/accessor decorator must return undefined or a function")
+                            }
+                            vm.tempRoots[curValIdx] = vm.tempRoot(at: rIdx)
+                        }
+                        vm.popTempRoots(to: rIdx)
+                    }
+                    vm.popTempRoots(to: pairIdx)
+                }
+
+                // Store field initializers if this element has a field slot
+                if let fNum = fieldIdxVal.asNumber {
+                    let fSlot = Int(fNum)
+                    while vm.getArrayLikeLength(vm.tempRoot(at: fiIdx)) <= fSlot {
+                        try vm.arrayPush(arrayVal: vm.tempRoot(at: fiIdx), element: .undefined)
+                    }
+                    try vm.setProperty(vm.tempRoot(at: fiIdx), atomId: vm.internAtom("\(fSlot)"), value: vm.tempRoot(at: fInitIdx))
+                }
+
+                // Install updated public method / getter / setter / accessor descriptor
+                if !isPrivate && vm.tempRoot(at: origDescIdx).isObject {
+                    let descPtr = try vm.allocObjectCell(inlineCap: 4)
+                    let dIdx = vm.pushTempRoot(.object(descPtr))
+                    if kindStr == "method" {
+                        try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: atomValue, value: vm.tempRoot(at: curValIdx), attrs: .defaultData)
+                        try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: atomWritable, value: .bool(true), attrs: .defaultData)
+                        try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: atomEnumerable, value: .bool(false), attrs: .defaultData)
+                        try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: atomConfigurable, value: .bool(true), attrs: .defaultData)
+                    } else if kindStr == "getter" {
+                        let existingSet = vm.getProperty(vm.tempRoot(at: origDescIdx), atomId: atomSet)
+                        let esValIdx = vm.pushTempRoot(existingSet)
+                        try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: atomGet, value: vm.tempRoot(at: curValIdx), attrs: .defaultData)
+                        try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: atomSet, value: vm.tempRoot(at: esValIdx), attrs: .defaultData)
+                        vm.popTempRoots(to: esValIdx)
+                        try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: atomEnumerable, value: .bool(false), attrs: .defaultData)
+                        try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: atomConfigurable, value: .bool(true), attrs: .defaultData)
+                    } else if kindStr == "setter" {
+                        let existingGet = vm.getProperty(vm.tempRoot(at: origDescIdx), atomId: atomGet)
+                        let egValIdx = vm.pushTempRoot(existingGet)
+                        try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: atomGet, value: vm.tempRoot(at: egValIdx), attrs: .defaultData)
+                        vm.popTempRoots(to: egValIdx)
+                        try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: atomSet, value: vm.tempRoot(at: curValIdx), attrs: .defaultData)
+                        try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: atomEnumerable, value: .bool(false), attrs: .defaultData)
+                        try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: atomConfigurable, value: .bool(true), attrs: .defaultData)
+                    } else if kindStr == "accessor" {
+                        try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: atomGet, value: vm.tempRoot(at: curGetIdx), attrs: .defaultData)
+                        try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: atomSet, value: vm.tempRoot(at: curSetIdx), attrs: .defaultData)
+                        try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: atomEnumerable, value: .bool(false), attrs: .defaultData)
+                        try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: atomConfigurable, value: .bool(true), attrs: .defaultData)
+                    }
+                    _ = try vm.call(
+                        vm.tempRoot(at: dpIdx),
+                        thisVal: vm.tempRoot(at: objIdx),
+                        args: [vm.tempRoot(at: targetIdx), vm.tempRoot(at: keyIdx), vm.tempRoot(at: dIdx)]
+                    )
+                    vm.popTempRoots(to: dIdx)
+                }
+
+                vm.popTempRoots(to: spIdx)
+            }
+
+            // Run static extra initializers (`addInitializer`)
+            let sCount = vm.getArrayLikeLength(vm.tempRoot(at: siIdx))
+            for i in 0..<sCount {
+                let fn = vm.getIndexedElement(vm.tempRoot(at: siIdx), index: i)
+                let fIdx = vm.pushTempRoot(fn)
+                _ = try vm.call(vm.tempRoot(at: fIdx), thisVal: vm.tempRoot(at: clsIdx), args: [])
+                vm.popTempRoots(to: fIdx)
+            }
+            return .undefined
+        }, name: "__ch_dec_apply", length: 2)
+        try defineBuiltin(.object(globalObject), name: "__ch_dec_apply", value: applyFn, attrs: .builtinMethod)
+
+        // __ch_dec_field(stateObj, fieldIdx, receiver, initialValue) -> transformedValue
+        let fieldFn = try registerNativeFunction({ vm, _, args in
+            guard args.count >= 4 else { return args.count > 3 ? args[3] : .undefined }
+            let mark = vm.pushTempRoot(args[0])
+            let recvIdx = vm.pushTempRoot(args[2])
+            let valIdx = vm.pushTempRoot(args[3])
+            defer { vm.popTempRoots(to: mark) }
+            let slot = Int(args[1].asNumber ?? 0)
+            let fieldInits = vm.getProperty(vm.tempRoot(at: mark), atomId: atomFieldInits)
+            let fiIdx = vm.pushTempRoot(fieldInits)
+            let fns = vm.getIndexedElement(vm.tempRoot(at: fiIdx), index: slot)
+            if !fns.isObject { return vm.tempRoot(at: valIdx) }
+            let fnsIdx = vm.pushTempRoot(fns)
+            let count = vm.getArrayLikeLength(vm.tempRoot(at: fnsIdx))
+            for i in 0..<count {
+                let fn = vm.getIndexedElement(vm.tempRoot(at: fnsIdx), index: i)
+                let fIdx = vm.pushTempRoot(fn)
+                let nextVal = try vm.call(vm.tempRoot(at: fIdx), thisVal: vm.tempRoot(at: recvIdx), args: [vm.tempRoot(at: valIdx)])
+                vm.tempRoots[valIdx] = nextVal
+                vm.popTempRoots(to: fIdx)
+            }
+            return vm.tempRoot(at: valIdx)
+        }, name: "__ch_dec_field", length: 4)
+        try defineBuiltin(.object(globalObject), name: "__ch_dec_field", value: fieldFn, attrs: .builtinMethod)
+
+        // __ch_dec_inst_inits(stateObj, receiver) -> runs instance addInitializer callbacks
+        let instInitsFn = try registerNativeFunction({ vm, _, args in
+            guard args.count >= 2 else { return .undefined }
+            let mark = vm.pushTempRoot(args[0])
+            let recvIdx = vm.pushTempRoot(args[1])
+            defer { vm.popTempRoots(to: mark) }
+            let arr = vm.getProperty(vm.tempRoot(at: mark), atomId: atomInstInits)
+            let aIdx = vm.pushTempRoot(arr)
+            let count = vm.getArrayLikeLength(vm.tempRoot(at: aIdx))
+            for i in 0..<count {
+                let fn = vm.getIndexedElement(vm.tempRoot(at: aIdx), index: i)
+                let fIdx = vm.pushTempRoot(fn)
+                _ = try vm.call(vm.tempRoot(at: fIdx), thisVal: vm.tempRoot(at: recvIdx), args: [])
+                vm.popTempRoots(to: fIdx)
+            }
+            return .undefined
+        }, name: "__ch_dec_inst_inits", length: 2)
+        try defineBuiltin(.object(globalObject), name: "__ch_dec_inst_inits", value: instInitsFn, attrs: .builtinMethod)
+
+        // __ch_dec_finish(stateObj, cls) -> runs class decorators + class addInitializer callbacks
+        let finishFn = try registerNativeFunction({ vm, _, args in
+            guard args.count >= 2 else { return args.count > 1 ? args[1] : .undefined }
+            let mark = vm.pushTempRoot(args[0])
+            let clsIdx = vm.pushTempRoot(args[1])
+            defer { vm.popTempRoots(to: mark) }
+            let nameVal = vm.getProperty(vm.tempRoot(at: mark), atomId: atomName)
+            let classDecs = vm.getProperty(vm.tempRoot(at: mark), atomId: atomClassDecs)
+            let metaVal = vm.getProperty(vm.tempRoot(at: mark), atomId: atomMetadata)
+            return try applyClassDecs(vm, className: nameVal, decsArr: classDecs, clsVal: vm.tempRoot(at: clsIdx), metaVal: metaVal)
+        }, name: "__ch_dec_finish", length: 2)
+        try defineBuiltin(.object(globalObject), name: "__ch_dec_finish", value: finishFn, attrs: .builtinMethod)
     }
 
     public func allocSVArray(capacity: Int = 4) throws -> JSValue {

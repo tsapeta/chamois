@@ -580,24 +580,42 @@ final class Test262ModuleLoader {
         case ambiguous
         case local(cacheKey: String, exportName: String)
         case namespace(cacheKey: String)
+        case source(cacheKey: String)
+    }
+
+    enum ModuleStatus {
+        case unlinked
+        case linked
+        case evaluating
+        case evaluatingAsync
+        case evaluated
     }
 
     final class ModuleState {
         let cacheKey: String
         let path: String
-        let moduleType: String // "js", "json", "text", "bytes"
+        let moduleType: String // "js", "json", "text", "bytes", "source"
         let source: String
         var compiled: CompiledESModule?
+        let ownHasTLA: Bool
         var liveGetters: [String: HostRoot] = [:]
         var nsRoot: HostRoot? = nil
         var deferredNsRoot: HostRoot? = nil
-        var linked: Bool = false
-        var evaluating: Bool = false
-        var evaluated: Bool = false
+        var moduleSourceRoot: HostRoot? = nil
+        var status: ModuleStatus = .unlinked
+        var linked: Bool {
+            get { status != .unlinked }
+            set { if newValue && status == .unlinked { status = .linked } }
+        }
         var dfsIndex: Int = -1
         var dfsAncestorIndex: Int = -1
         var onStack: Bool = false
         weak var cycleRoot: ModuleState? = nil
+        var asyncEvaluation: Bool = false
+        var asyncEvalOrder: Int = 0
+        var pendingAsyncDependencies: Int = 0
+        var asyncParentModules: [ModuleState] = []
+        var gatePromiseRoot: HostRoot? = nil
         var evalPromiseRoot: HostRoot? = nil
         var evalError: Error? = nil
         var evalErrorRoot: HostRoot? = nil
@@ -610,12 +628,14 @@ final class Test262ModuleLoader {
             self.moduleType = moduleType
             self.source = source
             self.compiled = compiled
+            self.ownHasTLA = compiled?.hasTopLevelAwait ?? false
         }
     }
 
     private var states: [String: ModuleState] = [:]
     private var dfsStack: [ModuleState] = []
     private var nextDfsIndex: Int = 0
+    private var nextAsyncEvalOrder: Int = 0
 
     private func rethrowRecordedError(vm: JSVM, _ st: ModuleState) throws -> Never {
         if let errRoot = st.evalErrorRoot {
@@ -628,6 +648,9 @@ final class Test262ModuleLoader {
     }
 
     func resolvePath(referrer: String, specifier: String) -> String {
+        if specifier == "<module source>" {
+            return "<module source>"
+        }
         if specifier.hasPrefix("/") {
             return URL(fileURLWithPath: specifier).standardizedFileURL.path
         }
@@ -658,6 +681,27 @@ final class Test262ModuleLoader {
     }
 
     private func parseGraph(vm: JSVM, path: String, moduleType: String) throws -> ModuleState {
+        if path == "<module source>" {
+            let cacheKey = "<module source>"
+            if let existing = states[cacheKey] {
+                return existing
+            }
+            let protoVal = try vm.getPropertyThrowing(vm.abstractModuleSourceCtor, atomId: vm.internAtom("prototype"))
+            let protoPin = vm.pinRoot(protoVal)
+            defer { vm.unpinRoot(protoPin) }
+            let sourcePtr = try vm.allocObjectCell(inlineCap: 2, proto: vm.getRoot(protoPin).asPtr ?? vm.objectProto)
+            let sourcePin = vm.pinRoot(.object(sourcePtr))
+            let nsPin = vm.pinRoot(try vm.buildModuleNamespace(exports: []))
+            let defNsPin = vm.pinRoot(try vm.buildModuleNamespace(exports: [], isDeferred: true))
+            let st = ModuleState(cacheKey: cacheKey, path: path, moduleType: "source", source: "", compiled: nil)
+            st.moduleSourceRoot = sourcePin
+            st.nsRoot = nsPin
+            st.deferredNsRoot = defNsPin
+            st.linked = true
+            st.status = .evaluated
+            states[cacheKey] = st
+            return st
+        }
         let canonicalPath = URL(fileURLWithPath: path).standardizedFileURL.path
         let cacheKey = moduleType == "js" ? canonicalPath : "\(moduleType):\(canonicalPath)"
         if let existing = states[cacheKey] {
@@ -666,7 +710,7 @@ final class Test262ModuleLoader {
         let path = canonicalPath
         if moduleType == "bytes" {
             guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
-                throw VMError.jsException("SyntaxError: Cannot find module '\(path)'")
+                throw VMError.jsException("Error: Cannot find module '\(path)'")
             }
             let ab = try vm.allocArrayBuffer(byteLength: data.count, isImmutable: true)
             let abPin = vm.pinRoot(ab)
@@ -704,7 +748,7 @@ final class Test262ModuleLoader {
                 st.nsRoot = namespaces.ns
                 st.deferredNsRoot = namespaces.deferred
                 st.linked = true
-                st.evaluated = true
+                st.status = .evaluated
                 states[cacheKey] = st
                 return st
             } else {
@@ -728,13 +772,13 @@ final class Test262ModuleLoader {
                 st.nsRoot = namespaces.ns
                 st.deferredNsRoot = namespaces.deferred
                 st.linked = true
-                st.evaluated = true
+                st.status = .evaluated
                 states[cacheKey] = st
                 return st
             }
         }
         guard let src = try? String(contentsOfFile: path, encoding: .utf8) else {
-            throw VMError.jsException("SyntaxError: Cannot find module '\(path)'")
+            throw VMError.jsException("Error: Cannot find module '\(path)'")
         }
         if moduleType == "json" || moduleType == "text" {
             let val: JSValue
@@ -750,7 +794,7 @@ final class Test262ModuleLoader {
             st.nsRoot = namespaces.ns
             st.deferredNsRoot = namespaces.deferred
             st.linked = true
-            st.evaluated = true
+            st.status = .evaluated
             states[cacheKey] = st
             return st
         }
@@ -773,10 +817,16 @@ final class Test262ModuleLoader {
 
     private func depState(for st: ModuleState, specifier: String, attributes: [String: String]) throws -> ModuleState {
         let depPath = resolvePath(referrer: st.path, specifier: specifier)
+        if depPath == "<module source>" {
+            guard let dep = states["<module source>"] else {
+                throw VMError.jsException("Error: Cannot find module '\(specifier)'")
+            }
+            return dep
+        }
         let depType = try moduleTypeFromAttributes(attributes)
         let key = depType == "js" ? depPath : "\(depType):\(depPath)"
         guard let dep = states[key] else {
-            throw VMError.jsException("SyntaxError: Cannot find module '\(specifier)'")
+            throw VMError.jsException("Error: Cannot find module '\(specifier)'")
         }
         return dep
     }
@@ -784,6 +834,9 @@ final class Test262ModuleLoader {
     private func resolveExport(_ st: ModuleState, exportName: String, resolveSet: inout Set<String>) throws -> ExportResolution {
         let visitKey = "\(st.cacheKey)\0\(exportName)"
         if !resolveSet.insert(visitKey).inserted {
+            return .notFound
+        }
+        if st.moduleType == "source" {
             return .notFound
         }
         if st.isAssetModule {
@@ -798,7 +851,9 @@ final class Test262ModuleLoader {
         for re in compiled.reexports {
             if let expName = re.exportedName, expName == exportName {
                 let dep = try depState(for: st, specifier: re.specifier, attributes: re.attributes)
-                if let impName = re.importedName {
+                if re.isSourcePhase {
+                    return .source(cacheKey: dep.cacheKey)
+                } else if let impName = re.importedName {
                     return try resolveExport(dep, exportName: impName, resolveSet: &resolveSet)
                 } else {
                     return .namespace(cacheKey: dep.cacheKey)
@@ -826,6 +881,7 @@ final class Test262ModuleLoader {
 
     private func collectExportedNames(_ st: ModuleState, visited: inout Set<String>) throws -> Set<String> {
         if !visited.insert(st.cacheKey).inserted { return [] }
+        if st.moduleType == "source" { return [] }
         if st.isAssetModule { return ["default"] }
         guard let compiled = st.compiled else { return [] }
         var names: Set<String> = []
@@ -855,12 +911,25 @@ final class Test262ModuleLoader {
         // Validate all named imports & named re-exports first
         for imp in compiled.imports {
             let dep = try depState(for: st, specifier: imp.specifier, attributes: imp.attributes)
+            if imp.phase == "source" {
+                if dep.moduleSourceRoot == nil {
+                    throw VMError.jsException("SyntaxError: Module '\(imp.specifier)' does not have a source phase representation")
+                }
+                continue
+            }
             for b in imp.bindings {
                 if let impName = b.importedName {
                     var rs: Set<String> = []
                     let res = try resolveExport(dep, exportName: impName, resolveSet: &rs)
-                    if res == .notFound || res == .ambiguous {
+                    switch res {
+                    case .notFound, .ambiguous:
                         throw VMError.jsException("SyntaxError: Module '\(imp.specifier)' does not provide an unambiguous export named '\(impName)'")
+                    case .source(let targetKey):
+                        if states[targetKey]?.moduleSourceRoot == nil {
+                            throw VMError.jsException("SyntaxError: Module '\(imp.specifier)' export '\(impName)' does not have a source phase representation")
+                        }
+                    case .local, .namespace:
+                        break
                     }
                 }
             }
@@ -914,6 +983,14 @@ final class Test262ModuleLoader {
                     return vm.getRoot(nsR)
                 }, name: "", length: 0)
                 exportGetters.append((name: name, getter: vm.pinRoot(g)))
+            case .source(let targetKey):
+                let g = try vm.registerNativeFunction({ [weak self] vm, _, _ in
+                    guard let target = self?.states[targetKey], let srcR = target.moduleSourceRoot else {
+                        throw VMError.jsException("ReferenceError: Module source is not available")
+                    }
+                    return vm.getRoot(srcR)
+                }, name: "", length: 0)
+                exportGetters.append((name: name, getter: vm.pinRoot(g)))
             }
         }
         // The first namespace is a root before the second one is built, and the second one reads
@@ -932,13 +1009,44 @@ final class Test262ModuleLoader {
         st.linked = true
     }
 
+    private func isModuleSCCEvaluated(_ st: ModuleState) -> Bool {
+        if let root = st.cycleRoot {
+            return root.status == .evaluated
+        }
+        return st.status == .evaluated
+    }
+
+    private func gatherAsyncTransitiveDeps(_ st: ModuleState, seen: inout Set<String>) throws -> [ModuleState] {
+        var result: [ModuleState] = []
+        if !seen.insert(st.cacheKey).inserted { return result }
+        if st.isAssetModule || st.moduleType == "source" { return result }
+        guard let compiled = st.compiled else { return result }
+        if st.status == .evaluating || isModuleSCCEvaluated(st) { return result }
+        if st.ownHasTLA {
+            result.append(st)
+            return result
+        }
+        var resultKeys: Set<String> = []
+        for req in compiled.requestedModules where req.phase != "source" {
+            let dep = try depState(for: st, specifier: req.specifier, attributes: req.attributes)
+            let additional = try gatherAsyncTransitiveDeps(dep, seen: &seen)
+            for m in additional {
+                if resultKeys.insert(m.cacheKey).inserted {
+                    result.append(m)
+                }
+            }
+        }
+        return result
+    }
+
     private func isReadyForSyncExecution(_ st: ModuleState, visited: inout Set<String>) -> Bool {
-        if st.evaluated { return true }
-        if st.evaluating { return false }
+        if st.isAssetModule || st.moduleType == "source" { return true }
         if !visited.insert(st.cacheKey).inserted { return true }
+        if isModuleSCCEvaluated(st) { return true }
+        if st.status == .evaluating || st.status == .evaluatingAsync { return false }
         guard let compiled = st.compiled else { return true }
-        if compiled.hasTopLevelAwait { return false }
-        for req in compiled.requestedModules where req.phase != "defer" {
+        if st.ownHasTLA { return false }
+        for req in compiled.requestedModules where req.phase != "source" {
             if let dep = try? depState(for: st, specifier: req.specifier, attributes: req.attributes) {
                 if !isReadyForSyncExecution(dep, visited: &visited) { return false }
             }
@@ -948,10 +1056,10 @@ final class Test262ModuleLoader {
 
     private func ensureSyncEvaluated(vm: JSVM, _ st: ModuleState) throws {
         let target = st.cycleRoot ?? st
-        if target.evalError != nil || target.evalErrorRoot != nil {
+        if target.status == .evaluated && (target.evalError != nil || target.evalErrorRoot != nil) {
             try rethrowRecordedError(vm: vm, target)
         }
-        if st.evaluated { return }
+        if isModuleSCCEvaluated(st) { return }
         var vis: Set<String> = []
         guard isReadyForSyncExecution(st, visited: &vis) else {
             throw VMError.jsException("TypeError: Deferred module is not ready for synchronous execution")
@@ -959,43 +1067,62 @@ final class Test262ModuleLoader {
         _ = try evaluateModule(vm: vm, st)
     }
 
-    private func evaluateAsyncOnlyDeps(vm: JSVM, _ st: ModuleState, visited: inout Set<String>, outPromises: inout [HostRoot]) throws {
-        if st.evaluated || st.evaluating || !visited.insert(st.cacheKey).inserted { return }
-        guard let compiled = st.compiled else { return }
-        if compiled.hasTopLevelAwait {
-            let r = try evaluateModule(vm: vm, st)
-            if r.isObject {
-                outPromises.append(vm.pinRoot(r))
-            }
-            return
-        }
-        for req in compiled.requestedModules {
-            let dep = try depState(for: st, specifier: req.specifier, attributes: req.attributes)
-            try evaluateAsyncOnlyDeps(vm: vm, dep, visited: &visited, outPromises: &outPromises)
-        }
-    }
-
-    private func hasAsyncSubgraph(_ st: ModuleState, visited: inout Set<String>) -> Bool {
+    private func hasPendingAsyncSubgraph(_ st: ModuleState, visited: inout Set<String>) -> Bool {
         if !visited.insert(st.cacheKey).inserted { return false }
+        if isModuleSCCEvaluated(st) { return false }
+        if st.status == .evaluatingAsync { return true }
         guard let compiled = st.compiled else { return false }
-        if compiled.hasTopLevelAwait { return true }
-        for req in compiled.requestedModules where req.phase != "defer" {
+        if st.ownHasTLA { return true }
+        for req in compiled.requestedModules where req.phase != "source" {
             if let dep = try? depState(for: st, specifier: req.specifier, attributes: req.attributes) {
-                if hasAsyncSubgraph(dep, visited: &visited) { return true }
+                if hasPendingAsyncSubgraph(dep, visited: &visited) { return true }
             }
         }
         return false
     }
 
+    private func asyncModuleExecutionFulfilled(vm: JSVM, _ st: ModuleState) throws {
+        if st.status == .evaluated { return }
+        st.status = .evaluated
+        if let pRoot = st.evalPromiseRoot {
+            try vm.settleIntrinsicPromise(vm.getRoot(pRoot), fulfilled: true, value: .undefined)
+        }
+        let parents = st.asyncParentModules.sorted { $0.asyncEvalOrder < $1.asyncEvalOrder }
+        st.asyncParentModules.removeAll()
+        for parent in parents {
+            if parent.status == .evaluated { continue }
+            parent.pendingAsyncDependencies -= 1
+            if parent.pendingAsyncDependencies == 0, let gateRoot = parent.gatePromiseRoot {
+                try vm.settleIntrinsicPromise(vm.getRoot(gateRoot), fulfilled: true, value: .undefined)
+            }
+        }
+    }
+
+    private func asyncModuleExecutionRejected(vm: JSVM, _ st: ModuleState, reason: JSValue) throws {
+        if st.status == .evaluated { return }
+        let rPin = vm.pinRoot(reason)
+        st.evalErrorRoot = rPin
+        st.status = .evaluated
+        if let pRoot = st.evalPromiseRoot {
+            try vm.settleIntrinsicPromise(vm.getRoot(pRoot), fulfilled: false, value: vm.getRoot(rPin))
+        }
+        let parents = st.asyncParentModules
+        st.asyncParentModules.removeAll()
+        for parent in parents {
+            if parent.status == .evaluated { continue }
+            try asyncModuleExecutionRejected(vm: vm, parent, reason: vm.getRoot(rPin))
+        }
+    }
+
     /// Evaluates `st` and returns either its completion Promise (for async / async-dependent modules)
     /// or `.undefined` (for synchronous completion).
     private func evaluateModule(vm: JSVM, _ st: ModuleState) throws -> JSValue {
-        if st.evaluated || st.evaluating {
+        if st.status == .evaluated || st.status == .evaluating || st.status == .evaluatingAsync {
             if st.onStack {
                 return .undefined
             }
             let target = st.cycleRoot ?? st
-            if target.evalError != nil || target.evalErrorRoot != nil {
+            if target.status == .evaluated && (target.evalError != nil || target.evalErrorRoot != nil) {
                 try rethrowRecordedError(vm: vm, target)
             }
             if let ep = target.evalPromiseRoot {
@@ -1003,7 +1130,7 @@ final class Test262ModuleLoader {
             }
             return .undefined
         }
-        st.evaluating = true
+        st.status = .evaluating
         st.dfsIndex = nextDfsIndex
         st.dfsAncestorIndex = nextDfsIndex
         nextDfsIndex += 1
@@ -1011,7 +1138,7 @@ final class Test262ModuleLoader {
         dfsStack.append(st)
 
         guard var compiled = st.compiled else {
-            st.evaluated = true
+            st.status = .evaluated
             st.onStack = false
             st.cycleRoot = st
             if let last = dfsStack.last, last === st { dfsStack.removeLast() }
@@ -1019,8 +1146,8 @@ final class Test262ModuleLoader {
             return .undefined
         }
         var asyncVis: Set<String> = []
-        let needsAsync = !compiled.hasTopLevelAwait && hasAsyncSubgraph(st, visited: &asyncVis)
-        if needsAsync {
+        let needsAsyncWrapper = !st.ownHasTLA && hasPendingAsyncSubgraph(st, visited: &asyncVis)
+        if needsAsyncWrapper && !compiled.hasTopLevelAwait {
             compiled = try JSCompiler.compileModule(st.source, moduleName: st.path, forceAsync: true, debugStatements: debugStatementsMode)
             st.compiled = compiled
         }
@@ -1031,7 +1158,17 @@ final class Test262ModuleLoader {
         defer { vm.unpinRoot(impArrPin) }
         for imp in compiled.imports {
             let dep = try depState(for: st, specifier: imp.specifier, attributes: imp.attributes)
-            let nsToPass = (imp.phase == "defer") ? (dep.deferredNsRoot ?? dep.nsRoot!) : dep.nsRoot!
+            let nsToPass: HostRoot
+            if imp.phase == "source" {
+                guard let srcRoot = dep.moduleSourceRoot else {
+                    throw VMError.jsException("SyntaxError: Module '\(imp.specifier)' does not have a source phase representation")
+                }
+                nsToPass = srcRoot
+            } else if imp.phase == "defer" {
+                nsToPass = dep.deferredNsRoot ?? dep.nsRoot!
+            } else {
+                nsToPass = dep.nsRoot!
+            }
             try vm.arrayPush(arrayVal: vm.getRoot(impArrPin), element: vm.getRoot(nsToPass))
         }
 
@@ -1050,58 +1187,59 @@ final class Test262ModuleLoader {
 
         let evalDepsFn = try vm.registerNativeFunction({ [weak self] vm, _, _ in
             guard let self else { return .undefined }
-            var depPromises: [HostRoot] = []
-            var seenDepPromiseKeys: Set<String> = []
-            defer {
-                for p in depPromises { vm.unpinRoot(p) }
-            }
+            // ES2025 InnerModuleEvaluation: build flattened evaluationList
+            var evaluationList: [ModuleState] = []
+            var seenEvalKeys: Set<String> = []
             for req in compiled.requestedModules {
+                if req.phase == "source" { continue }
                 let dep = try self.depState(for: st, specifier: req.specifier, attributes: req.attributes)
                 if req.phase == "defer" {
-                    var vis: Set<String> = []
-                    try self.evaluateAsyncOnlyDeps(vm: vm, dep, visited: &vis, outPromises: &depPromises)
+                    var seenGather: Set<String> = []
+                    let additional = try self.gatherAsyncTransitiveDeps(dep, seen: &seenGather)
+                    for m in additional {
+                        if seenEvalKeys.insert(m.cacheKey).inserted {
+                            evaluationList.append(m)
+                        }
+                    }
                 } else {
-                    if dep.evaluating && dep.onStack {
-                        st.dfsAncestorIndex = min(st.dfsAncestorIndex, dep.dfsAncestorIndex)
-                    } else if dep.evaluated || dep.evaluating {
-                        let target = dep.cycleRoot ?? dep
-                        if target.evalError != nil || target.evalErrorRoot != nil {
-                            try self.rethrowRecordedError(vm: vm, target)
-                        }
-                        if let ep = target.evalPromiseRoot, seenDepPromiseKeys.insert(target.cacheKey).inserted {
-                            depPromises.append(vm.pinRoot(vm.getRoot(ep)))
-                        }
-                    } else {
-                        _ = try self.evaluateModule(vm: vm, dep)
-                        if dep.onStack {
-                            st.dfsAncestorIndex = min(st.dfsAncestorIndex, dep.dfsAncestorIndex)
-                        }
-                        let target = dep.onStack ? dep : (dep.cycleRoot ?? dep)
-                        if let ep = target.evalPromiseRoot, seenDepPromiseKeys.insert(target.cacheKey).inserted {
-                            depPromises.append(vm.pinRoot(vm.getRoot(ep)))
+                    if seenEvalKeys.insert(dep.cacheKey).inserted {
+                        evaluationList.append(dep)
+                    }
+                }
+            }
+
+            var seenPendingRoots: Set<String> = []
+            for dep in evaluationList {
+                if dep.status == .linked {
+                    _ = try self.evaluateModule(vm: vm, dep)
+                }
+                if dep.status == .evaluating && dep.onStack {
+                    st.dfsAncestorIndex = min(st.dfsAncestorIndex, dep.dfsAncestorIndex)
+                } else if dep.status == .evaluatingAsync && dep.onStack {
+                    st.dfsAncestorIndex = min(st.dfsAncestorIndex, dep.dfsAncestorIndex)
+                    if seenPendingRoots.insert(dep.cacheKey).inserted {
+                        st.pendingAsyncDependencies += 1
+                        dep.asyncParentModules.append(st)
+                    }
+                } else {
+                    let target = dep.cycleRoot ?? dep
+                    if target.status == .evaluated && (target.evalError != nil || target.evalErrorRoot != nil) {
+                        try self.rethrowRecordedError(vm: vm, target)
+                    }
+                    if target.status == .evaluatingAsync {
+                        if seenPendingRoots.insert(target.cacheKey).inserted {
+                            st.pendingAsyncDependencies += 1
+                            target.asyncParentModules.append(st)
                         }
                     }
                 }
             }
-            if depPromises.isEmpty {
-                return .undefined
+            if st.pendingAsyncDependencies > 0 {
+                let gateP = try vm.createIntrinsicPromise()
+                st.gatePromiseRoot = vm.pinRoot(gateP)
+                return vm.getRoot(st.gatePromiseRoot!)
             }
-            if depPromises.count == 1 {
-                return vm.getRoot(depPromises[0])
-            }
-            let pArr = try vm.allocSVArray(capacity: depPromises.count)
-            let pArrPin = vm.pinRoot(pArr)
-            defer { vm.unpinRoot(pArrPin) }
-            for p in depPromises {
-                try vm.arrayPush(arrayVal: vm.getRoot(pArrPin), element: vm.getRoot(p))
-            }
-            let promiseCtor = try vm.getPropertyThrowing(.object(vm.globalObject), atomId: vm.internAtom("Promise"))
-            let pCtorPin = vm.pinRoot(promiseCtor)
-            defer { vm.unpinRoot(pCtorPin) }
-            let allFn = try vm.getPropertyThrowing(vm.getRoot(pCtorPin), atomId: vm.internAtom("all"))
-            let allPin = vm.pinRoot(allFn)
-            defer { vm.unpinRoot(allPin) }
-            return try vm.call(vm.getRoot(allPin), thisVal: vm.getRoot(pCtorPin), args: [vm.getRoot(pArrPin)])
+            return .undefined
         }, name: "__ch_mod_eval_deps", length: 0)
         let evalDepsPin = vm.pinRoot(evalDepsFn)
         defer { vm.unpinRoot(evalDepsPin) }
@@ -1114,19 +1252,48 @@ final class Test262ModuleLoader {
             ])
             let resPin = vm.pinRoot(evalResult)
             defer { vm.unpinRoot(resPin) }
-            st.evaluated = true
 
-            if compiled.hasTopLevelAwait {
-                let curRes = vm.getRoot(resPin)
-                if curRes.isObject {
-                    st.evalPromiseRoot = vm.pinRoot(curRes)
-                }
+            let isAsyncEval = st.ownHasTLA || st.pendingAsyncDependencies > 0
+            if isAsyncEval {
+                st.asyncEvaluation = true
+                st.asyncEvalOrder = nextAsyncEvalOrder
+                nextAsyncEvalOrder += 1
+                st.status = .evaluatingAsync
+                let capPromise = try vm.createIntrinsicPromise()
+                st.evalPromiseRoot = vm.pinRoot(capPromise)
+
+                let onFul = try vm.registerNativeFunction({ [weak self] vm, _, _ in
+                    guard let self else { return .undefined }
+                    try self.asyncModuleExecutionFulfilled(vm: vm, st)
+                    return .undefined
+                }, name: "", length: 1)
+                let fulPin = vm.pinRoot(onFul)
+                defer { vm.unpinRoot(fulPin) }
+                let onRej = try vm.registerNativeFunction({ [weak self] vm, _, args in
+                    guard let self else { return .undefined }
+                    let reason = args.first ?? .undefined
+                    try self.asyncModuleExecutionRejected(vm: vm, st, reason: reason)
+                    return .undefined
+                }, name: "", length: 1)
+                let rejPin = vm.pinRoot(onRej)
+                defer { vm.unpinRoot(rejPin) }
+                _ = try vm.performPromiseThen(
+                    vm.getRoot(resPin),
+                    onFulfilled: vm.getRoot(fulPin),
+                    onRejected: vm.getRoot(rejPin)
+                )
+            } else if let pState = vm.inspectPromiseState(vm.getRoot(resPin)), pState.state == 2 {
+                // Synchronous body compiled with `forceAsync` threw synchronously: propagate it.
+                throw vm.throwJSValue(pState.value)
             }
 
             if st.dfsAncestorIndex == st.dfsIndex {
                 while let top = dfsStack.popLast() {
                     top.onStack = false
                     top.cycleRoot = st
+                    if !top.asyncEvaluation {
+                        top.status = .evaluated
+                    }
                     if top === st { break }
                 }
                 if dfsStack.isEmpty { nextDfsIndex = 0 }
@@ -1140,11 +1307,11 @@ final class Test262ModuleLoader {
             let rawErrRoot: HostRoot? = vm.peekPendingExceptionValue().map { vm.pinRoot($0) }
             st.evalError = error
             st.evalErrorRoot = rawErrRoot
-            st.evaluated = true
+            st.status = .evaluated
             if st.onStack {
                 while let top = dfsStack.popLast() {
                     top.onStack = false
-                    top.evaluated = true
+                    top.status = .evaluated
                     top.cycleRoot = st
                     if top.evalError == nil { top.evalError = error }
                     if top.evalErrorRoot == nil, let r = rawErrRoot {
@@ -1176,53 +1343,51 @@ final class Test262ModuleLoader {
         }
         let st = try parseGraph(vm: vm, path: path, moduleType: moduleType)
         if phase == "source" {
+            if let srcR = st.moduleSourceRoot {
+                return vm.getRoot(srcR)
+            }
             throw VMError.jsException("SyntaxError: Source phase import is not available for JS source text modules")
         }
         var linkVis: Set<String> = []
         try linkGraph(vm: vm, st, visited: &linkVis)
         if phase == "defer" {
             var vis: Set<String> = []
-            var asyncDeps: [HostRoot] = []
-            try evaluateAsyncOnlyDeps(vm: vm, st, visited: &vis, outPromises: &asyncDeps)
+            let evaluationList = try gatherAsyncTransitiveDeps(st, seen: &vis)
             let defNsPin = st.deferredNsRoot ?? st.nsRoot!
+            if evaluationList.isEmpty {
+                return vm.getRoot(defNsPin)
+            }
+            var asyncDeps: [HostRoot] = []
+            defer {
+                for p in asyncDeps { vm.unpinRoot(p) }
+            }
+            for dep in evaluationList {
+                let r = try evaluateModule(vm: vm, dep)
+                if vm.inspectPromiseState(r) != nil {
+                    asyncDeps.append(vm.pinRoot(r))
+                }
+            }
             if asyncDeps.isEmpty {
                 return vm.getRoot(defNsPin)
             }
-            let pArr = try vm.allocSVArray(capacity: asyncDeps.count)
-            let pArrPin = vm.pinRoot(pArr)
-            defer {
-                vm.unpinRoot(pArrPin)
-                for p in asyncDeps { vm.unpinRoot(p) }
-            }
-            for p in asyncDeps {
-                try vm.arrayPush(arrayVal: vm.getRoot(pArrPin), element: vm.getRoot(p))
-            }
-            let promiseCtor = try vm.getPropertyThrowing(.object(vm.globalObject), atomId: vm.internAtom("Promise"))
-            let allFn = try vm.getPropertyThrowing(promiseCtor, atomId: vm.internAtom("all"))
-            let allP = try vm.call(allFn, thisVal: promiseCtor, args: [vm.getRoot(pArrPin)])
+            let allP = try vm.safePerformPromiseAll(asyncDeps)
             let allPin = vm.pinRoot(allP)
             defer { vm.unpinRoot(allPin) }
-            let thenFn = try vm.getPropertyThrowing(vm.getRoot(allPin), atomId: vm.internAtom("then"))
             let retDef = try vm.registerNativeFunction({ vm, _, _ in vm.getRoot(defNsPin) }, name: "", length: 0)
             let retPin = vm.pinRoot(retDef)
             defer { vm.unpinRoot(retPin) }
-            return try vm.call(thenFn, thisVal: vm.getRoot(allPin), args: [vm.getRoot(retPin)])
+            return try vm.performPromiseThen(vm.getRoot(allPin), onFulfilled: vm.getRoot(retPin))
         }
         let evalRes = try evaluateModule(vm: vm, st)
-        if evalRes.isObject {
+        if vm.inspectPromiseState(evalRes) != nil, let nsPin = st.nsRoot {
             let resPin = vm.pinRoot(evalRes)
             defer { vm.unpinRoot(resPin) }
-            let thenFn = try vm.getPropertyThrowing(vm.getRoot(resPin), atomId: vm.internAtom("then"))
-            let thenPin = vm.pinRoot(thenFn)
-            defer { vm.unpinRoot(thenPin) }
-            if vm.isCallable(vm.getRoot(thenPin)), let nsPin = st.nsRoot {
-                let retNsFn = try vm.registerNativeFunction({ vm, _, _ in
-                    vm.getRoot(nsPin)
-                }, name: "", length: 0)
-                let rPin = vm.pinRoot(retNsFn)
-                defer { vm.unpinRoot(rPin) }
-                return try vm.call(vm.getRoot(thenPin), thisVal: vm.getRoot(resPin), args: [vm.getRoot(rPin)])
-            }
+            let retNsFn = try vm.registerNativeFunction({ vm, _, _ in
+                vm.getRoot(nsPin)
+            }, name: "", length: 0)
+            let rPin = vm.pinRoot(retNsFn)
+            defer { vm.unpinRoot(rPin) }
+            return try vm.performPromiseThen(vm.getRoot(resPin), onFulfilled: vm.getRoot(rPin))
         }
         return vm.getRoot(st.nsRoot!)
     }
@@ -1344,24 +1509,17 @@ func runSingleTest(
         var topModuleRejection: String? = nil
         if isModuleTest {
             let modRes = try moduleLoader.loadAndEvaluate(vm: vm, path: path, options: .undefined, phase: "eval")
-            if modRes.isObject {
-                let thenFn = (try? vm.getPropertyThrowing(modRes, atomId: vm.internAtom("then"))) ?? .undefined
-                if vm.isCallable(thenFn) {
-                    let modPin = vm.pinRoot(modRes)
-                    let thenPin = vm.pinRoot(thenFn)
-                    defer {
-                        vm.unpinRoot(modPin)
-                        vm.unpinRoot(thenPin)
-                    }
-                    let onReject = try vm.registerNativeFunction({ vm, _, args in
-                        let reason = args.first ?? .undefined
-                        topModuleRejection = (try? vm.toJSString(reason)) ?? "Error"
-                        return .undefined
-                    }, name: "", length: 1)
-                    let rejPin = vm.pinRoot(onReject)
-                    defer { vm.unpinRoot(rejPin) }
-                    _ = try vm.call(vm.getRoot(thenPin), thisVal: vm.getRoot(modPin), args: [.undefined, vm.getRoot(rejPin)])
-                }
+            if vm.inspectPromiseState(modRes) != nil {
+                let modPin = vm.pinRoot(modRes)
+                defer { vm.unpinRoot(modPin) }
+                let onReject = try vm.registerNativeFunction({ vm, _, args in
+                    let reason = args.first ?? .undefined
+                    topModuleRejection = (try? vm.toJSString(reason)) ?? "Error"
+                    return .undefined
+                }, name: "", length: 1)
+                let rejPin = vm.pinRoot(onReject)
+                defer { vm.unpinRoot(rejPin) }
+                _ = try vm.performPromiseThen(vm.getRoot(modPin), onFulfilled: .undefined, onRejected: vm.getRoot(rejPin))
             }
         } else if let bc {
             let canonicalPath = URL(fileURLWithPath: path).standardizedFileURL.path

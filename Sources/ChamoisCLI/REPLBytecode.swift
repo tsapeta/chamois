@@ -137,7 +137,7 @@ enum REPLBytecodeDisassembler {
                     }
                 case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CONSTRUCT.rawValue):
                     operand = "r\(a), r\(b)(argc=\(cOp))"
-                case UInt32(CH_OP_CALL_THIS.rawValue):
+                case UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue):
                     operand = "r\(a), r\(b)(this=r\(b + 1), argc=\(cOp))"
                 case UInt32(CH_OP_GET_GLOBAL.rawValue):
                     if pc + 1 < code.count {
@@ -314,6 +314,7 @@ enum REPLBytecodeDisassembler {
         case UInt32(CH_OP_SWITCH_STR.rawValue): return "SWITCH_STR"
         case UInt32(CH_OP_NEW_OBJ_BUF.rawValue): return "NEW_OBJ_BUF"
         case UInt32(CH_OP_NEW_ARR_BUF.rawValue): return "NEW_ARR_BUF"
+        case UInt32(CH_OP_TAIL_CALL.rawValue): return "TAIL_CALL"
         default: return "OP_\(op)"
         }
     }

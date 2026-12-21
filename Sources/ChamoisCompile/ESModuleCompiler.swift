@@ -30,15 +30,37 @@ public struct ESModuleReexport: Sendable, Codable {
     public let specifier: String
     /// `nil` for `export * from "..."`.
     public let exportedName: String?
-    /// `nil` for `export * from "..."` or `export * as ns from "..."`.
+    /// `nil` for `export * from "..."`, `export * as ns from "..."`, or re-exported `import source` bindings.
     public let importedName: String?
     public let attributes: [String: String]
+    /// `true` when this indirect export came from `import source x from "..."; export { x };` (`[[ImportName]] = ~source~`).
+    public let isSourcePhase: Bool
 
-    public init(specifier: String, exportedName: String?, importedName: String?, attributes: [String: String]) {
+    public init(
+        specifier: String,
+        exportedName: String?,
+        importedName: String?,
+        attributes: [String: String],
+        isSourcePhase: Bool = false
+    ) {
         self.specifier = specifier
         self.exportedName = exportedName
         self.importedName = importedName
         self.attributes = attributes
+        self.isSourcePhase = isSourcePhase
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case specifier, exportedName, importedName, attributes, isSourcePhase
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.specifier = try c.decode(String.self, forKey: .specifier)
+        self.exportedName = try c.decodeIfPresent(String.self, forKey: .exportedName)
+        self.importedName = try c.decodeIfPresent(String.self, forKey: .importedName)
+        self.attributes = try c.decode([String: String].self, forKey: .attributes)
+        self.isSourcePhase = try c.decodeIfPresent(Bool.self, forKey: .isSourcePhase) ?? false
     }
 }
 
@@ -220,7 +242,8 @@ extension Parser {
             bindings.append(ESModuleImportBinding(localName: local, importedName: nil))
         } else if !isTypeOnlyImport, case .identifier("source") = current.kind, !current.escaped,
                   peek(1).kind != .comma,
-                  !(peek(1).kind == .identifier("from") && !peek(1).escaped) {
+                  (!(peek(1).kind == .identifier("from") && !peek(1).escaped) ||
+                   (peek(2).kind == .identifier("from") && !peek(2).escaped)) {
             phase = "source"
             advance() // source
             let local = try parseImportBindingIdent()
@@ -376,6 +399,60 @@ extension Parser {
                     imports.append(imp)
                     requestedModules.append(ESModuleRequest(specifier: imp.specifier, phase: imp.phase, attributes: imp.attributes))
                 }
+                continue
+            }
+
+            // Leading decorators on module-level class or `export [default] class`
+            if current.kind == .at {
+                let decs = try parseDecoratorList()
+                if case .identifier("export") = current.kind, !current.escaped {
+                    let expTok = advance()
+                    if match(.kwDefault) {
+                        if isTypeScript && isTSAbstractClassStart() { advance() }
+                        guard current.kind == .kwClass else {
+                            throw CompileError.parseError("Decorators before 'export default' are only valid on classes", current.line, current.col)
+                        }
+                        try registerExportName("default", line: expTok.line, col: expTok.col)
+                        let hasName: Bool = {
+                            if case .identifier = peek(1).kind { return true }
+                            return peek(1).kind == .kwUndefined
+                        }()
+                        if hasName {
+                            let clsStmt = try parseClassDecl(decorators: decs)
+                            stmts.append(clsStmt)
+                            var bound: [String] = []
+                            Self.collectDeclBoundNames(clsStmt, into: &bound)
+                            if let cname = bound.first {
+                                localExports.append(ESModuleLocalExport(exportedName: "default", localName: cname))
+                            }
+                        } else {
+                            let clsExpr = Self.inferName(try parseClassExpr(decorators: decs), name: "default")
+                            let defTmp = freshTemp("__ch_def")
+                            stmts.append(.varDecl(kind: .constKind, name: defTmp, initExpr: clsExpr))
+                            localExports.append(ESModuleLocalExport(exportedName: "default", localName: defTmp))
+                        }
+                    } else {
+                        if isTypeScript && isTSAbstractClassStart() { advance() }
+                        guard current.kind == .kwClass else {
+                            throw CompileError.parseError("Decorators before 'export' are only valid on classes", current.line, current.col)
+                        }
+                        let declStmt = try parseClassDecl(decorators: decs)
+                        stmts.append(declStmt)
+                        var bound: [String] = []
+                        Self.collectDeclBoundNames(declStmt, into: &bound)
+                        for n in bound {
+                            try registerExportName(n, line: expTok.line, col: expTok.col)
+                            localExports.append(ESModuleLocalExport(exportedName: n, localName: n))
+                        }
+                    }
+                    continue
+                }
+                if isTypeScript && isTSAbstractClassStart() { advance() }
+                guard current.kind == .kwClass else {
+                    throw CompileError.parseError("Decorators are only valid on classes and class elements", current.line, current.col)
+                }
+                if recordSourcePositions { stmts.append(sourcePosMarker) }
+                stmts.append(try parseClassDecl(decorators: decs))
                 continue
             }
 
@@ -563,19 +640,26 @@ extension Parser {
                             }
                             localExports.append(ESModuleLocalExport(exportedName: "default", localName: defTmp))
                         }
-                    } else if current.kind == .kwClass {
+                    } else if current.kind == .kwClass || current.kind == .at {
+                        let decs = current.kind == .at ? try parseDecoratorList() : []
+                        if isTypeScript && isTSAbstractClassStart() { advance() }
+                        guard current.kind == .kwClass else {
+                            throw CompileError.parseError("Decorators are only valid on classes", current.line, current.col)
+                        }
                         let hasName: Bool = {
                             if case .identifier = peek(1).kind { return true }
                             return peek(1).kind == .kwUndefined
                         }()
                         if hasName {
-                            let clsStmt = try parseClassDecl()
+                            let clsStmt = try parseClassDecl(decorators: decs)
                             stmts.append(clsStmt)
-                            if case .classDecl(let cname, _, _, _, _, _) = clsStmt {
+                            var bound: [String] = []
+                            Self.collectDeclBoundNames(clsStmt, into: &bound)
+                            if let cname = bound.first {
                                 localExports.append(ESModuleLocalExport(exportedName: "default", localName: cname))
                             }
                         } else {
-                            let clsExpr = Self.inferName(try parseClassExpr(), name: "default")
+                            let clsExpr = Self.inferName(try parseClassExpr(decorators: decs), name: "default")
                             let defTmp = freshTemp("__ch_def")
                             stmts.append(.varDecl(kind: .constKind, name: defTmp, initExpr: clsExpr))
                             localExports.append(ESModuleLocalExport(exportedName: "default", localName: defTmp))
@@ -617,6 +701,13 @@ extension Parser {
                         declStmt = try parseFuncDecl(isAsync: true)
                     case .kwClass:
                         declStmt = try parseClassDecl()
+                    case .at:
+                        let decs = try parseDecoratorList()
+                        if isTypeScript && isTSAbstractClassStart() { advance() }
+                        guard current.kind == .kwClass else {
+                            throw CompileError.parseError("Decorators after 'export' are only valid on classes", current.line, current.col)
+                        }
+                        declStmt = try parseClassDecl(decorators: decs)
                     default:
                         throw CompileError.parseError("Unexpected token after 'export': \(current.kind)", current.line, current.col)
                     }
@@ -736,7 +827,8 @@ extension Parser {
                     specifier: ib.specifier,
                     exportedName: ex.exportedName,
                     importedName: ib.importedName,
-                    attributes: ib.attributes
+                    attributes: ib.attributes,
+                    isSourcePhase: ib.phase == "source"
                 ))
             } else {
                 filteredLocalExports.append(ex)

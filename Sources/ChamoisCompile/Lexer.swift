@@ -25,7 +25,7 @@ public enum TokenKind: Equatable, Sendable {
 
     // Punctuation
     case lParen, rParen, lBrace, rBrace, lBracket, rBracket
-    case comma, dot, ellipsis, semicolon, colon, question, questionDot, arrow
+    case comma, dot, ellipsis, semicolon, colon, question, questionDot, arrow, at
 
     // Operators
     case plus, minus, star, starStar, slash, percent
@@ -98,6 +98,7 @@ public enum TokenKind: Equatable, Sendable {
         case .question: return 61
         case .questionDot: return 62
         case .arrow: return 63
+        case .at: return 64
         case .plus: return 70
         case .minus: return 71
         case .star: return 72
@@ -1126,6 +1127,8 @@ public struct Lexer {
             case 94: // '^'
                 if peek() == 61 { advance(); tokens.append(Token(kind: .bitXorAssign, line: startLine, col: startCol)) }
                 else { tokens.append(Token(kind: .bitXor, line: startLine, col: startCol)) }
+            case 64: // '@'
+                tokens.append(Token(kind: .at, line: startLine, col: startCol))
             default:
                 throw CompileError.lexError("Unexpected character '\(UnicodeScalar(ch))'", startLine, startCol)
             }
@@ -2141,6 +2144,8 @@ public struct Lexer {
         case 94:
             if peek() == 61 { advance(); return (Token(kind: .bitXorAssign, line: startLine, col: startCol), startPos) }
             return (Token(kind: .bitXor, line: startLine, col: startCol), startPos)
+        case 64: // '@'
+            return (Token(kind: .at, line: startLine, col: startCol), startPos)
         default:
             throw CompileError.lexError("Unexpected character '\(UnicodeScalar(ch))'", startLine, startCol)
         }

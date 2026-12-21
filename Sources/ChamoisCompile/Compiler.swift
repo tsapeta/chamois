@@ -2325,14 +2325,9 @@ public final class JSCompiler {
 
         // Hoist function declarations at this level
         try declareHoistedFunctions(in: body, isStrict: isStrict, isTopLevel: isTopLevel, fb: fb)
-        // Emit hoisted function declarations before executable statements
-        for stmt in body {
-            if case .funcDecl = stmt {
-                try emitStmt(stmt, fb: fb)
-            }
-        }
 
-        // Bind named function expression identifier inside its own body (if not shadowed)
+        // Bind named function expression identifier inside its own body (if not shadowed by params/vars/hoisted funcs/lex)
+        // Must happen BEFORE emitting hoisted function declarations so inner hoisted functions can capture it.
         if let selfName = selfBindingName, !isTopLevel, evalContext == nil, fb.lookupLocal(selfName) == nil {
             var shadowedLexically = false
             for stmt in body {
@@ -2355,6 +2350,13 @@ public final class JSCompiler {
                     fb.emit(Insn.abc(CH_OP_LOAD_THIS, a: r, b: 2))
                 }
                 fb.addLocal(.init(name: selfName, reg: r, isBoxed: boxed, isConst: true, declKind: .constKind, depth: 0, isSelfFnName: true))
+            }
+        }
+
+        // Emit hoisted function declarations before executable statements
+        for stmt in body {
+            if case .funcDecl = stmt {
+                try emitStmt(stmt, fb: fb)
             }
         }
 
@@ -3085,6 +3087,11 @@ public final class JSCompiler {
 
         case .returnStmt(let expr):
             if fb.tryStack.isEmpty && fb.derivedThisReg == nil, let expr {
+                if fb.isStrict && !fb.isTopLevel && !fb.isDirectEval && Self.hasTailCallCandidate(expr) {
+                    try emitTailReturn(expr, fb: fb, savedReg: savedReg)
+                    fb.nextReg = savedReg
+                    break
+                }
                 let r = try emitExprRead(expr, fb: fb, allowDirectLocal: true)
                 fb.emit(Insn.abc(CH_OP_RET, a: r))
                 fb.nextReg = savedReg
@@ -4478,7 +4485,7 @@ public final class JSCompiler {
         case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CALL_METHOD.rawValue),
              UInt32(CH_OP_CONSTRUCT.rawValue):
             return reg >= b && reg <= b &+ c
-        case UInt32(CH_OP_CALL_THIS.rawValue):
+        case UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue):
             return reg >= b && reg <= b &+ c &+ 1
         case UInt32(CH_OP_SWITCH_INT.rawValue), UInt32(CH_OP_SWITCH_STR.rawValue):
             return reg == a
@@ -4510,7 +4517,7 @@ public final class JSCompiler {
              UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_NEW_CELL.rawValue),
              UInt32(CH_OP_LOAD_CELL.rawValue), UInt32(CH_OP_GET_GLOBAL.rawValue),
              UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CALL_METHOD.rawValue),
-             UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_CONSTRUCT.rawValue),
+             UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue), UInt32(CH_OP_CONSTRUCT.rawValue),
              UInt32(CH_OP_TYPEOF.rawValue), UInt32(CH_OP_INSTANCEOF.rawValue),
              UInt32(CH_OP_LOAD_THIS.rawValue), UInt32(CH_OP_LOAD_ARGUMENTS.rawValue):
             return true
@@ -4818,7 +4825,7 @@ public final class JSCompiler {
                  UInt32(CH_OP_CONSTRUCT.rawValue):
                 let hi = max(a, b + c) + 1
                 if hi > maxUsed { maxUsed = hi }
-            case UInt32(CH_OP_CALL_THIS.rawValue):
+            case UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue):
                 let hi = max(a, b + 1 + c) + 1
                 if hi > maxUsed { maxUsed = hi }
             default:
@@ -6139,7 +6146,8 @@ public final class JSCompiler {
         ops: [OptionalOp],
         curReg: UInt8,
         recvReg: UInt8,
-        fb: FuncBuilder
+        fb: FuncBuilder,
+        isTailCall: Bool = false
     ) throws {
         let chainScratch = fb.nextReg
         let nullReg = try fb.allocReg()
@@ -6219,7 +6227,8 @@ public final class JSCompiler {
         }
 
         var shortJumps: [Int] = []
-        for op in ops {
+        for (opIdx, op) in ops.enumerated() {
+            let isLastTail = isTailCall && (opIdx == ops.count - 1)
             let isOpt: Bool
             switch op {
             case .member(_, let o), .privateMember(_, let o), .index(_, let o), .call(_, let o): isOpt = o
@@ -6266,7 +6275,12 @@ public final class JSCompiler {
                         try emitExpr(arg, into: callBase &+ UInt8(2 + i), fb: fb)
                         fb.nextReg = callEnd
                     }
-                    fb.emit(Insn.abc(CH_OP_CALL_THIS, a: curReg, b: callBase, c: UInt8(args.count)))
+                    if isLastTail {
+                        fb.emit(Insn.abc(CH_OP_TAIL_CALL, a: callBase, b: callBase, c: UInt8(args.count)))
+                        fb.emit(Insn.abc(CH_OP_RET, a: callBase))
+                    } else {
+                        fb.emit(Insn.abc(CH_OP_CALL_THIS, a: curReg, b: callBase, c: UInt8(args.count)))
+                    }
                 } else {
                     let argsReg = try fb.allocReg()
                     try emitExpr(.array(args), into: argsReg, fb: fb)
@@ -6276,17 +6290,31 @@ public final class JSCompiler {
                     fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 2, b: recvReg))
                     fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 3, b: argsReg))
                     fb.emit(Insn.abc(CH_OP_CALL, a: curReg, b: callBase, c: 3))
+                    if isLastTail {
+                        fb.emit(Insn.abc(CH_OP_RET, a: curReg))
+                    }
                 }
-                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: recvReg, b: 0))
+                if !isLastTail {
+                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: recvReg, b: 0))
+                }
                 fb.nextReg = stepScratch
             }
         }
-        let jmpDone = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
-        let undefTarget = fb.code.count
-        for j in shortJumps { fb.patchJump(at: j, target: undefTarget) }
-        fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: curReg, b: 0))
-        fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: recvReg, b: 0))
-        fb.patchJump(at: jmpDone, target: fb.code.count)
+        if isTailCall {
+            if !shortJumps.isEmpty {
+                let undefTarget = fb.code.count
+                for j in shortJumps { fb.patchJump(at: j, target: undefTarget) }
+                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: curReg, b: 0))
+                fb.emit(Insn.abc(CH_OP_RET, a: curReg))
+            }
+        } else {
+            let jmpDone = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
+            let undefTarget = fb.code.count
+            for j in shortJumps { fb.patchJump(at: j, target: undefTarget) }
+            fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: curReg, b: 0))
+            fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: recvReg, b: 0))
+            fb.patchJump(at: jmpDone, target: fb.code.count)
+        }
         fb.nextReg = chainScratch
     }
 
@@ -6301,9 +6329,236 @@ public final class JSCompiler {
         fb.nextReg = savedReg
     }
 
+    /// ES6 14.6.1 Static Semantics: HasCallInTailPosition (fast pre-check).
+    private static func hasTailCallCandidate(_ expr: Expr) -> Bool {
+        switch expr {
+        case .call(let callee, _):
+            if case .identifier(let n) = callee, n.hasPrefix("__ch_") { return false }
+            return true
+        case .optionalChain(_, let ops):
+            if case .call = ops.last { return true }
+            return false
+        case .sequence(let list):
+            return list.last.map { hasTailCallCandidate($0) } ?? false
+        case .ternary(_, let t, let f):
+            return hasTailCallCandidate(t) || hasTailCallCandidate(f)
+        case .binary(let op, _, let rhs) where op == .logicalAnd || op == .logicalOr || op == .nullish:
+            return hasTailCallCandidate(rhs)
+        default:
+            return false
+        }
+    }
+
+    /// Emits a strict-mode `return expr` with ES6 Proper Tail Call optimization (`CH_OP_TAIL_CALL` + `CH_OP_RET`).
+    private func emitTailReturn(_ expr: Expr, fb: FuncBuilder, savedReg: UInt8) throws {
+        switch expr {
+        case .sequence(let exprs) where !exprs.isEmpty:
+            for i in 0..<(exprs.count - 1) {
+                try emitStmt(.expr(exprs[i]), fb: fb)
+            }
+            fb.nextReg = savedReg
+            try emitTailReturn(exprs[exprs.count - 1], fb: fb, savedReg: savedReg)
+
+        case .ternary(let cond, let thenExpr, let elseExpr):
+            let cr = try emitExprRead(cond, fb: fb, allowDirectLocal: true)
+            let jElse = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: cr, sbx: 0))
+            fb.nextReg = savedReg
+            try emitTailReturn(thenExpr, fb: fb, savedReg: savedReg)
+            fb.patchJump(at: jElse, target: fb.code.count)
+            fb.nextReg = savedReg
+            try emitTailReturn(elseExpr, fb: fb, savedReg: savedReg)
+
+        case .binary(.logicalAnd, let lhs, let rhs):
+            let lr = try fb.allocReg()
+            try emitExpr(lhs, into: lr, fb: fb)
+            let jRetLhs = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: lr, sbx: 0))
+            fb.nextReg = savedReg
+            try emitTailReturn(rhs, fb: fb, savedReg: savedReg)
+            fb.patchJump(at: jRetLhs, target: fb.code.count)
+            fb.emit(Insn.abc(CH_OP_RET, a: lr))
+
+        case .binary(.logicalOr, let lhs, let rhs):
+            let lr = try fb.allocReg()
+            try emitExpr(lhs, into: lr, fb: fb)
+            let jRetLhs = fb.emit(Insn.asbx(CH_OP_JMP_TRUE, a: lr, sbx: 0))
+            fb.nextReg = savedReg
+            try emitTailReturn(rhs, fb: fb, savedReg: savedReg)
+            fb.patchJump(at: jRetLhs, target: fb.code.count)
+            fb.emit(Insn.abc(CH_OP_RET, a: lr))
+
+        case .binary(.nullish, let lhs, let rhs):
+            let lr = try fb.allocReg()
+            try emitExpr(lhs, into: lr, fb: fb)
+            let tmp = try fb.allocReg()
+            let cmp = try fb.allocReg()
+            fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: tmp, b: 0)) // undefined
+            fb.emit(Insn.abc(CH_OP_STRICT_EQ, a: cmp, b: lr, c: tmp))
+            let jNullish1 = fb.emit(Insn.asbx(CH_OP_JMP_TRUE, a: cmp, sbx: 0))
+            fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: tmp, b: 1)) // null
+            fb.emit(Insn.abc(CH_OP_STRICT_EQ, a: cmp, b: lr, c: tmp))
+            let jRetLhs = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: cmp, sbx: 0))
+            fb.patchJump(at: jNullish1, target: fb.code.count)
+            fb.nextReg = savedReg
+            try emitTailReturn(rhs, fb: fb, savedReg: savedReg)
+            fb.patchJump(at: jRetLhs, target: fb.code.count)
+            fb.emit(Insn.abc(CH_OP_RET, a: lr))
+
+        case .call(let callee, let args):
+            try emitTailCallExpr(callee: callee, args: args, fb: fb, savedReg: savedReg)
+
+        case .optionalChain(let optBase, let optOps) where !optOps.isEmpty:
+            if case .call = optOps.last! {
+                let curReg = try fb.allocReg()
+                let recvReg = try fb.allocReg()
+                try emitOptionalChainWithReceiver(base: optBase, ops: optOps, curReg: curReg, recvReg: recvReg, fb: fb, isTailCall: true)
+                return
+            }
+            let r = try emitExprRead(expr, fb: fb, allowDirectLocal: true)
+            fb.emit(Insn.abc(CH_OP_RET, a: r))
+
+        default:
+            let r = try emitExprRead(expr, fb: fb, allowDirectLocal: true)
+            fb.emit(Insn.abc(CH_OP_RET, a: r))
+        }
+    }
+
+    private func emitTailCallExpr(callee: Expr, args: [Expr], fb: FuncBuilder, savedReg: UInt8) throws {
+        let hasSpread = args.contains { if case .spread = $0 { return true }; return false }
+        if hasSpread || args.count > 200 {
+            let r = try fb.allocReg()
+            try emitCallExpr(callee: callee, args: args, into: r, fb: fb, savedReg: fb.nextReg)
+            fb.emit(Insn.abc(CH_OP_RET, a: r))
+            return
+        }
+        if case .identifier(let n) = callee, n.hasPrefix("__ch_") {
+            let r = try fb.allocReg()
+            try emitCallExpr(callee: callee, args: args, into: r, fb: fb, savedReg: fb.nextReg)
+            fb.emit(Insn.abc(CH_OP_RET, a: r))
+            return
+        }
+        if case .identifier("eval") = callee {
+            let r = try fb.allocReg()
+            try emitDirectEvalCall(args: args, hasSpread: false, into: r, fb: fb, savedReg: savedReg, isTailCall: true)
+            fb.emit(Insn.abc(CH_OP_RET, a: r))
+            return
+        }
+        if case .privateMember(let receiver, let pName) = callee {
+            let mKeyExpr = try resolvePrivateKey(pName)
+            let base = try fb.allocContiguous(2 + args.count)
+            let end = base &+ UInt8(2 + args.count)
+            fb.nextReg = end
+            try emitExpr(receiver, into: base &+ 1, fb: fb)
+            fb.nextReg = end
+            let getBase = try fb.allocContiguous(3)
+            try emitExpr(.identifier("__ch_priv_get"), into: getBase, fb: fb)
+            fb.emit(Insn.abc(CH_OP_MOVE, a: getBase &+ 1, b: base &+ 1))
+            try emitExpr(mKeyExpr, into: getBase &+ 2, fb: fb)
+            fb.emit(Insn.abc(CH_OP_CALL, a: base, b: getBase, c: 2))
+            fb.nextReg = end
+            for (i, arg) in args.enumerated() {
+                try emitExpr(arg, into: base &+ UInt8(2 + i), fb: fb)
+                fb.nextReg = end
+            }
+            fb.emit(Insn.abc(CH_OP_TAIL_CALL, a: base, b: base, c: UInt8(args.count)))
+            fb.emit(Insn.abc(CH_OP_RET, a: base))
+            return
+        }
+        if case .superMember(let prop) = callee {
+            try emitSuperMethodCall(key: .string(prop), args: args, into: savedReg, fb: fb, isTailCall: true)
+            return
+        }
+        if case .superIndex(let idx) = callee {
+            try emitSuperMethodCall(key: idx, args: args, into: savedReg, fb: fb, isTailCall: true)
+            return
+        }
+        if case .member(let receiver, let method) = callee {
+            let base = try fb.allocContiguous(2 + args.count)
+            let end = base &+ UInt8(2 + args.count)
+            fb.nextReg = end
+            try emitExpr(receiver, into: base &+ 1, fb: fb)
+            let atom = internAtom(method)
+            let ic = fb.allocIC()
+            fb.emit(Insn.abc(CH_OP_GET_PROP, a: base, b: base &+ 1))
+            fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
+            fb.nextReg = end
+            for (i, arg) in args.enumerated() {
+                try emitExpr(arg, into: base &+ UInt8(2 + i), fb: fb)
+                fb.nextReg = end
+            }
+            fb.emit(Insn.abc(CH_OP_TAIL_CALL, a: base, b: base, c: UInt8(args.count)))
+            fb.emit(Insn.abc(CH_OP_RET, a: base))
+            return
+        }
+        if case .index(let receiver, let idx) = callee {
+            let base = try fb.allocContiguous(2 + args.count)
+            let end = base &+ UInt8(2 + args.count)
+            fb.nextReg = end
+            try emitExpr(receiver, into: base &+ 1, fb: fb)
+            let keyReg = try fb.allocReg()
+            try emitExpr(idx, into: keyReg, fb: fb)
+            fb.emit(Insn.abc(CH_OP_GET_ELEM, a: base, b: base &+ 1, c: keyReg))
+            fb.nextReg = end
+            for (i, arg) in args.enumerated() {
+                try emitExpr(arg, into: base &+ UInt8(2 + i), fb: fb)
+                fb.nextReg = end
+            }
+            fb.emit(Insn.abc(CH_OP_TAIL_CALL, a: base, b: base, c: UInt8(args.count)))
+            fb.emit(Insn.abc(CH_OP_RET, a: base))
+            return
+        }
+        if case .optionalChain(let optBase, let optOps) = callee {
+            let base = try fb.allocContiguous(2 + args.count)
+            let end = base &+ UInt8(2 + args.count)
+            fb.nextReg = end
+            try emitOptionalChainWithReceiver(base: optBase, ops: optOps, curReg: base, recvReg: base &+ 1, fb: fb)
+            fb.nextReg = end
+            for (i, arg) in args.enumerated() {
+                try emitExpr(arg, into: base &+ UInt8(2 + i), fb: fb)
+                fb.nextReg = end
+            }
+            fb.emit(Insn.abc(CH_OP_TAIL_CALL, a: base, b: base, c: UInt8(args.count)))
+            fb.emit(Insn.abc(CH_OP_RET, a: base))
+            return
+        }
+        if case .identifier(let name) = callee, let minDepth = fb.withMinDepth(for: name) {
+            let base = try fb.allocContiguous(2 + args.count)
+            let end = base &+ UInt8(2 + args.count)
+            fb.nextReg = end
+            try emitWithFind(name: name, minDepth: minDepth, into: base &+ 1, fb: fb)
+            let jFallback = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: base &+ 1, sbx: 0))
+            try emitWithGet(objReg: base &+ 1, name: name, into: base, fb: fb)
+            let jAfterFn = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
+            fb.patchJump(at: jFallback, target: fb.code.count)
+            try emitPlainIdentifierLoad(name, into: base, fb: fb, savedReg: fb.nextReg)
+            fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 1, b: 0))
+            fb.patchJump(at: jAfterFn, target: fb.code.count)
+            fb.nextReg = end
+            for (i, arg) in args.enumerated() {
+                try emitExpr(arg, into: base &+ UInt8(2 + i), fb: fb)
+                fb.nextReg = end
+            }
+            fb.emit(Insn.abc(CH_OP_TAIL_CALL, a: base, b: base, c: UInt8(args.count)))
+            fb.emit(Insn.abc(CH_OP_RET, a: base))
+            return
+        }
+        // Standard direct / computed-callee tail call (`f(args)` or `getF()(args)`)
+        let base = try fb.allocContiguous(2 + args.count)
+        let end = base &+ UInt8(2 + args.count)
+        fb.nextReg = end
+        try emitExpr(callee, into: base, fb: fb)
+        fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 1, b: 0)) // undefined
+        fb.nextReg = end
+        for (i, arg) in args.enumerated() {
+            try emitExpr(arg, into: base &+ UInt8(2 + i), fb: fb)
+            fb.nextReg = end
+        }
+        fb.emit(Insn.abc(CH_OP_TAIL_CALL, a: base, b: base, c: UInt8(args.count)))
+        fb.emit(Insn.abc(CH_OP_RET, a: base))
+    }
+
     /// `super.key(args)` or `super[key](args)` without spread: the method from __ch_super_get, called
-    /// by CALL_THIS with the current `this`, with no argument array and no Function.prototype.apply.
-    private func emitSuperMethodCall(key: Expr, args: [Expr], into dst: UInt8, fb: FuncBuilder) throws {
+    /// by CALL_THIS (or TAIL_CALL) with the current `this`, with no argument array and no Function.prototype.apply.
+    private func emitSuperMethodCall(key: Expr, args: [Expr], into dst: UInt8, fb: FuncBuilder, isTailCall: Bool = false) throws {
         guard let homeObj = fb.homeObjectExpr else {
             throw CompileError.codegenError("'super' method call used outside class/method")
         }
@@ -6324,7 +6579,12 @@ public final class JSCompiler {
             try emitExpr(arg, into: base &+ UInt8(2 + i), fb: fb)
             fb.nextReg = end
         }
-        fb.emit(Insn.abc(CH_OP_CALL_THIS, a: dst, b: base, c: UInt8(args.count)))
+        if isTailCall {
+            fb.emit(Insn.abc(CH_OP_TAIL_CALL, a: base, b: base, c: UInt8(args.count)))
+            fb.emit(Insn.abc(CH_OP_RET, a: base))
+        } else {
+            fb.emit(Insn.abc(CH_OP_CALL_THIS, a: dst, b: base, c: UInt8(args.count)))
+        }
     }
 
     @inline(never)
@@ -6603,7 +6863,7 @@ public final class JSCompiler {
     }
 
     @inline(never)
-    private func emitDirectEvalCall(args: [Expr], hasSpread: Bool, into dst: UInt8, fb: FuncBuilder, savedReg: UInt8) throws {
+    private func emitDirectEvalCall(args: [Expr], hasSpread: Bool, into dst: UInt8, fb: FuncBuilder, savedReg: UInt8, isTailCall: Bool = false) throws {
         let base = try fb.allocContiguous(hasSpread ? 5 : (args.count + 4))
         try emitExpr(.identifier(hasSpread ? "__ch_direct_eval_spread" : "__ch_direct_eval"), into: base, fb: fb)
 
@@ -6631,6 +6891,28 @@ public final class JSCompiler {
             for (i, a) in args.enumerated() {
                 try emitExpr(a, into: base &+ UInt8(i + 4), fb: fb)
             }
+        }
+
+        // 2b. ES6 12.3.4.1: `eval(...)` in tail position is a Proper Tail Call when the resolved
+        //     callee is not the realm's intrinsic %eval% (e.g. `var eval = f; return eval(n - 1);`).
+        if isTailCall && !hasSpread && args.count <= 200 {
+            let tcSaved = fb.nextReg
+            let origEvalReg = try fb.allocReg()
+            let cmpReg = try fb.allocReg()
+            let origEvalAtom = internAtom("__ch_orig_eval")
+            let origEvalIc = fb.allocIC()
+            fb.emit(Insn.abc(CH_OP_GET_GLOBAL, a: origEvalReg))
+            fb.emit(Insn.propExt(atomId: origEvalAtom, icIdx: origEvalIc))
+            fb.emit(Insn.abc(CH_OP_STRICT_EQ, a: cmpReg, b: base &+ 1, c: origEvalReg))
+            let jIsDirectEval = fb.emit(Insn.asbx(CH_OP_JMP_TRUE, a: cmpReg, sbx: 0))
+            // Shift args down 1 register so [base+1, base+2, base+3..base+2+argc] is a contiguous TAIL_CALL frame.
+            for i in 0..<args.count {
+                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ UInt8(3 + i), b: base &+ UInt8(4 + i)))
+            }
+            fb.emit(Insn.abc(CH_OP_TAIL_CALL, a: base &+ 1, b: base &+ 1, c: UInt8(args.count)))
+            fb.emit(Insn.abc(CH_OP_RET, a: base &+ 1))
+            fb.patchJump(at: jIsDirectEval, target: fb.code.count)
+            fb.nextReg = tcSaved
         }
 
         // 3. Build direct-eval environment snapshot `envObj` into `base &+ 3`

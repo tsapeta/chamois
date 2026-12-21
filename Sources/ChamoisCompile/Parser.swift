@@ -934,6 +934,18 @@ public struct Parser {
                 throw CompileError.parseError("Class declaration cannot appear in a single-statement context", current.line, current.col)
             }
             return try parseClassDecl()
+        case .at:
+            if !allowLexDecl {
+                throw CompileError.parseError("Decorated class declaration cannot appear in a single-statement context", current.line, current.col)
+            }
+            let decs = try parseDecoratorList()
+            if isTypeScript && isTSAbstractClassStart() {
+                advance()
+            }
+            guard current.kind == .kwClass else {
+                throw CompileError.parseError("Decorators are only valid on classes and class elements", current.line, current.col)
+            }
+            return try parseClassDecl(decorators: decs)
         case .kwIf:
             return try parseIfStmt()
         case .kwWhile:
@@ -1952,13 +1964,119 @@ public struct Parser {
         )
     }
 
-    private mutating func parseClassTail(requireName: Bool) throws -> (
+    enum ParsedDecorator {
+        case value(Expr)
+        case member(base: Expr, prop: String)
+        case privateMember(base: Expr, priv: String)
+
+        func toPairExpr() -> Expr {
+            switch self {
+            case .value(let e):
+                return .array([.undefined, e])
+            case .member(let base, let prop):
+                return .call(.identifier("__ch_dec_member"), [base, .string(prop)])
+            case .privateMember(let base, let priv):
+                if case .identifier(let id) = base {
+                    return .array([.identifier(id), .privateMember(.identifier(id), priv)])
+                }
+                let helper = Expr.functionExpr(
+                    name: nil,
+                    params: ["$t"],
+                    body: [.returnStmt(.array([.identifier("$t"), .privateMember(.identifier("$t"), priv)]))],
+                    isArrow: true,
+                    isNonConstructor: true
+                )
+                return .call(helper, [base])
+            }
+        }
+    }
+
+    private struct DecoratedElementSpec {
+        let kind: String
+        let keyExpr: Expr
+        let isStatic: Bool
+        let isPrivate: Bool
+        let fieldIdx: Int?
+        let decorators: [ParsedDecorator]
+    }
+
+    mutating func parseDecoratorList() throws -> [ParsedDecorator] {
+        try checkStack()
+        var decs: [ParsedDecorator] = []
+        while match(.at) {
+            if match(.lParen) {
+                let prevAllowIn = allowIn
+                allowIn = true
+                let expr: Expr
+                do {
+                    expr = try parseExpression()
+                    try ensureNoUncoveredInits()
+                    try expect(.rParen, "')'")
+                } catch {
+                    allowIn = prevAllowIn
+                    throw error
+                }
+                allowIn = prevAllowIn
+                decs.append(.value(expr))
+                continue
+            }
+            let headTok = current
+            let headName: String
+            switch current.kind {
+            case .kwUndefined:
+                advance(); headName = "undefined"
+            case .kwLet where !inStrictMode:
+                advance(); headName = "let"
+            case .identifier(let s):
+                if isIllegalIdent(s, escaped: current.escaped) {
+                    throw CompileError.parseError("Unexpected reserved word '\(s)' in decorator", headTok.line, headTok.col)
+                }
+                advance(); headName = s
+            default:
+                throw CompileError.parseError("Expected decorator expression after '@'", headTok.line, headTok.col)
+            }
+            var curExpr: Expr = .identifier(headName)
+            var lastBase: Expr? = nil
+            var lastProp: String? = nil
+            var lastPriv: String? = nil
+            while match(.dot) {
+                if case .privateIdent(let pName) = current.kind {
+                    advance()
+                    lastBase = curExpr
+                    lastProp = nil
+                    lastPriv = pName
+                    curExpr = .privateMember(curExpr, pName)
+                } else {
+                    let prop = try parseIdentifierName()
+                    lastBase = curExpr
+                    lastProp = prop
+                    lastPriv = nil
+                    curExpr = .member(curExpr, prop)
+                }
+            }
+            if match(.lParen) {
+                let args = try parseCallArgs()
+                decs.append(.value(.call(curExpr, args)))
+            } else if let base = lastBase, let prop = lastProp {
+                decs.append(.member(base: base, prop: prop))
+            } else if let base = lastBase, let priv = lastPriv {
+                decs.append(.privateMember(base: base, priv: priv))
+            } else {
+                decs.append(.value(curExpr))
+            }
+        }
+        return decs
+    }
+
+    private mutating func parseClassTail(requireName: Bool, stateVar: String? = nil) throws -> (
         name: String?,
         superClass: Expr?,
         constructor: ClassMethod?,
         methods: [ClassMethod],
         fields: [ClassField],
-        staticBlocks: [[Stmt]]
+        staticBlocks: [[Stmt]],
+        elemDecorators: [DecoratedElementSpec],
+        computedKeyDecls: [(name: String, expr: Expr)]
     ) {
         try checkStack()
         let prevStrict = inStrictMode
@@ -2003,6 +2121,10 @@ public struct Parser {
         var methods: [ClassMethod] = []
         var fields: [ClassField] = []
         var staticBlocks: [[Stmt]] = []
+        var elemDecorators: [DecoratedElementSpec] = []
+        var computedKeyDecls: [(name: String, expr: Expr)] = []
+        var nextDecFieldIdx = 0
+        let decStateName = stateVar ?? freshTemp("$ch_ds")
         // Track declared private names in this class: name -> (isStatic, kindMask: 1=field/method, 2=getter, 4=setter)
         var declaredPrivates: [String: (isStatic: Bool, mask: UInt8)] = [:]
 
@@ -2023,10 +2145,11 @@ public struct Parser {
 
         while current.kind != .rBrace && current.kind != .eof {
             if match(.semicolon) { continue }
+            let elemTok = current
+            let elemDecs = current.kind == .at ? try parseDecoratorList() : []
             var isStatic = false
             var isTSAbstractMember = false
             var isTSDeclareMember = false
-            let elemTok = current
             if isTypeScript {
                 while isTSClassMemberModifier() {
                     if case .identifier(let mod) = current.kind {
@@ -2044,6 +2167,9 @@ public struct Parser {
                 advance()
                 // Static initialization block: `static { ... }`
                 if current.kind == .lBrace {
+                    if !elemDecs.isEmpty {
+                        throw CompileError.parseError("Decorators are not valid on class static initialization blocks", elemTok.line, elemTok.col)
+                    }
                     let prevFn = functionDepth
                     let prevAsync = asyncDepth
                     let prevInAsyncParams = inAsyncParams
@@ -2100,24 +2226,36 @@ public struct Parser {
                 continue
             }
 
+            // Stage 3 `accessor [no LineTerminator here] ClassElementName Initializer_opt`
+            var isAutoAccessor = false
+            if case .identifier("accessor") = current.kind, !current.escaped,
+               peek(1).line == current.line,
+               peek(1).kind != .lParen && peek(1).kind != .assign && peek(1).kind != .semicolon && peek(1).kind != .rBrace &&
+               (!isTypeScript || (peek(1).kind != .colon && peek(1).kind != .question && peek(1).kind != .bang && peek(1).kind != .lt)) {
+                isAutoAccessor = true
+                advance()
+            }
+
             var memberKind: ClassMemberKind = .method
             var isMethodAsync = false
             var isMethodGen = false
-            if case .identifier(let mod) = current.kind, !current.escaped, (mod == "get" || mod == "set"),
-               peek(1).kind != .lParen && peek(1).kind != .assign && peek(1).kind != .semicolon && peek(1).kind != .rBrace && peek(1).kind != .star &&
-               (!isTypeScript || (peek(1).kind != .colon && peek(1).kind != .question && peek(1).kind != .bang && peek(1).kind != .lt)) {
-                memberKind = (mod == "get") ? .getter : .setter
-                advance()
-            } else {
-                if case .identifier("async") = current.kind, !current.escaped,
-                   peek(1).line == current.line,
-                   peek(1).kind != .lParen && peek(1).kind != .assign && peek(1).kind != .semicolon && peek(1).kind != .rBrace &&
+            if !isAutoAccessor {
+                if case .identifier(let mod) = current.kind, !current.escaped, (mod == "get" || mod == "set"),
+                   peek(1).kind != .lParen && peek(1).kind != .assign && peek(1).kind != .semicolon && peek(1).kind != .rBrace && peek(1).kind != .star &&
                    (!isTypeScript || (peek(1).kind != .colon && peek(1).kind != .question && peek(1).kind != .bang && peek(1).kind != .lt)) {
-                    isMethodAsync = true
+                    memberKind = (mod == "get") ? .getter : .setter
                     advance()
-                }
-                if match(.star) {
-                    isMethodGen = true
+                } else {
+                    if case .identifier("async") = current.kind, !current.escaped,
+                       peek(1).line == current.line,
+                       peek(1).kind != .lParen && peek(1).kind != .assign && peek(1).kind != .semicolon && peek(1).kind != .rBrace &&
+                       (!isTypeScript || (peek(1).kind != .colon && peek(1).kind != .question && peek(1).kind != .bang && peek(1).kind != .lt)) {
+                        isMethodAsync = true
+                        advance()
+                    }
+                    if match(.star) {
+                        isMethodGen = true
+                    }
                 }
             }
 
@@ -2146,7 +2284,13 @@ public struct Parser {
             }
 
             if current.kind == .lParen {
+                if isAutoAccessor {
+                    throw CompileError.parseError("Unexpected '(' after accessor field", current.line, current.col)
+                }
                 let isCtor = !isStatic && !isPrivate && staticName == "constructor" && memberKind == .method && !isMethodAsync && !isMethodGen
+                if isCtor && !elemDecs.isEmpty {
+                    throw CompileError.parseError("Decorators are not valid on class constructors", elemTok.line, elemTok.col)
+                }
                 let prevAsync = asyncDepth
                 let prevInAsyncParams = inAsyncParams
                 let prevGen = generatorDepth
@@ -2261,9 +2405,30 @@ public struct Parser {
                         typeHints: paramRes.makeTypeHints(returnType: returnHint)
                     )
                 } else {
+                    var effKeyExpr = keyExpr
+                    if !elemDecs.isEmpty {
+                        let decKeyExpr: Expr
+                        if let ke = keyExpr {
+                            let tmpKey = freshTemp("$ch_ak")
+                            computedKeyDecls.append((name: tmpKey, expr: .call(.identifier("__ch_to_prop_key"), [ke])))
+                            effKeyExpr = .identifier(tmpKey)
+                            decKeyExpr = .identifier(tmpKey)
+                        } else {
+                            decKeyExpr = .string(staticName ?? "")
+                        }
+                        let kindName: String = memberKind == .getter ? "getter" : (memberKind == .setter ? "setter" : "method")
+                        elemDecorators.append(DecoratedElementSpec(
+                            kind: kindName,
+                            keyExpr: decKeyExpr,
+                            isStatic: isStatic,
+                            isPrivate: isPrivate,
+                            fieldIdx: nil,
+                            decorators: elemDecs
+                        ))
+                    }
                     let m = ClassMethod(
                         name: staticName,
-                        keyExpr: keyExpr,
+                        keyExpr: effKeyExpr,
                         isPrivate: isPrivate,
                         kind: memberKind,
                         params: paramRes.params,
@@ -2278,7 +2443,7 @@ public struct Parser {
                     methods.append(m)
                 }
             } else {
-                // Class field declaration: `x = expr;`, `#x = expr;`, `[k] = expr;`, or `x;`
+                // Class field or `accessor` declaration: `x = expr;`, `#x = expr;`, `[k] = expr;`, or `accessor x = expr;`
                 if isTypeScript {
                     try skipOptionalTSTypeAnnotation()
                 }
@@ -2331,17 +2496,209 @@ public struct Parser {
                 if !sawSemi && current.kind != .rBrace && current.kind != .eof && current.line == previous.line {
                     throw CompileError.parseError("Unexpected token '\(current.kind)' after class field", current.line, current.col)
                 }
-                fields.append(ClassField(name: staticName, keyExpr: keyExpr, isPrivate: isPrivate, isStatic: isStatic, initExpr: initExpr))
+                var effInitExpr = initExpr
+                var effKeyExpr = keyExpr
+                if !elemDecs.isEmpty {
+                    let fIdx = nextDecFieldIdx
+                    nextDecFieldIdx += 1
+                    let decKeyExpr: Expr
+                    if let ke = keyExpr {
+                        let tmpKey = freshTemp("$ch_ak")
+                        computedKeyDecls.append((name: tmpKey, expr: .call(.identifier("__ch_to_prop_key"), [ke])))
+                        effKeyExpr = .identifier(tmpKey)
+                        decKeyExpr = .identifier(tmpKey)
+                    } else {
+                        decKeyExpr = .string(staticName ?? "")
+                    }
+                    effInitExpr = .call(.identifier("__ch_dec_field"), [
+                        .identifier(decStateName),
+                        .number(Double(fIdx)),
+                        .this,
+                        initExpr ?? .undefined
+                    ])
+                    elemDecorators.append(DecoratedElementSpec(
+                        kind: isAutoAccessor ? "accessor" : "field",
+                        keyExpr: decKeyExpr,
+                        isStatic: isStatic,
+                        isPrivate: isPrivate,
+                        fieldIdx: fIdx,
+                        decorators: elemDecs
+                    ))
+                }
+                if isAutoAccessor {
+                    // Lower `accessor x = init` into private backing field + getter + setter
+                    if elemDecs.isEmpty, let ke = keyExpr {
+                        let tmpKey = freshTemp("$ch_ak")
+                        computedKeyDecls.append((name: tmpKey, expr: .call(.identifier("__ch_to_prop_key"), [ke])))
+                        effKeyExpr = .identifier(tmpKey)
+                    }
+                    let backingPriv = freshTemp("#__ch_acc")
+                    fields.append(ClassField(name: backingPriv, keyExpr: nil, isPrivate: true, isStatic: isStatic, initExpr: effInitExpr))
+                    methods.append(ClassMethod(
+                        name: staticName,
+                        keyExpr: effKeyExpr,
+                        isPrivate: isPrivate,
+                        kind: .getter,
+                        params: [],
+                        formalLength: 0,
+                        restParam: nil,
+                        body: [.returnStmt(.privateMember(.this, backingPriv))],
+                        isStatic: isStatic
+                    ))
+                    methods.append(ClassMethod(
+                        name: staticName,
+                        keyExpr: effKeyExpr,
+                        isPrivate: isPrivate,
+                        kind: .setter,
+                        params: ["$v"],
+                        formalLength: 1,
+                        restParam: nil,
+                        body: [.expr(.assign(.privateMember(.this, backingPriv), .assign, .identifier("$v")))],
+                        isStatic: isStatic
+                    ))
+                } else {
+                    fields.append(ClassField(name: staticName, keyExpr: effKeyExpr, isPrivate: isPrivate, isStatic: isStatic, initExpr: effInitExpr))
+                }
             }
         }
         try expect(.rBrace, "'}'")
-        return (name, superClass, ctor, methods, fields, staticBlocks)
+        return (name, superClass, ctor, methods, fields, staticBlocks, elemDecorators, computedKeyDecls)
     }
 
-    mutating func parseClassDecl() throws -> Stmt {
+    private mutating func buildDecoratedClassExpr(
+        name: String?,
+        superClass: Expr?,
+        constructor: ClassMethod?,
+        methods: [ClassMethod],
+        fields: [ClassField],
+        staticBlocks: [[Stmt]],
+        classDecorators: [ParsedDecorator],
+        elemDecorators: [DecoratedElementSpec],
+        computedKeyDecls: [(name: String, expr: Expr)],
+        stateVar: String
+    ) -> Expr {
+        if classDecorators.isEmpty && elemDecorators.isEmpty && computedKeyDecls.isEmpty {
+            return .classExpr(name: name, superClass: superClass, constructor: constructor, methods: methods, fields: fields, staticBlocks: staticBlocks)
+        }
+        // Fast path: class decorators only, no element decorators or hoisted computed keys
+        if elemDecorators.isEmpty && computedKeyDecls.isEmpty {
+            let clsExpr = Expr.classExpr(name: name, superClass: superClass, constructor: constructor, methods: methods, fields: fields, staticBlocks: staticBlocks)
+            let decArr = Expr.array(classDecorators.map { $0.toPairExpr() })
+            return .call(.identifier("__ch_dec_class"), [.string(name ?? ""), decArr, clsExpr])
+        }
+        // Undecorated class with computed `accessor [key]` only
+        if classDecorators.isEmpty && elemDecorators.isEmpty {
+            let params = computedKeyDecls.map(\.name)
+            let args = computedKeyDecls.map(\.expr)
+            let clsExpr = Expr.classExpr(name: name, superClass: superClass, constructor: constructor, methods: methods, fields: fields, staticBlocks: staticBlocks)
+            let arrow = Expr.functionExpr(name: nil, params: params, body: [.returnStmt(clsExpr)], isArrow: true, isNonConstructor: true)
+            return .call(arrow, args)
+        }
+
+        // Full Stage 3 decorator lowering: evaluate class decorators -> superClass -> computed keys & element specs
+        var arrowParams: [String] = []
+        var arrowArgs: [Expr] = []
+
+        let cdParam = freshTemp("$ch_cd")
+        arrowParams.append(cdParam)
+        arrowArgs.append(.array(classDecorators.map { $0.toPairExpr() }))
+
+        var innerSuper = superClass
+        if let sc = superClass {
+            let supParam = freshTemp("$ch_sup")
+            arrowParams.append(supParam)
+            arrowArgs.append(sc)
+            innerSuper = .identifier(supParam)
+        }
+
+        for ck in computedKeyDecls {
+            arrowParams.append(ck.name)
+            arrowArgs.append(ck.expr)
+        }
+
+        var elemSpecExprs: [Expr] = []
+        elemSpecExprs.reserveCapacity(elemDecorators.count)
+        var hasInstElemDecs = false
+        for spec in elemDecorators {
+            if !spec.isStatic { hasInstElemDecs = true }
+            let fIdxExpr: Expr = spec.fieldIdx.map { .number(Double($0)) } ?? .undefined
+            let decPairs = Expr.array(spec.decorators.map { $0.toPairExpr() })
+            elemSpecExprs.append(.array([
+                .string(spec.kind),
+                spec.keyExpr,
+                .bool(spec.isStatic),
+                .bool(spec.isPrivate),
+                fIdxExpr,
+                decPairs
+            ]))
+        }
+        let esParam = freshTemp("$ch_es")
+        arrowParams.append(esParam)
+        arrowArgs.append(.array(elemSpecExprs))
+
+        var modFields = fields
+        var modStaticBlocks = staticBlocks
+        if !elemDecorators.isEmpty {
+            let applyBlockIdx = modStaticBlocks.count
+            modStaticBlocks.append([
+                .expr(.call(.identifier("__ch_dec_apply"), [.identifier(stateVar), .this]))
+            ])
+            modFields.insert(
+                ClassField(name: nil, keyExpr: nil, isPrivate: false, isStatic: true, initExpr: nil, staticBlockIndex: applyBlockIdx),
+                at: 0
+            )
+            if hasInstElemDecs {
+                modFields.append(ClassField(
+                    name: freshTemp("#__ch_dec_ii"),
+                    keyExpr: nil,
+                    isPrivate: true,
+                    isStatic: false,
+                    initExpr: .call(.identifier("__ch_dec_inst_inits"), [.identifier(stateVar), .this])
+                ))
+            }
+        }
+
+        let clsExpr = Expr.classExpr(
+            name: name,
+            superClass: innerSuper,
+            constructor: constructor,
+            methods: methods,
+            fields: modFields,
+            staticBlocks: modStaticBlocks
+        )
+        let arrowBody: [Stmt] = [
+            .varDecl(
+                kind: .constKind,
+                name: stateVar,
+                initExpr: .call(.identifier("__ch_dec_init"), [.string(name ?? ""), .identifier(cdParam), .identifier(esParam)])
+            ),
+            .returnStmt(.call(.identifier("__ch_dec_finish"), [.identifier(stateVar), clsExpr]))
+        ]
+        let arrow = Expr.functionExpr(name: nil, params: arrowParams, body: arrowBody, isArrow: true, isNonConstructor: true)
+        return .call(arrow, arrowArgs)
+    }
+
+    mutating func parseClassDecl(decorators: [ParsedDecorator] = []) throws -> Stmt {
         advance() // class
-        let (name, superClass, ctor, methods, fields, staticBlocks) = try parseClassTail(requireName: true)
-        return .classDecl(name: name!, superClass: superClass, constructor: ctor, methods: methods, fields: fields, staticBlocks: staticBlocks)
+        let stateVar = freshTemp("$ch_ds")
+        let (name, superClass, ctor, methods, fields, staticBlocks, elemDecs, computedKeys) =
+            try parseClassTail(requireName: true, stateVar: stateVar)
+        if decorators.isEmpty && elemDecs.isEmpty && computedKeys.isEmpty {
+            return .classDecl(name: name!, superClass: superClass, constructor: ctor, methods: methods, fields: fields, staticBlocks: staticBlocks)
+        }
+        let expr = buildDecoratedClassExpr(
+            name: name,
+            superClass: superClass,
+            constructor: ctor,
+            methods: methods,
+            fields: fields,
+            staticBlocks: staticBlocks,
+            classDecorators: decorators,
+            elemDecorators: elemDecs,
+            computedKeyDecls: computedKeys,
+            stateVar: stateVar
+        )
+        return .varDecl(kind: .letKind, name: name!, initExpr: expr)
     }
 
     private mutating func parseIfStmt() throws -> Stmt {
@@ -4039,6 +4396,12 @@ public struct Parser {
             return try parseFuncExpr(isAsync: false)
         case .kwClass:
             return try parseClassExpr()
+        case .at:
+            let decs = try parseDecoratorList()
+            guard current.kind == .kwClass else {
+                throw CompileError.parseError("Decorators are only valid on classes and class elements", current.line, current.col)
+            }
+            return try parseClassExpr(decorators: decs)
         case .kwNew:
             return try parseNewExpr()
         case .lt where isJSX:
@@ -4079,10 +4442,23 @@ public struct Parser {
     }
 
     @inline(never)
-    mutating func parseClassExpr() throws -> Expr {
+    mutating func parseClassExpr(decorators: [ParsedDecorator] = []) throws -> Expr {
         advance()
-        let (name, superClass, ctor, methods, fields, staticBlocks) = try parseClassTail(requireName: false)
-        return .classExpr(name: name, superClass: superClass, constructor: ctor, methods: methods, fields: fields, staticBlocks: staticBlocks)
+        let stateVar = freshTemp("$ch_ds")
+        let (name, superClass, ctor, methods, fields, staticBlocks, elemDecs, computedKeys) =
+            try parseClassTail(requireName: false, stateVar: stateVar)
+        return buildDecoratedClassExpr(
+            name: name,
+            superClass: superClass,
+            constructor: ctor,
+            methods: methods,
+            fields: fields,
+            staticBlocks: staticBlocks,
+            classDecorators: decorators,
+            elemDecorators: elemDecs,
+            computedKeyDecls: computedKeys,
+            stateVar: stateVar
+        )
     }
 
     @inline(never)

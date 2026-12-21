@@ -8829,6 +8829,124 @@ static inline void ch_sync_before_slow(ChVmState *vm, ChCallFrame *fp, const uin
     vm->curIp = ip;
 }
 
+/* Reuses the current call frame `fp` in place for ES6 Proper Tail Calls (`CH_OP_TAIL_CALL`) when
+ * `fp != entryFp`, `fp` is not a construct frame, and the callee is an interpreted JS closure
+ * (or AOT/JIT has reached CH_AOT_MAX_DEPTH). Returns CH_INTERP_FRAME_PUSHED on reuse,
+ * CH_DISPATCH_FALLBACK to execute as normal CALL_THIS (falling through to trailing CH_OP_RET),
+ * or an error/budget status. */
+static CH_NOINLINE int32_t ch_interp_tail_call_frame(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    ChCallFrame *entryFp,
+    const uint32_t *ip,
+    uint8_t baseReg,
+    uint8_t argc
+) {
+    if (__builtin_expect(fp == entryFp || (fp->newTarget & CH_CONSTRUCT_FRAME_BIT) != 0, 0)) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    uint64_t *regs = fp->regs;
+    uint64_t callee = regs[baseReg];
+    if (!ch_is_closure(callee)) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    uint8_t *cage = vm->cageBase;
+    uint32_t clOff = ch_as_ptr(callee);
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + clOff, sizeof(hdr));
+    if (__builtin_expect((hdr.flags & CH_FLAG_CLASS_CTOR) != 0u, 0)) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    uint32_t calleeFnId = hdr.extra;
+    int justPrepared = 0;
+    if (__builtin_expect((calleeFnId & CH_UNMAT_FN_BIT) != 0u, 0)) {
+        const uint32_t mappedIdx = calleeFnId & ~CH_UNMAT_FN_BIT;
+        uint32_t slot = (mappedIdx < vm->mappedSlotCount && vm->mappedFuncSlots != NULL)
+            ? vm->mappedFuncSlots[mappedIdx] : 0u;
+        if (slot == 0u) {
+            ch_sync_before_slow(vm, fp, ip);
+            int32_t st = vm->ops.prepareFunc(vm, calleeFnId, 0u);
+            if (st != CH_DISPATCH_OK) return st;
+            cage = vm->cageBase;
+            regs = fp->regs;
+            callee = regs[baseReg];
+            clOff = ch_as_ptr(callee);
+            slot = (mappedIdx < vm->mappedSlotCount && vm->mappedFuncSlots != NULL)
+                ? vm->mappedFuncSlots[mappedIdx] : 0u;
+            if (slot == 0u) return CH_DISPATCH_FALLBACK;
+            justPrepared = 1;
+        }
+        calleeFnId = slot - 1u;
+        memcpy(cage + clOff + offsetof(ChCellHeader, extra), &calleeFnId, 4);
+    }
+    ChFuncMeta *cfm = &vm->funcs[calleeFnId];
+    if (__builtin_expect(cfm->pad1 != (uint16_t)vm->padFast, 0)) {
+        const uint16_t p1 = cfm->pad1;
+        if ((p1 & CH_FUNC_PAD1_REALM_MASK) == (uint16_t)vm->padFast &&
+            (cfm->pad0 & CH_FUNC_FLAG_COLD) != 0) {
+            if (!justPrepared) {
+                if ((p1 & CH_FUNC_PAD1_COUNT_MASK) != 0u) {
+                    cfm->pad1 = (uint16_t)(p1 - CH_FUNC_PAD1_COUNT_STEP);
+                } else {
+                    ch_sync_before_slow(vm, fp, ip);
+                    int32_t st = vm->ops.prepareFunc(vm, calleeFnId, 1u);
+                    if (st != CH_DISPATCH_OK) return st;
+                    cage = vm->cageBase;
+                    regs = fp->regs;
+                    callee = regs[baseReg];
+                    clOff = ch_as_ptr(callee);
+                    cfm = &vm->funcs[calleeFnId];
+                }
+            }
+        } else {
+            return CH_DISPATCH_FALLBACK;
+        }
+    }
+    if (__builtin_expect(cfm->aotFn != NULL && vm->aotDepth < CH_AOT_MAX_DEPTH, 0)) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    if (__builtin_expect(vm->hasFuelLimit != 0u, 0)) {
+        vm->fuelSpent++;
+        if (--vm->fuelBudgetLeft <= 0) {
+            return CH_DISPATCH_BUDGET;
+        }
+    }
+
+    uint64_t thisVal = regs[(uint8_t)(baseReg + 1u)];
+    uint64_t tmpArgs[256];
+    const uint64_t *argSrc = &regs[(uint8_t)(baseReg + 2u)];
+    for (uint32_t i = 0; i < argc; i++) tmpArgs[i] = argSrc[i];
+
+    ChCallFrame *prevFp = fp - 1;
+    uint64_t *frameBase = prevFp->regs + vm->funcs[prevFp->fnId].numRegs;
+    const uint32_t calleeRegs = cfm->numRegs;
+    uint64_t *newRegs = frameBase + argc;
+    if (__builtin_expect(newRegs + calleeRegs > vm->regEnd, 0)) {
+        ch_sync_before_slow(vm, fp, ip);
+        return vm->ops.stackOverflow(vm);
+    }
+    for (uint32_t i = 0; i < argc; i++) frameBase[i] = tmpArgs[i];
+    const uint32_t copyCount = argc < calleeRegs ? argc : calleeRegs;
+    for (uint32_t i = 0; i < copyCount; i++) newRegs[i] = tmpArgs[i];
+    ch_fill_undefined_regs(newRegs + copyCount, calleeRegs - copyCount);
+
+    fp->regs = newRegs;
+    fp->argPtr = frameBase;
+    fp->thisVal = thisVal;
+    ch_frame_store_ids(fp, calleeFnId, clOff);
+    fp->argc = (uint16_t)argc;
+    fp->tryDepth = 0u;
+
+    if (__builtin_expect(vm->debugFlags != 0u, 0)) {
+        if (!(vm->debugFlags == CH_DEBUG_FLAG_JIT && cfm->aotFn != NULL)) {
+            ch_sync_before_slow(vm, fp, cfm->code);
+            int32_t dbgSt = ch_handle_debug_event(vm, fp, cfm->code, CH_DEBUG_EVENT_CALL);
+            if (dbgSt != CH_DISPATCH_OK) return dbgSt;
+        }
+    }
+    return CH_INTERP_FRAME_PUSHED;
+}
+
 /* Changes the opcode of the instruction word at `insn` to `op` (quickening), but only when the
  * word is in the writable code of the warm function `fm` (see ch_ip_in_code). */
 static inline __attribute__((always_inline)) void ch_interp_quicken(const ChFuncMeta *fm, const uint32_t *insn, uint32_t op) {
@@ -9666,6 +9784,7 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
         [CH_OP_SWITCH_STR] = &&L_switch_str,
         [CH_OP_NEW_OBJ_BUF] = &&L_new_obj_buf,
         [CH_OP_NEW_ARR_BUF] = &&L_new_arr_buf,
+        [CH_OP_TAIL_CALL] = &&L_tail_call,
 
         /* Interpreter-only fused opcodes (see chamois_interp_fuse). */
         [CH_XOP_LT_JF] = &&L_x_lt_jf,
@@ -11158,6 +11277,27 @@ L_call: {
     callCallee = regs[callReg];
     callThis = CH_ETAG_UNDEFINED;
     goto L_do_call;
+}
+
+L_tail_call: {
+    const uint8_t tcBase = B_OF(w);
+    const uint8_t tcArgc = C_OF(w);
+    const int32_t tcSt = ch_interp_tail_call_frame(vm, fp, entryFp, ip, tcBase, tcArgc);
+    if (__builtin_expect(tcSt == CH_INTERP_FRAME_PUSHED, 1)) {
+        cage = vm->cageBase;
+        fm = &vm->funcs[fp->fnId];
+        ip = fm->code;
+        regs = fp->regs;
+        ics = fm->ics;
+        DISPATCH();
+    }
+    if (__builtin_expect(tcSt != CH_DISPATCH_FALLBACK, 0)) {
+        HANDLE_STATUS(tcSt);
+    }
+    cage = vm->cageBase;
+    fm = &vm->funcs[fp->fnId];
+    ics = fm->ics;
+    goto L_call_this;
 }
 
 L_call_this: {
@@ -13489,6 +13629,7 @@ int32_t chamois_verify_and_scan_atoms(
                 if (__builtin_expect(a >= nr || b >= nr || (c > 0u && b + c >= nr), 0)) return 18;
                 break;
             case CH_OP_CALL_THIS:
+            case CH_OP_TAIL_CALL:
                 if (__builtin_expect(a >= nr || b >= nr || b + 1u + c >= nr, 0)) return 19;
                 break;
             case CH_OP_SWITCH_INT: {

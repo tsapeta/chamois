@@ -890,7 +890,8 @@ enum ChOpcode {
     CH_OP_SWITCH_STR = 64,     /* FNV-1a open-addressed string hash switch on reg a; varlen 2 + 2*(1<<log2Sz) words */
     CH_OP_NEW_OBJ_BUF = 65,    /* a = new Object from module constant template bx */
     CH_OP_NEW_ARR_BUF = 66,    /* a = new Array from module constant template bx */
-    CH_OP_COUNT = 67
+    CH_OP_TAIL_CALL = 67,      /* proper tail call (callee=b, this=b+1, argc=c, fallback dst=a); always followed by CH_OP_RET a */
+    CH_OP_COUNT = 68
 };
 
 /* Total 32-bit word length of a canonical bytecode instruction from word 0 alone. */

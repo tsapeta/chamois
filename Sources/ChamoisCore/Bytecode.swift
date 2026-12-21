@@ -505,7 +505,7 @@ public struct BytecodeModule: Sendable {
                 try checkReg(a)
                 try checkReg(b)
                 if c > 0 { try checkReg(b + c) }
-            case UInt32(CH_OP_CALL_THIS.rawValue):
+            case UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue):
                 try checkReg(a)
                 try checkReg(b)
                 try checkReg(b + 1 + c)

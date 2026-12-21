@@ -16,7 +16,7 @@
   <a href="https://github.com/tsapeta/chamois/actions/workflows/windows.yml"><img alt="Windows" src="https://github.com/tsapeta/chamois/actions/workflows/windows.yml/badge.svg"></a>
   <img alt="Swift 6" src="https://img.shields.io/badge/Swift-6.0%2B-F05138?logo=swift&logoColor=white">
   <img alt="Platforms" src="https://img.shields.io/badge/macOS%20%7C%20iOS%20%7C%20Linux%20%7C%20Windows-333333">
-  <img alt="Test262" src="https://img.shields.io/badge/Test262-99.8%25-2ea043">
+  <img alt="Test262" src="https://img.shields.io/badge/Test262-99.97%25-2ea043">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-blue"></a>
 </p>
 
@@ -28,7 +28,7 @@ Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built from scratch
 - **Microsecond VM fork &amp; atomic rollback (transactional sandboxing):** Because every internal heap reference is a 32-bit offset inside one contiguous cage, Chamois checkpoints, forks (`73,708 ns`, ~13,500 isolated sandboxes/sec), and rolls back (`28,417 ns`, ~35,000 rollbacks/sec) even a ~1 MiB warmed VM in constant time via OS Copy-on-Write with zero object-graph deserialization. Paired with deterministic fuel limits, strict cage memory caps, no JIT (`MAP_JIT`) pages unless the host turns the JIT on, and capability-only globals, untrusted plugin or LLM-generated code can even trigger OOM or infinite loops and rewind cleanly via `vm.withTransaction`.
 - **Modern cross-platform Swift 6 alternative to `JavaScriptCore`:** Zero C++ runtime, zero bundled ICU tables, and zero external SwiftPM dependencies. Compiles out of the box with SwiftPM (`from: "0.6.0"`) on **macOS, iOS, Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`)**. Share pre-shaped `JSRecord` structs, Swift classes with real JS prototype chains and `extends`, raw binary buffers (`JSReadView`, `DetachedBufferScope` via Swift 6 `~Copyable` lifetimes, 9 ns property reads), and native Swift `async`/`await` <-> JS `Promise` calls (`LockedJSVM`, `JSEventLoop`, opt-in Web/WinterCG globals).
 - **Direct TypeScript, JSX/TSX, `node_modules` resolution &amp; standalone binaries:** Parses and runs `.ts`, `.jsx`, and `.tsx` directly (classic and React 17+ automatic JSX runtimes, `@jsx`/`@jsxImportSource` pragmas), resolves `node_modules` (`package.json` `exports`/`imports`, scoped packages, symlinks, CommonJS interop), and uses `: number` and `TypedArray` annotations in C11 AOT for SIMD-friendly loops (**8.55x to 71.39x** faster than untyped JS AOT). Bundle JS/TS/TSX, ESM, CJS, and `node_modules` graphs into self-contained executables (`chamois build app.tsx -o myapp [--aot]`) on macOS (Mach-O), Linux (ELF), and Windows (PE), or emit App Store-safe static `.a` archives (`chamois compile-aot --target ios-arm64 --pgo app.cpuprofile --aot-size`).
-- **Battle-tested compatibility (99.8% Test262 &amp; experimental React Native JSI):** Passes **43,021 / 43,103** across 91 `built-ins/*` and `language/*` suites (86 at 100.0%, zero skips, 8.9 s full run) plus **941 / 1,221** ECMA-402 `intl402` tests using system Foundation APIs (zero ICU bloat). An optional experimental `ChamoisJSI` adapter already boots a React Native iOS app on a physical iPhone 16 Pro with **14.6% less startup memory** (`34,146,096 B` vs `39,995,184 B`) than Hermes, and averages **1.22x faster than Hermes** across 176 JSI benchmarks.
+- **Battle-tested compatibility (99.97% Test262 &amp; experimental React Native JSI):** Passes **43,092 / 43,103** across 91 `built-ins/*` and `language/*` suites (88 at 100.0%, zero skips, 8.4 s full run) plus **941 / 1,221** ECMA-402 `intl402` tests using system Foundation APIs (zero ICU bloat). An optional experimental `ChamoisJSI` adapter already boots a React Native iOS app on a physical iPhone 16 Pro with **14.6% less startup memory** (`34,146,096 B` vs `39,995,184 B`) than Hermes, and averages **1.22x faster than Hermes** across 176 JSI benchmarks.
 
 ## When to Use (and Not Use) Chamois
 
@@ -530,15 +530,15 @@ swift run -c release chamois-test262 --suite built-ins/JSON --filter parse --sam
 
 Runner options: `--suite <path>` (repeatable), `--filter <substring>`, `--exclude <substring>` (repeatable), `--failures <n>` (top clustered failure reasons), `--samples <n>` (sample failing test paths), `--aot` (compile each test via C11 AOT), `--jit` (run with the ARM64 JIT), `--fuel <n>` (per-test instruction budget, default `80000000`; `0` gives no limit, which also turns on the C fast paths that are off under a fuel limit), `--nursery-kb <n>` (nursery size of each test VM in KiB, default `4096`), `--root <dir>` (default `.test262`), `--expect-failures <file>` (exit 1 when a test fails that is not in the file, or when a test in the file passes), `--write-failures <file>` (write the list of failures), `--debug-statements` (compile with debugger markers), and `--debug-hook` (also run with a debugger hook that is on).
 
-CI runs the gate on macOS with [`Tests/test262-expected-failures.txt`](Tests/test262-expected-failures.txt) (82 known failures), and the JSI suite with and without GC stress. CI also runs the gate with nurseries of 4, 8, and 16 KiB and no fuel limit, with and without the JIT. With a small nursery, a minor GC runs at many more points of a test, which finds code that keeps a heap value across an allocation without a root.
+CI runs the gate on macOS with [`Tests/test262-expected-failures.txt`](Tests/test262-expected-failures.txt) (11 known failures), and the JSI suite with and without GC stress. CI also runs the gate with nurseries of 4, 8, and 16 KiB and no fuel limit, with and without the JIT. With a small nursery, a minor GC runs at many more points of a test, which finds code that keeps a heap value across an allocation without a root.
 
 ### Conformance Summary
 
-Measured in `-c release` against pinned `tc39/test262` commit `44cb9212` across all 91 non-`Temporal` / non-`Intl` `built-ins/*` and `language/*` suites with zero skips (`pass / total`, full 43,103-test run completes in 9.8 s including multi-threaded `$262.agent` Atomics tests):
+Measured in `-c release` against pinned `tc39/test262` commit `44cb9212` across all 91 non-`Temporal` / non-`Intl` `built-ins/*` and `language/*` suites with zero skips (`pass / total`, full 43,103-test run completes in 8.4 s including multi-threaded `$262.agent` Atomics tests):
 
 - **Default 3 suites** (`built-ins/JSON`, `language/types`, `built-ins/Math`): **606 / 606 (100.0%)**
-- **5-suite core benchmark** (`built-ins/JSON`, `language/types`, `built-ins/Math`, `language/statements`, `language/expressions`): **21,100 / 21,161 (99.7%)**
-- **All 91 suites (86 at 100.0%)**: **43,021 / 43,103 (99.8%)**
+- **5-suite core benchmark** (`built-ins/JSON`, `language/types`, `built-ins/Math`, `language/statements`, `language/expressions`): **21,159 / 21,161 (99.99%)**
+- **All 91 suites (88 at 100.0%)**: **43,092 / 43,103 (99.97%)**
 
 #### Built-ins Suites (63 suites: 62 at 100.0%)
 
@@ -609,10 +609,12 @@ Measured in `-c release` against pinned `tc39/test262` commit `44cb9212` across 
 | `built-ins/Date` | 602 | 8 | 0 | 98.7% |
 | **Built-ins Subtotal** | **19,263** | **8** | **0** | **100.0%** |
 
-#### Language Suites (28 suites: 24 at 100.0%)
+#### Language Suites (28 suites: 26 at 100.0%)
 
 | Suite | Pass | Fail | Skip | Pass Rate |
 | :---- | ---: | ---: | ---: | --------: |
+| `language/expressions` | 11,156 | 0 | 0 | 100.0% |
+| `language/module-code` | 599 | 0 | 0 | 100.0% |
 | `language/literals` | 536 | 0 | 0 | 100.0% |
 | `language/eval-code` | 347 | 0 | 0 | 100.0% |
 | `language/identifiers` | 268 | 0 | 0 | 100.0% |
@@ -637,13 +639,11 @@ Measured in `-c release` against pinned `tc39/test262` commit `44cb9212` across 
 | `language/rest-parameters` | 11 | 0 | 0 | 100.0% |
 | `language/export` | 3 | 0 | 0 | 100.0% |
 | `language/source-text` | 1 | 0 | 0 | 100.0% |
-| `language/expressions` | 11,128 | 28 | 0 | 99.7% |
-| `language/statements` | 9,366 | 33 | 0 | 99.6% |
-| `language/module-code` | 595 | 4 | 0 | 99.3% |
-| `language/import` | 120 | 9 | 0 | 93.0% |
-| **Language Subtotal** | **23,758** | **74** | **0** | **99.7%** |
+| `language/statements` | 9,397 | 2 | 0 | 99.98% |
+| `language/import` | 128 | 1 | 0 | 99.2% |
+| **Language Subtotal** | **23,829** | **3** | **0** | **99.99%** |
 
-*(The 82 remaining failures across the 91 suites are in proper tail calls (34), `@decorator` syntax and `accessor` fields (22), `import defer` (12), `Date.prototype.toTemporalInstant` (8), source phase imports (4), and private fields on non-extensible objects (2).)*
+*(The 11 remaining failures across the 91 suites are in `Date.prototype.toTemporalInstant` (8, requiring Stage 3 `Temporal`) and `nonextensible-applies-to-private` (3, a Stage 1 proposal that conflicts with ES2022 `PrivateFieldAdd`).)*
 
 #### ECMA-402 `intl402` Suites (16 suites, Foundation-backed, zero bundled ICU tables)
 

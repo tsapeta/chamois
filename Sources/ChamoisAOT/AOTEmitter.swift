@@ -853,7 +853,7 @@ public enum AOTEmitter {
                 } else {
                     regCalleeHint.removeValue(forKey: ins.a)
                 }
-            case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_CONSTRUCT.rawValue):
+            case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue), UInt32(CH_OP_CONSTRUCT.rawValue):
                 if let cands = regCalleeHint[ins.b] {
                     callCandidatesAtPc[ins.pc] = cands
                 }
@@ -1911,7 +1911,7 @@ public enum AOTEmitter {
             case UInt32(CH_OP_CALL.rawValue):
                 lastCallWasPureFast = emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, hasExplicitThis: false, nregs: nregs, useScalarRegs: useScalarRegs, useCompactOps: useCompactOps, hasPropCache: hasPropCache, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, curFnId: fnId, callPc: pc, module: module, prefix: prefix, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[pc] ?? [], globalHint: callGlobalNameAtPc[pc], usedInlineLeafIds: &usedInlineLeafIds, into: &out)
 
-            case UInt32(CH_OP_CALL_THIS.rawValue):
+            case UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue):
                 lastCallWasPureFast = emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, hasExplicitThis: true, nregs: nregs, useScalarRegs: useScalarRegs, useCompactOps: useCompactOps, hasPropCache: hasPropCache, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, curFnId: fnId, callPc: pc, module: module, prefix: prefix, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[pc] ?? [], usedInlineLeafIds: &usedInlineLeafIds, into: &out)
 
             case UInt32(CH_OP_CALL_METHOD.rawValue):
@@ -2122,7 +2122,7 @@ public enum AOTEmitter {
                             out += "    _propValidMask &= ~\(clearMask)u;\n"
                             for k in 0..<propSlotCount where (clearMask & (1 << UInt32(k))) != 0 { mayBeCached.remove(k) }
                         }
-                    case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_CALL_METHOD.rawValue):
+                    case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue), UInt32(CH_OP_CALL_METHOD.rawValue):
                         var clearMask: UInt32 = 0
                         for r in 0..<nregs where lv.defs[idx].contains(r) {
                             clearMask |= propMaskByObjReg[r]
@@ -2346,7 +2346,7 @@ public enum AOTEmitter {
                  UInt32(CH_OP_CONSTRUCT.rawValue):
                 for r in b..<min(b + 1 + c, nregs) { u.insert(r) }
                 d.insert(a)
-            case UInt32(CH_OP_CALL_THIS.rawValue):
+            case UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue):
                 for r in b..<min(b + 2 + c, nregs) { u.insert(r) }
                 d.insert(a)
             case UInt32(CH_OP_SWITCH_INT.rawValue), UInt32(CH_OP_SWITCH_STR.rawValue):

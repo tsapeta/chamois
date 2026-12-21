@@ -395,7 +395,7 @@ enum AllocLoopOpt {
                 for k in 0..<ins.c { u |= bit(ins.b + 1 + k) }
                 useMask[i] = u
                 defMask[i] = bit(ins.a)
-            case UInt32(CH_OP_CALL_THIS.rawValue):
+            case UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue):
                 var u = bit(ins.b) | bit(ins.b + 1)
                 for k in 0..<ins.c { u |= bit(ins.b + 2 + k) }
                 useMask[i] = u

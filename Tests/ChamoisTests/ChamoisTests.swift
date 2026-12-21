@@ -19231,4 +19231,279 @@ struct ChamoisTests {
         #expect(vmAOT.readString(aotRes) == expected)
         withExtendedLifetime(lib) {}
     }
+
+    @Test("ES6 Proper Tail Calls and named function expression capture across interpreter, GC stress, JIT, and AOT UBSan")
+    func testProperTailCallsAndNFECapture() throws {
+        let src = """
+        (function() {
+            "use strict";
+            // 1. Named function expression self-binding captured by inner hoisted function + deep TCO
+            let nfeDone = 0;
+            (function selfFn(n) {
+                if (n === 0) { nfeDone = 1; return; }
+                function getSelf() { return selfFn; }
+                return getSelf()(n - 1);
+            }(20000));
+
+            // 2. Mutual recursion with method call, logical/ternary/coalesce/comma tail positions, and arguments/rest
+            const mutual = {
+                even(n, acc, ...rest) {
+                    if (n === 0) return acc + arguments.length + rest.length;
+                    return (0, n > 0 ? this.odd(n - 1, acc + 1, "x") : -1);
+                },
+                odd(n, acc) {
+                    return null ?? (true && this.even(n - 1, acc + 1));
+                }
+            };
+            const mutRes = mutual.even(20000, 0);
+
+            // 3. Tagged template in tail position
+            function tagRec(_, n, acc) {
+                if (n === 0) return acc;
+                return tagRec`${n - 1}${acc + 1}`;
+            }
+            const tagRes = tagRec(null, 20000, 0);
+
+            // 4. Non-direct eval alias in tail position (shadowed in outer sloppy scope)
+            let evalCount = 0;
+            function evalAlias(n) {
+                if (n === 0) { evalCount += 1; return "ok"; }
+                return evalAlias(n - 1);
+            }
+            const evalRes = (function() {
+                "use strict";
+                return eval(20000);
+            })();
+
+            // 5. Construct frame (`new F()`) must preserve `this` when a tail call returns a primitive
+            function Box(n) {
+                this.tag = "boxed";
+                return evalAlias(n);
+            }
+            const boxInst = new Box(500);
+
+            // 6. Optional chain in tail position: short-circuit must skip args and not invoke callee
+            let sideEff = 0;
+            function optTail(o) { return o?.fn(++sideEff); }
+            const optNil = optTail(null);
+
+            return [nfeDone, mutRes, tagRes, evalCount, evalRes, boxInst.tag, String(optNil), sideEff].join("|");
+        })()
+        """
+        let wrappedSrc = """
+        (function() {
+            var eval = function evalLoop(n) {
+                "use strict";
+                if (n === 0) return "ok";
+                return eval(n - 1);
+            };
+            return \(src);
+        })()
+        """
+        let expected = "1|20002|20000|1|ok|boxed|undefined|0"
+
+        let vm = JSVM()
+        #expect(try vm.evaluate(wrappedSrc, as: String.self) == expected)
+
+        let vmSmallNursery = JSVM(nurseryBytes: 4 * 1024, oldSemiSpaceBytes: 8 * 1024 * 1024)
+        #expect(try vmSmallNursery.evaluate(wrappedSrc, as: String.self) == expected)
+
+        let vmJIT = JSVM(nurseryBytes: 16 * 1024, oldSemiSpaceBytes: 8 * 1024 * 1024)
+        vmJIT.jitThreshold = 1
+        vmJIT.jitEnabled = true
+        #expect(try vmJIT.evaluate(wrappedSrc, as: String.self) == expected)
+
+        let vmAOT = JSVM()
+        let (aotRes, lib) = try vmAOT.evaluateAOT(wrappedSrc, ubsan: true)
+        #expect(vmAOT.readString(aotRes) == expected)
+        withExtendedLifetime(lib) {}
+
+        // Fuel exhaustion must still terminate infinite tail recursion cleanly.
+        let vmFuel = JSVM()
+        vmFuel.setFuelBudget(50_000)
+        do {
+            _ = try vmFuel.evaluate(#""use strict"; (function inf(n) { return inf(n + 1); }(0));"#)
+            Issue.record("expected VMError.outOfFuel")
+        } catch VMError.outOfFuel {
+            // expected
+        }
+    }
+
+    @Test("Stage 3 ES decorators and class accessor auto-accessors across interpreter, GC stress, and AOT UBSan")
+    func testStage3DecoratorsAndAutoAccessors() throws {
+        let src = """
+        (function() {
+            const log = [];
+
+            const ns = {
+                tag: "NS",
+                wrap(target, ctx) {
+                    log.push(this.tag + ":" + ctx.kind + ":" + String(ctx.name) + ":" + ctx.static);
+                    ctx.addInitializer(function() {
+                        log.push("init:" + ctx.kind + ":" + String(ctx.name));
+                    });
+                    if (ctx.kind === "method") {
+                        return function(...args) {
+                            return target.apply(this, args) * 10;
+                        };
+                    }
+                    if (ctx.kind === "field") {
+                        return function(v) { return v + 100; };
+                    }
+                    if (ctx.kind === "accessor") {
+                        return {
+                            get() { return target.get.call(this) + 1; },
+                            set(v) { target.set.call(this, v * 2); },
+                            init(v) { return v + 5; }
+                        };
+                    }
+                }
+            };
+
+            function classDec(tag) {
+                return function(C, ctx) {
+                    log.push("class:" + tag + ":" + ctx.name);
+                    ctx.addInitializer(function() { log.push("clsInit:" + tag); });
+                    return class extends C {
+                        extra() { return tag; }
+                    };
+                };
+            }
+
+            const compKey = "dynAcc";
+            @classDec("outer")
+            @(classDec("inner"))
+            class Demo {
+                @ns.wrap
+                field = 7;
+
+                @ns.wrap
+                accessor count = 10;
+
+                accessor plain = 3;
+                accessor [compKey] = 20;
+                accessor #priv = 4;
+
+                @ns.wrap
+                compute(x) {
+                    return x + this.#priv;
+                }
+
+                bumpPriv(d) {
+                    this.#priv += d;
+                    return this.#priv;
+                }
+            }
+
+            class StaticBox {
+                @ns.wrap
+                static accessor sVal = 9;
+            }
+
+            // Verify accessor [no LineTerminator here] ASI rule still parses separate fields
+            class AsiCheck {
+                accessor
+                x = 1;
+            }
+            const asi = new AsiCheck();
+
+            const d = new Demo();
+            const c0 = d.count;      // init(10) = 15, get() = 16
+            d.count = 12;            // set(12) -> backing 24, get() = 25
+            const c1 = d.count;
+            d.plain = 8;
+            const s0 = StaticBox.sVal; // init(9) = 14, get() = 15
+            StaticBox.sVal = 11;       // set(11) -> backing 22, get() = 23
+            const s1 = StaticBox.sVal;
+            d.dynAcc = 22;
+
+            // Verify invalid decorator return throws TypeError
+            let badThrew = false;
+            try {
+                function bad() { return 123; }
+                @bad class Bad {}
+            } catch (e) {
+                badThrew = (e instanceof TypeError);
+            }
+
+            return [
+                d.field,
+                c0,
+                c1,
+                d.plain,
+                s0,
+                s1,
+                d.dynAcc,
+                d.compute(2),
+                d.bumpPriv(6),
+                d.extra(),
+                Object.prototype.hasOwnProperty.call(asi, "accessor"),
+                asi.x,
+                badThrew,
+                log.join(",")
+            ].join("|");
+        })()
+        """
+        let expected = "107|16|25|8|15|23|22|60|10|outer|true|1|true|NS:field:field:false,NS:accessor:count:false,NS:method:compute:false,class:inner:Demo,class:outer:Demo,clsInit:inner,clsInit:outer,NS:accessor:sVal:true,init:accessor:sVal,init:field:field,init:accessor:count,init:method:compute"
+
+        let vm = JSVM()
+        #expect(try vm.evaluate(src, as: String.self) == expected)
+
+        let vmStress = JSVM()
+        vmStress.heap.gcStress = true
+        #expect(try vmStress.evaluate(src, as: String.self) == expected)
+
+        let vmAOT = JSVM()
+        let (aotRes, lib) = try vmAOT.evaluateAOT(src, ubsan: true)
+        #expect(vmAOT.readString(aotRes) == expected)
+        withExtendedLifetime(lib) {}
+    }
+
+    @Test("Source-phase import syntax and SafePerformPromiseAll ignore patched Promise.prototype.then")
+    func testSourcePhaseImportAndSafePerformPromiseAll() throws {
+        let mod = try JSCompiler.compileModule("""
+        import source from from '<module source>';
+        import source source from '<module source>';
+        export { from as s1, source as s2 };
+        """, moduleName: "source_phase_test.mjs")
+        #expect(mod.imports.count == 2)
+        #expect(mod.imports[0].phase == "source")
+        #expect(mod.imports[0].bindings.first?.localName == "from")
+        #expect(mod.imports[1].phase == "source")
+        #expect(mod.imports[1].bindings.first?.localName == "source")
+        #expect(mod.reexports.count == 2)
+        #expect(mod.reexports.allSatisfy { $0.isSourcePhase })
+
+        // Verify performPromiseThen & safePerformPromiseAll never invoke user-patched Promise.prototype.then
+        let vm = JSVM()
+        try vm.withBoundary {
+            _ = try vm.evaluate("""
+            globalThis.__thenHits = 0;
+            const origThen = Promise.prototype.then;
+            Promise.prototype.then = function(f, r) {
+                globalThis.__thenHits++;
+                return origThen.call(this, f, r);
+            };
+            """)
+            let p1 = try vm.createIntrinsicPromise()
+            let p2 = try vm.createIntrinsicPromise()
+            let r1 = vm.pinRoot(p1)
+            let r2 = vm.pinRoot(p2)
+            defer { vm.unpinRoot(r1); vm.unpinRoot(r2) }
+            let allP = try vm.safePerformPromiseAll([r1, r2])
+            let allPin = vm.pinRoot(allP)
+            defer { vm.unpinRoot(allPin) }
+            var resolved = false
+            let onFul = try vm.registerNativeFunction({ _, _, _ in
+                resolved = true
+                return .undefined
+            }, name: "", length: 1)
+            _ = try vm.performPromiseThen(vm.getRoot(allPin), onFulfilled: onFul)
+            try vm.settleIntrinsicPromise(vm.getRoot(r1), fulfilled: true, value: .number(1))
+            try vm.settleIntrinsicPromise(vm.getRoot(r2), fulfilled: true, value: .number(2))
+            try vm.drainMicrotasks()
+            #expect(resolved)
+            #expect(try vm.evaluate("globalThis.__thenHits", as: Double.self) == 0)
+        }
+    }
 }
