@@ -7368,6 +7368,17 @@ static inline uint32_t ch_interp_plain_call_target(ChVmState *vm, ChCallFrame *f
  * JSVM.callLocked does. The caller has synced vm->fp and checked the call depth, the realm, that
  * the closure is not a class constructor, and that the frame and its registers fit. Arguments
  * beyond the callee's registers go below them (argPtr), where JSVM.visitRoots finds them. */
+static inline int ch_interp_native_stack_low(void) {
+    uintptr_t low = 0;
+    size_t sz = 0;
+    if (!ch_thread_stack_bounds(&low, &sz)) return 0;
+    volatile uint8_t marker = 0;
+    uintptr_t cur = (uintptr_t)&marker;
+    size_t margin = sz / 4u;
+    if (margin > (256u << 10)) margin = (256u << 10);
+    return cur < low + margin;
+}
+
 static int32_t ch_interp_call_closure_nested(ChVmState *vm, uint32_t clOff, uint32_t fnId, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet) {
     const ChFuncMeta *fm = &vm->funcs[fnId];
     const uint32_t numRegs = fm->numRegs;
@@ -7504,7 +7515,10 @@ static int32_t ch_interp_iter_new_result(ChVmState *vm, uint32_t cap, int holes,
  * the spec's HasProperty and Get. The array, callback, thisArg, current element, and result stay
  * in a ChRootBlock across the calls. */
 static __attribute__((noinline)) int32_t ch_interp_array_iter(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
-    if (argc < 1u || vm->hasFuelLimit != 0 || vm->hostCallDepth >= vm->hostCallDepthMax || !ch_is_object(thisVal)) return CH_DISPATCH_FALLBACK;
+    if (argc < 1u || vm->hasFuelLimit != 0 || vm->hostCallDepth >= vm->hostCallDepthMax ||
+        (vm->hostCallDepth >= 16u && ch_interp_native_stack_low()) || !ch_is_object(thisVal)) {
+        return CH_DISPATCH_FALLBACK;
+    }
     uint8_t *cage = vm->cageBase;
     const uint32_t off = ch_as_ptr(thisVal);
     if (off == 0) return CH_DISPATCH_FALLBACK;
@@ -7667,6 +7681,7 @@ static __attribute__((noinline)) int32_t ch_interp_gen_next(
 ) {
     if (fp == NULL || vm->genShapeId == 0 || vm->iterResultShape == 0 ||
         vm->hasFuelLimit != 0 || vm->hostCallDepth >= vm->hostCallDepthMax ||
+        (vm->hostCallDepth >= 16u && ch_interp_native_stack_low()) ||
         !ch_is_object(thisVal)) {
         return CH_DISPATCH_FALLBACK;
     }
@@ -7850,7 +7865,10 @@ static __attribute__((noinline)) int32_t ch_interp_coll_for_each(
     uint32_t argc,
     uint64_t *out
 ) {
-    if (argc < 1u || vm->hasFuelLimit != 0 || vm->hostCallDepth >= vm->hostCallDepthMax) return CH_DISPATCH_FALLBACK;
+    if (argc < 1u || vm->hasFuelLimit != 0 || vm->hostCallDepth >= vm->hostCallDepthMax ||
+        (vm->hostCallDepth >= 16u && ch_interp_native_stack_low())) {
+        return CH_DISPATCH_FALLBACK;
+    }
     const uint32_t isSet = (kind == CH_NATIVE_FAST_SET_FOR_EACH) ? 1u : 0u;
     ChCollTable *t = ch_interp_coll_table(vm, thisVal, isSet);
     if (t == NULL) return CH_DISPATCH_FALLBACK;

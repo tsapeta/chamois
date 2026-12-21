@@ -56,6 +56,7 @@ enum NodeModule {
         var names: [String] = [
             "assert",
             "assert/strict",
+            "async_hooks",
             "buffer",
             "crypto",
             "events",

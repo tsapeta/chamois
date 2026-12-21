@@ -2352,16 +2352,47 @@ extension JSVM {
         }
 
         // @ref LLP 0007#es-module-graph-and-top-level-await -- import.meta has null prototype; dynamic import() snapshots options.with once and defers handler to a microtask
-        // __ch_import_meta(moduleName) -> ordinary object distinct per module
+        // __ch_import_meta(moduleName) -> ordinary null-prototype object distinct per module,
+        // populated with standard Node/WHATWG `url` (and `filename`/`dirname` for filesystem modules).
         let importMetaFn = try registerNativeFunction({ vm, _, args in
             let modName = args.first.flatMap { vm.readString($0) } ?? "<module>"
             if let existing = vm.moduleImportMetas[modName] {
                 return existing
             }
             let metaPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
-            let metaVal = JSValue.object(metaPtr)
-            vm.moduleImportMetas[modName] = metaVal
-            return metaVal
+            let metaIdx = vm.pushTempRoot(.object(metaPtr))
+            defer { vm.popTempRoots(to: metaIdx) }
+
+            let isWinAbs = modName.count >= 3 && {
+                let u = Array(modName.utf8)
+                return ((u[0] >= 65 && u[0] <= 90) || (u[0] >= 97 && u[0] <= 122))
+                    && u[1] == 58 && (u[2] == 47 || u[2] == 92)
+            }()
+            if modName.hasPrefix("/") || isWinAbs {
+                let fileURL = URL(fileURLWithPath: modName)
+                let urlVal = try vm.allocString(fileURL.absoluteString)
+                try vm.defineOwnProperty(vm.tempRoot(at: metaIdx), atomId: vm.internAtom("url"), value: urlVal, attrs: .defaultData)
+                let fnVal = try vm.allocString(fileURL.path)
+                try vm.defineOwnProperty(vm.tempRoot(at: metaIdx), atomId: vm.internAtom("filename"), value: fnVal, attrs: .defaultData)
+                let dnVal = try vm.allocString(fileURL.deletingLastPathComponent().path)
+                try vm.defineOwnProperty(vm.tempRoot(at: metaIdx), atomId: vm.internAtom("dirname"), value: dnVal, attrs: .defaultData)
+            } else if modName.hasPrefix("file://") {
+                let urlVal = try vm.allocString(modName)
+                try vm.defineOwnProperty(vm.tempRoot(at: metaIdx), atomId: vm.internAtom("url"), value: urlVal, attrs: .defaultData)
+                if let fileURL = URL(string: modName) {
+                    let fnVal = try vm.allocString(fileURL.path)
+                    try vm.defineOwnProperty(vm.tempRoot(at: metaIdx), atomId: vm.internAtom("filename"), value: fnVal, attrs: .defaultData)
+                    let dnVal = try vm.allocString(fileURL.deletingLastPathComponent().path)
+                    try vm.defineOwnProperty(vm.tempRoot(at: metaIdx), atomId: vm.internAtom("dirname"), value: dnVal, attrs: .defaultData)
+                }
+            } else if modName.contains("://") {
+                let urlVal = try vm.allocString(modName)
+                try vm.defineOwnProperty(vm.tempRoot(at: metaIdx), atomId: vm.internAtom("url"), value: urlVal, attrs: .defaultData)
+            }
+
+            let finalMeta = vm.tempRoot(at: metaIdx)
+            vm.moduleImportMetas[modName] = finalMeta
+            return finalMeta
         }, name: "__ch_import_meta", length: 1)
         try defineBuiltin(.object(globalObject), name: "__ch_import_meta", value: importMetaFn, attrs: .builtinMethod)
 

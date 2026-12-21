@@ -1608,9 +1608,9 @@ public final class JSVM: GCRootVisitor {
     }
 
     #if DEBUG
-    private static let maxHostCallDepth: UInt32 = 48
+    private static let maxHostCallDepth: UInt32 = 128
     #else
-    private static let maxHostCallDepth: UInt32 = 96
+    private static let maxHostCallDepth: UInt32 = 256
     #endif
 
     /// Optional log sinks for `console.log`/`info`/`debug`, `console.warn`, and `console.error`.

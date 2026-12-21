@@ -86,6 +86,7 @@ public enum NodeBuiltins {
     public static let allCanonicalNames: [String] = [
         "node:assert",
         "node:assert/strict",
+        "node:async_hooks",
         "node:buffer",
         "node:child_process",
         "node:crypto",
@@ -166,6 +167,9 @@ public enum NodeBuiltins {
         }
         loader.registerBuiltinModule(canonicalName: "node:assert/strict", aliases: aliases("assert/strict")) { vm in
             try NodeAssert.buildModule(on: vm, strict: true)
+        }
+        loader.registerBuiltinModule(canonicalName: "node:async_hooks", aliases: aliases("async_hooks")) { vm in
+            try NodeAsyncHooks.buildModule(on: vm)
         }
         loader.registerBuiltinModule(canonicalName: "node:path", aliases: aliases("path")) { vm in
             try NodePath.buildModule(on: vm, win32Default: NodePath.hostIsWindows)
