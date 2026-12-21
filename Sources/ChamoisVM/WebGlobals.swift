@@ -534,8 +534,6 @@ private final class StreamingFetchDelegate: NSObject, URLSessionDataDelegate, @u
         let finalPairs = hdrPairs
         let isNullBodyStatus = (status == 204 || status == 205 || status == 304)
 
-        completionHandler(.allow)
-
         entry.headersHandle.resolve { vm in
             let respHeaders = JSHeadersBox(entries: finalPairs)
             let box = JSResponseBox(
@@ -604,6 +602,8 @@ private final class StreamingFetchDelegate: NSObject, URLSessionDataDelegate, @u
             }
             return vm.tempRoot(at: respIdx)
         }
+
+        completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -3014,8 +3014,18 @@ extension JSVM {
                 urlReq.httpBody = bodyData
             }
             let origURLStr = nsURL.absoluteString
-            if let customSession {
-                let task = customSession.dataTask(with: urlReq) { data, response, error in
+            // On Apple platforms, use StreamingFetchDelegate (URLSessionDataDelegate) for live
+            // incremental body streaming. On swift-corelibs-foundation (FoundationNetworking),
+            // URLSessionDataDelegate's response completionHandler pauses/resumes libcurl's
+            // multi-handle and can deadlock on chunked/keep-alive reuse, so use URLSession.shared's
+            // completion-handler dataTask and expose Response.body as a ReadableStream over the data.
+            #if canImport(FoundationNetworking)
+            let completionSession: URLSession? = customSession ?? URLSession.shared
+            #else
+            let completionSession: URLSession? = customSession
+            #endif
+            if let completionSession {
+                let task = completionSession.dataTask(with: urlReq) { data, response, error in
                     if let error {
                         handle.reject { vm in
                             try vm.makeError(name: "TypeError", message: "fetch failed: \(error.localizedDescription)")
