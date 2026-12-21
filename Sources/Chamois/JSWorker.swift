@@ -1043,6 +1043,7 @@ public enum JSWorkers {
             guard let parentLoop = s.parentLoop else { return }
             let pin = s.onLifecyclePin
             let wasRefed = s.refed
+            let mainPortId = s.mainPortId
             if finalize {
                 s.exited = true
                 s.exitCode = finalCode
@@ -1057,6 +1058,9 @@ public enum JSWorkers {
                         if let pin { vm.unpinRoot(pin) }
                         if wasRefed { parentLoop.endAsyncOp() }
                     }
+                }
+                if finalize && mainPortId > 0 {
+                    JSMessagePortRegistry.shared.drainNow(portId: mainPortId, on: vm)
                 }
                 guard let pin else { return }
                 let cb = vm.getRoot(pin)

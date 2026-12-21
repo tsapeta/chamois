@@ -647,7 +647,7 @@ ChTlsConn *ch_tls_client_handshake(
 
         ss = InitializeSecurityContextW(
             &conn->hCred, &conn->hCtxt, wTarget, reqFlags, 0, 0, &inDesc, 0,
-            NULL, &stepOutDesc, &outFlags, &ts
+            &conn->hCtxt, &stepOutDesc, &outFlags, &ts
         );
 
         if (ss == SEC_E_INCOMPLETE_MESSAGE) {
@@ -896,7 +896,7 @@ ChTlsConn *ch_tls_server_handshake(
             &inDesc,
             reqFlags,
             0,
-            firstStep ? &conn->hCtxt : NULL,
+            &conn->hCtxt,
             &outDesc,
             &outFlags,
             &ts
@@ -948,6 +948,67 @@ ChTlsConn *ch_tls_server_handshake(
         outInfo->authorized = 1;
     }
     return conn;
+}
+
+static int ch_win_renegotiate(ChTlsConn *conn) {
+    DWORD reqFlags = conn->isServer
+        ? (ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT | ASC_REQ_CONFIDENTIALITY | ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_STREAM)
+        : (ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM | ISC_REQ_USE_SUPPLIED_CREDS);
+    DWORD outFlags = 0;
+    TimeStamp ts;
+    SECURITY_STATUS ss = SEC_I_CONTINUE_NEEDED;
+    uint8_t tmp[16384];
+
+    while (ss == SEC_I_CONTINUE_NEEDED || ss == SEC_E_INCOMPLETE_MESSAGE) {
+        if (conn->encLen == 0 || ss == SEC_E_INCOMPLETE_MESSAGE) {
+            int32_t recvErr = 0;
+            int64_t r = ch_tcp_recv(conn->fd, tmp, sizeof(tmp), &recvErr);
+            if (r <= 0) return 0;
+            if (!ch_win_buf_append(&conn->encBuf, &conn->encLen, &conn->encCap, tmp, (size_t)r)) return 0;
+        }
+        SecBuffer inBufs[2];
+        inBufs[0].pvBuffer = conn->encBuf;
+        inBufs[0].cbBuffer = (unsigned long)conn->encLen;
+        inBufs[0].BufferType = SECBUFFER_TOKEN;
+        inBufs[1].pvBuffer = NULL;
+        inBufs[1].cbBuffer = 0;
+        inBufs[1].BufferType = SECBUFFER_EMPTY;
+        SecBufferDesc inDesc = { SECBUFFER_VERSION, 2, inBufs };
+
+        SecBuffer outBuf = { 0, SECBUFFER_TOKEN, NULL };
+        SecBufferDesc outDesc = { SECBUFFER_VERSION, 1, &outBuf };
+
+        EnterCriticalSection(&conn->ioLock);
+        if (conn->isServer) {
+            ss = AcceptSecurityContext(
+                &conn->hCred, &conn->hCtxt, &inDesc, reqFlags, 0,
+                &conn->hCtxt, &outDesc, &outFlags, &ts
+            );
+        } else {
+            ss = InitializeSecurityContextW(
+                &conn->hCred, &conn->hCtxt, NULL, reqFlags, 0, 0, &inDesc, 0,
+                &conn->hCtxt, &outDesc, &outFlags, &ts
+            );
+        }
+        LeaveCriticalSection(&conn->ioLock);
+
+        if (ss == SEC_E_INCOMPLETE_MESSAGE) continue;
+        if (outBuf.cbBuffer > 0 && outBuf.pvBuffer) {
+            int32_t sendErr = 0;
+            int64_t sent = ch_tcp_send_all(conn->fd, outBuf.pvBuffer, outBuf.cbBuffer, &sendErr);
+            FreeContextBuffer(outBuf.pvBuffer);
+            if (sent < 0) return 0;
+        }
+        if (inBufs[1].BufferType == SECBUFFER_EXTRA && inBufs[1].cbBuffer > 0) {
+            size_t extra = inBufs[1].cbBuffer;
+            memmove(conn->encBuf, conn->encBuf + (conn->encLen - extra), extra);
+            conn->encLen = extra;
+        } else {
+            conn->encLen = 0;
+        }
+        if (ss != SEC_E_OK && ss != SEC_I_CONTINUE_NEEDED) return 0;
+    }
+    return 1;
 }
 
 int32_t ch_tls_wait_readable(ChTlsConn *conn, int32_t timeoutMs) {
@@ -1022,6 +1083,11 @@ int64_t ch_tls_read(ChTlsConn *conn, void *buf, size_t len, int32_t *outErrCode)
                 }
                 if (ss == SEC_I_CONTEXT_EXPIRED) {
                     conn->eof = 1;
+                } else if (ss == SEC_I_RENEGOTIATE) {
+                    if (!ch_win_renegotiate(conn)) {
+                        if (outErrCode) *outErrCode = CH_NET_ERR_ECONNRESET;
+                        return -1;
+                    }
                 }
                 if (conn->decOff < conn->decLen) {
                     size_t avail = conn->decLen - conn->decOff;
@@ -1133,6 +1199,8 @@ void ch_tls_shutdown_write(ChTlsConn *conn) {
     SecBufferDesc shutDesc = { SECBUFFER_VERSION, 1, &shutBuf };
     EnterCriticalSection(&conn->ioLock);
     if (ApplyControlToken(&conn->hCtxt, &shutDesc) == SEC_E_OK) {
+        SecBuffer inEmpty = { 0, SECBUFFER_EMPTY, NULL };
+        SecBufferDesc inEmptyDesc = { SECBUFFER_VERSION, 1, &inEmpty };
         SecBuffer outBuf = { 0, SECBUFFER_TOKEN, NULL };
         SecBufferDesc outDesc = { SECBUFFER_VERSION, 1, &outBuf };
         DWORD outFlags = 0;
@@ -1140,15 +1208,15 @@ void ch_tls_shutdown_write(ChTlsConn *conn) {
         SECURITY_STATUS ss;
         if (conn->isServer) {
             ss = AcceptSecurityContext(
-                &conn->hCred, &conn->hCtxt, NULL,
+                &conn->hCred, &conn->hCtxt, &inEmptyDesc,
                 ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT | ASC_REQ_CONFIDENTIALITY | ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_STREAM,
-                0, NULL, &outDesc, &outFlags, &ts
+                0, &conn->hCtxt, &outDesc, &outFlags, &ts
             );
         } else {
             ss = InitializeSecurityContextW(
                 &conn->hCred, &conn->hCtxt, NULL,
                 ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM,
-                0, 0, NULL, 0, NULL, &outDesc, &outFlags, &ts
+                0, 0, &inEmptyDesc, 0, &conn->hCtxt, &outDesc, &outFlags, &ts
             );
         }
         if ((ss == SEC_E_OK || ss == SEC_I_CONTEXT_EXPIRED) && outBuf.cbBuffer > 0 && outBuf.pvBuffer) {

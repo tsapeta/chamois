@@ -933,42 +933,62 @@ public final class JSMessagePortRegistry: @unchecked Sendable {
         }
     }
 
-    private func scheduleDrainLocked(ep: PortEndpoint, loop: JSEventLoop) {
-        loop.post { vm in
-            while true {
-                var shouldCloseAfterLoop = false
-                let next: (wire: JSStructuredWireValue, pin: HostRoot)? = ep.state.withLock { s in
-                    guard !s.closed, s.started, s.ownerLoop === loop, let pin = s.onDeliverPin else {
-                        s.drainScheduled = false
-                        return nil
-                    }
-                    if s.queue.isEmpty {
-                        s.drainScheduled = false
-                        if s.closeWhenEmpty {
-                            shouldCloseAfterLoop = true
-                        }
-                        return nil
-                    }
-                    return (s.queue.removeFirst(), pin)
+    /// Synchronously drains all currently queued messages on `portId` onto `vm` (must be called on
+    /// `vm`'s thread). Used right before emitting a worker's `"exit"` lifecycle event so messages
+    /// posted right before exit are never overtaken by `"exit"`, even if the worker exited before
+    /// the parent constructor finished starting the port.
+    public func drainNow(portId: Int64, on vm: JSVM) {
+        guard let ep = table.withLock({ $0.endpoints[portId] }) else { return }
+        let loop = vm.ensureEventLoop()
+        drainOnCurrentThread(ep: ep, loop: loop, vm: vm, clearScheduled: false)
+    }
+
+    private func drainOnCurrentThread(
+        ep: PortEndpoint,
+        loop: JSEventLoop,
+        vm: JSVM,
+        clearScheduled: Bool
+    ) {
+        while true {
+            var shouldCloseAfterLoop = false
+            let next: (wire: JSStructuredWireValue, pin: HostRoot)? = ep.state.withLock { s in
+                guard !s.closed, s.started, s.ownerLoop === loop, let pin = s.onDeliverPin else {
+                    if clearScheduled { s.drainScheduled = false }
+                    return nil
                 }
-                if shouldCloseAfterLoop {
-                    self.close(portId: ep.id, ownerVM: vm)
-                    break
+                if s.queue.isEmpty {
+                    if clearScheduled { s.drainScheduled = false }
+                    if s.closeWhenEmpty {
+                        shouldCloseAfterLoop = true
+                    }
+                    return nil
                 }
-                guard let next else { break }
-                let cb = vm.getRoot(next.pin)
-                let cbMark = vm.pushTempRoot(cb)
-                defer { vm.popTempRoots(to: cbMark) }
-                do {
-                    let msgVal = try next.wire.deserialize(into: vm)
-                    let mIdx = vm.pushTempRoot(msgVal)
-                    _ = try vm.call(vm.tempRoot(at: cbMark), thisVal: .undefined, args: [vm.tempRoot(at: mIdx), .bool(false)])
-                } catch {
-                    let errVal = try vm.errorValue(from: error)
+                return (s.queue.removeFirst(), pin)
+            }
+            if shouldCloseAfterLoop {
+                self.close(portId: ep.id, ownerVM: vm)
+                break
+            }
+            guard let next else { break }
+            let cb = vm.getRoot(next.pin)
+            let cbMark = vm.pushTempRoot(cb)
+            defer { vm.popTempRoots(to: cbMark) }
+            do {
+                let msgVal = try next.wire.deserialize(into: vm)
+                let mIdx = vm.pushTempRoot(msgVal)
+                _ = try vm.call(vm.tempRoot(at: cbMark), thisVal: .undefined, args: [vm.tempRoot(at: mIdx), .bool(false)])
+            } catch {
+                if let errVal = try? vm.errorValue(from: error) {
                     let eIdx = vm.pushTempRoot(errVal)
-                    _ = try vm.call(vm.tempRoot(at: cbMark), thisVal: .undefined, args: [vm.tempRoot(at: eIdx), .bool(true)])
+                    _ = try? vm.call(vm.tempRoot(at: cbMark), thisVal: .undefined, args: [vm.tempRoot(at: eIdx), .bool(true)])
                 }
             }
+        }
+    }
+
+    private func scheduleDrainLocked(ep: PortEndpoint, loop: JSEventLoop) {
+        loop.post { vm in
+            self.drainOnCurrentThread(ep: ep, loop: loop, vm: vm, clearScheduled: true)
         }
     }
 }
