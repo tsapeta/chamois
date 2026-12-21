@@ -343,10 +343,12 @@ private final class JSResponseBox {
     let type: String
     let headers: JSHeadersBox
     var body: Data
+    var hasBody: Bool
     var bodyUsed: Bool = false
 
     init(
         body: Data = Data(),
+        hasBody: Bool = true,
         status: Int = 200,
         statusText: String = "",
         url: String = "",
@@ -355,6 +357,7 @@ private final class JSResponseBox {
         headers: JSHeadersBox = JSHeadersBox()
     ) {
         self.body = body
+        self.hasBody = hasBody
         self.status = status
         self.statusText = statusText
         self.url = url
@@ -370,13 +373,303 @@ private final class JSRequestBox {
     let url: String
     let method: String
     let headers: JSHeadersBox
-    let body: Data?
+    var body: Data?
+    var hasBody: Bool
+    var bodyUsed: Bool = false
 
-    init(url: String, method: String, headers: JSHeadersBox, body: Data?) {
+    init(url: String, method: String, headers: JSHeadersBox, body: Data?, hasBody: Bool? = nil) {
         self.url = url
         self.method = method
         self.headers = headers
         self.body = body
+        self.hasBody = hasBody ?? (body != nil)
+    }
+}
+
+private final class PendingFetchUploadBox {
+    let reqBox: JSRequestBox
+    let handle: JSAsyncPromiseHandle
+    let startNetwork: (JSVM, JSRequestBox, Data?, JSAsyncPromiseHandle) throws -> Void
+
+    init(
+        reqBox: JSRequestBox,
+        handle: JSAsyncPromiseHandle,
+        startNetwork: @escaping (JSVM, JSRequestBox, Data?, JSAsyncPromiseHandle) throws -> Void
+    ) {
+        self.reqBox = reqBox
+        self.handle = handle
+        self.startNetwork = startNetwork
+    }
+}
+
+private enum PendingFetchUploads {
+    struct State {
+        var nextId: Int = 1
+        var map: [Int: PendingFetchUploadBox] = [:]
+    }
+    static let lock = ChamoisLock<State>(initialState: State())
+
+    static func insert(_ box: PendingFetchUploadBox) -> Int {
+        lock.withLock { s in
+            let id = s.nextId
+            s.nextId += 1
+            s.map[id] = box
+            return id
+        }
+    }
+
+    static func take(_ id: Int) -> PendingFetchUploadBox? {
+        lock.withLock { $0.map.removeValue(forKey: id) }
+    }
+}
+
+private final class StreamingFetchEntry: @unchecked Sendable {
+    let lock = ChamoisLock<State>(initialState: State())
+    let eventLoop: JSEventLoop
+    let origURLStr: String
+    let headersHandle: JSAsyncPromiseHandle
+    let respProtoRoot: Int
+    let respShapeId: UInt32
+    let hdrProtoRoot: Int
+    let hdrShapeId: UInt32
+    var task: URLSessionDataTask?
+
+    struct State {
+        var headersReceived: Bool = false
+        var rootsReady: Bool = false
+        var rootsUnpinned: Bool = false
+        var completed: Bool = false
+        var completionErrorMessage: String? = nil
+        var cancelledByJS: Bool = false
+        var pendingChunks: [Data] = []
+        var enqueueRoot: HostRoot? = nil
+        var closeRoot: HostRoot? = nil
+        var errorRoot: HostRoot? = nil
+    }
+
+    init(
+        eventLoop: JSEventLoop,
+        origURLStr: String,
+        headersHandle: JSAsyncPromiseHandle,
+        respProtoRoot: Int,
+        respShapeId: UInt32,
+        hdrProtoRoot: Int,
+        hdrShapeId: UInt32
+    ) {
+        self.eventLoop = eventLoop
+        self.origURLStr = origURLStr
+        self.headersHandle = headersHandle
+        self.respProtoRoot = respProtoRoot
+        self.respShapeId = respShapeId
+        self.hdrProtoRoot = hdrProtoRoot
+        self.hdrShapeId = hdrShapeId
+    }
+
+    func unpinRootsOnVMThread(_ vm: JSVM) {
+        let roots: (HostRoot?, HostRoot?, HostRoot?) = lock.withLock { s in
+            guard s.rootsReady && !s.rootsUnpinned else { return (nil, nil, nil) }
+            s.rootsUnpinned = true
+            let r = (s.enqueueRoot, s.closeRoot, s.errorRoot)
+            s.enqueueRoot = nil
+            s.closeRoot = nil
+            s.errorRoot = nil
+            return r
+        }
+        if let r = roots.0 { vm.unpinRoot(r) }
+        if let r = roots.1 { vm.unpinRoot(r) }
+        if let r = roots.2 { vm.unpinRoot(r) }
+    }
+}
+
+private final class StreamingFetchDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    static let sharedDelegate = StreamingFetchDelegate()
+    static let sharedSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        return URLSession(configuration: cfg, delegate: sharedDelegate, delegateQueue: nil)
+    }()
+
+    private let entries = ChamoisLock<[Int: StreamingFetchEntry]>(initialState: [:])
+
+    func register(task: URLSessionDataTask, entry: StreamingFetchEntry) {
+        entry.task = task
+        entries.withLock { $0[task.taskIdentifier] = entry }
+    }
+
+    func cancel(taskId: Int) {
+        if let entry = entries.withLock({ $0[taskId] }) {
+            entry.lock.withLock { $0.cancelledByJS = true }
+            entry.task?.cancel()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let entry = entries.withLock({ $0[dataTask.taskIdentifier] }) else {
+            completionHandler(.cancel)
+            return
+        }
+        entry.lock.withLock { $0.headersReceived = true }
+
+        let status: Int
+        let statusText: String
+        let finalURL: String
+        var hdrPairs: [(String, String)] = []
+        if let http = response as? HTTPURLResponse {
+            status = http.statusCode
+            statusText = HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            finalURL = http.url?.absoluteString ?? entry.origURLStr
+            for (k, v) in http.allHeaderFields {
+                hdrPairs.append(("\(k)", "\(v)"))
+            }
+        } else {
+            status = 200
+            statusText = "OK"
+            finalURL = response.url?.absoluteString ?? entry.origURLStr
+        }
+        let redirected = finalURL != entry.origURLStr
+        let finalPairs = hdrPairs
+        let isNullBodyStatus = (status == 204 || status == 205 || status == 304)
+
+        completionHandler(.allow)
+
+        entry.headersHandle.resolve { vm in
+            let respHeaders = JSHeadersBox(entries: finalPairs)
+            let box = JSResponseBox(
+                body: Data(),
+                hasBody: !isNullBodyStatus,
+                status: status,
+                statusText: statusText,
+                url: finalURL,
+                redirected: redirected,
+                type: "basic",
+                headers: respHeaders
+            )
+            let proto = vm.getOldIntrinsicRoot(entry.respProtoRoot).asPtr!
+            let respVal = try vm.allocHostObject(box, shapeId: entry.respShapeId, proto: proto)
+            let respIdx = vm.pushTempRoot(respVal)
+            defer { vm.popTempRoots(to: respIdx) }
+
+            if !isNullBodyStatus {
+                let taskId = dataTask.taskIdentifier
+                let cancelFn = vm.getGlobal("__ch_fetch_cancel_task")
+                let createPush = vm.getGlobal("__ch_stream_create_push_task")
+                let pushObj = try vm.call(createPush, thisVal: .undefined, args: [cancelFn, .number(Double(taskId))])
+                let pushIdx = vm.pushTempRoot(pushObj)
+                let streamVal = try vm.getPropertyThrowing(vm.tempRoot(at: pushIdx), atomId: vm.internAtom("stream"))
+                let streamIdx = vm.pushTempRoot(streamVal)
+                let enqVal = try vm.getPropertyThrowing(vm.tempRoot(at: pushIdx), atomId: vm.internAtom("enqueue"))
+                let enqRoot = vm.pinRoot(enqVal)
+                let clsVal = try vm.getPropertyThrowing(vm.tempRoot(at: pushIdx), atomId: vm.internAtom("close"))
+                let clsRoot = vm.pinRoot(clsVal)
+                let errVal = try vm.getPropertyThrowing(vm.tempRoot(at: pushIdx), atomId: vm.internAtom("error"))
+                let errRoot = vm.pinRoot(errVal)
+
+                try vm.attachBodyStream(for: vm.tempRoot(at: respIdx), stream: vm.tempRoot(at: streamIdx))
+
+                let (buffered, alreadyDone, errMsg): ([Data], Bool, String?) = entry.lock.withLock { s in
+                    s.enqueueRoot = enqRoot
+                    s.closeRoot = clsRoot
+                    s.errorRoot = errRoot
+                    s.rootsReady = true
+                    let chunks = s.pendingChunks
+                    s.pendingChunks.removeAll(keepingCapacity: false)
+                    return (chunks, s.completed, s.completionErrorMessage)
+                }
+
+                for chunk in buffered {
+                    if !chunk.isEmpty {
+                        let u8 = try chunk.withUnsafeBytes { rawBuf in
+                            try vm.allocTypedArray(copying: rawBuf.bindMemory(to: UInt8.self)).typedArray
+                        }
+                        let u8Idx = vm.pushTempRoot(u8)
+                        _ = try vm.call(vm.getRoot(enqRoot), thisVal: .undefined, args: [vm.tempRoot(at: u8Idx)])
+                        vm.popTempRoots(to: u8Idx)
+                    }
+                }
+                if alreadyDone {
+                    if let msg = errMsg {
+                        let jsErr = try vm.makeError(name: "TypeError", message: msg)
+                        let eIdx = vm.pushTempRoot(jsErr)
+                        _ = try vm.call(vm.getRoot(errRoot), thisVal: .undefined, args: [vm.tempRoot(at: eIdx)])
+                        vm.popTempRoots(to: eIdx)
+                    } else {
+                        _ = try vm.call(vm.getRoot(clsRoot), thisVal: .undefined, args: [])
+                    }
+                    entry.unpinRootsOnVMThread(vm)
+                }
+            }
+            return vm.tempRoot(at: respIdx)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !data.isEmpty, let entry = entries.withLock({ $0[dataTask.taskIdentifier] }) else { return }
+        let shouldPost: Bool = entry.lock.withLock { s in
+            if s.cancelledByJS || s.rootsUnpinned { return false }
+            if s.rootsReady {
+                return true
+            }
+            s.pendingChunks.append(data)
+            return false
+        }
+        guard shouldPost else { return }
+        entry.eventLoop.post { vm in
+            let enqRoot: HostRoot? = entry.lock.withLock { s in
+                (s.rootsReady && !s.rootsUnpinned && !s.cancelledByJS) ? s.enqueueRoot : nil
+            }
+            guard let enqRoot else { return }
+            let u8 = try data.withUnsafeBytes { rawBuf in
+                try vm.allocTypedArray(copying: rawBuf.bindMemory(to: UInt8.self)).typedArray
+            }
+            let u8Idx = vm.pushTempRoot(u8)
+            defer { vm.popTempRoots(to: u8Idx) }
+            _ = try vm.call(vm.getRoot(enqRoot), thisVal: .undefined, args: [vm.tempRoot(at: u8Idx)])
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let entry = entries.withLock({ $0.removeValue(forKey: task.taskIdentifier) }) else { return }
+        let headersReceived: Bool = entry.lock.withLock { s in
+            s.completed = true
+            if let error, !s.cancelledByJS {
+                s.completionErrorMessage = "fetch failed: \(error.localizedDescription)"
+            }
+            return s.headersReceived
+        }
+        if !headersReceived {
+            let msg = error.map { "fetch failed: \($0.localizedDescription)" } ?? "fetch failed"
+            entry.headersHandle.reject { vm in
+                try vm.makeError(name: "TypeError", message: msg)
+            }
+            entry.eventLoop.postCompletion(work: { _ in }, cleanup: nil)
+            return
+        }
+        entry.eventLoop.postCompletion(
+            work: { vm in
+                let (clsRoot, errRoot, errMsg, cancelled): (HostRoot?, HostRoot?, String?, Bool) = entry.lock.withLock { s in
+                    guard s.rootsReady && !s.rootsUnpinned else { return (nil, nil, nil, s.cancelledByJS) }
+                    return (s.closeRoot, s.errorRoot, s.completionErrorMessage, s.cancelledByJS)
+                }
+                if !cancelled {
+                    if let msg = errMsg, let errRoot {
+                        let jsErr = try vm.makeError(name: "TypeError", message: msg)
+                        let eIdx = vm.pushTempRoot(jsErr)
+                        _ = try vm.call(vm.getRoot(errRoot), thisVal: .undefined, args: [vm.tempRoot(at: eIdx)])
+                        vm.popTempRoots(to: eIdx)
+                    } else if let clsRoot {
+                        _ = try vm.call(vm.getRoot(clsRoot), thisVal: .undefined, args: [])
+                    }
+                }
+                entry.unpinRootsOnVMThread(vm)
+            },
+            cleanup: { vm in
+                entry.unpinRootsOnVMThread(vm)
+            }
+        )
     }
 }
 
@@ -400,12 +693,13 @@ public extension JSVM {
             let webStartId = nativeFunctions.count
             try installBase64Globals()
             try installTextEncoderDecoderGlobals()
+            try installWebStreamsGlobals()
             try installStructuredCloneGlobal()
             try installCryptoGlobal()
             let (urlParamsProtoRoot, urlParamsShapeId) = try installURLGlobals()
             if options.enableFetch {
                 try installFetchGlobals(
-                    session: options.urlSession ?? URLSession.shared,
+                    session: options.urlSession,
                     eventLoop: loop,
                     urlParamsProtoRoot: urlParamsProtoRoot,
                     urlParamsShapeId: urlParamsShapeId
@@ -425,7 +719,7 @@ public extension JSVM {
 
 // MARK: - Buffer Source Helper
 
-private extension JSVM {
+extension JSVM {
     /// Extracts raw bytes from an `ArrayBuffer`, `SharedArrayBuffer`, `TypedArray`, or `DataView`.
     func extractBufferSourceBytes(_ val: JSValue) throws -> [UInt8] {
         syncFromC()
@@ -2015,13 +2309,71 @@ private extension JSVM {
         return (Data((try toJSString(val)).utf8), "text/plain;charset=UTF-8")
     }
 
+    func attachBodyStream(for owner: JSValue, stream: JSValue) throws {
+        let oIdx = pushTempRoot(owner)
+        let sIdx = pushTempRoot(stream)
+        defer { popTempRoots(to: oIdx) }
+        let wm = getGlobal("__ch_body_streams")
+        guard wm.isObject else { return }
+        let wmIdx = pushTempRoot(wm)
+        let setFn = try getPropertyThrowing(tempRoot(at: wmIdx), atomId: internAtom("set"))
+        _ = try call(setFn, thisVal: tempRoot(at: wmIdx), args: [tempRoot(at: oIdx), tempRoot(at: sIdx)])
+    }
+
+    func getBodyStream(for owner: JSValue) throws -> JSValue? {
+        let oIdx = pushTempRoot(owner)
+        defer { popTempRoots(to: oIdx) }
+        let wm = getGlobal("__ch_body_streams")
+        guard wm.isObject else { return nil }
+        let wmIdx = pushTempRoot(wm)
+        let getFn = try getPropertyThrowing(tempRoot(at: wmIdx), atomId: internAtom("get"))
+        let res = try call(getFn, thisVal: tempRoot(at: wmIdx), args: [tempRoot(at: oIdx)])
+        return res.isObject ? res : nil
+    }
+
+    func isReadableStreamValue(_ val: JSValue) throws -> Bool {
+        guard val.isObject else { return false }
+        let vIdx = pushTempRoot(val)
+        defer { popTempRoots(to: vIdx) }
+        let fn = getGlobal("__ch_is_readable_stream")
+        guard isCallable(fn) else { return false }
+        return isTruthy(try call(fn, thisVal: .undefined, args: [tempRoot(at: vIdx)]))
+    }
+
+    func isBodyStreamUsed(_ stream: JSValue) throws -> Bool {
+        let sIdx = pushTempRoot(stream)
+        defer { popTempRoots(to: sIdx) }
+        let fn = getGlobal("__ch_stream_is_used")
+        guard isCallable(fn) else { return false }
+        return isTruthy(try call(fn, thisVal: .undefined, args: [tempRoot(at: sIdx)]))
+    }
+
+    func makeStreamFromData(_ data: Data) throws -> JSValue {
+        let u8 = try data.withUnsafeBytes { rawBuf in
+            try allocTypedArray(copying: rawBuf.bindMemory(to: UInt8.self)).typedArray
+        }
+        let u8Idx = pushTempRoot(u8)
+        defer { popTempRoots(to: u8Idx) }
+        let fn = getGlobal("__ch_stream_from_bytes")
+        return try call(fn, thisVal: .undefined, args: [tempRoot(at: u8Idx)])
+    }
+
     func installFetchGlobals(
-        session: URLSession,
+        session customSession: URLSession?,
         eventLoop: JSEventLoop,
         urlParamsProtoRoot: Int,
         urlParamsShapeId: UInt32
     ) throws {
         _ = (urlParamsProtoRoot, urlParamsShapeId)
+
+        // Internal streaming fetch cancel trampoline (registered once per VM; snapshot-safe).
+        let cancelTaskFn = try registerNativeFunction({ _, _, args in
+            if let first = args.first, let id = first.asNumber {
+                StreamingFetchDelegate.sharedDelegate.cancel(taskId: Int(id))
+            }
+            return .undefined
+        }, name: "__ch_fetch_cancel_task", length: 1)
+        try defineBuiltin(.object(globalObject), name: "__ch_fetch_cancel_task", value: cancelTaskFn, attrs: .builtinMethod)
 
         // --- Headers ---
         let hdrProtoPtr = try allocObjectCell(inlineCap: 16, proto: objectProto, oldGen: true)
@@ -2066,23 +2418,44 @@ private extension JSVM {
             box.delete(try vm.toJSString(first))
             return .undefined
         }
-        try addHdrMethod("forEach", length: 1) { vm, box, args in
+        try addHdrMethod("getSetCookie", length: 0) { vm, box, _ in
+            let arr = try vm.allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            let aIdx = vm.pushTempRoot(arr)
+            defer { vm.popTempRoots(to: aIdx) }
+            for (k, v) in box.entries where k.lowercased() == "set-cookie" {
+                let sVal = try vm.allocString(v)
+                let sIdx = vm.pushTempRoot(sVal)
+                try vm.arrayPush(arrayVal: vm.tempRoot(at: aIdx), element: vm.tempRoot(at: sIdx))
+                vm.popTempRoots(to: sIdx)
+            }
+            return vm.tempRoot(at: aIdx)
+        }
+        let hdrForEachFn = try registerNativeFunction({ vm, thisVal, args in
+            guard let box = vm.unwrapHostObject(thisVal, as: JSHeadersBox.self) else {
+                throw VMError.jsException("TypeError: Headers.prototype.forEach called on incompatible receiver")
+            }
             guard let cb = args.first, vm.isCallable(cb) else {
                 throw VMError.jsException("TypeError: Headers.forEach callback must be a function")
             }
+            let thisHdrIdx = vm.pushTempRoot(thisVal)
             let cbIdx = vm.pushTempRoot(cb)
-            let thisIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
-            defer { vm.popTempRoots(to: cbIdx) }
+            let thisArgIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
+            defer { vm.popTempRoots(to: thisHdrIdx) }
             for (k, v) in box.sortedEntries() {
                 let vVal = try vm.allocString(v)
                 let vIdx = vm.pushTempRoot(vVal)
                 let kVal = try vm.allocString(k)
                 let kIdx = vm.pushTempRoot(kVal)
-                _ = try vm.call(vm.tempRoot(at: cbIdx), thisVal: vm.tempRoot(at: thisIdx), args: [vm.tempRoot(at: vIdx), vm.tempRoot(at: kIdx)])
+                _ = try vm.call(
+                    vm.tempRoot(at: cbIdx),
+                    thisVal: vm.tempRoot(at: thisArgIdx),
+                    args: [vm.tempRoot(at: vIdx), vm.tempRoot(at: kIdx), vm.tempRoot(at: thisHdrIdx)]
+                )
                 vm.popTempRoots(to: vIdx)
             }
             return .undefined
-        }
+        }, name: "forEach", length: 1)
+        try defineBuiltin(getOldIntrinsicRoot(hdrProtoRoot), name: "forEach", value: hdrForEachFn, attrs: .builtinMethod)
 
         let hdrEntriesFn = try registerNativeFunction({ vm, thisVal, _ in
             guard let box = vm.unwrapHostObject(thisVal, as: JSHeadersBox.self) else {
@@ -2103,46 +2476,67 @@ private extension JSVM {
         try defineBuiltin(getOldIntrinsicRoot(hdrProtoRoot), name: "constructor", value: hdrCtor, attrs: .builtinMethod)
         try defineBuiltin(.object(globalObject), name: "Headers", value: hdrCtor, attrs: .builtinMethod)
 
-        // --- Response ---
-        let respProtoPtr = try allocObjectCell(inlineCap: 16, proto: objectProto, oldGen: true)
-        let respProtoRoot = pinOldIntrinsicRoot(.object(respProtoPtr))
-        let respShapeId = makeUniqueWebShape(tag: "Response")
-
-        func addRespGetter(_ name: String, _ get: @escaping (JSVM, JSResponseBox) throws -> JSValue) throws {
-            try defineAccessor(on: getOldIntrinsicRoot(respProtoRoot).asPtr!, name: name, getter: { vm, thisVal, _ in
-                guard let box = vm.unwrapHostObject(thisVal, as: JSResponseBox.self) else {
-                    throw VMError.jsException("TypeError: Response.prototype.\(name) called on incompatible receiver")
-                }
-                return try get(vm, box)
-            }, setter: nil)
-        }
-
-        try addRespGetter("status") { _, box in .number(Double(box.status)) }
-        try addRespGetter("statusText") { vm, box in try vm.allocString(box.statusText) }
-        try addRespGetter("ok") { _, box in .bool(box.ok) }
-        try addRespGetter("url") { vm, box in try vm.allocString(box.url) }
-        try addRespGetter("redirected") { _, box in .bool(box.redirected) }
-        try addRespGetter("type") { vm, box in try vm.allocString(box.type) }
-        try addRespGetter("bodyUsed") { _, box in .bool(box.bodyUsed) }
-        try addRespGetter("headers") { vm, box in
-            let proto = vm.getOldIntrinsicRoot(hdrProtoRoot).asPtr!
-            return try vm.allocHostObject(box.headers, shapeId: hdrShapeId, proto: proto)
-        }
-
-        func consumeBodyPromise(_ vm: JSVM, _ thisVal: JSValue, convert: (JSVM, Data) throws -> JSValue) throws -> JSValue {
+        // --- Shared body consumption helper (buffered Data or attached ReadableStream) ---
+        func consumeEntityBody(
+            _ vm: JSVM,
+            thisVal: JSValue,
+            streamReaderGlobal: String,
+            isResponse: Bool,
+            convertData: (JSVM, Data) throws -> JSValue
+        ) throws -> JSValue {
             let thisMark = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: thisMark) }
+
+            let alreadyUsed: Bool
+            let hasBody: Bool
+            let bufferedData: Data
+            if isResponse {
+                guard let box = vm.unwrapHostObject(vm.tempRoot(at: thisMark), as: JSResponseBox.self) else {
+                    let cap = try vm.createPromiseCapability()
+                    let pMark = vm.pushTempRoot(cap.promise(in: vm))
+                    try cap.reject(error: VMError.jsException("TypeError: Response body method called on incompatible receiver"), in: vm)
+                    return vm.tempRoot(at: pMark)
+                }
+                alreadyUsed = box.bodyUsed
+                hasBody = box.hasBody
+                bufferedData = box.body
+            } else {
+                guard let box = vm.unwrapHostObject(vm.tempRoot(at: thisMark), as: JSRequestBox.self) else {
+                    let cap = try vm.createPromiseCapability()
+                    let pMark = vm.pushTempRoot(cap.promise(in: vm))
+                    try cap.reject(error: VMError.jsException("TypeError: Request body method called on incompatible receiver"), in: vm)
+                    return vm.tempRoot(at: pMark)
+                }
+                alreadyUsed = box.bodyUsed
+                hasBody = box.hasBody
+                bufferedData = box.body ?? Data()
+            }
+
+            let attachedStream = try vm.getBodyStream(for: vm.tempRoot(at: thisMark))
+            let attachedIdx: Int = attachedStream.map { vm.pushTempRoot($0) } ?? -1
+            let streamUsed: Bool = if attachedIdx >= 0 { try vm.isBodyStreamUsed(vm.tempRoot(at: attachedIdx)) } else { false }
+            if alreadyUsed || streamUsed {
+                let cap = try vm.createPromiseCapability()
+                let pMark = vm.pushTempRoot(cap.promise(in: vm))
+                try cap.reject(error: VMError.jsException("TypeError: Body has already been consumed"), in: vm)
+                return vm.tempRoot(at: pMark)
+            }
+
+            if isResponse {
+                vm.unwrapHostObject(vm.tempRoot(at: thisMark), as: JSResponseBox.self)?.bodyUsed = true
+            } else {
+                vm.unwrapHostObject(vm.tempRoot(at: thisMark), as: JSRequestBox.self)?.bodyUsed = true
+            }
+
+            if attachedIdx >= 0 {
+                let readerFn = vm.getGlobal(streamReaderGlobal)
+                return try vm.call(readerFn, thisVal: .undefined, args: [vm.tempRoot(at: attachedIdx)])
+            }
+
             let cap = try vm.createPromiseCapability()
             let pMark = vm.pushTempRoot(cap.promise(in: vm))
             do {
-                guard let box = vm.unwrapHostObject(vm.tempRoot(at: thisMark), as: JSResponseBox.self) else {
-                    throw VMError.jsException("TypeError: Response body method called on incompatible receiver")
-                }
-                if box.bodyUsed {
-                    throw VMError.jsException("TypeError: Body has already been consumed")
-                }
-                box.bodyUsed = true
-                let val = try convert(vm, box.body)
+                let val = try convertData(vm, hasBody ? bufferedData : Data())
                 try cap.resolve(val, in: vm)
             } catch {
                 try cap.reject(error: error, in: vm)
@@ -2150,15 +2544,59 @@ private extension JSVM {
             return vm.tempRoot(at: pMark)
         }
 
+        // --- Response ---
+        let respProtoPtr = try allocObjectCell(inlineCap: 16, proto: objectProto, oldGen: true)
+        let respProtoRoot = pinOldIntrinsicRoot(.object(respProtoPtr))
+        let respShapeId = makeUniqueWebShape(tag: "Response")
+
+        func addRespGetter(_ name: String, _ get: @escaping (JSVM, JSValue, JSResponseBox) throws -> JSValue) throws {
+            try defineAccessor(on: getOldIntrinsicRoot(respProtoRoot).asPtr!, name: name, getter: { vm, thisVal, _ in
+                guard let box = vm.unwrapHostObject(thisVal, as: JSResponseBox.self) else {
+                    throw VMError.jsException("TypeError: Response.prototype.\(name) called on incompatible receiver")
+                }
+                return try get(vm, thisVal, box)
+            }, setter: nil)
+        }
+
+        try addRespGetter("status") { _, _, box in .number(Double(box.status)) }
+        try addRespGetter("statusText") { vm, _, box in try vm.allocString(box.statusText) }
+        try addRespGetter("ok") { _, _, box in .bool(box.ok) }
+        try addRespGetter("url") { vm, _, box in try vm.allocString(box.url) }
+        try addRespGetter("redirected") { _, _, box in .bool(box.redirected) }
+        try addRespGetter("type") { vm, _, box in try vm.allocString(box.type) }
+        try addRespGetter("bodyUsed") { vm, thisVal, box in
+            if box.bodyUsed { return .bool(true) }
+            if let s = try vm.getBodyStream(for: thisVal), try vm.isBodyStreamUsed(s) {
+                return .bool(true)
+            }
+            return .bool(false)
+        }
+        try addRespGetter("body") { vm, thisVal, box in
+            if !box.hasBody { return .null }
+            let thisIdx = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: thisIdx) }
+            if let existing = try vm.getBodyStream(for: vm.tempRoot(at: thisIdx)) {
+                return existing
+            }
+            let stream = try vm.makeStreamFromData(box.body)
+            let sIdx = vm.pushTempRoot(stream)
+            try vm.attachBodyStream(for: vm.tempRoot(at: thisIdx), stream: vm.tempRoot(at: sIdx))
+            return vm.tempRoot(at: sIdx)
+        }
+        try addRespGetter("headers") { vm, _, box in
+            let proto = vm.getOldIntrinsicRoot(hdrProtoRoot).asPtr!
+            return try vm.allocHostObject(box.headers, shapeId: hdrShapeId, proto: proto)
+        }
+
         let respTextFn = try registerNativeFunction({ vm, thisVal, _ in
-            try consumeBodyPromise(vm, thisVal) { vm, data in
+            try consumeEntityBody(vm, thisVal: thisVal, streamReaderGlobal: "__ch_stream_read_text", isResponse: true) { vm, data in
                 try vm.allocString(String(decoding: data, as: UTF8.self))
             }
         }, name: "text", length: 0)
         try defineBuiltin(getOldIntrinsicRoot(respProtoRoot), name: "text", value: respTextFn, attrs: .builtinMethod)
 
         let respJsonFn = try registerNativeFunction({ vm, thisVal, _ in
-            try consumeBodyPromise(vm, thisVal) { vm, data in
+            try consumeEntityBody(vm, thisVal: thisVal, streamReaderGlobal: "__ch_stream_read_json", isResponse: true) { vm, data in
                 let text = String(decoding: data, as: UTF8.self)
                 let strVal = try vm.allocString(text)
                 let sIdx = vm.pushTempRoot(strVal)
@@ -2171,7 +2609,7 @@ private extension JSVM {
         try defineBuiltin(getOldIntrinsicRoot(respProtoRoot), name: "json", value: respJsonFn, attrs: .builtinMethod)
 
         let respArrayBufferFn = try registerNativeFunction({ vm, thisVal, _ in
-            try consumeBodyPromise(vm, thisVal) { vm, data in
+            try consumeEntityBody(vm, thisVal: thisVal, streamReaderGlobal: "__ch_stream_read_array_buffer", isResponse: true) { vm, data in
                 try data.withUnsafeBytes { rawBuf in
                     let bytes = rawBuf.bindMemory(to: UInt8.self)
                     return try vm.allocArrayBuffer(copying: bytes)
@@ -2181,7 +2619,7 @@ private extension JSVM {
         try defineBuiltin(getOldIntrinsicRoot(respProtoRoot), name: "arrayBuffer", value: respArrayBufferFn, attrs: .builtinMethod)
 
         let respBytesFn = try registerNativeFunction({ vm, thisVal, _ in
-            try consumeBodyPromise(vm, thisVal) { vm, data in
+            try consumeEntityBody(vm, thisVal: thisVal, streamReaderGlobal: "__ch_stream_collect_bytes", isResponse: true) { vm, data in
                 try data.withUnsafeBytes { rawBuf in
                     let bytes = rawBuf.bindMemory(to: UInt8.self)
                     return try vm.allocTypedArray(copying: bytes).typedArray
@@ -2191,14 +2629,20 @@ private extension JSVM {
         try defineBuiltin(getOldIntrinsicRoot(respProtoRoot), name: "bytes", value: respBytesFn, attrs: .builtinMethod)
 
         let respCloneFn = try registerNativeFunction({ vm, thisVal, _ in
-            guard let box = vm.unwrapHostObject(thisVal, as: JSResponseBox.self) else {
+            let thisIdx = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: thisIdx) }
+            guard let box = vm.unwrapHostObject(vm.tempRoot(at: thisIdx), as: JSResponseBox.self) else {
                 throw VMError.jsException("TypeError: Response.prototype.clone called on incompatible receiver")
             }
-            if box.bodyUsed {
+            let existingStream = try vm.getBodyStream(for: vm.tempRoot(at: thisIdx))
+            let existingStreamIdx: Int = existingStream.map { vm.pushTempRoot($0) } ?? -1
+            let streamUsed: Bool = if existingStreamIdx >= 0 { try vm.isBodyStreamUsed(vm.tempRoot(at: existingStreamIdx)) } else { false }
+            if box.bodyUsed || streamUsed {
                 throw VMError.jsException("TypeError: Response body is already used")
             }
             let cloned = JSResponseBox(
                 body: box.body,
+                hasBody: box.hasBody,
                 status: box.status,
                 statusText: box.statusText,
                 url: box.url,
@@ -2207,22 +2651,47 @@ private extension JSVM {
                 headers: box.headers.clone()
             )
             let proto = vm.getOldIntrinsicRoot(respProtoRoot).asPtr!
-            return try vm.allocHostObject(cloned, shapeId: respShapeId, proto: proto)
+            let clonedVal = try vm.allocHostObject(cloned, shapeId: respShapeId, proto: proto)
+            let cloneIdx = vm.pushTempRoot(clonedVal)
+            if existingStreamIdx >= 0 {
+                let teeFn = try vm.getPropertyThrowing(vm.tempRoot(at: existingStreamIdx), atomId: vm.internAtom("tee"))
+                let pair = try vm.call(teeFn, thisVal: vm.tempRoot(at: existingStreamIdx), args: [])
+                let pIdx = vm.pushTempRoot(pair)
+                let b1 = try vm.getPropertyThrowing(vm.tempRoot(at: pIdx), atomId: vm.internAtom("0"))
+                let b1Idx = vm.pushTempRoot(b1)
+                let b2 = try vm.getPropertyThrowing(vm.tempRoot(at: pIdx), atomId: vm.internAtom("1"))
+                let b2Idx = vm.pushTempRoot(b2)
+                try vm.attachBodyStream(for: vm.tempRoot(at: thisIdx), stream: vm.tempRoot(at: b1Idx))
+                try vm.attachBodyStream(for: vm.tempRoot(at: cloneIdx), stream: vm.tempRoot(at: b2Idx))
+            }
+            return vm.tempRoot(at: cloneIdx)
         }, name: "clone", length: 0)
         try defineBuiltin(getOldIntrinsicRoot(respProtoRoot), name: "clone", value: respCloneFn, attrs: .builtinMethod)
 
         let respCtor = try registerNativeFunction({ vm, _, args in
             let bodyArg = args.first ?? .undefined
             let initArg = args.count > 1 ? args[1] : .undefined
-            let mark = vm.pushTempRoot(initArg)
-            defer { vm.popTempRoots(to: mark) }
+            let bodyMark = vm.pushTempRoot(bodyArg)
+            let initMark = vm.pushTempRoot(initArg)
+            defer { vm.popTempRoots(to: bodyMark) }
 
-            let (bodyData, defaultCT) = try vm.extractBodyData(bodyArg)
+            let bVal = vm.tempRoot(at: bodyMark)
+            let isStream = try vm.isReadableStreamValue(bVal)
+            let hasBody = !bVal.isUndefined && !bVal.isNull
+            let bodyData: Data
+            let defaultCT: String?
+            if isStream || !hasBody {
+                bodyData = Data()
+                defaultCT = nil
+            } else {
+                (bodyData, defaultCT) = try vm.extractBodyData(bVal)
+            }
+
             var status = 200
             var statusText = ""
             var headers = JSHeadersBox()
 
-            let initObj = vm.tempRoot(at: mark)
+            let initObj = vm.tempRoot(at: initMark)
             if !initObj.isUndefined && !initObj.isNull {
                 let sVal = try vm.getPropertyThrowing(initObj, atomId: vm.internAtom("status"))
                 if !sVal.isUndefined {
@@ -2231,11 +2700,11 @@ private extension JSVM {
                         throw VMError.jsException("RangeError: Response status (\(status)) is outside the [200, 599] range")
                     }
                 }
-                let stVal = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("statusText"))
+                let stVal = try vm.getPropertyThrowing(vm.tempRoot(at: initMark), atomId: vm.internAtom("statusText"))
                 if !stVal.isUndefined {
                     statusText = try vm.toJSString(stVal)
                 }
-                let hVal = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("headers"))
+                let hVal = try vm.getPropertyThrowing(vm.tempRoot(at: initMark), atomId: vm.internAtom("headers"))
                 if !hVal.isUndefined && !hVal.isNull {
                     headers = try vm.parseHeadersInit(hVal)
                 }
@@ -2243,9 +2712,14 @@ private extension JSVM {
             if let ct = defaultCT, !headers.has("content-type") {
                 headers.set("content-type", ct)
             }
-            let box = JSResponseBox(body: bodyData, status: status, statusText: statusText, headers: headers)
+            let box = JSResponseBox(body: bodyData, hasBody: hasBody, status: status, statusText: statusText, headers: headers)
             let proto = vm.getOldIntrinsicRoot(respProtoRoot).asPtr!
-            return try vm.allocHostObject(box, shapeId: respShapeId, proto: proto)
+            let respVal = try vm.allocHostObject(box, shapeId: respShapeId, proto: proto)
+            let respIdx = vm.pushTempRoot(respVal)
+            if isStream {
+                try vm.attachBodyStream(for: vm.tempRoot(at: respIdx), stream: vm.tempRoot(at: bodyMark))
+            }
+            return vm.tempRoot(at: respIdx)
         }, name: "Response", length: 0, isConstructor: true, prototype: getOldIntrinsicRoot(respProtoRoot).asPtr!)
         let respCtorPin = pinRoot(respCtor)
         defer { unpinRoot(respCtorPin) }
@@ -2279,17 +2753,44 @@ private extension JSVM {
             if !headers.has("content-type") {
                 headers.set("content-type", "application/json")
             }
-            let box = JSResponseBox(body: jsonBytes, status: status, statusText: statusText, headers: headers)
+            let box = JSResponseBox(body: jsonBytes, hasBody: true, status: status, statusText: statusText, headers: headers)
             let proto = vm.getOldIntrinsicRoot(respProtoRoot).asPtr!
             return try vm.allocHostObject(box, shapeId: respShapeId, proto: proto)
         }, name: "json", length: 1)
         try defineBuiltin(getRoot(respCtorPin), name: "json", value: respJsonStatic, attrs: .builtinMethod)
 
+        let respRedirectStatic = try registerNativeFunction({ vm, _, args in
+            guard let urlArg = args.first else {
+                throw VMError.jsException("TypeError: Response.redirect requires a URL argument")
+            }
+            let mark = vm.pushTempRoot(urlArg)
+            let stArgIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
+            defer { vm.popTempRoots(to: mark) }
+            let urlStr = try vm.toJSString(vm.tempRoot(at: mark))
+            let status = stArgIdx >= 0 && !vm.tempRoot(at: stArgIdx).isUndefined
+                ? Int(try vm.toNumberThrowing(vm.tempRoot(at: stArgIdx))) : 302
+            guard [301, 302, 303, 307, 308].contains(status) else {
+                throw VMError.jsException("RangeError: Invalid redirect status code: \(status)")
+            }
+            let headers = JSHeadersBox(entries: [("location", urlStr)])
+            let box = JSResponseBox(body: Data(), hasBody: false, status: status, statusText: "", headers: headers)
+            let proto = vm.getOldIntrinsicRoot(respProtoRoot).asPtr!
+            return try vm.allocHostObject(box, shapeId: respShapeId, proto: proto)
+        }, name: "redirect", length: 1)
+        try defineBuiltin(getRoot(respCtorPin), name: "redirect", value: respRedirectStatic, attrs: .builtinMethod)
+
+        let respErrorStatic = try registerNativeFunction({ vm, _, _ in
+            let box = JSResponseBox(body: Data(), hasBody: false, status: 0, statusText: "", type: "error", headers: JSHeadersBox())
+            let proto = vm.getOldIntrinsicRoot(respProtoRoot).asPtr!
+            return try vm.allocHostObject(box, shapeId: respShapeId, proto: proto)
+        }, name: "error", length: 0)
+        try defineBuiltin(getRoot(respCtorPin), name: "error", value: respErrorStatic, attrs: .builtinMethod)
+
         try defineBuiltin(getOldIntrinsicRoot(respProtoRoot), name: "constructor", value: getRoot(respCtorPin), attrs: .builtinMethod)
         try defineBuiltin(.object(globalObject), name: "Response", value: getRoot(respCtorPin), attrs: .builtinMethod)
 
         // --- Request ---
-        let reqProtoPtr = try allocObjectCell(inlineCap: 8, proto: objectProto, oldGen: true)
+        let reqProtoPtr = try allocObjectCell(inlineCap: 16, proto: objectProto, oldGen: true)
         let reqProtoRoot = pinOldIntrinsicRoot(.object(reqProtoPtr))
         let reqShapeId = makeUniqueWebShape(tag: "Request")
 
@@ -2312,8 +2813,110 @@ private extension JSVM {
             let proto = vm.getOldIntrinsicRoot(hdrProtoRoot).asPtr!
             return try vm.allocHostObject(box.headers, shapeId: hdrShapeId, proto: proto)
         }, setter: nil)
+        try defineAccessor(on: reqProtoPtr, name: "bodyUsed", getter: { vm, thisVal, _ in
+            guard let box = vm.unwrapHostObject(thisVal, as: JSRequestBox.self) else {
+                throw VMError.jsException("TypeError: Request.prototype.bodyUsed called on incompatible receiver")
+            }
+            if box.bodyUsed { return .bool(true) }
+            if let s = try vm.getBodyStream(for: thisVal), try vm.isBodyStreamUsed(s) {
+                return .bool(true)
+            }
+            return .bool(false)
+        }, setter: nil)
+        try defineAccessor(on: reqProtoPtr, name: "body", getter: { vm, thisVal, _ in
+            let thisIdx = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: thisIdx) }
+            guard let box = vm.unwrapHostObject(vm.tempRoot(at: thisIdx), as: JSRequestBox.self) else {
+                throw VMError.jsException("TypeError: Request.prototype.body called on incompatible receiver")
+            }
+            if !box.hasBody { return .null }
+            if let existing = try vm.getBodyStream(for: vm.tempRoot(at: thisIdx)) {
+                return existing
+            }
+            let stream = try vm.makeStreamFromData(box.body ?? Data())
+            let sIdx = vm.pushTempRoot(stream)
+            try vm.attachBodyStream(for: vm.tempRoot(at: thisIdx), stream: vm.tempRoot(at: sIdx))
+            return vm.tempRoot(at: sIdx)
+        }, setter: nil)
 
-        func parseRequestArgs(_ vm: JSVM, input: JSValue, initVal: JSValue) throws -> JSRequestBox {
+        let reqTextFn = try registerNativeFunction({ vm, thisVal, _ in
+            try consumeEntityBody(vm, thisVal: thisVal, streamReaderGlobal: "__ch_stream_read_text", isResponse: false) { vm, data in
+                try vm.allocString(String(decoding: data, as: UTF8.self))
+            }
+        }, name: "text", length: 0)
+        try defineBuiltin(getOldIntrinsicRoot(reqProtoRoot), name: "text", value: reqTextFn, attrs: .builtinMethod)
+
+        let reqJsonFn = try registerNativeFunction({ vm, thisVal, _ in
+            try consumeEntityBody(vm, thisVal: thisVal, streamReaderGlobal: "__ch_stream_read_json", isResponse: false) { vm, data in
+                let text = String(decoding: data, as: UTF8.self)
+                let strVal = try vm.allocString(text)
+                let sIdx = vm.pushTempRoot(strVal)
+                defer { vm.popTempRoots(to: sIdx) }
+                let jsonObj = vm.getGlobal("JSON")
+                let parseFn = vm.getProperty(jsonObj, atomId: vm.internAtom("parse"))
+                return try vm.call(parseFn, thisVal: jsonObj, args: [vm.tempRoot(at: sIdx)])
+            }
+        }, name: "json", length: 0)
+        try defineBuiltin(getOldIntrinsicRoot(reqProtoRoot), name: "json", value: reqJsonFn, attrs: .builtinMethod)
+
+        let reqArrayBufferFn = try registerNativeFunction({ vm, thisVal, _ in
+            try consumeEntityBody(vm, thisVal: thisVal, streamReaderGlobal: "__ch_stream_read_array_buffer", isResponse: false) { vm, data in
+                try data.withUnsafeBytes { rawBuf in
+                    let bytes = rawBuf.bindMemory(to: UInt8.self)
+                    return try vm.allocArrayBuffer(copying: bytes)
+                }
+            }
+        }, name: "arrayBuffer", length: 0)
+        try defineBuiltin(getOldIntrinsicRoot(reqProtoRoot), name: "arrayBuffer", value: reqArrayBufferFn, attrs: .builtinMethod)
+
+        let reqBytesFn = try registerNativeFunction({ vm, thisVal, _ in
+            try consumeEntityBody(vm, thisVal: thisVal, streamReaderGlobal: "__ch_stream_collect_bytes", isResponse: false) { vm, data in
+                try data.withUnsafeBytes { rawBuf in
+                    let bytes = rawBuf.bindMemory(to: UInt8.self)
+                    return try vm.allocTypedArray(copying: bytes).typedArray
+                }
+            }
+        }, name: "bytes", length: 0)
+        try defineBuiltin(getOldIntrinsicRoot(reqProtoRoot), name: "bytes", value: reqBytesFn, attrs: .builtinMethod)
+
+        let reqCloneFn = try registerNativeFunction({ vm, thisVal, _ in
+            let thisIdx = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: thisIdx) }
+            guard let box = vm.unwrapHostObject(vm.tempRoot(at: thisIdx), as: JSRequestBox.self) else {
+                throw VMError.jsException("TypeError: Request.prototype.clone called on incompatible receiver")
+            }
+            let existingStream = try vm.getBodyStream(for: vm.tempRoot(at: thisIdx))
+            let existingStreamIdx: Int = existingStream.map { vm.pushTempRoot($0) } ?? -1
+            let streamUsed: Bool = if existingStreamIdx >= 0 { try vm.isBodyStreamUsed(vm.tempRoot(at: existingStreamIdx)) } else { false }
+            if box.bodyUsed || streamUsed {
+                throw VMError.jsException("TypeError: Request body is already used")
+            }
+            let cloned = JSRequestBox(
+                url: box.url,
+                method: box.method,
+                headers: box.headers.clone(),
+                body: box.body,
+                hasBody: box.hasBody
+            )
+            let proto = vm.getOldIntrinsicRoot(reqProtoRoot).asPtr!
+            let clonedVal = try vm.allocHostObject(cloned, shapeId: reqShapeId, proto: proto)
+            let cloneIdx = vm.pushTempRoot(clonedVal)
+            if existingStreamIdx >= 0 {
+                let teeFn = try vm.getPropertyThrowing(vm.tempRoot(at: existingStreamIdx), atomId: vm.internAtom("tee"))
+                let pair = try vm.call(teeFn, thisVal: vm.tempRoot(at: existingStreamIdx), args: [])
+                let pIdx = vm.pushTempRoot(pair)
+                let b1 = try vm.getPropertyThrowing(vm.tempRoot(at: pIdx), atomId: vm.internAtom("0"))
+                let b1Idx = vm.pushTempRoot(b1)
+                let b2 = try vm.getPropertyThrowing(vm.tempRoot(at: pIdx), atomId: vm.internAtom("1"))
+                let b2Idx = vm.pushTempRoot(b2)
+                try vm.attachBodyStream(for: vm.tempRoot(at: thisIdx), stream: vm.tempRoot(at: b1Idx))
+                try vm.attachBodyStream(for: vm.tempRoot(at: cloneIdx), stream: vm.tempRoot(at: b2Idx))
+            }
+            return vm.tempRoot(at: cloneIdx)
+        }, name: "clone", length: 0)
+        try defineBuiltin(getOldIntrinsicRoot(reqProtoRoot), name: "clone", value: reqCloneFn, attrs: .builtinMethod)
+
+        func parseRequestArgs(_ vm: JSVM, input: JSValue, initVal: JSValue) throws -> (box: JSRequestBox, bodyStream: JSValue?) {
             let mark = vm.pushTempRoot(input)
             let initIdx = vm.pushTempRoot(initVal)
             defer { vm.popTempRoots(to: mark) }
@@ -2322,6 +2925,8 @@ private extension JSVM {
             var method = "GET"
             var headers = JSHeadersBox()
             var body: Data? = nil
+            var hasBody = false
+            var bodyStreamIdx: Int = -1
 
             let inVal = vm.tempRoot(at: mark)
             if let existingReq = vm.unwrapHostObject(inVal, as: JSRequestBox.self) {
@@ -2329,6 +2934,10 @@ private extension JSVM {
                 method = existingReq.method
                 headers = existingReq.headers.clone()
                 body = existingReq.body
+                hasBody = existingReq.hasBody
+                if let existingStream = try vm.getBodyStream(for: inVal) {
+                    bodyStreamIdx = vm.pushTempRoot(existingStream)
+                }
             } else if let urlBox = vm.unwrapHostObject(inVal, as: JSURLBox.self) {
                 urlStr = urlBox.href
             } else {
@@ -2347,51 +2956,65 @@ private extension JSVM {
                 }
                 let bVal = try vm.getPropertyThrowing(vm.tempRoot(at: initIdx), atomId: vm.internAtom("body"))
                 if !bVal.isUndefined && !bVal.isNull {
-                    let (data, defaultCT) = try vm.extractBodyData(bVal)
-                    body = data
-                    if let ct = defaultCT, !headers.has("content-type") {
-                        headers.set("content-type", ct)
+                    let bIdx = vm.pushTempRoot(bVal)
+                    if try vm.isReadableStreamValue(vm.tempRoot(at: bIdx)) {
+                        body = nil
+                        hasBody = true
+                        bodyStreamIdx = bIdx
+                    } else {
+                        let (data, defaultCT) = try vm.extractBodyData(vm.tempRoot(at: bIdx))
+                        body = data
+                        hasBody = true
+                        bodyStreamIdx = -1
+                        if let ct = defaultCT, !headers.has("content-type") {
+                            headers.set("content-type", ct)
+                        }
                     }
                 }
             }
-            return JSRequestBox(url: urlStr, method: method, headers: headers, body: body)
+            let streamVal: JSValue? = bodyStreamIdx >= 0 ? vm.tempRoot(at: bodyStreamIdx) : nil
+            return (JSRequestBox(url: urlStr, method: method, headers: headers, body: body, hasBody: hasBody), streamVal)
         }
 
         let reqCtor = try registerNativeFunction({ vm, _, args in
             guard let first = args.first else {
                 throw VMError.jsException("TypeError: Request constructor requires at least 1 argument")
             }
-            let box = try parseRequestArgs(vm, input: first, initVal: args.count > 1 ? args[1] : .undefined)
+            let parsed = try parseRequestArgs(vm, input: first, initVal: args.count > 1 ? args[1] : .undefined)
+            let streamIdx = parsed.bodyStream.map { vm.pushTempRoot($0) } ?? -1
+            defer { if streamIdx >= 0 { vm.popTempRoots(to: streamIdx) } }
             let proto = vm.getOldIntrinsicRoot(reqProtoRoot).asPtr!
-            return try vm.allocHostObject(box, shapeId: reqShapeId, proto: proto)
+            let reqVal = try vm.allocHostObject(parsed.box, shapeId: reqShapeId, proto: proto)
+            let reqIdx = vm.pushTempRoot(reqVal)
+            if streamIdx >= 0 {
+                try vm.attachBodyStream(for: vm.tempRoot(at: reqIdx), stream: vm.tempRoot(at: streamIdx))
+            }
+            return vm.tempRoot(at: reqIdx)
         }, name: "Request", length: 1, isConstructor: true, prototype: getOldIntrinsicRoot(reqProtoRoot).asPtr!)
         try defineBuiltin(getOldIntrinsicRoot(reqProtoRoot), name: "constructor", value: reqCtor, attrs: .builtinMethod)
         try defineBuiltin(.object(globalObject), name: "Request", value: reqCtor, attrs: .builtinMethod)
 
-        // --- fetch ---
-        let fetchFn = try registerNativeFunction({ vm, _, args in
-            let (promise, handle) = try vm.ensureEventLoop().makeAsyncPromise(on: vm)
-            let pMark = vm.pushTempRoot(promise)
-            defer { vm.popTempRoots(to: pMark) }
-
-            do {
-                guard let first = args.first else {
-                    throw VMError.jsException("TypeError: fetch requires at least 1 argument")
-                }
-                let reqBox = try parseRequestArgs(vm, input: first, initVal: args.count > 1 ? args[1] : .undefined)
-                guard let nsURL = URL(string: reqBox.url), nsURL.scheme != nil else {
-                    throw VMError.jsException("TypeError: Failed to parse URL from \(reqBox.url)")
-                }
-                var urlReq = URLRequest(url: nsURL)
-                urlReq.httpMethod = reqBox.method
-                for (k, v) in reqBox.headers.entries {
-                    urlReq.setValue(v, forHTTPHeaderField: k)
-                }
-                if let body = reqBox.body {
-                    urlReq.httpBody = body
-                }
-                let origURLStr = nsURL.absoluteString
-                let task = session.dataTask(with: urlReq) { data, response, error in
+        // --- fetch (live streaming via URLSessionDataDelegate when using default session) ---
+        func startFetchNetwork(
+            _ vm: JSVM,
+            reqBox: JSRequestBox,
+            bodyData: Data?,
+            handle: JSAsyncPromiseHandle
+        ) throws {
+            guard let nsURL = URL(string: reqBox.url), nsURL.scheme != nil else {
+                throw VMError.jsException("TypeError: Failed to parse URL from \(reqBox.url)")
+            }
+            var urlReq = URLRequest(url: nsURL)
+            urlReq.httpMethod = reqBox.method
+            for (k, v) in reqBox.headers.entries {
+                urlReq.setValue(v, forHTTPHeaderField: k)
+            }
+            if let bodyData {
+                urlReq.httpBody = bodyData
+            }
+            let origURLStr = nsURL.absoluteString
+            if let customSession {
+                let task = customSession.dataTask(with: urlReq) { data, response, error in
                     if let error {
                         handle.reject { vm in
                             try vm.makeError(name: "TypeError", message: "fetch failed: \(error.localizedDescription)")
@@ -2417,10 +3040,12 @@ private extension JSVM {
                     }
                     let redirected = finalURL != origURLStr
                     let finalPairs = hdrPairs
+                    let isNullBody = (status == 204 || status == 205 || status == 304)
                     handle.resolve { vm in
                         let respHeaders = JSHeadersBox(entries: finalPairs)
                         let box = JSResponseBox(
                             body: respData,
+                            hasBody: !isNullBody,
                             status: status,
                             statusText: statusText,
                             url: finalURL,
@@ -2433,6 +3058,83 @@ private extension JSVM {
                     }
                 }
                 task.resume()
+            } else {
+                eventLoop.beginAsyncOp()
+                let entry = StreamingFetchEntry(
+                    eventLoop: eventLoop,
+                    origURLStr: origURLStr,
+                    headersHandle: handle,
+                    respProtoRoot: respProtoRoot,
+                    respShapeId: respShapeId,
+                    hdrProtoRoot: hdrProtoRoot,
+                    hdrShapeId: hdrShapeId
+                )
+                let task = StreamingFetchDelegate.sharedSession.dataTask(with: urlReq)
+                StreamingFetchDelegate.sharedDelegate.register(task: task, entry: entry)
+                task.resume()
+            }
+        }
+
+        let fetchUploadOkFn = try registerNativeFunction({ vm, _, args in
+            guard args.count >= 2, let idNum = args[0].asNumber, let pending = PendingFetchUploads.take(Int(idNum)) else {
+                return .undefined
+            }
+            do {
+                let bytes = try vm.extractBufferSourceBytes(args[1])
+                try pending.startNetwork(vm, pending.reqBox, Data(bytes), pending.handle)
+            } catch {
+                pending.handle.reject(error: error)
+            }
+            return .undefined
+        }, name: "__ch_fetch_upload_ok", length: 2)
+        let fetchUploadOkRoot = pinOldIntrinsicRoot(fetchUploadOkFn)
+
+        let fetchUploadErrFn = try registerNativeFunction({ vm, _, args in
+            guard args.count >= 1, let idNum = args[0].asNumber, let pending = PendingFetchUploads.take(Int(idNum)) else {
+                return .undefined
+            }
+            let msg = args.count > 1 ? vm.toDisplayString(args[1]) : "Failed to read request body stream"
+            pending.handle.reject { vm in
+                try vm.makeError(name: "TypeError", message: msg)
+            }
+            return .undefined
+        }, name: "__ch_fetch_upload_err", length: 2)
+        let fetchUploadErrRoot = pinOldIntrinsicRoot(fetchUploadErrFn)
+
+        let fetchFn = try registerNativeFunction({ vm, _, args in
+            let (promise, handle) = try vm.ensureEventLoop().makeAsyncPromise(on: vm)
+            let pMark = vm.pushTempRoot(promise)
+            defer { vm.popTempRoots(to: pMark) }
+
+            do {
+                guard let first = args.first else {
+                    throw VMError.jsException("TypeError: fetch requires at least 1 argument")
+                }
+                let parsed = try parseRequestArgs(vm, input: first, initVal: args.count > 1 ? args[1] : .undefined)
+                if let stream = parsed.bodyStream {
+                    let sIdx = vm.pushTempRoot(stream)
+                    let collectFn = vm.getGlobal("__ch_stream_collect_bytes")
+                    let bytesPromise = try vm.call(collectFn, thisVal: .undefined, args: [vm.tempRoot(at: sIdx)])
+                    let bpIdx = vm.pushTempRoot(bytesPromise)
+                    let uploadId = PendingFetchUploads.insert(PendingFetchUploadBox(
+                        reqBox: parsed.box,
+                        handle: handle,
+                        startNetwork: startFetchNetwork
+                    ))
+                    let okBindArgs: [JSValue] = [.undefined, .number(Double(uploadId))]
+                    let onOk = try okBindArgs.withUnsafeBufferPointer { buf in
+                        try vm.bindFunction(vm.getOldIntrinsicRoot(fetchUploadOkRoot), args: buf)
+                    }
+                    let okIdx = vm.pushTempRoot(onOk)
+                    let onErr = try okBindArgs.withUnsafeBufferPointer { buf in
+                        try vm.bindFunction(vm.getOldIntrinsicRoot(fetchUploadErrRoot), args: buf)
+                    }
+                    let errIdx = vm.pushTempRoot(onErr)
+                    let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: bpIdx), atomId: vm.internAtom("then"))
+                    _ = try vm.call(thenFn, thisVal: vm.tempRoot(at: bpIdx), args: [vm.tempRoot(at: okIdx), vm.tempRoot(at: errIdx)])
+                } else {
+                    try startFetchNetwork(vm, reqBox: parsed.box, bodyData: parsed.box.body, handle: handle)
+                }
             } catch {
                 handle.reject(error: error)
             }
