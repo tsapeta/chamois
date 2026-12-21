@@ -704,6 +704,7 @@ public extension JSVM {
                     urlParamsProtoRoot: urlParamsProtoRoot,
                     urlParamsShapeId: urlParamsShapeId
                 )
+                try installWebSocketGlobal(eventLoop: loop)
             }
             for id in webStartId..<nativeFunctions.count {
                 let uid = UInt32(id)
@@ -2251,7 +2252,7 @@ private extension JSVM {
 
 // MARK: - 6. Headers, Request, Response, and fetch
 
-private extension JSVM {
+extension JSVM {
     func parseHeadersInit(_ initVal: JSValue) throws -> JSHeadersBox {
         let box = JSHeadersBox()
         if initVal.isUndefined || initVal.isNull { return box }

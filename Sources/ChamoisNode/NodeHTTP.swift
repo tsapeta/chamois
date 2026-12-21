@@ -912,11 +912,19 @@ enum NodeHTTP {
                     this.keepAliveMsecs = typeof o.keepAliveMsecs === "number" ? o.keepAliveMsecs : 1000;
                     this.maxSockets = typeof o.maxSockets === "number" ? o.maxSockets : Infinity;
                     this.maxFreeSockets = typeof o.maxFreeSockets === "number" ? o.maxFreeSockets : 256;
+                    this.defaultPort = typeof o.defaultPort === "number" ? o.defaultPort : 80;
+                    this.protocol = o.protocol || "http:";
+                    this._connectFn = typeof o._connectFn === "function" ? o._connectFn : netMod.connect;
+                    this._agentOpts = o;
                     this.freeSockets = Object.create(null);
                 }
 
                 getName(opts) {
-                    return (opts.host || opts.hostname || "localhost") + ":" + (opts.port || 80);
+                    var base = (opts.host || opts.hostname || "localhost") + ":" + (opts.port || this.defaultPort);
+                    if (this.protocol === "https:") {
+                        base += ":" + (opts.servername || "") + ":" + (opts.rejectUnauthorized === false ? "0" : "1");
+                    }
+                    return base;
                 }
 
                 acquireSocket(opts) {
@@ -932,12 +940,13 @@ enum NodeHTTP {
                             return { socket: sock, reused: true };
                         }
                     }
-                    var fresh = netMod.connect({
+                    var connOpts = Object.assign({}, this._agentOpts, opts, {
                         host: opts.hostname || opts.host || "127.0.0.1",
-                        port: opts.port || 80,
+                        port: opts.port || this.defaultPort,
                         timeout: opts.timeout || 0,
                         noDelay: true
                     });
+                    var fresh = this._connectFn(connOpts);
                     return { socket: fresh, reused: false };
                 }
 
@@ -982,7 +991,9 @@ enum NodeHTTP {
             // ---------------------------------------------------------------
             // ClientRequest (extends OutgoingMessage)
             // ---------------------------------------------------------------
-            function normalizeRequestOptions(urlArg, optionsArg, cbArg) {
+            function normalizeRequestOptions(urlArg, optionsArg, cbArg, expectedProto, defaultPort) {
+                var expProto = expectedProto || "http:";
+                var defPort = typeof defaultPort === "number" ? defaultPort : 80;
                 var opts = {};
                 var cb = null;
                 if (typeof urlArg === "string" || (urlArg && typeof urlArg === "object" && typeof urlArg.href === "string" && urlArg.protocol !== undefined)) {
@@ -1008,17 +1019,18 @@ enum NodeHTTP {
                     throw makeHttpError("ERR_INVALID_ARG_TYPE", "The url or options argument is required", TypeError);
                 }
 
-                var proto = opts.protocol || "http:";
-                if (proto !== "http:") {
-                    throw makeHttpError("ERR_INVALID_PROTOCOL", 'Protocol "' + proto + '" not supported. Expected "http:"', TypeError);
+                var proto = opts.protocol || expProto;
+                if (proto !== expProto) {
+                    throw makeHttpError("ERR_INVALID_PROTOCOL", 'Protocol "' + proto + '" not supported. Expected "' + expProto + '"', TypeError);
                 }
+                opts.protocol = proto;
                 var rawHost = opts.hostname || opts.host || "localhost";
-                var port = opts.port !== undefined && opts.port !== "" ? Number(opts.port) : 80;
+                var port = opts.port !== undefined && opts.port !== "" ? Number(opts.port) : defPort;
                 if (!opts.hostname && typeof opts.host === "string") {
                     var lastColon = opts.host.lastIndexOf(":");
                     if (lastColon > 0 && opts.host.indexOf("]") < lastColon) {
                         rawHost = opts.host.slice(0, lastColon);
-                        if (opts.port === undefined) port = Number(opts.host.slice(lastColon + 1)) || 80;
+                        if (opts.port === undefined) port = Number(opts.host.slice(lastColon + 1)) || defPort;
                     }
                 }
                 if (rawHost.startsWith("[") && rawHost.endsWith("]")) {
@@ -1032,17 +1044,19 @@ enum NodeHTTP {
             }
 
             class ClientRequest extends OutgoingMessage {
-                constructor(opts, cb) {
+                constructor(opts, cb, defaultAgent, connectFn) {
                     super();
                     this.method = opts.method || "GET";
                     this.path = opts.path || "/";
                     this.host = opts.hostname || "localhost";
-                    this.protocol = "http:";
-                    this.port = opts.port || 80;
+                    this.protocol = opts.protocol || "http:";
+                    this._defaultPort = this.protocol === "https:" ? 443 : 80;
+                    this.port = opts.port || this._defaultPort;
                     this.aborted = false;
                     this.reusedSocket = false;
                     this._opts = opts;
-                    this._agent = opts.agent === false ? null : (opts.agent || globalAgent);
+                    this._connectFn = typeof connectFn === "function" ? connectFn : netMod.connect;
+                    this._agent = opts.agent === false ? null : (opts.agent || defaultAgent || globalAgent);
                     this._res = null;
                     this._responseEmitted = false;
                     this._reqErrorEmitted = false;
@@ -1056,7 +1070,7 @@ enum NodeHTTP {
                         }
                     }
                     if (!this.hasHeader("host")) {
-                        var hostHeader = (this.host.indexOf(":") >= 0 ? "[" + this.host + "]" : this.host) + (this.port === 80 ? "" : ":" + this.port);
+                        var hostHeader = (this.host.indexOf(":") >= 0 ? "[" + this.host + "]" : this.host) + (this.port === this._defaultPort ? "" : ":" + this.port);
                         this._headers["host"] = { name: "Host", value: hostHeader };
                     }
                     if (opts.auth && !this.hasHeader("authorization")) {
@@ -1091,12 +1105,12 @@ enum NodeHTTP {
                         sock = acq.socket;
                         this.reusedSocket = acq.reused;
                     } else {
-                        sock = netMod.connect({
+                        sock = this._connectFn(Object.assign({}, this._opts, {
                             host: this.host,
                             port: this.port,
                             timeout: this._opts.timeout || 0,
                             noDelay: true
-                        });
+                        }));
                     }
                     this.socket = sock;
                     this.connection = sock;
@@ -1328,7 +1342,76 @@ enum NodeHTTP {
                 return req;
             }
 
-            return {
+            function buildHttpsModule(tlsMod) {
+                var TlsServer = tlsMod.Server;
+                class HttpsServer extends TlsServer {
+                    constructor(options, requestListener) {
+                        if (typeof options === "function") {
+                            requestListener = options;
+                            options = {};
+                        }
+                        options = options || {};
+                        super(options);
+                        this.keepAliveTimeout = typeof options.keepAliveTimeout === "number" ? options.keepAliveTimeout : 5000;
+                        this.headersTimeout = typeof options.headersTimeout === "number" ? options.headersTimeout : 60000;
+                        this.requestTimeout = typeof options.requestTimeout === "number" ? options.requestTimeout : 300000;
+                        this.maxHeadersCount = null;
+                        this._maxHeaderSize = typeof options.maxHeaderSize === "number" ? options.maxHeaderSize : MAX_HEADER_SIZE;
+                        this._idleSockets = new Set();
+                        if (typeof requestListener === "function") {
+                            this.on("request", requestListener);
+                        }
+                        this.on("secureConnection", (socket) => Server.prototype._handleHttpConnection.call(this, socket));
+                    }
+
+                    closeIdleConnections() {
+                        Server.prototype.closeIdleConnections.call(this);
+                    }
+
+                    close(cb) {
+                        this.closeIdleConnections();
+                        return super.close(cb);
+                    }
+                }
+
+                class HttpsAgent extends Agent {
+                    constructor(opts) {
+                        super(Object.assign({}, opts || {}, {
+                            defaultPort: 443,
+                            protocol: "https:",
+                            _connectFn: tlsMod.connect
+                        }));
+                    }
+                }
+
+                var httpsGlobalAgent = new HttpsAgent({ keepAlive: false });
+
+                function httpsCreateServer(options, requestListener) {
+                    return new HttpsServer(options, requestListener);
+                }
+
+                function httpsRequest(urlArg, optionsArg, cbArg) {
+                    var norm = normalizeRequestOptions(urlArg, optionsArg, cbArg, "https:", 443);
+                    return new ClientRequest(norm.opts, norm.cb, httpsGlobalAgent, tlsMod.connect);
+                }
+
+                function httpsGet(urlArg, optionsArg, cbArg) {
+                    var req = httpsRequest(urlArg, optionsArg, cbArg);
+                    req.end();
+                    return req;
+                }
+
+                return {
+                    Agent: HttpsAgent,
+                    globalAgent: httpsGlobalAgent,
+                    Server: HttpsServer,
+                    createServer: httpsCreateServer,
+                    request: httpsRequest,
+                    get: httpsGet
+                };
+            }
+
+            var httpExports = {
                 METHODS: METHODS,
                 STATUS_CODES: STATUS_CODES,
                 maxHeaderSize: MAX_HEADER_SIZE,
@@ -1345,6 +1428,12 @@ enum NodeHTTP {
                 validateHeaderName: validateHeaderName,
                 validateHeaderValue: validateHeaderValue
             };
+            Object.defineProperty(httpExports, "__ch_buildHttpsModule", {
+                value: buildHttpsModule,
+                enumerable: false,
+                configurable: true
+            });
+            return httpExports;
         })
         """, moduleName: "<node:http>")
 

@@ -80,7 +80,9 @@ enum NodeModule {
         }
         if options.enableNet {
             names.append("http")
+            names.append("https")
             names.append("net")
+            names.append("tls")
         }
         if options.enableOS { names.append("os") }
         if options.enableProcess { names.append("process") }

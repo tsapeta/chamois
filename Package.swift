@@ -53,6 +53,9 @@ var targets: [Target] = [
             .linkedLibrary("m", .when(platforms: [.linux, .android])),
             .linkedLibrary("ws2_32", .when(platforms: [.windows])),
             .linkedLibrary("bcrypt", .when(platforms: [.windows])),
+            .linkedLibrary("secur32", .when(platforms: [.windows])),
+            .linkedLibrary("crypt32", .when(platforms: [.windows])),
+            .linkedLibrary("ncrypt", .when(platforms: [.windows])),
         ]
     ),
     .target(

@@ -198,5 +198,6 @@ int32_t ch_tcp_set_keepalive(int64_t fd, int32_t enable);
 #endif
 
 #include "ChamoisZlib.h"
+#include "ChamoisTLS.h"
 
 #endif /* CHAMOIS_PLATFORM_H */

@@ -94,6 +94,7 @@ public enum NodeBuiltins {
         "node:fs",
         "node:fs/promises",
         "node:http",
+        "node:https",
         "node:module",
         "node:net",
         "node:os",
@@ -106,6 +107,7 @@ public enum NodeBuiltins {
         "node:stream/consumers",
         "node:stream/promises",
         "node:string_decoder",
+        "node:tls",
         "node:url",
         "node:util",
         "node:worker_threads",
@@ -229,6 +231,12 @@ public enum NodeBuiltins {
             loader.registerBuiltinModule(canonicalName: "node:http", aliases: aliases("http")) { vm in
                 try NodeHTTP.buildModule(on: vm)
             }
+            loader.registerBuiltinModule(canonicalName: "node:tls", aliases: aliases("tls")) { vm in
+                try NodeTLS.buildModule(on: vm)
+            }
+            loader.registerBuiltinModule(canonicalName: "node:https", aliases: aliases("https")) { vm in
+                try NodeHTTPS.buildModule(on: vm)
+            }
         }
         if options.enableWorkers {
             loader.registerBuiltinModule(canonicalName: "node:worker_threads", aliases: aliases("worker_threads")) { vm in
@@ -276,6 +284,7 @@ public enum NodeBuiltins {
         NodeEvents.registerSnapshotFunctions(into: &map)
         NodeModule.registerSnapshotFunctions(into: &map)
         NodeNet.registerSnapshotFunctions(into: &map)
+        NodeTLS.registerSnapshotFunctions(into: &map)
         NodeURL.registerSnapshotFunctions(into: &map)
         NodeUtil.registerSnapshotFunctions(into: &map)
         NodeWorkerThreads.registerSnapshotFunctions(into: &map)
