@@ -445,4 +445,34 @@ struct ColdLaunchTests {
         let rtOut = try rtVm.run(try rtVm.loadModule(roundTripped, sourceURL: "compact.js"))
         #expect(rtVm.readString(rtOut) == expected)
     }
+
+    @Test("Object literal with >32 static prefix keys followed by spread emits valid .chbc v3 CHBCLIT descriptor")
+    func testLargeObjectLiteralPrefixWithSpreadChbc() throws {
+        var props: [String] = []
+        for i in 0..<40 {
+            props.append("k\(i): \(i)")
+        }
+        let script = """
+        const extra = { k5: 500, tail: 999 };
+        const obj = { \(props.joined(separator: ", ")), ...extra, after: 42 };
+        [Object.keys(obj).length, obj.k0, obj.k5, obj.k39, obj.tail, obj.after].join("|");
+        """
+        let bc = try JSCompiler.compile(script, moduleName: "big_spread_obj.js")
+        let bytes = bc.serialized()
+        let expected = "42|0|500|39|999|42"
+
+        // Must pass strict .chbc checksum & CHBCLIT descriptor validation (inlineCap >= count).
+        let img = try bytes.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }
+        for gcStress in [false, true] {
+            let vm = JSVM()
+            vm.heap.gcStress = gcStress
+            let loaded = try vm.loadMappedModule(img, sourceURL: "big_spread_obj.js")
+            let out = try vm.run(loaded)
+            #expect(vm.readString(out) == expected)
+        }
+        let roundTripped = try bytes.withUnsafeBytes { try BytecodeModule(serialized: $0, verify: true) }
+        let rtVm = JSVM()
+        let rtOut = try rtVm.run(try rtVm.loadModule(roundTripped, sourceURL: "big_spread_obj.js"))
+        #expect(rtVm.readString(rtOut) == expected)
+    }
 }

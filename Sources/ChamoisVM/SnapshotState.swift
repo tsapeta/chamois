@@ -1024,6 +1024,9 @@ extension JSVM {
         if let buf = assignMergeCacheBuf {
             memset(buf, 0, Int(CH_ASSIGN_MERGE_CACHE_SIZE) * MemoryLayout<ChAssignMergeEntry>.stride)
         }
+        if let buf = freezeCacheBuf {
+            memset(buf, 0, Int(CH_FREEZE_CACHE_SIZE) * MemoryLayout<ChFreezeCacheEntry>.stride)
+        }
 
         let zeroTuple: (UnsafeMutableRawPointer, Int) -> Void = { ptr, size in
             _ = memset(ptr, 0, size)

@@ -2835,25 +2835,44 @@ extension JSVM {
         // Shared live Map/Set iterator state slots (GC-safe: no HostRoot leaks)
         let iterTargetAtom = internAtom("\(JSVM.internalPrefix)collIterTgt")
         let iterIndexAtom = internAtom("\(JSVM.internalPrefix)collIterIdx")
-        let iterKindAtom = internAtom("\(JSVM.internalPrefix)collIterKind") // 0=keys, 1=values, 2=entries
+        let mapIterKindAtom = internAtom("\(JSVM.internalPrefix)collMapIterKind") // 0=keys, 1=values, 2=entries
+        let setIterKindAtom = internAtom("\(JSVM.internalPrefix)collSetIterKind") // 1=values, 2=entries
         let doneAtom = internAtom("done")
         let valueAtom = internAtom("value")
+
+        // Pre-built unique shapes for Map and Set iterators (inline slots 0=target, 1=index, 2=kind).
+        var mIterShape = shapes.rootShapeId
+        mIterShape = shapes.transitionAdd(from: mIterShape, atomId: iterTargetAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
+        mIterShape = shapes.transitionAdd(from: mIterShape, atomId: iterIndexAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
+        mIterShape = shapes.transitionAdd(from: mIterShape, atomId: mapIterKindAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
+        let finalMapIterShape = mIterShape
+        if activeRealmId == 0 { self.mapIterShapeId = finalMapIterShape }
+
+        var sIterShape = shapes.rootShapeId
+        sIterShape = shapes.transitionAdd(from: sIterShape, atomId: iterTargetAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
+        sIterShape = shapes.transitionAdd(from: sIterShape, atomId: iterIndexAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
+        sIterShape = shapes.transitionAdd(from: sIterShape, atomId: setIterKindAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
+        let finalSetIterShape = sIterShape
+        if activeRealmId == 0 { self.setIterShapeId = finalSetIterShape }
 
         let mapIterProtoPtr = try allocObjectCell(inlineCap: 4, proto: iteratorProto, oldGen: true)
         self.mapIterProto = mapIterProtoPtr
         let mapIterProtoVal = JSValue.object(mapIterProtoPtr)
         try defineBuiltin(mapIterProtoVal, name: JSVM.symToStringTag, value: try allocString("Map Iterator", oldGen: true), attrs: .builtinMeta)
-        try defineBuiltin(mapIterProtoVal, name: "next", value: try registerNativeFunction({ vm, thisVal, _ in
-            guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull,
-                  UInt32(vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).kind) == CH_CELL_OBJECT,
-                  vm.shapes.lookupSlot(shapeId: vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).extra, atomId: iterKindAtom) != nil else {
+        let mapIterNextFn = try registerNativeFunction({ vm, thisVal, _ in
+            guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull else {
+                throw VMError.jsException("TypeError: Method %MapIteratorPrototype%.next called on incompatible receiver")
+            }
+            let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
+            guard UInt32(hdr.kind) == CH_CELL_OBJECT,
+                  hdr.extra == finalMapIterShape || vm.shapes.lookupSlot(shapeId: hdr.extra, atomId: mapIterKindAtom) != nil else {
                 throw VMError.jsException("TypeError: Method %MapIteratorPrototype%.next called on incompatible receiver")
             }
             let mark = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: mark) }
             let tgt = vm.getProperty(vm.tempRoot(at: mark), atomId: iterTargetAtom)
             var idx = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: iterIndexAtom).asNumber ?? 0)
-            let kind = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: iterKindAtom).asNumber ?? 0)
+            let kind = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: mapIterKindAtom).asNumber ?? 0)
             if !tgt.isUndefined, let id = vm.collectionIdOf(tgt), let b = vm.mapBacking(id) {
                 while idx < b.entries.count {
                     let e = b.entries[idx]
@@ -2889,23 +2908,33 @@ extension JSVM {
             try vm.setProperty(vm.tempRoot(at: rIdx), atomId: valueAtom, value: .undefined)
             try vm.setProperty(vm.tempRoot(at: rIdx), atomId: doneAtom, value: .bool(true))
             return vm.tempRoot(at: rIdx)
-        }, name: "next", length: 0), attrs: .builtinMethod)
+        }, name: "next", length: 0)
+        try defineBuiltin(mapIterProtoVal, name: "next", value: mapIterNextFn, attrs: .builtinMethod)
+        setNativeFastKind(mapIterNextFn, CH_NATIVE_FAST_MAP_ITER_NEXT)
+        if activeRealmId == 0 {
+            let mipShape = heap.rawPtr(self.mapIterProto).load(as: ChCellHeader.self).extra
+            self.pristineMapIterProtoShape = mipShape
+            self.pristineMapIterProtoNextSlot = shapes.lookupSlot(shapeId: mipShape, atomId: internAtom("next")) ?? .max
+        }
 
         let setIterProtoPtr = try allocObjectCell(inlineCap: 4, proto: iteratorProto, oldGen: true)
         self.setIterProto = setIterProtoPtr
         let setIterProtoVal = JSValue.object(setIterProtoPtr)
         try defineBuiltin(setIterProtoVal, name: JSVM.symToStringTag, value: try allocString("Set Iterator", oldGen: true), attrs: .builtinMeta)
         let setIterNextFn = try registerNativeFunction({ vm, thisVal, _ in
-            guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull,
-                  UInt32(vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).kind) == CH_CELL_OBJECT,
-                  vm.shapes.lookupSlot(shapeId: vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).extra, atomId: iterKindAtom) != nil else {
+            guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull else {
+                throw VMError.jsException("TypeError: Method %SetIteratorPrototype%.next called on incompatible receiver")
+            }
+            let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
+            guard UInt32(hdr.kind) == CH_CELL_OBJECT,
+                  hdr.extra == finalSetIterShape || vm.shapes.lookupSlot(shapeId: hdr.extra, atomId: setIterKindAtom) != nil else {
                 throw VMError.jsException("TypeError: Method %SetIteratorPrototype%.next called on incompatible receiver")
             }
             let mark = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: mark) }
             let tgt = vm.getProperty(vm.tempRoot(at: mark), atomId: iterTargetAtom)
             var idx = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: iterIndexAtom).asNumber ?? 0)
-            let kind = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: iterKindAtom).asNumber ?? 1)
+            let kind = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: setIterKindAtom).asNumber ?? 1)
             if !tgt.isUndefined, let id = vm.collectionIdOf(tgt), let b = vm.setBacking(id) {
                 while idx < b.entries.count {
                     let e = b.entries[idx]
@@ -2940,17 +2969,27 @@ extension JSVM {
             return vm.tempRoot(at: rIdx)
         }, name: "next", length: 0)
         try defineBuiltin(setIterProtoVal, name: "next", value: setIterNextFn, attrs: .builtinMethod)
+        setNativeFastKind(setIterNextFn, CH_NATIVE_FAST_SET_ITER_NEXT)
         self.defaultSetIterNextFn = setIterNextFn
-        self.defaultSetIterProtoShape = heap.rawPtr(self.setIterProto).load(as: ChCellHeader.self).extra
+        let sipShape = heap.rawPtr(self.setIterProto).load(as: ChCellHeader.self).extra
+        self.defaultSetIterProtoShape = sipShape
+        if activeRealmId == 0 {
+            self.pristineSetIterProtoNextSlot = shapes.lookupSlot(shapeId: sipShape, atomId: internAtom("next")) ?? .max
+        }
 
         func makeCollectionIterator(_ vm: JSVM, target: JSValue, proto: HeapPtr32, kind: Int) throws -> JSValue {
             let mark = vm.pushTempRoot(target)
             defer { vm.popTempRoots(to: mark) }
-            let itPtr = try vm.allocObjectCell(inlineCap: 4, proto: proto)
+            let shapeId = (proto == vm.setIterProto) ? finalSetIterShape : finalMapIterShape
+            let itPtr = try vm.allocObjectCell(inlineCap: 4, shapeId: shapeId, proto: proto)
             let itIdx = vm.pushTempRoot(.object(itPtr))
-            try vm.defineOwnProperty(vm.tempRoot(at: itIdx), atomId: iterTargetAtom, value: vm.tempRoot(at: mark), attrs: [.writable])
-            try vm.defineOwnProperty(vm.tempRoot(at: itIdx), atomId: iterIndexAtom, value: .number(0), attrs: [.writable])
-            try vm.defineOwnProperty(vm.tempRoot(at: itIdx), atomId: iterKindAtom, value: .number(Double(kind)), attrs: [.writable])
+            let tgtSv = try vm.heap.packSmallValue(vm.tempRoot(at: mark), roots: vm)
+            let curItPtr = vm.tempRoot(at: itIdx).asPtr!
+            let slots = vm.heap.rawPtr(curItPtr).advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+            slots[0] = tgtSv.raw
+            slots[1] = CH_STAG_SMI
+            slots[2] = (UInt32(kind) << 3) | CH_STAG_SMI
+            vm.heap.writeBarrier(container: curItPtr.raw, stored: tgtSv)
             return vm.tempRoot(at: itIdx)
         }
 
@@ -3242,6 +3281,12 @@ extension JSVM {
         }, name: "entries", length: 0)
         try defineBuiltin(mapProtoVal, name: "entries", value: mapEntriesFn, attrs: .builtinMethod)
         try defineBuiltin(mapProtoVal, name: JSVM.symIterator, value: mapEntriesFn, attrs: .builtinMethod)
+        if activeRealmId == 0 {
+            self.defaultMapEntriesFn = mapEntriesFn
+            let mpShape = heap.rawPtr(mapProto).load(as: ChCellHeader.self).extra
+            self.pristineMapProtoShape = mpShape
+            self.pristineMapProtoIterSlot = shapes.lookupSlot(shapeId: mpShape, atomId: internAtom(JSVM.symIterator)) ?? .max
+        }
         try defineBuiltin(.object(globalObject), name: "Map", value: mapCtor, attrs: .builtinMethod)
 
         // Set helpers over the backing's ChCollTable index (CollectionIndex.swift)
@@ -3839,6 +3884,11 @@ extension JSVM {
         pristineSetProtoShape = spHdrFinal.extra
         if let s = shapes.lookupSlot(shapeId: pristineSetProtoShape, atomId: addAtom) {
             pristineSetProtoAddSlot = UInt32(s)
+        }
+        if activeRealmId == 0 {
+            self.pristineSetProtoShape = spHdrFinal.extra
+            self.pristineSetProtoIterSlot = shapes.lookupSlot(shapeId: spHdrFinal.extra, atomId: symIterAtom) ?? .max
+            syncToC()
         }
     }
 

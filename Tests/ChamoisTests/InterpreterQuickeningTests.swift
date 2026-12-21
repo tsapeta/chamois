@@ -1108,4 +1108,212 @@ struct InterpreterQuickeningTests {
             #expect(out == expected)
         }
     }
+
+    @Test("Real-world RN/app fast paths: Object.freeze/fromEntries, for..in, Map/Set iter, private fields, replaceAll/pad, and Promise.all")
+    func testRealWorldRNAppFastPaths() throws {
+        let js = """
+        "use strict";
+        // 1. Object.freeze & Object.isFrozen: plain, double-freeze, overflow, accessors, and prototype invalidation.
+        let freezeSum = 0;
+        let freezeReject = false;
+        for (let i = 0; i < 40; i++) {
+            const s = Object.freeze({ flex: 1, padding: i, color: "#111", opacity: 0.9 });
+            const s2 = Object.freeze(s); // double-freeze no-op
+            if (s !== s2 || !Object.isFrozen(s) || Object.isFrozen({ a: 1 }) || !Object.isFrozen(42)) {
+                throw new Error("bad freeze");
+            }
+            freezeSum += s.padding;
+            if (i === 39) {
+                try { s.padding = 999; } catch (e) { freezeReject = e instanceof TypeError; }
+            }
+        }
+        // Freezing an object with an own getter preserves the getter and makes it non-configurable.
+        let accCount = 0;
+        const accObj = Object.freeze({ get v() { accCount++; return 77; }, a: 1 });
+        const accDesc = Object.getOwnPropertyDescriptor(accObj, "v");
+        const accOk = accObj.v === 77 && accCount === 1 && accDesc.configurable === false && Object.isFrozen(accObj);
+        // Freezing a prototype must invalidate prototype-chain add PICs so writes to child fail in strict mode.
+        const fProto = { shared: 10 };
+        function writeShared(o, v) { o.shared = v; }
+        for (let i = 0; i < 10; i++) writeShared(Object.create(fProto), i);
+        Object.freeze(fProto);
+        let protoFreezeThrew = false;
+        try { writeShared(Object.create(fProto), 99); } catch (e) { protoFreezeThrew = e instanceof TypeError; }
+
+        // 2. Object.fromEntries + CH_PIC_ADD_OVERFLOW (>4 keys) + __proto__ own data property + duplicate keys.
+        let feSum = 0;
+        for (let i = 0; i < 40; i++) {
+            const obj = Object.fromEntries([
+                ["a", i], ["b", 2], ["c", 3], ["d", 4], ["e", 5.5], ["f", "ok"], ["a", i + 10]
+            ]);
+            feSum += obj.a + obj.e + obj.f.length;
+        }
+        const protoEntry = Object.fromEntries([["__proto__", { hacked: true }], ["k", 1]]);
+        const protoEntryOk = Object.getPrototypeOf(protoEntry) === Object.prototype
+            && Object.prototype.hasOwnProperty.call(protoEntry, "__proto__")
+            && protoEntry.__proto__.hacked === true
+            && protoEntry.k === 1;
+
+        // 3. for..in (__ch_for_in_has C fast path) with inline, overflow, mid-loop delete, and non-enumerable change.
+        const flatBase = { flex: 1, backgroundColor: "#fff", paddingHorizontal: 16 };
+        const flatExtra = { borderRadius: 12, paddingVertical: 12, shadowOpacity: 0.25, borderWidth: 1, marginTop: 8 };
+        let flatSum = 0;
+        for (let i = 0; i < 40; i++) {
+            const out = {};
+            for (const k in flatBase) out[k] = flatBase[k];
+            for (const k in flatExtra) out[k] = flatExtra[k];
+            flatSum += out.flex + out.borderRadius + out.marginTop;
+        }
+        const mutIn = { a: 1, b: 2, c: 3, d: 4 };
+        const seenMut = [];
+        for (const k in mutIn) {
+            seenMut.push(k);
+            if (k === "a") {
+                delete mutIn.b;
+                Object.defineProperty(mutIn, "c", { enumerable: false });
+            }
+        }
+
+        // 4. Map & Set C iteration (for..of, spread, mid-loop mutation, extra prop on iterator, cross-receiver guard).
+        const m = new Map([["x", 1], ["y", 2], ["z", 3]]);
+        const s = new Set(["a", "b", "a", "c"]);
+        let collSum = 0;
+        for (let i = 0; i < 40; i++) {
+            const arr = [...s];
+            for (const [k, v] of m) collSum += k.length + v;
+            for (const v of s) collSum += v.length;
+            collSum += arr.length;
+        }
+        const mutSet = new Set([1, 2, 3]);
+        const mutSetSeen = [];
+        for (const v of mutSet) {
+            mutSetSeen.push(v);
+            if (v === 1) { mutSet.delete(2); mutSet.add(4); }
+        }
+        const customIt = m.entries();
+        customIt.extra = 99;
+        const customFirst = customIt.next().value.join(":");
+        let crossIterThrew = false;
+        try {
+            Object.getPrototypeOf(m.entries()).next.call(s.values());
+        } catch (e) {
+            crossIterThrew = e instanceof TypeError;
+        }
+
+        // 5. String replaceAll, padStart, padEnd.
+        let strOut = "";
+        for (let i = 0; i < 40; i++) {
+            const r1 = "a b c d".replaceAll(" ", "-");
+            const r2 = "foo$$bar".replaceAll("$$", "X");
+            const r3 = "aba".replaceAll("a", "$&!");
+            const p1 = String(i).padStart(4, "0");
+            const p2 = "hi".padEnd(6, "ab");
+            const p3 = "hello".padStart(3, "0");
+            if (i === 39) strOut = [r1, r2, r3, p1, p2, p3].join(",");
+        }
+
+        // 6. ES6 private fields (#tag define/get/set/in, private method write rejection, Proxy, non-extensible target).
+        class BaseP {
+            #tag;
+            #secret() { return 5; }
+            constructor(t) { this.#tag = t; }
+            getTag() { return this.#tag; }
+            setTag(t) { this.#tag = t; }
+            hasTag(o) { return #tag in o; }
+            callSecret() { return this.#secret(); }
+            tryOverwriteMethod() { this.#secret = 1; }
+        }
+        class SubP extends BaseP {
+            constructor(t, n) { super(t); this.n = n; }
+        }
+        let privSum = 0;
+        for (let i = 0; i < 40; i++) {
+            const o = new SubP("v" + i, i);
+            o.setTag("w" + i);
+            privSum += o.getTag().length + (o.hasTag(o) ? o.n : 0) + o.callSecret();
+        }
+        const bp = new BaseP("ok");
+        let privMethodWriteThrew = false;
+        try { bp.tryOverwriteMethod(); } catch (e) { privMethodWriteThrew = e instanceof TypeError; }
+        const privInOther = bp.hasTag({});
+        class NonExtBase {
+            constructor() { Object.preventExtensions(this); }
+        }
+        class NonExtSub extends NonExtBase {
+            #x = 123;
+            readX() { return this.#x; }
+        }
+        const nonExtPriv = new NonExtSub().readX();
+
+        [
+            freezeSum, freezeReject, accOk, protoFreezeThrew,
+            feSum, protoEntryOk,
+            flatSum, seenMut.join(","),
+            collSum, mutSetSeen.join(","), customFirst, crossIterThrew,
+            strOut,
+            privSum, privMethodWriteThrew, privInOther, nonExtPriv
+        ].join("|");
+        """
+        let expected = "780|true|true|true|1480|true|840|a,d|600|1,3,4|x:1|true|a-b-c-d,fooXbar,a!ba!,0039,hiabab,hello|1090|true|false|123"
+        for out in try runModes(js) {
+            #expect(out == expected)
+        }
+
+        // 7. Promise.all C fast path: exact microtask ordering, empty array, rejections, subclasses, monkey-patching.
+        let asyncJs = """
+        "use strict";
+        const log = [];
+        const pAll = Promise.all([Promise.resolve(1), Promise.resolve(2), 3]);
+        pAll.then(v => log.push("all:" + v.join(",")));
+        Promise.resolve().then(() => log.push("t1")).then(() => log.push("t2"));
+
+        const pEmpty = Promise.all([]);
+        pEmpty.then(v => log.push("empty:" + v.length));
+
+        const pRej = Promise.all([Promise.resolve(1), Promise.reject("boom")]);
+        pRej.catch(e => log.push("rej:" + e));
+
+        class SubP extends Promise {}
+        const pSub = SubP.all([Promise.resolve(9)]);
+        const subIsSub = pSub instanceof SubP;
+        pSub.then(v => log.push("sub:" + v[0]));
+
+        async function hotAll() {
+            let total = 0;
+            for (let i = 0; i < 40; i++) {
+                const res = await Promise.all([
+                    Promise.resolve(i),
+                    Promise.resolve(i + 1),
+                    Promise.resolve(i + 2),
+                    i + 3
+                ]);
+                total += res[0] + res[1] + res[2] + res[3];
+            }
+            return total;
+        }
+        hotAll().then(t => {
+            // Also verify monkey-patched Promise.resolve bypasses C fast path.
+            const origResolve = Promise.resolve;
+            let customCalls = 0;
+            Promise.resolve = function(x) { customCalls++; return origResolve.call(this, x * 2); };
+            Promise.all([1, 2]).then(v => {
+                Promise.resolve = origResolve;
+                globalThis.__paResult = [subIsSub, t, customCalls, v.join(","), log.join(";")].join("|");
+            });
+        });
+        """
+        let expectedAsync = "true|3360|2|2,4|t1;empty:0;all:1,2,3;t2;rej:boom;sub:9"
+        for gcStress in [false, true] {
+            for jit in [false, true] {
+                let vm = JSVM()
+                vm.heap.gcStress = gcStress
+                vm.jitEnabled = jit
+                let mod = try JSCompiler.compile(asyncJs, moduleName: "promise_all_fast.js")
+                _ = try vm.run(try vm.loadModule(mod))
+                try vm.drainMicrotasks()
+                let res = vm.readString(vm.getGlobal("__paResult"))
+                #expect(res == expectedAsync)
+            }
+        }
+    }
 }

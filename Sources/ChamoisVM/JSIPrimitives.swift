@@ -1316,7 +1316,9 @@ extension JSVM {
                         let argIdx = argVal.isEmpty ? -1 : pushTempRoot(argVal)
                         defer { popTempRoots(to: mark) }
                         do {
-                            if argIdx >= 0 {
+                            if (fallbackEntry.pad & CH_MICROTASK_FLAG_RESOLVE_PROMISE) != 0 {
+                                try settlePromiseHook?(self, tempRoot(at: cbIdx), 1, argIdx >= 0 ? tempRoot(at: argIdx) : .undefined)
+                            } else if argIdx >= 0 {
                                 if (fallbackEntry.pad & CH_MICROTASK_FLAG_ARG1_TRUE) != 0 {
                                     let args2: (JSValue, JSValue) = (tempRoot(at: argIdx), .bool(true))
                                     _ = try withUnsafeBytes(of: args2) { raw in
@@ -1370,7 +1372,9 @@ extension JSVM {
                 let argIdx = argVal.isEmpty ? -1 : pushTempRoot(argVal)
                 defer { popTempRoots(to: mark) }
                 do {
-                    if argIdx >= 0 {
+                    if (entry.pad & CH_MICROTASK_FLAG_RESOLVE_PROMISE) != 0 {
+                        try settlePromiseHook?(self, tempRoot(at: cbIdx), 1, argIdx >= 0 ? tempRoot(at: argIdx) : .undefined)
+                    } else if argIdx >= 0 {
                         if (entry.pad & CH_MICROTASK_FLAG_ARG1_TRUE) != 0 {
                             let args2: (JSValue, JSValue) = (tempRoot(at: argIdx), .bool(true))
                             _ = try withUnsafeBytes(of: args2) { raw in
@@ -2521,6 +2525,11 @@ extension JSVM {
         }, name: "", length: 2)
         setNativeFastKind(asyncResolveFn, CH_NATIVE_FAST_ASYNC_RESOLVE)
         try setGlobal("__ch_async_resolve", asyncResolveFn)
+        if activeRealmId == 0 {
+            self.settlePromiseHook = { vm, p, st, v in
+                try settlePromise(vm, promise: p, newState: st, value: v)
+            }
+        }
 
         try setGlobal("__ch_async_reject", try registerNativeFunction({ vm, _, args in
             guard let p = args.first else { return .undefined }
@@ -2864,9 +2873,11 @@ extension JSVM {
             }
         }
 
-        try defineBuiltin(promiseCtor, name: "all", value: try registerNativeFunction({ vm, thisVal, args in
+        let promiseAllFn = try registerNativeFunction({ vm, thisVal, args in
             try runPromiseCombinator(vm, thisVal: thisVal, iterableArg: args.first ?? .undefined, kind: 0)
-        }, name: "all", length: 1), attrs: .builtinMethod)
+        }, name: "all", length: 1)
+        try defineBuiltin(promiseCtor, name: "all", value: promiseAllFn, attrs: .builtinMethod)
+        setNativeFastKind(promiseAllFn, CH_NATIVE_FAST_PROMISE_ALL)
 
         try defineBuiltin(promiseCtor, name: "allSettled", value: try registerNativeFunction({ vm, thisVal, args in
             try runPromiseCombinator(vm, thisVal: thisVal, iterableArg: args.first ?? .undefined, kind: 1)
@@ -3038,6 +3049,14 @@ extension JSVM {
             self.promiseRecShapeId = recShapeId
             self.pristinePromiseProtoShape = finalProtoShape
             self.pristinePromiseProtoCtorSlot = finalCtorSlot
+            if let ctorPtr = promiseCtor.asPtr, !ctorPtr.isNull {
+                let nf = heap.rawPtr(ctorPtr).load(as: ChNativeFnCell.self)
+                if nf.hostId != 0 {
+                    let cPropsShape = heap.rawPtr(HeapPtr32(unchecked: nf.hostId)).load(as: ChCellHeader.self).extra
+                    self.pristinePromiseCtorShape = cPropsShape
+                    self.pristinePromiseCtorResolveSlot = shapes.lookupSlot(shapeId: cPropsShape, atomId: internAtom("resolve")) ?? .max
+                }
+            }
             syncToC()
         }
     }

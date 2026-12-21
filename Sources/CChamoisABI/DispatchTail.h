@@ -3021,12 +3021,33 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_ret_construct(CH_TC_PARAMS) {
 
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_microtask_next(CH_TC_PARAMS) {
     vm->microtaskDrainCount++;
-    if (vm->microtaskDrainLimit >= 0 && vm->microtaskDrainCount >= vm->microtaskDrainLimit) {
-        return CH_DISPATCH_OK;
-    }
-    if (__builtin_expect(vm->microtasks == NULL || vm->microtaskHead >= vm->microtaskTail ||
-            vm->hasFuelLimit != 0u || vm->hostCallFastEnabled == 0u || vm->debugFlags != 0u, 0)) {
-        return CH_DISPATCH_OK;
+    for (;;) {
+        if (vm->microtaskDrainLimit >= 0 && vm->microtaskDrainCount >= vm->microtaskDrainLimit) {
+            return CH_DISPATCH_OK;
+        }
+        if (__builtin_expect(vm->microtasks == NULL || vm->microtaskHead >= vm->microtaskTail ||
+                vm->hasFuelLimit != 0u || vm->hostCallFastEnabled == 0u || vm->debugFlags != 0u, 0)) {
+            return CH_DISPATCH_OK;
+        }
+        const ChMicrotaskEntry headEntry = vm->microtasks[vm->microtaskHead];
+        if ((headEntry.pad & CH_MICROTASK_FLAG_RESOLVE_PROMISE) != 0u) {
+            if (!ch_interp_resolve_pending_promise_fast(vm, headEntry.callback, headEntry.arg0)) {
+                return CH_DISPATCH_OK;
+            }
+            vm->microtaskHead++;
+            if (vm->microtaskHead == vm->microtaskTail) {
+                vm->microtaskHead = 0u;
+                vm->microtaskTail = 0u;
+            } else if (vm->microtaskHead >= 256u) {
+                const uint32_t live = vm->microtaskTail - vm->microtaskHead;
+                memmove(vm->microtasks, vm->microtasks + vm->microtaskHead, (size_t)live * sizeof(ChMicrotaskEntry));
+                vm->microtaskHead = 0u;
+                vm->microtaskTail = live;
+            }
+            vm->microtaskDrainCount++;
+            continue;
+        }
+        break;
     }
     const ChMicrotaskEntry entry = vm->microtasks[vm->microtaskHead];
     if (__builtin_expect(!ch_is_closure(entry.callback), 0)) {

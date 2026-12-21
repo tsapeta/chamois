@@ -3894,7 +3894,7 @@ extension JSVM {
             return vm.tempRoot(at: outIdx)
         })
         setNativeFastKind(getGlobal("__ch_for_in_keys"), CH_NATIVE_FAST_FOR_IN_KEYS)
-        try setGlobal("__ch_for_in_has", try registerNativeFunction { vm, _, args in
+        let forInHasFn = try registerNativeFunction { vm, _, args in
             guard args.count >= 2 else { return .bool(true) }
             let obj = args[0]
             if !(obj.isObject || obj.isClosure) { return .bool(true) }
@@ -3917,7 +3917,9 @@ extension JSVM {
                 steps += 1
             }
             return .bool(false)
-        })
+        }
+        try setGlobal("__ch_for_in_has", forInHasFn)
+        setNativeFastKind(forInHasFn, CH_NATIVE_FAST_FOR_IN_HAS)
         try setGlobal("__ch_slice", try registerNativeFunction { vm, _, args in
             guard let src = args.first else {
                 return try vm.allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV))
@@ -4680,7 +4682,7 @@ extension JSVM {
             try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr), value: vm.tempRoot(at: valIdx), attrs: .defaultData)
             return vm.tempRoot(at: mark)
         })
-        try setGlobal("__ch_def_priv", try registerNativeFunction { vm, _, args in
+        let defPrivFn = try registerNativeFunction { vm, _, args in
             guard args.count >= 3 else { return .undefined }
             let writable = args.count < 4 || vm.isTruthy(args[3])
             let target = args[0]
@@ -4693,7 +4695,8 @@ extension JSVM {
             defer { vm.popTempRoots(to: mark) }
             let keyStr = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
             var storeTarget = vm.tempRoot(at: mark)
-            if vm.isProxyValue(storeTarget) {
+            let isProxy = vm.isProxyValue(storeTarget)
+            if isProxy {
                 let expPtr = try vm.ensureGenericExpando(storeTarget)
                 storeTarget = .object(expPtr)
             }
@@ -4701,10 +4704,37 @@ extension JSVM {
                 throw VMError.jsException("TypeError: Cannot initialize private member twice on the same object")
             }
             let attrs: PropAttrs = writable ? [.writable] : []
-            try vm.defineOwnProperty(storeTarget, atomId: vm.internAtom(keyStr), value: vm.tempRoot(at: valIdx), attrs: attrs)
+            let oldShape: UInt32 = (!isProxy && storeTarget.isObject && storeTarget.asPtr != nil && !storeTarget.asPtr!.isNull)
+                ? vm.heap.rawPtr(storeTarget.asPtr!).load(as: ChCellHeader.self).extra : 0
+            let atom = vm.internAtom(keyStr)
+            try vm.defineOwnProperty(storeTarget, atomId: atom, value: vm.tempRoot(at: valIdx), attrs: attrs)
+            if !isProxy {
+                let curObj = vm.tempRoot(at: mark)
+                let curKey = vm.tempRoot(at: keyIdx)
+                if curObj.isObject, curKey.isString, let ptr = curObj.asPtr, !ptr.isNull, !vm.isAnyRealmGlobalObject(ptr) {
+                    let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                    if UInt32(hdr.kind) == CH_CELL_OBJECT,
+                       hdr.extra != oldShape,
+                       (hdr.flags & UInt8(CH_FLAG_NON_EXTENSIBLE | CH_FLAG_FROZEN | CH_FLAG_OLD_GEN | CH_FLAG_PROTO_HOLDER | CH_FLAG_ARGUMENTS)) == 0,
+                       !ShapeTable.isDictionary(oldShape), !ShapeTable.isDictionary(hdr.extra),
+                       !vm.shapes.hasLazyProps(oldShape),
+                       let slot = vm.shapes.lookupSlot(shapeId: hdr.extra, atomId: atom), slot < hdr.aux {
+                        var lo: UInt64 = 0, hi: UInt64 = 0, hi2: UInt64 = 0, hi3: UInt64 = 0, len: UInt32 = 0, cIdx: UInt32 = 0
+                        if ch_byval_pack_key(vm.statePtr.pointee.cageBase, curKey.raw, &lo, &hi, &hi2, &hi3, &len, &cIdx, oldShape) != 0 {
+                            let ke = (vm.statePtr.pointee.picEpoch << 8) | (CH_PIC_ADD_INLINE & 0xff)
+                            var entry = ChByValEntry(
+                                keyLo: lo, keyHi: hi, keyHi2: hi2, keyHi3: hi3, shapeId: oldShape, aux: hdr.extra, slot: slot, kindEpoch: ke, keyLen: len, pad: UInt32(attrs.rawValue)
+                            )
+                            ch_byval_store(vm.ensureByValDefine(), cIdx, &entry)
+                        }
+                    }
+                }
+            }
             return vm.tempRoot(at: mark)
-        })
-        try setGlobal("__ch_priv_get", try registerNativeFunction { vm, _, args in
+        }
+        try setGlobal("__ch_def_priv", defPrivFn)
+        setNativeFastKind(defPrivFn, CH_NATIVE_FAST_DEF_PRIV)
+        let privGetFn = try registerNativeFunction { vm, _, args in
             guard args.count >= 2 else { return .undefined }
             let target = args[0]
             guard target.isObject || target.isClosure else {
@@ -4737,9 +4767,35 @@ extension JSVM {
             if case .accessor(let getter, _, _) = info, getter.isUndefined {
                 throw VMError.jsException("TypeError: Private property was defined without a getter")
             }
-            return try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr))
-        })
-        try setGlobal("__ch_priv_set", try registerNativeFunction { vm, _, args in
+            let atom = vm.internAtom(keyStr)
+            if case .data(let v, _) = info, curTarget.isObject, let ptr = curTarget.asPtr, !ptr.isNull {
+                let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                let curKey = vm.tempRoot(at: keyIdx)
+                if UInt32(hdr.kind) == CH_CELL_OBJECT,
+                   curKey.isString,
+                   (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0,
+                   !ShapeTable.isDictionary(hdr.extra),
+                   let slot = vm.shapes.lookupSlot(shapeId: hdr.extra, atomId: atom) {
+                    var lo: UInt64 = 0, hi: UInt64 = 0, hi2: UInt64 = 0, hi3: UInt64 = 0, len: UInt32 = 0, cIdx: UInt32 = 0
+                    if ch_byval_pack_key(vm.statePtr.pointee.cageBase, curKey.raw, &lo, &hi, &hi2, &hi3, &len, &cIdx, hdr.extra) != 0 {
+                        let isInline = slot < hdr.aux
+                        let kind = isInline ? CH_PIC_OWN_INLINE : CH_PIC_OWN_OVERFLOW
+                        let slotVal = isInline ? slot : (slot - UInt32(hdr.aux))
+                        let ke = (vm.statePtr.pointee.picEpoch << 8) | (kind & 0xff)
+                        var entry = ChByValEntry(
+                            keyLo: lo, keyHi: hi, keyHi2: hi2, keyHi3: hi3, shapeId: hdr.extra, aux: 0, slot: slotVal, kindEpoch: ke, keyLen: len, pad: 0
+                        )
+                        ch_byval_store(vm.ensureByValGet(), cIdx, &entry)
+                    }
+                }
+                return v
+            }
+            return try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: atom)
+        }
+        try setGlobal("__ch_priv_get", privGetFn)
+        setNativeFastKind(privGetFn, CH_NATIVE_FAST_PRIV_GET)
+
+        let privSetFn = try registerNativeFunction { vm, _, args in
             guard args.count >= 3 else { return .undefined }
             let target = args[0]
             guard target.isObject || target.isClosure else {
@@ -4775,20 +4831,38 @@ extension JSVM {
             guard let info = try vm.getOwnPropertyDescriptorInfo(curTarget, key: keyStr) else {
                 throw VMError.jsException("TypeError: Cannot write private member to an object whose class did not declare it")
             }
+            var isWritableData = false
             switch info {
             case .data(_, let attrs):
                 if !attrs.contains(.writable) {
                     throw VMError.jsException("TypeError: Private method is not writable")
                 }
+                isWritableData = true
             case .accessor(_, let setter, _):
                 if setter.isUndefined {
                     throw VMError.jsException("TypeError: Private property was defined without a setter")
                 }
             }
-            try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr), value: vm.tempRoot(at: valIdx))
+            let atom = vm.internAtom(keyStr)
+            try vm.setProperty(vm.tempRoot(at: mark), atomId: atom, value: vm.tempRoot(at: valIdx))
+            if isWritableData {
+                let updatedTarget = vm.tempRoot(at: mark)
+                let curKey = vm.tempRoot(at: keyIdx)
+                if updatedTarget.isObject, curKey.isString, let ptr = updatedTarget.asPtr, !ptr.isNull {
+                    let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                    if UInt32(hdr.kind) == CH_CELL_OBJECT,
+                       (hdr.flags & UInt8(CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS)) == 0,
+                       !ShapeTable.isDictionary(hdr.extra) {
+                        vm.recordByValSet(oldShape: hdr.extra, newShape: hdr.extra, obj: updatedTarget, key: curKey, atomId: atom)
+                    }
+                }
+            }
             return vm.tempRoot(at: valIdx)
-        })
-        try setGlobal("__ch_priv_in", try registerNativeFunction { vm, _, args in
+        }
+        try setGlobal("__ch_priv_set", privSetFn)
+        setNativeFastKind(privSetFn, CH_NATIVE_FAST_PRIV_SET)
+
+        let privInFn = try registerNativeFunction { vm, _, args in
             guard args.count >= 2 else { return .bool(false) }
             let target = args[0]
             guard target.isObject || target.isClosure else {
@@ -4806,7 +4880,9 @@ extension JSVM {
                 return .bool(vm.hasOwnProperty(expVal, key: keyStr))
             }
             return .bool(vm.hasOwnProperty(curTarget, key: keyStr))
-        })
+        }
+        try setGlobal("__ch_priv_in", privInFn)
+        setNativeFastKind(privInFn, CH_NATIVE_FAST_PRIV_IN)
         try setGlobal("__ch_super_base", try registerNativeFunction { vm, _, args in
             guard let homeObj = args.first else { return .null }
             return try vm.getPrototypeOfThrowing(homeObj)

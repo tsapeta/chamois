@@ -800,7 +800,7 @@ extension JSVM {
             return vm.tempRoot(at: outIdx)
         }, name: "getOwnPropertyDescriptors", length: 1), attrs: .builtinMethod)
 
-        try defineBuiltin(objCtor, name: "fromEntries", value: try registerNativeFunction({ vm, _, args in
+        let fromEntriesFn = try registerNativeFunction({ vm, _, args in
             guard let iterable = args.first, !iterable.isUndefined && !iterable.isNull else {
                 throw VMError.jsException("TypeError: Object.fromEntries requires an iterable")
             }
@@ -864,7 +864,20 @@ extension JSVM {
                     let vVal = try vm.getPropertyThrowing(vm.tempRoot(at: eIdx), atomId: oneAtom)
                     let vIdx = vm.pushTempRoot(vVal)
                     let keyStr = try vm.toPropertyKey(vm.tempRoot(at: kIdx))
-                    try vm.defineOwnProperty(vm.tempRoot(at: outIdx), atomId: vm.internAtom(keyStr), value: vm.tempRoot(at: vIdx), attrs: .defaultData)
+                    let atomId = vm.internAtom(keyStr)
+                    let oldShape = vm.heap.rawPtr(vm.tempRoot(at: outIdx).asPtr!).load(as: ChCellHeader.self).extra
+                    try vm.defineOwnProperty(vm.tempRoot(at: outIdx), atomId: atomId, value: vm.tempRoot(at: vIdx), attrs: .defaultData)
+                    let kNow = vm.tempRoot(at: kIdx)
+                    if kNow.isString && !vm.isSymbolValue(kNow) && keyStr != "__proto__" {
+                        let newShape = vm.heap.rawPtr(vm.tempRoot(at: outIdx).asPtr!).load(as: ChCellHeader.self).extra
+                        vm.recordByValSet(
+                            oldShape: oldShape,
+                            newShape: newShape,
+                            obj: vm.tempRoot(at: outIdx),
+                            key: kNow,
+                            atomId: atomId
+                        )
+                    }
                 } catch {
                     closeOnThrow()
                     throw error
@@ -872,7 +885,9 @@ extension JSVM {
                 vm.popTempRoots(to: sIdx)
             }
             return vm.tempRoot(at: outIdx)
-        }, name: "fromEntries", length: 1), attrs: .builtinMethod)
+        }, name: "fromEntries", length: 1)
+        try defineBuiltin(objCtor, name: "fromEntries", value: fromEntriesFn, attrs: .builtinMethod)
+        setNativeFastKind(fromEntriesFn, CH_NATIVE_FAST_OBJECT_FROM_ENTRIES)
 
         try defineBuiltin(objCtor, name: "hasOwn", value: try registerNativeFunction({ vm, _, args in
             guard let obj = args.first, !obj.isUndefined && !obj.isNull else {
@@ -1000,7 +1015,7 @@ extension JSVM {
             return .bool(try vm.isObjectSealedThrowing(arg))
         }, name: "isSealed", length: 1), attrs: .builtinMethod)
 
-        try defineBuiltin(objCtor, name: "freeze", value: try registerNativeFunction({ vm, _, args in
+        let freezeFn = try registerNativeFunction({ vm, _, args in
             let arg = args.first ?? .undefined
             if arg.isObject || arg.isClosure {
                 let mark = vm.pushTempRoot(arg)
@@ -1009,12 +1024,16 @@ extension JSVM {
                 return vm.tempRoot(at: mark)
             }
             return arg
-        }, name: "freeze", length: 1), attrs: .builtinMethod)
+        }, name: "freeze", length: 1)
+        try defineBuiltin(objCtor, name: "freeze", value: freezeFn, attrs: .builtinMethod)
+        setNativeFastKind(freezeFn, CH_NATIVE_FAST_OBJECT_FREEZE)
 
-        try defineBuiltin(objCtor, name: "isFrozen", value: try registerNativeFunction({ vm, _, args in
+        let isFrozenFn = try registerNativeFunction({ vm, _, args in
             let arg = args.first ?? .undefined
             return .bool(try vm.isObjectFrozenThrowing(arg))
-        }, name: "isFrozen", length: 1), attrs: .builtinMethod)
+        }, name: "isFrozen", length: 1)
+        try defineBuiltin(objCtor, name: "isFrozen", value: isFrozenFn, attrs: .builtinMethod)
+        setNativeFastKind(isFrozenFn, CH_NATIVE_FAST_OBJECT_IS_FROZEN)
     }
 
     // MARK: - Reflect Namespace (Full ES6)
@@ -2580,12 +2599,16 @@ extension JSVM {
             return try vm.allocStringFromUTF16Slice(out, start: 0, end: out.count)
         }
 
-        try defineBuiltin(strProtoVal, name: "padStart", value: try registerNativeFunction({ vm, thisVal, args in
+        let padStartFn = try registerNativeFunction({ vm, thisVal, args in
             try padString(vm, thisVal, args, isStart: true)
-        }, name: "padStart", length: 1), attrs: .builtinMethod)
-        try defineBuiltin(strProtoVal, name: "padEnd", value: try registerNativeFunction({ vm, thisVal, args in
+        }, name: "padStart", length: 1)
+        try defineBuiltin(strProtoVal, name: "padStart", value: padStartFn, attrs: .builtinMethod)
+        setNativeFastKind(padStartFn, CH_NATIVE_FAST_STR_PAD_START)
+        let padEndFn = try registerNativeFunction({ vm, thisVal, args in
             try padString(vm, thisVal, args, isStart: false)
-        }, name: "padEnd", length: 1), attrs: .builtinMethod)
+        }, name: "padEnd", length: 1)
+        try defineBuiltin(strProtoVal, name: "padEnd", value: padEndFn, attrs: .builtinMethod)
+        setNativeFastKind(padEndFn, CH_NATIVE_FAST_STR_PAD_END)
 
         let trimStartFn = try registerNativeFunction({ vm, thisVal, _ in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.trimStart called on null or undefined") }
@@ -2618,7 +2641,7 @@ extension JSVM {
             }
         }, name: "normalize", length: 0), attrs: .builtinMethod)
 
-        try defineBuiltin(strProtoVal, name: "replaceAll", value: try registerNativeFunction({ vm, thisVal, args in
+        let replaceAllFn = try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.replaceAll called on null or undefined") }
             let mark = vm.pushTempRoot(thisVal)
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
@@ -2715,7 +2738,9 @@ extension JSVM {
                 out.append(contentsOf: sUnits[endOfLastMatch..<sLen])
             }
             return try vm.allocStringFromUTF16Slice(out, start: 0, end: out.count)
-        }, name: "replaceAll", length: 2), attrs: .builtinMethod)
+        }, name: "replaceAll", length: 2)
+        try defineBuiltin(strProtoVal, name: "replaceAll", value: replaceAllFn, attrs: .builtinMethod)
+        setNativeFastKind(replaceAllFn, CH_NATIVE_FAST_STR_REPLACE_ALL)
 
         try defineBuiltin(strProtoVal, name: "match", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.match called on null or undefined") }

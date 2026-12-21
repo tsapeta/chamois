@@ -4153,7 +4153,9 @@ public final class JSCompiler {
     }
 
     private func internLiteralObjectTemplate(pairs: [(String, Expr)], inlineCap: UInt16) -> UInt16? {
-        guard inlineCap <= 255 else { return nil }
+        guard pairs.count >= 2 && pairs.count <= 255 && inlineCap >= UInt16(pairs.count) && inlineCap <= 255 else {
+            return nil
+        }
         var entries: [LiteralObjEntry] = []
         entries.reserveCapacity(pairs.count)
         var hasDouble = false
@@ -5848,7 +5850,7 @@ public final class JSCompiler {
         if prefixPairs.count >= 2 {
             let tplCap: UInt16 = (!hasSpreadItem && items.count == 2)
                 ? 2
-                : UInt16(min(max(spreadEstCap, 4), 255))
+                : UInt16(min(max(max(spreadEstCap, prefixPairs.count), 4), 255))
             if let tplIdx = internLiteralObjectTemplate(pairs: prefixPairs, inlineCap: tplCap) {
                 fb.emit(Insn.abx(CH_OP_NEW_OBJ_BUF, a: dst, bx: tplIdx))
                 emittedStart = prefixPairs.count

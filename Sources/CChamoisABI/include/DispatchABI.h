@@ -615,6 +615,30 @@ typedef struct {
 #define CH_NATIVE_FAST_ARRAY_REVERSE         120u
 #define CH_NATIVE_FAST_ARRAY_FILL            121u
 #define CH_NATIVE_FAST_ARRAY_LAST_INDEX_OF   122u
+/* Real-world app & React Native interpreter fast paths. */
+#define CH_NATIVE_FAST_OBJECT_FREEZE         123u
+#define CH_NATIVE_FAST_OBJECT_IS_FROZEN      124u
+#define CH_NATIVE_FAST_OBJECT_FROM_ENTRIES   125u
+#define CH_NATIVE_FAST_STR_REPLACE_ALL       126u
+#define CH_NATIVE_FAST_STR_PAD_START         127u
+#define CH_NATIVE_FAST_STR_PAD_END           128u
+#define CH_NATIVE_FAST_PRIV_GET              129u
+#define CH_NATIVE_FAST_PRIV_SET              130u
+#define CH_NATIVE_FAST_PRIV_IN               131u
+#define CH_NATIVE_FAST_PROMISE_ALL           132u
+#define CH_NATIVE_FAST_MAP_ITER_NEXT         133u
+#define CH_NATIVE_FAST_SET_ITER_NEXT         134u
+#define CH_NATIVE_FAST_FOR_IN_HAS            135u
+#define CH_NATIVE_FAST_DEF_PRIV              136u
+
+#define CH_FREEZE_CACHE_SIZE                 256u
+#define CH_FREEZE_CACHE_MASK                 255u
+typedef struct {
+    uint32_t srcShape;
+    uint32_t dstShape;
+    uint32_t epoch;
+    uint32_t propCount;
+} ChFreezeCacheEntry;
 
 #define CH_REGEXP_FAST_CACHE_SIZE        512u
 #define CH_REGEXP_FAST_CACHE_MASK        511u
@@ -656,7 +680,8 @@ static inline uint32_t ch_obj_rest_hash(uint32_t srcShapeId, const uint32_t *exc
 }
 
 /* FIFO microtask queue entry shared by Swift queueMicrotask and C async/await fast paths. */
-#define CH_MICROTASK_FLAG_ARG1_TRUE 1u /* pass CH_ETAG_TRUE as 2nd arg (direct async rejection) */
+#define CH_MICROTASK_FLAG_ARG1_TRUE       1u /* pass CH_ETAG_TRUE as 2nd arg (direct async rejection) */
+#define CH_MICROTASK_FLAG_RESOLVE_PROMISE 2u /* entry.callback is pending Promise, entry.arg0 is fulfillment value */
 typedef struct {
     uint64_t callback;
     uint64_t arg0;              /* CH_ETAG_EMPTY = 0 args */
@@ -989,6 +1014,9 @@ static inline uint32_t ch_insn_word_count(uint32_t w) {
 #define CH_PIC_CLOSURE_NAME         24u
 /* Plain unfrozen array `.length = newLen` truncation/no-op (CH_CELL_ARRAY without CH_FLAG_ARRAY_HAS_PROPS). */
 #define CH_PIC_ARRAY_LENGTH         25u
+/* Dynamic byValSet property addition into an object's overflow array:
+ * aux = newShape, slot = (expectedInlineCap << 16) | ovfIdx, pad = protoGuard. */
+#define CH_PIC_ADD_OVERFLOW         26u
 
 typedef struct {
     uint32_t shapeId;
@@ -1828,6 +1856,28 @@ struct ChVmState {
      * it frees the table of a dead Map or Set only when it runs. So JSVM starts a GC when a new Map
      * or Set finds this count above its budget (JSVM.collectForCollectionTablePressure). */
     uint64_t collYoungBytes;
+    /* Direct-mapped Object.freeze shape transition cache (lazy, owned by Swift). */
+    ChFreezeCacheEntry *freezeCache;
+    /* Main-realm pristine Promise constructor metadata for Promise.all fast path. */
+    uint32_t promiseCtorPristineShape;
+    uint32_t promiseCtorResolveSlot;
+    /* Map / Set iterator fast-path metadata (main realm; 0 when unavailable or in secondary realms). */
+    uint32_t mapIterShape;
+    uint32_t setIterShape;
+    uint32_t mapIterProto;
+    uint32_t setIterProto;
+    uint32_t mapProto;
+    uint32_t setProto;
+    uint32_t mapProtoPristineShape;
+    uint32_t setProtoPristineShape;
+    uint32_t mapProtoIterSlot;
+    uint32_t setProtoIterSlot;
+    uint32_t mapIterProtoPristineShape;
+    uint32_t setIterProtoPristineShape;
+    uint32_t mapIterProtoNextSlot;
+    uint32_t setIterProtoNextSlot;
+    uint64_t defaultMapEntriesFn;
+    uint64_t defaultSetValuesFn;
 };
 /* Sets or clears bits of ChVmState.debugFlags. A debugger can request a pause from a thread that
  * does not run the VM (CH_DEBUG_FLAG_DEBUGGER), so each write is one atomic operation and no
@@ -4669,6 +4719,76 @@ static inline int ch_set_elem_fast(ChVmState *vm, uint64_t objVal, uint64_t keyV
                         memcpy(cage + off, &hdr, sizeof(hdr));
                         ch_check_write_barrier(vm, off, sv);
                         return 1;
+                    } else if (kind == CH_PIC_ADD_OVERFLOW && vm->gcStress == 0 && !(hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN | CH_FLAG_PROTO_HOLDER))) {
+                        const uint32_t ovIdx = e->slot & 0xFFFFu;
+                        const uint32_t expectedAux = e->slot >> 16;
+                        if (hdr.aux != expectedAux) return 0;
+                        ChObjectCell oc;
+                        memcpy(&oc, cage + off, sizeof(oc));
+                        if (oc.proto != e->pad) return 0;
+                        const uint32_t savedNursery = vm->nurseryPtr;
+                        uint32_t sv;
+                        if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
+                        uint32_t ovfOff = oc.overflow;
+                        if (ovfOff != 0u) {
+                            ChSmallValueArrayCell ov;
+                            memcpy(&ov, cage + ovfOff, sizeof(ov));
+                            if (ovIdx < ov.header.extra) {
+                                uint32_t *dstSlots = (uint32_t *)(cage + ovfOff + sizeof(ChSmallValueArrayCell));
+                                for (uint32_t fi = ov.len; fi < ovIdx; fi++) dstSlots[fi] = CH_SV_UNDEFINED;
+                                dstSlots[ovIdx] = sv;
+                                if (ovIdx >= ov.len) {
+                                    uint32_t newLen = ovIdx + 1u;
+                                    memcpy(cage + ovfOff + offsetof(ChSmallValueArrayCell, len), &newLen, 4);
+                                }
+                                hdr.extra = e->aux;
+                                memcpy(cage + off, &hdr, sizeof(hdr));
+                                ch_check_write_barrier(vm, ovfOff, sv);
+                                return 1;
+                            }
+                            const uint32_t oldCap = ov.header.extra;
+                            uint32_t newCap = oldCap < 4u ? 8u : oldCap * 2u;
+                            if (newCap <= ovIdx) newCap = ovIdx + 4u;
+                            const uint32_t sz = (uint32_t)(((sizeof(ChSmallValueArrayCell) + (size_t)newCap * 4u) + 7u) & ~(size_t)7u);
+                            const uint32_t newOvfOff = vm->nurseryPtr;
+                            if (newOvfOff + sz > vm->nurseryEnd || newOvfOff + sz < newOvfOff) {
+                                vm->nurseryPtr = savedNursery;
+                                return 0;
+                            }
+                            vm->nurseryPtr = newOvfOff + sz;
+                            const uint32_t newLen = ovIdx >= ov.len ? (ovIdx + 1u) : ov.len;
+                            ChSmallValueArrayCell nov = { { CH_CELL_SV_ARRAY, 0u, 0u, newCap }, newLen, 0u };
+                            memcpy(cage + newOvfOff, &nov, sizeof(nov));
+                            uint32_t *dstSlots = (uint32_t *)(cage + newOvfOff + sizeof(ChSmallValueArrayCell));
+                            if (ov.len > 0u) {
+                                memcpy(dstSlots, cage + ovfOff + sizeof(ChSmallValueArrayCell), (size_t)ov.len * 4u);
+                            }
+                            for (uint32_t fi = ov.len; fi < newCap; fi++) dstSlots[fi] = CH_SV_UNDEFINED;
+                            dstSlots[ovIdx] = sv;
+                            oc.overflow = newOvfOff;
+                            oc.header.extra = e->aux;
+                            memcpy(cage + off, &oc, sizeof(oc));
+                            return 1;
+                        } else {
+                            uint32_t newCap = ovIdx + 1u;
+                            if (newCap < 8u) newCap = 8u;
+                            const uint32_t sz = (uint32_t)(((sizeof(ChSmallValueArrayCell) + (size_t)newCap * 4u) + 7u) & ~(size_t)7u);
+                            const uint32_t newOvfOff = vm->nurseryPtr;
+                            if (newOvfOff + sz > vm->nurseryEnd || newOvfOff + sz < newOvfOff) {
+                                vm->nurseryPtr = savedNursery;
+                                return 0;
+                            }
+                            vm->nurseryPtr = newOvfOff + sz;
+                            ChSmallValueArrayCell nov = { { CH_CELL_SV_ARRAY, 0u, 0u, newCap }, ovIdx + 1u, 0u };
+                            memcpy(cage + newOvfOff, &nov, sizeof(nov));
+                            uint32_t *dstSlots = (uint32_t *)(cage + newOvfOff + sizeof(ChSmallValueArrayCell));
+                            for (uint32_t fi = 0u; fi < newCap; fi++) dstSlots[fi] = CH_SV_UNDEFINED;
+                            dstSlots[ovIdx] = sv;
+                            oc.overflow = newOvfOff;
+                            oc.header.extra = e->aux;
+                            memcpy(cage + off, &oc, sizeof(oc));
+                            return 1;
+                        }
                     }
                 }
             }

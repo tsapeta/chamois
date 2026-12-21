@@ -791,6 +791,9 @@ public final class ShapeTable {
         }
     }
 
+    /// Cached shape transitions for `Object.freeze` on plain accessor-free shared shapes.
+    private var freezeTransitions: [UInt32: UInt32] = [:]
+
     /// The dictionary shapes, at index `id & (count - 1)`. The table gives out only ids whose
     /// index is free, so a lookup is one load. A shape is in the table one time for `id` and one
     /// time for `prevId`. The count is a power of two.
@@ -1677,6 +1680,48 @@ public final class ShapeTable {
             hasLazyProps: s.hasLazyProps
         ))
         recordEdge(from: shapeId, atomId: atomId, tag: tag, target: newId)
+        return newId
+    }
+
+    /// Transitions a plain shared shape (no lazy properties, not a dictionary) to an identical-layout
+    /// frozen shape where every slot is non-writable and non-configurable (preserving enumerability).
+    /// Cached per source shapeId so repeated `Object.freeze` calls share one shape transition.
+    public func transitionFreeze(from shapeId: UInt32) -> UInt32? {
+        if shapeId == 0 || Self.isDictionary(shapeId) { return nil }
+        if let cached = freezeTransitions[shapeId] { return cached }
+        let s = shapes[Int(shapeId)]
+        if s.hasLazyProps { return nil }
+        let t = tables[Int(s.table)]
+        var entries = Array(t.entries[0..<Int(s.tableCount)])
+        var changed = false
+        for i in 0..<entries.count {
+            let oldA = entries[i].attrs
+            let newA = oldA & ~(PropAttrs.writable.rawValue | PropAttrs.configurable.rawValue)
+            if newA != oldA {
+                entries[i] = Entry(atom: entries[i].atom, slot: entries[i].slot, attrs: newA)
+                changed = true
+            }
+        }
+        if !changed {
+            freezeTransitions[shapeId] = shapeId
+            return shapeId
+        }
+        let newId = UInt32(shapes.count)
+        shapes.append(Shape(
+            parent: shapeId,
+            atomId: 0,
+            slot: 0,
+            propCount: s.propCount,
+            table: addTable(entries),
+            tableCount: s.tableCount,
+            firstEdgeAtom: UInt32.max,
+            firstEdgeTarget: 0,
+            firstEdgeMeta: 0,
+            defaultAttrsOnly: false,
+            hasSymPrim: s.hasSymPrim,
+            hasLazyProps: false
+        ))
+        freezeTransitions[shapeId] = newId
         return newId
     }
 
