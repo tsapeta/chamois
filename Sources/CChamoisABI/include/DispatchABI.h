@@ -5753,11 +5753,6 @@ CH_AOT_INLINE int ch_aot_instanceof_inline(const ChVmState *vm, const uint8_t *c
 #define CH_GC_NUM_FREE_CLASSES 32u
 
 typedef struct {
-    uint32_t start;
-    uint32_t end;
-} ChGcLab;
-
-typedef struct {
     uint8_t *base;
     uint32_t nurseryStart;
     uint32_t nurseryEnd;
@@ -5791,25 +5786,25 @@ typedef struct {
     uint64_t markedBytes;       /* total live bytes marked in [markBase ..< markCeiling) */
     void (*growMarkStack)(void *ctx, void *gcCtx);
     void *growMarkStackCtx;
-    /* Multi-LAB promotion & segregated free-list state (minor GC) */
+    /* DFS minor evacuation & segregated free-list LAB state */
     uint32_t frontierStart;
     uint32_t frontierPtr;
     uint32_t frontierEnd;
     uint32_t curLabStart;
     uint32_t curLabIsFrontier;
-    uint32_t labCount;
-    uint32_t labCap;
-    uint32_t scanLabIdx;
-    uint32_t scanPtr;
+    uint32_t labRefills;        /* count of LAB switches during minor GC (diagnostic) */
+    uint32_t evacStackCount;    /* LIFO DFS worklist of promoted non-leaf old-gen offsets */
+    uint32_t evacStackCap;
     uint32_t freeListMask;
     uint32_t sweepCursor;       /* on-demand lazy sweep cursor during minor GC (.sweeping phase) */
     uint32_t sweepEnd;
     uint32_t sweepPad;
     uint64_t freeListBytes;
+    uint64_t sweptLiveBytes;    /* exact live bytes seen by ch_gc_sweep_slice */
     uint64_t promotedBytes;
-    ChGcLab *labs;
-    void (*growLabs)(void *ctx, void *gcCtx);
-    void *growLabsCtx;
+    uint32_t *evacStack;
+    void (*growEvacStack)(void *ctx, void *gcCtx);
+    void *growEvacStackCtx;
     uint32_t *freeListHeads;    /* CH_GC_NUM_FREE_CLASSES head offsets (0 = empty) */
 } ChGcCtx;
 
@@ -5824,7 +5819,7 @@ void ch_gc_evacuate_frames(
 );
 void ch_gc_minor_scan_remembered(ChGcCtx *ctx, const uint32_t *remembered, uint32_t count);
 uint32_t ch_gc_cheney_scan(ChGcCtx *ctx, uint32_t scanPtr);
-void ch_gc_cheney_scan_labs(ChGcCtx *ctx);
+void ch_gc_dfs_scan_evac(ChGcCtx *ctx);
 void ch_gc_finish_minor_labs(ChGcCtx *ctx);
 void ch_gc_scan_cells_for_mark(ChGcCtx *ctx, const uint32_t *offsets, uint32_t count, uint32_t clearRemembered);
 uint32_t ch_gc_mark_slice(ChGcCtx *ctx, uint32_t byteBudget);
@@ -5838,7 +5833,8 @@ uint32_t ch_gc_sweep_slice(
     uint32_t *freeListHeads,
     uint32_t *freeListMask,
     uint64_t *freeListBytes,
-    uint32_t *oldPtrInOut
+    uint32_t *oldPtrInOut,
+    uint64_t *sweptLiveBytesInOut
 );
 uint32_t ch_gc_free_list_alloc(
     uint8_t *base,

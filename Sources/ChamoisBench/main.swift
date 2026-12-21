@@ -128,32 +128,75 @@ do {
         if let oIdx = CommandLine.arguments.firstIndex(of: "--old-mb"), oIdx + 1 < CommandLine.arguments.count, let v = Int(CommandLine.arguments[oIdx + 1]) {
             oldMB = v
         }
+        var repeatCount = 1
+        if let rIdx = CommandLine.arguments.firstIndex(of: "--repeat"), rIdx + 1 < CommandLine.arguments.count, let v = Int(CommandLine.arguments[rIdx + 1]), v > 0 {
+            repeatCount = v
+        }
         let src = try String(contentsOfFile: path, encoding: .utf8)
         let forceTS = CommandLine.arguments.contains("--ts") || CommandLine.arguments.contains("--typescript")
         let lang: SourceLanguage = forceTS ? .typeScript : .infer(fromPath: path)
         let tCompile0 = ChamoisPlatform.monotonicNanoseconds()
         let bc = try JSCompiler.compile(src, moduleName: URL(fileURLWithPath: path).lastPathComponent, language: lang)
         let compileMs = Double(ChamoisPlatform.monotonicNanoseconds() &- tCompile0) / 1_000_000.0
-        let vm = JSVM(nurseryBytes: nurseryMB * 1024 * 1024, oldSemiSpaceBytes: oldMB * 1024 * 1024)
-        try vm.setGlobal("print", try vm.registerNativeFunction({ vm, _, args in
-            let line = args.map { vm.toDisplayString($0) }.joined(separator: " ")
-            print(line)
-            ChamoisPlatform.flushStdout()
-            return .undefined
-        }, name: "print", length: 1))
-        let loaded = try vm.loadModule(bc, sourceURL: path)
+        let gcStats = CommandLine.arguments.contains("--gc-stats")
+        let noIncGC = CommandLine.arguments.contains("--no-inc-gc")
         var aotLib: CompiledAOTLibrary? = nil
         if useAOT {
             let tAot0 = ChamoisPlatform.monotonicNanoseconds()
-            let lib = try ClangAOTDriver.compileAndLoad(bc, options: AOTEmitOptions(symbolPrefix: "eval_aot"))
-            try vm.registerAOTModule(lib.modulePointer, for: loaded)
-            aotLib = lib
+            aotLib = try ClangAOTDriver.compileAndLoad(bc, options: AOTEmitOptions(symbolPrefix: "eval_aot"))
             let aotMs = Double(ChamoisPlatform.monotonicNanoseconds() &- tAot0) / 1_000_000.0
             writeBenchStderr(String(format: "[chamois-aot] compile=%.1fms aot=%.1fms\n", compileMs, aotMs))
         } else {
             writeBenchStderr(String(format: "[chamois-interp] compile=%.1fms\n", compileMs))
         }
-        _ = try vm.run(loaded)
+        for runIdx in 0..<repeatCount {
+            if repeatCount > 1 {
+                print("--- run \(runIdx + 1) ---")
+                ChamoisPlatform.flushStdout()
+            }
+            let vm = JSVM(nurseryBytes: nurseryMB * 1024 * 1024, oldSemiSpaceBytes: oldMB * 1024 * 1024)
+            if noIncGC {
+                vm.heap.incrementalGCEnabled = false
+            }
+            var minorNs: UInt64 = 0
+            var majorNs: UInt64 = 0
+            var minorMax: UInt64 = 0
+            var majorMax: UInt64 = 0
+            if gcStats {
+                vm.heap.onGCPause = { isMajor, ns in
+                    if isMajor {
+                        majorNs &+= ns
+                        if ns > majorMax { majorMax = ns }
+                    } else {
+                        minorNs &+= ns
+                        if ns > minorMax { minorMax = ns }
+                    }
+                }
+            }
+            try vm.setGlobal("print", try vm.registerNativeFunction({ vm, _, args in
+                let line = args.map { vm.toDisplayString($0) }.joined(separator: " ")
+                print(line)
+                ChamoisPlatform.flushStdout()
+                return .undefined
+            }, name: "print", length: 1))
+            let loaded = try vm.loadModule(bc, sourceURL: path)
+            if let lib = aotLib {
+                try vm.registerAOTModule(lib.modulePointer, for: loaded)
+            }
+            let tRun0 = ChamoisPlatform.monotonicNanoseconds()
+            _ = try vm.run(loaded)
+            let runMs = Double(ChamoisPlatform.monotonicNanoseconds() &- tRun0) / 1_000_000.0
+            if gcStats {
+                let h = vm.heap
+                writeBenchStderr(String(
+                    format: "[gc-stats] run=%.1fms minor=%d (%.1fms, max=%.2fms) major=%d (inc=%d, compact=%d, %.1fms, max=%.2fms) oldUsed=%dKiB free=%dKiB cap=%dKiB growths=%d\n",
+                    runMs,
+                    h.minorGCs, Double(minorNs) / 1e6, Double(minorMax) / 1e6,
+                    h.majorGCs, h.incrementalMajorGCs, h.compactingMajorGCs, Double(majorNs) / 1e6, Double(majorMax) / 1e6,
+                    h.oldUsedBytes / 1024, h.oldFreeListBytes / 1024, h.oldCapacityBytes / 1024, h.oldGrowths
+                ))
+            }
+        }
         _ = aotLib
         ChamoisPlatform.exitProcess(0)
     }

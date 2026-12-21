@@ -490,6 +490,9 @@ public final class HeapCage {
     private var markStackCount: UInt32 = 0
     private var markStackCap: UInt32 = 0
     private var markedBytes: UInt64 = 0
+    private var lastCycleMarkedBytes: UInt64 = 0
+    private var sweptLiveBytes: UInt64 = 0
+    private var markRemarkPostBytes: Int = 0
     /// Direct old-gen cells allocated via `bumpOld` while marking is active (scanned on minor GC
     /// and Final Remark so bulk `memcpy` initializers cannot hide white old-gen pointers).
     private var oldAllocDuringMark: [UInt32] = []
@@ -497,12 +500,12 @@ public final class HeapCage {
     private var sweepEnd: UInt32 = 0
     private var nextMarkTriggerBytes: Int = 0
 
-    // Segregated free lists (`CH_GC_NUM_FREE_CLASSES` = 32) and reusable minor-GC LAB table
+    // Segregated free lists (`CH_GC_NUM_FREE_CLASSES` = 32) and reusable DFS minor-GC worklist
     private let freeListHeads: UnsafeMutablePointer<UInt32>
     private var freeListMask: UInt32 = 0
     private var freeListBytes: UInt64 = 0
-    private var gcLabs: UnsafeMutablePointer<ChGcLab>
-    private var gcLabsCap: UInt32 = 256
+    private var evacStack: UnsafeMutablePointer<UInt32>
+    private var evacStackCap: UInt32 = 4096
 
     public var nurseryUsedBytes: Int { Int(nurseryPtr &- nurseryStart) }
     public var nurseryCapacityBytes: Int { Int(nurseryEnd &- nurseryStart) }
@@ -617,8 +620,8 @@ public final class HeapCage {
         self.externalSoftLimitBytes = oBytes * 4
         self.freeListHeads = UnsafeMutablePointer<UInt32>.allocate(capacity: Int(CH_GC_NUM_FREE_CLASSES))
         self.freeListHeads.initialize(repeating: 0, count: Int(CH_GC_NUM_FREE_CLASSES))
-        self.gcLabs = UnsafeMutablePointer<ChGcLab>.allocate(capacity: 256)
-        self.nextMarkTriggerBytes = max(oBytes * 4 / 10, 32 * 1024)
+        self.evacStack = UnsafeMutablePointer<UInt32>.allocate(capacity: 4096)
+        self.nextMarkTriggerBytes = max(oBytes * 5 / 8, 32 * 1024)
     }
 
     /// Creates a fresh `HeapCage` whose region offsets match `snapshot` identically so
@@ -675,8 +678,8 @@ public final class HeapCage {
         )
         self.freeListHeads = UnsafeMutablePointer<UInt32>.allocate(capacity: Int(CH_GC_NUM_FREE_CLASSES))
         self.freeListHeads.initialize(repeating: 0, count: Int(CH_GC_NUM_FREE_CLASSES))
-        self.gcLabs = UnsafeMutablePointer<ChGcLab>.allocate(capacity: 256)
-        self.nextMarkTriggerBytes = max(limit * 4 / 10, 32 * 1024)
+        self.evacStack = UnsafeMutablePointer<UInt32>.allocate(capacity: 4096)
+        self.nextMarkTriggerBytes = max(limit * 5 / 8, 32 * 1024)
     }
 
     // MARK: - Old-generation limit
@@ -805,21 +808,21 @@ public final class HeapCage {
         ctx.pointee.markStackCap = newCap
     }
 
-    private static let growLabsCallback: @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) -> Void = { cagePtr, ctxPtr in
+    private static let growEvacStackCallback: @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) -> Void = { cagePtr, ctxPtr in
         guard let cagePtr, let ctxPtr else { return }
         let cage = Unmanaged<HeapCage>.fromOpaque(cagePtr).takeUnretainedValue()
         let ctx = ctxPtr.assumingMemoryBound(to: ChGcCtx.self)
-        let newCap = max(cage.gcLabsCap &* 2, 256)
-        guard newCap > cage.gcLabsCap else { return }
-        let newBuf = UnsafeMutablePointer<ChGcLab>.allocate(capacity: Int(newCap))
-        if ctx.pointee.labCount > 0 {
-            memcpy(newBuf, cage.gcLabs, Int(ctx.pointee.labCount) * MemoryLayout<ChGcLab>.stride)
+        let newCap = max(cage.evacStackCap &* 2, 4096)
+        guard newCap > cage.evacStackCap else { return }
+        let newBuf = UnsafeMutablePointer<UInt32>.allocate(capacity: Int(newCap))
+        if ctx.pointee.evacStackCount > 0 {
+            memcpy(newBuf, cage.evacStack, Int(ctx.pointee.evacStackCount) * MemoryLayout<UInt32>.stride)
         }
-        cage.gcLabs.deallocate()
-        cage.gcLabs = newBuf
-        cage.gcLabsCap = newCap
-        ctx.pointee.labs = newBuf
-        ctx.pointee.labCap = newCap
+        cage.evacStack.deallocate()
+        cage.evacStack = newBuf
+        cage.evacStackCap = newCap
+        ctx.pointee.evacStack = newBuf
+        ctx.pointee.evacStackCap = newCap
     }
 
     /// Makes room for `size` more old-gen bytes when `oldHardLimitBytes` permits it.
@@ -922,8 +925,8 @@ public final class HeapCage {
         self.externalSoftLimitBytes = oBytes * 4
         self.freeListHeads = UnsafeMutablePointer<UInt32>.allocate(capacity: Int(CH_GC_NUM_FREE_CLASSES))
         self.freeListHeads.initialize(repeating: 0, count: Int(CH_GC_NUM_FREE_CLASSES))
-        self.gcLabs = UnsafeMutablePointer<ChGcLab>.allocate(capacity: 256)
-        self.nextMarkTriggerBytes = max(oBytes * 4 / 10, 32 * 1024)
+        self.evacStack = UnsafeMutablePointer<UInt32>.allocate(capacity: 4096)
+        self.nextMarkTriggerBytes = max(oBytes * 5 / 8, 32 * 1024)
     }
 
     /// Marks `CH_CELL_STRING_EXT` cells in compacted old-gen for copy-on-promotion into
@@ -1430,7 +1433,7 @@ public final class HeapCage {
         markBitmap?.deallocate()
         markStack?.deallocate()
         freeListHeads.deallocate()
-        gcLabs.deallocate()
+        evacStack.deallocate()
         if isMmapBacked {
             ch_vm_free(base, totalBytes)
         } else {
@@ -1841,6 +1844,8 @@ public final class HeapCage {
         incrementalPhase = .idle
         markStackCount = 0
         markedBytes = 0
+        sweptLiveBytes = 0
+        markRemarkPostBytes = 0
         markBase = 0
         markCeiling = 0
         sweepCursor = 0
@@ -1851,10 +1856,10 @@ public final class HeapCage {
 
     private func updateNextMarkTrigger(liveBytes: Int) {
         let cap = oldCapacityBytes
-        let minGrowth = max(cap / 10, 32 * 1024)
-        let desired = max(cap / 2, liveBytes + minGrowth)
-        let maxSafe = max(cap / 2, cap - max(nurseryCapacityBytes * 3, cap * 3 / 8))
-        let floorTrigger = liveBytes + max(cap / 16, 16 * 1024)
+        let desired = max(cap * 5 / 8, liveBytes + max(liveBytes / 2, cap / 5))
+        let reserve = max(nurseryCapacityBytes * 2 + nurseryCapacityBytes / 2, cap / 4)
+        let maxSafe = max(cap / 2, cap - reserve)
+        let floorTrigger = liveBytes + max(cap / 12, 16 * 1024)
         nextMarkTriggerBytes = min(max(min(desired, maxSafe), floorTrigger), max(cap - 8192, cap / 2))
     }
 
@@ -1925,7 +1930,13 @@ public final class HeapCage {
             return UInt32.max
         }
         let markSpanBytes = Int(markCeiling &- markBase)
-        let remainingWork = max(256 * 1024, markSpanBytes - Int(min(markedBytes, UInt64(markSpanBytes))))
+        let estTotalWork: Int
+        if lastCycleMarkedBytes > 0 {
+            estTotalWork = min(markSpanBytes, max(Int(lastCycleMarkedBytes), markSpanBytes / 4))
+        } else {
+            estTotalWork = max(256 * 1024, markSpanBytes / 2)
+        }
+        let remainingWork = max(256 * 1024, estTotalWork - Int(min(markedBytes, UInt64(estTotalWork))))
         let totalHeadroom = Int(frontierHeadroom) + Int(freeListBytes * 3 / 4)
         let promotedStep = max(Int(promotedBytes), 128 * 1024)
         let estSlicesLeft = max(1, totalHeadroom / promotedStep)
@@ -2053,7 +2064,9 @@ public final class HeapCage {
         // Compute live old-gen bytes and grow soft limit in place (zero copying) when live + reserve
         // exceeds the current limit. Adding 2x nurseryCapacity above 2x live keeps a contiguous
         // safety reserve at the bump frontier so free-list reuse avoids unnecessary compaction.
-        let liveBytes = Int(markedBytes) + Int(oldPtr &- markCeiling)
+        lastCycleMarkedBytes = markedBytes
+        markRemarkPostBytes = Int(oldPtr &- markCeiling)
+        let liveBytes = Int(markedBytes) + markRemarkPostBytes
         let previousLimit = Int(oldFromEnd &- oldFromStart)
         let desiredLimit = max(initialOldBytes, liveBytes * 2 + nurseryCapacityBytes * 2)
         if desiredLimit > previousLimit {
@@ -2067,6 +2080,7 @@ public final class HeapCage {
         let markSpan = Int(markCeiling &- markBase)
         let deadBytes = markSpan - Int(min(markedBytes, UInt64(markSpan)))
         let hadPriorFreeBlocks = (freeListMask != 0)
+        sweptLiveBytes = 0
         if !hadPriorFreeBlocks && deadBytes < max(64 * 1024, markSpan / 10) {
             sweepCursor = markCeiling
             sweepEnd = markCeiling
@@ -2086,6 +2100,21 @@ public final class HeapCage {
         }
     }
 
+    private func finishSweepAccounting() {
+        incrementalPhase = .idle
+        // Because CH_STAG_STRING cells are marked black without DRAM header reads (counting 16 B
+        // during marking), sweep computes the exact live bytes of [markBase ..< markCeiling).
+        if sweptLiveBytes > markedBytes {
+            let exactLive = Int(sweptLiveBytes) + markRemarkPostBytes
+            let previousLimit = Int(oldFromEnd &- oldFromStart)
+            let desiredLimit = max(initialOldBytes, exactLive * 2 + nurseryCapacityBytes * 2)
+            if desiredLimit > previousLimit {
+                setOldLimit(desiredLimit, previous: previousLimit)
+            }
+            updateNextMarkTrigger(liveBytes: exactLive)
+        }
+    }
+
     private func stepIncrementalSweep(byteBudget: UInt32) {
         guard incrementalPhase == .sweeping, let bm = markBitmap else { return }
         sweepCursor = ch_gc_sweep_slice(
@@ -2098,10 +2127,11 @@ public final class HeapCage {
             freeListHeads,
             &freeListMask,
             &freeListBytes,
-            &oldPtr
+            &oldPtr,
+            &sweptLiveBytes
         )
         if sweepCursor >= sweepEnd {
-            incrementalPhase = .idle
+            finishSweepAccounting()
         }
     }
 
@@ -2161,10 +2191,11 @@ public final class HeapCage {
         ctx.frontierPtr = oldPtr
         ctx.frontierEnd = oldFromEnd
         ctx.useFreeLists = reuseFreeLists ? 1 : 0
-        ctx.labs = gcLabs
-        ctx.labCap = gcLabsCap
-        ctx.growLabs = HeapCage.growLabsCallback
-        ctx.growLabsCtx = Unmanaged.passUnretained(self).toOpaque()
+        ctx.evacStack = evacStack
+        ctx.evacStackCount = 0
+        ctx.evacStackCap = evacStackCap
+        ctx.growEvacStack = HeapCage.growEvacStackCallback
+        ctx.growEvacStackCtx = Unmanaged.passUnretained(self).toOpaque()
         ctx.freeListHeads = freeListHeads
         ctx.freeListMask = freeListMask
         ctx.freeListBytes = freeListBytes
@@ -2173,6 +2204,7 @@ public final class HeapCage {
             ctx.markBitmap = markBitmap
             ctx.sweepCursor = sweepCursor
             ctx.sweepEnd = sweepEnd
+            ctx.sweptLiveBytes = sweptLiveBytes
         }
 
         if reuseFreeLists {
@@ -2181,18 +2213,11 @@ public final class HeapCage {
             ctx.dstPtr = oldPtr
             ctx.dstEnd = oldPtr
             ctx.curLabIsFrontier = 1
-            ctx.labCount = 0
-            ctx.scanLabIdx = 0
-            ctx.scanPtr = 0
         } else {
             ctx.curLabStart = oldPtr
             ctx.dstPtr = oldPtr
             ctx.dstEnd = oldFromEnd
             ctx.curLabIsFrontier = 1
-            gcLabs[0] = ChGcLab(start: oldPtr, end: oldPtr)
-            ctx.labCount = 1
-            ctx.scanLabIdx = 0
-            ctx.scanPtr = oldPtr
         }
 
         if incMarking {
@@ -2209,10 +2234,14 @@ public final class HeapCage {
         }
 
         withUnsafeMutablePointer(to: &ctx) { ctxPtr in
-            // 1. Trace external roots (minor GC skips permanently-old-gen roots)
+            // 1. Trace external roots and drain their promoted subtrees depth-first
             roots.visitRootsFast(ctx: ctxPtr)
+            if ctxPtr.pointee.evacStackCount > 0 {
+                ch_gc_dfs_scan_evac(ctxPtr)
+            }
 
-            // 2. Trace remembered old-gen cells in C (evacuates nursery refs and shades old->old during marking)
+            // 2. Trace remembered old-gen cells in C (evacuates nursery refs depth-first per entry
+            //    so each object and its owned children stay contiguous, and shades old->old during marking)
             if !rememberedSet.isEmpty {
                 let remembered = rememberedSet
                 rememberedSet.removeAll(keepingCapacity: true)
@@ -2230,8 +2259,10 @@ public final class HeapCage {
                 }
             }
 
-            // 3. Cheney BFS scan of newly promoted objects across all active LABs
-            ch_gc_cheney_scan_labs(ctxPtr)
+            // 3. Drain any remaining DFS evacuation work
+            if ctxPtr.pointee.evacStackCount > 0 {
+                ch_gc_dfs_scan_evac(ctxPtr)
+            }
 
             // 3b. Ephemeron fixpoint pass (WeakMap values whose keys survived)
             if hasActiveEphemerons, let traceEphemerons = onVisitEphemerons {
@@ -2246,7 +2277,9 @@ public final class HeapCage {
                 while true {
                     let prevPromoted = ctxPtr.pointee.promotedBytes
                     let tracedAny = traceEphemerons(resolveMinor, visitEphemeronVal)
-                    ch_gc_cheney_scan_labs(ctxPtr)
+                    if ctxPtr.pointee.evacStackCount > 0 {
+                        ch_gc_dfs_scan_evac(ctxPtr)
+                    }
                     if !tracedAny || ctxPtr.pointee.promotedBytes == prevPromoted { break }
                 }
             }
@@ -2260,8 +2293,9 @@ public final class HeapCage {
         freeListBytes = ctx.freeListBytes
         if incSweeping {
             sweepCursor = ctx.sweepCursor
+            sweptLiveBytes = ctx.sweptLiveBytes
             if sweepCursor >= sweepEnd {
-                incrementalPhase = .idle
+                finishSweepAccounting()
             }
         }
         if incMarking {
@@ -2312,16 +2346,20 @@ public final class HeapCage {
                 if majorGCRequested || (frontierHeadroom == 0 && freeListBytes < UInt64(nurseryCapacityBytes)) {
                     stepIncrementalSweep(byteBudget: UInt32.max)
                 } else {
-                    // Sweep aggressively enough (4-6 MiB, ~150-250 us) that sweeping finishes in
-                    // a few minor GCs well before the next mark cycle trigger is reached.
+                    // Bitmap-accelerated sweep skips dead runs in L2 without touching dead DRAM,
+                    // so sweeping up to half the remaining span (6..16 MiB) finishes in ~2 slices.
                     let remaining = sweepEnd &- sweepCursor
-                    let bgSweepBudget = min(max(4 * 1024 * 1024, remaining / 3), 8 * 1024 * 1024)
+                    let bgSweepBudget = min(max(6 * 1024 * 1024, remaining / 2), 16 * 1024 * 1024)
                     stepIncrementalSweep(byteBudget: bgSweepBudget)
                 }
             }
             if incrementalPhase == .idle {
+                let lowHeadroom = frontierHeadroom <= Int64(nurseryCapacityBytes)
+                    && freeListBytes < UInt64(nurseryCapacityBytes)
+                    && oldUsedBytes >= oldCapacityBytes / 2
                 let shouldStart = majorGCRequested
                     || oldUsedBytes >= nextMarkTriggerBytes
+                    || lowHeadroom
                 if shouldStart && oldPtr > oldFromStart {
                     startIncrementalMark(roots: roots)
                     let budget = computeMarkSliceBudget(
