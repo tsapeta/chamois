@@ -107,6 +107,7 @@ int64_t ch_tls_fd(ChTlsConn *conn) { (void)conn; return -1; }
 #include <schannel.h>
 #include <wincrypt.h>
 #include <ncrypt.h>
+#include <wchar.h>
 
 #ifndef SECBUFFER_APPLICATION_PROTOCOLS
 #define SECBUFFER_APPLICATION_PROTOCOLS 18
@@ -253,13 +254,17 @@ static uint8_t *ch_win_wrap_pkcs8(const uint8_t *innerDer, size_t innerLen, int 
     return out;
 }
 
+static volatile LONG g_win_key_seq = 0;
+
 static int ch_win_import_key_pem(
     const uint8_t *keyPem, size_t keyPemLen,
     NCRYPT_PROV_HANDLE *outProv, NCRYPT_KEY_HANDLE *outKey,
+    wchar_t *outKeyName, size_t outKeyNameCap,
     char *errBuf, size_t errBufCap
 ) {
     *outProv = 0;
     *outKey = 0;
+    if (outKeyName && outKeyNameCap > 0) outKeyName[0] = L'\0';
     uint8_t *der = NULL;
     DWORD derLen = 0;
     uint8_t *pkcs8 = NULL;
@@ -288,11 +293,39 @@ static int ch_win_import_key_pem(
     NCRYPT_KEY_HANDLE hKey = 0;
     SECURITY_STATUS ss = NCryptOpenStorageProvider(&hProv, MS_KEY_STORAGE_PROVIDER, 0);
     if (ss != ERROR_SUCCESS) {
+        SecureZeroMemory(pkcs8, pkcs8Len);
         free(pkcs8);
         ch_tls_set_err(errBuf, errBufCap, "NCryptOpenStorageProvider failed");
         return 0;
     }
-    ss = NCryptImportKey(hProv, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL, &hKey, pkcs8, (DWORD)pkcs8Len, 0);
+
+    /* Schannel (lsass.exe) needs a named CNG container via CERT_KEY_PROV_INFO_PROP_ID
+     * rather than an unnamed in-process handle. Delete the temporary container on ctx free. */
+    LONG seq = InterlockedIncrement(&g_win_key_seq);
+    uint64_t rnd = 0;
+    (void)ch_random_bytes(&rnd, sizeof(rnd));
+    swprintf(
+        outKeyName, outKeyNameCap,
+        L"ChamoisTLS_%lu_%ld_%016llx",
+        (unsigned long)GetCurrentProcessId(),
+        (long)seq,
+        (unsigned long long)rnd
+    );
+
+    NCryptBuffer nameBuf;
+    nameBuf.BufferType = NCRYPTBUFFER_PKCS_KEY_NAME;
+    nameBuf.pvBuffer = (PVOID)outKeyName;
+    nameBuf.cbBuffer = (ULONG)((wcslen(outKeyName) + 1) * sizeof(wchar_t));
+    NCryptBufferDesc paramList;
+    paramList.ulVersion = NCRYPTBUFFER_VERSION;
+    paramList.cBuffers = 1;
+    paramList.pBuffers = &nameBuf;
+
+    ss = NCryptImportKey(
+        hProv, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &paramList, &hKey,
+        pkcs8, (DWORD)pkcs8Len,
+        NCRYPT_DO_NOT_FINALIZE_FLAG | NCRYPT_OVERWRITE_KEY_FLAG | NCRYPT_SILENT_FLAG
+    );
     SecureZeroMemory(pkcs8, pkcs8Len);
     free(pkcs8);
     if (ss != ERROR_SUCCESS) {
@@ -302,6 +335,26 @@ static int ch_win_import_key_pem(
         ch_tls_set_err(errBuf, errBufCap, tmp);
         return 0;
     }
+
+    DWORD keyUsage = NCRYPT_ALLOW_ALL_USAGES;
+    (void)NCryptSetProperty(
+        hKey, NCRYPT_KEY_USAGE_PROPERTY,
+        (PBYTE)&keyUsage, sizeof(keyUsage),
+        NCRYPT_SILENT_FLAG
+    );
+
+    ss = NCryptFinalizeKey(hKey, NCRYPT_SILENT_FLAG);
+    if (ss != ERROR_SUCCESS) {
+        if (NCryptDeleteKey(hKey, NCRYPT_SILENT_FLAG) != ERROR_SUCCESS) {
+            NCryptFreeObject(hKey);
+        }
+        NCryptFreeObject(hProv);
+        char tmp[128];
+        snprintf(tmp, sizeof(tmp), "NCryptFinalizeKey failed (0x%08lx)", (unsigned long)ss);
+        ch_tls_set_err(errBuf, errBufCap, tmp);
+        return 0;
+    }
+
     *outProv = hProv;
     *outKey = hKey;
     return 1;
@@ -737,7 +790,8 @@ ChTlsServerCtx *ch_tls_server_ctx_create(
     ctx->requestCert = requestCert;
     ctx->rejectUnauthorized = rejectUnauthorized;
 
-    if (!ch_win_import_key_pem(keyPem, keyPemLen, &ctx->hProv, &ctx->hKey, errBuf, errBufCap)) {
+    wchar_t keyName[128];
+    if (!ch_win_import_key_pem(keyPem, keyPemLen, &ctx->hProv, &ctx->hKey, keyName, 128, errBuf, errBufCap)) {
         free(ctx);
         return NULL;
     }
@@ -775,10 +829,17 @@ ChTlsServerCtx *ch_tls_server_ctx_create(
         return NULL;
     }
 
-    /* Bind ephemeral CNG private key handle directly to in-memory certificate context. */
-    if (!CertSetCertificateContextProperty(ctx->certCtx, CERT_NCRYPT_KEY_HANDLE_PROP_ID, 0, (const void *)ctx->hKey)) {
+    /* Bind temporary named CNG container to the in-memory certificate context for Schannel. */
+    CRYPT_KEY_PROV_INFO kpi;
+    memset(&kpi, 0, sizeof(kpi));
+    kpi.pwszContainerName = keyName;
+    kpi.pwszProvName = (LPWSTR)MS_KEY_STORAGE_PROVIDER;
+    kpi.dwProvType = 0; /* 0 = CNG KSP */
+    kpi.dwFlags = 0;    /* user keyset */
+    kpi.dwKeySpec = 0;  /* 0 = CNG */
+    if (!CertSetCertificateContextProperty(ctx->certCtx, CERT_KEY_PROV_INFO_PROP_ID, 0, &kpi)) {
         ch_tls_server_ctx_free(ctx);
-        ch_tls_set_err(errBuf, errBufCap, "CertSetCertificateContextProperty(NCRYPT_KEY_HANDLE) failed");
+        ch_tls_set_err(errBuf, errBufCap, "CertSetCertificateContextProperty(CERT_KEY_PROV_INFO) failed");
         return NULL;
     }
 
@@ -827,7 +888,10 @@ void ch_tls_server_ctx_free(ChTlsServerCtx *ctx) {
         ctx->caStore = NULL;
     }
     if (ctx->hKey) {
-        NCryptFreeObject(ctx->hKey);
+        /* NCryptDeleteKey deletes the temporary CNG container and frees hKey on success. */
+        if (NCryptDeleteKey(ctx->hKey, NCRYPT_SILENT_FLAG) != ERROR_SUCCESS) {
+            NCryptFreeObject(ctx->hKey);
+        }
         ctx->hKey = 0;
     }
     if (ctx->hProv) {
