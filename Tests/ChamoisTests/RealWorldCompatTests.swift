@@ -208,7 +208,7 @@ struct RealWorldCompatTests {
             "./jsx-runtime": "./jsx-runtime.js"
           }
         }
-        """.write(to: jsxPkg.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+        """.write(to: jsxPkg.appendingPathComponent("package.json"), atomically: false, encoding: .utf8)
         try """
         export const Fragment = Symbol.for("mini.fragment");
         export function jsx(type, props) {
@@ -227,10 +227,10 @@ struct RealWorldCompatTests {
             .join("");
           return `<${node.type}${attrs}>${render(node.props.children)}</${node.type}>`;
         }
-        """.write(to: jsxPkg.appendingPathComponent("jsx-runtime.js"), atomically: true, encoding: .utf8)
+        """.write(to: jsxPkg.appendingPathComponent("jsx-runtime.js"), atomically: false, encoding: .utf8)
         try """
         export { render, Fragment } from "./jsx-runtime.js";
-        """.write(to: jsxPkg.appendingPathComponent("index.js"), atomically: true, encoding: .utf8)
+        """.write(to: jsxPkg.appendingPathComponent("index.js"), atomically: false, encoding: .utf8)
 
         // 2. Dual CJS/ESM utility package (`node_modules/dual-util`) using conditional exports.
         let dualPkg = root.appendingPathComponent("node_modules/dual-util")
@@ -245,16 +245,16 @@ struct RealWorldCompatTests {
             }
           }
         }
-        """.write(to: dualPkg.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+        """.write(to: dualPkg.appendingPathComponent("package.json"), atomically: false, encoding: .utf8)
         try """
         export const mode = "esm";
         export function compileChecker(field) {
           return new Function("obj", "return typeof obj." + field + " === 'number' && obj." + field + " > 0;");
         }
-        """.write(to: dualPkg.appendingPathComponent("index.mjs"), atomically: true, encoding: .utf8)
+        """.write(to: dualPkg.appendingPathComponent("index.mjs"), atomically: false, encoding: .utf8)
         try """
         module.exports = { mode: "cjs", double: (n) => n * 2 };
-        """.write(to: dualPkg.appendingPathComponent("index.cjs"), atomically: true, encoding: .utf8)
+        """.write(to: dualPkg.appendingPathComponent("index.cjs"), atomically: false, encoding: .utf8)
 
         // 3. Entry TSX module exercising automatic JSX, dual CJS/ESM, Proxy immutable draft, and HTTP + zlib + AsyncLocalStorage.
         let entryURL = root.appendingPathComponent("app.tsx")
@@ -353,7 +353,7 @@ struct RealWorldCompatTests {
           rpcRes.result.reqId,
           rpcRes.result.sum,
         ].join("|");
-        """.write(to: entryURL, atomically: true, encoding: .utf8)
+        """.write(to: entryURL, atomically: false, encoding: .utf8)
 
         let vm = JSVM()
         let loop = vm.ensureEventLoop()

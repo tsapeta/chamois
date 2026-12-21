@@ -1356,6 +1356,8 @@ typedef int (*ossl_alpn_select_cb)(
 #define OSSL_SSL_TLSEXT_ERR_OK 0
 #define OSSL_SSL_TLSEXT_ERR_NOACK 3
 #define OSSL_OPENSSL_NPN_NEGOTIATED 1
+#define OSSL_SSL_OP_IGNORE_UNEXPECTED_EOF 0x80ULL
+#define OSSL_SSL_R_UNEXPECTED_EOF_WHILE_READING 0x126UL
 
 typedef struct ChOsslApi {
     int loaded;
@@ -1367,6 +1369,7 @@ typedef struct ChOsslApi {
     const OSSL_METHOD *(*TLS_server_method)(void);
     OSSL_CTX *(*SSL_CTX_new)(const OSSL_METHOD *);
     void (*SSL_CTX_free)(OSSL_CTX *);
+    uint64_t (*SSL_CTX_set_options)(OSSL_CTX *, uint64_t);
     int (*SSL_CTX_set_default_verify_paths)(OSSL_CTX *);
     void (*SSL_CTX_set_verify)(OSSL_CTX *, int mode, void *cb);
     OSSL_X509_STORE *(*SSL_CTX_get_cert_store)(const OSSL_CTX *);
@@ -1463,6 +1466,7 @@ static void ch_ossl_init_once(void) {
     LOAD_SSL(SSL_get0_alpn_selected);
     LOAD_SSL(SSL_get_verify_result);
 
+    *(void **)(&g_ossl.SSL_CTX_set_options) = dlsym(g_ossl.hSsl, "SSL_CTX_set_options");
     *(void **)(&g_ossl.SSL_get_peer_cert) = dlsym(g_ossl.hSsl, "SSL_get1_peer_certificate");
     if (!g_ossl.SSL_get_peer_cert) {
         *(void **)(&g_ossl.SSL_get_peer_cert) = dlsym(g_ossl.hSsl, "SSL_get_peer_certificate");
@@ -1687,6 +1691,9 @@ ChTlsConn *ch_tls_client_handshake(
         ch_ossl_last_err(errBuf, errBufCap, "SSL_CTX_new failed");
         return NULL;
     }
+    if (g_ossl.SSL_CTX_set_options) {
+        (void)g_ossl.SSL_CTX_set_options(ctx, OSSL_SSL_OP_IGNORE_UNEXPECTED_EOF);
+    }
 
     if (caPem && caPemLen > 0) {
         if (!ch_ossl_load_ca_pem(ctx, caPem, caPemLen)) {
@@ -1778,6 +1785,9 @@ ChTlsServerCtx *ch_tls_server_ctx_create(
     if (!ctx) {
         ch_ossl_last_err(errBuf, errBufCap, "SSL_CTX_new failed");
         return NULL;
+    }
+    if (g_ossl.SSL_CTX_set_options) {
+        (void)g_ossl.SSL_CTX_set_options(ctx, OSSL_SSL_OP_IGNORE_UNEXPECTED_EOF);
     }
     if (!ch_ossl_load_cert_key(ctx, certPem, certPemLen, keyPem, keyPemLen, errBuf, errBufCap)) {
         g_ossl.SSL_CTX_free(ctx);
@@ -1892,6 +1902,13 @@ int64_t ch_tls_read(ChTlsConn *conn, void *buf, size_t len, int32_t *outErrCode)
             continue;
         }
         if (err == OSSL_SSL_ERROR_SYSCALL && errno == 0) return 0;
+        if (err == OSSL_SSL_ERROR_SSL) {
+            unsigned long e = g_ossl.ERR_get_error ? g_ossl.ERR_get_error() : 0;
+            while (g_ossl.ERR_get_error && g_ossl.ERR_get_error() != 0) {}
+            if ((e & 0xFFFUL) == OSSL_SSL_R_UNEXPECTED_EOF_WHILE_READING) {
+                return 0;
+            }
+        }
         if (outErrCode) *outErrCode = CH_NET_ERR_ECONNRESET;
         return -1;
     }

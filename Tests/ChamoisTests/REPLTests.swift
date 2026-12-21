@@ -254,13 +254,26 @@ struct REPLTests {
         try proc.run()
         try slaveHandle.close()
 
-        func readChunk(timeoutMs: Int32) -> String {
+        func readUntil(contains needles: [String], timeoutMs: Int32 = 3000) -> String {
             var collected: [UInt8] = []
             var buf = [UInt8](repeating: 0, count: 8192)
             let deadline = ChamoisPlatform.monotonicNanoseconds() &+ UInt64(timeoutMs) * 1_000_000
             while ChamoisPlatform.monotonicNanoseconds() < deadline {
+                let text = String(decoding: collected, as: UTF8.self)
+                if !needles.isEmpty && needles.allSatisfy({ text.contains($0) }) {
+                    // Drain any trailing escape bytes from the same render burst.
+                    var pfd = pollfd(fd: master, events: Int16(POLLIN), revents: 0)
+                    if poll(&pfd, 1, 20) > 0 {
+                        let n = read(master, &buf, buf.count)
+                        if n > 0 {
+                            collected.append(contentsOf: buf[0..<n])
+                            continue
+                        }
+                    }
+                    return text
+                }
                 var pfd = pollfd(fd: master, events: Int16(POLLIN), revents: 0)
-                let rc = poll(&pfd, 1, 30)
+                let rc = poll(&pfd, 1, 40)
                 if rc > 0 {
                     let n = read(master, &buf, buf.count)
                     if n > 0 {
@@ -268,25 +281,28 @@ struct REPLTests {
                     } else {
                         break
                     }
-                } else if !collected.isEmpty {
+                } else if needles.isEmpty && !collected.isEmpty {
                     break
                 }
             }
             return String(decoding: collected, as: UTF8.self)
         }
 
-        func send(_ s: String, waitMs: Int32 = 250) -> String {
+        func send(_ s: String, waitFor needles: [String] = [], timeoutMs: Int32 = 3000) -> String {
             let bytes = Array(s.utf8)
             bytes.withUnsafeBytes { raw in
                 if let base = raw.baseAddress {
                     _ = write(master, base, raw.count)
                 }
             }
-            ChamoisPlatform.sleepMicroseconds(120_000)
-            return readChunk(timeoutMs: waitMs)
+            if needles.isEmpty {
+                ChamoisPlatform.sleepMicroseconds(120_000)
+                return readUntil(contains: [], timeoutMs: 250)
+            }
+            return readUntil(contains: needles, timeoutMs: timeoutMs)
         }
 
-        let banner = readChunk(timeoutMs: 1200)
+        let banner = readUntil(contains: ["Chamois v", "JavaScript", "Interpreter", "/ commands", ">\u{1B}[0m "], timeoutMs: 5000)
         #expect(banner.contains("Chamois v"))
         #expect(banner.contains("JavaScript"))
         #expect(banner.contains("Interpreter"))
@@ -302,34 +318,34 @@ struct REPLTests {
         }
 
         // 0. Toggling `/ts` updates the pinned top headline in place to `TypeScript`
-        let tsOut = send("/ts\r")
+        let tsOut = send("/ts\r", waitFor: ["TypeScript mode:", "\u{1B}[1;1H", "TypeScript"])
         #expect(tsOut.contains("TypeScript mode:"))
         #expect(tsOut.contains("\u{1B}[1;1H"))
         #expect(tsOut.contains("TypeScript"))
-        _ = send("/ts\r")
+        _ = send("/ts\r", waitFor: ["TypeScript mode:"])
 
         // 1. Instant `/` command palette auto-opens without Tab; `/hel` + Enter runs `/help` in one Enter
-        let slashOut = send("/")
+        let slashOut = send("/", waitFor: ["[cmd]", "/bench"])
         #expect(slashOut.contains("[cmd]"))
         #expect(slashOut.contains("/bench"))
-        let helpRun = send("hel\r")
+        let helpRun = send("hel\r", waitFor: ["Time-Travel Checkpoints"])
         #expect(helpRun.contains("Time-Travel Checkpoints"))
 
         // 2. Typing a JS regex literal `/foo/g.test('foo')` auto-dismisses the `/` palette and evaluates to true
-        let regexRun = send("/foo/g.test('foo')\r")
+        let regexRun = send("/foo/g.test('foo')\r", waitFor: ["true"])
         #expect(regexRun.contains("true"))
 
         // 3. Live DevTools-style preview BEFORE pressing Enter
-        let prevOut = send("21 * 2")
+        let prevOut = send("21 * 2", waitFor: ["=>", "42"])
         #expect(prevOut.contains("=>"))
         #expect(prevOut.contains("42"))
-        let evalOut = send("\r")
+        let evalOut = send("\r", waitFor: ["42", ")"])
         #expect(evalOut.contains("42"))
         #expect(!evalOut.contains(" us)"))
         #expect(evalOut.contains("ns)") || evalOut.contains("μs)") || evalOut.contains("ms)"))
 
         // 4. Interactive Tab completion popup (`[fn]` + `sqrt`) and rapid Esc + Ctrl+U
-        let tabOut = send("Math.s\t")
+        let tabOut = send("Math.s\t", waitFor: ["[fn]", "sqrt"])
         #expect(tabOut.contains("[fn]"))
         #expect(tabOut.contains("sqrt"))
         _ = send("\u{1B}\u{15}")
@@ -337,34 +353,34 @@ struct REPLTests {
         // 5. Multi-line auto-indent + auto-dedent `}` + live preview on `sq(9)`
         _ = send("function sq(n) {\r")
         _ = send("return n * n;\r")
-        _ = send("}\r")
-        let sqPrev = send("sq(9)")
+        _ = send("}\r", waitFor: ["undefined"])
+        let sqPrev = send("sq(9)", waitFor: ["=>", "81"])
         #expect(sqPrev.contains("=>"))
         #expect(sqPrev.contains("81"))
-        let sqEval = send("\r")
+        let sqEval = send("\r", waitFor: ["81"])
         #expect(sqEval.contains("81"))
 
         // 6. Fish-style ghost autosuggestion (`sq(` -> `9)`) accepted via Right arrow
-        let ghostOut = send("sq(")
+        let ghostOut = send("sq(", waitFor: ["9)"])
         #expect(ghostOut.contains("9)"))
-        let ghostEval = send("\u{1B}[C\r")
+        let ghostEval = send("\u{1B}[C\r", waitFor: ["81"])
         #expect(ghostEval.contains("81"))
 
         // 7. Ctrl+R reverse history search for `21` -> Enter evaluates `21 * 2` -> 42
-        let searchOut = send("\u{12}21")
+        let searchOut = send("\u{12}21", waitFor: ["search:", "21 * 2"])
         #expect(searchOut.contains("search:"))
         #expect(searchOut.contains("21 * 2"))
-        let searchRun = send("\r")
+        let searchRun = send("\r", waitFor: ["42"])
         #expect(searchRun.contains("42"))
 
         // 8. Speculative preview rollback isolation: mutating function preview MUST NOT leak state
-        _ = send("let counter = 0\r")
-        _ = send("function bump() { return ++counter; }\r")
-        let bumpPrev = send("bump()")
+        _ = send("let counter = 0\r", waitFor: ["undefined"])
+        _ = send("function bump() { return ++counter; }\r", waitFor: ["undefined"])
+        let bumpPrev = send("bump()", waitFor: ["=>", "1"])
         #expect(bumpPrev.contains("=>"))
         #expect(bumpPrev.contains("1"))
         _ = send("\u{15}") // Ctrl+U without submitting
-        let checkCounter = send("counter\r")
+        let checkCounter = send("counter\r", waitFor: ["\u{1B}[33m0\u{1B}[0m"])
         #expect(checkCounter.contains("\u{1B}[33m0\u{1B}[0m"))
 
         // 9. Clean Ctrl+D exit
