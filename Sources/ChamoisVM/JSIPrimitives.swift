@@ -2240,6 +2240,25 @@ extension JSVM {
         try defineBuiltin(pProtoVal, name: JSVM.symToStringTag, value: try allocString("Promise", oldGen: true), attrs: .builtinMeta)
         var realmPristinePromiseProtoShape: UInt32 = 0
         var realmPromiseProtoCtorSlot: UInt32 = .max
+        var realmPromiseProtoThenSlot: UInt32 = .max
+        var realmPristinePromiseCtorShape: UInt32 = 0
+        var realmPromiseCtorSpeciesSlot: UInt32 = .max
+        var realmPromiseCtorSpeciesGetterId: UInt32 = CH_NO_ACCESSOR_FN
+        var defaultThenFnRoot: Int? = nil
+
+        func readObjSlotRaw(_ vm: JSVM, objPtr: HeapPtr32, slot: UInt32) -> UInt32? {
+            let raw = vm.heap.rawPtr(objPtr)
+            let oc = raw.load(as: ChObjectCell.self)
+            if slot < UInt32(oc.header.aux) {
+                return raw.advanced(by: MemoryLayout<ChObjectCell>.stride + Int(slot) * 4).load(as: UInt32.self)
+            }
+            guard oc.overflow != 0 else { return nil }
+            let ovfRaw = vm.heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
+            let ovfLen = ovfRaw.load(as: ChSmallValueArrayCell.self).len
+            let oi = slot - UInt32(oc.header.aux)
+            guard oi < ovfLen else { return nil }
+            return ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + Int(oi) * 4).load(as: UInt32.self)
+        }
 
         func isPristineIntrinsicPromise(_ vm: JSVM, _ val: JSValue, defaultCtor: JSValue) -> Bool {
             guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return false }
@@ -2249,13 +2268,84 @@ extension JSVM {
                   oc.proto == vm.promiseProto.raw,
                   !vm.promiseProto.isNull,
                   realmPristinePromiseProtoShape != 0,
-                  realmPromiseProtoCtorSlot < 8 else { return false }
+                  realmPromiseProtoCtorSlot != .max else { return false }
             let ppRaw = vm.heap.rawPtr(vm.promiseProto)
             let ppHdr = ppRaw.load(as: ChCellHeader.self)
             guard ppHdr.extra == realmPristinePromiseProtoShape,
-                  realmPromiseProtoCtorSlot < ppHdr.aux else { return false }
-            let ctorSv = ppRaw.advanced(by: MemoryLayout<ChObjectCell>.stride + Int(realmPromiseProtoCtorSlot) * 4).load(as: UInt32.self)
+                  let ctorSv = readObjSlotRaw(vm, objPtr: vm.promiseProto, slot: realmPromiseProtoCtorSlot) else { return false }
             return vm.heap.unpackSmallValue(SmallValue(raw: ctorSv)) == defaultCtor
+        }
+
+        func isPristinePromiseWithDefaultThen(_ vm: JSVM, _ val: JSValue, defaultCtor: JSValue) -> Bool {
+            guard isPristineIntrinsicPromise(vm, val, defaultCtor: defaultCtor),
+                  let thenRoot = defaultThenFnRoot,
+                  realmPromiseProtoThenSlot != .max,
+                  realmPristinePromiseCtorShape != 0,
+                  realmPromiseCtorSpeciesSlot != .max,
+                  realmPromiseCtorSpeciesGetterId != CH_NO_ACCESSOR_FN,
+                  let thenSv = readObjSlotRaw(vm, objPtr: vm.promiseProto, slot: realmPromiseProtoThenSlot),
+                  vm.heap.unpackSmallValue(SmallValue(raw: thenSv)) == vm.getOldIntrinsicRoot(thenRoot),
+                  let ctorPtr = defaultCtor.asPtr, !ctorPtr.isNull else { return false }
+            let nf = vm.heap.rawPtr(ctorPtr).load(as: ChNativeFnCell.self)
+            guard nf.hostId != 0 else { return false }
+            let propsPtr = HeapPtr32(unchecked: nf.hostId)
+            let propsHdr = vm.heap.rawPtr(propsPtr).load(as: ChCellHeader.self)
+            guard propsHdr.extra == realmPristinePromiseCtorShape,
+                  let spSv = readObjSlotRaw(vm, objPtr: propsPtr, slot: realmPromiseCtorSpeciesSlot),
+                  (spSv & CH_STAG_MASK) == CH_STAG_OBJECT else { return false }
+            let accOff = spSv & ~UInt32(7)
+            guard accOff != 0 else { return false }
+            let acc = vm.heap.rawPtr(HeapPtr32(unchecked: accOff)).load(as: ChAccessorCell.self)
+            return UInt32(acc.header.kind) == CH_CELL_ACCESSOR &&
+                (acc.header.aux & UInt16(CH_ACC_AUX_JS_GETTER)) == 0 &&
+                acc.getterFnId == realmPromiseCtorSpeciesGetterId
+        }
+
+        func performOrdinaryPromiseThen(
+            _ vm: JSVM,
+            promiseIdx: Int,
+            onFIdx: Int,
+            onRIdx: Int
+        ) throws -> JSValue {
+            let child = try allocPromiseObject(vm)
+            let childIdx = vm.pushTempRoot(child)
+            defer { vm.popTempRoots(to: childIdx) }
+            let stVal = readInlineSlot(vm, vm.tempRoot(at: promiseIdx), expectedShape: promiseShapeId, slot: 0)
+                ?? vm.getProperty(vm.tempRoot(at: promiseIdx), atomId: stateAtom)
+            let st = Int(stVal.asNumber ?? 0)
+            if st == 0 {
+                let recPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
+                let recIdx = vm.pushTempRoot(.object(recPtr))
+                vm.syncFromC()
+                let svF = try vm.heap.packSmallValue(vm.tempRoot(at: onFIdx), roots: vm)
+                let svR = try vm.heap.packSmallValue(vm.tempRoot(at: onRIdx), roots: vm)
+                let svC = try vm.heap.packSmallValue(vm.tempRoot(at: childIdx), roots: vm)
+                let curRecPtr = vm.tempRoot(at: recIdx).asPtr!
+                let rawRec = vm.heap.rawPtr(curRecPtr)
+                rawRec.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = recShapeId
+                let slots = rawRec.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                slots[0] = svF.raw
+                slots[1] = svR.raw
+                slots[2] = svC.raw
+                vm.heap.writeBarrier(container: curRecPtr.raw, stored: svF)
+                vm.heap.writeBarrier(container: curRecPtr.raw, stored: svR)
+                vm.heap.writeBarrier(container: curRecPtr.raw, stored: svC)
+                vm.syncToC()
+
+                try appendReaction(vm, promiseIdx: promiseIdx, recIdx: recIdx)
+            } else {
+                let resVal = readInlineSlot(vm, vm.tempRoot(at: promiseIdx), expectedShape: promiseShapeId, slot: 1)
+                    ?? vm.getProperty(vm.tempRoot(at: promiseIdx), atomId: resultAtom)
+                try scheduleReaction(
+                    vm,
+                    state: st,
+                    result: resVal,
+                    onFulfilled: vm.tempRoot(at: onFIdx),
+                    onRejected: vm.tempRoot(at: onRIdx),
+                    child: vm.tempRoot(at: childIdx)
+                )
+            }
+            return vm.tempRoot(at: childIdx)
         }
 
         func allocFulfilledPrimitivePromise(_ vm: JSVM, value: JSValue) throws -> JSValue {
@@ -2345,12 +2435,17 @@ extension JSVM {
             let pIdx = vm.pushTempRoot(p)
             let thunk = try allocClosureWithUpvalues(vm, fnId: isReject ? throwerFnId : valueThunkFnId, upvalues: [vm.tempRoot(at: vIdx)])
             let thIdx = vm.pushTempRoot(thunk)
+            let defaultCtor = vm.getOldIntrinsicRoot(promiseCtorRoot)
+            if isPristinePromiseWithDefaultThen(vm, vm.tempRoot(at: pIdx), defaultCtor: defaultCtor) {
+                let undefIdx = vm.pushTempRoot(.undefined)
+                return try performOrdinaryPromiseThen(vm, promiseIdx: pIdx, onFIdx: thIdx, onRIdx: undefIdx)
+            }
             let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: pIdx), atomId: thenAtom)
             return try vm.call(thenFn, thisVal: vm.tempRoot(at: pIdx), args: [vm.tempRoot(at: thIdx)])
         }, name: "", length: 4)
         let finallyExecRoot = pinOldIntrinsicRoot(finallyExecNative)
 
-        try defineBuiltin(pProtoVal, name: "then", value: try registerNativeFunction({ vm, thisVal, args in
+        let promiseThenFn = try registerNativeFunction({ vm, thisVal, args in
             guard isNativePromise(vm, thisVal) else {
                 throw VMError.jsException("TypeError: Method Promise.prototype.then called on incompatible receiver")
             }
@@ -2361,14 +2456,16 @@ extension JSVM {
             let onRIdx = vm.pushTempRoot(onRejected)
             defer { vm.popTempRoots(to: mark) }
 
-            let speciesCtor = try promiseSpeciesConstructor(vm, vm.tempRoot(at: mark))
             let defaultCtor = vm.getOldIntrinsicRoot(promiseCtorRoot)
+            if isPristinePromiseWithDefaultThen(vm, vm.tempRoot(at: mark), defaultCtor: defaultCtor) {
+                return try performOrdinaryPromiseThen(vm, promiseIdx: mark, onFIdx: onFIdx, onRIdx: onRIdx)
+            }
+
+            let speciesCtor = try promiseSpeciesConstructor(vm, vm.tempRoot(at: mark))
             let childIdx: Int
             let returnPromiseIdx: Int
             if vm.sameValue(speciesCtor, defaultCtor) {
-                let child = try allocPromiseObject(vm)
-                childIdx = vm.pushTempRoot(child)
-                returnPromiseIdx = childIdx
+                return try performOrdinaryPromiseThen(vm, promiseIdx: mark, onFIdx: onFIdx, onRIdx: onRIdx)
             } else {
                 let cap = try newPromiseCapability(vm, ctor: speciesCtor)
                 let capBoxPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
@@ -2415,13 +2512,20 @@ extension JSVM {
                 )
             }
             return vm.tempRoot(at: returnPromiseIdx)
-        }, name: "then", length: 2), attrs: .builtinMethod)
+        }, name: "then", length: 2)
+        defaultThenFnRoot = pinOldIntrinsicRoot(promiseThenFn)
+        try defineBuiltin(pProtoVal, name: "then", value: promiseThenFn, attrs: .builtinMethod)
 
         try defineBuiltin(pProtoVal, name: "catch", value: try registerNativeFunction({ vm, thisVal, args in
             let onRejected = args.isEmpty ? .undefined : args[0]
             let mark = vm.pushTempRoot(thisVal)
             let rIdx = vm.pushTempRoot(onRejected)
             defer { vm.popTempRoots(to: mark) }
+            let defaultCtor = vm.getOldIntrinsicRoot(promiseCtorRoot)
+            if isPristinePromiseWithDefaultThen(vm, vm.tempRoot(at: mark), defaultCtor: defaultCtor) {
+                let undefIdx = vm.pushTempRoot(.undefined)
+                return try performOrdinaryPromiseThen(vm, promiseIdx: mark, onFIdx: undefIdx, onRIdx: rIdx)
+            }
             let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: thenAtom)
             return try vm.call(thenFn, thisVal: vm.tempRoot(at: mark), args: [.undefined, vm.tempRoot(at: rIdx)])
         }, name: "catch", length: 1), attrs: .builtinMethod)
@@ -2434,6 +2538,18 @@ extension JSVM {
             let mark = vm.pushTempRoot(thisVal)
             let fIdx = vm.pushTempRoot(onFinally)
             defer { vm.popTempRoots(to: mark) }
+            let defaultCtor = vm.getOldIntrinsicRoot(promiseCtorRoot)
+            if isPristinePromiseWithDefaultThen(vm, vm.tempRoot(at: mark), defaultCtor: defaultCtor) {
+                guard vm.isCallable(vm.tempRoot(at: fIdx)) else {
+                    return try performOrdinaryPromiseThen(vm, promiseIdx: mark, onFIdx: fIdx, onRIdx: fIdx)
+                }
+                let execFn = vm.getOldIntrinsicRoot(finallyExecRoot)
+                let onFul = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [defaultCtor, vm.tempRoot(at: fIdx), .bool(false), execFn])
+                let onFulIdx = vm.pushTempRoot(onFul)
+                let onRej = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [defaultCtor, vm.tempRoot(at: fIdx), .bool(true), execFn])
+                let onRejIdx = vm.pushTempRoot(onRej)
+                return try performOrdinaryPromiseThen(vm, promiseIdx: mark, onFIdx: onFulIdx, onRIdx: onRejIdx)
+            }
             let speciesCtor = try promiseSpeciesConstructor(vm, vm.tempRoot(at: mark))
             let cIdx = vm.pushTempRoot(speciesCtor)
             guard vm.isCallable(vm.tempRoot(at: fIdx)) else {
@@ -3041,8 +3157,31 @@ extension JSVM {
         try defineBuiltin(.object(globalObject), name: "Promise", value: promiseCtor, attrs: .builtinMethod)
         let finalProtoShape = heap.rawPtr(promiseProto).load(as: ChCellHeader.self).extra
         let finalCtorSlot = shapes.lookupSlot(shapeId: finalProtoShape, atomId: internAtom("constructor")) ?? .max
+        let finalThenSlot = shapes.lookupSlot(shapeId: finalProtoShape, atomId: thenAtom) ?? .max
         realmPristinePromiseProtoShape = finalProtoShape
         realmPromiseProtoCtorSlot = finalCtorSlot
+        realmPromiseProtoThenSlot = finalThenSlot
+        if let ctorPtr = promiseCtor.asPtr, !ctorPtr.isNull {
+            let nf = heap.rawPtr(ctorPtr).load(as: ChNativeFnCell.self)
+            if nf.hostId != 0 {
+                let propsPtr = HeapPtr32(unchecked: nf.hostId)
+                let cPropsShape = heap.rawPtr(propsPtr).load(as: ChCellHeader.self).extra
+                realmPristinePromiseCtorShape = cPropsShape
+                let spSlot = shapes.lookupSlot(shapeId: cPropsShape, atomId: internAtom("\(JSVM.symPrefix)species")) ?? .max
+                realmPromiseCtorSpeciesSlot = spSlot
+                if spSlot != .max, let spSv = readObjSlotRaw(self, objPtr: propsPtr, slot: spSlot),
+                   (spSv & CH_STAG_MASK) == CH_STAG_OBJECT {
+                    let accOff = spSv & ~UInt32(7)
+                    if accOff != 0 {
+                        let acc = heap.rawPtr(HeapPtr32(unchecked: accOff)).load(as: ChAccessorCell.self)
+                        if UInt32(acc.header.kind) == CH_CELL_ACCESSOR &&
+                            (acc.header.aux & UInt16(CH_ACC_AUX_JS_GETTER)) == 0 {
+                            realmPromiseCtorSpeciesGetterId = acc.getterFnId
+                        }
+                    }
+                }
+            }
+        }
         if activeRealmId == 0 {
             self.defaultPromiseCtor = promiseCtor
             self.promiseShapeId = promiseShapeId

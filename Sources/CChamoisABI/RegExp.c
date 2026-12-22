@@ -2757,6 +2757,53 @@ static int32_t vm_run(
 
         case OP_SPLIT: {
             if (--vm->steps_left <= 0) return -1;
+            if (dir > 0) {
+                /* Fail-fast lookahead: if arm A begins with a single-position check (optionally
+                 * preceded by up to 2 OP_SAVE capture markers) that cannot match at `pos`,
+                 * jump straight to arm B without pushing/popping a backtrack frame. */
+                uint32_t apc = ins.a;
+                if (apc < re->code_len && code[apc].op == OP_SAVE) apc++;
+                if (apc < re->code_len && code[apc].op == OP_SAVE) apc++;
+                if (apc < re->code_len) {
+                    const ChReInsn first = code[apc];
+                    int failFirst = 0;
+                    switch ((ChReOp)first.op) {
+                    case OP_CHAR:
+                        failFirst = (pos >= ulen || (uint32_t)s[pos] != first.a);
+                        break;
+                    case OP_CHAR_ICASE:
+                        failFirst = (pos >= ulen || ch_re_ascii_lower(s[pos]) != (uint8_t)first.a);
+                        break;
+                    case OP_LIT:
+                        failFirst = (pos + first.b > ulen || (first.b > 0 && s[pos] != re->lit_pool[first.a]));
+                        break;
+                    case OP_LIT_ICASE:
+                        failFirst = (pos + first.b > ulen || (first.b > 0 && ch_re_ascii_lower(s[pos]) != ch_re_ascii_lower(re->lit_pool[first.a])));
+                        break;
+                    case OP_CLASS:
+                        failFirst = (pos >= ulen || !mask_test(re->masks[first.a].m, s[pos]));
+                        break;
+                    case OP_DOT:
+                        failFirst = (pos >= ulen || ch_re_is_line_term(s[pos]));
+                        break;
+                    case OP_ANY:
+                        failFirst = (pos >= ulen);
+                        break;
+                    case OP_BOL:
+                        failFirst = (pos != 0 && !(first.a && ch_re_is_line_term(s[pos - 1])));
+                        break;
+                    case OP_EOL:
+                        failFirst = (pos != ulen && !(first.a && ch_re_is_line_term(s[pos])));
+                        break;
+                    default:
+                        break;
+                    }
+                    if (failFirst) {
+                        pc = ins.b;
+                        break;
+                    }
+                }
+            }
             ChReBt e;
             e.kind = BT_SPLIT;
             e.aux8 = 0;
@@ -3094,15 +3141,77 @@ static int32_t vm_run(
             pos = top->pos;
             vm->bt_len--;
             break;
-        case BT_REP_GREEDY:
+        case BT_REP_GREEDY: {
             pc = top->pc;
-            pos = top->pos;
-            if (top->pos > top->limit) {
-                top->pos--;
+            uint32_t cand = top->pos;
+            const uint32_t lim = top->limit;
+            if (dir > 0) {
+                uint32_t npc = pc;
+                if (npc < re->code_len && code[npc].op == OP_SAVE) npc++;
+                if (npc < re->code_len && code[npc].op == OP_SAVE) npc++;
+                if (npc < re->code_len) {
+                    const ChReInsn follow = code[npc];
+                    if (follow.op == OP_EOL && follow.a == 0) {
+                        if (cand < ulen) {
+                            vm->bt_len--;
+                            goto backtrack;
+                        }
+                    } else if (follow.op == OP_CHAR) {
+                        const uint8_t target = (uint8_t)follow.a;
+                        int found = 0;
+                        for (;;) {
+                            if (cand < ulen && s[cand] == target) { found = 1; break; }
+                            if (cand == lim) break;
+                            cand--;
+                        }
+                        if (!found) { vm->bt_len--; goto backtrack; }
+                    } else if (follow.op == OP_CHAR_ICASE) {
+                        const uint8_t target = (uint8_t)follow.a;
+                        int found = 0;
+                        for (;;) {
+                            if (cand < ulen && ch_re_ascii_lower(s[cand]) == target) { found = 1; break; }
+                            if (cand == lim) break;
+                            cand--;
+                        }
+                        if (!found) { vm->bt_len--; goto backtrack; }
+                    } else if (follow.op == OP_LIT && follow.b > 0) {
+                        const uint8_t target = re->lit_pool[follow.a];
+                        int found = 0;
+                        for (;;) {
+                            if (cand + follow.b <= ulen && s[cand] == target) { found = 1; break; }
+                            if (cand == lim) break;
+                            cand--;
+                        }
+                        if (!found) { vm->bt_len--; goto backtrack; }
+                    } else if (follow.op == OP_LIT_ICASE && follow.b > 0) {
+                        const uint8_t target = ch_re_ascii_lower(re->lit_pool[follow.a]);
+                        int found = 0;
+                        for (;;) {
+                            if (cand + follow.b <= ulen && ch_re_ascii_lower(s[cand]) == target) { found = 1; break; }
+                            if (cand == lim) break;
+                            cand--;
+                        }
+                        if (!found) { vm->bt_len--; goto backtrack; }
+                    } else if (follow.op == OP_CLASS) {
+                        const uint64_t *fm = re->masks[follow.a].m;
+                        int found = 0;
+                        for (;;) {
+                            if (cand < ulen && mask_test(fm, s[cand])) { found = 1; break; }
+                            if (cand == lim) break;
+                            cand--;
+                        }
+                        if (!found) { vm->bt_len--; goto backtrack; }
+                    }
+                }
+            }
+            pos = cand;
+            if (cand > lim) {
+                top->pos = cand - 1u;
             } else {
                 vm->bt_len--;
             }
             break;
+        }
         case BT_REP_LAZY_CLASS: {
             uint32_t p0 = top->pos;
             if (p0 < top->limit && mask_test(re->masks[top->aux16].m, s[p0])) {

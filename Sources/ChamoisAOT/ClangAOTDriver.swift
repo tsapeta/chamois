@@ -253,6 +253,8 @@ public enum ClangAOTDriver {
             effectiveOpt,
             "-ffp-contract=off",
             "-fno-fast-math",
+            "-fno-builtin-sin",
+            "-fno-builtin-cos",
             "-shared",
         ]
         #if os(macOS) && arch(arm64)
@@ -534,6 +536,8 @@ public enum ClangAOTDriver {
             effectiveOpt,
             "-ffp-contract=off",
             "-fno-fast-math",
+            "-fno-builtin-sin",
+            "-fno-builtin-cos",
             "-DCH_AOT_STATIC_OBJECT=1",
         ])
         if effectiveOpt == "-O3" {

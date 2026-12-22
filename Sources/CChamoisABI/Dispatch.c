@@ -5661,8 +5661,8 @@ static __attribute__((noinline)) int ch_interp_apply_builtin_list(
     return ch_interp_call_builtin(vm, targetKind, thisArg, buf, n, out);
 }
 
-static __attribute__((noinline)) int ch_interp_regexp_test_exec(
-    ChVmState *vm, int isExec, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out
+static __attribute__((noinline)) int ch_interp_regexp_test_exec_ex(
+    ChVmState *vm, int isExec, int discardResult, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out
 ) {
     const uint8_t *cage = vm->cageBase;
     if (argc < 1u || !ch_is_string(args[0]) || !ch_is_object(thisVal)) return 0;
@@ -5779,6 +5779,61 @@ static __attribute__((noinline)) int ch_interp_regexp_test_exec(
     if (vm->gcStress != 0 || vm->regExpResultExpandoShapeId == 0 || vm->arrayProto == 0) return 0;
     const uint32_t numRanges = reEntry->numRanges;
     if (numRanges == 0 || numRanges > CH_RE_MAX_CAPTURES) return 0;
+    if (discardResult) {
+        const uint32_t stCap = numRanges < 4u ? 4u : numRanges;
+        const uint64_t stBytes = (uint64_t)((sizeof(ChSmallValueArrayCell) + (size_t)stCap * 4u + 7u) & ~7u);
+        const uint64_t arrBytes = (uint64_t)((sizeof(ChArrayCell) + 7u) & ~7u);
+        const uint64_t expBytes = (uint64_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~7u);
+        const uint32_t avail = vm->nurseryEnd >= vm->nurseryPtr ? (vm->nurseryEnd - vm->nurseryPtr) : 0u;
+        const uint64_t maxSpanBytes = stBytes + arrBytes + expBytes +
+            (uint64_t)numRanges * (sizeof(ChStringInlineCell) + (uint64_t)sLen + 7u);
+        if (!isGlobal && !isSticky && maxSpanBytes <= (uint64_t)avail) {
+            /* Pass NULL out_start/out_end so ch_re_test_ascii hits the pure O(N) DFA fast path. */
+            const int32_t rc = ch_re_test_ascii(nre, sPtr, (size_t)sLen, startIdx, 0, NULL, NULL, 0);
+            if (rc == 0) {
+                *out = CH_ETAG_NULL;
+                return 1;
+            }
+            if (rc == 1) {
+                *out = CH_ETAG_UNDEFINED;
+                return 1;
+            }
+            return 0;
+        }
+        int32_t matchStart = 0;
+        int32_t matchEnd = 0;
+        const int32_t rc = ch_re_test_ascii(
+            nre, sPtr, (size_t)sLen, startIdx, isSticky ? 1 : 0,
+            maxSpanBytes <= (uint64_t)avail ? NULL : &matchStart,
+            &matchEnd, 0
+        );
+        if (rc == 0) {
+            if (isGlobal || isSticky) {
+                const uint32_t zeroSv = CH_STAG_SMI;
+                memcpy(vm->cageBase + rxOff + sizeof(ChObjectCell) + 8u, &zeroSv, 4);
+            }
+            *out = CH_ETAG_NULL;
+            return 1;
+        }
+        if (rc == 1) {
+            int fits = (maxSpanBytes <= (uint64_t)avail);
+            if (!fits && matchStart >= 0 && matchEnd >= matchStart) {
+                const uint64_t matchSpan = (uint64_t)(uint32_t)(matchEnd - matchStart);
+                const uint64_t worstTotal = stBytes + arrBytes + expBytes +
+                    (uint64_t)numRanges * (sizeof(ChStringInlineCell) + matchSpan + 7u);
+                fits = (worstTotal <= (uint64_t)avail);
+            }
+            if (fits) {
+                if (isGlobal || isSticky) {
+                    const uint32_t endSv = ((uint32_t)matchEnd << 3) | CH_STAG_SMI;
+                    memcpy(vm->cageBase + rxOff + sizeof(ChObjectCell) + 8u, &endSv, 4);
+                }
+                *out = CH_ETAG_UNDEFINED;
+                return 1;
+            }
+        }
+        return 0;
+    }
     int32_t caps[CH_RE_MAX_CAPTURES * 2];
     const int32_t rc = ch_re_exec_ascii(
         nre, sPtr, (size_t)sLen, startIdx, isSticky ? 1 : 0,
@@ -5864,6 +5919,12 @@ static __attribute__((noinline)) int ch_interp_regexp_test_exec(
     memcpy(wCage + expOff + sizeof(ChObjectCell), expSlots, sizeof(expSlots));
     *out = CH_PTAG_OBJECT | (uint64_t)arrOff;
     return 1;
+}
+
+static int ch_interp_regexp_test_exec(
+    ChVmState *vm, int isExec, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out
+) {
+    return ch_interp_regexp_test_exec_ex(vm, isExec, 0, thisVal, args, argc, out);
 }
 
 static __attribute__((noinline)) int ch_interp_str_replace_regexp(
@@ -6036,6 +6097,281 @@ static __attribute__((noinline)) int ch_interp_str_replace_regexp(
     }
     *out = resStr;
     return 1;
+}
+
+static __attribute__((noinline)) int ch_interp_str_replace_fast(
+    ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t arg1, uint64_t *out
+) {
+    if (vm->gcStress != 0 || !ch_is_string(thisVal) || !ch_is_string(arg1)) {
+        return 0;
+    }
+    const uint8_t *cage = vm->cageBase;
+    /* Fast ASCII string-search replace (no '$' substitution): memchr / ch_memmem + single bump. */
+    if (ch_is_string(arg0)) {
+        const uint8_t *sPtr, *qPtr, *rPtr;
+        uint32_t sLen, qLen, rLen;
+        if (!ch_interp_ascii_bytes(cage, thisVal, &sPtr, &sLen) ||
+            !ch_interp_ascii_bytes(cage, arg0, &qPtr, &qLen) ||
+            !ch_interp_ascii_bytes(cage, arg1, &rPtr, &rLen)) {
+            return 0;
+        }
+        uint32_t pos = 0u;
+        if (qLen == 0u) {
+            pos = 0u;
+        } else if (qLen > sLen) {
+            *out = thisVal;
+            return 1;
+        } else if (qLen == 1u) {
+            const uint8_t *hit = (const uint8_t *)memchr(sPtr, qPtr[0], (size_t)sLen);
+            if (hit == NULL) {
+                *out = thisVal;
+                return 1;
+            }
+            pos = (uint32_t)(hit - sPtr);
+        } else {
+            const uint8_t *hit = (const uint8_t *)ch_memmem(sPtr, (size_t)sLen, qPtr, (size_t)qLen);
+            if (hit == NULL) {
+                *out = thisVal;
+                return 1;
+            }
+            pos = (uint32_t)(hit - sPtr);
+        }
+        if (rLen > 0u && memchr(rPtr, '$', (size_t)rLen) != NULL) return 0;
+        if (qLen == 0u && rLen == 0u) {
+            *out = thisVal;
+            return 1;
+        }
+        const uint64_t outLen64 = (uint64_t)(sLen - qLen) + (uint64_t)rLen;
+        if (outLen64 > 0x0fffffffu) return 0;
+        const uint32_t outLen = (uint32_t)outLen64;
+        if (outLen == 0u) {
+            if (vm->regExpEmptyStrOff != 0u) {
+                *out = CH_PTAG_STRING | (uint64_t)vm->regExpEmptyStrOff;
+                return 1;
+            }
+            return ch_alloc_empty_ascii_str(vm, vm->cageBase, out);
+        }
+        const uint32_t cellSize = (uint32_t)(((sizeof(ChStringInlineCell) + (size_t)outLen) + 7u) & ~(size_t)7u);
+        const uint32_t dstOff = vm->nurseryPtr;
+        if (__builtin_expect(dstOff + cellSize > vm->nurseryEnd || dstOff + cellSize < dstOff, 0)) {
+            return 0;
+        }
+        vm->nurseryPtr = dstOff + cellSize;
+        uint8_t *wCage = vm->cageBase;
+        ChStringInlineCell sc = { { CH_CELL_STRING_INLINE, CH_FLAG_ASCII, 0, outLen }, 0, 0 };
+        memcpy(wCage + dstOff, &sc, sizeof(sc));
+        uint8_t *dst = wCage + dstOff + sizeof(ChStringInlineCell);
+        if (pos > 0u) memcpy(dst, sPtr, (size_t)pos);
+        if (rLen > 0u) memcpy(dst + pos, rPtr, (size_t)rLen);
+        const uint32_t suffixStart = pos + qLen;
+        const uint32_t suffixLen = sLen - suffixStart;
+        if (suffixLen > 0u) memcpy(dst + pos + rLen, sPtr + suffixStart, (size_t)suffixLen);
+        *out = CH_PTAG_STRING | (uint64_t)dstOff;
+        return 1;
+    }
+    if (!ch_is_object(arg0)) {
+        return 0;
+    }
+    return ch_interp_str_replace_regexp(vm, thisVal, arg0, arg1, out);
+}
+
+static __attribute__((noinline)) int ch_interp_array_includes_fast(
+    ChVmState *vm, uint64_t thisVal, uint64_t search, uint64_t *out
+) {
+    const uint8_t *cage = vm->cageBase;
+    if (!ch_is_object(thisVal) || ch_is_cell(search)) return 0;
+    const uint32_t off = ch_as_ptr(thisVal);
+    if (off == 0) return 0;
+    ChArrayCell ac;
+    memcpy(&ac, cage + off, sizeof(ac));
+    ChInterpDense src;
+    if (ac.header.kind != CH_CELL_ARRAY || (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0 || !ch_interp_dense(cage, &ac, &src)) return 0;
+    int found = 0;
+    if (src.isDouble) {
+        if (ch_is_number(search)) {
+            const double sd = ch_u64_to_f64(search);
+            if (sd != sd) {
+                for (uint32_t i = 0; i < src.len; i++) {
+                    double d;
+                    memcpy(&d, src.el + (size_t)i * 8u, 8);
+                    if (d != d) { found = 1; break; }
+                }
+            } else {
+                for (uint32_t i = 0; i < src.len; i++) {
+                    double d;
+                    memcpy(&d, src.el + (size_t)i * 8u, 8);
+                    if (d == sd) { found = 1; break; }
+                }
+            }
+        }
+    } else if (ch_is_object(search) || ch_is_closure(search) ||
+               search == CH_ETAG_UNDEFINED || search == CH_ETAG_NULL ||
+               search == CH_ETAG_FALSE || search == CH_ETAG_TRUE) {
+        uint32_t targetSv;
+        if (ch_is_object(search)) targetSv = ch_as_ptr(search) | CH_STAG_OBJECT;
+        else if (ch_is_closure(search)) targetSv = ch_as_ptr(search) | CH_STAG_CLOSURE;
+        else if (search == CH_ETAG_UNDEFINED) targetSv = CH_SV_UNDEFINED;
+        else if (search == CH_ETAG_NULL) targetSv = CH_SV_NULL;
+        else if (search == CH_ETAG_FALSE) targetSv = CH_SV_FALSE;
+        else targetSv = CH_SV_TRUE;
+        for (uint32_t i = 0; i < src.len; i++) {
+            uint32_t sv;
+            memcpy(&sv, src.el + (size_t)i * 4u, 4);
+            if (sv == targetSv) { found = 1; break; }
+            if (sv == CH_SV_EMPTY) return 0;
+        }
+    } else if (ch_is_string(search)) {
+        const uint8_t *sBytes = NULL;
+        uint32_t sLen = 0u;
+        uint8_t sFlags = 0u;
+        if (!ch_interp_str_bytes(cage, search, &sBytes, &sLen, &sFlags)) return 0;
+        const uint32_t targetSv = ch_as_ptr(search) | CH_STAG_STRING;
+        for (uint32_t i = 0; i < src.len; i++) {
+            uint32_t sv;
+            memcpy(&sv, src.el + (size_t)i * 4u, 4);
+            if (sv == targetSv) { found = 1; break; }
+            if (sv == CH_SV_EMPTY) return 0;
+            if ((sv & CH_STAG_MASK) == CH_STAG_STRING) {
+                const uint32_t eOff = sv & ~7u;
+                if (eOff != 0) {
+                    ChCellHeader eh;
+                    memcpy(&eh, cage + eOff, sizeof(eh));
+                    if (eh.extra == sLen) {
+                        const uint8_t *eBytes = NULL;
+                        if (eh.kind == CH_CELL_STRING_INLINE) {
+                            eBytes = cage + eOff + sizeof(ChStringInlineCell);
+                        } else if (eh.kind == CH_CELL_STRING_EXT) {
+                            memcpy(&eBytes, cage + eOff + offsetof(ChStringExternalCell, ptr), sizeof(eBytes));
+                        } else {
+                            continue;
+                        }
+                        if (sLen == 0u || (eBytes != NULL && memcmp(eBytes, sBytes, sLen) == 0)) {
+                            found = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    } else if (ch_is_number(search)) {
+        const double sd = ch_u64_to_f64(search);
+        const int isNaN = (sd != sd);
+        int hasSmi = 0;
+        uint32_t smiSv = 0u;
+        if (!isNaN && sd >= -268435456.0 && sd <= 268435455.0) {
+            const int32_t si = (int32_t)sd;
+            if ((double)si == sd) {
+                hasSmi = 1;
+                smiSv = ((uint32_t)si << 3) | CH_STAG_SMI;
+            }
+        }
+        for (uint32_t i = 0; i < src.len; i++) {
+            uint32_t sv;
+            memcpy(&sv, src.el + (size_t)i * 4u, 4);
+            if (sv == CH_SV_EMPTY) return 0;
+            if (hasSmi && sv == smiSv) { found = 1; break; }
+            if ((sv & CH_STAG_MASK) == CH_STAG_BOXED_DOUBLE) {
+                double d;
+                memcpy(&d, cage + (sv & ~7u) + offsetof(ChBoxedDoubleCell, value), 8);
+                if (isNaN ? (d != d) : (d == sd)) { found = 1; break; }
+            }
+        }
+    } else {
+        for (uint32_t i = 0; i < src.len && !found; i++) {
+            uint32_t sv;
+            memcpy(&sv, src.el + (size_t)i * 4u, 4);
+            if (sv == CH_SV_EMPTY) return 0;
+            found = ch_interp_same_value_zero(cage, ch_unpack_sv(cage, sv), search);
+        }
+    }
+    *out = found ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    return 1;
+}
+
+static __attribute__((noinline)) int ch_interp_array_index_of_fast(
+    ChVmState *vm, uint64_t thisVal, uint64_t search, uint64_t *out
+) {
+    const uint8_t *cage = vm->cageBase;
+    if (!ch_is_object(thisVal)) return 0;
+    const int searchIsNum = ch_is_number(search);
+    const int searchIsStr = ch_is_string(search);
+    if (!searchIsNum && !searchIsStr && !ch_is_object(search) && !ch_is_closure(search) &&
+        search != CH_ETAG_UNDEFINED && search != CH_ETAG_NULL &&
+        search != CH_ETAG_TRUE && search != CH_ETAG_FALSE) {
+        return 0;
+    }
+    const uint32_t off = ch_as_ptr(thisVal);
+    if (off == 0) return 0;
+    ChArrayCell ac;
+    memcpy(&ac, cage + off, sizeof(ac));
+    if (ac.header.kind != CH_CELL_ARRAY || (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0) return 0;
+    const uint32_t len = ac.header.extra;
+    int64_t found = -1;
+    if (len != 0) {
+        if (ac.storage == 0) return 0;
+        const double sd = searchIsNum ? ch_u64_to_f64(search) : 0.0;
+        if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
+            uint32_t dlen;
+            memcpy(&dlen, cage + ac.storage + offsetof(ChDoubleArrayCell, len), 4);
+            if (dlen < len) return 0;
+            if (searchIsNum) {
+                const uint8_t *el = cage + ac.storage + sizeof(ChDoubleArrayCell);
+                for (uint32_t i = 0; i < len; i++) {
+                    double d;
+                    memcpy(&d, el + (size_t)i * 8u, 8);
+                    if (d == sd) { found = i; break; }
+                }
+            }
+        } else {
+            uint32_t slen;
+            memcpy(&slen, cage + ac.storage + offsetof(ChSmallValueArrayCell, len), 4);
+            if (slen < len) return 0;
+            const uint8_t *el = cage + ac.storage + sizeof(ChSmallValueArrayCell);
+            for (uint32_t i = 0; i < len; i++) {
+                uint32_t sv;
+                memcpy(&sv, el + (size_t)i * 4u, 4);
+                if (sv == CH_SV_EMPTY) return 0;
+                const uint64_t v = ch_unpack_sv(cage, sv);
+                if (searchIsNum ? (ch_is_number(v) && ch_u64_to_f64(v) == sd)
+                                : (v == search || (searchIsStr && ch_str_eq_fast(cage, v, search)))) {
+                    found = i;
+                    break;
+                }
+            }
+        }
+    }
+    *out = ch_f64_to_u64_nonan((double)found);
+    return 1;
+}
+
+CH_NOINLINE CH_PRESERVE_MOST int ch_aot_array_index_of_fast(
+    ChVmState *vm, uint64_t thisVal, uint64_t search, uint64_t *outVal
+) {
+    return ch_interp_array_index_of_fast(vm, thisVal, search, outVal);
+}
+
+CH_NOINLINE CH_PRESERVE_MOST int ch_aot_array_includes_fast(
+    ChVmState *vm, uint64_t thisVal, uint64_t search, uint64_t *outVal
+) {
+    return ch_interp_array_includes_fast(vm, thisVal, search, outVal);
+}
+
+CH_NOINLINE CH_PRESERVE_MOST int ch_aot_regexp_test_fast(
+    ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t *outVal
+) {
+    return ch_interp_regexp_test_exec_ex(vm, 0, 0, thisVal, &arg0, 1u, outVal);
+}
+
+CH_NOINLINE CH_PRESERVE_MOST int ch_aot_regexp_exec_fast(
+    ChVmState *vm, uint64_t thisVal, uint64_t arg0, int discardResult, uint64_t *outVal
+) {
+    return ch_interp_regexp_test_exec_ex(vm, 1, discardResult, thisVal, &arg0, 1u, outVal);
+}
+
+CH_NOINLINE CH_PRESERVE_MOST int ch_aot_str_replace_fast(
+    ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t arg1, uint64_t *outVal
+) {
+    return ch_interp_str_replace_fast(vm, thisVal, arg0, arg1, outVal);
 }
 
 static __attribute__((noinline)) int ch_interp_array_concat(
@@ -6826,76 +7162,8 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
     case CH_NATIVE_FAST_REGEXP_EXEC:
         return ch_interp_regexp_test_exec(vm, kind == CH_NATIVE_FAST_REGEXP_EXEC, thisVal, args, argc, out);
     case CH_NATIVE_FAST_STR_REPLACE: {
-        if (vm->gcStress != 0 || argc < 2u || !ch_is_string(thisVal) || !ch_is_string(args[1])) {
-            return 0;
-        }
-        /* Fast ASCII string-search replace (no '$' substitution): memchr / ch_memmem + single bump. */
-        if (ch_is_string(args[0])) {
-            const uint8_t *sPtr, *qPtr, *rPtr;
-            uint32_t sLen, qLen, rLen;
-            if (!ch_interp_ascii_bytes(cage, thisVal, &sPtr, &sLen) ||
-                !ch_interp_ascii_bytes(cage, args[0], &qPtr, &qLen) ||
-                !ch_interp_ascii_bytes(cage, args[1], &rPtr, &rLen)) {
-                return 0;
-            }
-            uint32_t pos = 0u;
-            if (qLen == 0u) {
-                pos = 0u;
-            } else if (qLen > sLen) {
-                *out = thisVal;
-                return 1;
-            } else if (qLen == 1u) {
-                const uint8_t *hit = (const uint8_t *)memchr(sPtr, qPtr[0], (size_t)sLen);
-                if (hit == NULL) {
-                    *out = thisVal;
-                    return 1;
-                }
-                pos = (uint32_t)(hit - sPtr);
-            } else {
-                const uint8_t *hit = (const uint8_t *)ch_memmem(sPtr, (size_t)sLen, qPtr, (size_t)qLen);
-                if (hit == NULL) {
-                    *out = thisVal;
-                    return 1;
-                }
-                pos = (uint32_t)(hit - sPtr);
-            }
-            if (rLen > 0u && memchr(rPtr, '$', (size_t)rLen) != NULL) return 0;
-            if (qLen == 0u && rLen == 0u) {
-                *out = thisVal;
-                return 1;
-            }
-            const uint64_t outLen64 = (uint64_t)(sLen - qLen) + (uint64_t)rLen;
-            if (outLen64 > 0x0fffffffu) return 0;
-            const uint32_t outLen = (uint32_t)outLen64;
-            if (outLen == 0u) {
-                if (vm->regExpEmptyStrOff != 0u) {
-                    *out = CH_PTAG_STRING | (uint64_t)vm->regExpEmptyStrOff;
-                    return 1;
-                }
-                return ch_alloc_empty_ascii_str(vm, vm->cageBase, out);
-            }
-            const uint32_t cellSize = (uint32_t)(((sizeof(ChStringInlineCell) + (size_t)outLen) + 7u) & ~(size_t)7u);
-            const uint32_t dstOff = vm->nurseryPtr;
-            if (__builtin_expect(dstOff + cellSize > vm->nurseryEnd || dstOff + cellSize < dstOff, 0)) {
-                return 0;
-            }
-            vm->nurseryPtr = dstOff + cellSize;
-            uint8_t *wCage = vm->cageBase;
-            ChStringInlineCell sc = { { CH_CELL_STRING_INLINE, CH_FLAG_ASCII, 0, outLen }, 0, 0 };
-            memcpy(wCage + dstOff, &sc, sizeof(sc));
-            uint8_t *dst = wCage + dstOff + sizeof(ChStringInlineCell);
-            if (pos > 0u) memcpy(dst, sPtr, (size_t)pos);
-            if (rLen > 0u) memcpy(dst + pos, rPtr, (size_t)rLen);
-            const uint32_t suffixStart = pos + qLen;
-            const uint32_t suffixLen = sLen - suffixStart;
-            if (suffixLen > 0u) memcpy(dst + pos + rLen, sPtr + suffixStart, (size_t)suffixLen);
-            *out = CH_PTAG_STRING | (uint64_t)dstOff;
-            return 1;
-        }
-        if (!ch_is_object(args[0])) {
-            return 0;
-        }
-        return ch_interp_str_replace_regexp(vm, thisVal, args[0], args[1], out);
+        if (argc < 2u) return 0;
+        return ch_interp_str_replace_fast(vm, thisVal, args[0], args[1], out);
     }
     case CH_NATIVE_FAST_OBJECT_ASSIGN: {
         if (argc < 1u) return 0;
@@ -7057,174 +7325,12 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
         return ch_interp_array_join_ascii(vm, thisVal, args, argc, out);
     case CH_NATIVE_FAST_ARRAY_PUSH:
         return ch_interp_array_push_multi(vm, thisVal, args, argc, out);
-    case CH_NATIVE_FAST_ARRAY_INCLUDES: {
-        /* `arr.includes(x)` (no fromIndex) on a packed array, for a search value that is not a
-         * BigInt or symbol. */
-        if (argc != 1u || !ch_is_object(thisVal) || ch_is_cell(args[0])) return 0;
-        const uint64_t search = args[0];
-        const uint32_t off = ch_as_ptr(thisVal);
-        if (off == 0) return 0;
-        ChArrayCell ac;
-        memcpy(&ac, cage + off, sizeof(ac));
-        ChInterpDense src;
-        if (ac.header.kind != CH_CELL_ARRAY || (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0 || !ch_interp_dense(cage, &ac, &src)) return 0;
-        int found = 0;
-        if (src.isDouble) {
-            if (ch_is_number(search)) {
-                const double sd = ch_u64_to_f64(search);
-                if (sd != sd) {
-                    for (uint32_t i = 0; i < src.len; i++) {
-                        double d;
-                        memcpy(&d, src.el + (size_t)i * 8u, 8);
-                        if (d != d) { found = 1; break; }
-                    }
-                } else {
-                    for (uint32_t i = 0; i < src.len; i++) {
-                        double d;
-                        memcpy(&d, src.el + (size_t)i * 8u, 8);
-                        if (d == sd) { found = 1; break; }
-                    }
-                }
-            }
-        } else if (ch_is_object(search) || ch_is_closure(search) ||
-                   search == CH_ETAG_UNDEFINED || search == CH_ETAG_NULL ||
-                   search == CH_ETAG_FALSE || search == CH_ETAG_TRUE) {
-            uint32_t targetSv;
-            if (ch_is_object(search)) targetSv = ch_as_ptr(search) | CH_STAG_OBJECT;
-            else if (ch_is_closure(search)) targetSv = ch_as_ptr(search) | CH_STAG_CLOSURE;
-            else if (search == CH_ETAG_UNDEFINED) targetSv = CH_SV_UNDEFINED;
-            else if (search == CH_ETAG_NULL) targetSv = CH_SV_NULL;
-            else if (search == CH_ETAG_FALSE) targetSv = CH_SV_FALSE;
-            else targetSv = CH_SV_TRUE;
-            for (uint32_t i = 0; i < src.len; i++) {
-                uint32_t sv;
-                memcpy(&sv, src.el + (size_t)i * 4u, 4);
-                if (sv == targetSv) { found = 1; break; }
-                if (sv == CH_SV_EMPTY) return 0;
-            }
-        } else if (ch_is_string(search)) {
-            const uint8_t *sBytes = NULL;
-            uint32_t sLen = 0u;
-            uint8_t sFlags = 0u;
-            if (!ch_interp_str_bytes(cage, search, &sBytes, &sLen, &sFlags)) return 0;
-            const uint32_t targetSv = ch_as_ptr(search) | CH_STAG_STRING;
-            for (uint32_t i = 0; i < src.len; i++) {
-                uint32_t sv;
-                memcpy(&sv, src.el + (size_t)i * 4u, 4);
-                if (sv == targetSv) { found = 1; break; }
-                if (sv == CH_SV_EMPTY) return 0;
-                if ((sv & CH_STAG_MASK) == CH_STAG_STRING) {
-                    const uint32_t eOff = sv & ~7u;
-                    if (eOff != 0) {
-                        ChCellHeader eh;
-                        memcpy(&eh, cage + eOff, sizeof(eh));
-                        if (eh.extra == sLen) {
-                            const uint8_t *eBytes = NULL;
-                            if (eh.kind == CH_CELL_STRING_INLINE) {
-                                eBytes = cage + eOff + sizeof(ChStringInlineCell);
-                            } else if (eh.kind == CH_CELL_STRING_EXT) {
-                                memcpy(&eBytes, cage + eOff + offsetof(ChStringExternalCell, ptr), sizeof(eBytes));
-                            } else {
-                                continue;
-                            }
-                            if (sLen == 0u || (eBytes != NULL && memcmp(eBytes, sBytes, sLen) == 0)) {
-                                found = 1;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        } else if (ch_is_number(search)) {
-            const double sd = ch_u64_to_f64(search);
-            const int isNaN = (sd != sd);
-            int hasSmi = 0;
-            uint32_t smiSv = 0u;
-            if (!isNaN && sd >= -268435456.0 && sd <= 268435455.0) {
-                const int32_t si = (int32_t)sd;
-                if ((double)si == sd) {
-                    hasSmi = 1;
-                    smiSv = ((uint32_t)si << 3) | CH_STAG_SMI;
-                }
-            }
-            for (uint32_t i = 0; i < src.len; i++) {
-                uint32_t sv;
-                memcpy(&sv, src.el + (size_t)i * 4u, 4);
-                if (sv == CH_SV_EMPTY) return 0;
-                if (hasSmi && sv == smiSv) { found = 1; break; }
-                if ((sv & CH_STAG_MASK) == CH_STAG_BOXED_DOUBLE) {
-                    double d;
-                    memcpy(&d, cage + (sv & ~7u) + offsetof(ChBoxedDoubleCell, value), 8);
-                    if (isNaN ? (d != d) : (d == sd)) { found = 1; break; }
-                }
-            }
-        } else {
-            for (uint32_t i = 0; i < src.len && !found; i++) {
-                uint32_t sv;
-                memcpy(&sv, src.el + (size_t)i * 4u, 4);
-                if (sv == CH_SV_EMPTY) return 0;
-                found = ch_interp_same_value_zero(cage, ch_unpack_sv(cage, sv), search);
-            }
-        }
-        *out = found ? CH_ETAG_TRUE : CH_ETAG_FALSE;
-        return 1;
-    }
-    case CH_NATIVE_FAST_ARRAY_INDEX_OF: {
-        /* `arr.indexOf(x)` on a dense array, for a search value that strictEqual compares by number
-         * value, by string contents, or by identity (not a BigInt or symbol). A hole returns 0
-         * (Swift checks the prototype chain for it). */
-        if (argc != 1u || !ch_is_object(thisVal)) return 0;
-        const uint64_t search = args[0];
-        const int searchIsNum = ch_is_number(search);
-        const int searchIsStr = ch_is_string(search);
-        if (!searchIsNum && !searchIsStr && !ch_is_object(search) && !ch_is_closure(search) &&
-            search != CH_ETAG_UNDEFINED && search != CH_ETAG_NULL &&
-            search != CH_ETAG_TRUE && search != CH_ETAG_FALSE) {
-            return 0;
-        }
-        const uint32_t off = ch_as_ptr(thisVal);
-        if (off == 0) return 0;
-        ChArrayCell ac;
-        memcpy(&ac, cage + off, sizeof(ac));
-        if (ac.header.kind != CH_CELL_ARRAY || (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0) return 0;
-        const uint32_t len = ac.header.extra;
-        int64_t found = -1;
-        if (len != 0) {
-            if (ac.storage == 0) return 0;
-            const double sd = searchIsNum ? ch_u64_to_f64(search) : 0.0;
-            if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
-                uint32_t dlen;
-                memcpy(&dlen, cage + ac.storage + offsetof(ChDoubleArrayCell, len), 4);
-                if (dlen < len) return 0;
-                if (searchIsNum) {
-                    const uint8_t *el = cage + ac.storage + sizeof(ChDoubleArrayCell);
-                    for (uint32_t i = 0; i < len; i++) {
-                        double d;
-                        memcpy(&d, el + (size_t)i * 8u, 8);
-                        if (d == sd) { found = i; break; }
-                    }
-                }
-            } else {
-                uint32_t slen;
-                memcpy(&slen, cage + ac.storage + offsetof(ChSmallValueArrayCell, len), 4);
-                if (slen < len) return 0;
-                const uint8_t *el = cage + ac.storage + sizeof(ChSmallValueArrayCell);
-                for (uint32_t i = 0; i < len; i++) {
-                    uint32_t sv;
-                    memcpy(&sv, el + (size_t)i * 4u, 4);
-                    if (sv == CH_SV_EMPTY) return 0;
-                    const uint64_t v = ch_unpack_sv(cage, sv);
-                    if (searchIsNum ? (ch_is_number(v) && ch_u64_to_f64(v) == sd)
-                                    : (v == search || (searchIsStr && ch_str_eq_fast(cage, v, search)))) {
-                        found = i;
-                        break;
-                    }
-                }
-            }
-        }
-        *out = ch_f64_to_u64_nonan((double)found);
-        return 1;
-    }
+    case CH_NATIVE_FAST_ARRAY_INCLUDES:
+        if (argc != 1u) return 0;
+        return ch_interp_array_includes_fast(vm, thisVal, args[0], out);
+    case CH_NATIVE_FAST_ARRAY_INDEX_OF:
+        if (argc != 1u) return 0;
+        return ch_interp_array_index_of_fast(vm, thisVal, args[0], out);
     case CH_NATIVE_FAST_ARRAY_SHIFT:
         return ch_interp_array_shift(vm, thisVal, out);
     case CH_NATIVE_FAST_ARRAY_UNSHIFT:
@@ -8777,6 +8883,187 @@ enum {
     CH_XOP_FUSE_ENTRY,
     CH_XOP_COUNT
 };
+
+/* Sound, bounded straight-line lookahead checking whether `regs[dst]` is guaranteed
+ * to be overwritten before any read (used to elide unused `RegExp.prototype.exec`
+ * match array allocations in both expression statements and dead assignments). */
+static inline int ch_interp_reg_dead_soon(
+    const ChVmState *vm,
+    const ChCallFrame *fp,
+    const uint32_t *codeStart,
+    const uint32_t *p,
+    const uint32_t *end,
+    uint8_t dst
+) {
+    if (__builtin_expect(vm->debugFlags != 0u || fp->tryDepth != 0u, 0)) return 0;
+    for (int step = 0; step < 8 && p < end; step++) {
+        const uint32_t nw = *p;
+        const uint8_t nop = (uint8_t)(nw & 0xffu);
+        const uint8_t na = A_OF(nw);
+        const uint8_t nb = B_OF(nw);
+        const uint8_t nc = C_OF(nw);
+        switch (nop) {
+        case CH_OP_LOAD_INT:
+        case CH_OP_LOAD_CONST:
+        case CH_OP_LOAD_IMM:
+        case CH_OP_LOAD_STR:
+        case CH_OP_GET_UPVAL:
+        case CH_OP_NEW_OBJECT:
+        case CH_OP_NEW_ARRAY:
+        case CH_OP_NEW_CLOSURE:
+            if (na == dst) return 1;
+            p += 1u;
+            break;
+        case CH_OP_GET_GLOBAL:
+            if (na == dst) return 1;
+            p += 2u;
+            break;
+        case CH_XOP_UPVAL_LOAD_CELL: {
+            if (na == dst) return 1;
+            if (p + 1u < end && A_OF(p[1]) == dst) return 1;
+            p += 2u;
+            break;
+        }
+        case CH_OP_MOVE:
+        case CH_XOP_MOVE2:
+        case CH_XOP_MOVE_CALL:
+        case CH_XOP_MOVE_CALL_METHOD:
+        case CH_OP_GET_LENGTH:
+        case CH_OP_LOAD_CELL:
+            if (nb == dst) return 0;
+            if (na == dst) return 1;
+            p += 1u;
+            break;
+        case CH_OP_GET_PROP:
+        case CH_XOP_GET_PROP_MEGA:
+        case CH_XOP_GET_PROP_PRIM:
+            if (nb == dst) return 0;
+            if (na == dst) return 1;
+            p += 2u;
+            break;
+        case CH_OP_GET_ELEM:
+        case CH_XOP_GET_ELEM_BYVAL:
+            if (nb == dst || nc == dst) return 0;
+            if (na == dst) return 1;
+            p += 1u;
+            break;
+        case CH_OP_CALL:
+        case CH_XOP_CALL_BUILTIN:
+            if (dst >= nb && dst <= (uint32_t)nb + (uint32_t)nc) return 0;
+            if (na == dst) return 1;
+            p += 1u;
+            break;
+        case CH_OP_CALL_METHOD:
+        case CH_XOP_CALL_METHOD_BUILTIN:
+        case CH_XOP_CALL_METHOD_MEGA:
+        case CH_XOP_CALL_METHOD_MAP_GET:
+        case CH_XOP_CALL_METHOD_MAP_SET:
+        case CH_XOP_CALL_METHOD_STATIC:
+            if (dst >= nb && dst <= (uint32_t)nb + (uint32_t)nc) return 0;
+            if (na == dst) return 1;
+            p += 2u;
+            break;
+        case CH_OP_CALL_THIS:
+        case CH_XOP_CALL_THIS_BUILTIN:
+            if (dst >= nb && dst <= (uint32_t)nb + 1u + (uint32_t)nc) return 0;
+            if (na == dst) return 1;
+            p += 1u;
+            break;
+        case CH_OP_INC_REG:
+        case CH_OP_DEC_REG:
+            if (na == dst) return 0;
+            p += 1u;
+            break;
+        case CH_OP_LT:
+        case CH_OP_LE:
+        case CH_OP_GT:
+        case CH_OP_GE:
+        case CH_OP_EQ:
+        case CH_OP_NEQ:
+        case CH_OP_STRICT_EQ:
+        case CH_OP_STRICT_NEQ:
+            if (nb == dst || nc == dst) return 0;
+            if (na == dst) return 1;
+            p += 1u;
+            break;
+        case CH_XOP_KI_LT_JF:
+        case CH_XOP_KI_LE_JF:
+        case CH_XOP_KI_GT_JF:
+        case CH_XOP_KI_GE_JF:
+        case CH_XOP_KI_EQ_JF:
+        case CH_XOP_KI_NEQ_JF:
+        case CH_XOP_KI_STRICT_EQ_JF:
+        case CH_XOP_KI_STRICT_NEQ_JF:
+        case CH_XOP_KC_LT_JF:
+        case CH_XOP_KC_LE_JF:
+        case CH_XOP_KC_GT_JF:
+        case CH_XOP_KC_GE_JF:
+        case CH_XOP_KC_EQ_JF:
+        case CH_XOP_KC_NEQ_JF:
+        case CH_XOP_KC_STRICT_EQ_JF:
+        case CH_XOP_KC_STRICT_NEQ_JF: {
+            if (na == dst) return 1;
+            if (p + 1u < end) {
+                const uint32_t w1 = p[1];
+                if (B_OF(w1) == dst || C_OF(w1) == dst) return 0;
+                if (A_OF(w1) == dst) return 1;
+            }
+            return 0;
+        }
+        case CH_XOP_INC_LOOP_KI_LT:
+        case CH_XOP_INC_LOOP_KI_LE:
+        case CH_XOP_INC_LOOP_KC_LT:
+        case CH_XOP_INC_LOOP_KC_LE:
+        case CH_XOP_INC_LOOP_R_LT:
+        case CH_XOP_INC_LOOP_R_LE:
+        case CH_XOP_INC_LOOP_LEN_LT:
+        case CH_XOP_INC_LOOP_LEN_LE: {
+            if (na == dst) return 0;
+            const uint32_t *hp = p + 2 + SBX_OF(nw);
+            if (hp < codeStart || hp + 1 >= end) return 0;
+            if (nop == CH_XOP_INC_LOOP_R_LT || nop == CH_XOP_INC_LOOP_R_LE) {
+                const uint32_t h0 = hp[0];
+                if (B_OF(h0) == dst || C_OF(h0) == dst) return 0;
+                return A_OF(h0) == dst ? 1 : 0;
+            }
+            const uint32_t h0 = hp[0];
+            if ((nop == CH_XOP_INC_LOOP_LEN_LT || nop == CH_XOP_INC_LOOP_LEN_LE) && B_OF(h0) == dst) {
+                return 0;
+            }
+            if (A_OF(h0) == dst) return 1;
+            const uint32_t h1 = hp[1];
+            if (B_OF(h1) == dst || C_OF(h1) == dst) return 0;
+            return A_OF(h1) == dst ? 1 : 0;
+        }
+        case CH_OP_JMP: {
+            const uint32_t *target = p + 1 + SBX_OF(nw);
+            if (target < codeStart || target >= end) return 0;
+            p = target;
+            break;
+        }
+        case CH_OP_RET:
+            return na != dst ? 1 : 0;
+        default:
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static CH_NOINLINE int ch_interp_regexp_exec_tail(
+    ChVmState *vm,
+    const ChCallFrame *fp,
+    const ChFuncMeta *fm,
+    const uint32_t *nextIp,
+    uint8_t dst,
+    uint64_t thisVal,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out
+) {
+    const int discard = ch_interp_reg_dead_soon(vm, fp, fm->code, nextIp, fm->code + fm->codeLen, dst);
+    return ch_interp_regexp_test_exec_ex(vm, 1, discard, thisVal, args, argc, out);
+}
 _Static_assert(CH_XOP_COUNT <= 256, "fused opcodes must fit in the 8-bit opcode field");
 _Static_assert(CH_LIT_SMI == CH_STAG_SMI, "CH_LIT_SMI must match CH_STAG_SMI");
 _Static_assert(sizeof(ChLitObjEntry) == 8, "ChLitObjEntry must stay 8 bytes for zero-copy .chbc");
