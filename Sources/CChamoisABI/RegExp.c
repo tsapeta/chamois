@@ -361,7 +361,17 @@ static int parser_prescan(ReParser *p) {
             i++;
             if (i >= p->len) return 0;
             uint8_t esc = p->pat[i++];
-            if (esc == 'p' || esc == 'P') return 0;
+            if (esc == 'p' || esc == 'P') {
+                if (!is_unicode || (p->flags & CH_RE_FLAG_ICASE) != 0 || i >= p->len || p->pat[i] != '{') return 0;
+                size_t j = i + 1;
+                while (j < p->len && p->pat[j] != '}') {
+                    if (p->pat[j] >= 0x80) return 0;
+                    j++;
+                }
+                if (j == i + 1 || j >= p->len || p->pat[j] != '}') return 0;
+                i = j + 1;
+                continue;
+            }
             if (esc == 'k') {
                 if (!in_class && i < p->len && p->pat[i] == '<') {
                     size_t j = i + 1;
@@ -464,6 +474,127 @@ static int parser_prescan(ReParser *p) {
     return 1;
 }
 
+/* Exact ASCII 128-bit mask for standard Unicode property escapes (\p{...} / \P{...}) in u-mode
+ * without ignoreCase. Callers always tag the resulting mask with non_ascii_mode = 4 so non-ASCII
+ * inputs fall back to ICU while ASCII strings run at native C / NEON SIMD speed. */
+static int re_unicode_prop_ascii_mask(const uint8_t *name, size_t len, int negated, uint64_t out_mask[2]) {
+    int gc_only = 0;
+    if (len > 3 && name[0] == 'g' && name[1] == 'c' && name[2] == '=') {
+        name += 3; len -= 3; gc_only = 1;
+    } else if (len > 17 && memcmp(name, "General_Category=", 17) == 0) {
+        name += 17; len -= 17; gc_only = 1;
+    }
+    uint64_t lo = 0ULL, hi = 0ULL;
+    int matched = 1;
+    if ((len == 1 && name[0] == 'L') || (len == 6 && memcmp(name, "Letter", 6) == 0) ||
+        (len == 2 && name[0] == 'L' && name[1] == 'C') || (len == 12 && memcmp(name, "Cased_Letter", 12) == 0)) {
+        lo = 0x0000000000000000ULL; hi = 0x07fffffe07fffffeULL;
+    } else if ((len == 2 && name[0] == 'L' && name[1] == 'u') || (len == 16 && memcmp(name, "Uppercase_Letter", 16) == 0)) {
+        lo = 0x0000000000000000ULL; hi = 0x0000000007fffffeULL;
+    } else if ((len == 2 && name[0] == 'L' && name[1] == 'l') || (len == 16 && memcmp(name, "Lowercase_Letter", 16) == 0)) {
+        lo = 0x0000000000000000ULL; hi = 0x07fffffe00000000ULL;
+    } else if ((len == 2 && name[0] == 'L' && (name[1] == 't' || name[1] == 'm' || name[1] == 'o')) ||
+               (len == 16 && memcmp(name, "Titlecase_Letter", 16) == 0) ||
+               (len == 15 && memcmp(name, "Modifier_Letter", 15) == 0) ||
+               (len == 12 && memcmp(name, "Other_Letter", 12) == 0)) {
+        lo = 0ULL; hi = 0ULL;
+    } else if ((len == 1 && name[0] == 'M') || (len == 4 && memcmp(name, "Mark", 4) == 0) ||
+               (len == 2 && name[0] == 'M' && (name[1] == 'n' || name[1] == 'c' || name[1] == 'e')) ||
+               (len == 15 && memcmp(name, "Nonspacing_Mark", 15) == 0) ||
+               (len == 12 && memcmp(name, "Spacing_Mark", 12) == 0) ||
+               (len == 14 && memcmp(name, "Enclosing_Mark", 14) == 0)) {
+        lo = 0ULL; hi = 0ULL;
+    } else if ((len == 1 && name[0] == 'N') || (len == 6 && memcmp(name, "Number", 6) == 0) ||
+               (len == 2 && name[0] == 'N' && name[1] == 'd') || (len == 14 && memcmp(name, "Decimal_Number", 14) == 0)) {
+        lo = 0x03ff000000000000ULL; hi = 0x0000000000000000ULL;
+    } else if ((len == 2 && name[0] == 'N' && (name[1] == 'l' || name[1] == 'o')) ||
+               (len == 13 && memcmp(name, "Letter_Number", 13) == 0) ||
+               (len == 12 && memcmp(name, "Other_Number", 12) == 0)) {
+        lo = 0ULL; hi = 0ULL;
+    } else if ((len == 1 && name[0] == 'P') || (len == 11 && memcmp(name, "Punctuation", 11) == 0)) {
+        lo = 0x8c00f7ee00000000ULL; hi = 0x28000000b8000001ULL;
+    } else if ((len == 2 && name[0] == 'P' && name[1] == 'c') || (len == 21 && memcmp(name, "Connector_Punctuation", 21) == 0)) {
+        lo = 0x0000000000000000ULL; hi = 0x0000000080000000ULL;
+    } else if ((len == 2 && name[0] == 'P' && name[1] == 'd') || (len == 16 && memcmp(name, "Dash_Punctuation", 16) == 0)) {
+        lo = 0x0000200000000000ULL; hi = 0x0000000000000000ULL;
+    } else if ((len == 2 && name[0] == 'P' && name[1] == 's') || (len == 16 && memcmp(name, "Open_Punctuation", 16) == 0)) {
+        lo = 0x0000010000000000ULL; hi = 0x0800000008000000ULL;
+    } else if ((len == 2 && name[0] == 'P' && name[1] == 'e') || (len == 17 && memcmp(name, "Close_Punctuation", 17) == 0)) {
+        lo = 0x0000020000000000ULL; hi = 0x2000000020000000ULL;
+    } else if ((len == 2 && name[0] == 'P' && (name[1] == 'i' || name[1] == 'f')) ||
+               (len == 19 && memcmp(name, "Initial_Punctuation", 19) == 0) ||
+               (len == 17 && memcmp(name, "Final_Punctuation", 17) == 0)) {
+        lo = 0ULL; hi = 0ULL;
+    } else if ((len == 2 && name[0] == 'P' && name[1] == 'o') || (len == 17 && memcmp(name, "Other_Punctuation", 17) == 0)) {
+        lo = 0x8c00d4ee00000000ULL; hi = 0x0000000010000001ULL;
+    } else if ((len == 1 && name[0] == 'S') || (len == 6 && memcmp(name, "Symbol", 6) == 0)) {
+        lo = 0x7000081000000000ULL; hi = 0x5000000140000000ULL;
+    } else if ((len == 2 && name[0] == 'S' && name[1] == 'm') || (len == 11 && memcmp(name, "Math_Symbol", 11) == 0)) {
+        lo = 0x7000080000000000ULL; hi = 0x5000000000000000ULL;
+    } else if ((len == 2 && name[0] == 'S' && name[1] == 'c') || (len == 15 && memcmp(name, "Currency_Symbol", 15) == 0)) {
+        lo = 0x0000001000000000ULL; hi = 0x0000000000000000ULL;
+    } else if ((len == 2 && name[0] == 'S' && name[1] == 'k') || (len == 15 && memcmp(name, "Modifier_Symbol", 15) == 0)) {
+        lo = 0x0000000000000000ULL; hi = 0x0000000140000000ULL;
+    } else if ((len == 2 && name[0] == 'S' && name[1] == 'o') || (len == 12 && memcmp(name, "Other_Symbol", 12) == 0)) {
+        lo = 0ULL; hi = 0ULL;
+    } else if ((len == 1 && name[0] == 'Z') || (len == 9 && memcmp(name, "Separator", 9) == 0) ||
+               (len == 2 && name[0] == 'Z' && name[1] == 's') || (len == 15 && memcmp(name, "Space_Separator", 15) == 0)) {
+        lo = 0x0000000100000000ULL; hi = 0x0000000000000000ULL;
+    } else if ((len == 2 && name[0] == 'Z' && (name[1] == 'l' || name[1] == 'p')) ||
+               (len == 14 && memcmp(name, "Line_Separator", 14) == 0) ||
+               (len == 19 && memcmp(name, "Paragraph_Separator", 19) == 0)) {
+        lo = 0ULL; hi = 0ULL;
+    } else if ((len == 1 && name[0] == 'C') || (len == 5 && memcmp(name, "Other", 5) == 0) ||
+               (len == 2 && name[0] == 'C' && name[1] == 'c') || (len == 7 && memcmp(name, "Control", 7) == 0)) {
+        lo = 0x00000000ffffffffULL; hi = 0x8000000000000000ULL;
+    } else if ((len == 2 && name[0] == 'C' && (name[1] == 'f' || name[1] == 's' || name[1] == 'o' || name[1] == 'n')) ||
+               (len == 6 && memcmp(name, "Format", 6) == 0) ||
+               (len == 9 && memcmp(name, "Surrogate", 9) == 0) ||
+               (len == 11 && memcmp(name, "Private_Use", 11) == 0) ||
+               (len == 10 && memcmp(name, "Unassigned", 10) == 0)) {
+        lo = 0ULL; hi = 0ULL;
+    } else if (!gc_only) {
+        if (len == 5 && memcmp(name, "ASCII", 5) == 0) {
+            lo = 0xffffffffffffffffULL; hi = 0xffffffffffffffffULL;
+        } else if ((len == 15 && memcmp(name, "ASCII_Hex_Digit", 15) == 0) ||
+                   (len == 4 && memcmp(name, "AHex", 4) == 0) ||
+                   (len == 9 && memcmp(name, "Hex_Digit", 9) == 0) ||
+                   (len == 3 && memcmp(name, "Hex", 3) == 0)) {
+            lo = 0x03ff000000000000ULL; hi = 0x0000007e0000007eULL;
+        } else if ((len == 11 && memcmp(name, "White_Space", 11) == 0) ||
+                   (len == 6 && memcmp(name, "WSpace", 6) == 0) ||
+                   (len == 5 && memcmp(name, "space", 5) == 0)) {
+            lo = 0x0000000100003e00ULL; hi = 0x0000000000000000ULL;
+        } else if ((len == 10 && memcmp(name, "Alphabetic", 10) == 0) ||
+                   (len == 5 && memcmp(name, "Alpha", 5) == 0) ||
+                   (len == 8 && memcmp(name, "ID_Start", 8) == 0) ||
+                   (len == 3 && memcmp(name, "IDS", 3) == 0)) {
+            lo = 0x0000000000000000ULL; hi = 0x07fffffe07fffffeULL;
+        } else if ((len == 9 && memcmp(name, "Lowercase", 9) == 0) ||
+                   (len == 5 && memcmp(name, "Lower", 5) == 0)) {
+            lo = 0x0000000000000000ULL; hi = 0x07fffffe00000000ULL;
+        } else if ((len == 9 && memcmp(name, "Uppercase", 9) == 0) ||
+                   (len == 5 && memcmp(name, "Upper", 5) == 0)) {
+            lo = 0x0000000000000000ULL; hi = 0x0000000007fffffeULL;
+        } else if ((len == 11 && memcmp(name, "ID_Continue", 11) == 0) ||
+                   (len == 3 && memcmp(name, "IDC", 3) == 0)) {
+            lo = 0x03ff000000000000ULL; hi = 0x07fffffe87fffffeULL;
+        } else {
+            matched = 0;
+        }
+    } else {
+        matched = 0;
+    }
+    if (!matched) return 0;
+    if (negated) {
+        lo = ~lo;
+        hi = ~hi;
+    }
+    out_mask[0] = lo;
+    out_mask[1] = hi;
+    return 1;
+}
+
 /* Parse a single char or escape inside [...] (returns codepoint, or -2 for shorthand class). */
 static int32_t parser_class_atom(ReParser *p, uint64_t out_mask[2], int *is_shorthand, uint8_t *out_na_mode) {
     *is_shorthand = 0;
@@ -481,6 +612,26 @@ static int32_t parser_class_atom(ReParser *p, uint64_t out_mask[2], int *is_shor
     case 'W': { *is_shorthand = 1; *out_na_mode = 1; uint64_t t[2] = {0,0}; mask_add_word(t); mask_invert(t); mask_or(out_mask, t); return -2; }
     case 's': *is_shorthand = 1; *out_na_mode = 2; mask_add_space(out_mask); return -2;
     case 'S': { *is_shorthand = 1; *out_na_mode = 3; uint64_t t[2] = {0,0}; mask_add_space(t); mask_invert(t); mask_or(out_mask, t); return -2; }
+    case 'p': case 'P': {
+        if (!is_unicode || (p->flags & CH_RE_FLAG_ICASE) != 0 || p->pos >= p->len || p->pat[p->pos] != '{') {
+            p->failed = 1;
+            return -1;
+        }
+        p->pos++;
+        size_t start = p->pos;
+        while (p->pos < p->len && p->pat[p->pos] != '}') p->pos++;
+        if (p->pos >= p->len || p->pat[p->pos] != '}') { p->failed = 1; return -1; }
+        uint64_t t[2] = {0, 0};
+        if (!re_unicode_prop_ascii_mask(p->pat + start, p->pos - start, esc == 'P', t)) {
+            p->failed = 1;
+            return -1;
+        }
+        p->pos++; /* consume '}' */
+        *is_shorthand = 1;
+        *out_na_mode = 4;
+        mask_or(out_mask, t);
+        return -2;
+    }
     case 'b': return 0x08; /* backspace inside [...] */
     case 'f': return 0x0C;
     case 'n': return 0x0A;
@@ -781,6 +932,31 @@ static int32_t parser_parse_atom(ReParser *p, int depth, int *quantifiable) {
         case 'W': { uint64_t m[2]={0,0}; mask_add_word(m); mask_invert(m); int32_t mid=parser_add_mask_na(p,m,1); int32_t n=parser_alloc_node(p,NODE_CLASS); if(n>=0) p->nodes[n].val=mid; return n; }
         case 's': { uint64_t m[2]={0,0}; mask_add_space(m); int32_t mid=parser_add_mask_na(p,m,2); int32_t n=parser_alloc_node(p,NODE_CLASS); if(n>=0) p->nodes[n].val=mid; return n; }
         case 'S': { uint64_t m[2]={0,0}; mask_add_space(m); mask_invert(m); int32_t mid=parser_add_mask_na(p,m,3); int32_t n=parser_alloc_node(p,NODE_CLASS); if(n>=0) p->nodes[n].val=mid; return n; }
+        case 'p': case 'P': {
+            if (!is_unicode || (p->flags & CH_RE_FLAG_ICASE) != 0 || p->pos >= p->len || p->pat[p->pos] != '{') {
+                p->failed = 1;
+                return -1;
+            }
+            p->pos++;
+            size_t start = p->pos;
+            while (p->pos < p->len && p->pat[p->pos] != '}') p->pos++;
+            if (p->pos >= p->len || p->pat[p->pos] != '}') { p->failed = 1; return -1; }
+            uint64_t m[2] = {0, 0};
+            if (!re_unicode_prop_ascii_mask(p->pat + start, p->pos - start, esc == 'P', m)) {
+                p->failed = 1;
+                return -1;
+            }
+            p->pos++; /* consume '}' */
+            if (mask_is_empty(m)) {
+                p->has_non_ascii_fail = 1;
+                return parser_alloc_node(p, NODE_FAIL);
+            }
+            int32_t mid = parser_add_mask_na(p, m, 4);
+            if (mid < 0) return -1;
+            int32_t n = parser_alloc_node(p, NODE_CLASS);
+            if (n >= 0) p->nodes[n].val = mid;
+            return n;
+        }
         case 'f': { int32_t n=parser_alloc_node(p,NODE_CHAR); if(n>=0) p->nodes[n].val=0x0C; return n; }
         case 'n': { int32_t n=parser_alloc_node(p,NODE_CHAR); if(n>=0) p->nodes[n].val=0x0A; return n; }
         case 'r': { int32_t n=parser_alloc_node(p,NODE_CHAR); if(n>=0) p->nodes[n].val=0x0D; return n; }

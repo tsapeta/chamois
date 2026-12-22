@@ -828,6 +828,10 @@ extension JSVM {
         pristineRegExpCtorShape = cp.pristineRegExpCtorShape
         regExpResultExpandoShapeId = cp.regExpResultExpandoShapeId
         regExpProtoAccessorsMutated = cp.regExpProtoAccessorsMutated
+        // Conservative reset of derived fast-path slots on cross-VM restore (recomputed below if needed).
+        regExpCtorSpeciesSlot = .max
+        regExpCtorSpeciesGetterId = CH_NO_ACCESSOR_FN
+        pristineIteratorProtoIterSlot = .max
 
         // lazyPropertyTables and realms were restored together in step 5.
         externalMemoryPressureBytes = cp.externalMemoryPressureBytes

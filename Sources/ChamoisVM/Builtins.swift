@@ -4030,9 +4030,11 @@ extension JSVM {
 
         // %IteratorPrototype%, %GeneratorPrototype%, %AsyncIteratorPrototype%, %AsyncGeneratorPrototype%
         let iterProtoVal = JSValue.object(iteratorProto)
-        try defineBuiltin(iterProtoVal, name: JSVM.symIterator, value: try registerNativeFunction({ _, thisVal, _ in
+        let iterSelfFn = try registerNativeFunction({ _, thisVal, _ in
             thisVal
-        }, name: "[Symbol.iterator]", length: 0), attrs: .builtinMethod)
+        }, name: "[Symbol.iterator]", length: 0)
+        setNativeFastKind(iterSelfFn, CH_NATIVE_FAST_ITER_SELF)
+        try defineBuiltin(iterProtoVal, name: JSVM.symIterator, value: iterSelfFn, attrs: .builtinMethod)
 
         let genProtoVal = JSValue.object(generatorProto)
         let genFnProtoVal = JSValue.object(generatorFunctionProto)

@@ -2104,8 +2104,32 @@ static __attribute__((noinline)) int ch_interp_array_iter_step(ChVmState *vm, ui
     return 0;
 }
 
-/* Interpreter-only __ch_get_iter(target) for a plain Array, pristine Map, or pristine Set:
- * builds the iterator in one nursery bump. Returns 0, with nothing allocated, otherwise. */
+/* Interpreter-only Map.prototype.{keys,values,entries} and Set.prototype.{values,keys,entries}:
+ * validates receiver via ch_interp_coll_table and allocates the iterator object in one nursery bump. */
+static int ch_interp_coll_make_iter(ChVmState *vm, uint64_t thisVal, uint32_t isSet, uint32_t itKind, uint64_t *out) {
+    if (vm->gcStress != 0 || !ch_is_object(thisVal)) return 0;
+    const uint32_t itShape = isSet ? vm->setIterShape : vm->mapIterShape;
+    const uint32_t itProto = isSet ? vm->setIterProto : vm->mapIterProto;
+    if (itShape == 0u || itProto == 0u) return 0;
+    if (ch_interp_coll_table(vm, thisVal, isSet) == NULL) return 0;
+    const uint32_t tOff = ch_as_ptr(thisVal);
+    if (tOff == 0u) return 0;
+    const uint32_t itSize = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~7u);
+    const uint32_t itOff = vm->nurseryPtr;
+    if (itOff + itSize > vm->nurseryEnd || itOff + itSize < itOff) return 0;
+    vm->nurseryPtr = itOff + itSize;
+    uint8_t *cage = vm->cageBase;
+    ChObjectCell ic = { { CH_CELL_OBJECT, 0u, 4u, itShape }, 0u, itProto };
+    memcpy(cage + itOff, &ic, sizeof(ic));
+    const uint32_t slots[4] = { tOff | CH_STAG_OBJECT, CH_STAG_SMI, (itKind << 3) | CH_STAG_SMI, CH_SV_UNDEFINED };
+    memcpy(cage + itOff + sizeof(ChObjectCell), slots, sizeof(slots));
+    *out = CH_PTAG_OBJECT | (uint64_t)itOff;
+    return 1;
+}
+
+/* Interpreter-only __ch_get_iter(target) for a plain Array, pristine Map, pristine Set, or an
+ * already-constructed pristine Map/Set/Array iterator: builds or returns the iterator with zero
+ * Swift bounce. Returns 0, with nothing allocated, otherwise. */
 static int ch_interp_get_array_iter(ChVmState *vm, uint64_t target, uint64_t *out) {
     if (!ch_is_object(target) || vm->gcStress != 0 || vm->hasFuelLimit != 0) {
         return 0;
@@ -2127,21 +2151,71 @@ static int ch_interp_get_array_iter(ChVmState *vm, uint64_t target, uint64_t *ou
         itShape = vm->arrayIterShape;
         itProto = vm->arrayIterProto;
         itKind = 1u;
-    } else if (th.kind == CH_CELL_OBJECT && vm->collShape != 0u && th.extra == vm->collShape) {
+    } else if (th.kind == CH_CELL_OBJECT) {
         uint32_t proto;
         memcpy(&proto, cage + tOff + offsetof(ChObjectCell, proto), 4);
-        if (proto == vm->mapProto && vm->mapIterShape != 0u && vm->mapIterProto != 0u &&
-            ch_interp_coll_has_intrinsic_iter(vm, cage, target, 0u) &&
-            ch_interp_coll_table(vm, target, 0u) != NULL) {
-            itShape = vm->mapIterShape;
-            itProto = vm->mapIterProto;
-            itKind = 2u; /* Map[@@iterator] === Map.prototype.entries */
-        } else if (proto == vm->setProto && vm->setIterShape != 0u && vm->setIterProto != 0u &&
-                   ch_interp_coll_has_intrinsic_iter(vm, cage, target, 1u) &&
-                   ch_interp_coll_table(vm, target, 1u) != NULL) {
-            itShape = vm->setIterShape;
-            itProto = vm->setIterProto;
-            itKind = 1u; /* Set[@@iterator] === Set.prototype.values */
+        if (vm->collShape != 0u && th.extra == vm->collShape) {
+            if (proto == vm->mapProto && vm->mapIterShape != 0u && vm->mapIterProto != 0u &&
+                ch_interp_coll_has_intrinsic_iter(vm, cage, target, 0u) &&
+                ch_interp_coll_table(vm, target, 0u) != NULL) {
+                itShape = vm->mapIterShape;
+                itProto = vm->mapIterProto;
+                itKind = 2u; /* Map[@@iterator] === Map.prototype.entries */
+            } else if (proto == vm->setProto && vm->setIterShape != 0u && vm->setIterProto != 0u &&
+                       ch_interp_coll_has_intrinsic_iter(vm, cage, target, 1u) &&
+                       ch_interp_coll_table(vm, target, 1u) != NULL) {
+                itShape = vm->setIterShape;
+                itProto = vm->setIterProto;
+                itKind = 1u; /* Set[@@iterator] === Set.prototype.values */
+            } else {
+                return 0;
+            }
+        } else if (vm->iteratorProto != 0u && vm->pristineIteratorProtoShape != 0u &&
+                   vm->pristineIteratorProtoIterSlot != UINT32_MAX) {
+            /* Existing Map/Set/Array iterator (e.g. `for (const k of map.keys())`): verify its
+             * prototype chain is pristine and %IteratorPrototype%[@@iterator] is intrinsic self. */
+            uint32_t wantProtoShape = 0u;
+            if (vm->mapIterShape != 0u && th.extra == vm->mapIterShape && proto == vm->mapIterProto) {
+                wantProtoShape = vm->mapIterProtoPristineShape;
+            } else if (vm->setIterShape != 0u && th.extra == vm->setIterShape && proto == vm->setIterProto) {
+                wantProtoShape = vm->setIterProtoPristineShape;
+            } else if (vm->arrayIterShape != 0u && th.extra == vm->arrayIterShape && proto == vm->arrayIterProto) {
+                wantProtoShape = vm->pristineArrayIterProtoShape;
+            }
+            if (wantProtoShape == 0u || proto == 0u) return 0;
+            ChObjectCell subProto, baseProto;
+            memcpy(&subProto, cage + proto, sizeof(subProto));
+            if (subProto.header.kind != CH_CELL_OBJECT || subProto.header.extra != wantProtoShape ||
+                subProto.proto != vm->iteratorProto) {
+                return 0;
+            }
+            memcpy(&baseProto, cage + vm->iteratorProto, sizeof(baseProto));
+            if (baseProto.header.kind != CH_CELL_OBJECT || baseProto.header.extra != vm->pristineIteratorProtoShape) {
+                return 0;
+            }
+            const uint32_t sl = vm->pristineIteratorProtoIterSlot;
+            uint32_t sv = 0u;
+            if (sl < baseProto.header.aux) {
+                memcpy(&sv, cage + vm->iteratorProto + sizeof(ChObjectCell) + (size_t)sl * 4u, 4);
+            } else {
+                if (baseProto.overflow == 0u) return 0;
+                uint32_t ovfLen = 0u;
+                memcpy(&ovfLen, cage + baseProto.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+                const uint32_t oi = sl - baseProto.header.aux;
+                if (oi >= ovfLen) return 0;
+                memcpy(&sv, cage + baseProto.overflow + sizeof(ChSmallValueArrayCell) + (size_t)oi * 4u, 4);
+            }
+            if ((sv & CH_STAG_MASK) != CH_STAG_OBJECT) return 0;
+            const uint32_t fnOff = sv & ~7u;
+            if (fnOff == 0u) return 0;
+            ChCellHeader fh;
+            memcpy(&fh, cage + fnOff, sizeof(fh));
+            if (fh.kind != CH_CELL_NATIVE_FN || (fh.flags & CH_FLAG_JSI_HOST_FN) != 0 ||
+                fh.aux != CH_NATIVE_FAST_ITER_SELF) {
+                return 0;
+            }
+            *out = target;
+            return 1;
         } else {
             return 0;
         }
@@ -6165,6 +6239,197 @@ static __attribute__((noinline)) int ch_interp_number_to_fixed(
     return 1;
 }
 
+static __attribute__((noinline)) int ch_interp_str_split_regexp(
+    ChVmState *vm, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out
+) {
+    if (vm->gcStress != 0 || vm->hasFuelLimit != 0 || vm->arrayProto == 0 || argc < 1u ||
+        !ch_is_string(thisVal) || !ch_is_object(args[0])) {
+        return 0;
+    }
+    uint32_t lim = UINT32_MAX;
+    if (argc >= 2u && args[1] != CH_ETAG_UNDEFINED) {
+        if (!ch_is_number(args[1])) return 0;
+        lim = ch_f64_to_u32(ch_u64_to_f64(args[1]));
+    }
+    const uint8_t *cage = vm->cageBase;
+    if (vm->regExpFastCache == NULL || vm->regExpCacheEpoch != vm->majorGCs ||
+        vm->regExpProtoMutated != 0 || vm->regExpProtoPristineShape == 0 ||
+        vm->regexpProto == 0 || vm->regExpShapeId == 0 ||
+        vm->regExpProtoExecSlot == UINT32_MAX || vm->defaultRegExpExecNativeId == UINT32_MAX ||
+        vm->regExpProtoSplitSlot == UINT32_MAX || vm->defaultRegExpSplitNativeId == UINT32_MAX ||
+        vm->regExpProtoCtorSlot == UINT32_MAX || vm->regExpCtor == 0u ||
+        vm->regExpCtorPristineShape == 0u || vm->regExpCtorSpeciesSlot == UINT32_MAX ||
+        vm->regExpCtorSpeciesGetterId == CH_NO_ACCESSOR_FN) {
+        return 0;
+    }
+    const uint8_t *s = NULL;
+    uint32_t sLen = 0u;
+    if (!ch_interp_ascii_bytes(cage, thisVal, &s, &sLen) || sLen > (1u << 24)) return 0;
+    const uint32_t rxOff = ch_as_ptr(args[0]);
+    if (rxOff == 0u) return 0;
+    ChObjectCell oc;
+    memcpy(&oc, cage + rxOff, sizeof(oc));
+    if (oc.header.kind != CH_CELL_OBJECT || oc.header.extra != vm->regExpShapeId ||
+        oc.proto != vm->regexpProto || oc.header.aux < 3u) {
+        return 0;
+    }
+    ChObjectCell rpObj;
+    memcpy(&rpObj, cage + vm->regexpProto, sizeof(rpObj));
+    if (rpObj.header.extra != vm->regExpProtoPristineShape) return 0;
+    /* Verify RegExp.prototype.{exec, [Symbol.split], constructor} and RegExp[Symbol.species]. */
+    uint32_t checkSlots[2] = { vm->regExpProtoExecSlot, vm->regExpProtoSplitSlot };
+    uint32_t wantIds[2] = { vm->defaultRegExpExecNativeId, vm->defaultRegExpSplitNativeId };
+    for (int k = 0; k < 2; k++) {
+        uint32_t sv = 0u;
+        const uint32_t sl = checkSlots[k];
+        if (sl < rpObj.header.aux) {
+            memcpy(&sv, cage + vm->regexpProto + sizeof(ChObjectCell) + (size_t)sl * 4u, 4);
+        } else {
+            if (rpObj.overflow == 0u) return 0;
+            uint32_t ovfLen = 0u;
+            memcpy(&ovfLen, cage + rpObj.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+            const uint32_t oi = sl - rpObj.header.aux;
+            if (oi >= ovfLen) return 0;
+            memcpy(&sv, cage + rpObj.overflow + sizeof(ChSmallValueArrayCell) + (size_t)oi * 4u, 4);
+        }
+        if ((sv & CH_STAG_MASK) != CH_STAG_OBJECT) return 0;
+        const uint32_t fnOff = sv & ~7u;
+        if (fnOff == 0u) return 0;
+        ChCellHeader fh;
+        memcpy(&fh, cage + fnOff, sizeof(fh));
+        if (fh.kind != CH_CELL_NATIVE_FN || (fh.flags & CH_FLAG_JSI_HOST_FN) != 0 || fh.extra != wantIds[k]) {
+            return 0;
+        }
+    }
+    {
+        uint32_t ctorSv = 0u;
+        const uint32_t sl = vm->regExpProtoCtorSlot;
+        if (sl < rpObj.header.aux) {
+            memcpy(&ctorSv, cage + vm->regexpProto + sizeof(ChObjectCell) + (size_t)sl * 4u, 4);
+        } else {
+            if (rpObj.overflow == 0u) return 0;
+            uint32_t ovfLen = 0u;
+            memcpy(&ovfLen, cage + rpObj.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+            const uint32_t oi = sl - rpObj.header.aux;
+            if (oi >= ovfLen) return 0;
+            memcpy(&ctorSv, cage + rpObj.overflow + sizeof(ChSmallValueArrayCell) + (size_t)oi * 4u, 4);
+        }
+        if (ch_unpack_sv(cage, ctorSv) != vm->regExpCtor) return 0;
+        const uint32_t ctorOff = ch_as_ptr(vm->regExpCtor);
+        if (ctorOff == 0u) return 0;
+        ChNativeFnCell nf;
+        memcpy(&nf, cage + ctorOff, sizeof(nf));
+        if (nf.hostId == 0u) return 0;
+        ChObjectCell cpObj;
+        memcpy(&cpObj, cage + nf.hostId, sizeof(cpObj));
+        if (cpObj.header.kind != CH_CELL_OBJECT || cpObj.header.extra != vm->regExpCtorPristineShape) return 0;
+        uint32_t spSv = 0u;
+        const uint32_t ssl = vm->regExpCtorSpeciesSlot;
+        if (ssl < cpObj.header.aux) {
+            memcpy(&spSv, cage + nf.hostId + sizeof(ChObjectCell) + (size_t)ssl * 4u, 4);
+        } else {
+            if (cpObj.overflow == 0u) return 0;
+            uint32_t ovfLen = 0u;
+            memcpy(&ovfLen, cage + cpObj.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+            const uint32_t oi = ssl - cpObj.header.aux;
+            if (oi >= ovfLen) return 0;
+            memcpy(&spSv, cage + cpObj.overflow + sizeof(ChSmallValueArrayCell) + (size_t)oi * 4u, 4);
+        }
+        if ((spSv & CH_STAG_MASK) != CH_STAG_OBJECT) return 0;
+        const uint32_t accOff = spSv & ~7u;
+        if (accOff == 0u) return 0;
+        ChAccessorCell acc;
+        memcpy(&acc, cage + accOff, sizeof(acc));
+        if (acc.header.kind != CH_CELL_ACCESSOR || (acc.header.aux & CH_ACC_AUX_JS_GETTER) != 0 ||
+            acc.getterFnId != vm->regExpCtorSpeciesGetterId) {
+            return 0;
+        }
+    }
+    uint32_t rxSlots[3];
+    memcpy(rxSlots, cage + rxOff + sizeof(ChObjectCell), sizeof(rxSlots));
+    if ((rxSlots[0] & CH_STAG_MASK) != CH_STAG_STRING) return 0;
+    const uint32_t patOff = rxSlots[0] & ~7u;
+    const uint32_t flgOff = ((rxSlots[1] & CH_STAG_MASK) == CH_STAG_STRING) ? (rxSlots[1] & ~7u) : 0u;
+    if (patOff < vm->nurseryEnd || (flgOff != 0u && flgOff < vm->nurseryEnd)) return 0;
+    const ChRegExpFastEntry *reEntry = ch_regexp_fast_lookup(vm, patOff, flgOff);
+    if (reEntry == NULL || reEntry->nativeRegex == NULL || reEntry->numRanges != 1u) return 0;
+    const ChRegex *nre = (const ChRegex *)reEntry->nativeRegex;
+
+    uint32_t pStarts[128];
+    uint32_t pLens[128];
+    uint32_t n = 0u;
+    uint64_t pieceBytes = 0u;
+    if (lim == 0u) {
+        n = 0u;
+    } else if (sLen == 0u) {
+        const int rc = ch_re_test_ascii(nre, s, 0u, 0u, 1, NULL, NULL, 0);
+        if (rc < 0) return 0;
+        if (rc == 0) {
+            pStarts[0] = 0u;
+            pLens[0] = 0u;
+            pieceBytes = ((uint64_t)sizeof(ChStringInlineCell) + 7u) & ~(uint64_t)7u;
+            n = 1u;
+        }
+    } else {
+        uint32_t p = 0u, q = 0u;
+        int32_t caps[2];
+        while (q < sLen) {
+            const int rc = ch_re_exec_ascii(nre, s, (size_t)sLen, (size_t)q, 0, caps, 2, 0);
+            if (rc < 0) return 0;
+            if (rc == 0) break;
+            const uint32_t m0 = (uint32_t)caps[0];
+            const uint32_t m1 = (uint32_t)caps[1];
+            if (m0 >= sLen) break;
+            if (m1 == p) {
+                q = m0 + 1u;
+                continue;
+            }
+            if (n >= 128u) return 0;
+            const uint32_t segLen = m0 - p;
+            pStarts[n] = p;
+            pLens[n] = segLen;
+            pieceBytes += ((uint64_t)sizeof(ChStringInlineCell) + (uint64_t)segLen + 7u) & ~(uint64_t)7u;
+            n++;
+            if (n == lim) break;
+            p = m1;
+            q = p;
+        }
+        if (n < lim) {
+            if (n >= 128u) return 0;
+            const uint32_t tailLen = sLen - p;
+            pStarts[n] = p;
+            pLens[n] = tailLen;
+            pieceBytes += ((uint64_t)sizeof(ChStringInlineCell) + (uint64_t)tailLen + 7u) & ~(uint64_t)7u;
+            n++;
+        }
+    }
+    const uint32_t cap = n < 4u ? 4u : n;
+    const uint32_t stSz = (uint32_t)((sizeof(ChSmallValueArrayCell) + (size_t)cap * 4u + 7u) & ~(size_t)7u);
+    const uint32_t arrSz = (uint32_t)((sizeof(ChArrayCell) + 7u) & ~(size_t)7u);
+    const uint32_t stOff = vm->nurseryPtr;
+    const uint64_t end = (uint64_t)stOff + stSz + arrSz + pieceBytes;
+    if (end > vm->nurseryEnd || end < (uint64_t)stOff) return 0;
+    vm->nurseryPtr = (uint32_t)end;
+    uint8_t *wCage = vm->cageBase;
+    const uint32_t arrOff = stOff + stSz;
+    ChSmallValueArrayCell sa = { { CH_CELL_SV_ARRAY, 0u, 0, cap }, n, 0 };
+    memcpy(wCage + stOff, &sa, sizeof(sa));
+    ChArrayCell ac = { { CH_CELL_ARRAY, 0u, (uint16_t)CH_ELEM_PACKED_SV, n }, stOff, vm->arrayProto };
+    memcpy(wCage + arrOff, &ac, sizeof(ac));
+    uint32_t cell = arrOff + arrSz;
+    for (uint32_t i = 0u; i < n; i++) {
+        const uint32_t len = pLens[i];
+        ChStringInlineCell hdr = { { CH_CELL_STRING_INLINE, CH_FLAG_ASCII, 0, len }, 0, 0 };
+        memcpy(wCage + cell, &hdr, sizeof(hdr));
+        if (len != 0u) memcpy(wCage + cell + sizeof(ChStringInlineCell), s + pStarts[i], len);
+        const uint32_t sv = cell | CH_STAG_STRING;
+        memcpy(wCage + stOff + sizeof(ChSmallValueArrayCell) + (size_t)i * 4u, &sv, 4);
+        cell += (uint32_t)((sizeof(ChStringInlineCell) + (size_t)len + 7u) & ~(size_t)7u);
+    }
+    *out = CH_PTAG_OBJECT | (uint64_t)arrOff;
+    return 1;
+}
+
 static __attribute__((noinline)) int ch_interp_str_replace_fast(
     ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t arg1, uint64_t *out
 ) {
@@ -6767,7 +7032,23 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
     case CH_NATIVE_FAST_TEMPLATE_CONCAT:
         return ch_interp_tpl_concat(vm, args, argc, out);
     case CH_NATIVE_FAST_STR_SPLIT:
+        if (argc >= 1u && ch_is_object(args[0])) {
+            return ch_interp_str_split_regexp(vm, thisVal, args, argc, out);
+        }
         return ch_interp_string_split(vm, thisVal, args, argc, out);
+    case CH_NATIVE_FAST_MAP_KEYS:
+        return ch_interp_coll_make_iter(vm, thisVal, 0u, 0u, out);
+    case CH_NATIVE_FAST_MAP_VALUES:
+        return ch_interp_coll_make_iter(vm, thisVal, 0u, 1u, out);
+    case CH_NATIVE_FAST_MAP_ENTRIES:
+        return ch_interp_coll_make_iter(vm, thisVal, 0u, 2u, out);
+    case CH_NATIVE_FAST_SET_VALUES:
+        return ch_interp_coll_make_iter(vm, thisVal, 1u, 1u, out);
+    case CH_NATIVE_FAST_SET_ENTRIES:
+        return ch_interp_coll_make_iter(vm, thisVal, 1u, 2u, out);
+    case CH_NATIVE_FAST_ITER_SELF:
+        *out = thisVal;
+        return 1;
     case CH_NATIVE_FAST_NUMBER_TO_FIXED:
         return ch_interp_number_to_fixed(vm, thisVal, args, argc, out);
     case CH_NATIVE_FAST_MAP_GET:
@@ -6913,9 +7194,12 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
     case CH_NATIVE_FAST_OBJ_REST:
         return argc >= 2u && ch_obj_rest_fast(vm, args[0], args[1], out);
     case CH_NATIVE_FAST_TO_NUMERIC:
-        if (argc >= 1u && ch_is_number(args[0])) {
-            *out = args[0];
-            return 1;
+        if (argc >= 1u) {
+            const uint64_t v = args[0];
+            if (ch_is_number(v)) { *out = v; return 1; }
+            if (v == CH_ETAG_FALSE || v == CH_ETAG_NULL) { *out = ch_f64_to_u64_nonan(0.0); return 1; }
+            if (v == CH_ETAG_TRUE) { *out = ch_f64_to_u64_nonan(1.0); return 1; }
+            if (v == CH_ETAG_UNDEFINED) { *out = ch_f64_to_u64(NAN); return 1; }
         }
         return 0;
     case CH_NATIVE_FAST_BIND_THIS_CELL: {
@@ -10361,6 +10645,16 @@ L_add: {
         regs[A_OF(w)] = out;
         DISPATCH();
     }
+    {
+        double l, r;
+        if ((ch_is_number(lb) || lb == CH_ETAG_FALSE || lb == CH_ETAG_NULL || lb == CH_ETAG_TRUE || lb == CH_ETAG_UNDEFINED) &&
+            (ch_is_number(rb) || rb == CH_ETAG_FALSE || rb == CH_ETAG_NULL || rb == CH_ETAG_TRUE || rb == CH_ETAG_UNDEFINED)) {
+            l = ch_is_number(lb) ? ch_u64_to_f64(lb) : (lb == CH_ETAG_TRUE ? 1.0 : (lb == CH_ETAG_UNDEFINED ? NAN : 0.0));
+            r = ch_is_number(rb) ? ch_u64_to_f64(rb) : (rb == CH_ETAG_TRUE ? 1.0 : (rb == CH_ETAG_UNDEFINED ? NAN : 0.0));
+            regs[A_OF(w)] = ch_f64_to_u64(l + r);
+            DISPATCH();
+        }
+    }
     ch_sync_before_slow(vm, fp, ip);
     HANDLE_STATUS(vm->ops.add(vm, lb, rb, &out));
     regs[A_OF(w)] = out;
@@ -10406,6 +10700,14 @@ L_mul: {
     CH_SLOW_PATH_BARRIER();
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
+    double l, r;
+    if ((ch_is_number(lb) || lb == CH_ETAG_FALSE || lb == CH_ETAG_NULL || lb == CH_ETAG_TRUE || lb == CH_ETAG_UNDEFINED) &&
+        (ch_is_number(rb) || rb == CH_ETAG_FALSE || rb == CH_ETAG_NULL || rb == CH_ETAG_TRUE || rb == CH_ETAG_UNDEFINED)) {
+        l = ch_is_number(lb) ? ch_u64_to_f64(lb) : (lb == CH_ETAG_TRUE ? 1.0 : (lb == CH_ETAG_UNDEFINED ? NAN : 0.0));
+        r = ch_is_number(rb) ? ch_u64_to_f64(rb) : (rb == CH_ETAG_TRUE ? 1.0 : (rb == CH_ETAG_UNDEFINED ? NAN : 0.0));
+        regs[A_OF(w)] = ch_f64_to_u64(l * r);
+        DISPATCH();
+    }
     ch_sync_before_slow(vm, fp, ip);
     if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
@@ -10414,7 +10716,6 @@ L_mul: {
         regs[A_OF(w)] = out;
         DISPATCH();
     }
-    double l, r;
     HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
     HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     regs[A_OF(w)] = ch_f64_to_u64(l * r);

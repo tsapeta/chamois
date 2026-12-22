@@ -1758,6 +1758,8 @@ extension JSVM {
             let ipHdr = heap.rawPtr(iteratorProto).load(as: ChCellHeader.self)
             if shapes.lookupSlot(shapeId: ipHdr.extra, atomId: returnAtom) == nil {
                 statePtr.pointee.pristineIteratorProtoShape = ipHdr.extra
+                pristineIteratorProtoIterSlot = shapes.lookupSlot(shapeId: ipHdr.extra, atomId: internAtom(JSVM.symIterator)).map { UInt32($0) } ?? .max
+                statePtr.pointee.pristineIteratorProtoIterSlot = pristineIteratorProtoIterSlot
             }
         }
     }

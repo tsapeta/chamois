@@ -3259,19 +3259,23 @@ extension JSVM {
         }, name: "forEach", length: 1), attrs: .builtinMethod)
         setNativeFastKind(getProperty(mapProtoVal, atomId: internAtom("forEach")), CH_NATIVE_FAST_MAP_FOR_EACH)
 
-        try defineBuiltin(mapProtoVal, name: "keys", value: try registerNativeFunction({ vm, thisVal, _ in
+        let mapKeysFn = try registerNativeFunction({ vm, thisVal, _ in
             guard let id = vm.collectionIdOf(thisVal), vm.mapBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Map.prototype.keys called on incompatible receiver")
             }
             return try makeCollectionIterator(vm, target: thisVal, proto: vm.mapIterProto, kind: 0)
-        }, name: "keys", length: 0), attrs: .builtinMethod)
+        }, name: "keys", length: 0)
+        setNativeFastKind(mapKeysFn, CH_NATIVE_FAST_MAP_KEYS)
+        try defineBuiltin(mapProtoVal, name: "keys", value: mapKeysFn, attrs: .builtinMethod)
 
-        try defineBuiltin(mapProtoVal, name: "values", value: try registerNativeFunction({ vm, thisVal, _ in
+        let mapValuesFn = try registerNativeFunction({ vm, thisVal, _ in
             guard let id = vm.collectionIdOf(thisVal), vm.mapBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Map.prototype.values called on incompatible receiver")
             }
             return try makeCollectionIterator(vm, target: thisVal, proto: vm.mapIterProto, kind: 1)
-        }, name: "values", length: 0), attrs: .builtinMethod)
+        }, name: "values", length: 0)
+        setNativeFastKind(mapValuesFn, CH_NATIVE_FAST_MAP_VALUES)
+        try defineBuiltin(mapProtoVal, name: "values", value: mapValuesFn, attrs: .builtinMethod)
 
         let mapEntriesFn = try registerNativeFunction({ vm, thisVal, _ in
             guard let id = vm.collectionIdOf(thisVal), vm.mapBacking(id) != nil else {
@@ -3279,6 +3283,7 @@ extension JSVM {
             }
             return try makeCollectionIterator(vm, target: thisVal, proto: vm.mapIterProto, kind: 2)
         }, name: "entries", length: 0)
+        setNativeFastKind(mapEntriesFn, CH_NATIVE_FAST_MAP_ENTRIES)
         try defineBuiltin(mapProtoVal, name: "entries", value: mapEntriesFn, attrs: .builtinMethod)
         try defineBuiltin(mapProtoVal, name: JSVM.symIterator, value: mapEntriesFn, attrs: .builtinMethod)
         if activeRealmId == 0 {
@@ -3685,16 +3690,19 @@ extension JSVM {
             }
             return try makeCollectionIterator(vm, target: thisVal, proto: vm.setIterProto, kind: 1)
         }, name: "values", length: 0)
+        setNativeFastKind(setValuesFn, CH_NATIVE_FAST_SET_VALUES)
         self.defaultSetValuesFn = setValuesFn
         try defineBuiltin(setProtoVal, name: "values", value: setValuesFn, attrs: .builtinMethod)
         try defineBuiltin(setProtoVal, name: "keys", value: setValuesFn, attrs: .builtinMethod)
         try defineBuiltin(setProtoVal, name: JSVM.symIterator, value: setValuesFn, attrs: .builtinMethod)
-        try defineBuiltin(setProtoVal, name: "entries", value: try registerNativeFunction({ vm, thisVal, _ in
+        let setEntriesFn = try registerNativeFunction({ vm, thisVal, _ in
             guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.entries called on incompatible receiver")
             }
             return try makeCollectionIterator(vm, target: thisVal, proto: vm.setIterProto, kind: 2)
-        }, name: "entries", length: 0), attrs: .builtinMethod)
+        }, name: "entries", length: 0)
+        setNativeFastKind(setEntriesFn, CH_NATIVE_FAST_SET_ENTRIES)
+        try defineBuiltin(setProtoVal, name: "entries", value: setEntriesFn, attrs: .builtinMethod)
 
         // ES2025 Set Methods: union, intersection, difference, symmetricDifference,
         // isSubsetOf, isSupersetOf, isDisjointFrom

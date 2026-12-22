@@ -632,6 +632,12 @@ typedef struct {
 #define CH_NATIVE_FAST_DEF_PRIV              136u
 #define CH_NATIVE_FAST_MATH_POW              137u
 #define CH_NATIVE_FAST_NUMBER_TO_FIXED       138u
+#define CH_NATIVE_FAST_MAP_KEYS              139u
+#define CH_NATIVE_FAST_MAP_VALUES            140u
+#define CH_NATIVE_FAST_MAP_ENTRIES           141u
+#define CH_NATIVE_FAST_SET_VALUES            142u
+#define CH_NATIVE_FAST_SET_ENTRIES           143u
+#define CH_NATIVE_FAST_ITER_SELF             144u
 
 #define CH_FREEZE_CACHE_SIZE                 256u
 #define CH_FREEZE_CACHE_MASK                 255u
@@ -1909,6 +1915,17 @@ struct ChVmState {
     uint32_t setIterProtoNextSlot;
     uint64_t defaultMapEntriesFn;
     uint64_t defaultSetValuesFn;
+    /* Main-realm %IteratorPrototype% object and its @@iterator slot for zero-bounce __ch_get_iter on iterators. */
+    uint32_t iteratorProto;
+    uint32_t pristineIteratorProtoIterSlot;
+    /* Main-realm RegExp.prototype[Symbol.split] + species guard for C str.split(regex). */
+    uint32_t regExpProtoSplitSlot;
+    uint32_t defaultRegExpSplitNativeId;
+    uint32_t regExpProtoCtorSlot;
+    uint32_t regExpCtorPristineShape;
+    uint32_t regExpCtorSpeciesSlot;
+    uint32_t regExpCtorSpeciesGetterId;
+    uint64_t regExpCtor;
     /* Lazily allocated parallel table of direct register-passing AOT entrypoints (NULL until AOT attaches). */
     ChAotRegFn *funcAotRegFns;
 };

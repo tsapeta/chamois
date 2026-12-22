@@ -1189,6 +1189,9 @@ public final class JSVM: GCRootVisitor {
     var defaultRegExpMatchNativeId: UInt32 = .max
     var pristineRegExpProtoCtorSlot: UInt32 = .max
     var pristineRegExpCtorShape: UInt32 = 0
+    var regExpCtorSpeciesSlot: UInt32 = .max
+    var regExpCtorSpeciesGetterId: UInt32 = CH_NO_ACCESSOR_FN
+    var pristineIteratorProtoIterSlot: UInt32 = .max
     var regExpResultExpandoShapeId: UInt32 = 0
     var regExpProtoAccessorsMutated: Bool = false
     /// 512-entry 2-way cache mapping old-gen `(patOff, flgOff)` string offsets to
@@ -2000,6 +2003,7 @@ public final class JSVM: GCRootVisitor {
                     self.shapes.lookupSlot(shapeId: opShape, atomId: returnAtom) == nil {
                     self.statePtr.pointee.pristineArrayIterProtoShape = aipHdr.extra
                     self.statePtr.pointee.pristineIteratorProtoShape = ipHdr.extra
+                    self.pristineIteratorProtoIterSlot = self.shapes.lookupSlot(shapeId: ipHdr.extra, atomId: self.internAtom(JSVM.symIterator)).map { UInt32($0) } ?? .max
                 }
                 if let nextSlot = self.shapes.lookupSlot(shapeId: aipHdr.extra, atomId: self.internAtom("next")), nextSlot < aipHdr.aux {
                     self.statePtr.pointee.pristineArrayIterProtoNextSlot = UInt32(nextSlot)
@@ -2210,6 +2214,8 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.setIterProtoNextSlot = activeRealmId == 0 ? pristineSetIterProtoNextSlot : .max
         statePtr.pointee.defaultMapEntriesFn = (activeRealmId == 0 && !defaultMapEntriesFn.isUndefined) ? defaultMapEntriesFn.raw : 0
         statePtr.pointee.defaultSetValuesFn = (activeRealmId == 0 && !defaultSetValuesFn.isUndefined) ? defaultSetValuesFn.raw : 0
+        statePtr.pointee.iteratorProto = activeRealmId == 0 ? iteratorProto.raw : 0
+        statePtr.pointee.pristineIteratorProtoIterSlot = activeRealmId == 0 ? pristineIteratorProtoIterSlot : .max
         statePtr.pointee.regexpProto = regexpProto.raw
         statePtr.pointee.regExpShapeId = regExpShapeId
         statePtr.pointee.regExpResultExpandoShapeId = regExpResultExpandoShapeId
@@ -2219,6 +2225,13 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.regExpProtoReplaceSlot = pristineRegExpProtoReplaceSlot
         statePtr.pointee.defaultRegExpExecNativeId = defaultRegExpExecNativeId
         statePtr.pointee.defaultRegExpReplaceNativeId = defaultRegExpReplaceNativeId
+        statePtr.pointee.regExpProtoSplitSlot = activeRealmId == 0 ? pristineRegExpProtoSplitSlot : .max
+        statePtr.pointee.defaultRegExpSplitNativeId = activeRealmId == 0 ? defaultRegExpSplitNativeId : .max
+        statePtr.pointee.regExpProtoCtorSlot = activeRealmId == 0 ? pristineRegExpProtoCtorSlot : .max
+        statePtr.pointee.regExpCtorPristineShape = activeRealmId == 0 ? pristineRegExpCtorShape : 0
+        statePtr.pointee.regExpCtorSpeciesSlot = activeRealmId == 0 ? regExpCtorSpeciesSlot : .max
+        statePtr.pointee.regExpCtorSpeciesGetterId = activeRealmId == 0 ? regExpCtorSpeciesGetterId : CH_NO_ACCESSOR_FN
+        statePtr.pointee.regExpCtor = (activeRealmId == 0 && !defaultRegExpCtor.isUndefined) ? defaultRegExpCtor.raw : 0
         statePtr.pointee.regExpProtoMutated = regExpProtoAccessorsMutated ? 1 : 0
         statePtr.pointee.argsCalleeAccessor = argumentsCalleeAccessor.raw
         statePtr.pointee.argsValuesFn = arrayValuesFn.raw

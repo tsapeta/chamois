@@ -3088,6 +3088,9 @@ private extension JSVM {
         pristineRegExpCtorShape = try r.readU32()
         regExpResultExpandoShapeId = try r.readU32()
         regExpProtoAccessorsMutated = try r.readBool()
+        regExpCtorSpeciesSlot = .max
+        regExpCtorSpeciesGetterId = CH_NO_ACCESSOR_FN
+        pristineIteratorProtoIterSlot = .max
 
         symPrimAtom = try r.readU32()
         lazyPropsAtom = internAtom(JSVM.lazyPropsAtomName)

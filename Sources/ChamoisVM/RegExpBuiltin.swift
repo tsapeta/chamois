@@ -3137,6 +3137,40 @@ extension JSVM {
             pristineRegExpProtoReplaceSlot = shapes.lookupSlot(shapeId: rpShape, atomId: internAtom(JSVM.symReplace)).map { UInt32($0) } ?? .max
             pristineRegExpProtoSplitSlot = shapes.lookupSlot(shapeId: rpShape, atomId: internAtom(JSVM.symSplit)).map { UInt32($0) } ?? .max
             pristineRegExpProtoMatchSlot = shapes.lookupSlot(shapeId: rpShape, atomId: internAtom(JSVM.symMatch)).map { UInt32($0) } ?? .max
+            pristineRegExpProtoCtorSlot = shapes.lookupSlot(shapeId: rpShape, atomId: internAtom("constructor")).map { UInt32($0) } ?? .max
+            if let ctorPtr = regexpCtor.asPtr, !ctorPtr.isNull {
+                let nf = heap.rawPtr(ctorPtr).load(as: ChNativeFnCell.self)
+                if nf.hostId != 0 {
+                    let propsPtr = HeapPtr32(unchecked: nf.hostId)
+                    let propsHdr = heap.rawPtr(propsPtr).load(as: ChCellHeader.self)
+                    pristineRegExpCtorShape = propsHdr.extra
+                    if let spSlot = shapes.lookupSlot(shapeId: propsHdr.extra, atomId: internAtom(JSVM.symSpecies)) {
+                        regExpCtorSpeciesSlot = spSlot
+                        let propsRaw = heap.rawPtr(propsPtr)
+                        let spSv: UInt32
+                        if spSlot < UInt32(propsHdr.aux) {
+                            spSv = propsRaw.advanced(by: MemoryLayout<ChObjectCell>.stride + Int(spSlot) * 4).load(as: UInt32.self)
+                        } else {
+                            let oc = propsRaw.load(as: ChObjectCell.self)
+                            if oc.overflow != 0 {
+                                let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
+                                spSv = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + (Int(spSlot) - Int(propsHdr.aux)) * 4).load(as: UInt32.self)
+                            } else {
+                                spSv = CH_SV_UNDEFINED
+                            }
+                        }
+                        if (spSv & CH_STAG_MASK) == CH_STAG_OBJECT {
+                            let accOff = spSv & ~UInt32(7)
+                            if accOff != 0 {
+                                let acc = heap.rawPtr(HeapPtr32(unchecked: accOff)).load(as: ChAccessorCell.self)
+                                if UInt32(acc.header.kind) == CH_CELL_ACCESSOR && (acc.header.aux & UInt16(CH_ACC_AUX_JS_GETTER)) == 0 {
+                                    regExpCtorSpeciesGetterId = acc.getterFnId
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             regExpProtoAccessorsMutated = false
         }
         // Pre-build 3-slot expando shape for RegExp.prototype.exec match arrays: { index, input, groups }
@@ -3155,6 +3189,13 @@ extension JSVM {
         statePtr.pointee.regExpProtoReplaceSlot = pristineRegExpProtoReplaceSlot
         statePtr.pointee.defaultRegExpExecNativeId = defaultRegExpExecNativeId
         statePtr.pointee.defaultRegExpReplaceNativeId = defaultRegExpReplaceNativeId
+        statePtr.pointee.regExpProtoSplitSlot = pristineRegExpProtoSplitSlot
+        statePtr.pointee.defaultRegExpSplitNativeId = defaultRegExpSplitNativeId
+        statePtr.pointee.regExpProtoCtorSlot = pristineRegExpProtoCtorSlot
+        statePtr.pointee.regExpCtorPristineShape = pristineRegExpCtorShape
+        statePtr.pointee.regExpCtorSpeciesSlot = regExpCtorSpeciesSlot
+        statePtr.pointee.regExpCtorSpeciesGetterId = regExpCtorSpeciesGetterId
+        statePtr.pointee.regExpCtor = defaultRegExpCtor.raw
         statePtr.pointee.regExpProtoMutated = regExpProtoAccessorsMutated ? 1 : 0
     }
 
