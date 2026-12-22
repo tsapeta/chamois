@@ -33,6 +33,8 @@ enum AllocLoopOpt {
 
     struct FastAllocLoop {
         let loopTopPc: Int
+        let backJumpPc: Int
+        let hasBackJumpTarget: Bool
         let afterPc: Int
         let bodyInsts: [DecodedInst]
         let consts: [Double]
@@ -102,6 +104,7 @@ enum AllocLoopOpt {
             var cellRegs: Set<Int> = []
             var renewedCells: Set<Int> = []
             var hasExitToAfter = false
+            var hasBackJumpTarget = false
             var hasWorthwhileOp = false
             var valid = true
 
@@ -210,6 +213,8 @@ enum AllocLoopOpt {
                     let target = ins.pc + ins.len + ins.sbx
                     if target <= ins.pc || target > afterPc {
                         valid = false
+                    } else if target == backJmp.pc {
+                        hasBackJumpTarget = true
                     } else if target < afterPc {
                         internalLabels.insert(target)
                     } else {
@@ -220,6 +225,8 @@ enum AllocLoopOpt {
                     let target = ins.pc + ins.len + ins.sbx
                     if target <= ins.pc || target > afterPc {
                         valid = false
+                    } else if target == backJmp.pc {
+                        hasBackJumpTarget = true
                     } else if target < afterPc {
                         internalLabels.insert(target)
                     } else {
@@ -236,6 +243,8 @@ enum AllocLoopOpt {
             }
 
             guard valid && hasExitToAfter && hasWorthwhileOp && bodyInsts.count <= 64 else { continue }
+            let bodyPcSet = Set(bodyInsts.map(\.pc))
+            guard internalLabels.isSubset(of: bodyPcSet) else { continue }
 
             // Compute read/written registers and verify upval cells are never overwritten as registers.
             var allWritten: Set<Int> = []
@@ -315,6 +324,8 @@ enum AllocLoopOpt {
             labelPcs.insert(afterPc)
             result[loopTopPc] = FastAllocLoop(
                 loopTopPc: loopTopPc,
+                backJumpPc: backJmp.pc,
+                hasBackJumpTarget: hasBackJumpTarget,
                 afterPc: afterPc,
                 bodyInsts: bodyInsts,
                 consts: consts,
@@ -999,13 +1010,19 @@ enum AllocLoopOpt {
 
         let bail = "goto L_fl_bail_\(tid)"
         let exitLbl = "L_fl_exit_\(tid)"
+        let contLbl = "L_fl_\(tid)_cont"
+        func branchLabel(_ targetPc: Int) -> String {
+            if targetPc == loop.afterPc { return exitLbl }
+            if targetPc == loop.backJumpPc { return contLbl }
+            return "L_fl_\(tid)_pc_\(targetPc)"
+        }
 
         var idx = 0
         while idx < loop.bodyInsts.count {
             let ins = loop.bodyInsts[idx]
             if loop.internalLabels.contains(ins.pc) {
                 emitFlushShadowForTarget(ins.pc)
-                out += "        L_fl_\(tid)_pc_\(ins.pc):\n"
+                out += "        L_fl_\(tid)_pc_\(ins.pc): ;\n"
                 resetBlockState()
             }
 
@@ -1032,7 +1049,7 @@ enum AllocLoopOpt {
                    (nxt.op == UInt32(CH_OP_JMP_FALSE.rawValue) || nxt.op == UInt32(CH_OP_JMP_TRUE.rawValue)) &&
                    nxt.a == ins.a {
                     let targetPc = nxt.pc + nxt.len + nxt.sbx
-                    let targetLbl = (targetPc == loop.afterPc) ? exitLbl : "L_fl_\(tid)_pc_\(targetPc)"
+                    let targetLbl = branchLabel(targetPc)
                     let jumpOnFalse = nxt.op == UInt32(CH_OP_JMP_FALSE.rawValue)
 
                     if let lb = intShadow[ins.b], let rc = intShadow[ins.c],
@@ -1386,13 +1403,13 @@ enum AllocLoopOpt {
 
             case UInt32(CH_OP_JMP.rawValue):
                 let targetPc = ins.pc + ins.len + ins.sbx
-                let targetLbl = (targetPc == loop.afterPc) ? exitLbl : "L_fl_\(tid)_pc_\(targetPc)"
+                let targetLbl = branchLabel(targetPc)
                 emitFlushShadowForTarget(targetPc)
                 out += "            goto \(targetLbl);\n"
 
             case UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue):
                 let targetPc = ins.pc + ins.len + ins.sbx
-                let targetLbl = (targetPc == loop.afterPc) ? exitLbl : "L_fl_\(tid)_pc_\(targetPc)"
+                let targetLbl = branchLabel(targetPc)
                 let ra = readU64(ins.a)
                 if ins.op == UInt32(CH_OP_JMP_FALSE.rawValue) {
                     out += "            if ((\(ra)) == CH_ETAG_FALSE || ((\(ra)) != CH_ETAG_TRUE && !ch_inline_truthy_cage(_cage, \(ra)))) {\n"
@@ -1675,10 +1692,13 @@ enum AllocLoopOpt {
             idx += 1
         }
         emitFlushShadowForTarget(loop.loopTopPc)
+        if loop.hasBackJumpTarget {
+            out += "        \(contLbl): ;\n"
+        }
         out += "        }\n"
 
         // 8. Normal loop exit: flush nurseryPtr, deferred upval cells, mutable globals, and unboxed int registers -> goto L_pc_<after>
-        out += "        \(exitLbl):\n"
+        out += "        \(exitLbl): ;\n"
         out += "        vm->nurseryPtr = _nPtr;\n"
         if deferUpvalCellStores {
             for cr in loop.upvalCells {
@@ -1711,7 +1731,7 @@ enum AllocLoopOpt {
         out += "        goto L_pc_\(loop.afterPc);\n"
 
         // 9. Bailout (nursery full or dynamic guard failure): roll back current iteration & fall through to general loop!
-        out += "        L_fl_bail_\(tid):\n"
+        out += "        L_fl_bail_\(tid): ;\n"
         out += "        vm->nurseryPtr = _snap_nPtr;\n"
         for r in sortedIntRegs {
             out += "        r\(r) = ch_f64_to_u64_nonan((double)_snap_ir\(r));\n"

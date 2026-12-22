@@ -20048,4 +20048,44 @@ struct ChamoisTests {
         #expect(pAot.readString(try pAot.evaluate("globalThis.__promLog()")) == pExpected)
         withExtendedLifetime(pLib) {}
     }
+
+    @Test("AllocLoopOpt handles continue to back-edge and fused literals without undeclared labels")
+    func allocLoopOptContinueBackEdgeAOT() throws {
+        let script = #"""
+            function run(n) {
+                let sum = 0;
+                let last = null;
+                for (let i = 0; i < n; i++) {
+                    if ((i & 1) === 0) {
+                        const skipped = { a: i, b: i + 1 };
+                        sum += skipped.a;
+                        continue;
+                    }
+                    const obj = { x: i, y: i * 2 };
+                    if (obj.x > 10) {
+                        sum += obj.y;
+                        continue;
+                    }
+                    last = obj;
+                    sum += obj.x;
+                }
+                return sum + "|" + (last ? last.x : -1);
+            }
+            run(64);
+        """#
+        let interpVm = JSVM()
+        let expected = interpVm.readString(try interpVm.evaluate(script))
+        #expect(expected == "3015|9")
+
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "alloc_loop_continue_ubsan", ubsan: true)
+        #expect(aotVm.readString(aotVal) == expected)
+        withExtendedLifetime(aotLib) {}
+
+        let stressVm = JSVM()
+        stressVm.heap.gcStress = true
+        let (stressVal, stressLib) = try stressVm.evaluateAOT(script, moduleName: "alloc_loop_continue_gcstress", ubsan: true)
+        #expect(stressVm.readString(stressVal) == expected)
+        withExtendedLifetime(stressLib) {}
+    }
 }
