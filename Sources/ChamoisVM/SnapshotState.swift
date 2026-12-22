@@ -632,6 +632,13 @@ extension JSVM {
                 fm.litBuf = cr.module.litBufPtr.map { UnsafePointer($0) }
             }
             funcMetaPtr[i] = fm
+            if let regPtr = funcAotRegFnsPtr, i < funcAotRegFnsCap, fm.aotFn == nil {
+                regPtr[i] = nil
+            }
+        }
+        if let regPtr = funcAotRegFnsPtr, funcCount > fCount {
+            let clearEnd = min(funcCount, funcAotRegFnsCap)
+            for i in fCount..<clearEnd { regPtr[i] = nil }
         }
         funcCount = fCount
         cachedFuncNameIds = cp.cachedFuncNameIds

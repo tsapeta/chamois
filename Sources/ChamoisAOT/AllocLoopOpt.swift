@@ -810,7 +810,7 @@ enum AllocLoopOpt {
                     out += "        _fsh_\(spc) = ics[\(f.icIdx)].entries[0].aux;\n"
                 }
             } else if case .closure(let spc, _, _, let localFnId, _, let upvals) = loop.fusedLiterals[ins.pc] {
-                out += "        const uint32_t _clGfn_\(spc) = (fp->fnId - \(curFnId)u) + \(localFnId)u;\n"
+                out += "        const uint32_t _clGfn_\(spc) = (_curFnId - \(curFnId)u) + \(localFnId)u;\n"
                 out += "        if (__builtin_expect(vm->funcs[_clGfn_\(spc)].numUpvalues != \(upvals.count)u, 0)) break;\n"
             }
         }
@@ -840,7 +840,7 @@ enum AllocLoopOpt {
         // 4b. Hoist function table base if loop contains inlined calls
         let hasCalls = loop.bodyInsts.contains { $0.op == UInt32(CH_OP_CALL.rawValue) }
         if hasCalls {
-            out += "        const uint32_t _fnBase = fp->fnId - \(curFnId)u;\n"
+            out += "        const uint32_t _fnBase = _curFnId - \(curFnId)u;\n"
             out += "        const ChFuncMeta * const _funcs = vm->funcs;\n"
         }
 
@@ -1696,12 +1696,15 @@ enum AllocLoopOpt {
             out += "                memcpy(_cage + _gbase_\(a) + sizeof(ChObjectCell) + (size_t)_gslot_\(a) * 4u, &_gsv, 4);\n"
             out += "                ch_check_write_barrier(vm, _gbase_\(a), _gsv);\n"
             out += "            } else {\n"
+            out += "                CH_ENSURE_FRAME();\n"
             for r in 0..<nregs { out += "                fregs[\(r)] = r\(r);\n" }
             out += "                vm->fp = fp;\n"
             out += "                int32_t _st = ch_slow_set_global(vm, \(a)u, _gv_\(a), &ics[\(g.repIC)]);\n"
             out += "                cage = vm->cageBase;\n"
+            out += "                _curClOff = fp->closure;\n"
+            out += "                CH_RELOAD_THIS();\n"
             for r in 0..<nregs { out += "                r\(r) = fregs[\(r)];\n" }
-            out += "                if (__builtin_expect(_st != CH_DISPATCH_OK, 0)) { if (_st == CH_DISPATCH_THROW) goto L_unwind_throw; return _st; }\n"
+            out += "                if (__builtin_expect(_st != CH_DISPATCH_OK, 0)) { if (_st == CH_DISPATCH_THROW) goto L_unwind_throw; CH_RET_ST(_st); }\n"
             out += "            }\n"
             out += "        }\n"
         }
@@ -1733,12 +1736,15 @@ enum AllocLoopOpt {
             out += "                memcpy(_cage + _gbase_\(a) + sizeof(ChObjectCell) + (size_t)_gslot_\(a) * 4u, &_gsv, 4);\n"
             out += "                ch_check_write_barrier(vm, _gbase_\(a), _gsv);\n"
             out += "            } else {\n"
+            out += "                CH_ENSURE_FRAME();\n"
             for r in 0..<nregs { out += "                fregs[\(r)] = r\(r);\n" }
             out += "                vm->fp = fp;\n"
             out += "                int32_t _st = ch_slow_set_global(vm, \(a)u, _snap_gv_\(a), &ics[\(g.repIC)]);\n"
             out += "                cage = vm->cageBase;\n"
+            out += "                _curClOff = fp->closure;\n"
+            out += "                CH_RELOAD_THIS();\n"
             for r in 0..<nregs { out += "                r\(r) = fregs[\(r)];\n" }
-            out += "                if (__builtin_expect(_st != CH_DISPATCH_OK, 0)) { if (_st == CH_DISPATCH_THROW) goto L_unwind_throw; return _st; }\n"
+            out += "                if (__builtin_expect(_st != CH_DISPATCH_OK, 0)) { if (_st == CH_DISPATCH_THROW) goto L_unwind_throw; CH_RET_ST(_st); }\n"
             out += "            }\n"
             out += "        }\n"
         }

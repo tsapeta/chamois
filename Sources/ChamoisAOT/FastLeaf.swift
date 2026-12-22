@@ -535,20 +535,19 @@ enum FastLeaf {
         let paramChecks = (0..<spec.numParams).map { "ch_is_number(r\($0))" }.joined(separator: " && ")
         out += "    /* Direct native C fast-leaf entry guard (100% sound via global closure PIC check) */\n"
         out += "    if (__builtin_expect(!vm->hasFuelLimit && \(paramChecks), 1)) {\n"
-        out += "        uint64_t _selfCl = CH_PTAG_CLOSURE | (uint64_t)fp->closure;\n"
+        out += "        uint64_t _selfCl = CH_PTAG_CLOSURE | (uint64_t)_curClOff;\n"
         out += "        uint64_t _gv = CH_ETAG_UNDEFINED;\n"
         let firstIC = spec.selfGlobalICs[0]
         out += "        if (__builtin_expect(ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(firstIC)], &_gv) && _gv == _selfCl, 1)) {\n"
         if let maxIn = spec.boundedInt64MaxInput {
             out += "            double _p0 = ch_u64_to_f64(r0);\n"
             out += "            if (__builtin_expect(r0 != UINT64_C(0x8000000000000000) && _p0 >= -32768.0 && _p0 <= (double)\(maxIn) && (double)(int32_t)_p0 == _p0, 1)) {\n"
-            out += "                *outRet = ch_f64_to_u64((double)\(prefix)_intleaf_\(spec.fnId)((int64_t)(int32_t)_p0));\n"
-            out += "                return CH_DISPATCH_OK;\n"
+            out += "                CH_RET_OK(ch_f64_to_u64((double)\(prefix)_intleaf_\(spec.fnId)((int64_t)(int32_t)_p0)));\n"
             out += "            }\n"
         }
         let argList = (0..<spec.numParams).map { "ch_u64_to_f64(r\($0))" }.joined(separator: ", ")
         out += "            double _res = \(prefix)_numleaf_\(spec.fnId)(\(cArg)\(argList), 250);\n"
-        out += "            if (__builtin_expect(!isnan(_res), 1)) { *outRet = ch_f64_to_u64(_res); return CH_DISPATCH_OK; }\n"
+        out += "            if (__builtin_expect(!isnan(_res), 1)) { CH_RET_OK(ch_f64_to_u64(_res)); }\n"
         out += "        }\n"
         out += "    }\n\n"
     }

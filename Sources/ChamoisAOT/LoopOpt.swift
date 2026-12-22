@@ -1641,7 +1641,7 @@ enum LoopOpt {
             }
             out += "                uint32_t _clOff = ch_as_ptr(_calleeV);\n"
             out += "                ChCellHeader _clHdr; memcpy(&_clHdr, cage + _clOff, sizeof(_clHdr));\n"
-            out += "                uint32_t _localId = _clHdr.extra - (fp->fnId - \(curFnId)u);\n"
+            out += "                uint32_t _localId = _clHdr.extra - (_curFnId - \(curFnId)u);\n"
             out += "                const ChFuncMeta *_cfm = &vm->funcs[_clHdr.extra];\n"
             let cmp = header.last!
             let cmpOp: String = switch cmp.op {
@@ -1804,7 +1804,7 @@ enum LoopOpt {
             out += "                ChArrayCell _ac; memcpy(&_ac, cage + _arrOff, sizeof(_ac));\n"
             out += "                uint32_t _clOff = ch_as_ptr(_fnV);\n"
             out += "                ChCellHeader _clHdr; memcpy(&_clHdr, cage + _clOff, sizeof(_clHdr));\n"
-            out += "                uint32_t _localId = _clHdr.extra - (fp->fnId - \(curFnId)u);\n"
+            out += "                uint32_t _localId = _clHdr.extra - (_curFnId - \(curFnId)u);\n"
             out += "                const ChFuncMeta *_cfm = &vm->funcs[_clHdr.extra];\n"
             out += "                if (_ac.storage != 0) {\n"
             out += "                    const uint32_t *_svs = (const uint32_t *)(cage + _ac.storage + sizeof(ChSmallValueArrayCell));\n"
@@ -2077,7 +2077,7 @@ enum LoopOpt {
             }
             out += "                uint32_t _clOff = ch_as_ptr(_calleeV);\n"
             out += "                ChCellHeader _clHdr; memcpy(&_clHdr, cage + _clOff, sizeof(_clHdr));\n"
-            out += "                uint32_t _baseFn = fp->fnId - \(curFnId)u;\n"
+            out += "                uint32_t _baseFn = _curFnId - \(curFnId)u;\n"
             let cmp = header.last!
             let cmpOp: String = switch cmp.op {
             case UInt32(CH_OP_LT.rawValue): "<"

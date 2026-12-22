@@ -839,10 +839,10 @@ enum ObjLoopOpt {
         case .reg(let r):
             out += "\(indent)uint64_t \(varName) = r\(r);\n"
         case .upval(let u):
-            out += "\(indent)uint32_t _sv_\(varName); memcpy(&_sv_\(varName), cage + fp->closure + sizeof(ChClosureCell) + (size_t)\(u)u * 4u, 4);\n"
+            out += "\(indent)uint32_t _sv_\(varName); memcpy(&_sv_\(varName), cage + _curClOff + sizeof(ChClosureCell) + (size_t)\(u)u * 4u, 4);\n"
             out += "\(indent)uint64_t \(varName) = ch_aot_unpack_sv(cage, _sv_\(varName));\n"
         case .upvalCell(let u):
-            out += "\(indent)uint32_t _csv_\(varName); memcpy(&_csv_\(varName), cage + fp->closure + sizeof(ChClosureCell) + (size_t)\(u)u * 4u, 4);\n"
+            out += "\(indent)uint32_t _csv_\(varName); memcpy(&_csv_\(varName), cage + _curClOff + sizeof(ChClosureCell) + (size_t)\(u)u * 4u, 4);\n"
             out += "\(indent)if (__builtin_expect((_csv_\(varName) & CH_STAG_MASK) != CH_STAG_CELL, 0)) goto \(failLabel);\n"
             out += "\(indent)uint32_t _coff_\(varName) = _csv_\(varName) & ~7u;\n"
             out += "\(indent)if (__builtin_expect(_coff_\(varName) == 0, 0)) goto \(failLabel);\n"
@@ -934,7 +934,7 @@ enum ObjLoopOpt {
                 out += "        if (__builtin_expect(!ch_aot_get_global(vm, cage, _olEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(mc.globalIC)], &_mgVal_\(mc.globalIC)), 0)) goto \(genLabel);\n"
             }
             out += "        uint64_t _mf_\(mIdx) = CH_ETAG_UNDEFINED; uint32_t _macc_\(mIdx) = 0;\n"
-            out += "        if (__builtin_expect(ch_aot_get_method_mega(vm, fp, cage, _olEpoch, _mgVal_\(mc.globalIC), \(mc.methodAtom)u, &ics[\(mc.methodIC)], &_mf_\(mIdx), &_macc_\(mIdx)) != 1 || !ch_is_native_fast_kind(cage, _mf_\(mIdx), \(mc.kind)), 0)) goto \(genLabel);\n"
+            out += "        if (__builtin_expect(ch_aot_get_method_mega(vm, fm, cage, _olEpoch, _mgVal_\(mc.globalIC), \(mc.methodAtom)u, &ics[\(mc.methodIC)], &_mf_\(mIdx), &_macc_\(mIdx)) != 1 || !ch_is_native_fast_kind(cage, _mf_\(mIdx), \(mc.kind)), 0)) goto \(genLabel);\n"
         }
 
         // 4. Validate monomorphic CH_PIC_OWN_INLINE shapes & slots for every object group.

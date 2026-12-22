@@ -1184,7 +1184,7 @@ typedef struct {
 /* Returned only by chamois_jsi_call_fast: the call was not started; take the Swift call path. */
 #define CH_DISPATCH_FALLBACK    (-1)
 
-#define CH_AOT_ABI_VERSION      1u
+#define CH_AOT_ABI_VERSION      2u
 #define CH_AOT_MAX_DEPTH        256u
 #define CH_MAX_TRY_DEPTH        32u
 
@@ -1244,7 +1244,32 @@ typedef struct {
 typedef struct ChVmState ChVmState;
 typedef struct ChCallFrame ChCallFrame;
 typedef struct ChAotHelpers ChAotHelpers;
+#if defined(__clang__)
+#define CH_NOINLINE_CALL [[clang::noinline]]
+#else
+#define CH_NOINLINE_CALL
+#endif
+
 typedef int32_t (*ChAotFn)(ChVmState *vm, ChCallFrame *fp, uint64_t *outRet);
+typedef struct {
+    int32_t status;
+    uint32_t pad_;
+    uint64_t val;
+} ChAotRegRet;
+/* Direct register-passing AOT function ABI (8 register args on ARM64, 2-register return).
+ * clAndFn = ((uint64_t)calleeFnId << 32) | (uint64_t)closureOff | preframedBit:
+ *   bit 0 == 0: lazy register entry (fp = vm->fp + 1, materialized on first safepoint).
+ *   bit 0 == 1: pre-framed entry from the _fn_<id> wrapper (fp = vm->fp already pushed). */
+typedef ChAotRegRet (*ChAotRegFn)(
+    ChVmState * __restrict vm,
+    uint64_t * __restrict fregs,
+    uint64_t clAndFn,
+    uint64_t thisVal,
+    uint64_t a0,
+    uint64_t a1,
+    uint64_t a2,
+    uint64_t a3
+);
 typedef uint64_t (*ChFastGetterFn)(void *swiftObj);
 typedef void (*ChFastSetterFn)(void *swiftObj, uint64_t rawVal);
 
@@ -1880,6 +1905,8 @@ struct ChVmState {
     uint32_t setIterProtoNextSlot;
     uint64_t defaultMapEntriesFn;
     uint64_t defaultSetValuesFn;
+    /* Lazily allocated parallel table of direct register-passing AOT entrypoints (NULL until AOT attaches). */
+    ChAotRegFn *funcAotRegFns;
 };
 /* Sets or clears bits of ChVmState.debugFlags. A debugger can request a pause from a thread that
  * does not run the VM (CH_DEBUG_FLAG_DEBUGGER), so each write is one atomic operation and no
@@ -2058,6 +2085,7 @@ typedef struct {
     uint32_t numFunctions;
     uint64_t moduleHash;
     const ChAotFn *functions;
+    const ChAotRegFn *regFunctions;
 } ChAotModule;
 
 /* Process-wide registry for statically linked AOT modules (zero-dlopen iOS / embedded AOT).
@@ -2177,7 +2205,7 @@ struct ChAotHelpers {
         const ChVmState *vm, const uint8_t *cage, uint32_t epoch,
         uint64_t objVal, const ChPic4 *ic, uint64_t *outVal, uint32_t *outAccFnId);
     int (CH_PRESERVE_MOST *megaObjMiss)(
-        const ChVmState *vm, const ChCallFrame *fp, uint64_t objVal,
+        const ChVmState *vm, const ChFuncMeta *fm, uint64_t objVal,
         uint32_t atomId, ChPic4 *ic, uint64_t *outVal);
     int (CH_PRESERVE_MOST *setPropCold)(
         ChVmState *vm, uint32_t epoch, uint64_t objVal, uint64_t val,
@@ -2228,14 +2256,14 @@ struct ChAotHelpers {
     int (CH_PRESERVE_MOST *setGlobalOl)(
         ChVmState *vm, uint32_t epoch, uint64_t val, const ChPic4 *ic);
     int (CH_PRESERVE_MOST *getPropMegaOl)(
-        const ChVmState *vm, const ChCallFrame *fp, const uint8_t *cage,
+        const ChVmState *vm, const ChFuncMeta *fm, const uint8_t *cage,
         uint32_t epoch, uint64_t objVal, uint32_t atomId, ChPic4 *ic,
         uint64_t *outVal, uint32_t *outAccFnId);
     int (CH_PRESERVE_MOST *setPropOl)(
         ChVmState *vm, uint32_t epoch, uint64_t objVal, uint64_t val,
         const ChPic4 *ic, uint32_t *outAccFnId);
     int (CH_PRESERVE_MOST *getMethodMegaOl)(
-        const ChVmState *vm, const ChCallFrame *fp, const uint8_t *cage,
+        const ChVmState *vm, const ChFuncMeta *fm, const uint8_t *cage,
         uint32_t epoch, uint64_t objVal, uint32_t atomId, ChPic4 *ic,
         uint64_t *outVal, uint32_t *outAccFnId);
     int (CH_PRESERVE_MOST *getElemOl)(
@@ -2243,6 +2271,19 @@ struct ChAotHelpers {
         uint64_t keyVal, uint64_t *outVal);
     int (CH_PRESERVE_MOST *setElemOl)(
         ChVmState *vm, uint64_t objVal, uint64_t keyVal, uint64_t val);
+    int (CH_PRESERVE_MOST *arrayIndexOf)(
+        ChVmState *vm, uint64_t thisVal, uint64_t search, uint64_t *outVal);
+    int (CH_PRESERVE_MOST *arrayIncludes)(
+        ChVmState *vm, uint64_t thisVal, uint64_t search, uint64_t *outVal);
+    int (CH_PRESERVE_MOST *regExpTest)(
+        ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t *outVal);
+    int (CH_PRESERVE_MOST *regExpExec)(
+        ChVmState *vm, uint64_t thisVal, uint64_t arg0, int discardResult, uint64_t *outVal);
+    int (CH_PRESERVE_MOST *strReplace)(
+        ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t arg1, uint64_t *outVal);
+    void (CH_PRESERVE_MOST *initRegFrame)(
+        ChVmState *vm, ChCallFrame *fp, uint64_t *fregs, uint32_t nregs,
+        uint32_t fnId, uint32_t clOff, uint64_t thisVal);
 };
 #endif
 
@@ -6664,14 +6705,13 @@ static inline uint64_t ch_aot_mod_num(uint64_t lb, uint64_t rb) {
 #if !defined(CH_AOT_MODULE)
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_mega_obj_miss(
     const ChVmState *vm,
-    const ChCallFrame *fp,
+    const ChFuncMeta *fm,
     uint64_t objVal,
     uint32_t atomId,
     ChPic4 *ic,
     uint64_t *outVal
 ) {
     if (vm->megaGetCache == NULL) return 0;
-    const ChFuncMeta *fm = &vm->funcs[fp->fnId];
     const uint32_t globalAtom = atomId < fm->atomMapCount ? fm->atomMap[atomId] : atomId;
     if (globalAtom == 0u) return 0;
     const int hit = ch_mega_get_fast(vm, vm->cageBase, objVal, globalAtom, outVal, ic);
@@ -6687,19 +6727,19 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_mega_obj_miss(
 #else
 static inline int ch_aot_mega_obj_miss(
     const ChVmState *vm,
-    const ChCallFrame *fp,
+    const ChFuncMeta *fm,
     uint64_t objVal,
     uint32_t atomId,
     ChPic4 *ic,
     uint64_t *outVal
 ) {
-    return vm->aotHelpers->megaObjMiss(vm, fp, objVal, atomId, ic, outVal);
+    return vm->aotHelpers->megaObjMiss(vm, fm, objVal, atomId, ic, outVal);
 }
 #endif
 
 CH_AOT_INLINE int ch_aot_get_prop_mega(
     const ChVmState *vm,
-    const ChCallFrame *fp,
+    const ChFuncMeta *fm,
     const uint8_t *cage,
     uint32_t epoch,
     uint64_t objVal,
@@ -6727,7 +6767,7 @@ CH_AOT_INLINE int ch_aot_get_prop_mega(
                                 goto read_slot;
                             }
                         }
-                        return ch_aot_mega_obj_miss(vm, fp, objVal, atomId, ic, outVal);
+                        return ch_aot_mega_obj_miss(vm, fm, objVal, atomId, ic, outVal);
                     }
                     const ChPicEntry *end = &ic->entries[4];
                     ++e;
@@ -6737,7 +6777,7 @@ CH_AOT_INLINE int ch_aot_get_prop_mega(
                         if ((e->kindEpoch & 0xffu) == CH_PIC_EMPTY) return 0;
                         ++e;
                     }
-                    return ch_aot_mega_obj_miss(vm, fp, objVal, atomId, ic, outVal);
+                    return ch_aot_mega_obj_miss(vm, fm, objVal, atomId, ic, outVal);
                 }
             found:;
                 uint32_t ke;
@@ -6773,20 +6813,20 @@ CH_AOT_INLINE int ch_aot_get_prop_mega(
             }
             const int coldHit = ch_aot_get_prop_cold(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
             if (coldHit != 0) return coldHit;
-            return ch_aot_mega_obj_miss(vm, fp, objVal, atomId, ic, outVal);
+            return ch_aot_mega_obj_miss(vm, fm, objVal, atomId, ic, outVal);
         }
     }
     {
         const int coldHit = ch_aot_get_prop_cold(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
         if (coldHit != 0) return coldHit;
-        return ch_aot_mega_obj_miss(vm, fp, objVal, atomId, ic, outVal);
+        return ch_aot_mega_obj_miss(vm, fm, objVal, atomId, ic, outVal);
     }
 }
 
 /* Specialized GET_PROP for `.prototype` reads (inlines CH_PIC_CLOSURE_PROTOTYPE for constructors). */
 CH_AOT_INLINE int ch_aot_get_prop_prototype(
     const ChVmState *vm,
-    const ChCallFrame *fp,
+    const ChFuncMeta *fm,
     const uint8_t *cage,
     uint32_t epoch,
     uint64_t objVal,
@@ -6808,13 +6848,13 @@ CH_AOT_INLINE int ch_aot_get_prop_prototype(
             }
         }
     }
-    return ch_aot_get_prop_mega(vm, fp, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
+    return ch_aot_get_prop_mega(vm, fm, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
 }
 
 /* Specialized GET_PROP when receiver may be a constructor/function closure (e.g. `Strength.REQUIRED`). */
 CH_AOT_INLINE int ch_aot_get_prop_fn_mega(
     const ChVmState *vm,
-    const ChCallFrame *fp,
+    const ChFuncMeta *fm,
     const uint8_t *cage,
     uint32_t epoch,
     uint64_t objVal,
@@ -6828,7 +6868,7 @@ CH_AOT_INLINE int ch_aot_get_prop_fn_mega(
             return 1;
         }
     }
-    return ch_aot_get_prop_mega(vm, fp, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
+    return ch_aot_get_prop_mega(vm, fm, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
 }
 
 #if !defined(CH_AOT_MODULE)
@@ -7277,7 +7317,7 @@ CH_AOT_INLINE int ch_aot_get_closure_proto_method(
 
 CH_AOT_INLINE int ch_aot_get_method_mega(
     const ChVmState *vm,
-    const ChCallFrame *fp,
+    const ChFuncMeta *fm,
     const uint8_t *cage,
     uint32_t epoch,
     uint64_t objVal,
@@ -7314,7 +7354,7 @@ CH_AOT_INLINE int ch_aot_get_method_mega(
                                 }
                             }
                         }
-                        return ch_aot_mega_obj_miss(vm, fp, objVal, atomId, ic, outVal);
+                        return ch_aot_mega_obj_miss(vm, fm, objVal, atomId, ic, outVal);
                     }
                     const ChPicEntry *end = &ic->entries[4];
                     ++e;
@@ -7324,7 +7364,7 @@ CH_AOT_INLINE int ch_aot_get_method_mega(
                         if ((e->kindEpoch & 0xffu) == CH_PIC_EMPTY) return 0;
                         ++e;
                     }
-                    return ch_aot_mega_obj_miss(vm, fp, objVal, atomId, ic, outVal);
+                    return ch_aot_mega_obj_miss(vm, fm, objVal, atomId, ic, outVal);
                 }
             found:;
                 /* No initializers here: `goto unpack_mm` above jumps past these declarations, and
@@ -7392,7 +7432,7 @@ CH_AOT_INLINE int ch_aot_get_method_mega(
 /* Specialized CALL_METHOD lookup when receiver may be a constructor/function closure (e.g. `Strength.stronger`). */
 CH_AOT_INLINE int ch_aot_get_method_fn_mega(
     const ChVmState *vm,
-    const ChCallFrame *fp,
+    const ChFuncMeta *fm,
     const uint8_t *cage,
     uint32_t epoch,
     uint64_t objVal,
@@ -7406,13 +7446,13 @@ CH_AOT_INLINE int ch_aot_get_method_fn_mega(
             return 1;
         }
     }
-    return ch_aot_get_method_mega(vm, fp, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
+    return ch_aot_get_method_mega(vm, fm, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
 }
 
 /* Specialized CALL_METHOD lookup for common Array.prototype methods (`push`, `pop`, `slice`, etc.). */
 CH_AOT_INLINE int ch_aot_get_method_arr_mega(
     const ChVmState *vm,
-    const ChCallFrame *fp,
+    const ChFuncMeta *fm,
     const uint8_t *cage,
     uint32_t epoch,
     uint64_t objVal,
@@ -7464,7 +7504,7 @@ CH_AOT_INLINE int ch_aot_get_method_arr_mega(
             }
         }
     }
-    return ch_aot_get_method_mega(vm, fp, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
+    return ch_aot_get_method_mega(vm, fm, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
 }
 
 /* Inline fast path for 0-arg `Array.prototype.pop()` on non-empty dense arrays.
@@ -8020,11 +8060,11 @@ static inline int ch_aot_set_global_ol(
 }
 
 static inline int ch_aot_get_prop_mega_ol(
-    const ChVmState *vm, const ChCallFrame *fp, const uint8_t *cage,
+    const ChVmState *vm, const ChFuncMeta *fm, const uint8_t *cage,
     uint32_t epoch, uint64_t objVal, uint32_t atomId, ChPic4 *ic,
     uint64_t *outVal, uint32_t *outAccFnId
 ) {
-    return vm->aotHelpers->getPropMegaOl(vm, fp, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
+    return vm->aotHelpers->getPropMegaOl(vm, fm, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
 }
 
 static inline int ch_aot_set_prop_ol(
@@ -8035,11 +8075,11 @@ static inline int ch_aot_set_prop_ol(
 }
 
 static inline int ch_aot_get_method_mega_ol(
-    const ChVmState *vm, const ChCallFrame *fp, const uint8_t *cage,
+    const ChVmState *vm, const ChFuncMeta *fm, const uint8_t *cage,
     uint32_t epoch, uint64_t objVal, uint32_t atomId, ChPic4 *ic,
     uint64_t *outVal, uint32_t *outAccFnId
 ) {
-    return vm->aotHelpers->getMethodMegaOl(vm, fp, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
+    return vm->aotHelpers->getMethodMegaOl(vm, fm, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
 }
 
 static inline int ch_aot_get_elem_ol(
@@ -8053,6 +8093,13 @@ static inline int ch_aot_set_elem_ol(
     ChVmState *vm, uint64_t objVal, uint64_t keyVal, uint64_t val
 ) {
     return vm->aotHelpers->setElemOl(vm, objVal, keyVal, val);
+}
+
+static inline void ch_aot_init_reg_frame(
+    ChVmState *vm, ChCallFrame *fp, uint64_t *fregs, uint32_t nregs,
+    uint32_t fnId, uint32_t clOff, uint64_t thisVal
+) {
+    vm->aotHelpers->initRegFrame(vm, fp, fregs, nregs, fnId, clOff, thisVal);
 }
 #endif
 
@@ -8402,6 +8449,47 @@ static inline int ch_aot_coll_add_fast(
     return vm->aotHelpers->collAddFast(vm, cage, callee, thisVal, keyArg, outRet);
 }
 #endif /* !defined(CH_AOT_MODULE) */
+
+#if !defined(__swift__)
+#if !defined(CH_AOT_MODULE)
+extern CH_PRESERVE_MOST int ch_aot_array_index_of_fast(
+    ChVmState *vm, uint64_t thisVal, uint64_t search, uint64_t *outVal);
+extern CH_PRESERVE_MOST int ch_aot_array_includes_fast(
+    ChVmState *vm, uint64_t thisVal, uint64_t search, uint64_t *outVal);
+extern CH_PRESERVE_MOST int ch_aot_regexp_test_fast(
+    ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t *outVal);
+extern CH_PRESERVE_MOST int ch_aot_regexp_exec_fast(
+    ChVmState *vm, uint64_t thisVal, uint64_t arg0, int discardResult, uint64_t *outVal);
+extern CH_PRESERVE_MOST int ch_aot_str_replace_fast(
+    ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t arg1, uint64_t *outVal);
+#else
+static inline int ch_aot_array_index_of_fast(
+    ChVmState *vm, uint64_t thisVal, uint64_t search, uint64_t *outVal
+) {
+    return vm->aotHelpers->arrayIndexOf(vm, thisVal, search, outVal);
+}
+static inline int ch_aot_array_includes_fast(
+    ChVmState *vm, uint64_t thisVal, uint64_t search, uint64_t *outVal
+) {
+    return vm->aotHelpers->arrayIncludes(vm, thisVal, search, outVal);
+}
+static inline int ch_aot_regexp_test_fast(
+    ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t *outVal
+) {
+    return vm->aotHelpers->regExpTest(vm, thisVal, arg0, outVal);
+}
+static inline int ch_aot_regexp_exec_fast(
+    ChVmState *vm, uint64_t thisVal, uint64_t arg0, int discardResult, uint64_t *outVal
+) {
+    return vm->aotHelpers->regExpExec(vm, thisVal, arg0, discardResult, outVal);
+}
+static inline int ch_aot_str_replace_fast(
+    ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t arg1, uint64_t *outVal
+) {
+    return vm->aotHelpers->strReplace(vm, thisVal, arg0, arg1, outVal);
+}
+#endif /* !defined(CH_AOT_MODULE) */
+#endif /* !defined(__swift__) */
 static inline int ch_obj_rest_fast(ChVmState *vm, uint64_t srcVal, uint64_t exclVal, uint64_t *outVal) {
     if (__builtin_expect(vm->gcStress != 0 || vm->objRestCache == NULL || vm->objectProto == 0, 0)) return 0;
     if (__builtin_expect(!ch_is_object(srcVal) || !ch_is_object(exclVal), 0)) return 0;

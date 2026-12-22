@@ -71,6 +71,23 @@ static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_call_generic_impl(
             vm->fp = fp;
             return vm->ops.stackOverflow(vm);
         }
+        ChAotRegFn rfn = vm->funcAotRegFns != NULL ? vm->funcAotRegFns[calleeFnId] : NULL;
+        if (rfn != NULL && argc <= 4u && __builtin_expect(vm->aotDepth < CH_AOT_MAX_DEPTH, 1)) {
+            vm->fp = fp;
+            uint64_t a0 = argc > 0u ? args[0] : CH_ETAG_UNDEFINED;
+            uint64_t a1 = argc > 1u ? args[1] : CH_ETAG_UNDEFINED;
+            uint64_t a2 = argc > 2u ? args[2] : CH_ETAG_UNDEFINED;
+            uint64_t a3 = argc > 3u ? args[3] : CH_ETAG_UNDEFINED;
+            ChAotRegRet rr = rfn(
+                vm,
+                newRegs,
+                ((uint64_t)calleeFnId << 32) | (uint64_t)clOff,
+                thisVal,
+                a0, a1, a2, a3
+            );
+            *outRet = rr.val;
+            return rr.status;
+        }
         uint32_t copyN = argc < cfm->numRegs ? argc : cfm->numRegs;
         for (uint32_t i = 0; i < copyN; i++) {
             newRegs[i] = args[i];
@@ -315,7 +332,7 @@ static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_set_global_ol_impl(
 
 static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_get_prop_mega_ol_impl(
     const ChVmState *vm,
-    const ChCallFrame *fp,
+    const ChFuncMeta *fm,
     const uint8_t *cage,
     uint32_t epoch,
     uint64_t objVal,
@@ -324,7 +341,7 @@ static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_get_prop_mega_ol_impl(
     uint64_t *outVal,
     uint32_t *outAccFnId
 ) {
-    return ch_aot_get_prop_mega(vm, fp, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
+    return ch_aot_get_prop_mega(vm, fm, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
 }
 
 static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_set_prop_ol_impl(
@@ -340,7 +357,7 @@ static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_set_prop_ol_impl(
 
 static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_get_method_mega_ol_impl(
     const ChVmState *vm,
-    const ChCallFrame *fp,
+    const ChFuncMeta *fm,
     const uint8_t *cage,
     uint32_t epoch,
     uint64_t objVal,
@@ -349,7 +366,31 @@ static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_get_method_mega_ol_impl(
     uint64_t *outVal,
     uint32_t *outAccFnId
 ) {
-    return ch_aot_get_method_mega(vm, fp, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
+    return ch_aot_get_method_mega(vm, fm, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
+}
+
+static CH_NOINLINE CH_COLD CH_PRESERVE_MOST void ch_aot_init_reg_frame_impl(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    uint64_t *fregs,
+    uint32_t nregs,
+    uint32_t fnId,
+    uint32_t clOff,
+    uint64_t thisVal
+) {
+    if (nregs > 0u) {
+        ch_fill_undefined_regs(fregs, nregs);
+    }
+    fp->regs = fregs;
+    fp->argPtr = NULL;
+    fp->fnId = fnId;
+    fp->closure = clOff;
+    fp->thisVal = thisVal;
+    fp->newTarget = CH_ETAG_UNDEFINED;
+    fp->argc = 0;
+    fp->tryDepth = 0;
+    fp->savedIp = NULL;
+    vm->aotDepth++;
 }
 
 static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_get_elem_ol_impl(
@@ -399,6 +440,12 @@ static const ChAotHelpers g_chamois_aot_helpers = {
     .getMethodMegaOl     = ch_aot_get_method_mega_ol_impl,
     .getElemOl           = ch_aot_get_elem_ol_impl,
     .setElemOl           = ch_aot_set_elem_ol_impl,
+    .arrayIndexOf        = ch_aot_array_index_of_fast,
+    .arrayIncludes       = ch_aot_array_includes_fast,
+    .regExpTest          = ch_aot_regexp_test_fast,
+    .regExpExec          = ch_aot_regexp_exec_fast,
+    .strReplace          = ch_aot_str_replace_fast,
+    .initRegFrame        = ch_aot_init_reg_frame_impl,
 };
 
 const ChAotHelpers *chamois_aot_helpers_table(void) {

@@ -434,7 +434,7 @@ static int32_t jit_h_switch_str(
 
 static int32_t jit_h_get_prop(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint32_t atomId, ChPic4 *ic, uint64_t *outVal) {
     uint32_t accFn = 0;
-    int hit = ch_aot_get_prop_mega(vm, fp, vm->cageBase, vm->picEpoch, obj, atomId, ic, outVal, &accFn);
+    int hit = ch_aot_get_prop_mega(vm, &vm->funcs[fp->fnId], vm->cageBase, vm->picEpoch, obj, atomId, ic, outVal, &accFn);
     if (__builtin_expect(hit == 1, 1)) return CH_DISPATCH_OK;
     return vm->aotHelpers->getPropSlow(vm, fp, hit, obj, atomId, ic, accFn, outVal);
 }
@@ -552,7 +552,7 @@ static int32_t jit_h_call_method(
 ) {
     uint64_t callee = CH_ETAG_UNDEFINED;
     uint32_t accFn = 0;
-    int hit = ch_aot_get_method_mega(vm, fp, vm->cageBase, vm->picEpoch, thisVal, atomId, ic, &callee, &accFn);
+    int hit = ch_aot_get_method_mega(vm, &vm->funcs[fp->fnId], vm->cageBase, vm->picEpoch, thisVal, atomId, ic, &callee, &accFn);
     if (__builtin_expect(hit != 1, 0)) {
         /* The slow lookup can run a getter or a proxy trap, and thus a GC that moves the receiver. */
         // @ref LLP 0002#jit-helper-arguments -- a helper argument is a copy that the GC does not update

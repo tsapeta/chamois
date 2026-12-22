@@ -658,6 +658,10 @@ public final class JSVM: GCRootVisitor {
     private var funcOriginsMmapBytes: Int = 0
     var funcOriginsPtr: UnsafeMutablePointer<ChFuncOrigin>
     private var retiredFuncOriginsPtrs: [(ptr: UnsafeMutablePointer<ChFuncOrigin>, mmapBytes: Int)] = []
+    private var funcAotRegFnsMmapBytes: Int = 0
+    var funcAotRegFnsPtr: UnsafeMutablePointer<ChAotRegFn?>?
+    var funcAotRegFnsCap: Int = 0
+    private var retiredFuncAotRegFnsPtrs: [(ptr: UnsafeMutablePointer<ChAotRegFn?>, mmapBytes: Int)] = []
     @inline(__always)
     var funcCount: Int {
         get { Int(statePtr.pointee.numFuncs) }
@@ -2100,6 +2104,21 @@ public final class JSVM: GCRootVisitor {
                 old.ptr.deallocate()
             }
         }
+        if let regPtr = funcAotRegFnsPtr {
+            if funcAotRegFnsMmapBytes > 0 {
+                ch_vm_free(regPtr, funcAotRegFnsMmapBytes)
+            } else {
+                regPtr.deallocate()
+            }
+        }
+        for old in retiredFuncAotRegFnsPtrs {
+            if old.mmapBytes > 0 {
+                ch_vm_free(old.ptr, old.mmapBytes)
+            } else {
+                old.ptr.deallocate()
+            }
+        }
+        retiredFuncAotRegFnsPtrs.removeAll()
         retiredFuncMetaPtrs.removeAll()
         if let slotsPtr = mappedFuncSlotsPtr {
             if mappedFuncSlotsMmapBytes > 0 {
@@ -3047,6 +3066,9 @@ public final class JSVM: GCRootVisitor {
             statePtr.pointee.funcs = funcMetaPtr
             statePtr.pointee.funcOrigins = funcOriginsPtr
             statePtr.pointee.funcCap = UInt32(newCap)
+            if funcAotRegFnsPtr != nil {
+                ensureFuncAotRegFnsCapacity(newCap)
+            }
             if let topFp = statePtr.pointee.fp, topFp > frameStack {
                 var cur = frameStack.advanced(by: 1)
                 while cur <= topFp {
@@ -3058,6 +3080,40 @@ public final class JSVM: GCRootVisitor {
             }
         }
         syncProfilerCapacityIfNeeded()
+    }
+
+    func ensureFuncAotRegFnsCapacity(_ needed: Int) {
+        let target = max(needed, funcMetaCap)
+        guard target > funcAotRegFnsCap else { return }
+        let stride = MemoryLayout<ChAotRegFn?>.stride
+        let pageSize = 16_384
+        let rawBytes = ((target * stride) + pageSize - 1) & ~(pageSize - 1)
+        let newBuf: UnsafeMutablePointer<ChAotRegFn?>
+        let newCap: Int
+        let newMmapBytes: Int
+        if let rawPtr = ch_vm_alloc(rawBytes) {
+            newCap = rawBytes / stride
+            newMmapBytes = rawBytes
+            newBuf = rawPtr.assumingMemoryBound(to: ChAotRegFn?.self)
+            if let oldPtr = funcAotRegFnsPtr, funcAotRegFnsCap > 0 {
+                memcpy(newBuf, oldPtr, min(funcCount, funcAotRegFnsCap) * stride)
+            }
+        } else {
+            newCap = max(funcAotRegFnsCap * 2, target)
+            newMmapBytes = 0
+            newBuf = UnsafeMutablePointer<ChAotRegFn?>.allocate(capacity: newCap)
+            newBuf.initialize(repeating: nil, count: newCap)
+            if let oldPtr = funcAotRegFnsPtr, funcAotRegFnsCap > 0 {
+                newBuf.update(from: oldPtr, count: min(funcCount, funcAotRegFnsCap))
+            }
+        }
+        if let oldPtr = funcAotRegFnsPtr {
+            retiredFuncAotRegFnsPtrs.append((ptr: oldPtr, mmapBytes: funcAotRegFnsMmapBytes))
+        }
+        funcAotRegFnsPtr = newBuf
+        funcAotRegFnsCap = newCap
+        funcAotRegFnsMmapBytes = newMmapBytes
+        statePtr.pointee.funcAotRegFns = newBuf
     }
 
     func ensureMappedSlotsCapacity(_ needed: Int) {
@@ -3853,6 +3909,10 @@ public final class JSVM: GCRootVisitor {
                 throw VMError.aotMismatch("Function count mismatch")
             }
             guard let fnTable = aotMod.pointee.functions else { return }
+            let regFnTable = aotMod.pointee.regFunctions
+            if regFnTable != nil {
+                ensureFuncAotRegFnsCapacity(funcMetaCap)
+            }
             // AOT code and speculative fast leaves read atoms, ICs, and strPool entries directly,
             // so materialize the module's atoms, ICs, and strings once upon AOT attachment.
             for a in 0..<loaded.atomCount {
@@ -3873,6 +3933,12 @@ public final class JSVM: GCRootVisitor {
                     funcMetaPtr[idx].ics = try loaded.allocICs(nIcs)
                 }
                 funcMetaPtr[idx].aotFn = fnTable[i]
+                if let rTable = regFnTable {
+                    if idx >= funcAotRegFnsCap {
+                        ensureFuncAotRegFnsCapacity(funcMetaCap)
+                    }
+                    funcAotRegFnsPtr?[idx] = rTable[i]
+                }
             }
         }
     }

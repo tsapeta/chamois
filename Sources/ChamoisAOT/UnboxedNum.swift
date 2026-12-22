@@ -680,7 +680,7 @@ enum UnboxedNumOpt {
         let hasGuards = !spec.transitiveGlobalChecks.isEmpty || !spec.transitiveMathChecks.isEmpty
         if hasGuards {
             out += "        int _ubOk = 1;\n"
-            emitTransitiveGuards(spec, baseFnExpr: "fp->fnId - \(spec.fnId)u", okVar: "_ubOk", indent: "        ", into: &out)
+            emitTransitiveGuards(spec, baseFnExpr: "_curFnId - \(spec.fnId)u", okVar: "_ubOk", indent: "        ", into: &out)
             out += "        if (__builtin_expect(_ubOk, 1)) {\n"
         }
         let bodyIndent = hasGuards ? "            " : "        "
@@ -690,10 +690,9 @@ enum UnboxedNumOpt {
             args.append("250")
             args.append("&_ubOvf")
             out += "\(bodyIndent)double _ubRes = \(prefix)_unboxed_\(spec.fnId)(\(args.joined(separator: ", ")));\n"
-            out += "\(bodyIndent)if (__builtin_expect(!_ubOvf, 1)) { *outRet = ch_f64_to_u64(_ubRes); return CH_DISPATCH_OK; }\n"
+            out += "\(bodyIndent)if (__builtin_expect(!_ubOvf, 1)) { CH_RET_OK(ch_f64_to_u64(_ubRes)); }\n"
         } else {
-            out += "\(bodyIndent)*outRet = ch_f64_to_u64(\(prefix)_unboxed_\(spec.fnId)(\(args.joined(separator: ", "))));\n"
-            out += "\(bodyIndent)return CH_DISPATCH_OK;\n"
+            out += "\(bodyIndent)CH_RET_OK(ch_f64_to_u64(\(prefix)_unboxed_\(spec.fnId)(\(args.joined(separator: ", ")))));\n"
         }
         if hasGuards {
             out += "        }\n"
