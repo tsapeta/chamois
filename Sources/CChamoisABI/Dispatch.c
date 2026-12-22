@@ -6238,6 +6238,11 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
         *out = ch_f64_to_u64(sawNaN ? NAN : m);
         return 1;
     }
+    case CH_NATIVE_FAST_MATH_POW: {
+        if (argc < 2u || !ch_is_number(args[0]) || !ch_is_number(args[1])) return 0;
+        *out = ch_f64_to_u64(ch_js_math_pow(ch_u64_to_f64(args[0]), ch_u64_to_f64(args[1])));
+        return 1;
+    }
     case CH_NATIVE_FAST_STR_CHAR_CODE_AT: {
         if (!ch_is_string(thisVal)) return 0;
         const uint32_t off = ch_as_ptr(thisVal);

@@ -592,6 +592,7 @@ extension JSVM {
             "trunc": CH_NATIVE_FAST_MATH_TRUNC, "abs": CH_NATIVE_FAST_MATH_ABS,
             "sqrt": CH_NATIVE_FAST_MATH_SQRT, "round": CH_NATIVE_FAST_MATH_ROUND,
             "min": CH_NATIVE_FAST_MATH_MIN, "max": CH_NATIVE_FAST_MATH_MAX,
+            "pow": CH_NATIVE_FAST_MATH_POW,
         ]
         func addMathFn(_ name: String, length: Int, _ fn: @escaping NativeFunction) throws {
             let f = try registerNativeFunction(fn, name: name, length: length)

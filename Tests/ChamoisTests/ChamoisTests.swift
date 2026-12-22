@@ -19506,4 +19506,288 @@ struct ChamoisTests {
             #expect(try vm.evaluate("globalThis.__thenHits", as: Double.self) == 0)
         }
     }
+
+    @Test("Wave 5 AOT optimizations (forwarding ctor wrappers, 2-pass nested ctors, Math.pow/charCodeAt/pop leaves, mustBail pruning, FastLeaf CSE, closure/overflow/deep PICs, new Array fast path) pass interpreter, AOT UBSan, small nursery, and gcStress")
+    func testWave5AOTOptimizationsParity() throws {
+        let script = #"""
+            // 1. Forwarding constructor wrappers (Class.create() -> this.initialize.apply(this, arguments))
+            var Class = {
+                create: function() {
+                    return function() { this.initialize.apply(this, arguments); };
+                },
+                createRet: function() {
+                    return function() { return this.initialize.apply(this, arguments); };
+                }
+            };
+
+            var Color = Class.create();
+            Color.prototype = {
+                red: 0, green: 0, blue: 0,
+                initialize: function(r, g, b) {
+                    this.red = r ? r : 0.0;
+                    this.green = g ? g : 0.0;
+                    this.blue = b ? b : 0.0;
+                },
+                add: function(c1, c2) {
+                    var res = new Color(0, 0, 0);
+                    res.red = c1.red + c2.red;
+                    res.green = c1.green + c2.green;
+                    res.blue = c1.blue + c2.blue;
+                    return res;
+                }
+            };
+
+            var Vec3 = Class.create();
+            Vec3.prototype = {
+                x: 0, y: 0, z: 0,
+                initialize: function(x, y, z) {
+                    this.x = x ? x : 0;
+                    this.y = y ? y : 0;
+                    this.z = z ? z : 0;
+                },
+                magnitude: function() {
+                    return Math.sqrt(this.x * this.x + this.y * this.y + this.z * this.z);
+                },
+                normalize: function() {
+                    var m = this.magnitude();
+                    return new Vec3(this.x / m, this.y / m, this.z / m);
+                },
+                dot: function(w) {
+                    return this.x * w.x + this.y * w.y + this.z * w.z;
+                },
+                subtract: function(v, w) {
+                    if (!w || !v) throw new Error("missing vec");
+                    return new Vec3(v.x - w.x, v.y - w.y, v.z - w.z);
+                }
+            };
+
+            // Nested wrapper construct inside initialize (depth-1 isNested guard)
+            var HitInfo = Class.create();
+            HitInfo.prototype = {
+                initialize: function() {
+                    this.isHit = false;
+                    this.hitCount = 0;
+                    this.color = new Color(0.25, 0.5, 0.75);
+                    this.distance = null;
+                }
+            };
+
+            // >3 args forwarding wrapper (inlwrapN)
+            var Quint = Class.create();
+            Quint.prototype = {
+                initialize: function(a, b, c, d, e) {
+                    this.a = a; this.b = b; this.c = c; this.d = d; this.e = e;
+                }
+            };
+
+            // Self-recursive initialize (exercises depth-1 isNested bailout)
+            var RecNode = Class.create();
+            RecNode.prototype = {
+                initialize: function(depth) {
+                    this.depth = depth;
+                    this.child = depth > 0 ? new RecNode(depth - 1) : null;
+                }
+            };
+
+            // Returning forwarding wrapper (object vs primitive return)
+            var RetWrap = Class.createRet();
+            RetWrap.prototype = {
+                initialize: function(x) {
+                    this.x = x;
+                    if (x < 0) return { custom: -x };
+                    return 42;
+                }
+            };
+
+            var vSum = 0;
+            var hitSum = 0;
+            for (var i = 1; i <= 40; i++) {
+                var v1 = new Vec3(i, i + 1, i + 2);
+                var v2 = new Vec3(0.5, 1.5, 2.5);
+                var diff = Vec3.prototype.subtract(v1, v2);
+                var n = diff.normalize();
+                vSum += Math.round(n.dot(n) * 1000);
+                var c = Color.prototype.add(new Color(0.1, 0.2, 0.3), new Color(0.4, 0.5, 0.6));
+                var h = new HitInfo();
+                hitSum += Math.round((c.red + c.green + c.blue + h.color.blue) * 100) + (h.isHit ? 10 : 0);
+            }
+            // Verify mustBail cold throw actually throws
+            var caughtMissing = false;
+            try { Vec3.prototype.subtract(null, new Vec3(1, 2, 3)); } catch (e) { caughtMissing = (e.message === "missing vec"); }
+
+            var q = new Quint(1, 2, 3, 4, 5);
+            var qSum = q.a + q.b + q.c + q.d + q.e;
+            var rec = new RecNode(3);
+            var recSum = rec.depth + rec.child.depth + rec.child.child.depth + rec.child.child.child.depth;
+            var rwObj = new RetWrap(-7);
+            var rwPrim = new RetWrap(9);
+
+            // Adversarial wrapper mutations: replace initialize, getter initialize, monkey-patch Function.prototype.apply
+            var origVecInit = Vec3.prototype.initialize;
+            Vec3.prototype.initialize = function(x, y, z) { this.x = x * 10; this.y = y * 10; this.z = z * 10; };
+            var vPatched = new Vec3(1, 2, 3);
+            Object.defineProperty(Vec3.prototype, "initialize", {
+                configurable: true,
+                get: function() { return function(x) { this.x = x + 100; }; }
+            });
+            var vGetter = new Vec3(5);
+            Object.defineProperty(Vec3.prototype, "initialize", {
+                configurable: true, writable: true, enumerable: true, value: origVecInit
+            });
+            var applyHits = 0;
+            var origApply = Function.prototype.apply;
+            Function.prototype.apply = function(t, a) { applyHits++; return origApply.call(this, t, a); };
+            var vApply = new Vec3(2, 3, 4);
+            Function.prototype.apply = origApply;
+            var plainRecv = { initialize: origVecInit, keep: 77 };
+            Vec3.call(plainRecv, 4, 5, 6);
+
+            // 2. Math.pow (CALL_METHOD, CALL_THIS, FastLeaf, IEEE-754 edge cases) + charCodeAt + push/pop
+            function powExpr(a, b) {
+                var p = Math.pow;
+                return p(Math.max(a, 0), b) + Math.pow(a, b);
+            }
+            var powRes = [
+                powExpr(2, 5),
+                Math.pow(NaN, 0),
+                Number.isNaN(Math.pow(1, NaN)),
+                Number.isNaN(Math.pow(-1, Infinity)),
+                Number.isNaN(Math.pow(1, -Infinity)),
+                Object.is(Math.pow(-0, -3), -Infinity),
+                Math.pow(2, 10)
+            ].join(",");
+
+            function firstCode(s, idx) { return s.charCodeAt(idx); }
+            var ccRes = [
+                firstCode("ABC", 0),
+                firstCode("ABC", 2),
+                Number.isNaN(firstCode("ABC", 5)),
+                Number.isNaN(firstCode("ABC", -1)),
+                firstCode("ABC", NaN),
+                firstCode("\u00e9\u2603", 1)
+            ].join(",");
+
+            function StackBox() { this.elms = new Array(); }
+            StackBox.prototype.add = function(x) { this.elms.push(x); };
+            StackBox.prototype.take = function() { return this.elms.pop(); };
+            function PlanBox() { this.v = new StackBox(); }
+            PlanBox.prototype.addItem = function(x) { this.v.add(x); };
+
+            var pb = new PlanBox();
+            for (var j = 0; j < 10; j++) pb.addItem(j * 3);
+            var popped1 = pb.v.take();
+            var dblArr = [1.5, 2.5, 3.5];
+            var poppedDbl = dblArr.pop();
+            var emptyPop = [].pop();
+            var sparseArr = [1, , ];
+            sparseArr.length = 2;
+            var sparsePop = sparseArr.pop();
+            var frozenArr = Object.freeze([10, 20]);
+            var frozenErr = false;
+            try { frozenArr.pop(); } catch (e) { frozenErr = (e instanceof TypeError); }
+
+            // 3. new Array(n) fast path + edge cases + monkey-patched Array
+            function makeSized(n) { return new Array(n); }
+            var sized5 = makeSized(5);
+            var sized0 = makeSized(0);
+            var sizedStr = makeSized("hello");
+            var negArrErr = false;
+            try { makeSized(-1); } catch (e) { negArrErr = (e instanceof RangeError); }
+            var origArray = Array;
+            Array = function(n) { return { customArr: n }; };
+            var customA = makeSized(3);
+            Array = origArray;
+
+            // 4. Closure static own props (inline + overflow), .prototype, own overflow, 1-hop proto overflow, 2-hop deep proto
+            function BaseC(v) { this.v = v; }
+            BaseC.prototype.m0 = function() { return 0; };
+            BaseC.prototype.m1 = function() { return 1; };
+            BaseC.prototype.m2 = function() { return 2; };
+            BaseC.prototype.m3 = function() { return 3; };
+            BaseC.prototype.m4 = function() { return this.v + 40; };
+            BaseC.prototype.m5 = function() { return this.v + 50; };
+            BaseC.prototype.inheritedFlag = 99;
+            function MidC(v) { BaseC.call(this, v); }
+            MidC.prototype = Object.create(BaseC.prototype);
+            MidC.prototype.k0 = 0; MidC.prototype.k1 = 1; MidC.prototype.k2 = 2; MidC.prototype.k3 = 3;
+            MidC.prototype.midOvf = function() { return this.v * 2; };
+            function LeafC(v) { MidC.call(this, v); }
+            LeafC.prototype = Object.create(MidC.prototype);
+
+            LeafC.s0 = 1; LeafC.s1 = 2; LeafC.s2 = 3; LeafC.s3 = 4; LeafC.s4 = 5; LeafC.s5 = 6;
+            LeafC.staticMul = function(x) { return x * 3; };
+
+            var bigObj = {};
+            bigObj.p0 = 1; bigObj.p1 = 2; bigObj.p2 = 3; bigObj.p3 = 4;
+            bigObj.p4 = 5; bigObj.p5 = 6; bigObj.p6 = 7; bigObj.p7 = 8;
+
+            var lc = new LeafC(7);
+            var picSum = 0;
+            for (var k = 0; k < 20; k++) {
+                picSum += lc.m0() + lc.m4() + lc.midOvf() + lc.inheritedFlag
+                    + LeafC.s0 + LeafC.s5 + LeafC.staticMul(2)
+                    + (LeafC.prototype === Object.getPrototypeOf(lc) ? 1 : 0)
+                    + bigObj.p0 + bigObj.p6;
+            }
+
+            [
+                vSum, hitSum, caughtMissing, qSum, recSum,
+                rwObj.custom, rwPrim.x,
+                vPatched.x + vPatched.y + vPatched.z, vGetter.x,
+                applyHits, vApply.x + vApply.y + vApply.z,
+                plainRecv.keep + plainRecv.x + plainRecv.y + plainRecv.z,
+                powRes, ccRes,
+                popped1, poppedDbl, emptyPop === undefined, sparsePop === undefined, frozenErr,
+                sized5.length, 0 in sized5, sized0.length, sizedStr.length, sizedStr[0], negArrErr, customA.customArr,
+                picSum
+            ].join("|");
+        """#
+
+        let interpVm = JSVM()
+        let expected = interpVm.readString(try interpVm.evaluate(script))
+
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "wave5_aot_ubsan", ubsan: true)
+        #expect(aotVm.readString(aotVal) == expected)
+        withExtendedLifetime(aotLib) {}
+
+        // Small nursery forces nursery-full rollback inside forwarding wrappers & allocating FastLeaves
+        let smallVm = JSVM(nurseryBytes: 16_384, oldSemiSpaceBytes: 1_048_576)
+        let (smallVal, smallLib) = try smallVm.evaluateAOT(script, moduleName: "wave5_aot_small_nursery", ubsan: true)
+        #expect(smallVm.readString(smallVal) == expected)
+        withExtendedLifetime(smallLib) {}
+
+        let stressVm = JSVM()
+        stressVm.heap.gcStress = true
+        let (stressVal, stressLib) = try stressVm.evaluateAOT(script, moduleName: "wave5_aot_gcstress", ubsan: true)
+        #expect(stressVm.readString(stressVal) == expected)
+        withExtendedLifetime(stressLib) {}
+
+        // Verify FastLeaf intra-block CSE never caches non-plain HostObject fast getters across reads
+        final class TickCounter {
+            var count: Int = 0
+        }
+        let hostVm = JSVM()
+        try hostVm.registerClass(TickCounter.self, named: "TickCounter") { cls in
+            try cls.fastProperty("tick", get: { rawPtr in
+                guard let rawPtr else { return JSValue.undefined.raw }
+                let obj = Unmanaged<TickCounter>.fromOpaque(rawPtr).takeUnretainedValue()
+                obj.count += 1
+                return JSValue.number(Double(obj.count)).raw
+            })
+        }
+        let counter = TickCounter()
+        try hostVm.setGlobal("ticker", try hostVm.bridgeObject(counter))
+        let hostScript = """
+            function readTwice(o) { return o.tick + o.tick; }
+            var total = 0;
+            for (var i = 0; i < 10; i++) total += readTwice(ticker);
+            total;
+        """
+        let (hostRes, hostLib) = try hostVm.evaluateAOT(hostScript, moduleName: "wave5_host_cse_ubsan", ubsan: true)
+        // 20 ticks: 1 + 2 + ... + 20 = 210 (caching o.tick would wrongly yield 2*(1+3+...+19) = 200)
+        #expect(hostRes.asNumber == 210.0)
+        #expect(counter.count == 20)
+        withExtendedLifetime(hostLib) {}
+    }
 }
