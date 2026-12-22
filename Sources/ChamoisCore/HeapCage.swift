@@ -370,8 +370,22 @@ public final class HeapCage {
     public let totalBytes: Int
     private let isMmapBacked: Bool
     public let nurseryStart: UInt32
-    public let nurseryEnd: UInt32
+    public private(set) var nurseryEnd: UInt32 {
+        didSet {
+            cNurseryEndPtr?.pointee = nurseryEnd
+            cBarrierLimitPtr?.pointee = barrierLimit
+        }
+    }
     public var nurseryPtr: UInt32
+    /// Initial nursery upper bound from creation (restored on major GC and snapshots).
+    private let initialNurseryEnd: UInt32
+    /// Maximum virtual nursery upper bound (`<= spaceAStart`) that adaptive sizing can grow to.
+    private let nurseryMaxEnd: UInt32
+    /// Bytes committed in `[0 ..< spaceAStart)` for the nursery.
+    private var committedNursery: Int
+    /// Consecutive full-nursery minor GCs with low (<20%) or high (>=50%) survival.
+    private var lowSurvivalStreak: Int = 0
+    private var highSurvivalStreak: Int = 0
 
     private var oldFromStart: UInt32
     public private(set) var oldFromEnd: UInt32
@@ -398,6 +412,9 @@ public final class HeapCage {
     /// Monotonic timestamp (ns) of the previous minor GC; gates nursery tail discard so tight
     /// allocation loops do not pay repeated page-fault overhead.
     private var lastMinorGcNs: UInt64 = 0
+    /// Monotonic timestamp (ns) of the previous automatic compacting major GC; avoids immediate
+    /// OS discard + zero-fault churn during back-to-back compacting GCs (<500 ms apart).
+    private var lastCompactingMajorGcNs: UInt64 = 0
     /// Number of times the soft limit moved above its previous value.
     public private(set) var oldGrowths: Int = 0
 
@@ -477,6 +494,8 @@ public final class HeapCage {
 
     /// Optional direct pointer to `ChVmState.barrierLimit` updated immediately on phase changes.
     public var cBarrierLimitPtr: UnsafeMutablePointer<UInt32>?
+    /// Optional direct pointer to `ChVmState.nurseryEnd` updated immediately when adaptive nursery sizing changes it.
+    public var cNurseryEndPtr: UnsafeMutablePointer<UInt32>?
 
     /// Optional testing knob: caps each incremental mark slice byte budget when > 0.
     public var debugMarkSliceBudgetOverride: UInt32 = 0
@@ -554,11 +573,23 @@ public final class HeapCage {
         let pageSize = max(Int(ch_page_size()), 4096)
         let nBytes = max(align8(nurseryBytes), 4096)
         let stagger = min(UInt32(align8(Int(nurseryOffsetStagger))), 256)
+        let initialRawNurseryEnd = 8 + Int(stagger) + nBytes
+        let oBytes = (max(align8(oldSemiSpaceBytes), 16_384) + pageSize - 1) & ~(pageSize - 1)
+        let requested = min(max(maxOldSemiSpaceBytes ?? 0, 0), Int(UInt32.max))
+        let preliminaryRBytes = max(oBytes, (requested + pageSize - 1) & ~(pageSize - 1))
+        // Reserve virtual nursery headroom up to 16 MiB for growable >= 64 MiB heaps with >= 1 MiB
+        // initial nursery. Only initial nursery pages are committed up front (zero cold RSS cost).
+        let nurseryReserveBytes: Int
+        if maxOldSemiSpaceBytes != nil && preliminaryRBytes >= 64 * 1024 * 1024 && nBytes >= 1 * 1024 * 1024 {
+            nurseryReserveBytes = max(nBytes, min(16 * 1024 * 1024, preliminaryRBytes / 16))
+        } else {
+            nurseryReserveBytes = nBytes
+        }
         // Page-align oldFromStart and oldToStart so CoW remap / mmap(MAP_FIXED | MAP_PRIVATE)
         // can overlay compacted old-gen directly into the cage with zero pointer swizzling.
-        let rawNurseryEnd = 8 + Int(stagger) + nBytes
-        let alignedOldFromStart = (rawNurseryEnd + pageSize - 1) & ~(pageSize - 1)
-        let oBytes = (max(align8(oldSemiSpaceBytes), 16_384) + pageSize - 1) & ~(pageSize - 1)
+        let rawNurseryReserveEnd = 8 + Int(stagger) + nurseryReserveBytes
+        let alignedOldFromStart = (rawNurseryReserveEnd + pageSize - 1) & ~(pageSize - 1)
+        let initialCommittedNursery = min(alignedOldFromStart, (initialRawNurseryEnd + pageSize - 1) & ~(pageSize - 1))
         // One spare page follows semi-space B, so that a read a few bytes past the last cell
         // stays inside the cage.
         precondition(
@@ -566,8 +597,7 @@ public final class HeapCage {
             "HeapCage exceeds 4 GiB 32-bit offset limit"
         )
         let maxReservable = ((Int(UInt32.max) - alignedOldFromStart - pageSize) / 2) & ~(pageSize - 1)
-        let requested = min(max(maxOldSemiSpaceBytes ?? 0, 0), Int(UInt32.max))
-        var rBytes = min(max(oBytes, (requested + pageSize - 1) & ~(pageSize - 1)), maxReservable)
+        var rBytes = min(preliminaryRBytes, maxReservable)
         var total = alignedOldFromStart + rBytes * 2 + pageSize
 
         var reserved = ch_vm_reserve(total)
@@ -582,15 +612,17 @@ public final class HeapCage {
             self.base = ptr
             self.isMmapBacked = true
             let usable = min(oBytes + pageSize, rBytes + pageSize)
-            let ok = ch_vm_commit(ptr, alignedOldFromStart) != 0
+            let ok = ch_vm_commit(ptr, initialCommittedNursery) != 0
                 && ch_vm_commit(ptr.advanced(by: alignedOldFromStart), usable) != 0
                 && ch_vm_commit(ptr.advanced(by: alignedOldFromStart + rBytes), usable) != 0
             precondition(ok, "HeapCage cannot commit its initial pages")
+            self.committedNursery = initialCommittedNursery
             self.committedA = usable
             self.committedB = usable
         } else {
             self.base = UnsafeMutableRawPointer.allocate(byteCount: total, alignment: pageSize)
             self.isMmapBacked = false
+            self.committedNursery = alignedOldFromStart
             self.committedA = rBytes + pageSize
             self.committedB = rBytes + pageSize
         }
@@ -598,7 +630,11 @@ public final class HeapCage {
         self.pageBytes = pageSize
 
         self.nurseryStart = 8 + stagger
-        self.nurseryEnd = self.nurseryStart + UInt32(nBytes)
+        self.initialNurseryEnd = self.nurseryStart + UInt32(nBytes)
+        self.nurseryMaxEnd = (self.isMmapBacked && rBytes >= 64 * 1024 * 1024)
+            ? (self.nurseryStart + UInt32(nurseryReserveBytes))
+            : self.initialNurseryEnd
+        self.nurseryEnd = self.initialNurseryEnd
         self.nurseryPtr = self.nurseryStart
         self.nurseryDirtyHighWater = self.nurseryStart
 
@@ -633,19 +669,22 @@ public final class HeapCage {
         let spaceB = max(snapshot.oldFromStart, snapshot.oldToStart)
         let limit = Int(snapshot.oldFromEnd &- snapshot.oldFromStart)
         self.totalBytes = snapshot.totalBytes
+        let initialCommittedNursery = min(Int(spaceA), (Int(snapshot.nurseryEnd) + pageSize - 1) & ~(pageSize - 1))
         if let ptr = ch_vm_reserve(snapshot.totalBytes) {
             self.base = ptr
             self.isMmapBacked = true
             let usable = min(limit + pageSize, rBytes + pageSize)
-            let ok = ch_vm_commit(ptr, Int(spaceA)) != 0
+            let ok = ch_vm_commit(ptr, initialCommittedNursery) != 0
                 && ch_vm_commit(ptr.advanced(by: Int(spaceA)), usable) != 0
                 && ch_vm_commit(ptr.advanced(by: Int(spaceB)), usable) != 0
             precondition(ok, "HeapCage cannot commit its initial pages")
+            self.committedNursery = initialCommittedNursery
             self.committedA = usable
             self.committedB = usable
         } else {
             self.base = UnsafeMutableRawPointer.allocate(byteCount: snapshot.totalBytes, alignment: pageSize)
             self.isMmapBacked = false
+            self.committedNursery = Int(spaceA)
             self.committedA = rBytes + pageSize
             self.committedB = rBytes + pageSize
         }
@@ -653,6 +692,12 @@ public final class HeapCage {
         self.pageBytes = pageSize
 
         self.nurseryStart = snapshot.nurseryStart
+        self.initialNurseryEnd = snapshot.nurseryEnd
+        let canAdaptNursery = self.isMmapBacked
+            && rBytes >= 64 * 1024 * 1024
+            && Int(snapshot.nurseryEnd &- snapshot.nurseryStart) >= 1 * 1024 * 1024
+            && spaceA > snapshot.nurseryEnd
+        self.nurseryMaxEnd = canAdaptNursery ? spaceA : snapshot.nurseryEnd
         self.nurseryEnd = snapshot.nurseryEnd
         self.nurseryPtr = snapshot.nurseryStart
         self.nurseryDirtyHighWater = snapshot.nurseryStart
@@ -687,6 +732,92 @@ public final class HeapCage {
     @inline(__always)
     private func pageAlign(_ n: Int) -> Int {
         (n + pageBytes - 1) & ~(pageBytes - 1)
+    }
+
+    /// Commits nursery pages up to `newEnd` (`<= spaceAStart`).
+    private func commitNursery(upTo newEnd: UInt32) -> Bool {
+        let target = min(Int(spaceAStart), pageAlign(Int(newEnd)))
+        if target <= committedNursery { return true }
+        if isMmapBacked {
+            if ch_vm_commit(base.advanced(by: committedNursery), target - committedNursery) == 0 {
+                return false
+            }
+        }
+        committedNursery = target
+        return true
+    }
+
+    /// Computes the target old-generation soft limit for `liveBytes` live data during incremental
+    /// Final Remark / sweep accounting. Small or constrained heaps stay at 2x live; large
+    /// unconstrained heaps (`>= 4 MiB` live with `oldHardLimitBytes >= 64 MiB`) scale up to 3x live
+    /// and taper back to 2x near the hard limit, plus 2x nursery reserve at the bump frontier.
+    private func desiredOldLimitBytes(liveBytes: Int) -> Int {
+        let scaledLive: Int
+        if oldHardLimitBytes >= 64 * 1024 * 1024 && liveBytes >= 4 * 1024 * 1024 {
+            if liveBytes <= oldHardLimitBytes / 4 {
+                scaledLive = liveBytes * 3
+            } else if liveBytes * 5 / 2 <= oldHardLimitBytes {
+                scaledLive = liveBytes * 5 / 2
+            } else {
+                scaledLive = liveBytes * 2
+            }
+        } else {
+            scaledLive = liveBytes * 2
+        }
+        return max(initialOldBytes, scaledLive + nurseryCapacityBytes * 2)
+    }
+
+    /// Adjusts active `nurseryEnd` after an empty-nursery minor GC based on survival streaks:
+    /// grows toward `nurseryMaxEnd` (up to 16 MiB) on low survival (<20%) to cut minor GC count,
+    /// and shrinks toward 4 MiB on high survival (>=50%) so evacuated working sets stay L2-resident.
+    private func adaptNurserySize(used: UInt64, promoted: UInt64) {
+        let initialCap = Int(initialNurseryEnd &- nurseryStart)
+        guard !gcStress, isMmapBacked,
+              oldHardLimitBytes >= 64 * 1024 * 1024,
+              initialCap >= 1 * 1024 * 1024 else {
+            lowSurvivalStreak = 0
+            highSurvivalStreak = 0
+            return
+        }
+        let curCap = Int(nurseryEnd &- nurseryStart)
+        // Only adapt on natural full-nursery collections (>= 75% full), not early explicit/arena GCs.
+        guard used >= UInt64(curCap) * 3 / 4 else { return }
+
+        if promoted * 100 < used * 20 {
+            lowSurvivalStreak += 1
+            highSurvivalStreak = 0
+            if lowSurvivalStreak >= 2 {
+                let maxByReserve = Int(nurseryMaxEnd &- nurseryStart)
+                let maxByOld = min(oldCapacityBytes / 2, oldHardLimitBytes / 8)
+                let frontierAvail = oldFromEnd > oldPtr ? Int(oldFromEnd &- oldPtr) / 2 : 0
+                let maxAllowed = min(maxByReserve, min(maxByOld, frontierAvail))
+                let targetCap = min(curCap * 2, maxAllowed) & ~(pageBytes - 1)
+                if targetCap >= curCap + curCap / 2 {
+                    let newEnd = min(nurseryMaxEnd, nurseryStart &+ UInt32(targetCap))
+                    if newEnd > nurseryEnd && commitNursery(upTo: newEnd) {
+                        nurseryEnd = newEnd
+                        lowSurvivalStreak = 0
+                    }
+                }
+            }
+        } else if promoted * 100 >= used * 50 {
+            highSurvivalStreak += 1
+            lowSurvivalStreak = 0
+            if highSurvivalStreak >= 2 {
+                let minCap = min(initialCap, 4 * 1024 * 1024)
+                if curCap > minCap {
+                    let targetCap = max(minCap, (curCap / 2) & ~(pageBytes - 1))
+                    let newEnd = nurseryStart &+ UInt32(targetCap)
+                    if newEnd < nurseryEnd {
+                        nurseryEnd = newEnd
+                        highSurvivalStreak = 0
+                    }
+                }
+            }
+        } else {
+            lowSurvivalStreak = 0
+            highSurvivalStreak = 0
+        }
     }
 
     /// Makes the first `bytes` of the semi-space at `start` usable, plus one spare page.
@@ -743,6 +874,16 @@ public final class HeapCage {
         oldHardLimitBytes = aligned
         externalHardLimitBytes = min(maxExternalBytes, aligned)
         externalSoftLimitBytes = min(externalHardLimitBytes, max(min(initialOldBytes * 4, externalHardLimitBytes), externalBytes * 2))
+        if nurseryPtr == nurseryStart {
+            let maxNurseryForLimit = (aligned < 64 * 1024 * 1024)
+                ? initialNurseryEnd
+                : min(nurseryMaxEnd, max(initialNurseryEnd, nurseryStart &+ UInt32(aligned / 8)))
+            if nurseryEnd > maxNurseryForLimit {
+                nurseryEnd = maxNurseryForLimit
+            }
+            lowSurvivalStreak = 0
+            highSurvivalStreak = 0
+        }
         return true
     }
 
@@ -873,35 +1014,49 @@ public final class HeapCage {
             total = spaceA + rBytes * 2 + pageSize
             reserved = ch_vm_reserve(total)
         }
+        let nStart = max(UInt32(8), min(snapshotNurseryStart, oldFromStart &- 8)) & ~UInt32(7)
+        let fullNurserySpan = Int(oldFromStart &- nStart)
+        let maxInitialSpan = max(2 * 1024 * 1024, oBytes / 2)
+        let clampedInitialEnd: UInt32
+        if canGrow && fullNurserySpan > maxInitialSpan {
+            clampedInitialEnd = min(oldFromStart, nStart &+ UInt32((maxInitialSpan + pageSize - 1) & ~(pageSize - 1)))
+        } else {
+            clampedInitialEnd = oldFromStart
+        }
+        let initCommitNursery = min(spaceA, (Int(clampedInitialEnd) + pageSize - 1) & ~(pageSize - 1))
         self.totalBytes = total
         if let ptr = reserved {
             self.base = ptr
             self.isMmapBacked = true
             if canGrow {
                 let usable = min(oBytes + pageSize, rBytes + pageSize)
-                let ok = ch_vm_commit(ptr, spaceA) != 0
+                let ok = ch_vm_commit(ptr, initCommitNursery) != 0
                     && ch_vm_commit(ptr.advanced(by: spaceA), usable) != 0
                     && ch_vm_commit(ptr.advanced(by: spaceA + rBytes), usable) != 0
                 precondition(ok, "HeapCage cannot commit its initial pages")
+                self.committedNursery = initCommitNursery
                 self.committedA = usable
                 self.committedB = usable
             } else {
                 precondition(ch_vm_commit(ptr, total) != 0, "HeapCage cannot commit its initial pages")
+                self.committedNursery = spaceA
                 self.committedA = rBytes + pageSize
                 self.committedB = rBytes + pageSize
             }
         } else {
             self.base = UnsafeMutableRawPointer.allocate(byteCount: total, alignment: snapPageAlign)
             self.isMmapBacked = false
+            self.committedNursery = spaceA
             self.committedA = rBytes + pageSize
             self.committedB = rBytes + pageSize
         }
-        let nStart = max(UInt32(8), min(snapshotNurseryStart, oldFromStart &- 8)) & ~UInt32(7)
         self.base.initializeMemory(as: UInt8.self, repeating: 0, count: Int(nStart))
         self.pageBytes = pageSize
 
         self.nurseryStart = nStart
-        self.nurseryEnd = oldFromStart
+        self.initialNurseryEnd = clampedInitialEnd
+        self.nurseryMaxEnd = (self.isMmapBacked && canGrow && rBytes >= 64 * 1024 * 1024) ? oldFromStart : clampedInitialEnd
+        self.nurseryEnd = clampedInitialEnd
         self.nurseryPtr = nStart
         self.nurseryDirtyHighWater = nStart
 
@@ -1235,6 +1390,11 @@ public final class HeapCage {
     /// Must only be called immediately after `collectMajor(roots:)`.
     public func captureCompactedOldGenSnapshot() throws -> HeapSnapshotImage {
         precondition(nurseryPtr == nurseryStart, "captureCompactedOldGenSnapshot requires an empty nursery")
+        if nurseryEnd != initialNurseryEnd {
+            nurseryEnd = initialNurseryEnd
+        }
+        lowSurvivalStreak = 0
+        highSurvivalStreak = 0
         var extEntries: [HeapSnapshotImage.ExternalBufferEntry] = []
         extEntries.reserveCapacity(externalBuffers.count)
         for (id, box) in externalBuffers {
@@ -1332,10 +1492,14 @@ public final class HeapCage {
     public func restoreCompactedOldGenSnapshot(_ snapshot: HeapSnapshotImage) throws {
         guard totalBytes == snapshot.totalBytes,
               nurseryStart == snapshot.nurseryStart,
-              nurseryEnd == snapshot.nurseryEnd,
+              initialNurseryEnd == snapshot.nurseryEnd,
+              spaceAStart == min(snapshot.oldFromStart, snapshot.oldToStart),
               oldReservedBytes == snapshot.oldReservedBytes,
               initialOldBytes == snapshot.initialOldBytes else {
             throw HeapError.incompatibleSnapshotLayout
+        }
+        guard commitNursery(upTo: snapshot.nurseryEnd) else {
+            throw HeapError.outOfMemory
         }
         // The snapshot's soft limit can be above this cage's limit: make its pages usable first,
         // while still respecting any active runtime hard limit when the snapshot's live bytes fit.
@@ -1368,6 +1532,9 @@ public final class HeapCage {
             nurseryDirtyHighWater = nurseryPtr
         }
         nurseryPtr = nurseryStart
+        nurseryEnd = snapshot.nurseryEnd
+        lowSurvivalStreak = 0
+        highSurvivalStreak = 0
         oldPtr = oldFromStart &+ UInt32(snapshot.oldUsedBytes)
         updateNextMarkTrigger(liveBytes: snapshot.oldUsedBytes)
 
@@ -1596,7 +1763,7 @@ public final class HeapCage {
             }
             if UInt64(oldPtr) + UInt64(sz) > UInt64(oldFromEnd) {
                 if let roots {
-                    try collectMajor(roots: roots)
+                    try collectMajor(roots: roots, allowRetainVacatedPages: true)
                 }
                 if UInt64(oldPtr) + UInt64(sz) > UInt64(oldFromEnd) {
                     _ = growOldLimit(toFit: Int(sz))
@@ -1649,7 +1816,7 @@ public final class HeapCage {
         if let roots {
             try collectMinor(roots: roots)
             if externalBytes + bytes > externalSoftLimitBytes {
-                try collectMajor(roots: roots)
+                try collectMajor(roots: roots, allowRetainVacatedPages: true)
             }
         }
         let needed = externalBytes + bytes
@@ -1856,8 +2023,15 @@ public final class HeapCage {
 
     private func updateNextMarkTrigger(liveBytes: Int) {
         let cap = oldCapacityBytes
-        let desired = max(cap * 5 / 8, liveBytes + max(liveBytes / 2, cap / 5))
-        let reserve = max(nurseryCapacityBytes * 2 + nurseryCapacityBytes / 2, cap / 4)
+        let desired: Int
+        let reserve: Int
+        if oldHardLimitBytes >= 64 * 1024 * 1024 && liveBytes >= 4 * 1024 * 1024 && cap <= oldHardLimitBytes / 2 {
+            desired = max(cap * 3 / 4, liveBytes + max(liveBytes, cap / 4))
+            reserve = max(nurseryCapacityBytes * 2 + nurseryCapacityBytes / 2, cap / 5)
+        } else {
+            desired = max(cap * 5 / 8, liveBytes + max(liveBytes / 2, cap / 5))
+            reserve = max(nurseryCapacityBytes * 2 + nurseryCapacityBytes / 2, cap / 4)
+        }
         let maxSafe = max(cap / 2, cap - reserve)
         let floorTrigger = liveBytes + max(cap / 12, 16 * 1024)
         nextMarkTriggerBytes = min(max(min(desired, maxSafe), floorTrigger), max(cap - 8192, cap / 2))
@@ -2068,7 +2242,7 @@ public final class HeapCage {
         markRemarkPostBytes = Int(oldPtr &- markCeiling)
         let liveBytes = Int(markedBytes) + markRemarkPostBytes
         let previousLimit = Int(oldFromEnd &- oldFromStart)
-        let desiredLimit = max(initialOldBytes, liveBytes * 2 + nurseryCapacityBytes * 2)
+        let desiredLimit = desiredOldLimitBytes(liveBytes: liveBytes)
         if desiredLimit > previousLimit {
             setOldLimit(desiredLimit, previous: previousLimit)
         }
@@ -2107,7 +2281,7 @@ public final class HeapCage {
         if sweptLiveBytes > markedBytes {
             let exactLive = Int(sweptLiveBytes) + markRemarkPostBytes
             let previousLimit = Int(oldFromEnd &- oldFromStart)
-            let desiredLimit = max(initialOldBytes, exactLive * 2 + nurseryCapacityBytes * 2)
+            let desiredLimit = desiredOldLimitBytes(liveBytes: exactLive)
             if desiredLimit > previousLimit {
                 setOldLimit(desiredLimit, previous: previousLimit)
             }
@@ -2146,7 +2320,7 @@ public final class HeapCage {
 
         if !incrementalGCEnabled {
             if majorGCRequested || UInt64(oldPtr) + nurseryWorstCase > UInt64(oldFromEnd) {
-                try collectMajor(roots: roots)
+                try collectMajor(roots: roots, allowRetainVacatedPages: true)
                 return
             }
         } else if UInt64(oldPtr) + nurseryWorstCase > UInt64(oldFromEnd) {
@@ -2156,7 +2330,7 @@ public final class HeapCage {
             }
             if UInt64(oldPtr) + nurseryWorstCase > UInt64(oldFromEnd) {
                 // Fragmentation or hard limit reached: fall back to semi-space compaction.
-                try collectMajor(roots: roots)
+                try collectMajor(roots: roots, allowRetainVacatedPages: true)
                 return
             }
         }
@@ -2335,6 +2509,7 @@ public final class HeapCage {
         if isPoisoned {
             throw HeapError.outOfMemory
         }
+        adaptNurserySize(used: UInt64(nurseryUsed), promoted: ctx.promotedBytes)
 
         // 6. Piggyback incremental old-gen marking step now that nursery and rememberedSet are empty.
         if incrementalGCEnabled {
@@ -2388,8 +2563,9 @@ public final class HeapCage {
     /// back to the OS (`ch_vm_discard`) while keeping virtual reservations intact.
     public func trimUnusedPages() {
         guard isMmapBacked else { return }
-        let liveNurseryEnd = min(spaceAStart, UInt32(max(pageBytes, pageAlign(Int(nurseryPtr)))))
-        let nurseryHigh = min(spaceAStart, UInt32(pageAlign(Int(max(nurseryDirtyHighWater, nurseryPtr)))))
+        let committedNurseryEnd = UInt32(committedNursery)
+        let liveNurseryEnd = min(committedNurseryEnd, UInt32(max(pageBytes, pageAlign(Int(nurseryPtr)))))
+        let nurseryHigh = min(committedNurseryEnd, UInt32(pageAlign(Int(max(nurseryDirtyHighWater, nurseryPtr)))))
         if nurseryHigh > liveNurseryEnd {
             ch_vm_discard(base.advanced(by: Int(liveNurseryEnd)), Int(nurseryHigh &- liveNurseryEnd))
             nurseryDirtyHighWater = liveNurseryEnd
@@ -2420,8 +2596,9 @@ public final class HeapCage {
         let quiet = (now &- lastMinorGcNs) >= 250_000_000
         lastMinorGcNs = now
         guard quiet else { return }
-        let keepEnd = min(spaceAStart, UInt32(pageAlign(Int(nurseryStart) + warmBytes)))
-        let highEnd = min(spaceAStart, UInt32(pageAlign(Int(nurseryDirtyHighWater))))
+        let committedNurseryEnd = UInt32(committedNursery)
+        let keepEnd = min(committedNurseryEnd, UInt32(pageAlign(Int(nurseryStart) + warmBytes)))
+        let highEnd = min(committedNurseryEnd, UInt32(pageAlign(Int(nurseryDirtyHighWater))))
         if highEnd > keepEnd {
             ch_vm_discard(base.advanced(by: Int(keepEnd)), Int(highEnd &- keepEnd))
             nurseryDirtyHighWater = keepEnd
@@ -2434,7 +2611,7 @@ public final class HeapCage {
     /// contiguously into `[oldFromStart ..< oldPtr)` with zero `CH_CELL_FREE` gaps.
     /// Used by explicit `collectMajorGC()`, `VMCheckpoint`, `.chsnap` snapshots, external-memory
     /// reclamation, and fragmentation fallback.
-    public func collectMajor(roots: GCRootVisitor) throws {
+    public func collectMajor(roots: GCRootVisitor, allowRetainVacatedPages: Bool = false) throws {
         abortIncrementalGC()
         majorGCs += 1
         compactingMajorGCs += 1
@@ -2531,23 +2708,44 @@ public final class HeapCage {
         swap(&oldFromEnd, &oldToEnd)
         oldPtr = toPtr
         nurseryPtr = nurseryStart
+        if nurseryEnd != initialNurseryEnd {
+            nurseryEnd = initialNurseryEnd
+        }
+        lowSurvivalStreak = 0
+        highSurvivalStreak = 0
         rememberedSet.removeAll(keepingCapacity: true)
         hostArena.clear()
 
         if isMmapBacked {
-            let vacatedCommitted = min((oldToStart == spaceAStart) ? committedA : committedB, oldReservedBytes)
-            if vacatedCommitted > 0 {
-                ch_vm_discard(base.advanced(by: Int(oldToStart)), vacatedCommitted)
+            let retainVacated: Bool
+            if allowRetainVacatedPages && !gcStress {
+                let now = ch_monotonic_ns()
+                retainVacated = lastCompactingMajorGcNs != 0 && (now &- lastCompactingMajorGcNs) < 500_000_000
+                lastCompactingMajorGcNs = now
+            } else {
+                retainVacated = false
+                lastCompactingMajorGcNs = 0
             }
-            let keepNurseryEnd = min(spaceAStart, UInt32(pageBytes))
-            let nurseryDiscardEnd = min(spaceAStart, UInt32(pageAlign(Int(prevNurseryHigh))))
-            if nurseryDiscardEnd > keepNurseryEnd {
-                ch_vm_discard(base.advanced(by: Int(keepNurseryEnd)), Int(nurseryDiscardEnd &- keepNurseryEnd))
+            if !retainVacated {
+                let vacatedCommitted = min((oldToStart == spaceAStart) ? committedA : committedB, oldReservedBytes)
+                if vacatedCommitted > 0 {
+                    ch_vm_discard(base.advanced(by: Int(oldToStart)), vacatedCommitted)
+                }
+                let committedNurseryEnd = UInt32(committedNursery)
+                let keepNurseryEnd = min(committedNurseryEnd, UInt32(pageBytes))
+                let nurseryDiscardEnd = min(committedNurseryEnd, UInt32(pageAlign(Int(prevNurseryHigh))))
+                if nurseryDiscardEnd > keepNurseryEnd {
+                    ch_vm_discard(base.advanced(by: Int(keepNurseryEnd)), Int(nurseryDiscardEnd &- keepNurseryEnd))
+                }
+                nurseryDirtyHighWater = keepNurseryEnd
+            } else if prevNurseryHigh > nurseryDirtyHighWater {
+                nurseryDirtyHighWater = prevNurseryHigh
             }
-            nurseryDirtyHighWater = keepNurseryEnd
         }
 
-        // New soft limits: about two times the live bytes, never below the initial values.
+        // Compacting major GC sets the soft limit to 2x live bytes (never below initialOldBytes),
+        // keeping explicit collectMajorGC(), checkpoints, and snapshots tight. Incremental Final
+        // Remark scales headroom up to 3x on large unconstrained heaps via desiredOldLimitBytes.
         let live = Int(oldPtr &- oldFromStart)
         setOldLimit(max(initialOldBytes, live * 2), previous: previousLimit)
         externalSoftLimitBytes = min(externalHardLimitBytes, max(min(initialOldBytes * 4, externalHardLimitBytes), externalBytes * 2))

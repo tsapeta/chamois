@@ -308,4 +308,67 @@ struct IncrementalGCTests {
             #expect(!vm.heap.isPoisoned)
         }
     }
+
+    @Test("Adaptive nursery grows on low survival, shrinks on high survival, and stays compatible with checkpoints and setHeapLimit")
+    func testAdaptiveNurseryGrowthShrinkAndCheckpoints() throws {
+        // 1. Low-survival churn grows 4 MiB nursery to 8 MiB and syncs vm->nurseryEnd & barrierLimit.
+        let lowVm = JSVM(
+            nurseryBytes: 4 * 1024 * 1024,
+            oldSemiSpaceBytes: 16 * 1024 * 1024,
+            maxOldSemiSpaceBytes: 128 * 1024 * 1024
+        )
+        let cpBeforeGrow = try lowVm.checkpoint()
+        let initialCap = lowVm.heap.nurseryCapacityBytes
+        #expect(initialCap == 4 * 1024 * 1024)
+        let churnSum = try lowVm.evaluate("""
+            (() => {
+                let sum = 0;
+                for (let i = 0; i < 400000; i++) {
+                    const o = { a: i, b: i + 1, c: [i, i + 2] };
+                    sum += o.c[1] - o.a;
+                }
+                return sum;
+            })();
+            """)
+        #expect(churnSum.asNumber == 800_000.0)
+        #expect(lowVm.heap.nurseryCapacityBytes > initialCap)
+        #expect(lowVm.statePtr.pointee.nurseryEnd == lowVm.heap.nurseryEnd)
+        #expect(lowVm.statePtr.pointee.barrierLimit == lowVm.heap.barrierLimit)
+
+        // Rollback to pre-growth checkpoint restores initial nurseryEnd cleanly (never throws incompatibleSnapshotLayout).
+        try lowVm.rollback(to: cpBeforeGrow)
+        #expect(lowVm.heap.nurseryCapacityBytes == initialCap)
+        #expect(lowVm.statePtr.pointee.nurseryEnd == lowVm.heap.nurseryEnd)
+        let forked = try cpBeforeGrow.fork()
+        #expect(forked.heap.nurseryCapacityBytes == initialCap)
+        #expect(try forked.evaluate("1 + 2").asNumber == 3.0)
+
+        // 2. High-survival retention shrinks 16 MiB nursery down toward 4 MiB.
+        let highVm = JSVM(
+            nurseryBytes: 16 * 1024 * 1024,
+            oldSemiSpaceBytes: 64 * 1024 * 1024,
+            maxOldSemiSpaceBytes: 256 * 1024 * 1024
+        )
+        #expect(highVm.heap.nurseryCapacityBytes == 16 * 1024 * 1024)
+        let keptCount = try highVm.evaluate("""
+            globalThis.retained = [];
+            for (let i = 0; i < 450000; i++) {
+                globalThis.retained.push({ id: i, tag: "k" + i, pair: [i, i + 1] });
+            }
+            globalThis.retained.length;
+            """)
+        #expect(keptCount.asNumber == 450_000.0)
+        #expect(highVm.heap.nurseryCapacityBytes < 16 * 1024 * 1024)
+        #expect(highVm.heap.nurseryCapacityBytes >= 4 * 1024 * 1024)
+        #expect(highVm.statePtr.pointee.nurseryEnd == highVm.heap.nurseryEnd)
+
+        // Explicit collectMajorGC resets nursery back to initial capacity and keeps data intact.
+        try highVm.collectMajorGC()
+        #expect(highVm.heap.nurseryCapacityBytes == 16 * 1024 * 1024)
+        #expect(try highVm.evaluate("globalThis.retained[449999].pair[1]").asNumber == 450_000.0)
+
+        // 3. setHeapLimit below 64 MiB disables growth cleanly after emptying nursery.
+        #expect(lowVm.setHeapLimit(32 * 1024 * 1024))
+        #expect(try lowVm.evaluate("(() => { let s = 0; for (let i = 0; i < 50000; i++) s += ({ v: i }).v; return s; })()").asNumber == 1_249_975_000.0)
+    }
 }

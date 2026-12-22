@@ -1743,6 +1743,8 @@ public final class JSVM: GCRootVisitor {
         self.statePtr.pointee.barrierLimit = heap.barrierLimit
         self.heap.cBarrierLimitPtr = (UnsafeMutableRawPointer(self.statePtr) + MemoryLayout<ChVmState>.offset(of: \ChVmState.barrierLimit)!)
             .assumingMemoryBound(to: UInt32.self)
+        self.heap.cNurseryEndPtr = (UnsafeMutableRawPointer(self.statePtr) + MemoryLayout<ChVmState>.offset(of: \ChVmState.nurseryEnd)!)
+            .assumingMemoryBound(to: UInt32.self)
         self.statePtr.pointee.oldPtr = heap.oldPtr
         self.statePtr.pointee.oldEnd = heap.oldFromEnd
         self.statePtr.pointee.picEpoch = 1
@@ -2126,6 +2128,7 @@ public final class JSVM: GCRootVisitor {
         }
         allFunctionProtosBuf?.deallocate()
         heap.cBarrierLimitPtr = nil
+        heap.cNurseryEndPtr = nil
         chamois_jit_destroy(statePtr)
         statePtr.deallocate()
         if let lockPtr = reentrantLock {
