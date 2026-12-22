@@ -504,6 +504,9 @@ static inline int ch_is_call_builtin_quicken_kind(uint16_t aux) {
     if (aux == CH_NATIVE_FAST_NONE) return 0;
     switch (aux) {
     case CH_NATIVE_FAST_GEN_NEXT:
+    case CH_NATIVE_FAST_ASYNC_GEN_NEXT:
+    case CH_NATIVE_FAST_ASYNC_GEN_RESUME:
+    case CH_NATIVE_FAST_ASYNC_CALL_METHOD:
     case CH_NATIVE_FAST_FN_CALL:
     case CH_NATIVE_FAST_FN_APPLY:
     case CH_NATIVE_FAST_REFLECT_APPLY:
@@ -539,6 +542,9 @@ static inline int ch_is_call_this_builtin_quicken_kind(uint16_t aux) {
     if (aux == CH_NATIVE_FAST_NONE) return 0;
     switch (aux) {
     case CH_NATIVE_FAST_GEN_NEXT:
+    case CH_NATIVE_FAST_ASYNC_GEN_NEXT:
+    case CH_NATIVE_FAST_ASYNC_GEN_RESUME:
+    case CH_NATIVE_FAST_ASYNC_CALL_METHOD:
     case CH_NATIVE_FAST_REFLECT_CONSTRUCT:
     case CH_NATIVE_FAST_CONSTRUCT_ARGS:
     case CH_NATIVE_FAST_CONSTRUCT_FORWARD:
@@ -725,6 +731,9 @@ static inline int ch_is_builtin_quicken_kind(uint16_t aux) {
     switch (aux) {
     case CH_NATIVE_FAST_BOUND:
     case CH_NATIVE_FAST_GEN_NEXT:
+    case CH_NATIVE_FAST_ASYNC_GEN_NEXT:
+    case CH_NATIVE_FAST_ASYNC_GEN_RESUME:
+    case CH_NATIVE_FAST_ASYNC_CALL_METHOD:
     case CH_NATIVE_FAST_REFLECT_CONSTRUCT:
     case CH_NATIVE_FAST_CONSTRUCT_ARGS:
     case CH_NATIVE_FAST_CONSTRUCT_FORWARD:
@@ -6795,6 +6804,96 @@ static __attribute__((noinline)) int ch_interp_array_concat(
     return 1;
 }
 
+/* Shared C fast path for resolving a pending pristine Promise with a primitive or a plain object
+ * proven non-thenable via vm->absentCache (thenAtom). Returns 1 if handled, 0 for Swift fallback. */
+static inline int ch_interp_async_resolve_fast(ChVmState *vm, uint64_t p, uint64_t val) {
+    if (vm->gcStress != 0 || vm->promiseShapeId == 0u || vm->promiseRecShapeId == 0u) return 0;
+    if (!ch_is_object(p) || ch_is_closure(val)) return 0;
+    const uint8_t *cage = vm->cageBase;
+    if (ch_is_object(val)) {
+        if (val == p || vm->thenAtom == 0u || !ch_interp_absent_cache_hit(vm, cage, val, vm->thenAtom)) {
+            return 0;
+        }
+    }
+    const uint32_t pOff = ch_as_ptr(p);
+    if (pOff == 0u) return 0;
+    ChObjectCell poc;
+    memcpy(&poc, cage + pOff, sizeof(poc));
+    if (poc.header.kind != CH_CELL_OBJECT || poc.header.extra != vm->promiseShapeId || poc.header.aux < 3u) return 0;
+    uint32_t pSlots[3];
+    memcpy(pSlots, cage + pOff + sizeof(ChObjectCell), sizeof(pSlots));
+    if (pSlots[0] != CH_STAG_SMI) {
+        /* Already settled: no-op. */
+        return 1;
+    }
+    uint64_t onF = CH_ETAG_UNDEFINED;
+    int hasReaction = 0;
+    const uint32_t rxSv = pSlots[2];
+    if (rxSv != CH_SV_UNDEFINED) {
+        if ((rxSv & CH_STAG_MASK) == CH_STAG_CLOSURE) {
+            const uint32_t stepOff = rxSv & ~7u;
+            if (stepOff == 0u) return 0;
+            onF = CH_PTAG_CLOSURE | (uint64_t)stepOff;
+            if (!ch_interp_microtask_has_room(vm)) return 0;
+            hasReaction = 1;
+        } else if ((rxSv & CH_STAG_MASK) == CH_STAG_OBJECT) {
+            const uint32_t recOff = rxSv & ~7u;
+            if (recOff == 0u) return 0;
+            ChObjectCell roc;
+            memcpy(&roc, cage + recOff, sizeof(roc));
+            if (roc.header.kind != CH_CELL_OBJECT || roc.header.extra != vm->promiseRecShapeId || roc.header.aux < 3u) return 0;
+            uint32_t rSlots[3];
+            memcpy(rSlots, cage + recOff + sizeof(ChObjectCell), sizeof(rSlots));
+            if (rSlots[2] != CH_SV_UNDEFINED) return 0;
+            onF = ch_unpack_sv(cage, rSlots[0]);
+            if (!ch_is_closure(onF)) return 0;
+            if (!ch_interp_microtask_has_room(vm)) return 0;
+            hasReaction = 1;
+        } else {
+            return 0;
+        }
+    }
+    uint32_t valSv;
+    if (!ch_try_pack_sv_fast(vm, val, &valSv)) return 0;
+    const uint32_t newSlots[3] = { (1u << 3) | CH_STAG_SMI, valSv, CH_SV_UNDEFINED };
+    memcpy(vm->cageBase + pOff + sizeof(ChObjectCell), newSlots, sizeof(newSlots));
+    ch_check_write_barrier(vm, pOff, valSv);
+    if (hasReaction) {
+        (void)ch_interp_queue_microtask_fast(vm, onF, val, 1u, 0u);
+    }
+    return 1;
+}
+
+/* Shared C fast path for awaiting `awaited` and resuming single closure `stepFn(val, isRej)`. */
+static inline int ch_interp_await_then_step_fast(ChVmState *vm, uint64_t awaited, uint64_t stepFn) {
+    if (vm->gcStress != 0 || !ch_is_closure(stepFn)) return 0;
+    if (!ch_is_object(awaited) && !ch_is_closure(awaited)) {
+        return ch_interp_queue_microtask_fast(vm, stepFn, awaited, 1u, 0u);
+    }
+    const uint8_t *cage = vm->cageBase;
+    uint32_t vOff = 0u;
+    if (!ch_interp_is_pristine_promise(vm, cage, awaited, &vOff)) return 0;
+    uint32_t pSlots[3];
+    memcpy(pSlots, cage + vOff + sizeof(ChObjectCell), sizeof(pSlots));
+    if (pSlots[0] == ((1u << 3) | CH_STAG_SMI)) {
+        const uint64_t res = ch_unpack_sv(cage, pSlots[1]);
+        return ch_interp_queue_microtask_fast(vm, stepFn, res, 1u, 0u);
+    }
+    if (pSlots[0] == ((2u << 3) | CH_STAG_SMI)) {
+        const uint64_t res = ch_unpack_sv(cage, pSlots[1]);
+        return ch_interp_queue_microtask_fast(vm, stepFn, res, 1u, CH_MICROTASK_FLAG_ARG1_TRUE);
+    }
+    if (pSlots[0] == CH_STAG_SMI && pSlots[2] == CH_SV_UNDEFINED) {
+        const uint32_t sOff = ch_as_ptr(stepFn);
+        if (sOff == 0u) return 0;
+        const uint32_t stepSv = sOff | CH_STAG_CLOSURE;
+        memcpy(vm->cageBase + vOff + sizeof(ChObjectCell) + 8u, &stepSv, 4);
+        ch_check_write_barrier(vm, vOff, stepSv);
+        return 1;
+    }
+    return 0;
+}
+
 static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
     const uint8_t *cage = vm->cageBase;
     switch (kind) {
@@ -7304,58 +7403,16 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
         *out = CH_PTAG_OBJECT | (uint64_t)off;
         return 1;
     }
-    case CH_NATIVE_FAST_ASYNC_RESOLVE: {
-        if (vm->gcStress != 0 || argc < 1u || vm->promiseShapeId == 0u || vm->promiseRecShapeId == 0u) return 0;
-        const uint64_t p = args[0];
-        const uint64_t val = argc >= 2u ? args[1] : CH_ETAG_UNDEFINED;
-        if (!ch_is_object(p) || ch_is_object(val) || ch_is_closure(val)) return 0;
-        const uint32_t pOff = ch_as_ptr(p);
-        if (pOff == 0u) return 0;
-        ChObjectCell poc;
-        memcpy(&poc, cage + pOff, sizeof(poc));
-        if (poc.header.kind != CH_CELL_OBJECT || poc.header.extra != vm->promiseShapeId || poc.header.aux < 3u) return 0;
-        uint32_t pSlots[3];
-        memcpy(pSlots, cage + pOff + sizeof(ChObjectCell), sizeof(pSlots));
-        if (pSlots[0] != CH_STAG_SMI) {
-            /* Already settled: no-op. */
-            *out = CH_ETAG_UNDEFINED;
+    case CH_NATIVE_FAST_ASYNC_ITER_STEP_CHECK:
+        if (argc >= 1u && (ch_is_object(args[0]) || ch_is_closure(args[0]))) {
+            *out = args[0];
             return 1;
         }
-        uint64_t onF = CH_ETAG_UNDEFINED;
-        int hasReaction = 0;
-        const uint32_t rxSv = pSlots[2];
-        if (rxSv != CH_SV_UNDEFINED) {
-            if ((rxSv & CH_STAG_MASK) == CH_STAG_CLOSURE) {
-                const uint32_t stepOff = rxSv & ~7u;
-                if (stepOff == 0u) return 0;
-                onF = CH_PTAG_CLOSURE | (uint64_t)stepOff;
-                if (!ch_interp_microtask_has_room(vm)) return 0;
-                hasReaction = 1;
-            } else if ((rxSv & CH_STAG_MASK) == CH_STAG_OBJECT) {
-                const uint32_t recOff = rxSv & ~7u;
-                if (recOff == 0u) return 0;
-                ChObjectCell roc;
-                memcpy(&roc, cage + recOff, sizeof(roc));
-                if (roc.header.kind != CH_CELL_OBJECT || roc.header.extra != vm->promiseRecShapeId || roc.header.aux < 3u) return 0;
-                uint32_t rSlots[3];
-                memcpy(rSlots, cage + recOff + sizeof(ChObjectCell), sizeof(rSlots));
-                if (rSlots[2] != CH_SV_UNDEFINED) return 0; /* child Promise present -> Swift */
-                onF = ch_unpack_sv(cage, rSlots[0]);
-                if (!ch_is_closure(onF)) return 0;
-                if (!ch_interp_microtask_has_room(vm)) return 0;
-                hasReaction = 1;
-            } else {
-                return 0;
-            }
-        }
-        uint32_t valSv;
-        if (!ch_try_pack_sv_fast(vm, val, &valSv)) return 0;
-        const uint32_t newSlots[3] = { (1u << 3) | CH_STAG_SMI, valSv, CH_SV_UNDEFINED };
-        memcpy(vm->cageBase + pOff + sizeof(ChObjectCell), newSlots, sizeof(newSlots));
-        ch_check_write_barrier(vm, pOff, valSv);
-        if (hasReaction) {
-            (void)ch_interp_queue_microtask_fast(vm, onF, val, 1u, 0u);
-        }
+        return 0;
+    case CH_NATIVE_FAST_ASYNC_RESOLVE: {
+        if (argc < 1u) return 0;
+        const uint64_t val = argc >= 2u ? args[1] : CH_ETAG_UNDEFINED;
+        if (!ch_interp_async_resolve_fast(vm, args[0], val)) return 0;
         *out = CH_ETAG_UNDEFINED;
         return 1;
     }
@@ -7363,39 +7420,9 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
         if (vm->gcStress != 0 || argc < 2u || vm->promiseRecShapeId == 0u) return 0;
         const uint64_t awaited = args[0];
         if (argc == 2u) {
-            const uint64_t stepFn = args[1];
-            if (!ch_is_closure(stepFn)) return 0;
-            if (!ch_is_object(awaited) && !ch_is_closure(awaited)) {
-                if (!ch_interp_queue_microtask_fast(vm, stepFn, awaited, 1u, 0u)) return 0;
-                *out = CH_ETAG_UNDEFINED;
-                return 1;
-            }
-            uint32_t vOff = 0u;
-            if (!ch_interp_is_pristine_promise(vm, cage, awaited, &vOff)) return 0;
-            uint32_t pSlots[3];
-            memcpy(pSlots, cage + vOff + sizeof(ChObjectCell), sizeof(pSlots));
-            if (pSlots[0] == ((1u << 3) | CH_STAG_SMI)) {
-                const uint64_t res = ch_unpack_sv(cage, pSlots[1]);
-                if (!ch_interp_queue_microtask_fast(vm, stepFn, res, 1u, 0u)) return 0;
-                *out = CH_ETAG_UNDEFINED;
-                return 1;
-            }
-            if (pSlots[0] == ((2u << 3) | CH_STAG_SMI)) {
-                const uint64_t res = ch_unpack_sv(cage, pSlots[1]);
-                if (!ch_interp_queue_microtask_fast(vm, stepFn, res, 1u, CH_MICROTASK_FLAG_ARG1_TRUE)) return 0;
-                *out = CH_ETAG_UNDEFINED;
-                return 1;
-            }
-            if (pSlots[0] == CH_STAG_SMI && pSlots[2] == CH_SV_UNDEFINED) {
-                const uint32_t sOff = ch_as_ptr(stepFn);
-                if (sOff == 0u) return 0;
-                const uint32_t stepSv = sOff | CH_STAG_CLOSURE;
-                memcpy(vm->cageBase + vOff + sizeof(ChObjectCell) + 8u, &stepSv, 4);
-                ch_check_write_barrier(vm, vOff, stepSv);
-                *out = CH_ETAG_UNDEFINED;
-                return 1;
-            }
-            return 0;
+            if (!ch_interp_await_then_step_fast(vm, awaited, args[1])) return 0;
+            *out = CH_ETAG_UNDEFINED;
+            return 1;
         }
         const uint64_t onF = args[1];
         const uint64_t onR = args[2];
@@ -8369,6 +8396,356 @@ static __attribute__((noinline)) int32_t ch_interp_coll_for_each(
     return st;
 }
 
+/* C fast path for AsyncGenerator step execution (shared by AsyncGenerator.prototype.next and
+ * agResumeNative). Runs $ch_g_step directly in the C interpreter and handles await suspension and
+ * yield/return settlement without bouncing to Swift; falls back to agFinishNative for edge cases
+ * (thenables, thrown errors, cold absentCache, or queued concurrent requests). */
+static __attribute__((noinline)) int32_t ch_interp_async_gen_step_common(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    const uint32_t *ip,
+    uint64_t genVal,
+    uint64_t pVal,
+    uint32_t stepOff,
+    uint32_t stepFnId,
+    int32_t stepCmd,
+    uint64_t argVal,
+    int outIsNext,
+    uint64_t *out
+) {
+    const ChFuncMeta *cfm = &vm->funcs[stepFnId];
+    const uint32_t stepRegs = cfm->numRegs;
+    const uint32_t extra = 2u > stepRegs ? 2u : 0u;
+    uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
+    uint64_t *newRegs = base + extra;
+    const uint64_t cmdVal = ch_f64_to_u64_nonan((double)stepCmd);
+    if (extra != 0u) {
+        base[0] = cmdVal;
+        base[1] = argVal;
+    }
+    if (stepRegs > 0u) newRegs[0] = cmdVal;
+    if (stepRegs > 1u) newRegs[1] = argVal;
+    const uint32_t copy = 2u < stepRegs ? 2u : stepRegs;
+    ch_fill_undefined_regs(newRegs + copy, stepRegs - copy);
+
+    vm->fp = fp;
+    if (ip != NULL) vm->curIp = ip;
+    uint64_t roots[3] = { genVal, pVal, CH_ETAG_UNDEFINED };
+    ChRootBlock block = { vm->cRootChain, roots, 3u, 0u };
+    vm->cRootChain = &block;
+
+    ChCallFrame *frame = fp + 1;
+    const uint32_t *callerIp = vm->curIp;
+    frame->savedIp = callerIp;
+    frame->savedRegs = NULL;
+    frame->savedIcs = NULL;
+    frame->savedFm = NULL;
+    frame->regs = newRegs;
+    frame->argPtr = extra != 0u ? base : newRegs;
+    frame->fnId = stepFnId;
+    frame->closure = stepOff;
+    frame->thisVal = CH_ETAG_UNDEFINED;
+    frame->newTarget = CH_ETAG_UNDEFINED;
+    frame->argc = 2u;
+    frame->dstReg = 0;
+    frame->tryDepth = 0;
+
+    vm->fp = frame;
+    vm->hostCallDepth++;
+    uint64_t res = CH_ETAG_UNDEFINED;
+    int32_t st;
+    const ChAotFn aotFn = cfm->aotFn;
+    if (aotFn != NULL && vm->aotDepth < CH_AOT_MAX_DEPTH) {
+        vm->aotDepth++;
+        st = aotFn(vm, frame, &res);
+        vm->aotDepth--;
+    } else {
+        st = chamois_dispatch_run(vm, frame, &res);
+    }
+    vm->hostCallDepth--;
+    vm->fp = fp;
+    vm->curIp = callerIp;
+
+    if (__builtin_expect(st != CH_DISPATCH_OK, 0)) {
+        if (st == CH_DISPATCH_THROW) {
+            roots[2] = vm->exception;
+            vm->exception = CH_ETAG_UNDEFINED;
+            const uint64_t fArgs[3] = { roots[1], roots[2], ch_f64_to_u64_nonan(2.0) };
+            uint64_t fOut = CH_ETAG_UNDEFINED;
+            ch_sync_before_slow(vm, fp, ip);
+            const int32_t fst = vm->ops.callNativeId(vm, vm->agFinishNativeId, roots[0], fArgs, 3u, &fOut);
+            vm->cRootChain = block.prev;
+            vm->fp = fp;
+            if (fst != CH_DISPATCH_OK) return fst;
+            *out = outIsNext ? roots[1] : CH_ETAG_UNDEFINED;
+            return CH_DISPATCH_OK;
+        }
+        vm->cRootChain = block.prev;
+        vm->fp = fp;
+        return st;
+    }
+
+    roots[2] = res;
+    uint8_t *cage = vm->cageBase;
+    if (__builtin_expect(ch_is_object(res) && ch_is_object(roots[0]), 1)) {
+        const uint32_t resOff = ch_as_ptr(res);
+        const uint32_t genOff = ch_as_ptr(roots[0]);
+        if (__builtin_expect(resOff != 0u && genOff != 0u, 1)) {
+            ChCellHeader rh, gh;
+            memcpy(&rh, cage + resOff, sizeof(rh));
+            memcpy(&gh, cage + genOff, sizeof(gh));
+            if (rh.kind == CH_CELL_OBJECT && gh.kind == CH_CELL_OBJECT &&
+                gh.extra == vm->asyncGenShapeId && gh.aux >= 6u && (gh.flags & CH_FLAG_FROZEN) == 0) {
+                uint32_t gSlots[6];
+                memcpy(gSlots, cage + genOff + sizeof(ChObjectCell), sizeof(gSlots));
+                if (vm->asyncAwaitMarkerShapeId != 0u && rh.extra == vm->asyncAwaitMarkerShapeId && rh.aux >= 2u) {
+                    uint32_t aSlots[2];
+                    memcpy(aSlots, cage + resOff + sizeof(ChObjectCell), sizeof(aSlots));
+                    if (aSlots[1] == CH_SV_TRUE) {
+                        const uint64_t awaited = ch_unpack_sv(cage, aSlots[0]);
+                        const uint64_t resumeCl = ch_unpack_sv(cage, gSlots[5]);
+                        if (ch_interp_await_then_step_fast(vm, awaited, resumeCl)) {
+                            vm->cRootChain = block.prev;
+                            *out = outIsNext ? roots[1] : CH_ETAG_UNDEFINED;
+                            return CH_DISPATCH_OK;
+                        }
+                        roots[2] = awaited;
+                        const uint64_t fArgs[3] = { roots[1], roots[2], ch_f64_to_u64_nonan(0.0) };
+                        uint64_t fOut = CH_ETAG_UNDEFINED;
+                        ch_sync_before_slow(vm, fp, ip);
+                        const int32_t fst = vm->ops.callNativeId(vm, vm->agFinishNativeId, roots[0], fArgs, 3u, &fOut);
+                        vm->cRootChain = block.prev;
+                        vm->fp = fp;
+                        if (fst != CH_DISPATCH_OK) return fst;
+                        *out = outIsNext ? roots[1] : CH_ETAG_UNDEFINED;
+                        return CH_DISPATCH_OK;
+                    }
+                } else if (vm->iterResultShape != 0u && rh.extra == vm->iterResultShape && rh.aux >= 2u &&
+                           gSlots[2] == CH_SV_UNDEFINED) {
+                    uint32_t doneSv;
+                    memcpy(&doneSv, cage + resOff + sizeof(ChObjectCell) + 4u, 4);
+                    const int isDone = (doneSv == CH_SV_TRUE) ? 1
+                        : (doneSv == CH_SV_FALSE) ? 0
+                        : ch_inline_truthy_cage(cage, ch_unpack_sv(cage, doneSv));
+                    if (ch_interp_async_resolve_fast(vm, roots[1], res)) {
+                        const uint32_t newState = isDone ? ((3u << 3) | CH_STAG_SMI) : ((2u << 3) | CH_STAG_SMI);
+                        const uint32_t undefSv = CH_SV_UNDEFINED;
+                        memcpy(cage + genOff + sizeof(ChObjectCell) + 4u, &newState, 4);
+                        memcpy(cage + genOff + sizeof(ChObjectCell) + 16u, &undefSv, 4);
+                        vm->cRootChain = block.prev;
+                        *out = outIsNext ? roots[1] : CH_ETAG_UNDEFINED;
+                        return CH_DISPATCH_OK;
+                    }
+                }
+            }
+        }
+    }
+
+    const uint64_t fArgs[3] = { roots[1], roots[2], ch_f64_to_u64_nonan(1.0) };
+    uint64_t fOut = CH_ETAG_UNDEFINED;
+    ch_sync_before_slow(vm, fp, ip);
+    const int32_t fst = vm->ops.callNativeId(vm, vm->agFinishNativeId, roots[0], fArgs, 3u, &fOut);
+    vm->cRootChain = block.prev;
+    vm->fp = fp;
+    if (fst != CH_DISPATCH_OK) return fst;
+    *out = outIsNext ? roots[1] : CH_ETAG_UNDEFINED;
+    return CH_DISPATCH_OK;
+}
+
+static __attribute__((noinline)) int32_t ch_interp_async_gen_next(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    const uint32_t *ip,
+    uint64_t thisVal,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out
+) {
+    if (fp == NULL || vm->gcStress != 0 || vm->hasFuelLimit != 0 ||
+        vm->asyncGenShapeId == 0u || vm->iterResultShape == 0u ||
+        vm->promiseShapeId == 0u || vm->promiseProto == 0u || vm->objectProto == 0u ||
+        vm->agFinishNativeId == UINT32_MAX ||
+        vm->hostCallDepth >= vm->hostCallDepthMax ||
+        (vm->hostCallDepth >= 16u && ch_interp_native_stack_low()) ||
+        !ch_is_object(thisVal)) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    const uint32_t genOff = ch_as_ptr(thisVal);
+    if (genOff == 0u) return CH_DISPATCH_FALLBACK;
+    uint8_t *cage = vm->cageBase;
+    ChCellHeader gh;
+    memcpy(&gh, cage + genOff, sizeof(gh));
+    if (gh.kind != CH_CELL_OBJECT || gh.extra != vm->asyncGenShapeId ||
+        gh.aux < 6u || (gh.flags & CH_FLAG_FROZEN) != 0) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    uint32_t gSlots[6];
+    memcpy(gSlots, cage + genOff + sizeof(ChObjectCell), sizeof(gSlots));
+    if ((gSlots[0] & CH_STAG_MASK) != CH_STAG_CLOSURE || (gSlots[1] & CH_STAG_MASK) != CH_STAG_SMI ||
+        gSlots[2] != CH_SV_UNDEFINED || gSlots[4] != CH_SV_UNDEFINED) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    const int32_t state = (int32_t)gSlots[1] >> 3;
+    const uint32_t cellSz = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~(size_t)7u);
+    if (state == 3) {
+        const uint32_t base = vm->nurseryPtr;
+        const uint32_t total = cellSz * 2u;
+        if (base + total > vm->nurseryEnd || base + total < base) return CH_DISPATCH_FALLBACK;
+        vm->nurseryPtr = base + total;
+        const uint32_t irOff = base;
+        const uint32_t pOff = base + cellSz;
+        ChObjectCell irCell = { { CH_CELL_OBJECT, 0u, 4u, vm->iterResultShape }, 0u, vm->objectProto };
+        memcpy(cage + irOff, &irCell, sizeof(irCell));
+        const uint32_t irSlots[4] = { CH_SV_UNDEFINED, CH_SV_TRUE, CH_SV_UNDEFINED, CH_SV_UNDEFINED };
+        memcpy(cage + irOff + sizeof(ChObjectCell), irSlots, sizeof(irSlots));
+        ChObjectCell pCell = { { CH_CELL_OBJECT, 0u, 4u, vm->promiseShapeId }, 0u, vm->promiseProto };
+        memcpy(cage + pOff, &pCell, sizeof(pCell));
+        const uint32_t pSlots[4] = { (1u << 3) | CH_STAG_SMI, irOff | CH_STAG_OBJECT, CH_SV_UNDEFINED, CH_SV_UNDEFINED };
+        memcpy(cage + pOff + sizeof(ChObjectCell), pSlots, sizeof(pSlots));
+        *out = CH_PTAG_OBJECT | (uint64_t)pOff;
+        return CH_DISPATCH_OK;
+    }
+    if (state != 0 && state != 2) return CH_DISPATCH_FALLBACK;
+    if ((gSlots[5] & CH_STAG_MASK) != CH_STAG_CLOSURE) return CH_DISPATCH_FALLBACK;
+    const uint32_t stepOff = gSlots[0] & ~7u;
+    if (stepOff == 0u) return CH_DISPATCH_FALLBACK;
+    ChCellHeader sh;
+    memcpy(&sh, cage + stepOff, sizeof(sh));
+    if (sh.kind != CH_CELL_CLOSURE || (sh.flags & CH_FLAG_CLASS_CTOR) != 0) return CH_DISPATCH_FALLBACK;
+    const uint32_t stepFnId = sh.extra;
+    if ((stepFnId & CH_UNMAT_FN_BIT) != 0u || stepFnId >= vm->numFuncs) return CH_DISPATCH_FALLBACK;
+    const ChFuncMeta *cfm = &vm->funcs[stepFnId];
+    if (cfm->pad1 != (uint16_t)vm->padFast) return CH_DISPATCH_FALLBACK;
+    if (cfm->aotFn != NULL && vm->aotDepth >= CH_AOT_MAX_DEPTH) return CH_DISPATCH_FALLBACK;
+    const uint32_t stepRegs = cfm->numRegs;
+    const uint32_t extra = 2u > stepRegs ? 2u : 0u;
+    uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
+    if (fp + 1 >= vm->frameEnd || base + extra + stepRegs > vm->regEnd) return CH_DISPATCH_FALLBACK;
+    const uint32_t pOff = vm->nurseryPtr;
+    if (pOff + cellSz > vm->nurseryEnd || pOff + cellSz < pOff) return CH_DISPATCH_FALLBACK;
+    vm->nurseryPtr = pOff + cellSz;
+    ChObjectCell pCell = { { CH_CELL_OBJECT, 0u, 4u, vm->promiseShapeId }, 0u, vm->promiseProto };
+    memcpy(cage + pOff, &pCell, sizeof(pCell));
+    const uint32_t pSlots[4] = { CH_STAG_SMI, CH_SV_UNDEFINED, CH_SV_UNDEFINED, CH_SV_UNDEFINED };
+    memcpy(cage + pOff + sizeof(ChObjectCell), pSlots, sizeof(pSlots));
+    const uint32_t stateRunning = (1u << 3) | CH_STAG_SMI;
+    const uint32_t pSv = pOff | CH_STAG_OBJECT;
+    memcpy(cage + genOff + sizeof(ChObjectCell) + 4u, &stateRunning, 4);
+    memcpy(cage + genOff + sizeof(ChObjectCell) + 16u, &pSv, 4);
+    ch_check_write_barrier(vm, genOff, pSv);
+    const uint64_t argVal = argc > 0u ? args[0] : CH_ETAG_UNDEFINED;
+    return ch_interp_async_gen_step_common(
+        vm, fp, ip, thisVal, CH_PTAG_OBJECT | (uint64_t)pOff, stepOff, stepFnId, 0, argVal, 1, out
+    );
+}
+
+static __attribute__((noinline)) int32_t ch_interp_async_gen_resume(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    const uint32_t *ip,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out
+) {
+    if (fp == NULL || argc < 2u || vm->gcStress != 0 || vm->hasFuelLimit != 0 ||
+        vm->asyncGenShapeId == 0u || vm->iterResultShape == 0u ||
+        vm->agFinishNativeId == UINT32_MAX ||
+        vm->hostCallDepth >= vm->hostCallDepthMax ||
+        (vm->hostCallDepth >= 16u && ch_interp_native_stack_low()) ||
+        !ch_is_object(args[0])) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    const uint64_t genVal = args[0];
+    const uint32_t genOff = ch_as_ptr(genVal);
+    if (genOff == 0u) return CH_DISPATCH_FALLBACK;
+    const uint8_t *cage = vm->cageBase;
+    ChCellHeader gh;
+    memcpy(&gh, cage + genOff, sizeof(gh));
+    if (gh.kind != CH_CELL_OBJECT || gh.extra != vm->asyncGenShapeId ||
+        gh.aux < 6u || (gh.flags & CH_FLAG_FROZEN) != 0) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    uint32_t gSlots[6];
+    memcpy(gSlots, cage + genOff + sizeof(ChObjectCell), sizeof(gSlots));
+    if ((gSlots[0] & CH_STAG_MASK) != CH_STAG_CLOSURE ||
+        gSlots[1] != ((1u << 3) | CH_STAG_SMI) ||
+        (gSlots[4] & CH_STAG_MASK) != CH_STAG_OBJECT ||
+        (gSlots[4] & ~7u) == 0u) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    const uint32_t stepOff = gSlots[0] & ~7u;
+    if (stepOff == 0u) return CH_DISPATCH_FALLBACK;
+    ChCellHeader sh;
+    memcpy(&sh, cage + stepOff, sizeof(sh));
+    if (sh.kind != CH_CELL_CLOSURE || (sh.flags & CH_FLAG_CLASS_CTOR) != 0) return CH_DISPATCH_FALLBACK;
+    const uint32_t stepFnId = sh.extra;
+    if ((stepFnId & CH_UNMAT_FN_BIT) != 0u || stepFnId >= vm->numFuncs) return CH_DISPATCH_FALLBACK;
+    const ChFuncMeta *cfm = &vm->funcs[stepFnId];
+    if (cfm->pad1 != (uint16_t)vm->padFast) return CH_DISPATCH_FALLBACK;
+    if (cfm->aotFn != NULL && vm->aotDepth >= CH_AOT_MAX_DEPTH) return CH_DISPATCH_FALLBACK;
+    const uint32_t stepRegs = cfm->numRegs;
+    const uint32_t extra = 2u > stepRegs ? 2u : 0u;
+    uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
+    if (fp + 1 >= vm->frameEnd || base + extra + stepRegs > vm->regEnd) return CH_DISPATCH_FALLBACK;
+    const uint64_t pVal = CH_PTAG_OBJECT | (uint64_t)(gSlots[4] & ~7u);
+    const int32_t stepCmd = (argc >= 3u && args[2] == CH_ETAG_TRUE) ? 4 : 3;
+    return ch_interp_async_gen_step_common(
+        vm, fp, ip, genVal, pVal, stepOff, stepFnId, stepCmd, args[1], 0, out
+    );
+}
+
+static inline uint32_t ch_aot_ready_closure_fn(const ChVmState *vm, uint64_t target, uint8_t forbidFlag);
+
+static __attribute__((noinline)) int32_t ch_interp_async_call_method(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    const uint32_t *ip,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out
+) {
+    if (argc < 2u || vm->hasFuelLimit != 0) return CH_DISPATCH_FALLBACK;
+    const uint64_t thisObj = args[0];
+    const uint64_t fn = args[1];
+    const uint64_t *callArgs = args + 2;
+    const uint32_t callArgc = argc - 2u;
+    if (ch_is_object(fn)) {
+        const uint32_t fOff = ch_as_ptr(fn);
+        if (fOff == 0u) return CH_DISPATCH_FALLBACK;
+        ChCellHeader fh;
+        memcpy(&fh, vm->cageBase + fOff, sizeof(fh));
+        if (fh.kind == CH_CELL_NATIVE_FN && (fh.flags & CH_FLAG_JSI_HOST_FN) == 0) {
+            if (fh.aux == CH_NATIVE_FAST_ASYNC_GEN_NEXT) {
+                return ch_interp_async_gen_next(vm, fp, ip, thisObj, callArgs, callArgc, out);
+            }
+            if (fh.aux != CH_NATIVE_FAST_NONE && ch_is_direct_interp_builtin_kind(fh.aux)) {
+                if (ch_interp_call_builtin(vm, fh.aux, thisObj, callArgs, callArgc, out)) {
+                    return CH_DISPATCH_OK;
+                }
+            }
+        }
+    } else if (ch_is_closure(fn) && fp != NULL && vm->hostCallDepth < vm->hostCallDepthMax &&
+               (vm->hostCallDepth < 16u || !ch_interp_native_stack_low())) {
+        const uint32_t clOff = ch_as_ptr(fn);
+        if (clOff != 0u) {
+            const uint32_t fnId = ch_aot_ready_closure_fn(vm, fn, CH_FLAG_CLASS_CTOR);
+            if (fnId != UINT32_MAX) {
+                const uint32_t numRegs = vm->funcs[fnId].numRegs;
+                const uint32_t extra = callArgc > numRegs ? callArgc : 0u;
+                uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
+                if (fp + 1 < vm->frameEnd && base + extra + numRegs <= vm->regEnd) {
+                    vm->fp = fp;
+                    if (ip != NULL) vm->curIp = ip;
+                    const int32_t st = ch_interp_call_closure_nested(vm, clOff, fnId, thisObj, callArgs, callArgc, out);
+                    vm->fp = fp;
+                    return st;
+                }
+            }
+        }
+    }
+    return CH_DISPATCH_FALLBACK;
+}
+
 static __attribute__((noinline)) int32_t ch_interp_call_native(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint32_t dst, uint64_t *out) {
     if (ch_is_object(callee)) {
         const uint32_t off = ch_as_ptr(callee);
@@ -8378,6 +8755,15 @@ static __attribute__((noinline)) int32_t ch_interp_call_native(ChVmState *vm, Ch
             if (hdr.kind == CH_CELL_NATIVE_FN && (hdr.flags & CH_FLAG_JSI_HOST_FN) == 0) {
                 if (hdr.aux == CH_NATIVE_FAST_GEN_NEXT) {
                     const int32_t st = ch_interp_gen_next(vm, fp, ip, thisVal, args, argc, out);
+                    if (st != CH_DISPATCH_FALLBACK) return st;
+                } else if (hdr.aux == CH_NATIVE_FAST_ASYNC_GEN_NEXT) {
+                    const int32_t st = ch_interp_async_gen_next(vm, fp, ip, thisVal, args, argc, out);
+                    if (st != CH_DISPATCH_FALLBACK) return st;
+                } else if (hdr.aux == CH_NATIVE_FAST_ASYNC_GEN_RESUME) {
+                    const int32_t st = ch_interp_async_gen_resume(vm, fp, ip, args, argc, out);
+                    if (st != CH_DISPATCH_FALLBACK) return st;
+                } else if (hdr.aux == CH_NATIVE_FAST_ASYNC_CALL_METHOD) {
+                    const int32_t st = ch_interp_async_call_method(vm, fp, ip, args, argc, out);
                     if (st != CH_DISPATCH_FALLBACK) return st;
                 } else if (hdr.aux == CH_NATIVE_FAST_BOUND) {
                     if (ch_interp_bound_frame(vm, fp, ip, ics, off, args, argc, dst) != NULL) return CH_INTERP_FRAME_PUSHED;
@@ -15023,6 +15409,15 @@ static int32_t chamois_aot_call_native_c(ChVmState *vm, ChCallFrame *fp, uint64_
                 if ((hdr.flags & CH_FLAG_JSI_HOST_FN) == 0) {
                     if (hdr.aux == CH_NATIVE_FAST_GEN_NEXT && fp != NULL) {
                         const int32_t st = ch_interp_gen_next(vm, fp, NULL, thisVal, args, argc, outRet);
+                        if (st != CH_DISPATCH_FALLBACK) return st;
+                    } else if (hdr.aux == CH_NATIVE_FAST_ASYNC_GEN_NEXT && fp != NULL) {
+                        const int32_t st = ch_interp_async_gen_next(vm, fp, NULL, thisVal, args, argc, outRet);
+                        if (st != CH_DISPATCH_FALLBACK) return st;
+                    } else if (hdr.aux == CH_NATIVE_FAST_ASYNC_GEN_RESUME && fp != NULL) {
+                        const int32_t st = ch_interp_async_gen_resume(vm, fp, NULL, args, argc, outRet);
+                        if (st != CH_DISPATCH_FALLBACK) return st;
+                    } else if (hdr.aux == CH_NATIVE_FAST_ASYNC_CALL_METHOD && fp != NULL) {
+                        const int32_t st = ch_interp_async_call_method(vm, fp, NULL, args, argc, outRet);
                         if (st != CH_DISPATCH_FALLBACK) return st;
                     } else if (hdr.aux == CH_NATIVE_FAST_BOUND && fp != NULL && vm->hasFuelLimit == 0 &&
                         vm->boundFnShape != 0 && vm->hostCallDepth < vm->hostCallDepthMax && vm->aotDepth < CH_AOT_MAX_DEPTH) {

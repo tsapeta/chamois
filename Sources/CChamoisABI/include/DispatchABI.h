@@ -638,6 +638,10 @@ typedef struct {
 #define CH_NATIVE_FAST_SET_VALUES            142u
 #define CH_NATIVE_FAST_SET_ENTRIES           143u
 #define CH_NATIVE_FAST_ITER_SELF             144u
+#define CH_NATIVE_FAST_ASYNC_ITER_STEP_CHECK 145u
+#define CH_NATIVE_FAST_ASYNC_CALL_METHOD     146u
+#define CH_NATIVE_FAST_ASYNC_GEN_NEXT        147u
+#define CH_NATIVE_FAST_ASYNC_GEN_RESUME      148u
 
 #define CH_FREEZE_CACHE_SIZE                 256u
 #define CH_FREEZE_CACHE_MASK                 255u
@@ -1926,6 +1930,12 @@ struct ChVmState {
     uint32_t regExpCtorSpeciesSlot;
     uint32_t regExpCtorSpeciesGetterId;
     uint64_t regExpCtor;
+    /* Global atom id of "then" for absentCache non-thenable plain-object checks in async resolve. */
+    uint32_t thenAtom;
+    /* AsyncGenerator C fast-path metadata (main realm; 0 / UINT32_MAX when unavailable). */
+    uint32_t asyncGenShapeId;
+    uint32_t asyncAwaitMarkerShapeId;
+    uint32_t agFinishNativeId;
     /* Lazily allocated parallel table of direct register-passing AOT entrypoints (NULL until AOT attaches). */
     ChAotRegFn *funcAotRegFns;
 };

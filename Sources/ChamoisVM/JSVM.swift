@@ -807,6 +807,12 @@ public final class JSVM: GCRootVisitor {
     var pristinePromiseCtorShape: UInt32 = 0
     var pristinePromiseCtorResolveSlot: UInt32 = .max
     var settlePromiseHook: ((JSVM, JSValue, Int, JSValue) throws -> Void)? = nil
+    var allocPromiseHook: ((JSVM) throws -> JSValue)? = nil
+    var awaitDirectHook: ((JSVM, JSValue, JSValue) throws -> Void)? = nil
+    var thenAtomCached: UInt32 = 0
+    var asyncGenShapeId: UInt32 = 0
+    var asyncAwaitMarkerShapeId: UInt32 = 0
+    var agFinishNativeId: UInt32 = .max
     var mapIterShapeId: UInt32 = 0
     var setIterShapeId: UInt32 = 0
     var pristineMapProtoShape: UInt32 = 0
@@ -1989,6 +1995,12 @@ public final class JSVM: GCRootVisitor {
             var resShape = self.shapes.transitionAdd(from: self.shapes.rootShapeId, atomId: self.internAtom("value"), inlineCap: ShapeTable.allInline).nextShape
             resShape = self.shapes.transitionAdd(from: resShape, atomId: self.internAtom("done"), inlineCap: ShapeTable.allInline).nextShape
             self.statePtr.pointee.iterResultShape = resShape
+            var awShape = self.shapes.transitionAdd(from: self.shapes.rootShapeId, atomId: self.internAtom("value"), inlineCap: ShapeTable.allInline).nextShape
+            awShape = self.shapes.transitionAdd(from: awShape, atomId: self.internAtom("__ch_await"), inlineCap: ShapeTable.allInline).nextShape
+            self.asyncAwaitMarkerShapeId = awShape
+            self.thenAtomCached = self.internAtom("then")
+            self.statePtr.pointee.thenAtom = self.thenAtomCached
+            self.statePtr.pointee.asyncAwaitMarkerShapeId = awShape
             self.statePtr.pointee.arrayIterProto = self.arrayIterProto.raw
             self.statePtr.pointee.pristineArrayIterProtoShape = 0
             self.statePtr.pointee.pristineIteratorProtoShape = 0
@@ -2233,6 +2245,10 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.regExpCtorSpeciesGetterId = activeRealmId == 0 ? regExpCtorSpeciesGetterId : CH_NO_ACCESSOR_FN
         statePtr.pointee.regExpCtor = (activeRealmId == 0 && !defaultRegExpCtor.isUndefined) ? defaultRegExpCtor.raw : 0
         statePtr.pointee.regExpProtoMutated = regExpProtoAccessorsMutated ? 1 : 0
+        statePtr.pointee.thenAtom = thenAtomCached
+        statePtr.pointee.asyncGenShapeId = activeRealmId == 0 ? asyncGenShapeId : 0
+        statePtr.pointee.asyncAwaitMarkerShapeId = activeRealmId == 0 ? asyncAwaitMarkerShapeId : 0
+        statePtr.pointee.agFinishNativeId = activeRealmId == 0 ? agFinishNativeId : .max
         statePtr.pointee.argsCalleeAccessor = argumentsCalleeAccessor.raw
         statePtr.pointee.argsValuesFn = arrayValuesFn.raw
         statePtr.pointee.arrayIterProto = arrayIterProto.raw
@@ -10497,7 +10513,7 @@ public final class JSVM: GCRootVisitor {
     /// Records a CH_PIC_PROTO_ABSENT entry (and updates absentCacheBuf) and returns true when the
     /// property is on neither a plain object receiver (the caller's own lookup missed) nor its
     /// prototype `proto`, which must be a plain object with no prototype.
-    private func recordProtoAbsentPIC(ic: UnsafeMutablePointer<ChPic4>?, receiverShape: UInt32, proto: UInt32, atomId: UInt32) -> Bool {
+    func recordProtoAbsentPIC(ic: UnsafeMutablePointer<ChPic4>?, receiverShape: UInt32, proto: UInt32, atomId: UInt32) -> Bool {
         if isBootstrappingBuiltins { return false }
         var cur = proto
         var hops = 0

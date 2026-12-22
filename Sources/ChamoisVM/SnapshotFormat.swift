@@ -3091,6 +3091,9 @@ private extension JSVM {
         regExpCtorSpeciesSlot = .max
         regExpCtorSpeciesGetterId = CH_NO_ACCESSOR_FN
         pristineIteratorProtoIterSlot = .max
+        asyncGenShapeId = 0
+        asyncAwaitMarkerShapeId = 0
+        agFinishNativeId = .max
 
         symPrimAtom = try r.readU32()
         lazyPropsAtom = internAtom(JSVM.lazyPropsAtomName)

@@ -832,6 +832,9 @@ extension JSVM {
         regExpCtorSpeciesSlot = .max
         regExpCtorSpeciesGetterId = CH_NO_ACCESSOR_FN
         pristineIteratorProtoIterSlot = .max
+        asyncGenShapeId = 0
+        asyncAwaitMarkerShapeId = 0
+        agFinishNativeId = .max
 
         // lazyPropertyTables and realms were restored together in step 5.
         externalMemoryPressureBytes = cp.externalMemoryPressureBytes

@@ -1833,21 +1833,49 @@ extension JSVM {
                     return
                 }
                 if curVal.isObject || curVal.isClosure {
-                    let (okThen, thenVal) = vm.getPropertyPreservingException(curVal, atomId: thenAtom)
-                    if !okThen {
-                        try settlePromise(vm, promise: vm.tempRoot(at: mark), newState: 2, value: thenVal)
-                        return
+                    var skipThenLookup = false
+                    if curVal.isObject, let ptr = curVal.asPtr, !ptr.isNull, let buf = vm.absentCacheBuf {
+                        let oc = vm.heap.rawPtr(ptr).load(as: ChObjectCell.self)
+                        if UInt32(oc.header.kind) == CH_CELL_OBJECT,
+                           (oc.header.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0,
+                           oc.proto != 0 {
+                            let idx = Int((((oc.header.extra &* 2_654_435_761) ^ (thenAtom &* 2_246_822_519)) >> 23) & (CH_ABSENT_CACHE_SIZE - 1))
+                            let e = buf[idx]
+                            if e.shapeId == oc.header.extra && e.atomId == thenAtom && e.protoOff == oc.proto && e.epoch == vm.statePtr.pointee.picEpoch {
+                                let po = vm.heap.rawPtr(HeapPtr32(unchecked: oc.proto)).load(as: ChObjectCell.self)
+                                if UInt32(po.header.kind) == CH_CELL_OBJECT && po.header.extra == e.protoShape {
+                                    skipThenLookup = true
+                                }
+                            }
+                        }
                     }
-                    if vm.isCallable(thenVal) {
-                        // ES 27.2.1.3.2 step 12: Enqueue NewPromiseResolveThenableJob microtask
-                        let thenIdx = vm.pushTempRoot(thenVal)
-                        let jobPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
-                        let jobIdx = vm.pushTempRoot(.object(jobPtr))
-                        try vm.defineOwnProperty(vm.tempRoot(at: jobIdx), atomId: atomP, value: vm.tempRoot(at: mark), attrs: .defaultData)
-                        try vm.defineOwnProperty(vm.tempRoot(at: jobIdx), atomId: atomV, value: vm.tempRoot(at: valIdx), attrs: .defaultData)
-                        try vm.defineOwnProperty(vm.tempRoot(at: jobIdx), atomId: atomF, value: vm.tempRoot(at: thenIdx), attrs: .defaultData)
-                        vm.queueMicrotask(vm.getRoot(thenableRunnerRoot), arg0: vm.tempRoot(at: jobIdx))
-                        return
+                    if !skipThenLookup {
+                        let (okThen, thenVal) = vm.getPropertyPreservingException(curVal, atomId: thenAtom)
+                        if !okThen {
+                            try settlePromise(vm, promise: vm.tempRoot(at: mark), newState: 2, value: thenVal)
+                            return
+                        }
+                        if vm.isCallable(thenVal) {
+                            // ES 27.2.1.3.2 step 12: Enqueue NewPromiseResolveThenableJob microtask
+                            let thenIdx = vm.pushTempRoot(thenVal)
+                            let jobPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
+                            let jobIdx = vm.pushTempRoot(.object(jobPtr))
+                            try vm.defineOwnProperty(vm.tempRoot(at: jobIdx), atomId: atomP, value: vm.tempRoot(at: mark), attrs: .defaultData)
+                            try vm.defineOwnProperty(vm.tempRoot(at: jobIdx), atomId: atomV, value: vm.tempRoot(at: valIdx), attrs: .defaultData)
+                            try vm.defineOwnProperty(vm.tempRoot(at: jobIdx), atomId: atomF, value: vm.tempRoot(at: thenIdx), attrs: .defaultData)
+                            vm.queueMicrotask(vm.getRoot(thenableRunnerRoot), arg0: vm.tempRoot(at: jobIdx))
+                            return
+                        }
+                        if thenVal.isUndefined, curVal.isObject, let ptr = curVal.asPtr, !ptr.isNull {
+                            let oc = vm.heap.rawPtr(ptr).load(as: ChObjectCell.self)
+                            if UInt32(oc.header.kind) == CH_CELL_OBJECT,
+                               (oc.header.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0,
+                               oc.proto != 0,
+                               !vm.shapes.hasLazyProps(oc.header.extra),
+                               vm.shapes.lookupSlot(shapeId: oc.header.extra, atomId: thenAtom) == nil {
+                                _ = vm.recordProtoAbsentPIC(ic: nil, receiverShape: oc.header.extra, proto: oc.proto, atomId: thenAtom)
+                            }
+                        }
                     }
                 }
             }
@@ -2644,6 +2672,68 @@ extension JSVM {
         if activeRealmId == 0 {
             self.settlePromiseHook = { vm, p, st, v in
                 try settlePromise(vm, promise: p, newState: st, value: v)
+            }
+            self.allocPromiseHook = { vm in
+                try allocPromiseObject(vm)
+            }
+            self.awaitDirectHook = { vm, awaited, resumeCl in
+                if !awaited.isObject && !awaited.isClosure {
+                    vm.queueMicrotask(resumeCl, arg0: awaited, swallowJSException: true)
+                    return
+                }
+                let pCtor = vm.getOldIntrinsicRoot(promiseCtorRoot)
+                if isPristineIntrinsicPromise(vm, awaited, defaultCtor: pCtor),
+                   let stVal = readInlineSlot(vm, awaited, expectedShape: promiseShapeId, slot: 0) {
+                    let st = Int(stVal.asNumber ?? 0)
+                    if st != 0 {
+                        let resVal = readInlineSlot(vm, awaited, expectedShape: promiseShapeId, slot: 1) ?? .undefined
+                        vm.queueMicrotaskWithFlags(
+                            resumeCl,
+                            arg0: resVal,
+                            swallowJSException: true,
+                            flags: st == 2 ? CH_MICROTASK_FLAG_ARG1_TRUE : 0
+                        )
+                        return
+                    }
+                }
+                let mark = vm.pushTempRoot(awaited)
+                let clIdx = vm.pushTempRoot(resumeCl)
+                defer { vm.popTempRoots(to: mark) }
+                let p: JSValue
+                do {
+                    p = try promiseResolveHelper(vm, ctor: pCtor, value: vm.tempRoot(at: mark))
+                } catch VMError.jsException(let msg) {
+                    let err: JSValue
+                    if vm.hasPendingJSException {
+                        vm.hasPendingJSException = false
+                        err = JSValue(raw: vm.statePtr.pointee.exception)
+                    } else {
+                        err = try vm.makeErrorFromExceptionMessage(msg)
+                    }
+                    vm.queueMicrotaskWithFlags(
+                        vm.tempRoot(at: clIdx),
+                        arg0: err,
+                        swallowJSException: true,
+                        flags: CH_MICROTASK_FLAG_ARG1_TRUE
+                    )
+                    return
+                }
+                let pIdx = vm.pushTempRoot(p)
+                let stVal = readInlineSlot(vm, vm.tempRoot(at: pIdx), expectedShape: promiseShapeId, slot: 0)
+                    ?? vm.getProperty(vm.tempRoot(at: pIdx), atomId: stateAtom)
+                let st = Int(stVal.asNumber ?? 0)
+                if st == 0 {
+                    try appendReaction(vm, promiseIdx: pIdx, recIdx: clIdx)
+                } else {
+                    let resVal = readInlineSlot(vm, vm.tempRoot(at: pIdx), expectedShape: promiseShapeId, slot: 1)
+                        ?? vm.getProperty(vm.tempRoot(at: pIdx), atomId: resultAtom)
+                    vm.queueMicrotaskWithFlags(
+                        vm.tempRoot(at: clIdx),
+                        arg0: resVal,
+                        swallowJSException: true,
+                        flags: st == 2 ? CH_MICROTASK_FLAG_ARG1_TRUE : 0
+                    )
+                }
             }
         }
 

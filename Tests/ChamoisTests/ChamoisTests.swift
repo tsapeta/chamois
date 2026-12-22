@@ -20088,4 +20088,164 @@ struct ChamoisTests {
         #expect(stressVm.readString(stressVal) == expected)
         withExtendedLifetime(stressLib) {}
     }
+
+    @Test("Real-world interpreter fast paths: toFixed, Unicode property split, Map/Set iterators, primitive ToNumber, and AsyncGenerator")
+    func realWorldFastPathsAndFallbacks() throws {
+        let syncScript = #"""
+            const out = [];
+
+            // 1. Number.prototype.toFixed fast path + Number.prototype PIC + mutation fallback
+            const nums = [0, -0, 12.34, -12.345, -0.0001, 99999.995, 1.005, 35.855, 1e21, NaN, Infinity];
+            for (let i = 0; i < 4; i++) {
+                const row = [];
+                for (const n of nums) {
+                    row.push(n.toFixed(0), n.toFixed(2), n.toFixed(6));
+                }
+                if (i === 3) out.push("toFixed:" + row.join(","));
+            }
+            let threwRange = false;
+            try { (1).toFixed(101); } catch (e) { threwRange = e instanceof RangeError; }
+            out.push("toFixedRange:" + threwRange);
+
+            // 2. Unicode property RegExp split on ASCII (C fast path) and non-ASCII (ICU fallback)
+            const splitRe = /[\n\r\p{Z}\p{P}]+/u;
+            const asciiSplit = "fast, zero-copy: engine (v2)!".split(splitRe);
+            const nonAsciiSplit = "caf\u00e9\u2003na\u00efve\u2014test".split(splitRe);
+            out.push("splitAscii:" + asciiSplit.join("|"));
+            out.push("splitNonAscii:" + nonAsciiSplit.join("|"));
+            out.push("splitLim:" + "a,b,c,d".split(splitRe, 2).join("|"));
+            out.push("splitEmpty:" + "".split(splitRe).length + ":" + "".split(/a*/u).length);
+            out.push("propLetter:" + /^\p{L}+$/u.test("Hello") + ":" + /^\p{L}+$/u.test("123") + ":" + /^\P{P}+$/u.test("abc"));
+
+            // 3. Map/Set .keys/.values/.entries C fast paths + zero-bounce for-of on existing iterators
+            const m = new Map([["k1", 10], ["k2", 20], ["k3", 30]]);
+            const s = new Set(["s1", "s2"]);
+            let mk = [], mv = [], me = [], sk = [], se = [];
+            for (const k of m.keys()) mk.push(k);
+            for (const v of m.values()) mv.push(v);
+            for (const [k, v] of m.entries()) me.push(k + "=" + v);
+            for (const v of s.values()) sk.push(v);
+            for (const [a, b] of s.entries()) se.push(a + ":" + b);
+            out.push("coll:" + mk.join(",") + "/" + mv.join(",") + "/" + me.join(",") + "/" + sk.join(",") + "/" + se.join(","));
+
+            // 4. Primitive ToNumber arithmetic/bitwise (+bool, null, undefined)
+            let arith = 0;
+            for (let i = 0; i < 100; i++) {
+                const b = (i & 1) === 0;
+                arith += (+b) * 3 + (b + 1) + (null | 0) + (true | 0) + (~false);
+            }
+            out.push("arith:" + arith + ":" + (+undefined) + ":" + (-true) + ":" + (-false));
+
+            // 5. Mutated Number.prototype.toFixed must bypass CH_PIC_NUMBER_PROTO_INLINE
+            const origToFixed = Number.prototype.toFixed;
+            Number.prototype.toFixed = function(d) { return "custom:" + this + ":" + d; };
+            out.push("mutToFixed:" + (42).toFixed(2));
+            Number.prototype.toFixed = origToFixed;
+
+            out.join("\n");
+        """#
+
+        let interpVm = JSVM()
+        let expected = try #require(interpVm.readString(try interpVm.evaluate(syncScript)))
+        #expect(expected.contains("toFixedRange:true"))
+        #expect(expected.contains("splitAscii:fast|zero|copy|engine|v2|"))
+        #expect(expected.contains("splitNonAscii:caf\u{00e9}|na\u{00ef}ve|test"))
+        #expect(expected.contains("splitLim:a|b"))
+        #expect(expected.contains("splitEmpty:1:0"))
+        #expect(expected.contains("propLetter:true:false:true"))
+        #expect(expected.contains("coll:k1,k2,k3/10,20,30/k1=10,k2=20,k3=30/s1,s2/s1:s1,s2:s2"))
+        #expect(expected.contains("arith:300:NaN:-1:0"))
+        #expect(expected.contains("mutToFixed:custom:42:2"))
+
+        // Verify parity under gcStress and tiny nursery
+        let stressVm = JSVM()
+        stressVm.heap.gcStress = true
+        #expect(stressVm.readString(try stressVm.evaluate(syncScript)) == expected)
+
+        let tinyVm = JSVM(nurseryBytes: 8_192, oldSemiSpaceBytes: 1_048_576)
+        #expect(tinyVm.readString(try tinyVm.evaluate(syncScript)) == expected)
+
+        // 6. AsyncGenerator C fast path + for-await-of + plain-object async resolve + edge cases
+        let asyncScript = #"""
+            const log = [];
+            async function* src(n) {
+                for (let i = 0; i < n; i++) {
+                    await Promise.resolve();
+                    yield { i, tag: "v" + i };
+                }
+            }
+            async function* dbl(iter) {
+                for await (const item of iter) {
+                    yield { i: item.i * 2, tag: item.tag };
+                }
+            }
+            async function wrapObj(x) {
+                return { wrapped: x.i, tag: x.tag };
+            }
+            async function main() {
+                let sum = 0;
+                for await (const item of dbl(src(40))) {
+                    const w = await wrapObj(item);
+                    sum += w.wrapped;
+                }
+                log.push("sum:" + sum);
+
+                // Concurrent queued .next() calls while suspended
+                const g = src(3);
+                const ps = [g.next(), g.next(), g.next(), g.next()];
+                const rs = await Promise.all(ps);
+                log.push("queued:" + rs.map(r => r.done ? "done" : r.value.i).join(","));
+
+                // Throwing inside async generator
+                async function* boom() {
+                    await Promise.resolve();
+                    throw new Error("kaboom");
+                }
+                try {
+                    for await (const _ of boom()) {}
+                } catch (e) {
+                    log.push("err:" + e.message);
+                }
+
+                // Sync generator passed to AsyncGenerator.prototype.next must reject with TypeError
+                function* syncG() { yield 1; }
+                const AsyncGenProto = Object.getPrototypeOf(src(0));
+                try {
+                    await AsyncGenProto.next.call(syncG());
+                    log.push("syncRej:MISS");
+                } catch (e) {
+                    log.push("syncRej:" + (e instanceof TypeError));
+                }
+
+                // Mutated Object.prototype.then must bypass absentCache non-thenable fast path
+                let thenCalls = 0;
+                Object.defineProperty(Object.prototype, "then", {
+                    configurable: true,
+                    get() { thenCalls++; return undefined; }
+                });
+                const w2 = await wrapObj({ i: 7, tag: "z" });
+                delete Object.prototype.then;
+                log.push("mutThen:" + w2.wrapped + ":" + (thenCalls > 0));
+            }
+            main();
+            globalThis.__asyncOut = () => log.join("|");
+        """#
+
+        let aVm = JSVM()
+        _ = try aVm.evaluate(asyncScript)
+        try aVm.drainMicrotasks()
+        let asyncExpected = aVm.readString(try aVm.evaluate("globalThis.__asyncOut()"))
+        #expect(asyncExpected == "sum:1560|queued:0,1,2,done|err:kaboom|syncRej:true|mutThen:7:true")
+
+        let aTiny = JSVM(nurseryBytes: 4_096, oldSemiSpaceBytes: 1_048_576)
+        _ = try aTiny.evaluate(asyncScript)
+        try aTiny.drainMicrotasks()
+        #expect(aTiny.readString(try aTiny.evaluate("globalThis.__asyncOut()")) == asyncExpected)
+
+        let aStress = JSVM()
+        aStress.heap.gcStress = true
+        _ = try aStress.evaluate(asyncScript)
+        try aStress.drainMicrotasks()
+        #expect(aStress.readString(try aStress.evaluate("globalThis.__asyncOut()")) == asyncExpected)
+    }
 }
