@@ -1931,6 +1931,7 @@ public final class JSVM: GCRootVisitor {
             self.statePtr.pointee.arrayProto = self.arrayProto.raw
             self.statePtr.pointee.functionProto = self.functionProto.raw
             self.statePtr.pointee.stringProto = self.stringProto.raw
+            self.statePtr.pointee.numberProto = self.numberProto.raw
             self.statePtr.pointee.typeofUndefined = try allocString("undefined", oldGen: true).raw
             self.statePtr.pointee.typeofBoolean = try allocString("boolean", oldGen: true).raw
             self.statePtr.pointee.typeofNumber = try allocString("number", oldGen: true).raw
@@ -2181,6 +2182,7 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.arrayProto = arrayProto.raw
         statePtr.pointee.functionProto = functionProto.raw
         statePtr.pointee.stringProto = stringProto.raw
+        statePtr.pointee.numberProto = numberProto.raw
         statePtr.pointee.dateProto = dateProto.raw
         statePtr.pointee.dateShapeId = dateShapeId
         statePtr.pointee.dateCtor = defaultDateCtor.raw
@@ -7209,6 +7211,7 @@ public final class JSVM: GCRootVisitor {
             return try lookupProtoProperty(receiver: objVal, proto: stringProto, atomId: atomId, receiverShape: nil, ic: nil)
         }
         if objVal.isNumber {
+            recordPrimitiveProtoPIC(ic: ic, holder: numberProto, atomId: atomId, kind: CH_PIC_NUMBER_PROTO_INLINE)
             return try lookupProtoProperty(receiver: objVal, proto: numberProto, atomId: atomId, receiverShape: nil, ic: nil)
         }
         if objVal.isBool {
@@ -10537,7 +10540,7 @@ public final class JSVM: GCRootVisitor {
             || kind == CH_PIC_PROTO_ACCESSOR || kind == CH_PIC_PROTO_SLOT_ACCESSOR
             || kind == CH_PIC_PROTO_ABSENT || kind == CH_PIC_ADD_INLINE_PROTO)
         if isProtoKeyed || kind == CH_PIC_FN_PROTO_INLINE || kind == CH_PIC_ARRAY_PROTO_INLINE
-            || kind == CH_PIC_STRING_PROTO_INLINE || kind == CH_PIC_CLOSURE_PROTO_INLINE {
+            || kind == CH_PIC_STRING_PROTO_INLINE || kind == CH_PIC_NUMBER_PROTO_INLINE || kind == CH_PIC_CLOSURE_PROTO_INLINE {
             if aux != 0 {
                 markProtoChainInPIC(aux)
             }

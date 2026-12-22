@@ -472,6 +472,7 @@ extension JSVM {
         statePtr.pointee.arrayProto = arrayProto.raw
         statePtr.pointee.functionProto = functionProto.raw
         statePtr.pointee.stringProto = stringProto.raw
+        statePtr.pointee.numberProto = numberProto.raw
         statePtr.pointee.dateProto = dateProto.raw
         statePtr.pointee.dateCtor = defaultDateCtor.raw
         statePtr.pointee.promiseProto = promiseProto.raw
@@ -639,6 +640,7 @@ extension JSVM {
                 self.statePtr.pointee.objectProto = self.objectProto.raw
                 self.statePtr.pointee.arrayProto = self.arrayProto.raw
                 self.statePtr.pointee.stringProto = self.stringProto.raw
+                self.statePtr.pointee.numberProto = self.numberProto.raw
                 self.statePtr.pointee.arrayIterProto = self.arrayIterProto.raw
                 self.statePtr.pointee.picEpoch &+= 1
                 self.syncArgumentsStateToC()

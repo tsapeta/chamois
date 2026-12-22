@@ -631,6 +631,7 @@ typedef struct {
 #define CH_NATIVE_FAST_FOR_IN_HAS            135u
 #define CH_NATIVE_FAST_DEF_PRIV              136u
 #define CH_NATIVE_FAST_MATH_POW              137u
+#define CH_NATIVE_FAST_NUMBER_TO_FIXED       138u
 
 #define CH_FREEZE_CACHE_SIZE                 256u
 #define CH_FREEZE_CACHE_MASK                 255u
@@ -1019,6 +1020,8 @@ static inline uint32_t ch_insn_word_count(uint32_t w) {
 /* Dynamic byValSet property addition into an object's overflow array:
  * aux = newShape, slot = (expectedInlineCap << 16) | ovfIdx, pad = protoGuard. */
 #define CH_PIC_ADD_OVERFLOW         26u
+/* Number primitive method lookup (`(x).toFixed(2)`): like CH_PIC_STRING_PROTO_INLINE with vm->numberProto. */
+#define CH_PIC_NUMBER_PROTO_INLINE  27u
 
 typedef struct {
     uint32_t shapeId;
@@ -1686,6 +1689,7 @@ struct ChVmState {
     uint32_t hostCallFastEnabled;
     /* String.prototype of the active realm (synced by JSVM.syncToC), or 0 */
     uint32_t stringProto;
+    uint32_t numberProto;
     /* Interpreter `arguments` objects (CH_OP_LOAD_ARGUMENTS) of the active realm. Swift owns these
      * values. argsShapes[u * (CH_ARGS_FAST_MAX + 1) + n] is the final shape of an arguments object
      * with n arguments (u = 1 when unmapped), or 0 until Swift builds it. argsCalleeAccessor is the
@@ -3216,6 +3220,35 @@ CH_HOT_INLINE int ch_pic_get_method_fast(const ChVmState *vm, const uint8_t *cag
                 uint32_t sv = CH_SV_EMPTY;
                 if (slot < ho.header.aux) {
                     memcpy(&sv, cage + sp + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+                } else if (ho.overflow != 0) {
+                    uint32_t oi = slot - ho.header.aux;
+                    uint32_t olen;
+                    memcpy(&olen, cage + ho.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+                    if (oi < olen) {
+                        memcpy(&sv, cage + ho.overflow + sizeof(ChSmallValueArrayCell) + (size_t)oi * 4u, 4);
+                    }
+                }
+                if (sv != CH_SV_EMPTY) {
+                    if ((sv & CH_STAG_MASK) == CH_STAG_OBJECT && (sv & ~7u) != 0) {
+                        ChCellHeader vh;
+                        memcpy(&vh, cage + (sv & ~7u), sizeof(vh));
+                        if (vh.kind == CH_CELL_ACCESSOR) return 0;
+                    }
+                    *outVal = ch_unpack_sv(cage, sv);
+                    return 1;
+                }
+            }
+        }
+    } else if (ch_is_number(objVal) && e0->kindEpoch == ((epoch << 8) | CH_PIC_NUMBER_PROTO_INLINE)) {
+        uint32_t np = vm->numberProto;
+        if (__builtin_expect(np != 0 && np == e0->aux, 1)) {
+            ChObjectCell ho;
+            memcpy(&ho, cage + np, sizeof(ho));
+            if (__builtin_expect(ho.header.kind == CH_CELL_OBJECT && ho.header.extra == e0->shapeId, 1)) {
+                uint32_t slot = e0->slot;
+                uint32_t sv = CH_SV_EMPTY;
+                if (slot < ho.header.aux) {
+                    memcpy(&sv, cage + np + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
                 } else if (ho.overflow != 0) {
                     uint32_t oi = slot - ho.header.aux;
                     uint32_t olen;
@@ -6054,6 +6087,9 @@ CH_AOT_INLINE int ch_get_prim_method_fast(
     } else if (ch_is_string(recv)) {
         holder = vm->stringProto;
         kind = CH_PIC_STRING_PROTO_INLINE;
+    } else if (ch_is_number(recv)) {
+        holder = vm->numberProto;
+        kind = CH_PIC_NUMBER_PROTO_INLINE;
     } else {
         return 0;
     }

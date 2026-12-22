@@ -743,6 +743,7 @@ static inline int ch_is_builtin_quicken_pic_entry(const ChPicEntry *e0, uint32_t
            k == CH_PIC_OWN_INLINE || k == CH_PIC_OWN_OVERFLOW ||
            (k == CH_PIC_PROTO_OVERFLOW && e0->slot < 0x10000u) ||
            k == CH_PIC_PROTO_DEEP_INLINE || k == CH_PIC_STRING_PROTO_INLINE ||
+           k == CH_PIC_NUMBER_PROTO_INLINE ||
            k == CH_PIC_FN_OWN_INLINE || k == CH_PIC_CLOSURE_PROTO_INLINE ||
            k == CH_PIC_NATIVE_PROTO_INLINE;
 }
@@ -855,9 +856,10 @@ static inline __attribute__((always_inline)) int ch_interp_get_builtin_method_of
             if (__builtin_expect(oi >= olen, 0)) return 0;
             memcpy(&sv, cage + ho.overflow + sizeof(ChSmallValueArrayCell) + (size_t)oi * 4u, 4);
         }
-    } else if (k0 == CH_PIC_STRING_PROTO_INLINE) {
-        const uint32_t holder = vm->stringProto;
-        if (__builtin_expect(!ch_is_string(recv) || holder == 0u || holder != e0->aux, 0)) return 0;
+    } else if (k0 == CH_PIC_STRING_PROTO_INLINE || k0 == CH_PIC_NUMBER_PROTO_INLINE) {
+        const uint32_t holder = (k0 == CH_PIC_STRING_PROTO_INLINE) ? vm->stringProto : vm->numberProto;
+        const int okRecv = (k0 == CH_PIC_STRING_PROTO_INLINE) ? ch_is_string(recv) : ch_is_number(recv);
+        if (__builtin_expect(!okRecv || holder == 0u || holder != e0->aux, 0)) return 0;
         ChObjectCell ho;
         memcpy(&ho, cage + holder, sizeof(ho));
         if (__builtin_expect(ho.header.kind != CH_CELL_OBJECT || ho.header.extra != e0->shapeId, 0)) return 0;
@@ -6099,6 +6101,70 @@ static __attribute__((noinline)) int ch_interp_str_replace_regexp(
     return 1;
 }
 
+static __attribute__((noinline)) int ch_interp_number_to_fixed(
+    ChVmState *vm, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out
+) {
+    if (vm->gcStress != 0 || !ch_is_number(thisVal)) return 0;
+    int digits = 0;
+    if (argc > 0u && args[0] != CH_ETAG_UNDEFINED) {
+        if (!ch_is_number(args[0])) return 0;
+        const double da = ch_u64_to_f64(args[0]);
+        if (isnan(da)) {
+            digits = 0;
+        } else if (!isfinite(da)) {
+            return 0;
+        } else {
+            const double dt = trunc(da);
+            if (dt < 0.0 || dt > 6.0) return 0;
+            digits = (int)dt;
+        }
+    }
+    const double n = ch_u64_to_f64(thisVal);
+    if (!isfinite(n)) return 0;
+    const int neg = (n < 0.0);
+    const double mag = neg ? -n : n;
+    if (mag >= 1e11) return 0;
+    static const double kPow10[7] = { 1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0 };
+    const double scaled = mag * kPow10[digits];
+    if (scaled >= 1e12) return 0;
+    const double fl = floor(scaled);
+    const double frac = scaled - fl;
+    /* Keep exact parity with Swift fallback near half-way rounding boundaries. */
+    if (frac >= 0.499 && frac <= 0.501) return 0;
+    uint64_t val = (uint64_t)fl + (frac > 0.5 ? 1ULL : 0ULL);
+    char rev[40];
+    uint32_t len = 0u;
+    if (digits > 0) {
+        for (int i = 0; i < digits; i++) {
+            rev[len++] = (char)('0' + (val % 10ULL));
+            val /= 10ULL;
+        }
+        rev[len++] = '.';
+    }
+    if (val == 0ULL) {
+        rev[len++] = '0';
+    } else {
+        while (val > 0ULL) {
+            rev[len++] = (char)('0' + (val % 10ULL));
+            val /= 10ULL;
+        }
+    }
+    if (neg) rev[len++] = '-';
+    const uint32_t sz = (uint32_t)((sizeof(ChStringInlineCell) + (size_t)len + 7u) & ~(size_t)7u);
+    const uint32_t off = vm->nurseryPtr;
+    if (off + sz > vm->nurseryEnd || off + sz < off) return 0;
+    vm->nurseryPtr = off + sz;
+    uint8_t *cage = vm->cageBase;
+    ChStringInlineCell sc = { { CH_CELL_STRING_INLINE, CH_FLAG_ASCII, 0, len }, 0, 0 };
+    memcpy(cage + off, &sc, sizeof(sc));
+    uint8_t *dst = cage + off + sizeof(ChStringInlineCell);
+    for (uint32_t i = 0u; i < len; i++) {
+        dst[i] = (uint8_t)rev[len - 1u - i];
+    }
+    *out = CH_PTAG_STRING | (uint64_t)off;
+    return 1;
+}
+
 static __attribute__((noinline)) int ch_interp_str_replace_fast(
     ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t arg1, uint64_t *out
 ) {
@@ -6702,6 +6768,8 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
         return ch_interp_tpl_concat(vm, args, argc, out);
     case CH_NATIVE_FAST_STR_SPLIT:
         return ch_interp_string_split(vm, thisVal, args, argc, out);
+    case CH_NATIVE_FAST_NUMBER_TO_FIXED:
+        return ch_interp_number_to_fixed(vm, thisVal, args, argc, out);
     case CH_NATIVE_FAST_MAP_GET:
     case CH_NATIVE_FAST_MAP_HAS:
     case CH_NATIVE_FAST_MAP_SET:

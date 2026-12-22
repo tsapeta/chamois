@@ -2935,7 +2935,7 @@ extension JSVM {
             throw VMError.jsException("TypeError: Number.prototype.\(method) requires a number")
         }
 
-        try defineBuiltin(numProtoVal, name: "toFixed", value: try registerNativeFunction({ vm, thisVal, args in
+        let toFixedFn = try registerNativeFunction({ vm, thisVal, args in
             let n = try unwrapNum(vm, thisVal, "toFixed")
             let dArg = args.isEmpty || args[0].isUndefined ? 0.0 : try vm.toNumberThrowing(args[0])
             let digits = extraBoundedInt(dArg, min: -1, max: 101)
@@ -2945,7 +2945,9 @@ extension JSVM {
             if !n.isFinite { return try vm.allocString(vm.toDisplayString(.number(n))) }
             if fabs(n) >= 1e21 { return try vm.allocString(vm.toDisplayString(.number(n))) }
             return try vm.allocString(String(format: "%.\(digits)f", n == 0.0 ? 0.0 : n))
-        }, name: "toFixed", length: 1), attrs: .builtinMethod)
+        }, name: "toFixed", length: 1)
+        setNativeFastKind(toFixedFn, CH_NATIVE_FAST_NUMBER_TO_FIXED)
+        try defineBuiltin(numProtoVal, name: "toFixed", value: toFixedFn, attrs: .builtinMethod)
 
         try defineBuiltin(numProtoVal, name: "toExponential", value: try registerNativeFunction({ vm, thisVal, args in
             let n = try unwrapNum(vm, thisVal, "toExponential")
