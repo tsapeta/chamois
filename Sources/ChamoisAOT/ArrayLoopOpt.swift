@@ -60,6 +60,26 @@ enum ArrayMulNegZeroGuard: Equatable {
     case eitherNeg
 }
 
+enum ArrayHybridNumKind: Equatable {
+    case int
+    case flt
+}
+
+/// Per-instruction hybrid `int64_t` + `double` specialization plan for `.packedDouble` /
+/// `.packedSVDouble` loops (keeps array indices, loop counters, and bitwise results in
+/// unboxed 64-bit integer registers while element arithmetic stays in unboxed `double` registers).
+struct ArrayLoopHybridPlan {
+    let liveInIntRegs: [Int]
+    let hoistedIntIndices: Set<Int>
+    let stateBefore: [[Int: ArrayHybridNumKind]]
+    let defIsIntAtPc: Set<Int>
+    let allIntRegs: [Int]
+    let allFltRegs: [Int]
+    let bailoutArithPcs: Set<Int>
+    let noOverflowPcs: Set<Int>
+    let mulNegZeroGuardAtPc: [Int: ArrayMulNegZeroGuard]
+}
+
 struct ArrayLoopSpec {
     let loopTopPc: Int
     let loopTopIdx: Int
@@ -71,7 +91,13 @@ struct ArrayLoopSpec {
     let hoistedScalarAtPc: [Int: (dstReg: Int, hoistIdx: Int)]
     /// Maps instruction PC to `(dstReg, slotIdx)` for hoisted array loads (`GET_UPVAL`/`LOAD_CELL`/`GET_GLOBAL`).
     let hoistedArrayAtPc: [Int: (dstReg: Int, slotIdx: Int)]
-    /// Instruction PCs skipped inside the versioned loop (second half of fused `GET_UPVAL; LOAD_CELL`).
+    /// Unique `GET_GLOBAL` IC indices for `__ch_to_prop_key` helpers validated in the preheader.
+    let toPropKeyICs: [UInt32]
+    /// Maps start PC of a fused `GET_GLOBAL __ch_to_prop_key; MOVE; CALL` to `(dstReg, srcReg)`.
+    let fusedToPropKeyAtPc: [Int: (dstReg: Int, srcReg: Int)]
+    /// Start PCs of elided `if (arr == null) __ch_require_obj(arr)` checks on proven non-null arrays.
+    let skipRequireObjPcs: Set<Int>
+    /// Instruction PCs skipped inside the versioned loop (tails of fused sequences).
     let skippedPcs: Set<Int>
     /// Maps `GET_ELEM` / `SET_ELEM` / `GET_LENGTH` PC to array slot index.
     let arraySlotAtPc: [Int: Int]
@@ -103,6 +129,8 @@ struct ArrayLoopSpec {
     let mulNegZeroGuardAtPc: [Int: ArrayMulNegZeroGuard]
     /// `SET_ELEM` PCs whose stored value is statically proven to fit in 29-bit signed SMI in `int64` mode.
     let noSmiCheckSetElemPcs: Set<Int>
+    /// Optional hybrid `int64_t` index/counter + `double` value plan for `.packedDouble`/`.packedSVDouble`.
+    let hybridPlan: ArrayLoopHybridPlan?
 }
 
 /// General-purpose untyped JS array inner-loop versioning pass for `ChamoisAOT`.
@@ -121,6 +149,7 @@ enum ArrayLoopOpt {
     static func detectLoops(
         insts: [DecodedInst],
         consts: [Double],
+        atoms: [String],
         nregs: Int,
         existingLoopPcs: Set<Int>,
         catchPcs: Set<Int>,
@@ -153,25 +182,27 @@ enum ArrayLoopOpt {
                   let loopTopIdx = pcToInstIdx[loopTopPc],
                   let endIdx = loopRanges[loopTopPc] else { continue }
             let count = endIdx - loopTopIdx + 1
-            guard count >= 3 && count <= 120 else { continue }
+            guard count >= 3 && count <= 240 else { continue }
             if claimedRanges.contains(where: { !(endIdx < $0.0 || loopTopIdx > $0.1) }) { continue }
 
             let endPc = insts[endIdx].pc + insts[endIdx].len
             if catchPcs.contains(where: { $0 >= loopTopPc && $0 <= endPc }) { continue }
+            if existingLoopPcs.contains(where: { $0 >= loopTopPc && $0 < endPc }) { continue }
 
-            // Require innermost loop: no internal backward jump targeting anything other than loopTopPc.
-            var isInnermost = true
+            // Allow multi-level self-contained nested loops: every internal backward jump must stay
+            // inside [loopTopPc ..< endPc). Outer nests are claimed first because loopTopPc is sorted.
+            var selfContained = true
             for i in loopTopIdx...endIdx {
                 let ins = insts[i]
                 if isJumpOp(ins.op) && ins.sbx < 0 {
                     let t = ins.pc + ins.len + ins.sbx
-                    if t != loopTopPc {
-                        isInnermost = false
+                    if t < loopTopPc || t >= endPc {
+                        selfContained = false
                         break
                     }
                 }
             }
-            if !isInnermost { continue }
+            if !selfContained { continue }
 
             // Require single-entry natural loop: no external jump may enter the middle of the loop.
             var singleEntry = true
@@ -192,6 +223,7 @@ enum ArrayLoopOpt {
                 loopTopIdx: loopTopIdx,
                 endIdx: endIdx,
                 consts: consts,
+                atoms: atoms,
                 catchPcs: catchPcs,
                 liveness: liveness,
                 pcToInstIdx: pcToInstIdx
@@ -239,6 +271,12 @@ enum ArrayLoopOpt {
         if ins.op == UInt32(CH_OP_GET_ELEM.rawValue) || ins.op == UInt32(CH_OP_SET_ELEM.rawValue) {
             return true
         }
+        if spec.fusedToPropKeyAtPc[ins.pc] != nil {
+            return true
+        }
+        if let hp = spec.hybridPlan, hp.bailoutArithPcs.contains(ins.pc) {
+            return true
+        }
         guard spec.canUseInt64SV else { return false }
         switch ins.op {
         case UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue),
@@ -258,6 +296,7 @@ enum ArrayLoopOpt {
         loopTopIdx: Int,
         endIdx: Int,
         consts: [Double],
+        atoms: [String],
         catchPcs: Set<Int>,
         liveness: AOTEmitter.LivenessInfo,
         pcToInstIdx: [Int: Int]
@@ -276,14 +315,13 @@ enum ArrayLoopOpt {
         var internalLabelPcs: Set<Int> = [loopTopPc]
         var exitPcs: Set<Int> = []
         var sawElemAccess = false
-        for (i, ins) in body.enumerated() {
+        for ins in body {
             if ins.op == UInt32(CH_OP_GET_ELEM.rawValue) || ins.op == UInt32(CH_OP_SET_ELEM.rawValue) {
                 sawElemAccess = true
             }
             if isJumpOp(ins.op) {
                 let targetPc = ins.pc + ins.len + ins.sbx
-                if let tIdx = pcToBodyIdx[targetPc] {
-                    if tIdx <= i && targetPc != loopTopPc { return nil }
+                if pcToBodyIdx[targetPc] != nil {
                     internalLabelPcs.insert(targetPc)
                 } else if pcToInstIdx[targetPc] != nil {
                     exitPcs.insert(targetPc)
@@ -310,12 +348,66 @@ enum ArrayLoopOpt {
             liveInAtExitPc[epc] = liveness.liveIn[eIdx]
         }
 
-        // Fuse adjacent `GET_UPVAL cellReg, uvIdx; LOAD_CELL dst, cellReg` pairs when `cellReg` is dead afterwards.
+        // Fuse adjacent `GET_UPVAL cellReg, uvIdx; LOAD_CELL dst, cellReg` pairs, elide
+        // compound-assignment `if (arr == null) __ch_require_obj(arr)` checks on arrays, and fuse
+        // `GET_GLOBAL __ch_to_prop_key; MOVE; CALL` canonical array-index coercions.
         var fusedUpvalCellAtPc: [Int: (dstReg: Int, uvIdx: Int)] = [:]
+        var skipRequireObjAtPc: [Int: (idx: Int, objReg: Int)] = [:]
+        var fusedToPropKeyAtPc: [Int: (dstReg: Int, srcReg: Int)] = [:]
+        var toPropKeyICSet: Set<UInt32> = []
+        var toPropKeyICs: [UInt32] = []
         var skippedPcs: Set<Int> = []
         var i = 0
         while i < nBody {
             let ins = body[i]
+            // 1. Compound assignment `emitRequireObjectCoercible`:
+            //    LOAD_IMM nullReg, 1; EQ cmpReg, objReg, nullReg; JMP_FALSE cmpReg -> body[i+6];
+            //    GET_GLOBAL reqBase, "__ch_require_obj"; MOVE reqBase+1, objReg; CALL cmpReg, reqBase, 1
+            if i + 6 < nBody,
+               ins.op == UInt32(CH_OP_LOAD_IMM.rawValue), ins.b == 1,
+               body[i + 1].op == UInt32(CH_OP_EQ.rawValue), body[i + 1].c == ins.a,
+               body[i + 2].op == UInt32(CH_OP_JMP_FALSE.rawValue), body[i + 2].a == body[i + 1].a,
+               body[i + 2].pc + body[i + 2].len + body[i + 2].sbx == body[i + 6].pc,
+               body[i + 3].op == UInt32(CH_OP_GET_GLOBAL.rawValue),
+               Int(body[i + 3].extAtom) < atoms.count, atoms[Int(body[i + 3].extAtom)] == "__ch_require_obj",
+               body[i + 4].op == UInt32(CH_OP_MOVE.rawValue), body[i + 4].a == body[i + 3].a + 1, body[i + 4].b == body[i + 1].b,
+               body[i + 5].op == UInt32(CH_OP_CALL.rawValue), body[i + 5].b == body[i + 3].a, body[i + 5].c == 1,
+               !(1...5).contains(where: { internalLabelPcs.contains(body[i + $0].pc) }) {
+                let liveAfter = liveness.liveIn[loopTopIdx + i + 6]
+                let scratchRegs = [ins.a, body[i + 1].a, body[i + 3].a, body[i + 4].a, body[i + 5].a]
+                if scratchRegs.allSatisfy({ !liveAfter.contains($0) }) {
+                    skipRequireObjAtPc[ins.pc] = (idx: i, objReg: body[i + 1].b)
+                    for k in 1...5 { skippedPcs.insert(body[i + k].pc) }
+                    i += 6
+                    continue
+                }
+            }
+            // 2. Compound assignment `emitToPropKey`:
+            //    GET_GLOBAL base, "__ch_to_prop_key"; MOVE base+1, rawReg; CALL keyReg, base, 1
+            if i + 2 < nBody,
+               ins.op == UInt32(CH_OP_GET_GLOBAL.rawValue),
+               Int(ins.extAtom) < atoms.count, atoms[Int(ins.extAtom)] == "__ch_to_prop_key",
+               body[i + 1].op == UInt32(CH_OP_MOVE.rawValue), body[i + 1].a == ins.a + 1,
+               body[i + 2].op == UInt32(CH_OP_CALL.rawValue), body[i + 2].b == ins.a, body[i + 2].c == 1,
+               !internalLabelPcs.contains(body[i + 1].pc),
+               !internalLabelPcs.contains(body[i + 2].pc) {
+                let keyReg = body[i + 2].a
+                let rawReg = body[i + 1].b
+                let liveAfter = liveness.liveOut[loopTopIdx + i + 2]
+                let baseDead = (ins.a == keyReg) || !liveAfter.contains(ins.a)
+                let argDead = (ins.a + 1 == keyReg) || !liveAfter.contains(ins.a + 1)
+                if baseDead && argDead {
+                    fusedToPropKeyAtPc[ins.pc] = (dstReg: keyReg, srcReg: rawReg)
+                    if toPropKeyICSet.insert(ins.extIC).inserted {
+                        toPropKeyICs.append(ins.extIC)
+                    }
+                    skippedPcs.insert(body[i + 1].pc)
+                    skippedPcs.insert(body[i + 2].pc)
+                    i += 3
+                    continue
+                }
+            }
+            // 3. Fused upvalue cell read `GET_UPVAL cellReg, uvIdx; LOAD_CELL dst, cellReg`
             if ins.op == UInt32(CH_OP_GET_UPVAL.rawValue),
                i + 1 < nBody,
                body[i + 1].op == UInt32(CH_OP_LOAD_CELL.rawValue),
@@ -333,6 +425,14 @@ enum ArrayLoopOpt {
             }
             i += 1
         }
+        let skipRequireObjPcs = Set(skipRequireObjAtPc.keys)
+        @inline(__always) func nextBodyIdx(_ idx: Int) -> Int {
+            let pc = body[idx].pc
+            if fusedUpvalCellAtPc[pc] != nil { return idx + 2 }
+            if fusedToPropKeyAtPc[pc] != nil { return idx + 3 }
+            if skipRequireObjPcs.contains(pc) { return idx + 6 }
+            return idx + 1
+        }
 
         // Validate every instruction opcode and collect written registers + candidate invariant sources.
         var writtenRegs: Set<Int> = []
@@ -342,6 +442,15 @@ enum ArrayLoopOpt {
 
         for ins in body {
             if skippedPcs.contains(ins.pc) { continue }
+            if let req = skipRequireObjAtPc[ins.pc] {
+                readRegs.insert(req.objReg)
+                continue
+            }
+            if let tpk = fusedToPropKeyAtPc[ins.pc] {
+                writtenRegs.insert(tpk.dstReg)
+                readRegs.insert(tpk.srcReg)
+                continue
+            }
             if let fused = fusedUpvalCellAtPc[ins.pc] {
                 writtenRegs.insert(fused.dstReg)
                 continue
@@ -430,7 +539,7 @@ enum ArrayLoopOpt {
         srcReached[0] = true
         var srcChanged = true
         var srcIter = 0
-        while srcChanged && srcIter < 16 {
+        while srcChanged && srcIter < 32 {
             srcChanged = false
             srcIter += 1
             for idx in 0..<nBody {
@@ -438,10 +547,13 @@ enum ArrayLoopOpt {
                 let ins = body[idx]
                 if skippedPcs.contains(ins.pc) { continue }
                 var cur = srcBefore[idx]
-                var nextIdx = idx + 1
-                if let fused = fusedUpvalCellAtPc[ins.pc] {
+                let nextIdx = nextBodyIdx(idx)
+                if skipRequireObjPcs.contains(ins.pc) {
+                    // Proven non-null array check elided in versioned loop.
+                } else if let tpk = fusedToPropKeyAtPc[ins.pc] {
+                    cur.removeValue(forKey: tpk.dstReg)
+                } else if let fused = fusedUpvalCellAtPc[ins.pc] {
                     cur[fused.dstReg] = .upvalCell(fused.uvIdx)
-                    nextIdx = idx + 2
                 } else {
                     switch ins.op {
                     case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_JMP.rawValue),
@@ -494,6 +606,12 @@ enum ArrayLoopOpt {
             }
         }
         guard !arraySources.isEmpty && arraySources.count <= 8 else { return nil }
+        // Every elided `if (arr == null) __ch_require_obj(arr)` must target a proven preheader array.
+        for (_, req) in skipRequireObjAtPc {
+            guard srcReached[req.idx], let s = srcBefore[req.idx][req.objReg], arraySources.contains(s) else {
+                return nil
+            }
+        }
 
         // Assign deterministic slot indices to array sources.
         let orderedArraySources = arraySources.sorted { sourceOrderKey($0) < sourceOrderKey($1) }
@@ -529,6 +647,9 @@ enum ArrayLoopOpt {
         }
 
         for ins in body where !skippedPcs.contains(ins.pc) {
+            if skipRequireObjPcs.contains(ins.pc) || fusedToPropKeyAtPc[ins.pc] != nil {
+                continue
+            }
             if let fused = fusedUpvalCellAtPc[ins.pc] {
                 guard registerHoist(pc: ins.pc, dstReg: fused.dstReg, src: .upvalCell(fused.uvIdx)) else { return nil }
                 continue
@@ -556,6 +677,11 @@ enum ArrayLoopOpt {
         var writtenAsBool: Set<Int> = []
         var writtenAsNum: Set<Int> = []
         for ins in body where !skippedPcs.contains(ins.pc) {
+            if skipRequireObjPcs.contains(ins.pc) { continue }
+            if let tpk = fusedToPropKeyAtPc[ins.pc] {
+                writtenAsNum.insert(tpk.dstReg)
+                continue
+            }
             if let fused = fusedUpvalCellAtPc[ins.pc] {
                 if hoistedScalarAtPc[ins.pc] != nil { writtenAsNum.insert(fused.dstReg) }
                 continue
@@ -608,7 +734,7 @@ enum ArrayLoopOpt {
         var arraySlotAtPc: [Int: Int] = [:]
         var changed = true
         var iter = 0
-        while changed && iter < 16 {
+        while changed && iter < 32 {
             changed = false
             iter += 1
             for idx in 0..<nBody {
@@ -616,9 +742,14 @@ enum ArrayLoopOpt {
                 let ins = body[idx]
                 if skippedPcs.contains(ins.pc) { continue }
                 var st = stateBefore[idx]
-                let fallthroughIdx = (fusedUpvalCellAtPc[ins.pc] != nil) ? (idx + 2) : (idx + 1)
+                let fallthroughIdx = nextBodyIdx(idx)
 
-                if let hs = hoistedScalarAtPc[ins.pc] {
+                if skipRequireObjPcs.contains(ins.pc) {
+                    // Elided null check on proven non-null array.
+                } else if let tpk = fusedToPropKeyAtPc[ins.pc] {
+                    guard st[tpk.srcReg] == .num else { return nil }
+                    st[tpk.dstReg] = .num
+                } else if let hs = hoistedScalarAtPc[ins.pc] {
                     st[hs.dstReg] = .num
                 } else if let ha = hoistedArrayAtPc[ins.pc] {
                     st[ha.dstReg] = .array(ha.slotIdx)
@@ -752,7 +883,11 @@ enum ArrayLoopOpt {
                 else if k == .bool { allBoolSet.insert(r) }
             }
             if !skippedPcs.contains(ins.pc) {
-                if let hs = hoistedScalarAtPc[ins.pc] {
+                if skipRequireObjPcs.contains(ins.pc) {
+                    // Elided null check.
+                } else if let tpk = fusedToPropKeyAtPc[ins.pc] {
+                    allNumSet.insert(tpk.dstReg)
+                } else if let hs = hoistedScalarAtPc[ins.pc] {
                     allNumSet.insert(hs.dstReg)
                 } else if hoistedArrayAtPc[ins.pc] == nil {
                     switch ins.op {
@@ -780,8 +915,8 @@ enum ArrayLoopOpt {
                 }
             }
 
-            // Verify bailout syncability for every bailout-capable op.
-            if !skippedPcs.contains(ins.pc) && canBailOut(ins.op, int64Mode: canUseInt64SV) {
+            // Verify bailout syncability for every potentially bailout-capable op (including hybrid int64 arith & toPropKey).
+            if !skippedPcs.contains(ins.pc) && (canBailOut(ins.op, int64Mode: true) || fusedToPropKeyAtPc[ins.pc] != nil) {
                 for r in writtenRegs where liveIn.contains(r) {
                     let k = st[r] ?? .top
                     if k == .top || k == .bottom { return nil }
@@ -821,12 +956,33 @@ enum ArrayLoopOpt {
                 pcToBodyIdx: pcToBodyIdx,
                 skippedPcs: skippedPcs,
                 fusedUpvalCellAtPc: fusedUpvalCellAtPc,
+                fusedToPropKeyAtPc: fusedToPropKeyAtPc,
+                skipRequireObjPcs: skipRequireObjPcs,
                 hoistedScalarAtPc: hoistedScalarAtPc,
                 hoistedArrayAtPc: hoistedArrayAtPc,
                 liveInNumRegs: liveInNumRegs,
                 writtenRegs: writtenRegs
             )
             : (noOverflow: Set<Int>(), mulNegZero: [Int: ArrayMulNegZeroGuard](), noSmiSetElem: Set<Int>())
+
+        let hybridPlan = analyzeHybridPlan(
+            insts: insts,
+            loopTopIdx: loopTopIdx,
+            body: body,
+            consts: consts,
+            catchPcs: catchPcs,
+            liveness: liveness,
+            pcToBodyIdx: pcToBodyIdx,
+            skippedPcs: skippedPcs,
+            fusedUpvalCellAtPc: fusedUpvalCellAtPc,
+            fusedToPropKeyAtPc: fusedToPropKeyAtPc,
+            skipRequireObjPcs: skipRequireObjPcs,
+            hoistedScalarAtPc: hoistedScalarAtPc,
+            hoistedArrayAtPc: hoistedArrayAtPc,
+            stateBefore: stateBefore,
+            liveInNumRegs: liveInNumRegs,
+            writtenRegs: writtenRegs
+        )
 
         return ArrayLoopSpec(
             loopTopPc: loopTopPc,
@@ -836,6 +992,9 @@ enum ArrayLoopOpt {
             hoistedScalars: hoistedScalars,
             hoistedScalarAtPc: hoistedScalarAtPc,
             hoistedArrayAtPc: hoistedArrayAtPc,
+            toPropKeyICs: toPropKeyICs,
+            fusedToPropKeyAtPc: fusedToPropKeyAtPc,
+            skipRequireObjPcs: skipRequireObjPcs,
             skippedPcs: skippedPcs,
             arraySlotAtPc: arraySlotAtPc,
             stateBefore: stateBefore,
@@ -851,7 +1010,8 @@ enum ArrayLoopOpt {
             canUseInt64SV: canUseInt64SV,
             noOverflowInt64Pcs: int64Ranges.noOverflow,
             mulNegZeroGuardAtPc: int64Ranges.mulNegZero,
-            noSmiCheckSetElemPcs: int64Ranges.noSmiSetElem
+            noSmiCheckSetElemPcs: int64Ranges.noSmiSetElem,
+            hybridPlan: hybridPlan
         )
     }
 
@@ -864,6 +1024,8 @@ enum ArrayLoopOpt {
         pcToBodyIdx: [Int: Int],
         skippedPcs: Set<Int>,
         fusedUpvalCellAtPc: [Int: (dstReg: Int, uvIdx: Int)],
+        fusedToPropKeyAtPc: [Int: (dstReg: Int, srcReg: Int)],
+        skipRequireObjPcs: Set<Int>,
         hoistedScalarAtPc: [Int: (dstReg: Int, hoistIdx: Int)],
         hoistedArrayAtPc: [Int: (dstReg: Int, slotIdx: Int)],
         liveInNumRegs: [Int],
@@ -970,6 +1132,13 @@ enum ArrayLoopOpt {
         reached[0] = true
 
         func evalStep(_ ins: DecodedInst, _ cur: inout [Int: ArrayIntRange]) {
+            if skipRequireObjPcs.contains(ins.pc) {
+                return
+            }
+            if let tpk = fusedToPropKeyAtPc[ins.pc] {
+                if let r = cur[tpk.srcReg] { cur[tpk.dstReg] = r } else { cur[tpk.dstReg] = .uint32 }
+                return
+            }
             if let hs = hoistedScalarAtPc[ins.pc] {
                 cur[hs.dstReg] = .safe53
                 return
@@ -1109,16 +1278,17 @@ enum ArrayLoopOpt {
 
         var changed = true
         var iter = 0
-        while changed && iter < 8 {
+        while changed && iter < 16 {
             changed = false
             iter += 1
-            let widen = iter >= 3
+            let widen = iter >= 4
             for idx in 0..<nBody {
                 guard reached[idx] else { continue }
                 let ins = body[idx]
                 if skippedPcs.contains(ins.pc) { continue }
                 var cur = rangeBefore[idx]
-                let fallthroughIdx = (fusedUpvalCellAtPc[ins.pc] != nil) ? (idx + 2) : (idx + 1)
+                let fallthroughIdx = (fusedUpvalCellAtPc[ins.pc] != nil) ? (idx + 2)
+                    : (fusedToPropKeyAtPc[ins.pc] != nil ? (idx + 3) : (skipRequireObjPcs.contains(ins.pc) ? (idx + 6) : (idx + 1)))
                 evalStep(ins, &cur)
 
                 func mergeInto(_ sIdx: Int) {
@@ -1247,6 +1417,692 @@ enum ArrayLoopOpt {
         return (noOverflow, mulNegZero, noSmiSetElem)
     }
 
+    private static func isExactInt32Const(_ d: Double) -> Bool {
+        d.isFinite && d >= -2147483648.0 && d <= 2147483647.0 && Double(Int64(d)) == d && d.bitPattern != 0x8000_0000_0000_0000
+    }
+
+    private static func analyzeHybridPlan(
+        insts: [DecodedInst],
+        loopTopIdx: Int,
+        body: [DecodedInst],
+        consts: [Double],
+        catchPcs: Set<Int>,
+        liveness: AOTEmitter.LivenessInfo,
+        pcToBodyIdx: [Int: Int],
+        skippedPcs: Set<Int>,
+        fusedUpvalCellAtPc: [Int: (dstReg: Int, uvIdx: Int)],
+        fusedToPropKeyAtPc: [Int: (dstReg: Int, srcReg: Int)],
+        skipRequireObjPcs: Set<Int>,
+        hoistedScalarAtPc: [Int: (dstReg: Int, hoistIdx: Int)],
+        hoistedArrayAtPc: [Int: (dstReg: Int, slotIdx: Int)],
+        stateBefore: [[Int: ArrayLoopValKind]],
+        liveInNumRegs: [Int],
+        writtenRegs: Set<Int>
+    ) -> ArrayLoopHybridPlan? {
+        let nBody = body.count
+        let liveInNumSet = Set(liveInNumRegs)
+        let invariantLiveIn = liveInNumSet.subtracting(writtenRegs)
+        @inline(__always) func nextIdx(_ idx: Int) -> Int {
+            let pc = body[idx].pc
+            if fusedUpvalCellAtPc[pc] != nil { return idx + 2 }
+            if fusedToPropKeyAtPc[pc] != nil { return idx + 3 }
+            if skipRequireObjPcs.contains(pc) { return idx + 6 }
+            return idx + 1
+        }
+
+        // Step A1: Forward float-taint & source-origin pass so real float scalars (like invC, a,
+        // Wdt0, Wp5, h) are never speculatively guarded as integers in the preheader.
+        enum ScalarOrigin: Equatable {
+            case liveIn(Int)
+            case hoist(Int)
+        }
+        var floatBefore = Array(repeating: Set<Int>(), count: nBody)
+        var intDefBefore = Array(repeating: Set<Int>(), count: nBody)
+        var originBefore = Array(repeating: [Int: ScalarOrigin](), count: nBody)
+        var reachedA = Array(repeating: false, count: nBody)
+        reachedA[0] = true
+        for r in invariantLiveIn {
+            originBefore[0][r] = .liveIn(r)
+        }
+        var floatTaintedLiveIn: Set<Int> = []
+        var floatTaintedHoist: Set<Int> = []
+
+        func taintOrigin(_ orig: ScalarOrigin?) {
+            guard let orig else { return }
+            switch orig {
+            case .liveIn(let r): floatTaintedLiveIn.insert(r)
+            case .hoist(let h): floatTaintedHoist.insert(h)
+            }
+        }
+
+        var changedA = true
+        var iterA = 0
+        while changedA && iterA < 32 {
+            changedA = false
+            iterA += 1
+            for idx in 0..<nBody {
+                guard reachedA[idx] else { continue }
+                let ins = body[idx]
+                if skippedPcs.contains(ins.pc) { continue }
+                var flts = floatBefore[idx]
+                var ints = intDefBefore[idx]
+                var orig = originBefore[idx]
+                let fallthroughIdx = nextIdx(idx)
+
+                if skipRequireObjPcs.contains(ins.pc) {
+                    // Elided null check on proven array.
+                } else if let tpk = fusedToPropKeyAtPc[ins.pc] {
+                    if flts.contains(tpk.srcReg) { flts.insert(tpk.dstReg) } else { flts.remove(tpk.dstReg) }
+                    if ints.contains(tpk.srcReg) { ints.insert(tpk.dstReg) } else { ints.remove(tpk.dstReg) }
+                    if let o = orig[tpk.srcReg] { orig[tpk.dstReg] = o } else { orig.removeValue(forKey: tpk.dstReg) }
+                } else if let hs = hoistedScalarAtPc[ins.pc] {
+                    flts.remove(hs.dstReg)
+                    ints.remove(hs.dstReg)
+                    orig[hs.dstReg] = .hoist(hs.hoistIdx)
+                } else if let ha = hoistedArrayAtPc[ins.pc] {
+                    flts.remove(ha.dstReg)
+                    ints.remove(ha.dstReg)
+                    orig.removeValue(forKey: ha.dstReg)
+                } else {
+                    switch ins.op {
+                    case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_JMP.rawValue),
+                         UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue):
+                        break
+                    case UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_GET_LENGTH.rawValue):
+                        flts.remove(ins.a)
+                        ints.insert(ins.a)
+                        orig.removeValue(forKey: ins.a)
+                    case UInt32(CH_OP_LOAD_CONST.rawValue):
+                        if isExactInt32Const(consts[ins.bx]) {
+                            flts.remove(ins.a)
+                            ints.insert(ins.a)
+                        } else {
+                            flts.insert(ins.a)
+                            ints.remove(ins.a)
+                        }
+                        orig.removeValue(forKey: ins.a)
+                    case UInt32(CH_OP_GET_ELEM.rawValue):
+                        flts.insert(ins.a)
+                        ints.remove(ins.a)
+                        orig.removeValue(forKey: ins.a)
+                    case UInt32(CH_OP_SET_ELEM.rawValue):
+                        taintOrigin(orig[ins.c])
+                    case UInt32(CH_OP_MOVE.rawValue):
+                        if flts.contains(ins.b) { flts.insert(ins.a) } else { flts.remove(ins.a) }
+                        if ints.contains(ins.b) { ints.insert(ins.a) } else { ints.remove(ins.a) }
+                        if let o = orig[ins.b] { orig[ins.a] = o } else { orig.removeValue(forKey: ins.a) }
+                    case UInt32(CH_OP_INC_REG.rawValue), UInt32(CH_OP_DEC_REG.rawValue):
+                        if !flts.contains(ins.a) { ints.insert(ins.a) }
+                        orig.removeValue(forKey: ins.a)
+                    case UInt32(CH_OP_NEG.rawValue):
+                        taintOrigin(orig[ins.b])
+                        flts.insert(ins.a)
+                        ints.remove(ins.a)
+                        orig.removeValue(forKey: ins.a)
+                    case UInt32(CH_OP_DIV.rawValue), UInt32(CH_OP_MOD.rawValue):
+                        taintOrigin(orig[ins.b])
+                        taintOrigin(orig[ins.c])
+                        flts.insert(ins.a)
+                        ints.remove(ins.a)
+                        orig.removeValue(forKey: ins.a)
+                    case UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue),
+                         UInt32(CH_OP_BIT_XOR.rawValue), UInt32(CH_OP_BIT_NOT.rawValue),
+                         UInt32(CH_OP_SHL.rawValue), UInt32(CH_OP_SHR.rawValue), UInt32(CH_OP_USHR.rawValue):
+                        flts.remove(ins.a)
+                        ints.insert(ins.a)
+                        orig.removeValue(forKey: ins.a)
+                    case UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue), UInt32(CH_OP_MUL.rawValue):
+                        let bFlt = flts.contains(ins.b)
+                        let cFlt = flts.contains(ins.c)
+                        if bFlt || cFlt {
+                            if bFlt { taintOrigin(orig[ins.c]) }
+                            if cFlt { taintOrigin(orig[ins.b]) }
+                            flts.insert(ins.a)
+                            ints.remove(ins.a)
+                        } else if ints.contains(ins.b) && ints.contains(ins.c) {
+                            flts.remove(ins.a)
+                            ints.insert(ins.a)
+                        } else {
+                            flts.remove(ins.a)
+                            ints.remove(ins.a)
+                        }
+                        orig.removeValue(forKey: ins.a)
+                    case UInt32(CH_OP_LT.rawValue), UInt32(CH_OP_LE.rawValue),
+                         UInt32(CH_OP_GT.rawValue), UInt32(CH_OP_GE.rawValue),
+                         UInt32(CH_OP_EQ.rawValue), UInt32(CH_OP_NEQ.rawValue),
+                         UInt32(CH_OP_STRICT_EQ.rawValue), UInt32(CH_OP_STRICT_NEQ.rawValue):
+                        if flts.contains(ins.b) { taintOrigin(orig[ins.c]) }
+                        if flts.contains(ins.c) { taintOrigin(orig[ins.b]) }
+                        flts.remove(ins.a)
+                        ints.remove(ins.a)
+                        orig.removeValue(forKey: ins.a)
+                    default:
+                        flts.remove(ins.a)
+                        ints.remove(ins.a)
+                        orig.removeValue(forKey: ins.a)
+                    }
+                }
+
+                func mergeA(_ sIdx: Int) {
+                    let sLive = liveness.liveIn[loopTopIdx + sIdx]
+                    let fFlts = flts.filter { sLive.contains($0) }
+                    let fInts = ints.filter { sLive.contains($0) }
+                    let fOrig = orig.filter { sLive.contains($0.key) }
+                    if !reachedA[sIdx] {
+                        reachedA[sIdx] = true
+                        floatBefore[sIdx] = fFlts
+                        intDefBefore[sIdx] = fInts
+                        originBefore[sIdx] = fOrig
+                        changedA = true
+                        return
+                    }
+                    let uFlts = floatBefore[sIdx].union(fFlts)
+                    if uFlts.count != floatBefore[sIdx].count {
+                        floatBefore[sIdx] = uFlts
+                        changedA = true
+                    }
+                    let iInts = intDefBefore[sIdx].intersection(fInts)
+                    if iInts.count != intDefBefore[sIdx].count {
+                        intDefBefore[sIdx] = iInts
+                        changedA = true
+                    }
+                    let iOrig = originBefore[sIdx].filter { fOrig[$0.key] == $0.value }
+                    if iOrig.count != originBefore[sIdx].count {
+                        originBefore[sIdx] = iOrig
+                        changedA = true
+                    }
+                }
+
+                if isJumpOp(ins.op) {
+                    let targetPc = ins.pc + ins.len + ins.sbx
+                    if let tIdx = pcToBodyIdx[targetPc] { mergeA(tIdx) }
+                    if ins.op != UInt32(CH_OP_JMP.rawValue) && fallthroughIdx < nBody { mergeA(fallthroughIdx) }
+                } else if fallthroughIdx < nBody {
+                    mergeA(fallthroughIdx)
+                }
+            }
+        }
+
+        // Step A2: Backward integer-demand pass from array indices, INC/DEC counters, and integer compares.
+        var demandIn = Array(repeating: Set<Int>(), count: nBody)
+        var demandedHoists: Set<Int> = []
+        var changedD = true
+        var iterD = 0
+        while changedD && iterD < 32 {
+            changedD = false
+            iterD += 1
+            for idx in stride(from: nBody - 1, through: 0, by: -1) {
+                let ins = body[idx]
+                if skippedPcs.contains(ins.pc) { continue }
+                let fallthroughIdx = nextIdx(idx)
+                var outDem: Set<Int> = []
+                if isJumpOp(ins.op) {
+                    let targetPc = ins.pc + ins.len + ins.sbx
+                    if let tIdx = pcToBodyIdx[targetPc] { outDem.formUnion(demandIn[tIdx]) }
+                    if ins.op != UInt32(CH_OP_JMP.rawValue) && fallthroughIdx < nBody { outDem.formUnion(demandIn[fallthroughIdx]) }
+                } else if fallthroughIdx < nBody {
+                    outDem.formUnion(demandIn[fallthroughIdx])
+                }
+
+                var cur = outDem
+                if skipRequireObjPcs.contains(ins.pc) {
+                    // Elided null check.
+                } else if let tpk = fusedToPropKeyAtPc[ins.pc] {
+                    cur.remove(tpk.dstReg)
+                    if !floatBefore[idx].contains(tpk.srcReg) { cur.insert(tpk.srcReg) }
+                } else if let hs = hoistedScalarAtPc[ins.pc] {
+                    if cur.remove(hs.dstReg) != nil {
+                        demandedHoists.insert(hs.hoistIdx)
+                    }
+                } else if let ha = hoistedArrayAtPc[ins.pc] {
+                    cur.remove(ha.dstReg)
+                } else {
+                    switch ins.op {
+                    case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_JMP.rawValue),
+                         UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue):
+                        break
+                    case UInt32(CH_OP_GET_ELEM.rawValue):
+                        cur.remove(ins.a)
+                        if !floatBefore[idx].contains(ins.c) { cur.insert(ins.c) }
+                    case UInt32(CH_OP_SET_ELEM.rawValue):
+                        if !floatBefore[idx].contains(ins.b) { cur.insert(ins.b) }
+                    case UInt32(CH_OP_INC_REG.rawValue), UInt32(CH_OP_DEC_REG.rawValue):
+                        if !floatBefore[idx].contains(ins.a) { cur.insert(ins.a) }
+                    case UInt32(CH_OP_MOVE.rawValue):
+                        if cur.remove(ins.a) != nil && !floatBefore[idx].contains(ins.b) {
+                            cur.insert(ins.b)
+                        }
+                    case UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue), UInt32(CH_OP_MUL.rawValue):
+                        if cur.remove(ins.a) != nil && !floatBefore[idx].contains(ins.b) && !floatBefore[idx].contains(ins.c) {
+                            cur.insert(ins.b)
+                            cur.insert(ins.c)
+                        }
+                    case UInt32(CH_OP_LT.rawValue), UInt32(CH_OP_LE.rawValue),
+                         UInt32(CH_OP_GT.rawValue), UInt32(CH_OP_GE.rawValue),
+                         UInt32(CH_OP_EQ.rawValue), UInt32(CH_OP_NEQ.rawValue),
+                         UInt32(CH_OP_STRICT_EQ.rawValue), UInt32(CH_OP_STRICT_NEQ.rawValue):
+                        cur.remove(ins.a)
+                        let bInt = intDefBefore[idx].contains(ins.b) || cur.contains(ins.b)
+                        let cInt = intDefBefore[idx].contains(ins.c) || cur.contains(ins.c)
+                        if (bInt || cInt) && !floatBefore[idx].contains(ins.b) && !floatBefore[idx].contains(ins.c) {
+                            cur.insert(ins.b)
+                            cur.insert(ins.c)
+                        }
+                    default:
+                        cur.remove(ins.a)
+                    }
+                }
+                if cur != demandIn[idx] {
+                    demandIn[idx] = cur
+                    changedD = true
+                }
+            }
+        }
+
+        let candidateLiveInInt = liveInNumSet.intersection(demandIn[0]).subtracting(floatTaintedLiveIn)
+        let candidateHoistedInt = demandedHoists.subtracting(floatTaintedHoist)
+
+        // Step B: Convergent forward `.int`/`.flt` type-state pass with per-register demotion on
+        // live control-flow merge conflicts so every merge agrees with zero edge-conversion copies.
+        var forceFltRegs: Set<Int> = []
+        var hBefore = Array(repeating: [Int: ArrayHybridNumKind](), count: nBody)
+        var defIsIntAtPc: Set<Int> = []
+        var converged = false
+
+        for _ in 0..<64 {
+            hBefore = Array(repeating: [Int: ArrayHybridNumKind](), count: nBody)
+            var hReached = Array(repeating: false, count: nBody)
+            var initH: [Int: ArrayHybridNumKind] = [:]
+            for r in liveInNumRegs {
+                initH[r] = (candidateLiveInInt.contains(r) && !forceFltRegs.contains(r)) ? .int : .flt
+            }
+            hBefore[0] = initH
+            hReached[0] = true
+            defIsIntAtPc.removeAll(keepingCapacity: true)
+
+            var changedH = true
+            var iterH = 0
+            var needsRestart = false
+            while changedH && iterH < 32 && !needsRestart {
+                changedH = false
+                iterH += 1
+                for idx in 0..<nBody {
+                    guard hReached[idx] else { continue }
+                    let ins = body[idx]
+                    if skippedPcs.contains(ins.pc) { continue }
+                    var cur = hBefore[idx]
+                    let fallthroughIdx = nextIdx(idx)
+
+                    if skipRequireObjPcs.contains(ins.pc) {
+                        // Elided null check.
+                    } else if let tpk = fusedToPropKeyAtPc[ins.pc] {
+                        let isInt = (cur[tpk.srcReg] == .int) && !forceFltRegs.contains(tpk.dstReg)
+                        cur[tpk.dstReg] = isInt ? .int : .flt
+                        if isInt { defIsIntAtPc.insert(ins.pc) } else { defIsIntAtPc.remove(ins.pc) }
+                    } else if let hs = hoistedScalarAtPc[ins.pc] {
+                        let isInt = candidateHoistedInt.contains(hs.hoistIdx) && !forceFltRegs.contains(hs.dstReg)
+                        cur[hs.dstReg] = isInt ? .int : .flt
+                        if isInt { defIsIntAtPc.insert(ins.pc) } else { defIsIntAtPc.remove(ins.pc) }
+                    } else if let ha = hoistedArrayAtPc[ins.pc] {
+                        cur.removeValue(forKey: ha.dstReg)
+                    } else {
+                        switch ins.op {
+                        case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_JMP.rawValue),
+                             UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue),
+                             UInt32(CH_OP_SET_ELEM.rawValue):
+                            break
+                        case UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_GET_LENGTH.rawValue),
+                             UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue),
+                             UInt32(CH_OP_BIT_XOR.rawValue), UInt32(CH_OP_BIT_NOT.rawValue),
+                             UInt32(CH_OP_SHL.rawValue), UInt32(CH_OP_SHR.rawValue), UInt32(CH_OP_USHR.rawValue):
+                            let isInt = !forceFltRegs.contains(ins.a)
+                            cur[ins.a] = isInt ? .int : .flt
+                            if isInt { defIsIntAtPc.insert(ins.pc) } else { defIsIntAtPc.remove(ins.pc) }
+                        case UInt32(CH_OP_LOAD_CONST.rawValue):
+                            let isInt = isExactInt32Const(consts[ins.bx]) && !forceFltRegs.contains(ins.a)
+                            cur[ins.a] = isInt ? .int : .flt
+                            if isInt { defIsIntAtPc.insert(ins.pc) } else { defIsIntAtPc.remove(ins.pc) }
+                        case UInt32(CH_OP_GET_ELEM.rawValue), UInt32(CH_OP_DIV.rawValue),
+                             UInt32(CH_OP_MOD.rawValue), UInt32(CH_OP_NEG.rawValue):
+                            cur[ins.a] = .flt
+                            defIsIntAtPc.remove(ins.pc)
+                        case UInt32(CH_OP_MOVE.rawValue):
+                            if stateBefore[idx][ins.b] == .num {
+                                let isInt = (cur[ins.b] == .int) && !forceFltRegs.contains(ins.a)
+                                cur[ins.a] = isInt ? .int : .flt
+                                if isInt { defIsIntAtPc.insert(ins.pc) } else { defIsIntAtPc.remove(ins.pc) }
+                            } else {
+                                cur.removeValue(forKey: ins.a)
+                                defIsIntAtPc.remove(ins.pc)
+                            }
+                        case UInt32(CH_OP_INC_REG.rawValue), UInt32(CH_OP_DEC_REG.rawValue):
+                            let isInt = (cur[ins.a] == .int) && !forceFltRegs.contains(ins.a)
+                            cur[ins.a] = isInt ? .int : .flt
+                            if isInt { defIsIntAtPc.insert(ins.pc) } else { defIsIntAtPc.remove(ins.pc) }
+                        case UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue), UInt32(CH_OP_MUL.rawValue):
+                            let isInt = (cur[ins.b] == .int && cur[ins.c] == .int) && !forceFltRegs.contains(ins.a)
+                            cur[ins.a] = isInt ? .int : .flt
+                            if isInt { defIsIntAtPc.insert(ins.pc) } else { defIsIntAtPc.remove(ins.pc) }
+                        default:
+                            cur.removeValue(forKey: ins.a)
+                            defIsIntAtPc.remove(ins.pc)
+                        }
+                    }
+
+                    func mergeH(_ sIdx: Int) {
+                        let sLive = liveness.liveIn[loopTopIdx + sIdx]
+                        let sNum = stateBefore[sIdx]
+                        var filtered: [Int: ArrayHybridNumKind] = [:]
+                        for (r, k) in cur where sLive.contains(r) && sNum[r] == .num {
+                            filtered[r] = k
+                        }
+                        if !hReached[sIdx] {
+                            hReached[sIdx] = true
+                            hBefore[sIdx] = filtered
+                            changedH = true
+                            return
+                        }
+                        var merged = hBefore[sIdx]
+                        for (r, k) in filtered {
+                            if let prev = merged[r] {
+                                if prev != k {
+                                    forceFltRegs.insert(r)
+                                    needsRestart = true
+                                    return
+                                }
+                            } else {
+                                merged[r] = k
+                                changedH = true
+                            }
+                        }
+                        if changedH { hBefore[sIdx] = merged }
+                    }
+
+                    if isJumpOp(ins.op) {
+                        let targetPc = ins.pc + ins.len + ins.sbx
+                        if let tIdx = pcToBodyIdx[targetPc] { mergeH(tIdx) }
+                        if !needsRestart && ins.op != UInt32(CH_OP_JMP.rawValue) && fallthroughIdx < nBody { mergeH(fallthroughIdx) }
+                    } else if fallthroughIdx < nBody {
+                        mergeH(fallthroughIdx)
+                    }
+                    if needsRestart { break }
+                }
+            }
+            if !needsRestart && !changedH {
+                converged = true
+                break
+            }
+            if !needsRestart {
+                return nil
+            }
+        }
+        guard converged else { return nil }
+
+        // Step C: Require at least one GET_ELEM or SET_ELEM index to benefit from unboxed int64.
+        var anyIntIndex = false
+        for idx in 0..<nBody {
+            let ins = body[idx]
+            if skippedPcs.contains(ins.pc) { continue }
+            if ins.op == UInt32(CH_OP_GET_ELEM.rawValue) && hBefore[idx][ins.c] == .int {
+                anyIntIndex = true
+                break
+            }
+            if ins.op == UInt32(CH_OP_SET_ELEM.rawValue) && hBefore[idx][ins.b] == .int {
+                anyIntIndex = true
+                break
+            }
+        }
+        guard anyIntIndex else { return nil }
+
+        // Step D: Collect declared int/flt registers, active int guards, and safe53 interval proofs.
+        let liveInIntRegs = liveInNumRegs.filter { hBefore[0][$0] == .int }
+        var hoistedIntIndices: Set<Int> = []
+        var allIntSet: Set<Int> = Set(liveInIntRegs)
+        var allFltSet: Set<Int> = Set(liveInNumRegs.filter { hBefore[0][$0] != .int })
+        for idx in 0..<nBody {
+            let ins = body[idx]
+            if skippedPcs.contains(ins.pc) { continue }
+            for (r, k) in hBefore[idx] {
+                if k == .int { allIntSet.insert(r) } else { allFltSet.insert(r) }
+            }
+            if skipRequireObjPcs.contains(ins.pc) {
+                // Elided null check.
+            } else if let tpk = fusedToPropKeyAtPc[ins.pc] {
+                if defIsIntAtPc.contains(ins.pc) { allIntSet.insert(tpk.dstReg) } else { allFltSet.insert(tpk.dstReg) }
+            } else if let hs = hoistedScalarAtPc[ins.pc] {
+                if defIsIntAtPc.contains(ins.pc) {
+                    hoistedIntIndices.insert(hs.hoistIdx)
+                    allIntSet.insert(hs.dstReg)
+                } else {
+                    allFltSet.insert(hs.dstReg)
+                }
+            } else if hoistedArrayAtPc[ins.pc] == nil {
+                switch ins.op {
+                case UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_LOAD_CONST.rawValue),
+                     UInt32(CH_OP_GET_LENGTH.rawValue), UInt32(CH_OP_GET_ELEM.rawValue),
+                     UInt32(CH_OP_INC_REG.rawValue), UInt32(CH_OP_DEC_REG.rawValue),
+                     UInt32(CH_OP_NEG.rawValue), UInt32(CH_OP_BIT_NOT.rawValue),
+                     UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue),
+                     UInt32(CH_OP_MUL.rawValue), UInt32(CH_OP_DIV.rawValue), UInt32(CH_OP_MOD.rawValue),
+                     UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue), UInt32(CH_OP_BIT_XOR.rawValue),
+                     UInt32(CH_OP_SHL.rawValue), UInt32(CH_OP_SHR.rawValue), UInt32(CH_OP_USHR.rawValue):
+                    if defIsIntAtPc.contains(ins.pc) { allIntSet.insert(ins.a) } else { allFltSet.insert(ins.a) }
+                case UInt32(CH_OP_MOVE.rawValue):
+                    if stateBefore[idx][ins.b] == .num {
+                        if defIsIntAtPc.contains(ins.pc) { allIntSet.insert(ins.a) } else { allFltSet.insert(ins.a) }
+                    }
+                default:
+                    break
+                }
+            }
+        }
+
+        // Lightweight interval pass over hybrid `.int` operations to drop redundant safe53 checks
+        // on BIT_* -> ADD/SUB (e.g. `i0 = x | 0; i1 = i0 + 1` in advect).
+        var rBefore = Array(repeating: [Int: ArrayIntRange](), count: nBody)
+        var rReached = Array(repeating: false, count: nBody)
+        for r in liveInIntRegs { rBefore[0][r] = .safe53 }
+        rReached[0] = true
+        var changedR = true
+        var iterR = 0
+        while changedR && iterR < 16 {
+            changedR = false
+            iterR += 1
+            let widen = iterR >= 4
+            for idx in 0..<nBody {
+                guard rReached[idx] else { continue }
+                let ins = body[idx]
+                if skippedPcs.contains(ins.pc) { continue }
+                var cur = rBefore[idx]
+                let fallthroughIdx = nextIdx(idx)
+                if skipRequireObjPcs.contains(ins.pc) {
+                    // Elided null check.
+                } else if let tpk = fusedToPropKeyAtPc[ins.pc] {
+                    if defIsIntAtPc.contains(ins.pc) { cur[tpk.dstReg] = cur[tpk.srcReg] ?? .uint32 }
+                    else { cur.removeValue(forKey: tpk.dstReg) }
+                } else if let hs = hoistedScalarAtPc[ins.pc] {
+                    if defIsIntAtPc.contains(ins.pc) { cur[hs.dstReg] = .safe53 } else { cur.removeValue(forKey: hs.dstReg) }
+                } else if let ha = hoistedArrayAtPc[ins.pc] {
+                    cur.removeValue(forKey: ha.dstReg)
+                } else if defIsIntAtPc.contains(ins.pc) {
+                    switch ins.op {
+                    case UInt32(CH_OP_LOAD_INT.rawValue):
+                        let v = Int64(ins.sbx); cur[ins.a] = ArrayIntRange(lo: v, hi: v)
+                    case UInt32(CH_OP_LOAD_CONST.rawValue):
+                        let v = Int64(consts[ins.bx]); cur[ins.a] = ArrayIntRange(lo: v, hi: v)
+                    case UInt32(CH_OP_GET_LENGTH.rawValue):
+                        cur[ins.a] = .uint32
+                    case UInt32(CH_OP_MOVE.rawValue):
+                        cur[ins.a] = cur[ins.b] ?? .safe53
+                    case UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue),
+                         UInt32(CH_OP_BIT_XOR.rawValue), UInt32(CH_OP_BIT_NOT.rawValue),
+                         UInt32(CH_OP_SHL.rawValue), UInt32(CH_OP_SHR.rawValue):
+                        cur[ins.a] = .int32
+                    case UInt32(CH_OP_USHR.rawValue):
+                        cur[ins.a] = .uint32
+                    case UInt32(CH_OP_INC_REG.rawValue):
+                        let ra = cur[ins.a] ?? .safe53
+                        let (lo, o1) = ra.lo.addingReportingOverflow(1)
+                        let (hi, o2) = ra.hi.addingReportingOverflow(1)
+                        let c = ArrayIntRange(lo: lo, hi: hi)
+                        cur[ins.a] = (!o1 && !o2 && c.fitsInSafe53) ? c : .safe53
+                    case UInt32(CH_OP_DEC_REG.rawValue):
+                        let ra = cur[ins.a] ?? .safe53
+                        let (lo, o1) = ra.lo.subtractingReportingOverflow(1)
+                        let (hi, o2) = ra.hi.subtractingReportingOverflow(1)
+                        let c = ArrayIntRange(lo: lo, hi: hi)
+                        cur[ins.a] = (!o1 && !o2 && c.fitsInSafe53) ? c : .safe53
+                    case UInt32(CH_OP_ADD.rawValue):
+                        let rb = cur[ins.b] ?? .safe53, rc = cur[ins.c] ?? .safe53
+                        let (lo, o1) = rb.lo.addingReportingOverflow(rc.lo)
+                        let (hi, o2) = rb.hi.addingReportingOverflow(rc.hi)
+                        let c = ArrayIntRange(lo: lo, hi: hi)
+                        cur[ins.a] = (!o1 && !o2 && c.fitsInSafe53) ? c : .safe53
+                    case UInt32(CH_OP_SUB.rawValue):
+                        let rb = cur[ins.b] ?? .safe53, rc = cur[ins.c] ?? .safe53
+                        let (lo, o1) = rb.lo.subtractingReportingOverflow(rc.hi)
+                        let (hi, o2) = rb.hi.subtractingReportingOverflow(rc.lo)
+                        let c = ArrayIntRange(lo: lo, hi: hi)
+                        cur[ins.a] = (!o1 && !o2 && c.fitsInSafe53) ? c : .safe53
+                    case UInt32(CH_OP_MUL.rawValue):
+                        let rb = cur[ins.b] ?? .safe53, rc = cur[ins.c] ?? .safe53
+                        let p1 = rb.lo.multipliedReportingOverflow(by: rc.lo)
+                        let p2 = rb.lo.multipliedReportingOverflow(by: rc.hi)
+                        let p3 = rb.hi.multipliedReportingOverflow(by: rc.lo)
+                        let p4 = rb.hi.multipliedReportingOverflow(by: rc.hi)
+                        if !p1.overflow && !p2.overflow && !p3.overflow && !p4.overflow {
+                            let c = ArrayIntRange(
+                                lo: min(min(p1.partialValue, p2.partialValue), min(p3.partialValue, p4.partialValue)),
+                                hi: max(max(p1.partialValue, p2.partialValue), max(p3.partialValue, p4.partialValue))
+                            )
+                            cur[ins.a] = c.fitsInSafe53 ? c : .safe53
+                        } else {
+                            cur[ins.a] = .safe53
+                        }
+                    default:
+                        cur[ins.a] = .safe53
+                    }
+                } else {
+                    switch ins.op {
+                    case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_JMP.rawValue),
+                         UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue),
+                         UInt32(CH_OP_SET_ELEM.rawValue):
+                        break
+                    default:
+                        cur.removeValue(forKey: ins.a)
+                    }
+                }
+
+                func mergeR(_ sIdx: Int) {
+                    if !rReached[sIdx] {
+                        rReached[sIdx] = true
+                        rBefore[sIdx] = cur
+                        changedR = true
+                        return
+                    }
+                    var merged = rBefore[sIdx]
+                    var anyDiff = false
+                    for r in Set(merged.keys).union(cur.keys) {
+                        let a = merged[r], b = cur[r]
+                        let next: ArrayIntRange?
+                        if let ra = a, let rb = b {
+                            let j = ArrayIntRange.join(ra, rb)
+                            next = (widen && j != ra) ? .safe53 : j
+                        } else {
+                            next = .safe53
+                        }
+                        if next != a {
+                            merged[r] = next
+                            anyDiff = true
+                        }
+                    }
+                    if anyDiff { rBefore[sIdx] = merged; changedR = true }
+                }
+
+                if isJumpOp(ins.op) {
+                    let targetPc = ins.pc + ins.len + ins.sbx
+                    if let tIdx = pcToBodyIdx[targetPc] { mergeR(tIdx) }
+                    if ins.op != UInt32(CH_OP_JMP.rawValue) && fallthroughIdx < nBody { mergeR(fallthroughIdx) }
+                } else if fallthroughIdx < nBody {
+                    mergeR(fallthroughIdx)
+                }
+            }
+        }
+
+        var noOverflow: Set<Int> = []
+        var mulNegZero: [Int: ArrayMulNegZeroGuard] = [:]
+        var bailoutArith: Set<Int> = []
+        for idx in 0..<nBody {
+            let ins = body[idx]
+            guard defIsIntAtPc.contains(ins.pc), !skippedPcs.contains(ins.pc),
+                  hoistedScalarAtPc[ins.pc] == nil, hoistedArrayAtPc[ins.pc] == nil else { continue }
+            let st = (!changedR) ? rBefore[idx] : [:]
+            switch ins.op {
+            case UInt32(CH_OP_INC_REG.rawValue):
+                let ra = st[ins.a] ?? .safe53
+                let (lo, o1) = ra.lo.addingReportingOverflow(1)
+                let (hi, o2) = ra.hi.addingReportingOverflow(1)
+                if !o1 && !o2 && ArrayIntRange(lo: lo, hi: hi).fitsInSafe53 { noOverflow.insert(ins.pc) }
+                else { bailoutArith.insert(ins.pc) }
+            case UInt32(CH_OP_DEC_REG.rawValue):
+                let ra = st[ins.a] ?? .safe53
+                let (lo, o1) = ra.lo.subtractingReportingOverflow(1)
+                let (hi, o2) = ra.hi.subtractingReportingOverflow(1)
+                if !o1 && !o2 && ArrayIntRange(lo: lo, hi: hi).fitsInSafe53 { noOverflow.insert(ins.pc) }
+                else { bailoutArith.insert(ins.pc) }
+            case UInt32(CH_OP_ADD.rawValue):
+                let rb = st[ins.b] ?? .safe53, rc = st[ins.c] ?? .safe53
+                let (lo, o1) = rb.lo.addingReportingOverflow(rc.lo)
+                let (hi, o2) = rb.hi.addingReportingOverflow(rc.hi)
+                if !o1 && !o2 && ArrayIntRange(lo: lo, hi: hi).fitsInSafe53 { noOverflow.insert(ins.pc) }
+                else { bailoutArith.insert(ins.pc) }
+            case UInt32(CH_OP_SUB.rawValue):
+                let rb = st[ins.b] ?? .safe53, rc = st[ins.c] ?? .safe53
+                let (lo, o1) = rb.lo.subtractingReportingOverflow(rc.hi)
+                let (hi, o2) = rb.hi.subtractingReportingOverflow(rc.lo)
+                if !o1 && !o2 && ArrayIntRange(lo: lo, hi: hi).fitsInSafe53 { noOverflow.insert(ins.pc) }
+                else { bailoutArith.insert(ins.pc) }
+            case UInt32(CH_OP_MUL.rawValue):
+                let rb = st[ins.b] ?? .safe53, rc = st[ins.c] ?? .safe53
+                let p1 = rb.lo.multipliedReportingOverflow(by: rc.lo)
+                let p2 = rb.lo.multipliedReportingOverflow(by: rc.hi)
+                let p3 = rb.hi.multipliedReportingOverflow(by: rc.lo)
+                let p4 = rb.hi.multipliedReportingOverflow(by: rc.hi)
+                var provenSafe = false
+                if !p1.overflow && !p2.overflow && !p3.overflow && !p4.overflow {
+                    let c = ArrayIntRange(
+                        lo: min(min(p1.partialValue, p2.partialValue), min(p3.partialValue, p4.partialValue)),
+                        hi: max(max(p1.partialValue, p2.partialValue), max(p3.partialValue, p4.partialValue))
+                    )
+                    if c.fitsInSafe53 { noOverflow.insert(ins.pc); provenSafe = true }
+                }
+                let bNeg = rb.lo < 0, bZero = rb.lo <= 0 && rb.hi >= 0
+                let cNeg = rc.lo < 0, cZero = rc.lo <= 0 && rc.hi >= 0
+                let nz: ArrayMulNegZeroGuard
+                if !(bNeg && cZero) && !(cNeg && bZero) { nz = .noGuard }
+                else if (bNeg && cZero) && !(cNeg && bZero) { nz = .lhsNeg }
+                else if !(bNeg && cZero) && (cNeg && bZero) { nz = .rhsNeg }
+                else { nz = .eitherNeg }
+                mulNegZero[ins.pc] = nz
+                if !(provenSafe && nz == .noGuard) { bailoutArith.insert(ins.pc) }
+            default:
+                break
+            }
+        }
+
+        return ArrayLoopHybridPlan(
+            liveInIntRegs: liveInIntRegs,
+            hoistedIntIndices: hoistedIntIndices,
+            stateBefore: hBefore,
+            defIsIntAtPc: defIsIntAtPc,
+            allIntRegs: allIntSet.sorted(),
+            allFltRegs: allFltSet.sorted(),
+            bailoutArithPcs: bailoutArith,
+            noOverflowPcs: noOverflow,
+            mulNegZeroGuardAtPc: mulNegZero
+        )
+    }
+
     private static func sourceOrderKey(_ src: ArrayLoopSource) -> (Int, UInt32) {
         switch src {
         case .reg(let r): return (0, UInt32(r))
@@ -1278,7 +2134,7 @@ enum ArrayLoopOpt {
 
         out += "    /* Untyped JS ArrayLoopOpt (pc=\(lp), arrays=\(spec.arrays.count), int64SV=\(spec.canUseInt64SV)) */\n"
         out += "    if (__builtin_expect(!vm->hasFuelLimit && !vm->debugFlags"
-        if needsClosure { out += " && fp->closure != 0" }
+        if needsClosure { out += " && _curClOff != 0" }
         out += ", 1)) {\n"
 
         // 1. Load & validate live-in scalars and hoisted scalars into raw uint64_t / double values.
@@ -1292,6 +2148,10 @@ enum ArrayLoopOpt {
             emitLoadSource(src, outVar: "_hsRaw_\(hIdx)", failLabel: genLabel, indent: "        ", into: &out)
             out += "        if (__builtin_expect(!ch_is_number(_hsRaw_\(hIdx)), 0)) goto \(genLabel);\n"
             out += "        double _hsD_\(hIdx) = ch_u64_to_f64(_hsRaw_\(hIdx));\n"
+        }
+        for (tpkIdx, icIdx) in spec.toPropKeyICs.enumerated() {
+            out += "        uint64_t _tpkFn_\(tpkIdx) = CH_ETAG_UNDEFINED;\n"
+            out += "        if (__builtin_expect(!ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(icIdx)], &_tpkFn_\(tpkIdx)) || !ch_is_native_fast_kind(cage, _tpkFn_\(tpkIdx), CH_NATIVE_FAST_TO_PROP_KEY), 0)) goto \(genLabel);\n"
         }
 
         // 2. Load & validate all loop-invariant array objects and classify uniform PACKED_DOUBLE vs PACKED_SV.
@@ -1336,6 +2196,22 @@ enum ArrayLoopOpt {
             return g
         }
 
+        let emitHybridGuards: (ArrayLoopHybridPlan, String) -> String = { hp, ind in
+            var g = ""
+            for r in hp.liveInIntRegs {
+                g += "\(ind)double _id0_\(r) = ch_u64_to_f64(r\(r));\n"
+                g += "\(ind)if (__builtin_expect(!(_id0_\(r) >= -4503599627370496.0 && _id0_\(r) <= 4503599627370495.0 && r\(r) != UINT64_C(0x8000000000000000)), 0)) goto \(genLabel);\n"
+                g += "\(ind)int64_t _iv0_\(r) = (int64_t)_id0_\(r);\n"
+                g += "\(ind)if (__builtin_expect((double)_iv0_\(r) != _id0_\(r), 0)) goto \(genLabel);\n"
+            }
+            for hIdx in hp.hoistedIntIndices.sorted() {
+                g += "\(ind)if (__builtin_expect(!(_hsD_\(hIdx) >= -4503599627370496.0 && _hsD_\(hIdx) <= 4503599627370495.0 && _hsRaw_\(hIdx) != UINT64_C(0x8000000000000000)), 0)) goto \(genLabel);\n"
+                g += "\(ind)int64_t _hsI_\(hIdx) = (int64_t)_hsD_\(hIdx);\n"
+                g += "\(ind)if (__builtin_expect((double)_hsI_\(hIdx) != _hsD_\(hIdx), 0)) goto \(genLabel);\n"
+            }
+            return g
+        }
+
         out += "        if (_allDouble) {\n"
         if spec.canUseInt64SV && hasBitwise {
             out += emitInt64Guards("            ")
@@ -1349,12 +2225,18 @@ enum ArrayLoopOpt {
             }
             emitVersionBody(spec, consts: consts, mode: .packedDoubleInt64, genLabel: genLabel, into: &out)
         } else {
+            if let hp = spec.hybridPlan {
+                out += emitHybridGuards(hp, "            ")
+            }
             for sIdx in 0..<spec.arrays.count {
                 out += "            uint32_t _len_\(sIdx); memcpy(&_len_\(sIdx), cage + _ac_\(sIdx).storage + offsetof(ChDoubleArrayCell, len), 4);\n"
                 out += "            if (_len_\(sIdx) > _ac_\(sIdx).header.extra) _len_\(sIdx) = _ac_\(sIdx).header.extra;\n"
                 out += "            uint8_t *_p_\(sIdx) = cage + _ac_\(sIdx).storage + sizeof(ChDoubleArrayCell);\n"
                 if spec.arrays[sIdx].usedForLength {
                     out += "            double _arrLenD_\(sIdx) = (double)_ac_\(sIdx).header.extra;\n"
+                    if spec.hybridPlan != nil {
+                        out += "            int64_t _arrLenI_\(sIdx) = (int64_t)_ac_\(sIdx).header.extra;\n"
+                    }
                 }
             }
             emitVersionBody(spec, consts: consts, mode: .packedDouble, genLabel: genLabel, into: &out)
@@ -1373,12 +2255,18 @@ enum ArrayLoopOpt {
             }
             emitVersionBody(spec, consts: consts, mode: .packedSVInt64, genLabel: genLabel, into: &out)
         } else {
+            if let hp = spec.hybridPlan {
+                out += emitHybridGuards(hp, "            ")
+            }
             for sIdx in 0..<spec.arrays.count {
                 out += "            uint32_t _len_\(sIdx); memcpy(&_len_\(sIdx), cage + _ac_\(sIdx).storage + offsetof(ChSmallValueArrayCell, len), 4);\n"
                 out += "            if (_len_\(sIdx) > _ac_\(sIdx).header.extra) _len_\(sIdx) = _ac_\(sIdx).header.extra;\n"
                 out += "            uint8_t *_p_\(sIdx) = cage + _ac_\(sIdx).storage + sizeof(ChSmallValueArrayCell);\n"
                 if spec.arrays[sIdx].usedForLength {
                     out += "            double _arrLenD_\(sIdx) = (double)_ac_\(sIdx).header.extra;\n"
+                    if spec.hybridPlan != nil {
+                        out += "            int64_t _arrLenI_\(sIdx) = (int64_t)_ac_\(sIdx).header.extra;\n"
+                    }
                 }
             }
             emitVersionBody(spec, consts: consts, mode: .packedSVDouble, genLabel: genLabel, into: &out)
@@ -1443,10 +2331,10 @@ enum ArrayLoopOpt {
         case .reg(let r):
             out += "\(indent)uint64_t \(outVar) = r\(r);\n"
         case .upval(let uvIdx):
-            out += "\(indent)uint32_t _sv_\(outVar); memcpy(&_sv_\(outVar), cage + fp->closure + sizeof(ChClosureCell) + (size_t)\(uvIdx)u * 4u, 4);\n"
+            out += "\(indent)uint32_t _sv_\(outVar); memcpy(&_sv_\(outVar), cage + _curClOff + sizeof(ChClosureCell) + (size_t)\(uvIdx)u * 4u, 4);\n"
             out += "\(indent)uint64_t \(outVar) = ch_aot_unpack_sv(cage, _sv_\(outVar));\n"
         case .upvalCell(let uvIdx):
-            out += "\(indent)uint32_t _csv0_\(outVar); memcpy(&_csv0_\(outVar), cage + fp->closure + sizeof(ChClosureCell) + (size_t)\(uvIdx)u * 4u, 4);\n"
+            out += "\(indent)uint32_t _csv0_\(outVar); memcpy(&_csv0_\(outVar), cage + _curClOff + sizeof(ChClosureCell) + (size_t)\(uvIdx)u * 4u, 4);\n"
             out += "\(indent)if (__builtin_expect((_csv0_\(outVar) & CH_STAG_MASK) != CH_STAG_CELL, 0)) goto \(failLabel);\n"
             out += "\(indent)uint32_t _csv_\(outVar); memcpy(&_csv_\(outVar), cage + (_csv0_\(outVar) & ~CH_STAG_MASK) + offsetof(ChUpvalCell, slot), 4);\n"
             out += "\(indent)if (__builtin_expect(_csv_\(outVar) == CH_SV_EMPTY, 0)) goto \(failLabel);\n"
@@ -1474,12 +2362,23 @@ enum ArrayLoopOpt {
         let ind = "            "
         let liveInNumSet = Set(spec.liveInNumRegs)
         let liveInBoolSet = Set(spec.liveInBoolRegs)
+        let hp: ArrayLoopHybridPlan? = (!mode.isInt64) ? spec.hybridPlan : nil
 
         // Declare unboxed loop registers.
         if mode.isInt64 {
             for r in spec.allNumRegs {
                 let initExpr = liveInNumSet.contains(r) ? "_iv0_\(r)" : "0LL"
                 out += "\(ind)int64_t _i\(r) = \(initExpr);\n"
+            }
+        } else if let hp {
+            let liveInIntSet = Set(hp.liveInIntRegs)
+            for r in hp.allIntRegs {
+                let initExpr = liveInIntSet.contains(r) ? "_iv0_\(r)" : "0LL"
+                out += "\(ind)int64_t _i\(r) = \(initExpr);\n"
+            }
+            for r in hp.allFltRegs {
+                let initExpr = (liveInNumSet.contains(r) && !liveInIntSet.contains(r)) ? "ch_u64_to_f64(r\(r))" : "0.0"
+                out += "\(ind)double _d\(r) = \(initExpr);\n"
             }
         } else {
             for r in spec.allNumRegs {
@@ -1494,13 +2393,37 @@ enum ArrayLoopOpt {
 
         func lbl(_ pc: Int) -> String { "L_al_\(lp)_\(tag)_\(pc)" }
         func bailLbl(_ pc: Int) -> String { "L_ab_\(lp)_\(tag)_\(pc)" }
-        func numVar(_ r: Int) -> String { mode.isInt64 ? "_i\(r)" : "_d\(r)" }
+        func isIntAt(_ r: Int, _ idx: Int) -> Bool {
+            if mode.isInt64 { return true }
+            return hp?.stateBefore[idx][r] == .int
+        }
+        func asDbl(_ r: Int, _ idx: Int) -> String {
+            isIntAt(r, idx) ? "(double)_i\(r)" : "_d\(r)"
+        }
+        func asI32(_ r: Int, _ idx: Int) -> String {
+            isIntAt(r, idx) ? "(int32_t)(uint32_t)(uint64_t)_i\(r)" : "ch_f64_to_i32(_d\(r))"
+        }
+        func asU32(_ r: Int, _ idx: Int) -> String {
+            isIntAt(r, idx) ? "(uint32_t)(uint64_t)_i\(r)" : "ch_f64_to_u32(_d\(r))"
+        }
+        func dstIsInt(_ pc: Int) -> Bool {
+            if mode.isInt64 { return true }
+            return hp?.defIsIntAtPc.contains(pc) ?? false
+        }
+        func noOverflowAt(_ pc: Int) -> Bool {
+            if mode.isInt64 { return spec.noOverflowInt64Pcs.contains(pc) }
+            return hp?.noOverflowPcs.contains(pc) ?? false
+        }
+        func mulNzAt(_ pc: Int) -> ArrayMulNegZeroGuard {
+            if mode.isInt64 { return spec.mulNegZeroGuardAtPc[pc] ?? .eitherNeg }
+            return hp?.mulNegZeroGuardAtPc[pc] ?? .eitherNeg
+        }
 
-        func emitSyncRegs(state: [Int: ArrayLoopValKind], live: AOTEmitter.RegSet, indent: String) {
+        func emitSyncRegs(idx: Int, state: [Int: ArrayLoopValKind], live: AOTEmitter.RegSet, indent: String) {
             for r in spec.writtenRegs.sorted() where live.contains(r) {
                 switch state[r] {
                 case .num:
-                    if mode.isInt64 {
+                    if isIntAt(r, idx) {
                         out += "\(indent)r\(r) = ch_f64_to_u64_nonan((double)_i\(r));\n"
                     } else {
                         out += "\(indent)r\(r) = ch_f64_to_u64(_d\(r));\n"
@@ -1524,8 +2447,27 @@ enum ArrayLoopOpt {
             if spec.skippedPcs.contains(ins.pc) { continue }
             let st = spec.stateBefore[idx]
 
+            if spec.skipRequireObjPcs.contains(ins.pc) {
+                continue
+            }
+            if let tpk = spec.fusedToPropKeyAtPc[ins.pc] {
+                let bl = bailLbl(ins.pc)
+                bailoutSites.append((idx: idx, pc: ins.pc))
+                if isIntAt(tpk.srcReg, idx) {
+                    out += "\(ind)if (__builtin_expect((uint64_t)_i\(tpk.srcReg) > UINT64_C(4294967294), 0)) goto \(bl);\n"
+                    if dstIsInt(ins.pc) {
+                        if tpk.dstReg != tpk.srcReg { out += "\(ind)_i\(tpk.dstReg) = _i\(tpk.srcReg);\n" }
+                    } else {
+                        out += "\(ind)_d\(tpk.dstReg) = (double)_i\(tpk.srcReg);\n"
+                    }
+                } else {
+                    out += "\(ind)if (__builtin_expect(!(_d\(tpk.srcReg) >= 0.0 && _d\(tpk.srcReg) <= 4294967294.0 && trunc(_d\(tpk.srcReg)) == _d\(tpk.srcReg)), 0)) goto \(bl);\n"
+                    if tpk.dstReg != tpk.srcReg { out += "\(ind)_d\(tpk.dstReg) = _d\(tpk.srcReg);\n" }
+                }
+                continue
+            }
             if let hs = spec.hoistedScalarAtPc[ins.pc] {
-                if mode.isInt64 {
+                if dstIsInt(ins.pc) {
                     out += "\(ind)_i\(hs.dstReg) = _hsI_\(hs.hoistIdx);\n"
                 } else {
                     out += "\(ind)_d\(hs.dstReg) = _hsD_\(hs.hoistIdx);\n"
@@ -1541,34 +2483,35 @@ enum ArrayLoopOpt {
                 break
 
             case UInt32(CH_OP_LOAD_INT.rawValue):
-                if mode.isInt64 {
+                if dstIsInt(ins.pc) {
                     out += "\(ind)_i\(ins.a) = \(ins.sbx)LL;\n"
                 } else {
                     out += "\(ind)_d\(ins.a) = (double)\(ins.sbx);\n"
                 }
 
             case UInt32(CH_OP_LOAD_CONST.rawValue):
-                if mode.isInt64 {
+                if dstIsInt(ins.pc) {
                     out += "\(ind)_i\(ins.a) = \(Int64(consts[ins.bx]))LL;\n"
                 } else {
                     out += "\(ind)_d\(ins.a) = consts[\(ins.bx)];\n"
                 }
 
             case UInt32(CH_OP_MOVE.rawValue):
-                if ins.a != ins.b {
-                    switch st[ins.b] {
-                    case .num:
-                        out += "\(ind)\(numVar(ins.a)) = \(numVar(ins.b));\n"
-                    case .bool:
-                        out += "\(ind)_b\(ins.a) = _b\(ins.b);\n"
-                    default:
-                        break
+                if st[ins.b] == .num {
+                    if dstIsInt(ins.pc) {
+                        if ins.a != ins.b { out += "\(ind)_i\(ins.a) = _i\(ins.b);\n" }
+                    } else if isIntAt(ins.b, idx) {
+                        out += "\(ind)_d\(ins.a) = (double)_i\(ins.b);\n"
+                    } else if ins.a != ins.b {
+                        out += "\(ind)_d\(ins.a) = _d\(ins.b);\n"
                     }
+                } else if st[ins.b] == .bool && ins.a != ins.b {
+                    out += "\(ind)_b\(ins.a) = _b\(ins.b);\n"
                 }
 
             case UInt32(CH_OP_GET_LENGTH.rawValue):
                 let sIdx = spec.arraySlotAtPc[ins.pc]!
-                if mode.isInt64 {
+                if dstIsInt(ins.pc) {
                     out += "\(ind)_i\(ins.a) = _arrLenI_\(sIdx);\n"
                 } else {
                     out += "\(ind)_d\(ins.a) = _arrLenD_\(sIdx);\n"
@@ -1580,11 +2523,19 @@ enum ArrayLoopOpt {
                 bailoutSites.append((idx: idx, pc: ins.pc))
                 switch mode {
                 case .packedDouble:
-                    out += "\(ind){ uint32_t _idx; if (__builtin_expect(!ch_aot_array_index(_d\(ins.c), &_idx) || _idx >= _len_\(sIdx), 0)) goto \(bl); double _v; memcpy(&_v, _p_\(sIdx) + (size_t)_idx * 8u, 8u); _d\(ins.a) = _v; }\n"
+                    if isIntAt(ins.c, idx) {
+                        out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.c) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); double _v; memcpy(&_v, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 8u, 8u); _d\(ins.a) = _v; }\n"
+                    } else {
+                        out += "\(ind){ uint32_t _idx; if (__builtin_expect(!ch_aot_array_index(_d\(ins.c), &_idx) || _idx >= _len_\(sIdx), 0)) goto \(bl); double _v; memcpy(&_v, _p_\(sIdx) + (size_t)_idx * 8u, 8u); _d\(ins.a) = _v; }\n"
+                    }
                 case .packedDoubleInt64:
                     out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.c) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); double _v; memcpy(&_v, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 8u, 8u); uint64_t _vb; memcpy(&_vb, &_v, 8u); if (__builtin_expect(!(_v >= -4503599627370496.0 && _v <= 4503599627370495.0 && _vb != UINT64_C(0x8000000000000000)), 0)) goto \(bl); int64_t _vi = (int64_t)_v; if (__builtin_expect((double)_vi != _v, 0)) goto \(bl); _i\(ins.a) = _vi; }\n"
                 case .packedSVDouble:
-                    out += "\(ind){ uint32_t _idx; if (__builtin_expect(!ch_aot_array_index(_d\(ins.c), &_idx) || _idx >= _len_\(sIdx), 0)) goto \(bl); uint32_t _sv; memcpy(&_sv, _p_\(sIdx) + (size_t)_idx * 4u, 4u); if (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_SMI, 1)) { _d\(ins.a) = (double)((int32_t)_sv >> 3); } else if ((_sv & CH_STAG_MASK) == CH_STAG_BOXED_DOUBLE) { double _v; memcpy(&_v, cage + (_sv & ~CH_STAG_MASK) + offsetof(ChBoxedDoubleCell, value), 8u); _d\(ins.a) = _v; } else goto \(bl); }\n"
+                    if isIntAt(ins.c, idx) {
+                        out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.c) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); uint32_t _sv; memcpy(&_sv, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 4u, 4u); if (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_SMI, 1)) { _d\(ins.a) = (double)((int32_t)_sv >> 3); } else if ((_sv & CH_STAG_MASK) == CH_STAG_BOXED_DOUBLE) { double _v; memcpy(&_v, cage + (_sv & ~CH_STAG_MASK) + offsetof(ChBoxedDoubleCell, value), 8u); _d\(ins.a) = _v; } else goto \(bl); }\n"
+                    } else {
+                        out += "\(ind){ uint32_t _idx; if (__builtin_expect(!ch_aot_array_index(_d\(ins.c), &_idx) || _idx >= _len_\(sIdx), 0)) goto \(bl); uint32_t _sv; memcpy(&_sv, _p_\(sIdx) + (size_t)_idx * 4u, 4u); if (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_SMI, 1)) { _d\(ins.a) = (double)((int32_t)_sv >> 3); } else if ((_sv & CH_STAG_MASK) == CH_STAG_BOXED_DOUBLE) { double _v; memcpy(&_v, cage + (_sv & ~CH_STAG_MASK) + offsetof(ChBoxedDoubleCell, value), 8u); _d\(ins.a) = _v; } else goto \(bl); }\n"
+                    }
                 case .packedSVInt64:
                     out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.c) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); uint32_t _sv; memcpy(&_sv, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 4u, 4u); if (__builtin_expect((_sv & CH_STAG_MASK) != CH_STAG_SMI, 0)) goto \(bl); _i\(ins.a) = (int64_t)((int32_t)_sv >> 3); }\n"
                 case .mixedInt64:
@@ -1597,11 +2548,21 @@ enum ArrayLoopOpt {
                 bailoutSites.append((idx: idx, pc: ins.pc))
                 switch mode {
                 case .packedDouble:
-                    out += "\(ind){ uint32_t _idx; if (__builtin_expect(!ch_aot_array_index(_d\(ins.b), &_idx) || _idx >= _len_\(sIdx), 0)) goto \(bl); double _wv = _d\(ins.c); memcpy(_p_\(sIdx) + (size_t)_idx * 8u, &_wv, 8u); }\n"
+                    let wExpr = asDbl(ins.c, idx)
+                    if isIntAt(ins.b, idx) {
+                        out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.b) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); double _wv = \(wExpr); memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 8u, &_wv, 8u); }\n"
+                    } else {
+                        out += "\(ind){ uint32_t _idx; if (__builtin_expect(!ch_aot_array_index(_d\(ins.b), &_idx) || _idx >= _len_\(sIdx), 0)) goto \(bl); double _wv = \(wExpr); memcpy(_p_\(sIdx) + (size_t)_idx * 8u, &_wv, 8u); }\n"
+                    }
                 case .packedDoubleInt64:
                     out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.b) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); double _wv = (double)_i\(ins.c); memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 8u, &_wv, 8u); }\n"
                 case .packedSVDouble:
-                    out += "\(ind){ uint32_t _idx; if (__builtin_expect(!ch_aot_array_index(_d\(ins.b), &_idx) || _idx >= _len_\(sIdx), 0)) goto \(bl); uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)_idx * 4u, 4u); double _wv = _d\(ins.c); uint64_t _wb; memcpy(&_wb, &_wv, 8u); if (__builtin_expect(_cur == CH_SV_EMPTY || !(_wv >= -268435456.0 && _wv <= 268435455.0 && _wb != UINT64_C(0x8000000000000000)), 0)) goto \(bl); int32_t _wi = (int32_t)_wv; if (__builtin_expect((double)_wi != _wv, 0)) goto \(bl); uint32_t _nsv = ((uint32_t)_wi << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)_idx * 4u, &_nsv, 4u); }\n"
+                    let wExpr = asDbl(ins.c, idx)
+                    if isIntAt(ins.b, idx) {
+                        out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.b) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, 4u); double _wv = \(wExpr); uint64_t _wb; memcpy(&_wb, &_wv, 8u); if (__builtin_expect(_cur == CH_SV_EMPTY || !(_wv >= -268435456.0 && _wv <= 268435455.0 && _wb != UINT64_C(0x8000000000000000)), 0)) goto \(bl); int32_t _wi = (int32_t)_wv; if (__builtin_expect((double)_wi != _wv, 0)) goto \(bl); uint32_t _nsv = ((uint32_t)_wi << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); }\n"
+                    } else {
+                        out += "\(ind){ uint32_t _idx; if (__builtin_expect(!ch_aot_array_index(_d\(ins.b), &_idx) || _idx >= _len_\(sIdx), 0)) goto \(bl); uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)_idx * 4u, 4u); double _wv = \(wExpr); uint64_t _wb; memcpy(&_wb, &_wv, 8u); if (__builtin_expect(_cur == CH_SV_EMPTY || !(_wv >= -268435456.0 && _wv <= 268435455.0 && _wb != UINT64_C(0x8000000000000000)), 0)) goto \(bl); int32_t _wi = (int32_t)_wv; if (__builtin_expect((double)_wi != _wv, 0)) goto \(bl); uint32_t _nsv = ((uint32_t)_wi << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)_idx * 4u, &_nsv, 4u); }\n"
+                    }
                 case .packedSVInt64:
                     if spec.noSmiCheckSetElemPcs.contains(ins.pc) {
                         out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.b) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, 4u); if (__builtin_expect(_cur == CH_SV_EMPTY, 0)) goto \(bl); uint32_t _nsv = ((uint32_t)(int32_t)_i\(ins.c) << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); }\n"
@@ -1617,8 +2578,8 @@ enum ArrayLoopOpt {
                 }
 
             case UInt32(CH_OP_INC_REG.rawValue):
-                if mode.isInt64 {
-                    if spec.noOverflowInt64Pcs.contains(ins.pc) {
+                if dstIsInt(ins.pc) {
+                    if noOverflowAt(ins.pc) {
                         out += "\(ind)_i\(ins.a) += 1;\n"
                     } else {
                         let bl = bailLbl(ins.pc)
@@ -1626,12 +2587,12 @@ enum ArrayLoopOpt {
                         out += "\(ind){ int64_t _t = _i\(ins.a) + 1; if (__builtin_expect((uint64_t)(_t + (INT64_C(1) << 52)) >= (UINT64_C(1) << 53), 0)) goto \(bl); _i\(ins.a) = _t; }\n"
                     }
                 } else {
-                    out += "\(ind)_d\(ins.a) += 1.0;\n"
+                    out += "\(ind)_d\(ins.a) = \(asDbl(ins.a, idx)) + 1.0;\n"
                 }
 
             case UInt32(CH_OP_DEC_REG.rawValue):
-                if mode.isInt64 {
-                    if spec.noOverflowInt64Pcs.contains(ins.pc) {
+                if dstIsInt(ins.pc) {
+                    if noOverflowAt(ins.pc) {
                         out += "\(ind)_i\(ins.a) -= 1;\n"
                     } else {
                         let bl = bailLbl(ins.pc)
@@ -1639,12 +2600,12 @@ enum ArrayLoopOpt {
                         out += "\(ind){ int64_t _t = _i\(ins.a) - 1; if (__builtin_expect((uint64_t)(_t + (INT64_C(1) << 52)) >= (UINT64_C(1) << 53), 0)) goto \(bl); _i\(ins.a) = _t; }\n"
                     }
                 } else {
-                    out += "\(ind)_d\(ins.a) -= 1.0;\n"
+                    out += "\(ind)_d\(ins.a) = \(asDbl(ins.a, idx)) - 1.0;\n"
                 }
 
             case UInt32(CH_OP_ADD.rawValue):
-                if mode.isInt64 {
-                    if spec.noOverflowInt64Pcs.contains(ins.pc) {
+                if dstIsInt(ins.pc) {
+                    if noOverflowAt(ins.pc) {
                         out += "\(ind)_i\(ins.a) = _i\(ins.b) + _i\(ins.c);\n"
                     } else {
                         let bl = bailLbl(ins.pc)
@@ -1652,12 +2613,12 @@ enum ArrayLoopOpt {
                         out += "\(ind){ int64_t _t = _i\(ins.b) + _i\(ins.c); if (__builtin_expect((uint64_t)(_t + (INT64_C(1) << 52)) >= (UINT64_C(1) << 53), 0)) goto \(bl); _i\(ins.a) = _t; }\n"
                     }
                 } else {
-                    out += "\(ind)_d\(ins.a) = _d\(ins.b) + _d\(ins.c);\n"
+                    out += "\(ind)_d\(ins.a) = \(asDbl(ins.b, idx)) + \(asDbl(ins.c, idx));\n"
                 }
 
             case UInt32(CH_OP_SUB.rawValue):
-                if mode.isInt64 {
-                    if spec.noOverflowInt64Pcs.contains(ins.pc) {
+                if dstIsInt(ins.pc) {
+                    if noOverflowAt(ins.pc) {
                         out += "\(ind)_i\(ins.a) = _i\(ins.b) - _i\(ins.c);\n"
                     } else {
                         let bl = bailLbl(ins.pc)
@@ -1665,13 +2626,13 @@ enum ArrayLoopOpt {
                         out += "\(ind){ int64_t _t = _i\(ins.b) - _i\(ins.c); if (__builtin_expect((uint64_t)(_t + (INT64_C(1) << 52)) >= (UINT64_C(1) << 53), 0)) goto \(bl); _i\(ins.a) = _t; }\n"
                     }
                 } else {
-                    out += "\(ind)_d\(ins.a) = _d\(ins.b) - _d\(ins.c);\n"
+                    out += "\(ind)_d\(ins.a) = \(asDbl(ins.b, idx)) - \(asDbl(ins.c, idx));\n"
                 }
 
             case UInt32(CH_OP_MUL.rawValue):
-                if mode.isInt64 {
-                    let noOvf = spec.noOverflowInt64Pcs.contains(ins.pc)
-                    let nzGuard = spec.mulNegZeroGuardAtPc[ins.pc] ?? .eitherNeg
+                if dstIsInt(ins.pc) {
+                    let noOvf = noOverflowAt(ins.pc)
+                    let nzGuard = mulNzAt(ins.pc)
                     let nzExpr: String?
                     switch nzGuard {
                     case .noGuard: nzExpr = nil
@@ -1694,91 +2655,85 @@ enum ArrayLoopOpt {
                         out += "\(ind){ int64_t _t; if (__builtin_expect(__builtin_mul_overflow(_i\(ins.b), _i\(ins.c), &_t) || (uint64_t)(_t + (INT64_C(1) << 52)) >= (UINT64_C(1) << 53)\(nzSuffix), 0)) goto \(bl); _i\(ins.a) = _t; }\n"
                     }
                 } else {
-                    out += "\(ind)_d\(ins.a) = _d\(ins.b) * _d\(ins.c);\n"
+                    out += "\(ind)_d\(ins.a) = \(asDbl(ins.b, idx)) * \(asDbl(ins.c, idx));\n"
                 }
 
             case UInt32(CH_OP_DIV.rawValue):
-                out += "\(ind)_d\(ins.a) = _d\(ins.b) / _d\(ins.c);\n"
+                out += "\(ind)_d\(ins.a) = \(asDbl(ins.b, idx)) / \(asDbl(ins.c, idx));\n"
 
             case UInt32(CH_OP_MOD.rawValue):
-                out += "\(ind)_d\(ins.a) = fmod(_d\(ins.b), _d\(ins.c));\n"
+                out += "\(ind)_d\(ins.a) = fmod(\(asDbl(ins.b, idx)), \(asDbl(ins.c, idx)));\n"
 
             case UInt32(CH_OP_NEG.rawValue):
-                out += "\(ind)_d\(ins.a) = -_d\(ins.b);\n"
+                out += "\(ind)_d\(ins.a) = -\(asDbl(ins.b, idx));\n"
 
             case UInt32(CH_OP_BIT_AND.rawValue):
-                if mode.isInt64 {
-                    out += "\(ind)_i\(ins.a) = (int64_t)(int32_t)((uint32_t)(uint64_t)_i\(ins.b) & (uint32_t)(uint64_t)_i\(ins.c));\n"
-                } else {
-                    out += "\(ind)_d\(ins.a) = (double)(ch_f64_to_i32(_d\(ins.b)) & ch_f64_to_i32(_d\(ins.c)));\n"
-                }
+                let expr = "(int32_t)((uint32_t)\(asI32(ins.b, idx)) & (uint32_t)\(asI32(ins.c, idx)))"
+                if dstIsInt(ins.pc) { out += "\(ind)_i\(ins.a) = (int64_t)\(expr);\n" }
+                else { out += "\(ind)_d\(ins.a) = (double)\(expr);\n" }
 
             case UInt32(CH_OP_BIT_OR.rawValue):
-                if mode.isInt64 {
-                    out += "\(ind)_i\(ins.a) = (int64_t)(int32_t)((uint32_t)(uint64_t)_i\(ins.b) | (uint32_t)(uint64_t)_i\(ins.c));\n"
-                } else {
-                    out += "\(ind)_d\(ins.a) = (double)(ch_f64_to_i32(_d\(ins.b)) | ch_f64_to_i32(_d\(ins.c)));\n"
-                }
+                let expr = "(int32_t)((uint32_t)\(asI32(ins.b, idx)) | (uint32_t)\(asI32(ins.c, idx)))"
+                if dstIsInt(ins.pc) { out += "\(ind)_i\(ins.a) = (int64_t)\(expr);\n" }
+                else { out += "\(ind)_d\(ins.a) = (double)\(expr);\n" }
 
             case UInt32(CH_OP_BIT_XOR.rawValue):
-                if mode.isInt64 {
-                    out += "\(ind)_i\(ins.a) = (int64_t)(int32_t)((uint32_t)(uint64_t)_i\(ins.b) ^ (uint32_t)(uint64_t)_i\(ins.c));\n"
-                } else {
-                    out += "\(ind)_d\(ins.a) = (double)(ch_f64_to_i32(_d\(ins.b)) ^ ch_f64_to_i32(_d\(ins.c)));\n"
-                }
+                let expr = "(int32_t)((uint32_t)\(asI32(ins.b, idx)) ^ (uint32_t)\(asI32(ins.c, idx)))"
+                if dstIsInt(ins.pc) { out += "\(ind)_i\(ins.a) = (int64_t)\(expr);\n" }
+                else { out += "\(ind)_d\(ins.a) = (double)\(expr);\n" }
 
             case UInt32(CH_OP_BIT_NOT.rawValue):
-                if mode.isInt64 {
-                    out += "\(ind)_i\(ins.a) = (int64_t)(int32_t)(~(uint32_t)(uint64_t)_i\(ins.b));\n"
-                } else {
-                    out += "\(ind)_d\(ins.a) = (double)(~ch_f64_to_i32(_d\(ins.b)));\n"
-                }
+                let expr = "(int32_t)(~(uint32_t)\(asI32(ins.b, idx)))"
+                if dstIsInt(ins.pc) { out += "\(ind)_i\(ins.a) = (int64_t)\(expr);\n" }
+                else { out += "\(ind)_d\(ins.a) = (double)\(expr);\n" }
 
             case UInt32(CH_OP_SHL.rawValue):
-                if mode.isInt64 {
-                    out += "\(ind)_i\(ins.a) = (int64_t)(int32_t)((uint32_t)(uint64_t)_i\(ins.b) << ((uint32_t)(uint64_t)_i\(ins.c) & 31u));\n"
-                } else {
-                    out += "\(ind)_d\(ins.a) = (double)(int32_t)((uint32_t)ch_f64_to_i32(_d\(ins.b)) << (ch_f64_to_u32(_d\(ins.c)) & 31u));\n"
-                }
+                let expr = "(int32_t)((uint32_t)\(asI32(ins.b, idx)) << (\(asU32(ins.c, idx)) & 31u))"
+                if dstIsInt(ins.pc) { out += "\(ind)_i\(ins.a) = (int64_t)\(expr);\n" }
+                else { out += "\(ind)_d\(ins.a) = (double)\(expr);\n" }
 
             case UInt32(CH_OP_SHR.rawValue):
-                if mode.isInt64 {
-                    out += "\(ind)_i\(ins.a) = (int64_t)((int32_t)(uint32_t)(uint64_t)_i\(ins.b) >> ((uint32_t)(uint64_t)_i\(ins.c) & 31u));\n"
-                } else {
-                    out += "\(ind)_d\(ins.a) = (double)(ch_f64_to_i32(_d\(ins.b)) >> (ch_f64_to_u32(_d\(ins.c)) & 31u));\n"
-                }
+                let expr = "(\(asI32(ins.b, idx)) >> (\(asU32(ins.c, idx)) & 31u))"
+                if dstIsInt(ins.pc) { out += "\(ind)_i\(ins.a) = (int64_t)\(expr);\n" }
+                else { out += "\(ind)_d\(ins.a) = (double)\(expr);\n" }
 
             case UInt32(CH_OP_USHR.rawValue):
-                if mode.isInt64 {
-                    out += "\(ind)_i\(ins.a) = (int64_t)(uint64_t)((uint32_t)(uint64_t)_i\(ins.b) >> ((uint32_t)(uint64_t)_i\(ins.c) & 31u));\n"
-                } else {
-                    out += "\(ind)_d\(ins.a) = (double)(ch_f64_to_u32(_d\(ins.b)) >> (ch_f64_to_u32(_d\(ins.c)) & 31u));\n"
-                }
+                let expr = "(\(asU32(ins.b, idx)) >> (\(asU32(ins.c, idx)) & 31u))"
+                if dstIsInt(ins.pc) { out += "\(ind)_i\(ins.a) = (int64_t)(uint64_t)\(expr);\n" }
+                else { out += "\(ind)_d\(ins.a) = (double)\(expr);\n" }
 
             case UInt32(CH_OP_LT.rawValue):
-                out += "\(ind)_b\(ins.a) = (\(numVar(ins.b)) < \(numVar(ins.c)));\n"
+                if isIntAt(ins.b, idx) && isIntAt(ins.c, idx) { out += "\(ind)_b\(ins.a) = (_i\(ins.b) < _i\(ins.c));\n" }
+                else { out += "\(ind)_b\(ins.a) = (\(asDbl(ins.b, idx)) < \(asDbl(ins.c, idx)));\n" }
             case UInt32(CH_OP_LE.rawValue):
-                out += "\(ind)_b\(ins.a) = (\(numVar(ins.b)) <= \(numVar(ins.c)));\n"
+                if isIntAt(ins.b, idx) && isIntAt(ins.c, idx) { out += "\(ind)_b\(ins.a) = (_i\(ins.b) <= _i\(ins.c));\n" }
+                else { out += "\(ind)_b\(ins.a) = (\(asDbl(ins.b, idx)) <= \(asDbl(ins.c, idx)));\n" }
             case UInt32(CH_OP_GT.rawValue):
-                out += "\(ind)_b\(ins.a) = (\(numVar(ins.b)) > \(numVar(ins.c)));\n"
+                if isIntAt(ins.b, idx) && isIntAt(ins.c, idx) { out += "\(ind)_b\(ins.a) = (_i\(ins.b) > _i\(ins.c));\n" }
+                else { out += "\(ind)_b\(ins.a) = (\(asDbl(ins.b, idx)) > \(asDbl(ins.c, idx)));\n" }
             case UInt32(CH_OP_GE.rawValue):
-                out += "\(ind)_b\(ins.a) = (\(numVar(ins.b)) >= \(numVar(ins.c)));\n"
+                if isIntAt(ins.b, idx) && isIntAt(ins.c, idx) { out += "\(ind)_b\(ins.a) = (_i\(ins.b) >= _i\(ins.c));\n" }
+                else { out += "\(ind)_b\(ins.a) = (\(asDbl(ins.b, idx)) >= \(asDbl(ins.c, idx)));\n" }
             case UInt32(CH_OP_EQ.rawValue), UInt32(CH_OP_STRICT_EQ.rawValue):
                 if st[ins.b] == .bool {
                     out += "\(ind)_b\(ins.a) = (_b\(ins.b) == _b\(ins.c));\n"
+                } else if isIntAt(ins.b, idx) && isIntAt(ins.c, idx) {
+                    out += "\(ind)_b\(ins.a) = (_i\(ins.b) == _i\(ins.c));\n"
                 } else {
-                    out += "\(ind)_b\(ins.a) = (\(numVar(ins.b)) == \(numVar(ins.c)));\n"
+                    out += "\(ind)_b\(ins.a) = (\(asDbl(ins.b, idx)) == \(asDbl(ins.c, idx)));\n"
                 }
             case UInt32(CH_OP_NEQ.rawValue), UInt32(CH_OP_STRICT_NEQ.rawValue):
                 if st[ins.b] == .bool {
                     out += "\(ind)_b\(ins.a) = (_b\(ins.b) != _b\(ins.c));\n"
+                } else if isIntAt(ins.b, idx) && isIntAt(ins.c, idx) {
+                    out += "\(ind)_b\(ins.a) = (_i\(ins.b) != _i\(ins.c));\n"
                 } else {
-                    out += "\(ind)_b\(ins.a) = (\(numVar(ins.b)) != \(numVar(ins.c)));\n"
+                    out += "\(ind)_b\(ins.a) = (\(asDbl(ins.b, idx)) != \(asDbl(ins.c, idx)));\n"
                 }
             case UInt32(CH_OP_NOT.rawValue):
                 if st[ins.b] == .bool {
                     out += "\(ind)_b\(ins.a) = !_b\(ins.b);\n"
-                } else if mode.isInt64 {
+                } else if isIntAt(ins.b, idx) {
                     out += "\(ind)_b\(ins.a) = (_i\(ins.b) == 0);\n"
                 } else {
                     out += "\(ind)_b\(ins.a) = !(_d\(ins.b) != 0.0 && !isnan(_d\(ins.b)));\n"
@@ -1787,7 +2742,7 @@ enum ArrayLoopOpt {
             case UInt32(CH_OP_JMP.rawValue):
                 let targetPc = ins.pc + ins.len + ins.sbx
                 if let exitLive = spec.liveInAtExitPc[targetPc] {
-                    emitSyncRegs(state: st, live: exitLive, indent: ind)
+                    emitSyncRegs(idx: idx, state: st, live: exitLive, indent: ind)
                     out += "\(ind)goto L_pc_\(targetPc);\n"
                 } else {
                     out += "\(ind)goto \(lbl(targetPc));\n"
@@ -1799,14 +2754,14 @@ enum ArrayLoopOpt {
                 let condExpr: String
                 if st[ins.a] == .bool {
                     condExpr = isTrue ? "_b\(ins.a)" : "!_b\(ins.a)"
-                } else if mode.isInt64 {
+                } else if isIntAt(ins.a, idx) {
                     condExpr = isTrue ? "(_i\(ins.a) != 0)" : "(_i\(ins.a) == 0)"
                 } else {
                     condExpr = isTrue ? "(_d\(ins.a) != 0.0 && !isnan(_d\(ins.a)))" : "!(_d\(ins.a) != 0.0 && !isnan(_d\(ins.a)))"
                 }
                 if let exitLive = spec.liveInAtExitPc[targetPc] {
                     out += "\(ind)if (\(condExpr)) {\n"
-                    emitSyncRegs(state: st, live: exitLive, indent: ind + "    ")
+                    emitSyncRegs(idx: idx, state: st, live: exitLive, indent: ind + "    ")
                     out += "\(ind)    goto L_pc_\(targetPc);\n"
                     out += "\(ind)}\n"
                 } else {
@@ -1820,7 +2775,7 @@ enum ArrayLoopOpt {
 
         // Handle fallthrough out of loop if the last instruction was conditional.
         if let ftPc = spec.fallthroughExitPc, let exitLive = spec.liveInAtExitPc[ftPc] {
-            emitSyncRegs(state: spec.stateBefore[spec.body.count - 1], live: exitLive, indent: ind)
+            emitSyncRegs(idx: spec.body.count - 1, state: spec.stateBefore[spec.body.count - 1], live: exitLive, indent: ind)
             out += "\(ind)goto L_pc_\(ftPc);\n"
         }
 
@@ -1828,7 +2783,7 @@ enum ArrayLoopOpt {
         for site in bailoutSites {
             let resumeLabel = (site.pc == lp) ? genLabel : "L_pc_\(site.pc)"
             out += "\(bailLbl(site.pc)):\n"
-            emitSyncRegs(state: spec.stateBefore[site.idx], live: spec.liveInAtBodyIdx[site.idx], indent: ind)
+            emitSyncRegs(idx: site.idx, state: spec.stateBefore[site.idx], live: spec.liveInAtBodyIdx[site.idx], indent: ind)
             out += "\(ind)goto \(resumeLabel);\n"
         }
     }

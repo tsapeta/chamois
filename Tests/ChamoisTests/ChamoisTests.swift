@@ -19790,4 +19790,262 @@ struct ChamoisTests {
         #expect(counter.count == 20)
         withExtendedLifetime(hostLib) {}
     }
+
+    @Test("AOT & interpreter parity for RegExp/Array/Promise fast paths, register-passing leaves, hot-reg promotion, and 2D hybrid/compound ArrayLoopOpt")
+    func testAOTWaves1Through3ParityUBSanAndStress() throws {
+        let script = #"""
+            // 1. Wave 1: RegExp test / exec (live & dead result) / replace, DFA + greedy backtrack, lastIndex
+            function testRegExpPaths() {
+                const reG = /ab(\d+)/g;
+                const s = "zz ab12 xx ab345 yy ab6";
+                reG.exec(s); // dead result on /g MUST still advance lastIndex!
+                const li1 = reG.lastIndex;
+                const m2 = reG.exec(s);
+                const li2 = reG.lastIndex;
+
+                const reY = /ab(\d+)/y;
+                reY.lastIndex = 3;
+                reY.exec(s); // dead result on /y MUST advance lastIndex!
+                const liY1 = reY.lastIndex;
+                reY.exec(s); // fails at 7 -> resets lastIndex to 0!
+                const liY2 = reY.lastIndex;
+
+                // Non-global dead-result exec in a loop (hits pure DFA path in interpreter and AOT)
+                const reDfa = /[a-z]+_[0-9]{2,4}/;
+                let hits = 0;
+                for (let i = 0; i < 30; i++) {
+                    reDfa.exec("prefix_" + (10 + i) + "_suffix");
+                    if (reDfa.test("item_" + (100 + i))) hits++;
+                }
+
+                // Greedy repetition + alternation backtrack edge cases
+                const reGreedy = /^(?:a+b|a+c)+d$/;
+                const g1 = reGreedy.test("aaabaaacd");
+                const g2 = reGreedy.test("aaabaaacx");
+                const rep = "foo12bar34".replace(/(\d+)/g, "[$1]");
+                return [li1, m2[1], li2, liY1, liY2, hits, g1, g2, rep].join(",");
+            }
+
+            // 2. Wave 1: Array.prototype.indexOf / includes pre-spill fast paths (NaN, -0, holes, fromIndex)
+            function testArraySearchPaths() {
+                const nums = [1.5, -0, NaN, 42, 7];
+                const sparse = [1, , 3];
+                return [
+                    nums.indexOf(42),
+                    nums.indexOf(0),
+                    nums.indexOf(NaN),
+                    nums.includes(NaN),
+                    nums.includes(0),
+                    nums.indexOf(42, -2),
+                    nums.includes(1.5, -10),
+                    sparse.indexOf(undefined),
+                    sparse.includes(undefined),
+                ].join(",");
+            }
+
+            // 3. Wave 2: Register-passing AOT leaf calls (_reg_), polymorphic dispatch, upvalues, cold throw & GC
+            function testRegLeafCalls() {
+                let bias = 10;
+                function leafAdd(a, b, c, d) { return a + b + c + d + bias; }
+                function leafMethod(x, y) { return this.base + x * y; }
+                function leafMayThrow(x) {
+                    if (x < 0) return x.nonexistent.boom;
+                    return x * 2 + 1;
+                }
+                function nonLeaf(x) { return leafAdd(x, 1, 2, 3); }
+                const obj = { base: 100, m: leafMethod };
+                const fns = [leafAdd, nonLeaf];
+                let sum = 0;
+                for (let i = 0; i < 40; i++) {
+                    sum += leafAdd(i, 1, 2, 3);
+                    sum += obj.m(i, 2);
+                    sum += fns[i & 1](i, 1, 1, 1);
+                    sum += leafMayThrow(i);
+                }
+                let threw = false;
+                try { leafMayThrow(-1); } catch (e) { threw = true; }
+                // Polymorphic call switching between _reg_ leaf and non-_reg_ function with extra/missing args
+                const poly = [leafAdd, function(a) { return arguments.length + a; }];
+                let pSum = 0;
+                for (let i = 0; i < 10; i++) pSum += poly[i & 1](i, 1, 2, 3);
+                return [sum, threw, pSum].join(",");
+            }
+
+            // 4. Wave 1: Large function (>40 live locals) hot-register C-local promotion across calls
+            function testLargeHotRegs(n) {
+                let v0=0,v1=1,v2=2,v3=3,v4=4,v5=5,v6=6,v7=7,v8=8,v9=9;
+                let v10=10,v11=11,v12=12,v13=13,v14=14,v15=15,v16=16,v17=17,v18=18,v19=19;
+                let v20=20,v21=21,v22=22,v23=23,v24=24,v25=25,v26=26,v27=27,v28=28,v29=29;
+                let v30=30,v31=31,v32=32,v33=33,v34=34,v35=35,v36=36,v37=37,v38=38,v39=39;
+                let v40=40,v41=41,v42=42,v43=43,v44=44,v45=45;
+                let acc = 0;
+                for (let i = 0; i < n; i++) {
+                    acc += v0 + v1 + v2 + v3 + (i & 7);
+                    v0 = (v0 + 1) & 255;
+                    v1 = (v1 + 2) & 255;
+                }
+                return acc + v0 + v1 + v20 + v35 + v45;
+            }
+
+            // 5. Wave 3: 2D nested unboxed array loops (stencil, bilinear x|0, compound += / -=) + mid-loop bailouts
+            function stencil2D(w, h, x, x0, a, invC) {
+                const rowSize = w + 2;
+                for (let k = 0; k < 2; k++) {
+                    for (let j = 1; j <= h; j++) {
+                        const lastRow = (j - 1) * rowSize;
+                        const currentRow = j * rowSize;
+                        const nextRow = (j + 1) * rowSize;
+                        let lastX = x[currentRow];
+                        for (let i = 1; i <= w; i++) {
+                            lastX = x[currentRow + i] = (x0[currentRow + i] + a * (lastX + x[currentRow + i + 1] + x[lastRow + i] + x[nextRow + i])) * invC;
+                        }
+                    }
+                }
+                return x[rowSize + 1] + x[2 * rowSize + 2];
+            }
+
+            function bilinearAndCompound(w, h, d, d0, u, v) {
+                const rowSize = w + 2;
+                for (let j = 1; j <= h; j++) {
+                    let pos = j * rowSize;
+                    for (let i = 1; i <= w; i++) {
+                        let px = i - 0.5 * u[++pos];
+                        let py = j - 0.5 * v[pos];
+                        if (px < 0.5) px = 0.5;
+                        if (px > w + 0.5) px = w + 0.5;
+                        const i0 = px | 0;
+                        const i1 = i0 + 1;
+                        if (py < 0.5) py = 0.5;
+                        if (py > h + 0.5) py = h + 0.5;
+                        const j0 = py | 0;
+                        const j1 = j0 + 1;
+                        const s1 = px - i0;
+                        const s0 = 1 - s1;
+                        const t1 = py - j0;
+                        const t0 = 1 - t1;
+                        const row1 = j0 * rowSize;
+                        const row2 = j1 * rowSize;
+                        d[pos] = s0 * (t0 * d0[i0 + row1] + t1 * d0[i0 + row2]) +
+                                 s1 * (t0 * d0[i1 + row1] + t1 * d0[i1 + row2]);
+                    }
+                }
+                // Compound -= and += inside nested loop (exercises __ch_require_obj elision + __ch_to_prop_key fusion)
+                for (let j = 1; j <= h; j++) {
+                    const row = j * rowSize;
+                    for (let i = 1; i <= w; i++) {
+                        u[row + i] -= 0.5 * (d[row + i + 1] - d[row + i - 1]);
+                        v[row + i] += 0.25 * (d[row + i] + 1.0);
+                    }
+                }
+                return d[rowSize + 2] + u[rowSize + 2] + v[rowSize + 2];
+            }
+
+            function compoundBailout(arr, keys, delta) {
+                for (let i = 0; i < keys.length; i++) {
+                    arr[keys[i]] += delta;
+                }
+                return arr[0] + "|" + arr[1] + "|" + arr.foo;
+            }
+
+            function test2DLoopsAndBailouts() {
+                const w = 6, h = 6, size = (w + 2) * (h + 2);
+                const x = new Array(size), x0 = new Array(size), u = new Array(size), v = new Array(size);
+                for (let i = 0; i < size; i++) {
+                    x[i] = 0.1 * i;
+                    x0[i] = 0.25 * (i % 7);
+                    u[i] = 0.15 * ((i % 5) - 2);
+                    v[i] = -0.1 * ((i % 3) - 1);
+                }
+                const sRes = Math.round(stencil2D(w, h, x, x0, 0.2, 1 / 1.8) * 1e6);
+                const bRes = Math.round(bilinearAndCompound(w, h, x, x0, u, v) * 1e6);
+
+                // Bailout on mid-loop non-canonical property key in compound assignment
+                const ba = [10, 20];
+                ba.foo = 5;
+                const bail1 = compoundBailout(ba, [0, 1, "foo", 0], 3);
+
+                // Bailout on mid-loop element type change (double -> string) & -0.0 preservation
+                const mixed = [1.5, 2.5, "hi", 4.5];
+                for (let i = 0; i < mixed.length; i++) mixed[i] += 1;
+                const negZero = [-0.0, 0.0];
+                for (let i = 0; i < negZero.length; i++) negZero[i] = negZero[i] * 1.0;
+                const isNegZero = Object.is(negZero[0], -0.0);
+
+                return [sRes, bRes, bail1, mixed.join("/"), isNegZero].join(",");
+            }
+
+            [
+                testRegExpPaths(),
+                testArraySearchPaths(),
+                testRegLeafCalls(),
+                testLargeHotRegs(64),
+                test2DLoopsAndBailouts(),
+            ].join(" || ");
+        """#
+
+        let interpVm = JSVM()
+        let expected = interpVm.readString(try interpVm.evaluate(script))
+
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "waves1to3_ubsan", ubsan: true)
+        #expect(aotVm.readString(aotVal) == expected)
+        withExtendedLifetime(aotLib) {}
+
+        let smallVm = JSVM(nurseryBytes: 16_384, oldSemiSpaceBytes: 1_048_576)
+        let (smallVal, smallLib) = try smallVm.evaluateAOT(script, moduleName: "waves1to3_small_nursery", ubsan: true)
+        #expect(smallVm.readString(smallVal) == expected)
+        withExtendedLifetime(smallLib) {}
+
+        let stressVm = JSVM()
+        stressVm.heap.gcStress = true
+        let (stressVal, stressLib) = try stressVm.evaluateAOT(script, moduleName: "waves1to3_gcstress", ubsan: true)
+        #expect(stressVm.readString(stressVal) == expected)
+        withExtendedLifetime(stressLib) {}
+
+        // Wave 1: Promise.prototype.finally pristine fast path + mutated then / Symbol.species / subclass fallback
+        let promiseScript = #"""
+            const log = [];
+            Promise.resolve(10)
+                .finally(() => { log.push("f1"); return 999; })
+                .then((v) => log.push("v1:" + v));
+
+            Promise.reject("err1")
+                .finally(() => { log.push("f2"); })
+                .catch((e) => log.push("e2:" + e));
+
+            Promise.resolve(20)
+                .finally(() => Promise.resolve().then(() => log.push("async-f3")))
+                .then((v) => log.push("v3:" + v));
+
+            class SubPromise extends Promise {}
+            let speciesCalls = 0;
+            Object.defineProperty(SubPromise, Symbol.species, {
+                get() { speciesCalls++; return SubPromise; }
+            });
+            const sp = SubPromise.resolve(30).finally(() => log.push("sub-f"));
+            log.push("isSub:" + (sp instanceof SubPromise));
+            sp.then((v) => log.push("sub-v:" + v));
+
+            // Mutated .then on instance must bypass pristine fast path
+            const custom = Promise.resolve(40);
+            let customThenCalled = false;
+            custom.then = function(a, b) {
+                customThenCalled = true;
+                return Promise.prototype.then.call(this, a, b);
+            };
+            custom.finally(() => log.push("cust-f")).then((v) => log.push("cust-v:" + v));
+
+            globalThis.__promLog = () => log.join(",") + "|sp:" + speciesCalls + "|ct:" + customThenCalled;
+        """#
+        let pInterp = JSVM()
+        _ = try pInterp.evaluate(promiseScript)
+        try pInterp.drainMicrotasks()
+        let pExpected = pInterp.readString(try pInterp.evaluate("globalThis.__promLog()"))
+
+        let pAot = JSVM()
+        let (_, pLib) = try pAot.evaluateAOT(promiseScript, moduleName: "wave1_promise_finally_ubsan", ubsan: true)
+        try pAot.drainMicrotasks()
+        #expect(pAot.readString(try pAot.evaluate("globalThis.__promLog()")) == pExpected)
+        withExtendedLifetime(pLib) {}
+    }
 }

@@ -1030,6 +1030,7 @@ public enum AOTEmitter {
             ArrayLoopOpt.detectLoops(
                 insts: decodedInsts,
                 consts: fn.consts,
+                atoms: module.atoms,
                 nregs: nregs,
                 existingLoopPcs: Set(specializedLoops.keys).union(allocLoops.keys),
                 catchPcs: catchPcs,
@@ -3152,6 +3153,7 @@ public enum AOTEmitter {
         let emitStrCharCodeAtFast = (argc == 1 && methodName == "charCodeAt")
         let emitArrayIsArrayFast = (argc == 1 && methodName == "isArray")
         let emitRequireObjFast = (argc == 1 && !hasExplicitThis && methodAtom == nil && globalHint == "__ch_require_obj")
+        let emitToPropKeyFast = (argc == 1 && !hasExplicitThis && methodAtom == nil && globalHint == "__ch_to_prop_key")
         let emitGetIterFast = (argc == 1 && !hasExplicitThis && methodAtom == nil && globalHint == "__ch_get_iter")
         let emitIterCloseFast = (argc == 1 && !hasExplicitThis && methodAtom == nil && globalHint == "__ch_iter_close")
         let emitObjRestFast = (argc == 2 && !hasExplicitThis && methodAtom == nil && globalHint == "__ch_obj_rest")
@@ -3286,6 +3288,18 @@ public enum AOTEmitter {
             out += "            r\(dst) = r\(argBase); goto L_call_done_\(callPc);\n"
             out += "        }\n"
         }
+        if emitToPropKeyFast {
+            out += "        if (__builtin_expect(ch_is_native_fast_kind(cage, _callee, CH_NATIVE_FAST_TO_PROP_KEY), 1)) {\n"
+            out += "            uint64_t _pkv = r\(argBase);\n"
+            out += "            if (__builtin_expect(ch_is_string(_pkv), 1)) { r\(dst) = _pkv; goto L_call_done_\(callPc); }\n"
+            out += "            if (__builtin_expect(ch_is_number(_pkv), 1)) {\n"
+            out += "                double _pkd = ch_u64_to_f64(_pkv);\n"
+            out += "                if (__builtin_expect(_pkd >= 0.0 && _pkd <= 4294967294.0 && trunc(_pkd) == _pkd, 1)) {\n"
+            out += "                    r\(dst) = _pkv; goto L_call_done_\(callPc);\n"
+            out += "                }\n"
+            out += "            }\n"
+            out += "        }\n"
+        }
         if emitGetIterFast {
             out += "        if (__builtin_expect(ch_is_native_fast_kind(cage, _callee, CH_NATIVE_FAST_GET_ITER), 1)) {\n"
             out += "            uint64_t _giRet = CH_ETAG_UNDEFINED;\n"
@@ -3395,7 +3409,7 @@ public enum AOTEmitter {
             out += "        }\n"
         }
 
-        let hasFastCallPath = !matchingUnboxed.isEmpty || !matchingLeaves.isEmpty || emitArrayPushFast || emitArrayPopFast || emitArrayIndexOfFast || emitArrayIncludesFast || emitRegExpTestFast || emitRegExpExecFast || emitStrReplaceFast || emitStrCharCodeAtFast || emitArrayIsArrayFast || emitRequireObjFast || emitGetIterFast || emitIterCloseFast || emitObjRestFast || emitToNumericFast || emitToStrFast || emitMath1Fast != nil || emitMath2Fast != nil || emitCollFast != nil
+        let hasFastCallPath = !matchingUnboxed.isEmpty || !matchingLeaves.isEmpty || emitArrayPushFast || emitArrayPopFast || emitArrayIndexOfFast || emitArrayIncludesFast || emitRegExpTestFast || emitRegExpExecFast || emitStrReplaceFast || emitStrCharCodeAtFast || emitArrayIsArrayFast || emitRequireObjFast || emitToPropKeyFast || emitGetIterFast || emitIterCloseFast || emitObjRestFast || emitToNumericFast || emitToStrFast || emitMath1Fast != nil || emitMath2Fast != nil || emitCollFast != nil
         let argExpr = argc > 0 ? "&fregs[\(argBase)]" : "NULL"
         let hasRegDirect = arityFilteredDirect.contains { $0 < regEntryMask.count && regEntryMask[$0] }
         let useRegCallFast = !(useCompactOps || (hasFastCallPath && arityFilteredDirect.isEmpty)) && argc <= 4 && hasRegDirect
