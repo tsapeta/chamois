@@ -172,9 +172,10 @@ extension JSVM {
 
             if inheritStatic {
                 let latestClsPtr = tempRoot(at: clsIdx).asPtr!
-                let fnId = heap.rawPtr(latestClsPtr).load(as: ChCellHeader.self).extra
+                let hdrPtr = heap.rawPtr(latestClsPtr).assumingMemoryBound(to: ChCellHeader.self)
+                let fnId = hdrPtr.pointee.extra
+                hdrPtr.pointee.flags |= UInt8(CH_FLAG_NATIVE_CUSTOM_PROTO)
                 setNativeFnCustomProto(fnId, tempRoot(at: superIdx), invalidate: false)
-                statePtr.pointee.hasUserNativeProto = 1
             }
 
             return tempRoot(at: clsIdx)

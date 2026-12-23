@@ -835,6 +835,9 @@ extension JSVM {
         asyncGenShapeId = 0
         asyncAwaitMarkerShapeId = 0
         agFinishNativeId = .max
+        dvByteLengthAccId = CH_NO_ACCESSOR_FN
+        dvByteOffsetAccId = CH_NO_ACCESSOR_FN
+        cStateDirty = true
 
         // lazyPropertyTables and realms were restored together in step 5.
         externalMemoryPressureBytes = cp.externalMemoryPressureBytes

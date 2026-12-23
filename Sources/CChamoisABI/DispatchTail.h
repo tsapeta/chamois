@@ -3377,12 +3377,15 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_super_init(CH_TC_PARAMS) {
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_load_arguments(CH_TC_PARAMS) {
     uint8_t dst = A_OF(w);
     uint16_t restStart = BX_OF(w);
+    uint64_t argsObj;
     if (restStart == 0xFFFFu) {
-        uint64_t argsObj;
         if (ch_interp_new_arguments(vm, fp, &argsObj)) {
             regs[dst] = argsObj;
             CH_TC_DISPATCH();
         }
+    } else if (ch_interp_new_rest_array(vm, fp, (uint32_t)restStart, &argsObj)) {
+        regs[dst] = argsObj;
+        CH_TC_DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
     uint64_t out = CH_ETAG_UNDEFINED;

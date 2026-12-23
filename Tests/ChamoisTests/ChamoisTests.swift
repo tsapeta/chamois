@@ -20248,4 +20248,146 @@ struct ChamoisTests {
         try aStress.drainMicrotasks()
         #expect(aStress.readString(try aStress.evaluate("globalThis.__asyncOut()")) == asyncExpected)
     }
+
+    @Test("DataView fast paths, rest params, instanceof native ctors, and String.fromCharCode")
+    func realWorldInterpreterFastPathsWave2() throws {
+        let script = #"""
+            const out = [];
+
+            // 1. instanceof with native constructors, Error subclasses, TypedArray, DataView, closures
+            class CustomErr extends Error { constructor(m) { super(m); } }
+            const ce = new CustomErr("boom");
+            const pr = Promise.resolve(42);
+            const u8 = new Uint8Array([1, 2, 3, 4]);
+            const i32 = new Int32Array(2);
+            const dv0 = new DataView(u8.buffer);
+            const fn = () => 1;
+            let instHits = 0;
+            for (let i = 0; i < 64; i++) {
+                if (ce instanceof Error) instHits++;
+                if (ce instanceof CustomErr) instHits++;
+                if (pr instanceof Promise) instHits++;
+                if (u8 instanceof Uint8Array) instHits++;
+                if (!(u8 instanceof Int32Array)) instHits++;
+                if (i32 instanceof Int32Array) instHits++;
+                if (dv0 instanceof DataView) instHits++;
+                if (fn instanceof Object) instHits++;
+                if (!(dv0 instanceof Uint8Array)) instHits++;
+            }
+            out.push("inst:" + instHits);
+
+            // Custom Symbol.hasInstance must bypass fast path
+            function CustomCtor() {}
+            Object.defineProperty(CustomCtor, Symbol.hasInstance, {
+                value: (x) => x === ce
+            });
+            out.push("instCustom:" + (ce instanceof CustomCtor) + ":" + (pr instanceof CustomCtor));
+
+            // 2. ...rest parameters with SMI, boxed doubles, strings, objects, and zero/short args
+            function collectRest(head, ...rest) {
+                let s = head + "|" + rest.length + "|";
+                for (let i = 0; i < rest.length; i++) {
+                    if (i > 0) s += ",";
+                    s += typeof rest[i] === "object" && rest[i] ? rest[i].k : String(rest[i]);
+                }
+                return s;
+            }
+            out.push("rest0:" + collectRest("a"));
+            out.push("rest1:" + collectRest("a", 1, 2.5, 1e20, "hi", { k: "obj" }, null, undefined, true));
+            let restSum = 0;
+            function sumRest(a, ...xs) {
+                let t = a;
+                for (let i = 0; i < xs.length; i++) t += xs[i];
+                return t;
+            }
+            for (let i = 0; i < 200; i++) {
+                restSum += sumRest(i, 1.5, 2.25, i * 0.5, 3);
+            }
+            out.push("restSum:" + restSum);
+
+            // 3. DataView PIC (byteLength, byteOffset, methods) + all 16 get/set ops
+            const ab = new ArrayBuffer(32);
+            const dv = new DataView(ab, 4, 24);
+            dv.setUint8(0, 255);
+            dv.setInt8(1, -42);
+            dv.setUint16(2, 0x1234, false);
+            dv.setUint16(4, 0x1234, true);
+            dv.setInt16(6, -12345, false);
+            dv.setInt16(8, -12345, true);
+            dv.setUint32(10, 0xdeadbeef, false);
+            dv.setUint32(14, 0xdeadbeef, true);
+            dv.setInt32(18, -123456789, true);
+            const abF = new ArrayBuffer(16);
+            const dvF = new DataView(abF);
+            dvF.setFloat32(0, 1.5, false);
+            dvF.setFloat32(4, -2.25, true);
+            dvF.setFloat64(8, 3.141592653589793, true);
+            let dvCheck = "";
+            for (let i = 0; i < 16; i++) {
+                dvCheck = [
+                    dv.byteLength, dv.byteOffset,
+                    dv.getUint8(0), dv.getInt8(1),
+                    dv.getUint16(2), dv.getUint16(4, true),
+                    dv.getInt16(6), dv.getInt16(8, true),
+                    dv.getUint32(10), dv.getUint32(14, true),
+                    dv.getInt32(18, true),
+                    dvF.getFloat32(0), dvF.getFloat32(4, true),
+                    dvF.getFloat64(8, true)
+                ].join(",");
+            }
+            out.push("dv:" + dvCheck);
+
+            // DataView bounds error, own-property override, and detached buffer fallback
+            let dvOob = false;
+            try { dv.getUint32(22); } catch (e) { dvOob = e instanceof RangeError; }
+            dv.getUint8 = () => 777;
+            const dvOwn = dv.getUint8(0);
+            delete dv.getUint8;
+            const abDet = new ArrayBuffer(8);
+            const dvDet = new DataView(abDet);
+            dvDet.setUint16(0, 99, true);
+            const beforeDet = dvDet.getUint16(0, true);
+            abDet.transfer();
+            let dvDetErr = false;
+            try { dvDet.getUint16(0, true); } catch (e) { dvDetErr = e instanceof TypeError; }
+            out.push("dvEdge:" + dvOob + ":" + dvOwn + ":" + beforeDet + ":" + dvDetErr);
+
+            // 4. String.fromCharCode direct & .apply(null, array) fast paths
+            let fccAscii = "";
+            for (let i = 0; i < 32; i++) {
+                fccAscii = String.fromCharCode() + "|"
+                    + String.fromCharCode(65) + "|"
+                    + String.fromCharCode(0x10042, 67, 68) + "|"
+                    + String.fromCharCode(0x00e9, 0x2603);
+            }
+            const asciiCodes = [];
+            for (let i = 0; i < 120; i++) asciiCodes.push(65 + (i % 26));
+            const utf16Codes = [0x0048, 0x0069, 0x0020, 0x00e9, 0x2603, 0xd83d, 0xde00];
+            const holeyCodes = [65, , 67];
+            const fromAscii = String.fromCharCode.apply(null, asciiCodes);
+            const fromUtf16 = String.fromCharCode.apply(null, utf16Codes);
+            const fromHoley = String.fromCharCode.apply(null, holeyCodes);
+            out.push("fcc:" + fccAscii + ":" + fromAscii.length + ":" + fromAscii.slice(0, 6) + ":" + fromUtf16.length + ":" + fromUtf16.charCodeAt(3) + ":" + fromHoley.charCodeAt(1));
+
+            out.join("\n");
+        """#
+
+        let vm = JSVM()
+        let expected = try #require(vm.readString(try vm.evaluate(script)))
+        #expect(expected.contains("inst:576"))
+        #expect(expected.contains("instCustom:true:false"))
+        #expect(expected.contains("rest0:a|0|"))
+        #expect(expected.contains("rest1:a|8|1,2.5,100000000000000000000,hi,obj,null,undefined,true"))
+        #expect(expected.contains("restSum:31200"))
+        #expect(expected.contains("dv:24,4,255,-42,4660,4660,-12345,-12345,3735928559,3735928559,-123456789,1.5,-2.25,3.141592653589793"))
+        #expect(expected.contains("dvEdge:true:777:99:true"))
+        #expect(expected.contains("fcc:|A|BCD|\u{00e9}\u{2603}:120:ABCDEF:7:233:0"))
+
+        let stressVm = JSVM()
+        stressVm.heap.gcStress = true
+        #expect(stressVm.readString(try stressVm.evaluate(script)) == expected)
+
+        let tinyVm = JSVM(nurseryBytes: 4_096, oldSemiSpaceBytes: 1_048_576)
+        #expect(tinyVm.readString(try tinyVm.evaluate(script)) == expected)
+    }
 }

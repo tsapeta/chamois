@@ -2426,6 +2426,15 @@ extension JSVM {
             return .number(Double(len))
         }
         try defineAccessor(on: dataViewProto, name: "byteLength", getter: dvByteLengthGetter, setter: nil, getterValue: try registerNativeFunction(dvByteLengthGetter, name: "get byteLength", length: 0), attrs: [.configurable])
+        if activeRealmId == 0 {
+            let dvpHdr = heap.rawPtr(dataViewProto).load(as: ChCellHeader.self)
+            if let s = shapes.lookupSlot(shapeId: dvpHdr.extra, atomId: dataViewByteLengthAtom), s < dvpHdr.aux {
+                let sv = heap.rawPtr(dataViewProto).advanced(by: MemoryLayout<ChObjectCell>.stride + Int(s) * 4).load(as: UInt32.self)
+                if let acc = asAccessorCell(heap.unpackSmallValue(SmallValue(raw: sv))) {
+                    dvByteLengthAccId = acc.getterFnId
+                }
+            }
+        }
 
         let dvByteOffsetGetter: NativeFunction = { vm, thisVal, _ in
             guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull else {
@@ -2446,6 +2455,15 @@ extension JSVM {
             return .number(Double(off))
         }
         try defineAccessor(on: dataViewProto, name: "byteOffset", getter: dvByteOffsetGetter, setter: nil, getterValue: try registerNativeFunction(dvByteOffsetGetter, name: "get byteOffset", length: 0), attrs: [.configurable])
+        if activeRealmId == 0 {
+            let dvpHdr = heap.rawPtr(dataViewProto).load(as: ChCellHeader.self)
+            if let s = shapes.lookupSlot(shapeId: dvpHdr.extra, atomId: dataViewByteOffsetAtom), s < dvpHdr.aux {
+                let sv = heap.rawPtr(dataViewProto).advanced(by: MemoryLayout<ChObjectCell>.stride + Int(s) * 4).load(as: UInt32.self)
+                if let acc = asAccessorCell(heap.unpackSmallValue(SmallValue(raw: sv))) {
+                    dvByteOffsetAccId = acc.getterFnId
+                }
+            }
+        }
 
         func dvResolve(_ vm: JSVM, _ thisVal: JSValue, byteOffset: Int, width: Int) throws -> UnsafeMutablePointer<UInt8> {
             let (ab, dvOff, dvLen) = try dvLiveBounds(vm, thisVal, method: "DataView.prototype")
@@ -2691,6 +2709,27 @@ extension JSVM {
             memcpy(p, &bits, 8)
             return .undefined
         }, name: "setFloat64", length: 2), attrs: .builtinMethod)
+        for (dvName, dvFastKind) in [
+            ("getUint8", CH_NATIVE_FAST_DV_GET_U8),
+            ("setUint8", CH_NATIVE_FAST_DV_SET_U8),
+            ("getInt8", CH_NATIVE_FAST_DV_GET_I8),
+            ("setInt8", CH_NATIVE_FAST_DV_SET_I8),
+            ("getUint16", CH_NATIVE_FAST_DV_GET_U16),
+            ("setUint16", CH_NATIVE_FAST_DV_SET_U16),
+            ("getInt16", CH_NATIVE_FAST_DV_GET_I16),
+            ("setInt16", CH_NATIVE_FAST_DV_SET_I16),
+            ("getUint32", CH_NATIVE_FAST_DV_GET_U32),
+            ("setUint32", CH_NATIVE_FAST_DV_SET_U32),
+            ("getInt32", CH_NATIVE_FAST_DV_GET_I32),
+            ("setInt32", CH_NATIVE_FAST_DV_SET_I32),
+            ("getFloat32", CH_NATIVE_FAST_DV_GET_F32),
+            ("setFloat32", CH_NATIVE_FAST_DV_SET_F32),
+            ("getFloat64", CH_NATIVE_FAST_DV_GET_F64),
+            ("setFloat64", CH_NATIVE_FAST_DV_SET_F64),
+        ] {
+            setNativeFastKind(getProperty(dvProtoVal, atomId: internAtom(dvName)), dvFastKind)
+        }
+        cStateDirty = true
         try defineBuiltin(dvProtoVal, name: "getBigInt64", value: try registerNativeFunction({ vm, tv, args in
             try requireDVReceiver(vm, tv)
             let mark = vm.pushTempRoot(tv)

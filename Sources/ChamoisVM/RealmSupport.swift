@@ -473,6 +473,8 @@ extension JSVM {
         statePtr.pointee.functionProto = functionProto.raw
         statePtr.pointee.stringProto = stringProto.raw
         statePtr.pointee.numberProto = numberProto.raw
+        statePtr.pointee.dataViewProto = dataViewProto.raw
+        cStateDirty = true
         statePtr.pointee.dateProto = dateProto.raw
         statePtr.pointee.dateCtor = defaultDateCtor.raw
         statePtr.pointee.promiseProto = promiseProto.raw

@@ -813,6 +813,13 @@ public final class JSVM: GCRootVisitor {
     var asyncGenShapeId: UInt32 = 0
     var asyncAwaitMarkerShapeId: UInt32 = 0
     var agFinishNativeId: UInt32 = .max
+    var dataViewByteLengthAtom: UInt32 = 0
+    var dataViewByteOffsetAtom: UInt32 = 0
+    var dvByteLengthAccId: UInt32 = CH_NO_ACCESSOR_FN
+    var dvByteOffsetAccId: UInt32 = CH_NO_ACCESSOR_FN
+    var cStateDirty: Bool = true
+    var lastSyncedMinorGCs: Int = -1
+    var lastSyncedMajorGCs: Int = -1
     var mapIterShapeId: UInt32 = 0
     var setIterShapeId: UInt32 = 0
     var pristineMapProtoShape: UInt32 = 0
@@ -1999,6 +2006,8 @@ public final class JSVM: GCRootVisitor {
             awShape = self.shapes.transitionAdd(from: awShape, atomId: self.internAtom("__ch_await"), inlineCap: ShapeTable.allInline).nextShape
             self.asyncAwaitMarkerShapeId = awShape
             self.thenAtomCached = self.internAtom("then")
+            self.dataViewByteLengthAtom = self.internAtom("byteLength")
+            self.dataViewByteOffsetAtom = self.internAtom("byteOffset")
             self.statePtr.pointee.thenAtom = self.thenAtomCached
             self.statePtr.pointee.asyncAwaitMarkerShapeId = awShape
             self.statePtr.pointee.arrayIterProto = self.arrayIterProto.raw
@@ -2190,6 +2199,18 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.barrierLimit = heap.barrierLimit
         statePtr.pointee.oldPtr = heap.oldPtr
         statePtr.pointee.oldEnd = heap.oldFromEnd
+        statePtr.pointee.gcStress = heap.gcStress ? 1 : 0
+        if !cStateDirty && heap.minorGCs == lastSyncedMinorGCs && heap.majorGCs == lastSyncedMajorGCs {
+            return
+        }
+        syncStructuralToC()
+    }
+
+    @inline(never)
+    func syncStructuralToC() {
+        cStateDirty = false
+        lastSyncedMinorGCs = heap.minorGCs
+        lastSyncedMajorGCs = heap.majorGCs
         statePtr.pointee.minorGCs = UInt32(truncatingIfNeeded: heap.minorGCs)
         statePtr.pointee.majorGCs = UInt32(truncatingIfNeeded: heap.majorGCs)
         statePtr.pointee.globalObj = globalObject.raw
@@ -2199,6 +2220,21 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.functionProto = functionProto.raw
         statePtr.pointee.stringProto = stringProto.raw
         statePtr.pointee.numberProto = numberProto.raw
+        statePtr.pointee.dataViewProto = dataViewProto.raw
+        statePtr.pointee.typedArraySubProtos = (
+            uint8ArrayProto.raw,
+            int32ArrayProto.raw,
+            float64ArrayProto.raw,
+            int8ArrayProto.raw,
+            uint8ClampedArrayProto.raw,
+            int16ArrayProto.raw,
+            uint16ArrayProto.raw,
+            uint32ArrayProto.raw,
+            float32ArrayProto.raw,
+            bigInt64ArrayProto.raw,
+            bigUint64ArrayProto.raw,
+            0
+        )
         statePtr.pointee.dateProto = dateProto.raw
         statePtr.pointee.dateShapeId = dateShapeId
         statePtr.pointee.dateCtor = defaultDateCtor.raw
@@ -2252,7 +2288,6 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.argsCalleeAccessor = argumentsCalleeAccessor.raw
         statePtr.pointee.argsValuesFn = arrayValuesFn.raw
         statePtr.pointee.arrayIterProto = arrayIterProto.raw
-        statePtr.pointee.gcStress = heap.gcStress ? 1 : 0
         statePtr.pointee.gcEpoch = UInt32(truncatingIfNeeded: heap.minorGCs &+ heap.majorGCs) &+ 1
         if !realms.isEmpty {
             syncRealmFunctionProtosToC()
@@ -7672,6 +7707,38 @@ public final class JSVM: GCRootVisitor {
                 try ensureTypedArraysInstalled()
                 curDvVal = tempRoot(at: dvIdx)
             }
+            if let ic, activeRealmId == 0, !dataViewProto.isNull {
+                let dvpRaw = heap.rawPtr(dataViewProto)
+                let dvpHdr = dvpRaw.load(as: ChCellHeader.self)
+                if UInt32(dvpHdr.kind) == CH_CELL_OBJECT {
+                    if (atomId == dataViewByteLengthAtom && dvByteLengthAccId != CH_NO_ACCESSOR_FN)
+                        || (atomId == dataViewByteOffsetAtom && dvByteOffsetAccId != CH_NO_ACCESSOR_FN),
+                       let slot = shapes.lookupSlot(shapeId: dvpHdr.extra, atomId: atomId) {
+                        let sv: UInt32
+                        if slot < dvpHdr.aux {
+                            sv = dvpRaw.advanced(by: MemoryLayout<ChObjectCell>.stride + Int(slot) * 4).load(as: UInt32.self)
+                        } else {
+                            let ovf = dvpRaw.load(as: ChObjectCell.self).overflow
+                            if ovf != 0 {
+                                sv = heap.rawPtr(HeapPtr32(unchecked: ovf)).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + (Int(slot) - Int(dvpHdr.aux)) * 4).load(as: UInt32.self)
+                            } else {
+                                sv = CH_SV_EMPTY
+                            }
+                        }
+                        if sv != CH_SV_EMPTY,
+                           let acc = asAccessorCell(heap.unpackSmallValue(SmallValue(raw: sv))),
+                           (acc.header.aux & UInt16(CH_ACC_AUX_JS_GETTER)) == 0 {
+                            let wantId = atomId == dataViewByteLengthAtom ? dvByteLengthAccId : dvByteOffsetAccId
+                            if acc.getterFnId == wantId {
+                                let kind = atomId == dataViewByteLengthAtom ? CH_PIC_DATAVIEW_BYTE_LEN : CH_PIC_DATAVIEW_BYTE_OFF
+                                recordPIC(ic: ic, shapeId: dvpHdr.extra, kind: kind, slot: slot, aux: dataViewProto.raw)
+                            }
+                        }
+                    } else {
+                        recordPrimitiveProtoPIC(ic: ic, holder: dataViewProto, atomId: atomId, kind: CH_PIC_DATAVIEW_PROTO_INLINE)
+                    }
+                }
+            }
             return try lookupProtoProperty(receiver: curDvVal, proto: dataViewProto, atomId: atomId, receiverShape: nil, ic: nil)
 
         case CH_CELL_JSI_HOST_OBJ:
@@ -9256,7 +9323,8 @@ public final class JSVM: GCRootVisitor {
         }
         let expPtr = try allocObjectCell(inlineCap: 4, proto: defaultProto)
         let movedPtr = tempRoot(at: mark).asPtr!
-        if UInt32(heap.rawPtr(movedPtr).load(as: ChCellHeader.self).kind) == CH_CELL_TYPED_ARRAY {
+        let movedKind = UInt32(heap.rawPtr(movedPtr).load(as: ChCellHeader.self).kind)
+        if movedKind == CH_CELL_TYPED_ARRAY || movedKind == CH_CELL_DATA_VIEW {
             heap.rawPtr(movedPtr).assumingMemoryBound(to: ChCellHeader.self).pointee.flags |= UInt8(CH_FLAG_TA_HAS_PROPS)
         }
         arrayExpandos[movedPtr.raw] = .object(expPtr)
@@ -10569,7 +10637,8 @@ public final class JSVM: GCRootVisitor {
             || kind == CH_PIC_PROTO_ACCESSOR || kind == CH_PIC_PROTO_SLOT_ACCESSOR
             || kind == CH_PIC_PROTO_ABSENT || kind == CH_PIC_ADD_INLINE_PROTO)
         if isProtoKeyed || kind == CH_PIC_FN_PROTO_INLINE || kind == CH_PIC_ARRAY_PROTO_INLINE
-            || kind == CH_PIC_STRING_PROTO_INLINE || kind == CH_PIC_NUMBER_PROTO_INLINE || kind == CH_PIC_CLOSURE_PROTO_INLINE {
+            || kind == CH_PIC_STRING_PROTO_INLINE || kind == CH_PIC_NUMBER_PROTO_INLINE || kind == CH_PIC_CLOSURE_PROTO_INLINE
+            || kind == CH_PIC_DATAVIEW_PROTO_INLINE || kind == CH_PIC_DATAVIEW_BYTE_LEN || kind == CH_PIC_DATAVIEW_BYTE_OFF {
             if aux != 0 {
                 markProtoChainInPIC(aux)
             }
@@ -12643,9 +12712,27 @@ public final class JSVM: GCRootVisitor {
                     heap.writeBarrier(container: propsPtr.raw, stored: .object(HeapPtr32(unchecked: pOff)))
                 }
             } else {
-                let fnId = unshareBoundFunctionId(tempRoot(at: mark).asPtr!)
-                setNativeFnCustomProto(fnId, tempRoot(at: protoIdx))
-                statePtr.pointee.hasUserNativeProto = 1
+                let fnPtr = tempRoot(at: mark).asPtr!
+                let fnId = unshareBoundFunctionId(fnPtr)
+                heap.rawPtr(fnPtr).assumingMemoryBound(to: ChCellHeader.self).pointee.flags |= UInt8(CH_FLAG_NATIVE_CUSTOM_PROTO)
+                let newProtoVal = tempRoot(at: protoIdx)
+                setNativeFnCustomProto(fnId, newProtoVal)
+                var isBuiltInOrSuper = Int(fnId) < builtinNativeCount
+                if !isBuiltInOrSuper, !typedArraySuperCtor.isUndefined, typedArraySuperCtor.asPtr == fnPtr {
+                    isBuiltInOrSuper = true
+                }
+                var newProtoIsPristineNative = false
+                if newProtoVal.isObject, let np = newProtoVal.asPtr, !np.isNull {
+                    let npHdr = heap.rawPtr(np).load(as: ChCellHeader.self)
+                    if UInt32(npHdr.kind) == CH_CELL_NATIVE_FN
+                        && (npHdr.flags & UInt8(CH_FLAG_JSI_HOST_FN | CH_FLAG_NATIVE_CUSTOM_PROTO)) == 0
+                        && npHdr.aux != UInt16(CH_NATIVE_FAST_BOUND) {
+                        newProtoIsPristineNative = true
+                    }
+                }
+                if isBuiltInOrSuper || !newProtoIsPristineNative {
+                    statePtr.pointee.hasUserNativeProto = 1
+                }
             }
         default:
             break

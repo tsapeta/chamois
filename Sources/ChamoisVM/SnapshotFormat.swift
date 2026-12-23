@@ -3094,6 +3094,9 @@ private extension JSVM {
         asyncGenShapeId = 0
         asyncAwaitMarkerShapeId = 0
         agFinishNativeId = .max
+        dvByteLengthAccId = CH_NO_ACCESSOR_FN
+        dvByteOffsetAccId = CH_NO_ACCESSOR_FN
+        cStateDirty = true
 
         symPrimAtom = try r.readU32()
         lazyPropsAtom = internAtom(JSVM.lazyPropsAtomName)

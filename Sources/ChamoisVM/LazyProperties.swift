@@ -398,6 +398,7 @@ extension JSVM {
         activeLazyGroupKeyPrefix = group.keyPrefix
         activeLazyGroupFnIndex = 0
         defer {
+            cStateDirty = true
             activeLazyGroup = prevGroup
             activeLazyGroupTargetRootIdx = prevTargetIdx
             activeLazyGroupKeyPrefix = prevPrefix

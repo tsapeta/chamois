@@ -1785,7 +1785,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: objIdx)
         }, prototype: stringProto)
-        try defineBuiltin(strCtor, name: "fromCharCode", value: try registerNativeFunction({ vm, _, args in
+        let strFromCharCodeFn = try registerNativeFunction({ vm, _, args in
             let mark = vm.tempRoots.count
             var roots: [Int] = []
             roots.reserveCapacity(args.count)
@@ -1798,7 +1798,9 @@ extension JSVM {
                 units.append(UInt16(truncatingIfNeeded: n))
             }
             return try vm.allocStringFromUTF16Slice(units, start: 0, end: units.count)
-        }, name: "fromCharCode", length: 1), attrs: .builtinMethod)
+        }, name: "fromCharCode", length: 1)
+        setNativeFastKind(strFromCharCodeFn, CH_NATIVE_FAST_STR_FROM_CHAR_CODE)
+        try defineBuiltin(strCtor, name: "fromCharCode", value: strFromCharCodeFn, attrs: .builtinMethod)
         try defineBuiltin(.object(globalObject), name: "String", value: strCtor, attrs: .builtinMethod)
         setNativeFastKind(strCtor, CH_NATIVE_FAST_TO_STRING)
 

@@ -200,11 +200,12 @@ extern "C" {
 #define CH_FLAG_ASCII          0x80u /* on CH_CELL_STRING_* only */
 #define CH_FLAG_NATIVE_STATE   0x80u /* on CH_CELL_OBJECT only */
 #define CH_FLAG_JSI_HOST_FN    0x80u /* on CH_CELL_NATIVE_FN only */
+#define CH_FLAG_NATIVE_CUSTOM_PROTO 0x40u /* on CH_CELL_NATIVE_FN only (non-default prototype) */
 #define CH_FLAG_ARRAY_HAS_PROPS 0x80u /* on CH_CELL_ARRAY only (has lazy expando/accessors) */
 #define CH_FLAG_ARRAY_NO_DOUBLE_PROMO 0x40u /* on CH_CELL_ARRAY only (skip PACKED_SV -> PACKED_DOUBLE promotion) */
 #define CH_FLAG_AB_RESIZABLE   0x80u /* on CH_CELL_ARRAY_BUFFER only */
 #define CH_FLAG_VIEW_AUTO_LEN  0x80u /* on CH_CELL_TYPED_ARRAY / CH_CELL_DATA_VIEW only */
-#define CH_FLAG_TA_HAS_PROPS   0x40u /* on CH_CELL_TYPED_ARRAY only (has lazy expando) */
+#define CH_FLAG_TA_HAS_PROPS   0x40u /* on CH_CELL_TYPED_ARRAY / CH_CELL_DATA_VIEW (has lazy expando) */
 #define CH_FLAG_CLASS_CTOR     0x40u /* on CH_CELL_CLOSURE only */
 #define CH_FLAG_NON_CTOR       0x80u /* on CH_CELL_CLOSURE only */
 #define CH_FLAG_BOXED_OWNED    0x40u /* on CH_CELL_BOXED_DOUBLE only: exclusively owned by one writable slot */
@@ -642,6 +643,23 @@ typedef struct {
 #define CH_NATIVE_FAST_ASYNC_CALL_METHOD     146u
 #define CH_NATIVE_FAST_ASYNC_GEN_NEXT        147u
 #define CH_NATIVE_FAST_ASYNC_GEN_RESUME      148u
+#define CH_NATIVE_FAST_DV_GET_U8             149u
+#define CH_NATIVE_FAST_DV_SET_U8             150u
+#define CH_NATIVE_FAST_DV_GET_I8             151u
+#define CH_NATIVE_FAST_DV_SET_I8             152u
+#define CH_NATIVE_FAST_DV_GET_U16            153u
+#define CH_NATIVE_FAST_DV_SET_U16            154u
+#define CH_NATIVE_FAST_DV_GET_I16            155u
+#define CH_NATIVE_FAST_DV_SET_I16            156u
+#define CH_NATIVE_FAST_DV_GET_U32            157u
+#define CH_NATIVE_FAST_DV_SET_U32            158u
+#define CH_NATIVE_FAST_DV_GET_I32            159u
+#define CH_NATIVE_FAST_DV_SET_I32            160u
+#define CH_NATIVE_FAST_DV_GET_F32            161u
+#define CH_NATIVE_FAST_DV_SET_F32            162u
+#define CH_NATIVE_FAST_DV_GET_F64            163u
+#define CH_NATIVE_FAST_DV_SET_F64            164u
+#define CH_NATIVE_FAST_STR_FROM_CHAR_CODE    165u
 
 #define CH_FREEZE_CACHE_SIZE                 256u
 #define CH_FREEZE_CACHE_MASK                 255u
@@ -1032,6 +1050,11 @@ static inline uint32_t ch_insn_word_count(uint32_t w) {
 #define CH_PIC_ADD_OVERFLOW         26u
 /* Number primitive method lookup (`(x).toFixed(2)`): like CH_PIC_STRING_PROTO_INLINE with vm->numberProto. */
 #define CH_PIC_NUMBER_PROTO_INLINE  27u
+/* DataView method / getter lookups when the cell has no expando (`CH_FLAG_TA_HAS_PROPS` clear).
+ * shapeId = dataViewProto's shape, aux = vm->dataViewProto. */
+#define CH_PIC_DATAVIEW_PROTO_INLINE 28u
+#define CH_PIC_DATAVIEW_BYTE_LEN     29u
+#define CH_PIC_DATAVIEW_BYTE_OFF     30u
 
 typedef struct {
     uint32_t shapeId;
@@ -1700,6 +1723,8 @@ struct ChVmState {
     /* String.prototype of the active realm (synced by JSVM.syncToC), or 0 */
     uint32_t stringProto;
     uint32_t numberProto;
+    uint32_t dataViewProto;
+    uint32_t typedArraySubProtos[12];
     /* Interpreter `arguments` objects (CH_OP_LOAD_ARGUMENTS) of the active realm. Swift owns these
      * values. argsShapes[u * (CH_ARGS_FAST_MAX + 1) + n] is the final shape of an arguments object
      * with n arguments (u = 1 when unmapped), or 0 until Swift builds it. argsCalleeAccessor is the
@@ -2990,6 +3015,33 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_pic_get_prop_poly(const ChV
             }
         }
     }
+    if (hdr.kind == CH_CELL_DATA_VIEW && (hdr.flags & CH_FLAG_TA_HAS_PROPS) == 0 && vm->dataViewProto != 0) {
+        ChObjectCell dvp;
+        memcpy(&dvp, cage + vm->dataViewProto, sizeof(dvp));
+        if (dvp.header.kind == CH_CELL_OBJECT) {
+            const uint32_t dvShape = dvp.header.extra;
+            for (int i = 0; i < 4; i++) {
+                const uint32_t ke = ic->entries[i].kindEpoch;
+                const uint32_t kind = ke & 0xffu;
+                if (kind == CH_PIC_EMPTY) break;
+                if ((ke >> 8) != epoch || ic->entries[i].shapeId != dvShape || ic->entries[i].aux != vm->dataViewProto) continue;
+                if (kind == CH_PIC_DATAVIEW_BYTE_LEN || kind == CH_PIC_DATAVIEW_BYTE_OFF) {
+                    ChDataViewCell dv;
+                    memcpy(&dv, cage + off, sizeof(dv));
+                    if (dv.buffer != 0 && (dv.header.flags & CH_FLAG_VIEW_AUTO_LEN) == 0) {
+                        ChCellHeader abHdr;
+                        memcpy(&abHdr, cage + dv.buffer, sizeof(abHdr));
+                        if ((abHdr.flags & CH_FLAG_DETACHED) == 0 &&
+                            (uint64_t)dv.byteOffset + (uint64_t)dv.header.extra <= (uint64_t)abHdr.extra) {
+                            *outVal = ch_f64_to_u64_nonan((double)(kind == CH_PIC_DATAVIEW_BYTE_LEN ? dv.header.extra : dv.byteOffset));
+                            return 1;
+                        }
+                    }
+                    return 0;
+                }
+            }
+        }
+    }
     return 0;
 }
 
@@ -3146,6 +3198,36 @@ CH_HOT_INLINE int ch_pic_get_prop_fast(const ChVmState *vm, const uint8_t *cage,
                 memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, 4);
                 *outVal = ch_unpack_sv(cage, sv);
                 return 1;
+            } else if (hdr.kind == CH_CELL_DATA_VIEW && (hdr.flags & CH_FLAG_TA_HAS_PROPS) == 0 &&
+                       e0->kindEpoch == ((epoch << 8) | CH_PIC_DATAVIEW_PROTO_INLINE)) {
+                uint32_t dvp = vm->dataViewProto;
+                if (__builtin_expect(dvp != 0 && dvp == e0->aux, 1)) {
+                    ChObjectCell ho;
+                    memcpy(&ho, cage + dvp, sizeof(ho));
+                    if (__builtin_expect(ho.header.kind == CH_CELL_OBJECT && ho.header.extra == e0->shapeId, 1)) {
+                        uint32_t slot = e0->slot;
+                        uint32_t sv = CH_SV_EMPTY;
+                        if (slot < ho.header.aux) {
+                            memcpy(&sv, cage + dvp + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+                        } else if (ho.overflow != 0) {
+                            uint32_t oi = slot - ho.header.aux;
+                            uint32_t olen;
+                            memcpy(&olen, cage + ho.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+                            if (oi < olen) {
+                                memcpy(&sv, cage + ho.overflow + sizeof(ChSmallValueArrayCell) + (size_t)oi * 4u, 4);
+                            }
+                        }
+                        if (sv != CH_SV_EMPTY) {
+                            if ((sv & CH_STAG_MASK) == CH_STAG_OBJECT && (sv & ~7u) != 0) {
+                                ChCellHeader vh;
+                                memcpy(&vh, cage + (sv & ~7u), sizeof(vh));
+                                if (vh.kind == CH_CELL_ACCESSOR) return 0;
+                            }
+                            *outVal = ch_unpack_sv(cage, sv);
+                            return 1;
+                        }
+                    }
+                }
             }
             return ch_pic_get_prop_poly(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
         }
@@ -3215,6 +3297,36 @@ CH_HOT_INLINE int ch_pic_get_method_fast(const ChVmState *vm, const uint8_t *cag
                         uint32_t sv = CH_SV_EMPTY;
                         if (slot < ho.header.aux) {
                             memcpy(&sv, cage + arrProto + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+                        } else if (ho.overflow != 0) {
+                            uint32_t oi = slot - ho.header.aux;
+                            uint32_t olen;
+                            memcpy(&olen, cage + ho.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+                            if (oi < olen) {
+                                memcpy(&sv, cage + ho.overflow + sizeof(ChSmallValueArrayCell) + (size_t)oi * 4u, 4);
+                            }
+                        }
+                        if (sv != CH_SV_EMPTY) {
+                            if ((sv & CH_STAG_MASK) == CH_STAG_OBJECT && (sv & ~7u) != 0) {
+                                ChCellHeader vh;
+                                memcpy(&vh, cage + (sv & ~7u), sizeof(vh));
+                                if (vh.kind == CH_CELL_ACCESSOR) return 0;
+                            }
+                            *outVal = ch_unpack_sv(cage, sv);
+                            return 1;
+                        }
+                    }
+                }
+            } else if (hdr.kind == CH_CELL_DATA_VIEW && (hdr.flags & CH_FLAG_TA_HAS_PROPS) == 0 &&
+                       e0->kindEpoch == ((epoch << 8) | CH_PIC_DATAVIEW_PROTO_INLINE)) {
+                uint32_t dvp = vm->dataViewProto;
+                if (__builtin_expect(dvp != 0 && dvp == e0->aux, 1)) {
+                    ChObjectCell ho;
+                    memcpy(&ho, cage + dvp, sizeof(ho));
+                    if (__builtin_expect(ho.header.kind == CH_CELL_OBJECT && ho.header.extra == e0->shapeId, 1)) {
+                        uint32_t slot = e0->slot;
+                        uint32_t sv = CH_SV_EMPTY;
+                        if (slot < ho.header.aux) {
+                            memcpy(&sv, cage + dvp + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
                         } else if (ho.overflow != 0) {
                             uint32_t oi = slot - ho.header.aux;
                             uint32_t olen;
@@ -5790,6 +5902,13 @@ static inline int ch_default_has_instance_abi(const ChVmState *vm, const uint8_t
             if (denseId == UINT32_MAX) return 0;
             const ChFuncMeta *m = &vm->funcs[denseId];
             return (m->pad0 & CH_FUNC_FLAG_PLAIN_FN_PROTO) != 0 && (m->pad1 & CH_FUNC_PAD1_REALM_MASK) == (uint16_t)vm->padFast;
+        } else if (hdr.kind == CH_CELL_NATIVE_FN) {
+            if (vm->hasUserNativeProto == 0 &&
+                (hdr.flags & (CH_FLAG_JSI_HOST_FN | CH_FLAG_NATIVE_CUSTOM_PROTO)) == 0 &&
+                hdr.aux != CH_NATIVE_FAST_BOUND) {
+                return 1;
+            }
+            return 0;
         } else {
             return 0;
         }
@@ -5798,7 +5917,7 @@ static inline int ch_default_has_instance_abi(const ChVmState *vm, const uint8_t
 }
 
 /* Shared OrdinaryHasInstance fast path for `lhs instanceof rhs` (no allocations, no GC).
- * Handles both JS constructor closures and native constructors (e.g. Date, Set, Array, Error).
+ * Handles both JS constructor closures and native constructors (e.g. Date, Set, Array, Error, Promise).
  * Returns 1 (true), 0 (false), or -1 (needs slow path). */
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_instanceof_fast(const ChVmState *vm, const uint8_t *cage, uint64_t lhs, uint64_t rhs) {
     uint32_t targetProto = 0;
@@ -5815,7 +5934,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_instanceof_fast(const ChVmS
         ChNativeFnCell nf;
         memcpy(&nf, cage + rhsOff, sizeof(nf));
         if (nf.header.kind != CH_CELL_NATIVE_FN ||
-            (nf.header.flags & CH_FLAG_JSI_HOST_FN) != 0 ||
+            (nf.header.flags & (CH_FLAG_JSI_HOST_FN | CH_FLAG_NATIVE_CUSTOM_PROTO)) != 0 ||
             nf.header.aux == CH_NATIVE_FAST_BOUND ||
             nf.proto == 0) {
             return -1;
@@ -5824,10 +5943,30 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_instanceof_fast(const ChVmS
     } else {
         return -1;
     }
-    if (!ch_is_object(lhs)) {
-        return ch_is_closure(lhs) ? -1 : 0;
+    uint32_t cur = 0;
+    if (ch_is_object(lhs)) {
+        cur = ch_as_ptr(lhs);
+    } else if (ch_is_closure(lhs)) {
+        uint32_t clOff = ch_as_ptr(lhs);
+        if (clOff == 0) return 0;
+        ChClosureCell lcl;
+        memcpy(&lcl, cage + clOff, sizeof(lcl));
+        if (lcl.pad != 0) {
+            memcpy(&cur, cage + lcl.pad + offsetof(ChObjectCell, proto), sizeof(cur));
+        } else {
+            const uint32_t denseId = ch_resolve_dense_fn_id(vm, lcl.header.extra);
+            if (denseId == UINT32_MAX) return -1;
+            const ChFuncMeta *m = &vm->funcs[denseId];
+            if ((m->pad0 & CH_FUNC_FLAG_PLAIN_FN_PROTO) == 0 ||
+                (m->pad1 & CH_FUNC_PAD1_REALM_MASK) != (uint16_t)vm->padFast) {
+                return -1;
+            }
+            cur = vm->functionProto;
+        }
+        if (cur == targetProto) return 1;
+    } else {
+        return 0;
     }
-    uint32_t cur = ch_as_ptr(lhs);
     for (uint32_t steps = 0; steps <= 128u && cur != 0; steps++) {
         ChCellHeader hdr;
         memcpy(&hdr, cage + cur, sizeof(hdr));
@@ -5836,6 +5975,12 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_instanceof_fast(const ChVmS
             memcpy(&proto, cage + cur + offsetof(ChObjectCell, proto), sizeof(proto));
         } else if (hdr.kind == CH_CELL_ARRAY) {
             memcpy(&proto, cage + cur + offsetof(ChArrayCell, proto), sizeof(proto));
+        } else if (hdr.kind == CH_CELL_TYPED_ARRAY && (hdr.flags & CH_FLAG_TA_HAS_PROPS) == 0 && hdr.aux < 12u) {
+            proto = vm->typedArraySubProtos[hdr.aux];
+            if (proto == 0) return -1;
+        } else if (hdr.kind == CH_CELL_DATA_VIEW && (hdr.flags & CH_FLAG_TA_HAS_PROPS) == 0) {
+            proto = vm->dataViewProto;
+            if (proto == 0) return -1;
         } else {
             return -1;
         }
@@ -6106,6 +6251,10 @@ CH_AOT_INLINE int ch_get_prim_method_fast(
                 kind = CH_PIC_NATIVE_PROTO_INLINE;
                 auxKey = nf.header.extra;
             }
+        } else if (ac.header.kind == CH_CELL_DATA_VIEW) {
+            if ((ac.header.flags & CH_FLAG_TA_HAS_PROPS) != 0) return 0;
+            holder = vm->dataViewProto;
+            kind = CH_PIC_DATAVIEW_PROTO_INLINE;
         } else {
             if (ac.header.kind != CH_CELL_ARRAY || (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0) return 0;
             holder = ac.proto;
