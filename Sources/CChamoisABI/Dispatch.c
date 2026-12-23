@@ -1036,19 +1036,7 @@ static inline __attribute__((always_inline)) int ch_interp_get_prim_method(const
 /* 1 when vm->absentCache says that the plain object `obj` and its prototype have no property
  * `globalAtom` (see ChAbsentCacheEntry): the read gives undefined. */
 static inline int ch_interp_absent_cache_hit(const ChVmState *vm, const uint8_t *cage, uint64_t obj, uint32_t globalAtom) {
-    if (!ch_is_object(obj) || vm->absentCache == NULL || globalAtom == 0u) return 0;
-    const uint32_t off = ch_as_ptr(obj);
-    if (off == 0) return 0;
-    ChObjectCell oc;
-    memcpy(&oc, cage + off, sizeof(oc));
-    if (oc.header.kind != CH_CELL_OBJECT || (oc.header.flags & CH_FLAG_ARGUMENTS) != 0 || oc.proto == 0) return 0;
-    const ChAbsentCacheEntry *e = &vm->absentCache[CH_ABSENT_CACHE_INDEX(oc.header.extra, globalAtom)];
-    if (e->shapeId != oc.header.extra || e->atomId != globalAtom || e->protoOff != oc.proto || e->epoch != vm->picEpoch) {
-        return 0;
-    }
-    ChObjectCell po;
-    memcpy(&po, cage + oc.proto, sizeof(po));
-    return po.header.kind == CH_CELL_OBJECT && po.header.extra == e->protoShape;
+    return ch_absent_cache_hit(vm, cage, obj, globalAtom);
 }
 
 static inline void ch_sync_before_slow(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip);
@@ -9274,6 +9262,7 @@ static __attribute__((noinline)) int ch_interp_new_rest_array(
     const uint32_t count = argc > restStart ? (argc - restStart) : 0u;
     const uint32_t cap = count < 4u ? 4u : count;
     const uint64_t *src = fp->argPtr;
+    if (count > 0u && src == NULL) return 0;
     uint32_t boxes = 0u;
     for (uint32_t i = 0u; i < count; i++) {
         uint32_t sv;
@@ -16162,8 +16151,12 @@ static int32_t chamois_aot_set_elem_slow_c(ChVmState *vm, ChCallFrame *fp, uint6
 }
 
 static int32_t chamois_aot_new_arguments_c(ChVmState *vm, ChCallFrame *fp, uint32_t restStart, uint64_t *outVal) {
-    if (restStart == 0xffffu && fp != NULL && ch_interp_new_arguments(vm, fp, outVal)) {
-        return CH_DISPATCH_OK;
+    if (fp != NULL) {
+        if (restStart == 0xffffu) {
+            if (ch_interp_new_arguments(vm, fp, outVal)) return CH_DISPATCH_OK;
+        } else if (ch_interp_new_rest_array(vm, fp, restStart, outVal)) {
+            return CH_DISPATCH_OK;
+        }
     }
     return vm->ops.newArguments(vm, fp, restStart, outVal);
 }

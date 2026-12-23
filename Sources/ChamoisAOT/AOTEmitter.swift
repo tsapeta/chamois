@@ -1618,7 +1618,11 @@ public enum AOTEmitter {
                     out += "        r\(a) = ch_box_arith_result(ch_u64_to_f64(r\(b)) + ch_u64_to_f64(r\(c)));\n"
                     out += "    } else {\n"
                     out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                    out += "        if (__builtin_expect(!ch_concat_str_fast(vm, r\(b), r\(c), &_out), 0)) {\n"
+                    out += "        double _pl = 0.0, _pr = 0.0;\n"
+                    out += "        if (ch_concat_str_fast(vm, r\(b), r\(c), &_out)) {\n"
+                    out += "        } else if (ch_try_prim_to_number(r\(b), &_pl) && ch_try_prim_to_number(r\(c), &_pr)) {\n"
+                    out += "            _out = ch_f64_to_u64(_pl + _pr);\n"
+                    out += "        } else {\n"
                     emitSpillMask(spillMask, "            ")
                     out += "            int32_t _st = ch_slow_add(vm, r\(b), r\(c), &_out);\n"
                     emitReloadMask(reloadEndMask, "            ")
@@ -1656,21 +1660,25 @@ public enum AOTEmitter {
                     let biCond = (b == c || kn.contains(c)) ? "ch_may_be_bigint(r\(b))" : (kn.contains(b) ? "ch_may_be_bigint(r\(c))" : "ch_may_be_bigint(r\(b)) || ch_may_be_bigint(r\(c))")
                     out += "    if (__builtin_expect(\(numCond), 1)) {\n"
                     out += "        r\(a) = \(fastStmt);\n"
-                    out += "    } else if (__builtin_expect(\(biCond), 0)) {\n"
-                    emitSpillMask(spillMask)
-                    out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                    out += "        int32_t _st = ch_slow_binary_op(vm, \(op)u, r\(b), r\(c), &_out);\n"
-                    emitReloadMask(reloadEndMask)
-                    emitCheckStatus("_st")
-                    out += "        r\(a) = _out;\n"
                     out += "    } else {\n"
-                    emitSpillMask(spillMask)
                     out += "        double _l = 0.0, _r = 0.0;\n"
-                    out += "        int32_t _st = ch_slow_to_number(vm, r\(b), &_l);\n"
-                    out += "        if (__builtin_expect(_st == CH_DISPATCH_OK, 1)) _st = ch_slow_to_number(vm, fregs[\(c)], &_r);\n"
-                    emitReloadMask(reloadEndMask)
-                    emitCheckStatus("_st")
-                    out += "        r\(a) = ch_f64_to_u64(\(exprSlow));\n"
+                    out += "        if (__builtin_expect(ch_try_prim_to_number(r\(b), &_l) && ch_try_prim_to_number(r\(c), &_r), 1)) {\n"
+                    out += "            r\(a) = ch_f64_to_u64(\(exprSlow));\n"
+                    out += "        } else if (__builtin_expect(\(biCond), 0)) {\n"
+                    emitSpillMask(spillMask, "            ")
+                    out += "            uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                    out += "            int32_t _st = ch_slow_binary_op(vm, \(op)u, r\(b), r\(c), &_out);\n"
+                    emitReloadMask(reloadEndMask, "            ")
+                    emitCheckStatus("_st", indent: "            ")
+                    out += "            r\(a) = _out;\n"
+                    out += "        } else {\n"
+                    emitSpillMask(spillMask, "            ")
+                    out += "            int32_t _st = ch_slow_to_number(vm, r\(b), &_l);\n"
+                    out += "            if (__builtin_expect(_st == CH_DISPATCH_OK, 1)) _st = ch_slow_to_number(vm, fregs[\(c)], &_r);\n"
+                    emitReloadMask(reloadEndMask, "            ")
+                    emitCheckStatus("_st", indent: "            ")
+                    out += "            r\(a) = ch_f64_to_u64(\(exprSlow));\n"
+                    out += "        }\n"
                     out += "    }\n"
                 }
 
@@ -1680,20 +1688,24 @@ public enum AOTEmitter {
                 } else {
                     out += "    if (__builtin_expect(ch_is_number(r\(b)), 1)) {\n"
                     out += "        r\(a) = ch_f64_to_u64(-ch_u64_to_f64(r\(b)));\n"
-                    out += "    } else if (__builtin_expect(ch_may_be_bigint(r\(b)), 0)) {\n"
-                    emitSpillMask(spillMask)
-                    out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                    out += "        int32_t _st = ch_slow_binary_op(vm, \(op)u, r\(b), CH_ETAG_UNDEFINED, &_out);\n"
-                    emitReloadMask(reloadEndMask)
-                    emitCheckStatus("_st")
-                    out += "        r\(a) = _out;\n"
                     out += "    } else {\n"
-                    emitSpillMask(spillMask)
                     out += "        double _l = 0.0;\n"
-                    out += "        int32_t _st = ch_slow_to_number(vm, r\(b), &_l);\n"
-                    emitReloadMask(reloadEndMask)
-                    emitCheckStatus("_st")
-                    out += "        r\(a) = ch_f64_to_u64(-_l);\n"
+                    out += "        if (__builtin_expect(ch_try_prim_to_number(r\(b), &_l), 1)) {\n"
+                    out += "            r\(a) = ch_f64_to_u64(-_l);\n"
+                    out += "        } else if (__builtin_expect(ch_may_be_bigint(r\(b)), 0)) {\n"
+                    emitSpillMask(spillMask, "            ")
+                    out += "            uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                    out += "            int32_t _st = ch_slow_binary_op(vm, \(op)u, r\(b), CH_ETAG_UNDEFINED, &_out);\n"
+                    emitReloadMask(reloadEndMask, "            ")
+                    emitCheckStatus("_st", indent: "            ")
+                    out += "            r\(a) = _out;\n"
+                    out += "        } else {\n"
+                    emitSpillMask(spillMask, "            ")
+                    out += "            int32_t _st = ch_slow_to_number(vm, r\(b), &_l);\n"
+                    emitReloadMask(reloadEndMask, "            ")
+                    emitCheckStatus("_st", indent: "            ")
+                    out += "            r\(a) = ch_f64_to_u64(-_l);\n"
+                    out += "        }\n"
                     out += "    }\n"
                 }
 
@@ -1729,21 +1741,25 @@ public enum AOTEmitter {
                     out += "    if (__builtin_expect(\(numCond), 1)) {\n"
                     out += "        double _l = ch_u64_to_f64(r\(b)), _r = ch_u64_to_f64(r\(c));\n"
                     out += "        r\(a) = ch_f64_to_u64_nonan(\(bitExpr));\n"
-                    out += "    } else if (__builtin_expect(\(biCond), 0)) {\n"
-                    emitSpillMask(spillMask)
-                    out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                    out += "        int32_t _st = ch_slow_binary_op(vm, \(op)u, r\(b), r\(c), &_out);\n"
-                    emitReloadMask(reloadEndMask)
-                    emitCheckStatus("_st")
-                    out += "        r\(a) = _out;\n"
                     out += "    } else {\n"
-                    emitSpillMask(spillMask)
                     out += "        double _l = 0.0, _r = 0.0;\n"
-                    out += "        int32_t _st = ch_slow_to_number(vm, r\(b), &_l);\n"
-                    out += "        if (__builtin_expect(_st == CH_DISPATCH_OK, 1)) _st = ch_slow_to_number(vm, fregs[\(c)], &_r);\n"
-                    emitReloadMask(reloadEndMask)
-                    emitCheckStatus("_st")
-                    out += "        r\(a) = ch_f64_to_u64_nonan(\(bitExpr));\n"
+                    out += "        if (__builtin_expect(ch_try_prim_to_number(r\(b), &_l) && ch_try_prim_to_number(r\(c), &_r), 1)) {\n"
+                    out += "            r\(a) = ch_f64_to_u64_nonan(\(bitExpr));\n"
+                    out += "        } else if (__builtin_expect(\(biCond), 0)) {\n"
+                    emitSpillMask(spillMask, "            ")
+                    out += "            uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                    out += "            int32_t _st = ch_slow_binary_op(vm, \(op)u, r\(b), r\(c), &_out);\n"
+                    emitReloadMask(reloadEndMask, "            ")
+                    emitCheckStatus("_st", indent: "            ")
+                    out += "            r\(a) = _out;\n"
+                    out += "        } else {\n"
+                    emitSpillMask(spillMask, "            ")
+                    out += "            int32_t _st = ch_slow_to_number(vm, r\(b), &_l);\n"
+                    out += "            if (__builtin_expect(_st == CH_DISPATCH_OK, 1)) _st = ch_slow_to_number(vm, fregs[\(c)], &_r);\n"
+                    emitReloadMask(reloadEndMask, "            ")
+                    emitCheckStatus("_st", indent: "            ")
+                    out += "            r\(a) = ch_f64_to_u64_nonan(\(bitExpr));\n"
+                    out += "        }\n"
                     out += "    }\n"
                 }
 
@@ -2314,19 +2330,24 @@ public enum AOTEmitter {
                 } else {
                     out += "    if (__builtin_expect(ch_is_number(r\(a)), 1)) {\n"
                     out += "        r\(a) = ch_box_arith_result(ch_u64_to_f64(r\(a)) + 1.0);\n"
-                    out += "    } else if (ch_may_be_bigint(r\(a))) {\n"
-                    emitSpillMask(spillMask)
-                    out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                    out += "        int32_t _st = ch_slow_binary_op(vm, CH_OP_INC_REG, r\(a), CH_ETAG_UNDEFINED, &_out);\n"
-                    emitReloadMask(reloadEndMask)
-                    emitCheckStatus("_st")
-                    out += "        r\(a) = _out;\n"
                     out += "    } else {\n"
-                    emitSpillMask(spillMask)
-                    out += "        double _n = 0.0; int32_t _st = ch_slow_to_number(vm, r\(a), &_n);\n"
-                    emitReloadMask(reloadEndMask)
-                    emitCheckStatus("_st")
-                    out += "        r\(a) = ch_f64_to_u64(_n + 1.0);\n"
+                    out += "        double _n = 0.0;\n"
+                    out += "        if (__builtin_expect(ch_try_prim_to_number(r\(a), &_n), 1)) {\n"
+                    out += "            r\(a) = ch_f64_to_u64(_n + 1.0);\n"
+                    out += "        } else if (ch_may_be_bigint(r\(a))) {\n"
+                    emitSpillMask(spillMask, "            ")
+                    out += "            uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                    out += "            int32_t _st = ch_slow_binary_op(vm, CH_OP_INC_REG, r\(a), CH_ETAG_UNDEFINED, &_out);\n"
+                    emitReloadMask(reloadEndMask, "            ")
+                    emitCheckStatus("_st", indent: "            ")
+                    out += "            r\(a) = _out;\n"
+                    out += "        } else {\n"
+                    emitSpillMask(spillMask, "            ")
+                    out += "            int32_t _st = ch_slow_to_number(vm, r\(a), &_n);\n"
+                    emitReloadMask(reloadEndMask, "            ")
+                    emitCheckStatus("_st", indent: "            ")
+                    out += "            r\(a) = ch_f64_to_u64(_n + 1.0);\n"
+                    out += "        }\n"
                     out += "    }\n"
                 }
 
@@ -2407,19 +2428,24 @@ public enum AOTEmitter {
                 } else {
                     out += "    if (__builtin_expect(ch_is_number(r\(b)), 1)) {\n"
                     out += "        r\(a) = ch_f64_to_u64_nonan((double)(~ch_f64_to_i32(ch_u64_to_f64(r\(b)))));\n"
-                    out += "    } else if (ch_may_be_bigint(r\(b))) {\n"
-                    emitSpillMask(spillMask)
-                    out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                    out += "        int32_t _st = ch_slow_binary_op(vm, CH_OP_BIT_NOT, r\(b), CH_ETAG_UNDEFINED, &_out);\n"
-                    emitReloadMask(reloadEndMask)
-                    emitCheckStatus("_st")
-                    out += "        r\(a) = _out;\n"
                     out += "    } else {\n"
-                    emitSpillMask(spillMask)
-                    out += "        double _ln = 0.0; int32_t _st = ch_slow_to_number(vm, r\(b), &_ln);\n"
-                    emitReloadMask(reloadEndMask)
-                    emitCheckStatus("_st")
-                    out += "        r\(a) = ch_f64_to_u64_nonan((double)(~ch_f64_to_i32(_ln)));\n"
+                    out += "        double _ln = 0.0;\n"
+                    out += "        if (__builtin_expect(ch_try_prim_to_number(r\(b), &_ln), 1)) {\n"
+                    out += "            r\(a) = ch_f64_to_u64_nonan((double)(~ch_f64_to_i32(_ln)));\n"
+                    out += "        } else if (ch_may_be_bigint(r\(b))) {\n"
+                    emitSpillMask(spillMask, "            ")
+                    out += "            uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                    out += "            int32_t _st = ch_slow_binary_op(vm, CH_OP_BIT_NOT, r\(b), CH_ETAG_UNDEFINED, &_out);\n"
+                    emitReloadMask(reloadEndMask, "            ")
+                    emitCheckStatus("_st", indent: "            ")
+                    out += "            r\(a) = _out;\n"
+                    out += "        } else {\n"
+                    emitSpillMask(spillMask, "            ")
+                    out += "            int32_t _st = ch_slow_to_number(vm, r\(b), &_ln);\n"
+                    emitReloadMask(reloadEndMask, "            ")
+                    emitCheckStatus("_st", indent: "            ")
+                    out += "            r\(a) = ch_f64_to_u64_nonan((double)(~ch_f64_to_i32(_ln)));\n"
+                    out += "        }\n"
                     out += "    }\n"
                 }
 
@@ -2429,19 +2455,24 @@ public enum AOTEmitter {
                 } else {
                     out += "    if (__builtin_expect(ch_is_number(r\(a)), 1)) {\n"
                     out += "        r\(a) = ch_box_arith_result(ch_u64_to_f64(r\(a)) - 1.0);\n"
-                    out += "    } else if (ch_may_be_bigint(r\(a))) {\n"
-                    emitSpillMask(spillMask)
-                    out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                    out += "        int32_t _st = ch_slow_binary_op(vm, CH_OP_DEC_REG, r\(a), CH_ETAG_UNDEFINED, &_out);\n"
-                    emitReloadMask(reloadEndMask)
-                    emitCheckStatus("_st")
-                    out += "        r\(a) = _out;\n"
                     out += "    } else {\n"
-                    emitSpillMask(spillMask)
-                    out += "        double _n = 0.0; int32_t _st = ch_slow_to_number(vm, r\(a), &_n);\n"
-                    emitReloadMask(reloadEndMask)
-                    emitCheckStatus("_st")
-                    out += "        r\(a) = ch_f64_to_u64(_n - 1.0);\n"
+                    out += "        double _n = 0.0;\n"
+                    out += "        if (__builtin_expect(ch_try_prim_to_number(r\(a), &_n), 1)) {\n"
+                    out += "            r\(a) = ch_f64_to_u64(_n - 1.0);\n"
+                    out += "        } else if (ch_may_be_bigint(r\(a))) {\n"
+                    emitSpillMask(spillMask, "            ")
+                    out += "            uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                    out += "            int32_t _st = ch_slow_binary_op(vm, CH_OP_DEC_REG, r\(a), CH_ETAG_UNDEFINED, &_out);\n"
+                    emitReloadMask(reloadEndMask, "            ")
+                    emitCheckStatus("_st", indent: "            ")
+                    out += "            r\(a) = _out;\n"
+                    out += "        } else {\n"
+                    emitSpillMask(spillMask, "            ")
+                    out += "            int32_t _st = ch_slow_to_number(vm, r\(a), &_n);\n"
+                    emitReloadMask(reloadEndMask, "            ")
+                    emitCheckStatus("_st", indent: "            ")
+                    out += "            r\(a) = ch_f64_to_u64(_n - 1.0);\n"
+                    out += "        }\n"
                     out += "    }\n"
                 }
 
@@ -3325,8 +3356,11 @@ public enum AOTEmitter {
             out += "        }\n"
         }
         if emitToNumericFast {
-            out += "        if (__builtin_expect(ch_is_native_fast_kind(cage, _callee, CH_NATIVE_FAST_TO_NUMERIC) && ch_is_number(r\(argBase)), 1)) {\n"
-            out += "            r\(dst) = r\(argBase); goto L_call_done_\(callPc);\n"
+            out += "        if (__builtin_expect(ch_is_native_fast_kind(cage, _callee, CH_NATIVE_FAST_TO_NUMERIC), 1)) {\n"
+            out += "            double _tn = 0.0;\n"
+            out += "            if (__builtin_expect(ch_try_prim_to_number(r\(argBase), &_tn), 1)) {\n"
+            out += "                r\(dst) = ch_f64_to_u64(_tn); goto L_call_done_\(callPc);\n"
+            out += "            }\n"
             out += "        }\n"
         }
         if emitToStrFast {

@@ -20369,6 +20369,34 @@ struct ChamoisTests {
             const fromHoley = String.fromCharCode.apply(null, holeyCodes);
             out.push("fcc:" + fccAscii + ":" + fromAscii.length + ":" + fromAscii.slice(0, 6) + ":" + fromUtf16.length + ":" + fromUtf16.charCodeAt(3) + ":" + fromHoley.charCodeAt(1));
 
+            // 5. Primitive ToNumber arithmetic/bitwise & Symbol/cached-atom GET_ELEM in AOT & Int
+            function mixOps(a, b, c, d) {
+                let x = a;
+                x++;
+                let y = b;
+                y--;
+                const s1 = (a + b) + (c - a) + (b * 4) + (a / 2) + (5 % (a + 1));
+                const s2 = (-a) + (-b) + (+a) + (+b) + (~a) + (a | c) + (a & b) + (a ^ 3) + (a << 2) + (a >> 1) + (b >>> 1);
+                const s3 = String(a + d) + "|" + String(d - a) + "|" + String(+d) + "|" + String(d | 0);
+                return s1 + ":" + s2 + ":" + x + ":" + y + ":" + s3;
+            }
+            let mixOut = "";
+            for (let i = 0; i < 16; i++) {
+                mixOut = mixOps(true, false, null, undefined);
+            }
+            let biErr = false;
+            try { const z = 1n; void (+z); } catch (e) { biErr = e instanceof TypeError; }
+            const sym = Symbol("k");
+            const symProto = { [sym]: 77, dynKey: 88 };
+            const symObj = Object.create(symProto);
+            const dynK = "dynKey";
+            const missK = "noSuchProp";
+            let symAcc = 0;
+            for (let i = 0; i < 16; i++) {
+                symAcc += symObj[sym] + symObj[dynK] + (symObj[missK] === undefined ? 1 : 0);
+            }
+            out.push("aotMix:" + mixOut + ":" + biErr + ":" + symAcc + ":" + ("5" + true) + ":" + ("5" - true));
+
             out.join("\n");
         """#
 
@@ -20382,6 +20410,7 @@ struct ChamoisTests {
         #expect(expected.contains("dv:24,4,255,-42,4660,4660,-12345,-12345,3735928559,3735928559,-123456789,1.5,-2.25,3.141592653589793"))
         #expect(expected.contains("dvEdge:true:777:99:true"))
         #expect(expected.contains("fcc:|A|BCD|\u{00e9}\u{2603}:120:ABCDEF:7:233:0"))
+        #expect(expected.contains("aotMix:1.5:5:2:-1:NaN|NaN|NaN|0:true:2656:5true:4"))
 
         let stressVm = JSVM()
         stressVm.heap.gcStress = true
@@ -20389,5 +20418,17 @@ struct ChamoisTests {
 
         let tinyVm = JSVM(nurseryBytes: 4_096, oldSemiSpaceBytes: 1_048_576)
         #expect(tinyVm.readString(try tinyVm.evaluate(script)) == expected)
+
+        // Verify full AOT + Clang UBSan parity
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, ubsan: true)
+        _ = aotLib
+        #expect(aotVm.readString(aotVal) == expected)
+
+        let aotStressVm = JSVM(nurseryBytes: 8_192, oldSemiSpaceBytes: 1_048_576)
+        aotStressVm.heap.gcStress = true
+        let (aotStressVal, aotStressLib) = try aotStressVm.evaluateAOT(script, ubsan: false)
+        _ = aotStressLib
+        #expect(aotStressVm.readString(aotStressVal) == expected)
     }
 }

@@ -2481,6 +2481,15 @@ static inline int ch_is_number(uint64_t v) {
     return v < CH_FIRST_TAG_BITS;
 }
 
+/* Allocation-free ToNumber for Number, Boolean, Null, and Undefined primitives. */
+static inline int ch_try_prim_to_number(uint64_t v, double *out) {
+    if (ch_is_number(v)) { *out = ch_u64_to_f64(v); return 1; }
+    if (v == CH_ETAG_FALSE || v == CH_ETAG_NULL) { *out = 0.0; return 1; }
+    if (v == CH_ETAG_TRUE) { *out = 1.0; return 1; }
+    if (v == CH_ETAG_UNDEFINED) { *out = NAN; return 1; }
+    return 0;
+}
+
 static inline int ch_is_object(uint64_t v) {
     return (v & CH_PTAG_MASK) == CH_PTAG_OBJECT;
 }
@@ -7917,6 +7926,24 @@ CH_AOT_INLINE int ch_aot_lookup_ctor_init_wrapper(
     return 1;
 }
 
+/* 1 when vm->absentCache says that the plain object `obj` and its prototype have no property
+ * `globalAtom` (see ChAbsentCacheEntry): the read gives undefined. */
+static inline int ch_absent_cache_hit(const ChVmState *vm, const uint8_t *cage, uint64_t obj, uint32_t globalAtom) {
+    if (!ch_is_object(obj) || vm->absentCache == NULL || globalAtom == 0u) return 0;
+    const uint32_t off = ch_as_ptr(obj);
+    if (off == 0) return 0;
+    ChObjectCell oc;
+    memcpy(&oc, cage + off, sizeof(oc));
+    if (oc.header.kind != CH_CELL_OBJECT || (oc.header.flags & CH_FLAG_ARGUMENTS) != 0 || oc.proto == 0) return 0;
+    const ChAbsentCacheEntry *e = &vm->absentCache[CH_ABSENT_CACHE_INDEX(oc.header.extra, globalAtom)];
+    if (e->shapeId != oc.header.extra || e->atomId != globalAtom || e->protoOff != oc.proto || e->epoch != vm->picEpoch) {
+        return 0;
+    }
+    ChObjectCell po;
+    memcpy(&po, cage + oc.proto, sizeof(po));
+    return po.header.kind == CH_CELL_OBJECT && po.header.extra == e->protoShape;
+}
+
 #if !defined(CH_AOT_MODULE)
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_elem_cold(
     const ChVmState *vm,
@@ -7925,7 +7952,47 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_elem_cold(
     uint64_t keyVal,
     uint64_t *outVal
 ) {
-    return ch_get_elem_fast(vm, cage, objVal, keyVal, outVal);
+    if (ch_get_elem_fast(vm, cage, objVal, keyVal, outVal)) {
+        return 1;
+    }
+    if (ch_is_cell(keyVal)) {
+        const uint32_t kOff = ch_as_ptr(keyVal);
+        if (kOff != 0) {
+            ChCellHeader kh;
+            memcpy(&kh, cage + kOff, sizeof(kh));
+            if (kh.kind == CH_CELL_SYMBOL) {
+                uint32_t symAtom;
+                memcpy(&symAtom, cage + kOff + offsetof(ChSymbolCell, atomId), 4);
+                if (ch_mega_get_fast(vm, cage, objVal, symAtom, outVal, NULL) == 1) {
+                    return 1;
+                }
+                if (ch_absent_cache_hit(vm, cage, objVal, symAtom)) {
+                    *outVal = CH_ETAG_UNDEFINED;
+                    return 1;
+                }
+            }
+        }
+    } else if (ch_is_string(keyVal) && ch_is_object(objVal)) {
+        const uint32_t oOff = ch_as_ptr(objVal);
+        const uint32_t kOff = ch_as_ptr(keyVal);
+        if (oOff != 0u && kOff != 0u && cage[oOff] == CH_CELL_OBJECT) {
+            ChStringInlineCell ksc;
+            memcpy(&ksc, cage + kOff, sizeof(ksc));
+            if (ksc.header.kind == CH_CELL_STRING_INLINE &&
+                (ksc.header.flags & CH_FLAG_ASCII) != 0u &&
+                ksc.header.extra > 0u && ksc.pad != 0u) {
+                const uint32_t cachedAtom = ksc.pad;
+                if (ch_mega_get_fast(vm, cage, objVal, cachedAtom, outVal, NULL) == 1) {
+                    return 1;
+                }
+                if (ch_absent_cache_hit(vm, cage, objVal, cachedAtom)) {
+                    *outVal = CH_ETAG_UNDEFINED;
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
 }
 #else
 static inline int ch_aot_get_elem_cold(

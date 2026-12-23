@@ -353,15 +353,6 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_move(CH_TC_PARAMS) {
 
 /* ---- Arithmetic & unary ---- */
 
-/* Allocation-free ToNumber for Number, Boolean, Null, and Undefined primitives. */
-static inline int ch_try_prim_to_number(uint64_t v, double *out) {
-    if (ch_is_number(v)) { *out = ch_u64_to_f64(v); return 1; }
-    if (v == CH_ETAG_FALSE || v == CH_ETAG_NULL) { *out = 0.0; return 1; }
-    if (v == CH_ETAG_TRUE) { *out = 1.0; return 1; }
-    if (v == CH_ETAG_UNDEFINED) { *out = NAN; return 1; }
-    return 0;
-}
-
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_add_slow(CH_TC_PARAMS) {
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
