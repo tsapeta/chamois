@@ -1322,6 +1322,7 @@ int64_t ch_tls_fd(ChTlsConn *conn) {
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 
 /* Opaque OpenSSL types */
@@ -1423,6 +1424,16 @@ static pthread_once_t g_ossl_once = PTHREAD_ONCE_INIT;
 static void ch_ossl_init_once(void) {
     memset(&g_ossl, 0, sizeof(g_ossl));
     g_ossl.loaded = 1;
+    /* OpenSSL's socket BIO calls write()/send() without MSG_NOSIGNAL on Linux; ignore default
+     * SIGPIPE so peer resets during handshake/write/shutdown return EPIPE instead of signal 13. */
+    struct sigaction cur;
+    if (sigaction(SIGPIPE, NULL, &cur) == 0 && cur.sa_handler == SIG_DFL) {
+        struct sigaction ign;
+        memset(&ign, 0, sizeof(ign));
+        ign.sa_handler = SIG_IGN;
+        sigemptyset(&ign.sa_mask);
+        (void)sigaction(SIGPIPE, &ign, NULL);
+    }
     const char *cryptoNames[] = { "libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so", NULL };
     const char *sslNames[] = { "libssl.so.3", "libssl.so.1.1", "libssl.so", NULL };
     for (int i = 0; cryptoNames[i] && !g_ossl.hCrypto; i++) {

@@ -1598,6 +1598,25 @@ int64_t ch_fd_read(int32_t fd, void *buf, size_t cap, int32_t *outErrno) {
 #endif
 }
 
+#if !defined(_WIN32)
+static pthread_once_t g_ch_sigpipe_once = PTHREAD_ONCE_INIT;
+
+static void ch_ignore_default_sigpipe_once(void) {
+    struct sigaction cur;
+    if (sigaction(SIGPIPE, NULL, &cur) == 0 && cur.sa_handler == SIG_DFL) {
+        struct sigaction ign;
+        memset(&ign, 0, sizeof(ign));
+        ign.sa_handler = SIG_IGN;
+        sigemptyset(&ign.sa_mask);
+        (void)sigaction(SIGPIPE, &ign, NULL);
+    }
+}
+
+static void ch_ensure_no_sigpipe(void) {
+    (void)pthread_once(&g_ch_sigpipe_once, ch_ignore_default_sigpipe_once);
+}
+#endif
+
 int64_t ch_fd_write(int32_t fd, const void *buf, size_t len, int32_t *outErrno) {
     if (fd < 0 || (!buf && len > 0)) {
         if (outErrno) *outErrno = 22;
@@ -1617,6 +1636,7 @@ int64_t ch_fd_write(int32_t fd, const void *buf, size_t len, int32_t *outErrno) 
     if (outErrno) *outErrno = 0;
     return (int64_t)n;
 #else
+    ch_ensure_no_sigpipe();
     ssize_t n;
     do {
         n = write(fd, buf, len);
@@ -1776,6 +1796,7 @@ static void ch_sock_disable_sigpipe(int64_t fd) {
     setsockopt((int)fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
 #  else
     (void)fd;
+    ch_ensure_no_sigpipe();
 #  endif
 }
 
