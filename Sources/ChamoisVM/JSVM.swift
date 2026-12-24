@@ -1799,6 +1799,10 @@ public final class JSVM: GCRootVisitor {
             .assumingMemoryBound(to: UInt32.self)
         self.statePtr.pointee.oldPtr = heap.oldPtr
         self.statePtr.pointee.oldEnd = heap.oldFromEnd
+        self.statePtr.pointee.remBuf = heap.remBuf
+        self.statePtr.pointee.remCount = heap.remCount
+        self.statePtr.pointee.remCap = heap.remCap
+        self.heap.cRemStatePtr = self.statePtr
         self.statePtr.pointee.picEpoch = 1
         self.statePtr.pointee.padFast = 1
         self.statePtr.pointee.aotDepth = 0
@@ -2206,6 +2210,7 @@ public final class JSVM: GCRootVisitor {
         allFunctionProtosBuf?.deallocate()
         heap.cBarrierLimitPtr = nil
         heap.cNurseryEndPtr = nil
+        heap.cRemStatePtr = nil
         chamois_jit_destroy(statePtr)
         statePtr.deallocate()
         if let lockPtr = reentrantLock {

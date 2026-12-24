@@ -258,16 +258,36 @@ void ch_gc_free_list_return_span(
     ch_gc_free_stamp_and_push(base, off, spanBytes, freeListHeads, freeListMask, freeListBytes);
 }
 
+static inline __attribute__((always_inline)) uint32_t ch_gc_cell_size_fast(const uint8_t *raw, ChCellHeader hdr) {
+    uint32_t k = (uint32_t)hdr.kind;
+    if (__builtin_expect(k == CH_CELL_OBJECT, 1)) {
+        return ch_gc_align8((uint32_t)sizeof(ChObjectCell) + (uint32_t)hdr.aux * 4u);
+    }
+    if (k == CH_CELL_STRING_INLINE) {
+        return ch_gc_align8((uint32_t)sizeof(ChStringInlineCell) + hdr.extra);
+    }
+    if (k == CH_CELL_SV_ARRAY) {
+        return ch_gc_align8((uint32_t)sizeof(ChSmallValueArrayCell) + hdr.extra * 4u);
+    }
+    if (k == CH_CELL_ARRAY || k == CH_CELL_BOXED_DOUBLE) {
+        return 16u;
+    }
+    if (k == CH_CELL_DOUBLE_ARRAY) {
+        return ch_gc_align8((uint32_t)sizeof(ChDoubleArrayCell) + hdr.extra * 8u);
+    }
+    return ch_gc_cell_size(raw, hdr);
+}
+
 void ch_gc_stamp_old_gen(uint8_t *base, uint32_t start, uint32_t end) {
     uint32_t cur = start;
     while (cur < end) {
         uint8_t *raw = base + cur;
+        __builtin_prefetch(raw + 256u, 1, 1);
         ChCellHeader hdr;
         memcpy(&hdr, raw, sizeof(hdr));
-        uint32_t sz = ch_gc_cell_size(raw, hdr);
+        uint32_t sz = ch_gc_cell_size_fast(raw, hdr);
         if ((hdr.flags & (uint8_t)CH_FLAG_OLD_GEN) == 0u) {
-            hdr.flags |= (uint8_t)CH_FLAG_OLD_GEN;
-            memcpy(raw, &hdr, sizeof(hdr));
+            raw[offsetof(ChCellHeader, flags)] = (uint8_t)(hdr.flags | (uint8_t)CH_FLAG_OLD_GEN);
         }
         cur += sz;
     }
@@ -1269,7 +1289,7 @@ uint32_t ch_gc_sweep_slice(
             const uint8_t *raw = base + cursor;
             ChCellHeader hdr;
             memcpy(&hdr, raw, sizeof(hdr));
-            uint32_t sz = ch_gc_cell_size(raw, hdr);
+            uint32_t sz = ch_gc_cell_size_fast(raw, hdr);
             cursor += sz;
             scanned += sz;
             liveAcc += (uint64_t)sz;

@@ -40,6 +40,7 @@ struct ArrayIntRange: Equatable {
 
     static let safe53 = ArrayIntRange(lo: -(Int64(1) << 52), hi: (Int64(1) << 52) - 1)
     static let safe53Guard = ArrayIntRange(lo: -(Int64(1) << 52) + 1, hi: (Int64(1) << 52) - 2)
+    static let int44 = ArrayIntRange(lo: -(Int64(1) << 43), hi: (Int64(1) << 43) - 1)
     static let smi = ArrayIntRange(lo: -268_435_456, hi: 268_435_455)
     static let int32 = ArrayIntRange(lo: Int64(Int32.min), hi: Int64(Int32.max))
     static let uint32 = ArrayIntRange(lo: 0, hi: Int64(UInt32.max))
@@ -86,6 +87,26 @@ struct ArrayLoopHybridPlan {
     let bailoutArithPcs: Set<Int>
     let noOverflowPcs: Set<Int>
     let mulNegZeroGuardAtPc: [Int: ArrayMulNegZeroGuard]
+}
+
+/// Preheader linear-IV bounds check elimination plan for single-block counted loops in `int64` mode.
+struct ArrayLoopBceCheck: Hashable {
+    let slotIdx: Int
+    let ivReg: Int
+    let offset: Int64 // 0 when accessed before INC_REG, 1 when accessed after INC_REG
+}
+
+enum ArrayLoopBceTrips {
+    case countdownGE(cntReg: Int)             // while (--cnt >= 0): trips = cnt > 0 ? cnt : 0
+    case countdownGT(cntReg: Int)             // while (--cnt > 0):  trips = cnt > 1 ? cnt - 1 : 0
+    case countupReg(ivReg: Int, limReg: Int)  // while (iv < lim):   trips = lim > iv ? lim - iv : 0
+    case countupLen(ivReg: Int, limSlot: Int) // while (iv < a.len): trips = len > iv ? len - iv : 0
+}
+
+struct ArrayLoopBcePlan {
+    let trips: ArrayLoopBceTrips
+    let checks: [ArrayLoopBceCheck]
+    let elidedPcs: Set<Int>
 }
 
 struct ArrayLoopSpec {
@@ -137,6 +158,10 @@ struct ArrayLoopSpec {
     let mulNegZeroGuardAtPc: [Int: ArrayMulNegZeroGuard]
     /// `SET_ELEM` PCs whose stored value is statically proven to fit in 29-bit signed SMI in `int64` mode.
     let noSmiCheckSetElemPcs: Set<Int>
+    /// Invariant `liveInNumRegs` statically proven exact integers (no `-0.0`, fits safe53) before the loop.
+    let provenExactIntLiveIn: Set<Int>
+    /// Optional single-block counted-loop linear-IV preheader bounds check elimination plan (`int64` mode).
+    let bcePlan: ArrayLoopBcePlan?
     /// Optional hybrid `int64_t` index/counter + `double` value plan for `.packedDouble`/`.packedSVDouble`.
     let hybridPlan: ArrayLoopHybridPlan?
 }
@@ -977,7 +1002,23 @@ enum ArrayLoopOpt {
                 liveInAtExitPc: liveInAtExitPc,
                 fallthroughExitPc: fallthroughExitPc
             )
-            : (noOverflow: Set<Int>(), mulNegZero: [Int: ArrayMulNegZeroGuard](), noSmiSetElem: Set<Int>())
+            : (noOverflow: Set<Int>(), mulNegZero: [Int: ArrayMulNegZeroGuard](), noSmiSetElem: Set<Int>(), provenExactIntLiveIn: Set<Int>())
+
+        let bcePlan: ArrayLoopBcePlan? = canUseInt64SV
+            ? analyzeLinearIVBce(
+                body: body,
+                consts: consts,
+                internalLabelPcs: internalLabelPcs,
+                skippedPcs: skippedPcs,
+                skipRequireObjPcs: skipRequireObjPcs,
+                fusedToPropKeyAtPc: fusedToPropKeyAtPc,
+                hoistedScalarAtPc: hoistedScalarAtPc,
+                hoistedArrayAtPc: hoistedArrayAtPc,
+                arraySlotAtPc: arraySlotAtPc,
+                liveInNumRegs: Set(liveInNumRegs),
+                writtenRegs: writtenRegs
+            )
+            : nil
 
         let hybridPlan = analyzeHybridPlan(
             insts: insts,
@@ -1025,6 +1066,8 @@ enum ArrayLoopOpt {
             noOverflowInt64Pcs: int64Ranges.noOverflow,
             mulNegZeroGuardAtPc: int64Ranges.mulNegZero,
             noSmiCheckSetElemPcs: int64Ranges.noSmiSetElem,
+            provenExactIntLiveIn: int64Ranges.provenExactIntLiveIn,
+            bcePlan: bcePlan,
             hybridPlan: hybridPlan
         )
     }
@@ -1048,7 +1091,7 @@ enum ArrayLoopOpt {
         internalLabelPcs: Set<Int>,
         liveInAtExitPc: [Int: AOTEmitter.RegSet],
         fallthroughExitPc: Int?
-    ) -> (noOverflow: Set<Int>, mulNegZero: [Int: ArrayMulNegZeroGuard], noSmiSetElem: Set<Int>) {
+    ) -> (noOverflow: Set<Int>, mulNegZero: [Int: ArrayMulNegZeroGuard], noSmiSetElem: Set<Int>, provenExactIntLiveIn: Set<Int>) {
         // 1. Straight-line pre-loop range discovery for loop-invariant registers.
         // Any jump or catch landing pad clears pre-loop facts so only dominating straight-line
         // bitwise/constant definitions immediately preceding `loopTop` propagate into the loop.
@@ -1137,9 +1180,16 @@ enum ArrayLoopOpt {
         // 2. Fixed-point forward interval analysis over `body` with widening to `.safe53`.
         let nBody = body.count
         var initRange: [Int: ArrayIntRange] = [:]
+        var provenExactIntLiveIn: Set<Int> = []
         for r in liveInNumRegs {
             if !writtenRegs.contains(r), let pr = preRanges[r] {
                 initRange[r] = pr
+                provenExactIntLiveIn.insert(r)
+            } else if writtenRegs.contains(r) {
+                // Modified live-in integers are guarded to `int44` (`[-2^43, 2^43-1]`) in the
+                // preheader (falling back cleanly to the general loop if outside `int44`),
+                // allowing carries and counters to stay provably within `safe53`.
+                initRange[r] = .int44
             } else {
                 initRange[r] = .safe53Guard
             }
@@ -1466,7 +1516,7 @@ enum ArrayLoopOpt {
             }
         }
         guard !changed else {
-            return ([], [:], [])
+            return ([], [:], [], [])
         }
 
         // 2b. Compute proven overflow-free instructions from converged `rangeBefore`.
@@ -1721,7 +1771,207 @@ enum ArrayLoopOpt {
                 mulNegZero[ins.pc] = rangeGuard
             }
         }
-        return (noOverflow, mulNegZero, noSmiSetElem)
+        return (noOverflow, mulNegZero, noSmiSetElem, provenExactIntLiveIn)
+    }
+
+    /// Detects single-block counted loops (`while (--n >= 0)`, `while (--n > 0)`, `while (i < lim)`,
+    /// `while (i < arr.length)`) and proves preheader bounds checks for monotonic `INC_REG` induction
+    /// variables (including `MOVE` aliases taken before/after `INC_REG`, as in `a[i++]` / `w[j++] = v`).
+    private static func analyzeLinearIVBce(
+        body: [DecodedInst],
+        consts: [Double],
+        internalLabelPcs: Set<Int>,
+        skippedPcs: Set<Int>,
+        skipRequireObjPcs: Set<Int>,
+        fusedToPropKeyAtPc: [Int: (dstReg: Int, srcReg: Int)],
+        hoistedScalarAtPc: [Int: (dstReg: Int, hoistIdx: Int)],
+        hoistedArrayAtPc: [Int: (dstReg: Int, slotIdx: Int)],
+        arraySlotAtPc: [Int: Int],
+        liveInNumRegs: Set<Int>,
+        writtenRegs: Set<Int>
+    ) -> ArrayLoopBcePlan? {
+        let nBody = body.count
+        guard nBody >= 5 else { return nil }
+        let loopTopPc = body[0].pc
+        guard internalLabelPcs.count == 1 && internalLabelPcs.contains(loopTopPc) else { return nil }
+        let lastInst = body[nBody - 1]
+        guard lastInst.op == UInt32(CH_OP_JMP.rawValue),
+              lastInst.pc + lastInst.len + lastInst.sbx == loopTopPc else { return nil }
+
+        func isZeroConst(_ ins: DecodedInst) -> Bool {
+            if ins.op == UInt32(CH_OP_LOAD_INT.rawValue) { return ins.sbx == 0 }
+            if ins.op == UInt32(CH_OP_LOAD_CONST.rawValue) && ins.bx < consts.count {
+                return consts[ins.bx] == 0.0 && consts[ins.bx].bitPattern != 0x8000_0000_0000_0000
+            }
+            return false
+        }
+
+        // Match loop header exit pattern.
+        var trips: ArrayLoopBceTrips? = nil
+        var headerEndIdx = -1
+        var headerDefRegs: Set<Int> = []
+        var countdownCntReg: Int? = nil
+        var countupIvReg: Int? = nil
+
+        // Pattern 1: DEC_REG cnt; LOAD_INT/CONST zero, 0; GE/GT cmp, cnt, zero; JMP_FALSE cmp -> exit
+        if body[0].op == UInt32(CH_OP_DEC_REG.rawValue),
+           isZeroConst(body[1]),
+           (body[2].op == UInt32(CH_OP_GE.rawValue) || body[2].op == UInt32(CH_OP_GT.rawValue)),
+           body[2].b == body[0].a, body[2].c == body[1].a,
+           body[3].op == UInt32(CH_OP_JMP_FALSE.rawValue), body[3].a == body[2].a,
+           liveInNumRegs.contains(body[0].a) {
+            let exitTarget = body[3].pc + body[3].len + body[3].sbx
+            if exitTarget < loopTopPc || exitTarget >= lastInst.pc + lastInst.len {
+                let cntReg = body[0].a
+                if body[1].a != cntReg && body[2].a != cntReg {
+                    trips = body[2].op == UInt32(CH_OP_GE.rawValue)
+                        ? .countdownGE(cntReg: cntReg)
+                        : .countdownGT(cntReg: cntReg)
+                    headerEndIdx = 3
+                    countdownCntReg = cntReg
+                    headerDefRegs = [cntReg, body[1].a, body[2].a]
+                }
+            }
+        }
+        // Pattern 2a: LT cmp, iv, lim; JMP_FALSE cmp -> exit (invariant lim)
+        if trips == nil,
+           body[0].op == UInt32(CH_OP_LT.rawValue),
+           body[1].op == UInt32(CH_OP_JMP_FALSE.rawValue), body[1].a == body[0].a,
+           liveInNumRegs.contains(body[0].b),
+           liveInNumRegs.contains(body[0].c), !writtenRegs.contains(body[0].c),
+           body[0].b != body[0].c {
+            let exitTarget = body[1].pc + body[1].len + body[1].sbx
+            if exitTarget < loopTopPc || exitTarget >= lastInst.pc + lastInst.len {
+                trips = .countupReg(ivReg: body[0].b, limReg: body[0].c)
+                headerEndIdx = 1
+                countupIvReg = body[0].b
+                headerDefRegs = [body[0].a]
+            }
+        }
+        // Pattern 2b: GET_LENGTH lim, arr; LT cmp, iv, lim; JMP_FALSE cmp -> exit
+        if trips == nil,
+           body[0].op == UInt32(CH_OP_GET_LENGTH.rawValue),
+           let limSlot = arraySlotAtPc[body[0].pc],
+           body[1].op == UInt32(CH_OP_LT.rawValue), body[1].c == body[0].a,
+           body[2].op == UInt32(CH_OP_JMP_FALSE.rawValue), body[2].a == body[1].a,
+           liveInNumRegs.contains(body[1].b), body[1].b != body[0].a {
+            let exitTarget = body[2].pc + body[2].len + body[2].sbx
+            if exitTarget < loopTopPc || exitTarget >= lastInst.pc + lastInst.len {
+                trips = .countupLen(ivReg: body[1].b, limSlot: limSlot)
+                headerEndIdx = 2
+                countupIvReg = body[1].b
+                headerDefRegs = [body[0].a, body[1].a]
+            }
+        }
+        guard let bceTrips = trips, headerEndIdx >= 1, headerEndIdx + 1 < nBody - 1 else {
+            return nil
+        }
+
+        // Verify the rest of the loop body is a single straight-line basic block and count writes per register.
+        var incIdxForReg: [Int: Int] = [:]
+        var writeCount: [Int: Int] = [:]
+        func noteWrite(_ r: Int, idx: Int, isInc: Bool) {
+            writeCount[r, default: 0] += 1
+            if isInc { incIdxForReg[r] = idx }
+        }
+        for idx in (headerEndIdx + 1)..<(nBody - 1) {
+            let ins = body[idx]
+            if skippedPcs.contains(ins.pc) || skipRequireObjPcs.contains(ins.pc) { continue }
+            if isJumpOp(ins.op) { return nil }
+            if let tpk = fusedToPropKeyAtPc[ins.pc] {
+                noteWrite(tpk.dstReg, idx: idx, isInc: false)
+                continue
+            }
+            if let hs = hoistedScalarAtPc[ins.pc] {
+                noteWrite(hs.dstReg, idx: idx, isInc: false)
+                continue
+            }
+            if let ha = hoistedArrayAtPc[ins.pc] {
+                noteWrite(ha.dstReg, idx: idx, isInc: false)
+                continue
+            }
+            switch ins.op {
+            case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_SET_ELEM.rawValue):
+                break
+            case UInt32(CH_OP_INC_REG.rawValue):
+                noteWrite(ins.a, idx: idx, isInc: true)
+            default:
+                noteWrite(ins.a, idx: idx, isInc: false)
+            }
+        }
+
+        if let cnt = countdownCntReg, (writeCount[cnt] ?? 0) != 0 {
+            return nil
+        }
+        if let civ = countupIvReg {
+            guard writeCount[civ] == 1, incIdxForReg[civ] != nil, !headerDefRegs.contains(civ) else {
+                return nil
+            }
+        }
+
+        // Any live-in num reg written ONLY once in the body by `INC_REG` (and not written in the header)
+        // is a monotonic step-+1 induction variable (`iv_k = iv0 + k`).
+        var stepOneIVs: Set<Int> = []
+        for r in liveInNumRegs {
+            if !headerDefRegs.contains(r), writeCount[r] == 1, incIdxForReg[r] != nil {
+                stepOneIVs.insert(r)
+            }
+        }
+        guard !stepOneIVs.isEmpty else { return nil }
+
+        // Forward single-block alias tracking: maps reg -> (ivReg, offset in {0, 1}).
+        var ivAlias: [Int: (ivReg: Int, offset: Int64)] = [:]
+        for r in stepOneIVs { ivAlias[r] = (ivReg: r, offset: 0) }
+
+        var checks: [ArrayLoopBceCheck] = []
+        var checkSet: Set<ArrayLoopBceCheck> = []
+        var elidedPcs: Set<Int> = []
+
+        for idx in (headerEndIdx + 1)..<(nBody - 1) {
+            let ins = body[idx]
+            if skippedPcs.contains(ins.pc) || skipRequireObjPcs.contains(ins.pc) { continue }
+            if let tpk = fusedToPropKeyAtPc[ins.pc] {
+                if let a = ivAlias[tpk.srcReg] { ivAlias[tpk.dstReg] = a } else { ivAlias.removeValue(forKey: tpk.dstReg) }
+                continue
+            }
+            if let hs = hoistedScalarAtPc[ins.pc] {
+                ivAlias.removeValue(forKey: hs.dstReg)
+                continue
+            }
+            if let ha = hoistedArrayAtPc[ins.pc] {
+                ivAlias.removeValue(forKey: ha.dstReg)
+                continue
+            }
+            switch ins.op {
+            case UInt32(CH_OP_NOP.rawValue):
+                break
+            case UInt32(CH_OP_MOVE.rawValue):
+                if let a = ivAlias[ins.b] { ivAlias[ins.a] = a } else { ivAlias.removeValue(forKey: ins.a) }
+            case UInt32(CH_OP_INC_REG.rawValue):
+                if stepOneIVs.contains(ins.a) {
+                    ivAlias[ins.a] = (ivReg: ins.a, offset: 1)
+                } else {
+                    ivAlias.removeValue(forKey: ins.a)
+                }
+            case UInt32(CH_OP_GET_ELEM.rawValue):
+                if let sIdx = arraySlotAtPc[ins.pc], let a = ivAlias[ins.c] {
+                    let chk = ArrayLoopBceCheck(slotIdx: sIdx, ivReg: a.ivReg, offset: a.offset)
+                    if checkSet.insert(chk).inserted { checks.append(chk) }
+                    elidedPcs.insert(ins.pc)
+                }
+                ivAlias.removeValue(forKey: ins.a)
+            case UInt32(CH_OP_SET_ELEM.rawValue):
+                if let sIdx = arraySlotAtPc[ins.pc], let a = ivAlias[ins.b] {
+                    let chk = ArrayLoopBceCheck(slotIdx: sIdx, ivReg: a.ivReg, offset: a.offset)
+                    if checkSet.insert(chk).inserted { checks.append(chk) }
+                    elidedPcs.insert(ins.pc)
+                }
+            default:
+                ivAlias.removeValue(forKey: ins.a)
+            }
+        }
+        guard !elidedPcs.isEmpty else { return nil }
+        return ArrayLoopBcePlan(trips: bceTrips, checks: checks, elidedPcs: elidedPcs)
     }
 
     private static func isExactInt32Const(_ d: Double) -> Bool {
@@ -2499,16 +2749,50 @@ enum ArrayLoopOpt {
         let emitInt64Guards: (String) -> String = { ind in
             var g = ""
             for r in spec.liveInNumRegs {
-                g += "\(ind)double _id0_\(r) = ch_u64_to_f64(r\(r));\n"
-                g += "\(ind)if (__builtin_expect(!(_id0_\(r) >= -4503599627370495.0 && _id0_\(r) <= 4503599627370494.0 && r\(r) != UINT64_C(0x8000000000000000)), 0)) goto \(genLabel);\n"
-                g += "\(ind)int64_t _iv0_\(r) = (int64_t)_id0_\(r);\n"
-                g += "\(ind)if (__builtin_expect((double)_iv0_\(r) != _id0_\(r), 0)) goto \(genLabel);\n"
+                if spec.provenExactIntLiveIn.contains(r) {
+                    g += "\(ind)int64_t _iv0_\(r) = (int64_t)ch_u64_to_f64(r\(r));\n"
+                } else if spec.writtenRegs.contains(r) {
+                    g += "\(ind)double _id0_\(r) = ch_u64_to_f64(r\(r));\n"
+                    g += "\(ind)if (__builtin_expect(!(_id0_\(r) >= -8796093022208.0 && _id0_\(r) <= 8796093022207.0 && r\(r) != UINT64_C(0x8000000000000000)), 0)) goto \(genLabel);\n"
+                    g += "\(ind)int64_t _iv0_\(r) = (int64_t)_id0_\(r);\n"
+                    g += "\(ind)if (__builtin_expect((double)_iv0_\(r) != _id0_\(r), 0)) goto \(genLabel);\n"
+                } else {
+                    g += "\(ind)double _id0_\(r) = ch_u64_to_f64(r\(r));\n"
+                    g += "\(ind)if (__builtin_expect(!(_id0_\(r) >= -4503599627370495.0 && _id0_\(r) <= 4503599627370494.0 && r\(r) != UINT64_C(0x8000000000000000)), 0)) goto \(genLabel);\n"
+                    g += "\(ind)int64_t _iv0_\(r) = (int64_t)_id0_\(r);\n"
+                    g += "\(ind)if (__builtin_expect((double)_iv0_\(r) != _id0_\(r), 0)) goto \(genLabel);\n"
+                }
             }
             for hIdx in 0..<spec.hoistedScalars.count {
                 g += "\(ind)if (__builtin_expect(!(_hsD_\(hIdx) >= -4503599627370495.0 && _hsD_\(hIdx) <= 4503599627370494.0 && _hsRaw_\(hIdx) != UINT64_C(0x8000000000000000)), 0)) goto \(genLabel);\n"
                 g += "\(ind)int64_t _hsI_\(hIdx) = (int64_t)_hsD_\(hIdx);\n"
                 g += "\(ind)if (__builtin_expect((double)_hsI_\(hIdx) != _hsD_\(hIdx), 0)) goto \(genLabel);\n"
             }
+            return g
+        }
+
+        let emitInt64BceGuards: (String) -> String = { ind in
+            guard let bce = spec.bcePlan else { return "" }
+            var g = ""
+            switch bce.trips {
+            case .countdownGE(let cnt):
+                g += "\(ind)int64_t _bceTrips = _iv0_\(cnt) > 0LL ? _iv0_\(cnt) : 0LL;\n"
+            case .countdownGT(let cnt):
+                g += "\(ind)int64_t _bceTrips = _iv0_\(cnt) > 1LL ? (_iv0_\(cnt) - 1LL) : 0LL;\n"
+            case .countupReg(let iv, let lim):
+                g += "\(ind)int64_t _bceTrips = _iv0_\(lim) > _iv0_\(iv) ? (_iv0_\(lim) - _iv0_\(iv)) : 0LL;\n"
+            case .countupLen(let iv, let limSlot):
+                g += "\(ind)int64_t _bceTrips = _arrLenI_\(limSlot) > _iv0_\(iv) ? (_arrLenI_\(limSlot) - _iv0_\(iv)) : 0LL;\n"
+            }
+            g += "\(ind)if (__builtin_expect(_bceTrips > 0LL, 1)) {\n"
+            for chk in bce.checks {
+                if chk.offset == 0 {
+                    g += "\(ind)    if (__builtin_expect(_iv0_\(chk.ivReg) < 0LL || (uint64_t)_iv0_\(chk.ivReg) + (uint64_t)_bceTrips > (uint64_t)_len_\(chk.slotIdx), 0)) goto \(genLabel);\n"
+                } else {
+                    g += "\(ind)    if (__builtin_expect(_iv0_\(chk.ivReg) < -1LL || (uint64_t)(_iv0_\(chk.ivReg) + 1LL) + (uint64_t)_bceTrips > (uint64_t)_len_\(chk.slotIdx), 0)) goto \(genLabel);\n"
+                }
+            }
+            g += "\(ind)}\n"
             return g
         }
 
@@ -2539,6 +2823,7 @@ enum ArrayLoopOpt {
                     out += "            int64_t _arrLenI_\(sIdx) = (int64_t)_ac_\(sIdx).header.extra;\n"
                 }
             }
+            out += emitInt64BceGuards("            ")
             emitVersionBody(spec, consts: consts, mode: .packedDoubleInt64, genLabel: genLabel, into: &out)
         } else {
             if let hp = spec.hybridPlan {
@@ -2569,6 +2854,7 @@ enum ArrayLoopOpt {
                     out += "            int64_t _arrLenI_\(sIdx) = (int64_t)_ac_\(sIdx).header.extra;\n"
                 }
             }
+            out += emitInt64BceGuards("            ")
             emitVersionBody(spec, consts: consts, mode: .packedSVInt64, genLabel: genLabel, into: &out)
         } else {
             if let hp = spec.hybridPlan {
@@ -2608,6 +2894,7 @@ enum ArrayLoopOpt {
                     out += "            int64_t _arrLenI_\(sIdx) = (int64_t)_ac_\(sIdx).header.extra;\n"
                 }
             }
+            out += emitInt64BceGuards("            ")
             emitVersionBody(spec, consts: consts, mode: .mixedInt64, genLabel: genLabel, into: &out)
         }
         out += "        }\n"
@@ -2887,6 +3174,8 @@ enum ArrayLoopOpt {
                     break
                 }
                 let bl = bailLbl(ins.pc)
+                let bceElided = mode.isInt64 && (spec.bcePlan?.elidedPcs.contains(ins.pc) ?? false)
+                let bcePrefix = bceElided ? "" : "if (__builtin_expect((uint64_t)_i\(ins.c) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); "
                 bailoutSites.append((idx: idx, pc: ins.pc))
                 switch mode {
                 case .packedDouble:
@@ -2896,7 +3185,7 @@ enum ArrayLoopOpt {
                         out += "\(ind){ uint32_t _idx; if (__builtin_expect(!ch_aot_array_index(_d\(ins.c), &_idx) || _idx >= _len_\(sIdx), 0)) goto \(bl); double _v; memcpy(&_v, _p_\(sIdx) + (size_t)_idx * 8u, 8u); _d\(ins.a) = _v; }\n"
                     }
                 case .packedDoubleInt64:
-                    out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.c) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); double _v; memcpy(&_v, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 8u, 8u); uint64_t _vb; memcpy(&_vb, &_v, 8u); if (__builtin_expect(!(_v >= -4503599627370496.0 && _v <= 4503599627370495.0 && _vb != UINT64_C(0x8000000000000000)), 0)) goto \(bl); int64_t _vi = (int64_t)_v; if (__builtin_expect((double)_vi != _v, 0)) goto \(bl); _i\(ins.a) = _vi; }\n"
+                    out += "\(ind){ \(bcePrefix)double _v; memcpy(&_v, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 8u, 8u); uint64_t _vb; memcpy(&_vb, &_v, 8u); if (__builtin_expect(!(_v >= -4503599627370496.0 && _v <= 4503599627370495.0 && _vb != UINT64_C(0x8000000000000000)), 0)) goto \(bl); int64_t _vi = (int64_t)_v; if (__builtin_expect((double)_vi != _v, 0)) goto \(bl); _i\(ins.a) = _vi; }\n"
                 case .packedSVDouble:
                     if isIntAt(ins.c, idx) {
                         out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.c) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); uint32_t _sv; memcpy(&_sv, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 4u, 4u); if (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_SMI, 1)) { _d\(ins.a) = (double)((int32_t)_sv >> 3); } else if ((_sv & CH_STAG_MASK) == CH_STAG_BOXED_DOUBLE) { double _v; memcpy(&_v, cage + (_sv & ~CH_STAG_MASK) + offsetof(ChBoxedDoubleCell, value), 8u); _d\(ins.a) = _v; } else goto \(bl); }\n"
@@ -2904,9 +3193,9 @@ enum ArrayLoopOpt {
                         out += "\(ind){ uint32_t _idx; if (__builtin_expect(!ch_aot_array_index(_d\(ins.c), &_idx) || _idx >= _len_\(sIdx), 0)) goto \(bl); uint32_t _sv; memcpy(&_sv, _p_\(sIdx) + (size_t)_idx * 4u, 4u); if (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_SMI, 1)) { _d\(ins.a) = (double)((int32_t)_sv >> 3); } else if ((_sv & CH_STAG_MASK) == CH_STAG_BOXED_DOUBLE) { double _v; memcpy(&_v, cage + (_sv & ~CH_STAG_MASK) + offsetof(ChBoxedDoubleCell, value), 8u); _d\(ins.a) = _v; } else goto \(bl); }\n"
                     }
                 case .packedSVInt64:
-                    out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.c) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); uint32_t _sv; memcpy(&_sv, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 4u, 4u); if (__builtin_expect((_sv & CH_STAG_MASK) != CH_STAG_SMI, 0)) goto \(bl); _i\(ins.a) = (int64_t)((int32_t)_sv >> 3); }\n"
+                    out += "\(ind){ \(bcePrefix)uint32_t _sv; memcpy(&_sv, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 4u, 4u); if (__builtin_expect((_sv & CH_STAG_MASK) != CH_STAG_SMI, 0)) goto \(bl); _i\(ins.a) = (int64_t)((int32_t)_sv >> 3); }\n"
                 case .mixedInt64:
-                    out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.c) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); if (_isD_\(sIdx)) { double _v; memcpy(&_v, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 8u, 8u); uint64_t _vb; memcpy(&_vb, &_v, 8u); if (__builtin_expect(!(_v >= -4503599627370496.0 && _v <= 4503599627370495.0 && _vb != UINT64_C(0x8000000000000000)), 0)) goto \(bl); int64_t _vi = (int64_t)_v; if (__builtin_expect((double)_vi != _v, 0)) goto \(bl); _i\(ins.a) = _vi; } else { uint32_t _sv; memcpy(&_sv, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 4u, 4u); if (__builtin_expect((_sv & CH_STAG_MASK) != CH_STAG_SMI, 0)) goto \(bl); _i\(ins.a) = (int64_t)((int32_t)_sv >> 3); } }\n"
+                    out += "\(ind){ \(bcePrefix)if (_isD_\(sIdx)) { double _v; memcpy(&_v, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 8u, 8u); uint64_t _vb; memcpy(&_vb, &_v, 8u); if (__builtin_expect(!(_v >= -4503599627370496.0 && _v <= 4503599627370495.0 && _vb != UINT64_C(0x8000000000000000)), 0)) goto \(bl); int64_t _vi = (int64_t)_v; if (__builtin_expect((double)_vi != _v, 0)) goto \(bl); _i\(ins.a) = _vi; } else { uint32_t _sv; memcpy(&_sv, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 4u, 4u); if (__builtin_expect((_sv & CH_STAG_MASK) != CH_STAG_SMI, 0)) goto \(bl); _i\(ins.a) = (int64_t)((int32_t)_sv >> 3); } }\n"
                 }
                 if isIntAt(ins.c, idx) {
                     let cseVar = "_cse_\(idx)"
@@ -2923,8 +3212,10 @@ enum ArrayLoopOpt {
                 let sIdx = spec.arraySlotAtPc[ins.pc]!
                 let idxVid = getValId(ins.b)
                 let provenLoaded = isIntAt(ins.b, idx) && (loadedElems[ElemKey(slot: sIdx, idxValId: idxVid)] != nil)
+                let bceElided = mode.isInt64 && (spec.bcePlan?.elidedPcs.contains(ins.pc) ?? false)
                 loadedElems.removeAll(keepingCapacity: true)
                 let bl = bailLbl(ins.pc)
+                let bcePrefix = bceElided ? "" : "if (__builtin_expect((uint64_t)_i\(ins.b) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); "
                 switch mode {
                 case .packedDouble:
                     let wExpr = asDbl(ins.c, idx)
@@ -2938,7 +3229,7 @@ enum ArrayLoopOpt {
                         out += "\(ind){ uint32_t _idx; if (__builtin_expect(!ch_aot_array_index(_d\(ins.b), &_idx) || _idx >= _len_\(sIdx), 0)) goto \(bl); double _wv = \(wExpr); memcpy(_p_\(sIdx) + (size_t)_idx * 8u, &_wv, 8u); }\n"
                     }
                 case .packedDoubleInt64:
-                    if provenLoaded {
+                    if provenLoaded || bceElided {
                         out += "\(ind){ double _wv = (double)_i\(ins.c); memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 8u, &_wv, 8u); }\n"
                     } else {
                         bailoutSites.append((idx: idx, pc: ins.pc))
@@ -2960,14 +3251,14 @@ enum ArrayLoopOpt {
                             out += "\(ind){ uint32_t _nsv = ((uint32_t)(int32_t)_i\(ins.c) << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); }\n"
                         } else {
                             bailoutSites.append((idx: idx, pc: ins.pc))
-                            out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.b) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, 4u); if (__builtin_expect(_cur == CH_SV_EMPTY, 0)) goto \(bl); uint32_t _nsv = ((uint32_t)(int32_t)_i\(ins.c) << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); }\n"
+                            out += "\(ind){ \(bcePrefix)uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, 4u); if (__builtin_expect(_cur == CH_SV_EMPTY, 0)) goto \(bl); uint32_t _nsv = ((uint32_t)(int32_t)_i\(ins.c) << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); }\n"
                         }
                     } else {
                         bailoutSites.append((idx: idx, pc: ins.pc))
                         if provenLoaded {
                             out += "\(ind){ if (__builtin_expect((uint64_t)(_i\(ins.c) + INT64_C(268435456)) >= UINT64_C(536870912), 0)) goto \(bl); uint32_t _nsv = ((uint32_t)(int32_t)_i\(ins.c) << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); }\n"
                         } else {
-                            out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.b) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, 4u); if (__builtin_expect(_cur == CH_SV_EMPTY || (uint64_t)(_i\(ins.c) + INT64_C(268435456)) >= UINT64_C(536870912), 0)) goto \(bl); uint32_t _nsv = ((uint32_t)(int32_t)_i\(ins.c) << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); }\n"
+                            out += "\(ind){ \(bcePrefix)uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, 4u); if (__builtin_expect(_cur == CH_SV_EMPTY || (uint64_t)(_i\(ins.c) + INT64_C(268435456)) >= UINT64_C(536870912), 0)) goto \(bl); uint32_t _nsv = ((uint32_t)(int32_t)_i\(ins.c) << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); }\n"
                         }
                     }
                 case .mixedInt64:
@@ -2976,14 +3267,14 @@ enum ArrayLoopOpt {
                             out += "\(ind){ if (_isD_\(sIdx)) { double _wv = (double)_i\(ins.c); memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 8u, &_wv, 8u); } else { uint32_t _nsv = ((uint32_t)(int32_t)_i\(ins.c) << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); } }\n"
                         } else {
                             bailoutSites.append((idx: idx, pc: ins.pc))
-                            out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.b) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); if (_isD_\(sIdx)) { double _wv = (double)_i\(ins.c); memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 8u, &_wv, 8u); } else { uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, 4u); if (__builtin_expect(_cur == CH_SV_EMPTY, 0)) goto \(bl); uint32_t _nsv = ((uint32_t)(int32_t)_i\(ins.c) << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); } }\n"
+                            out += "\(ind){ \(bcePrefix)if (_isD_\(sIdx)) { double _wv = (double)_i\(ins.c); memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 8u, &_wv, 8u); } else { uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, 4u); if (__builtin_expect(_cur == CH_SV_EMPTY, 0)) goto \(bl); uint32_t _nsv = ((uint32_t)(int32_t)_i\(ins.c) << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); } }\n"
                         }
                     } else {
                         bailoutSites.append((idx: idx, pc: ins.pc))
                         if provenLoaded {
                             out += "\(ind){ if (_isD_\(sIdx)) { double _wv = (double)_i\(ins.c); memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 8u, &_wv, 8u); } else { if (__builtin_expect((uint64_t)(_i\(ins.c) + INT64_C(268435456)) >= UINT64_C(536870912), 0)) goto \(bl); uint32_t _nsv = ((uint32_t)(int32_t)_i\(ins.c) << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); } }\n"
                         } else {
-                            out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.b) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); if (_isD_\(sIdx)) { double _wv = (double)_i\(ins.c); memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 8u, &_wv, 8u); } else { uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, 4u); if (__builtin_expect(_cur == CH_SV_EMPTY || (uint64_t)(_i\(ins.c) + INT64_C(268435456)) >= UINT64_C(536870912), 0)) goto \(bl); uint32_t _nsv = ((uint32_t)(int32_t)_i\(ins.c) << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); } }\n"
+                            out += "\(ind){ \(bcePrefix)if (_isD_\(sIdx)) { double _wv = (double)_i\(ins.c); memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 8u, &_wv, 8u); } else { uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, 4u); if (__builtin_expect(_cur == CH_SV_EMPTY || (uint64_t)(_i\(ins.c) + INT64_C(268435456)) >= UINT64_C(536870912), 0)) goto \(bl); uint32_t _nsv = ((uint32_t)(int32_t)_i\(ins.c) << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); } }\n"
                         }
                     }
                 }

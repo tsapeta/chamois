@@ -2434,6 +2434,14 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_builtin(CH_TC_PA
         }
         CH_TC_TAIL(ch_tc_call_method_slow);
     }
+    if (__builtin_expect(bKind == CH_NATIVE_FAST_STR_REPLACE, 0)) {
+        if (__builtin_expect(ch_interp_str_replace_tail(vm, fp, fm, ip + 1, dst, thisVal, &regs[reg + 1u], argc, &out), 1)) {
+            ip++;
+            regs[dst] = out;
+            CH_TC_DISPATCH();
+        }
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
     if (__builtin_expect(ch_interp_call_builtin(vm, bKind, thisVal, &regs[reg + 1u], argc, &out), 1)) {
         ip++;
         regs[dst] = out;
@@ -2916,6 +2924,13 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_this_builtin(CH_TC_PARA
     }
     if (__builtin_expect(bKind == CH_NATIVE_FAST_REGEXP_EXEC, 0)) {
         if (__builtin_expect(ch_interp_regexp_exec_tail(vm, fp, fm, ip, dst, thisVal, &regs[(uint8_t)(reg + 2u)], argc, &out), 1)) {
+            regs[dst] = out;
+            CH_TC_DISPATCH();
+        }
+        CH_TC_TAIL(ch_tc_call_this_slow);
+    }
+    if (__builtin_expect(bKind == CH_NATIVE_FAST_STR_REPLACE, 0)) {
+        if (__builtin_expect(ch_interp_str_replace_tail(vm, fp, fm, ip, dst, thisVal, &regs[(uint8_t)(reg + 2u)], argc, &out), 1)) {
             regs[dst] = out;
             CH_TC_DISPATCH();
         }

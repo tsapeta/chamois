@@ -4008,10 +4008,11 @@ static __attribute__((noinline)) int ch_interp_array_push_multi(
     return 0;
 }
 
-static inline const ChRegExpFastEntry *ch_regexp_fast_lookup(
+static inline const ChRegExpFastEntry *ch_regexp_fast_lookup_idx(
     const ChVmState *vm,
     uint32_t patOff,
-    uint32_t flgOff
+    uint32_t flgOff,
+    uint32_t *outIdx
 ) {
     if (vm->regExpFastCache == NULL || vm->regExpCacheEpoch != vm->majorGCs) return NULL;
     ChCellHeader patHdr;
@@ -4024,10 +4025,51 @@ static inline const ChRegExpFastEntry *ch_regexp_fast_lookup(
     }
     const uint32_t base = (((patOff * 2654435761u) ^ (flgOff * 2246822519u)) >> 20) & (CH_REGEXP_FAST_CACHE_MASK & ~1u);
     const ChRegExpFastEntry *e0 = &vm->regExpFastCache[base];
-    if (e0->patOff == patOff && e0->flgOff == flgOff && e0->nativeRegex != NULL) return e0;
+    if (e0->patOff == patOff && e0->flgOff == flgOff && e0->nativeRegex != NULL) {
+        if (outIdx) *outIdx = base;
+        return e0;
+    }
     const ChRegExpFastEntry *e1 = &vm->regExpFastCache[base | 1u];
-    if (e1->patOff == patOff && e1->flgOff == flgOff && e1->nativeRegex != NULL) return e1;
+    if (e1->patOff == patOff && e1->flgOff == flgOff && e1->nativeRegex != NULL) {
+        if (outIdx) *outIdx = base | 1u;
+        return e1;
+    }
     return NULL;
+}
+
+static inline const ChRegExpFastEntry *ch_regexp_fast_lookup(
+    const ChVmState *vm,
+    uint32_t patOff,
+    uint32_t flgOff
+) {
+    return ch_regexp_fast_lookup_idx(vm, patOff, flgOff, NULL);
+}
+
+static inline const ChRegExpFastEntry *ch_regexp_fast_lookup_rx(
+    ChVmState *vm,
+    uint32_t rxOff,
+    const uint32_t rxSlots[4],
+    uint32_t patOff,
+    uint32_t flgOff
+) {
+    if (vm->regExpFastCache == NULL || vm->regExpCacheEpoch != vm->majorGCs) return NULL;
+    const uint32_t hint = rxSlots[3];
+    if (__builtin_expect((hint & CH_STAG_MASK) == CH_STAG_SMI, 1)) {
+        const uint32_t idx = hint >> 3;
+        if (__builtin_expect(idx < CH_REGEXP_FAST_CACHE_SIZE, 1)) {
+            const ChRegExpFastEntry *e = &vm->regExpFastCache[idx];
+            if (__builtin_expect(e->patOff == patOff && e->flgOff == flgOff && e->nativeRegex != NULL, 1)) {
+                return e;
+            }
+        }
+    }
+    uint32_t hitIdx = 0u;
+    const ChRegExpFastEntry *e = ch_regexp_fast_lookup_idx(vm, patOff, flgOff, &hitIdx);
+    if (e != NULL) {
+        const uint32_t newHint = (hitIdx << 3) | CH_STAG_SMI;
+        memcpy(vm->cageBase + rxOff + sizeof(ChObjectCell) + 12u, &newHint, 4);
+    }
+    return e;
 }
 
 /* Interpreter-only String.prototype.trim() on an ASCII string: returns the receiver unchanged when
@@ -5778,7 +5820,7 @@ static __attribute__((noinline)) int ch_interp_apply_builtin_list(
     return ch_interp_call_builtin(vm, targetKind, thisArg, buf, n, out);
 }
 
-static __attribute__((noinline)) int ch_interp_regexp_test_exec_ex(
+static inline int ch_interp_regexp_test_exec_ex(
     ChVmState *vm, int isExec, int discardResult, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out
 ) {
     const uint8_t *cage = vm->cageBase;
@@ -5796,7 +5838,7 @@ static __attribute__((noinline)) int ch_interp_regexp_test_exec_ex(
     memcpy(&oc, cage + rxOff, sizeof(oc));
     if (oc.header.kind != CH_CELL_OBJECT || oc.header.extra != vm->regExpShapeId ||
         oc.proto != vm->regexpProto || (oc.header.flags & CH_FLAG_FROZEN) != 0 ||
-        oc.header.aux < 3u) {
+        oc.header.aux < 4u) {
         return 0;
     }
     /* Verify RegExp.prototype shape and unmodified `exec` method slot */
@@ -5823,18 +5865,17 @@ static __attribute__((noinline)) int ch_interp_regexp_test_exec_ex(
         eh.extra != vm->defaultRegExpExecNativeId) {
         return 0;
     }
-    /* Read pristine RegExp slots: [0]=source, [1]=flags, [2]=lastIndex */
-    uint32_t rxSlots[3];
+    /* Read pristine RegExp slots: [0]=source, [1]=flags, [2]=lastIndex, [3]=cache hint */
+    uint32_t rxSlots[4];
     memcpy(rxSlots, cage + rxOff + sizeof(ChObjectCell), sizeof(rxSlots));
     if ((rxSlots[0] & CH_STAG_MASK) != CH_STAG_STRING) return 0;
     const uint32_t patOff = rxSlots[0] & ~7u;
     const uint32_t flgOff = ((rxSlots[1] & CH_STAG_MASK) == CH_STAG_STRING) ? (rxSlots[1] & ~7u) : 0u;
-    if (patOff < vm->nurseryEnd || (flgOff != 0 && flgOff < vm->nurseryEnd)) return 0;
     /* ToLength(lastIndex) is always observable in RegExpBuiltinExec; require SMI */
     if ((rxSlots[2] & CH_STAG_MASK) != CH_STAG_SMI) return 0;
     int32_t liVal = (int32_t)rxSlots[2] >> 3;
     if (liVal < 0) liVal = 0;
-    const ChRegExpFastEntry *reEntry = ch_regexp_fast_lookup(vm, patOff, flgOff);
+    const ChRegExpFastEntry *reEntry = ch_regexp_fast_lookup_rx(vm, rxOff, rxSlots, patOff, flgOff);
     if (reEntry == NULL) return 0;
     const uint32_t flagsRaw = reEntry->flagsRaw;
     if (isExec && (flagsRaw & CH_RE_FLAG_HAS_INDICES) != 0) return 0;
@@ -6044,7 +6085,7 @@ static int ch_interp_regexp_test_exec(
     return ch_interp_regexp_test_exec_ex(vm, isExec, 0, thisVal, args, argc, out);
 }
 
-static __attribute__((noinline)) int ch_interp_str_replace_regexp_ex(
+static inline int ch_interp_str_replace_regexp_ex(
     ChVmState *vm, int discardResult, uint64_t thisVal, uint64_t rxArg, uint64_t repArg, uint64_t *out
 ) {
     const uint8_t *cage = vm->cageBase;
@@ -6063,7 +6104,7 @@ static __attribute__((noinline)) int ch_interp_str_replace_regexp_ex(
     memcpy(&oc, cage + rxOff, sizeof(oc));
     if (oc.header.kind != CH_CELL_OBJECT || oc.header.extra != vm->regExpShapeId ||
         oc.proto != vm->regexpProto || (oc.header.flags & CH_FLAG_FROZEN) != 0 ||
-        oc.header.aux < 3u) {
+        oc.header.aux < 4u) {
         return 0;
     }
     ChObjectCell rpObj;
@@ -6094,13 +6135,12 @@ static __attribute__((noinline)) int ch_interp_str_replace_regexp_ex(
             return 0;
         }
     }
-    uint32_t rxSlots[3];
+    uint32_t rxSlots[4];
     memcpy(rxSlots, cage + rxOff + sizeof(ChObjectCell), sizeof(rxSlots));
     if ((rxSlots[0] & CH_STAG_MASK) != CH_STAG_STRING) return 0;
     const uint32_t patOff = rxSlots[0] & ~7u;
     const uint32_t flgOff = ((rxSlots[1] & CH_STAG_MASK) == CH_STAG_STRING) ? (rxSlots[1] & ~7u) : 0u;
-    if (patOff < vm->nurseryEnd || (flgOff != 0 && flgOff < vm->nurseryEnd)) return 0;
-    const ChRegExpFastEntry *reEntry = ch_regexp_fast_lookup(vm, patOff, flgOff);
+    const ChRegExpFastEntry *reEntry = ch_regexp_fast_lookup_rx(vm, rxOff, rxSlots, patOff, flgOff);
     if (reEntry == NULL) return 0;
     const ChRegex *nre = (const ChRegex *)reEntry->nativeRegex;
     const uint32_t flagsRaw = reEntry->flagsRaw;
@@ -6354,7 +6394,7 @@ static __attribute__((noinline)) int ch_interp_str_split_regexp(
     ChObjectCell oc;
     memcpy(&oc, cage + rxOff, sizeof(oc));
     if (oc.header.kind != CH_CELL_OBJECT || oc.header.extra != vm->regExpShapeId ||
-        oc.proto != vm->regexpProto || oc.header.aux < 3u) {
+        oc.proto != vm->regexpProto || oc.header.aux < 4u) {
         return 0;
     }
     ChObjectCell rpObj;
@@ -6429,13 +6469,12 @@ static __attribute__((noinline)) int ch_interp_str_split_regexp(
             return 0;
         }
     }
-    uint32_t rxSlots[3];
+    uint32_t rxSlots[4];
     memcpy(rxSlots, cage + rxOff + sizeof(ChObjectCell), sizeof(rxSlots));
     if ((rxSlots[0] & CH_STAG_MASK) != CH_STAG_STRING) return 0;
     const uint32_t patOff = rxSlots[0] & ~7u;
     const uint32_t flgOff = ((rxSlots[1] & CH_STAG_MASK) == CH_STAG_STRING) ? (rxSlots[1] & ~7u) : 0u;
-    if (patOff < vm->nurseryEnd || (flgOff != 0u && flgOff < vm->nurseryEnd)) return 0;
-    const ChRegExpFastEntry *reEntry = ch_regexp_fast_lookup(vm, patOff, flgOff);
+    const ChRegExpFastEntry *reEntry = ch_regexp_fast_lookup_rx(vm, rxOff, rxSlots, patOff, flgOff);
     if (reEntry == NULL || reEntry->nativeRegex == NULL || reEntry->numRanges != 1u) return 0;
     const ChRegex *nre = (const ChRegex *)reEntry->nativeRegex;
 
@@ -7913,60 +7952,59 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
         return 0;
     }
     case CH_NATIVE_FAST_REGEXP_LITERAL: {
-        /* Fast path for __ch_regexp(pattern, flags): runs either on trusted verified bytecode OR
-         * whenever (patOff, flgOff) is already validated in vm->regExpFastCache (proving valid
-         * syntax and flags from an earlier compilation). Bump-allocates a 4-slot nursery RegExp cell. */
-        if (vm->gcStress != 0 ||
+        /* Fast path for __ch_regexp(pattern, flags): hit cached entries directly with slot-3 hint,
+         * or allocate on trusted verified bytecode when flags are syntactically canonical. */
+        if (argc < 2u) return 0;
+        if (__builtin_expect(ch_aot_regexp_literal_fast(vm, args[0], args[1], out), 1)) {
+            return 1;
+        }
+        if (vm->gcStress != 0 || vm->trustVerifiedBytecode == 0 ||
             vm->regExpShapeId == 0 || vm->regexpProto == 0 ||
-            argc < 2u || !ch_is_string(args[0]) || !ch_is_string(args[1])) {
+            !ch_is_string(args[0]) || !ch_is_string(args[1])) {
             return 0;
         }
         const uint32_t patOff = ch_as_ptr(args[0]);
         const uint32_t flgOff = ch_as_ptr(args[1]);
         if (patOff == 0 || flgOff == 0) return 0;
-        if (vm->trustVerifiedBytecode == 0) {
-            if (ch_regexp_fast_lookup(vm, patOff, flgOff) == NULL) return 0;
-        } else {
-            ChCellHeader fh;
-            memcpy(&fh, cage + flgOff, sizeof(fh));
-            const uint32_t flgLen = fh.extra;
-            if (flgLen > 7u) return 0;
-            if (flgLen > 0) {
-                const uint8_t *fb = NULL;
-                if (fh.kind == CH_CELL_STRING_INLINE) {
-                    fb = cage + flgOff + sizeof(ChStringInlineCell);
-                } else if (fh.kind == CH_CELL_STRING_EXT) {
-                    ChStringExternalCell ext;
-                    memcpy(&ext, cage + flgOff, sizeof(ext));
-                    fb = ext.ptr;
-                } else {
-                    return 0;
+        ChCellHeader fh;
+        memcpy(&fh, cage + flgOff, sizeof(fh));
+        const uint32_t flgLen = fh.extra;
+        if (flgLen > 7u) return 0;
+        if (flgLen > 0) {
+            const uint8_t *fb = NULL;
+            if (fh.kind == CH_CELL_STRING_INLINE) {
+                fb = cage + flgOff + sizeof(ChStringInlineCell);
+            } else if (fh.kind == CH_CELL_STRING_EXT) {
+                ChStringExternalCell ext;
+                memcpy(&ext, cage + flgOff, sizeof(ext));
+                fb = ext.ptr;
+            } else {
+                return 0;
+            }
+            if (fb == NULL) return 0;
+            uint8_t prev = 0;
+            int hasU = 0;
+            for (uint32_t i = 0; i < flgLen; i++) {
+                const uint8_t c = fb[i];
+                if (c <= prev) return 0;
+                switch (c) {
+                    case 'd': case 'g': case 'i': case 'm': case 's': case 'y':
+                        break;
+                    case 'u':
+                        hasU = 1;
+                        break;
+                    case 'v':
+                        if (hasU) return 0;
+                        break;
+                    default:
+                        return 0;
                 }
-                if (fb == NULL) return 0;
-                uint8_t prev = 0;
-                int hasU = 0;
-                for (uint32_t i = 0; i < flgLen; i++) {
-                    const uint8_t c = fb[i];
-                    if (c <= prev) return 0;
-                    switch (c) {
-                        case 'd': case 'g': case 'i': case 'm': case 's': case 'y':
-                            break;
-                        case 'u':
-                            hasU = 1;
-                            break;
-                        case 'v':
-                            if (hasU) return 0;
-                            break;
-                        default:
-                            return 0;
-                    }
-                    prev = c;
-                }
+                prev = c;
             }
         }
         const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~7u);
         const uint32_t objOff = vm->nurseryPtr;
-        if (__builtin_expect(objOff + objSize > vm->nurseryEnd, 0)) return 0;
+        if (__builtin_expect(objOff + objSize > vm->nurseryEnd || objOff + objSize < objOff, 0)) return 0;
         vm->nurseryPtr = objOff + objSize;
         uint8_t *wCage = vm->cageBase;
         ChObjectCell oc = { { CH_CELL_OBJECT, 0, 4u, vm->regExpShapeId }, 0, vm->regexpProto };
@@ -8247,46 +8285,7 @@ static inline int ch_interp_instanceof_fast(const ChVmState *vm, const uint8_t *
  * prototype chain is the pristine Array.prototype and Object.prototype (no setter or read-only
  * element there). Returns 1 when stored. */
 static __attribute__((noinline)) int ch_interp_set_elem_append(ChVmState *vm, uint64_t obj, uint64_t key, uint64_t val) {
-    if (!ch_is_object(obj) || !ch_is_number(key)) return 0;
-    const uint32_t off = ch_as_ptr(obj);
-    if (off == 0) return 0;
-    uint8_t *cage = vm->cageBase;
-    ChArrayCell ac;
-    memcpy(&ac, cage + off, sizeof(ac));
-    if (ac.header.kind != CH_CELL_ARRAY) return 0;
-    const double kd = ch_u64_to_f64(key);
-    if (kd == (double)ac.header.extra) {
-        uint64_t newLen;
-        return ch_try_array_append_fast(vm, cage, obj, val, &newLen);
-    }
-    if (!(kd >= 0.0 && kd < (double)ac.header.extra)) return 0;
-    const uint32_t idx = (uint32_t)kd;
-    if ((double)idx != kd) return 0;
-    if (ac.header.aux != CH_ELEM_PACKED_SV || ac.storage == 0 || ac.proto != vm->arrayProto ||
-        (ac.header.flags & (CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) != 0 ||
-        vm->objectProto == 0) {
-        return 0;
-    }
-    ChObjectCell ap, op;
-    memcpy(&ap, cage + vm->arrayProto, sizeof(ap));
-    memcpy(&op, cage + vm->objectProto, sizeof(op));
-    if (ap.header.extra != vm->safeArrayProtoShape || ap.proto != vm->objectProto ||
-        op.header.extra != vm->safeObjectProtoShape || op.proto != 0) {
-        return 0;
-    }
-    uint32_t slen;
-    memcpy(&slen, cage + ac.storage + offsetof(ChSmallValueArrayCell, len), 4);
-    if (idx >= slen) return 0;
-    const size_t slotOff = (size_t)ac.storage + sizeof(ChSmallValueArrayCell) + (size_t)idx * 4u;
-    uint32_t cur;
-    memcpy(&cur, cage + slotOff, 4);
-    if (cur != CH_SV_EMPTY) return 0;
-    /* ch_try_pack_sv_fast only bumps the nursery (a heap double), with no GC, so the offsets stay. */
-    uint32_t sv;
-    if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
-    memcpy(cage + slotOff, &sv, 4);
-    ch_check_write_barrier(vm, ac.storage, sv);
-    return 1;
+    return ch_set_elem_append_fast(vm, obj, key, val);
 }
 
 static ChCallFrame *ch_interp_apply_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint32_t dst);
@@ -10286,6 +10285,13 @@ static inline int ch_interp_reg_dead_soon(
             p = target;
             break;
         }
+        case CH_XOP_INC_JMP: {
+            if (na == dst) return 0;
+            const uint32_t *target = p + 2 + SBX_OF(nw);
+            if (target < codeStart || target >= end) return 0;
+            p = target;
+            break;
+        }
         case CH_OP_RET:
             return na != dst ? 1 : 0;
         default:
@@ -10308,6 +10314,22 @@ static CH_NOINLINE int ch_interp_regexp_exec_tail(
 ) {
     const int discard = ch_interp_reg_dead_soon(vm, fp, fm->code, nextIp, fm->code + fm->codeLen, dst);
     return ch_interp_regexp_test_exec_ex(vm, 1, discard, thisVal, args, argc, out);
+}
+
+static CH_NOINLINE int ch_interp_str_replace_tail(
+    ChVmState *vm,
+    const ChCallFrame *fp,
+    const ChFuncMeta *fm,
+    const uint32_t *nextIp,
+    uint8_t dst,
+    uint64_t thisVal,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out
+) {
+    if (argc < 2u) return 0;
+    const int discard = ch_interp_reg_dead_soon(vm, fp, fm->code, nextIp, fm->code + fm->codeLen, dst);
+    return ch_interp_str_replace_fast_ex(vm, discard, thisVal, args[0], args[1], out);
 }
 _Static_assert(CH_XOP_COUNT <= 256, "fused opcodes must fit in the 8-bit opcode field");
 _Static_assert(CH_LIT_SMI == CH_STAG_SMI, "CH_LIT_SMI must match CH_STAG_SMI");
@@ -14604,6 +14626,18 @@ L_x_call_method_builtin: {
                         ip = fm->code;
                         regs = fp->regs;
                         ics = fm->ics;
+                        DISPATCH();
+                    }
+                } else if (bKind == CH_NATIVE_FAST_REGEXP_EXEC) {
+                    if (ch_interp_regexp_exec_tail(vm, fp, fm, ip + 1, dst, thisVal, &regs[reg + 1u], argc, &out)) {
+                        ip++;
+                        regs[dst] = out;
+                        DISPATCH();
+                    }
+                } else if (bKind == CH_NATIVE_FAST_STR_REPLACE) {
+                    if (ch_interp_str_replace_tail(vm, fp, fm, ip + 1, dst, thisVal, &regs[reg + 1u], argc, &out)) {
+                        ip++;
+                        regs[dst] = out;
                         DISPATCH();
                     }
                 } else if (ch_interp_call_builtin(vm, bKind, thisVal, &regs[reg + 1u], argc, &out)) {

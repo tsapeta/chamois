@@ -822,7 +822,7 @@ public enum AOTEmitter {
             (!hasBackJump || (module.functions.count > 16 && fn.code.count > 200))
         let useCompactOps = isColdEntry || (!hasBackJump && effectiveCodeCount > 250) || (isLargeBundle && effectiveCodeCount > 1500)
         let canPromoteHotRegs = !useFullScalarRegs && !isColdEntry && !useCompactOps && nregs <= 256 && effectiveCodeCount <= 1200
-        let liveness = (useFullScalarRegs || canPromoteHotRegs || (!rawStringSwitchChains.isEmpty && nregs <= 256) || ((hasTAHints || hasBackJump) && nregs <= 256 && fn.code.count <= 2000))
+        let liveness = (useFullScalarRegs || canPromoteHotRegs || (!rawStringSwitchChains.isEmpty && nregs <= 256) || ((hasTAHints || hasBackJump) && nregs <= 256 && fn.code.count <= 8000))
             ? computeLiveness(insts: decodedInsts, nregs: nregs, numParams: Int(fn.numParams), catchPcs: catchPcs)
             : nil
         let scalarRegs: RegSet
@@ -973,6 +973,7 @@ public enum AOTEmitter {
         let setElemFn = useCompactOps ? "ch_aot_set_elem_ol" : "ch_aot_set_elem"
         let getGlobalFn = useCompactOps ? "ch_aot_get_global_ol" : "ch_aot_get_global"
         let setGlobalFn = useCompactOps ? "ch_aot_set_global_ol" : "ch_aot_set_global"
+        var str3DoneAtPc: [Int: String] = [:]
         let stringSwitchChains: [Int: StringSwitchChain]
         if let lv = liveness, !rawStringSwitchChains.isEmpty {
             stringSwitchChains = rawStringSwitchChains.filter { _, sw in
@@ -1636,6 +1637,53 @@ public enum AOTEmitter {
                     out += "    if (__builtin_expect(\(numCond), 1)) {\n"
                     out += "        r\(a) = ch_box_arith_result(ch_u64_to_f64(r\(b)) + ch_u64_to_f64(r\(c)));\n"
                     out += "    } else {\n"
+                    // Detect 3-operand ASCII string concat chains (`(a + b) + c` or `c + (a + b)`,
+                    // with an optional intervening `LOAD_STR`) on the non-numeric path so dead
+                    // intermediate strings are never allocated, with zero cost to numeric adds.
+                    if let lv = liveness,
+                       let curIdx = pcToInstIdx[pc], curIdx + 1 < decodedInsts.count {
+                        let ins1 = decodedInsts[curIdx + 1]
+                        if !labelPcs.contains(ins1.pc) {
+                            if ins1.op == UInt32(CH_OP_LOAD_STR.rawValue), curIdx + 2 < decodedInsts.count {
+                                let ins2 = decodedInsts[curIdx + 2]
+                                let sreg = ins1.a
+                                let strIdx = ins1.bx
+                                let isLeft = (ins2.op == UInt32(CH_OP_ADD.rawValue) && ins2.b == a && ins2.c == sreg)
+                                let isRight = (ins2.op == UInt32(CH_OP_ADD.rawValue) && ins2.b == sreg && ins2.c == a)
+                                if (isLeft || isRight) && !labelPcs.contains(ins2.pc) && sreg != a &&
+                                   (ins2.a == a || !lv.liveOut[curIdx + 2].contains(a)) {
+                                    let str3Lbl = "L_str3_done_\(pc)"
+                                    out += "        if (__builtin_expect(fm->strPool != NULL && \(strIdx)u < fm->numStrings && fm->strPool[\(strIdx)] != 0u, 1)) {\n"
+                                    out += "            uint64_t _s3c = fm->strPool[\(strIdx)];\n"
+                                    out += "            uint64_t _s3out = CH_ETAG_UNDEFINED;\n"
+                                    let args3 = isLeft ? "r\(b), r\(c), _s3c" : "_s3c, r\(b), r\(c)"
+                                    out += "            if (__builtin_expect(ch_concat_str3_fast(vm, \(args3), &_s3out), 1)) {\n"
+                                    out += "                r\(sreg) = _s3c;\n"
+                                    out += "                r\(ins2.a) = _s3out;\n"
+                                    out += "                goto \(str3Lbl);\n"
+                                    out += "            }\n"
+                                    out += "        }\n"
+                                    str3DoneAtPc[ins2.pc] = str3Lbl
+                                }
+                            } else if ins1.op == UInt32(CH_OP_ADD.rawValue),
+                                      (ins1.a == a || !lv.liveOut[curIdx + 1].contains(a)) {
+                                let isLeft = (ins1.b == a && ins1.c != a)
+                                let isRight = (ins1.c == a && ins1.b != a)
+                                if isLeft || isRight {
+                                    let str3Lbl = "L_str3_done_\(pc)"
+                                    out += "        {\n"
+                                    out += "            uint64_t _s3out = CH_ETAG_UNDEFINED;\n"
+                                    let args3 = isLeft ? "r\(b), r\(c), r\(ins1.c)" : "r\(ins1.b), r\(b), r\(c)"
+                                    out += "            if (ch_concat_str3_fast(vm, \(args3), &_s3out)) {\n"
+                                    out += "                r\(ins1.a) = _s3out;\n"
+                                    out += "                goto \(str3Lbl);\n"
+                                    out += "            }\n"
+                                    out += "        }\n"
+                                    str3DoneAtPc[ins1.pc] = str3Lbl
+                                }
+                            }
+                        }
+                    }
                     out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                     out += "        double _pl = 0.0, _pr = 0.0;\n"
                     out += "        if (ch_concat_str_fast(vm, r\(b), r\(c), &_out)) {\n"
@@ -1649,6 +1697,9 @@ public enum AOTEmitter {
                     out += "        }\n"
                     out += "        r\(a) = _out;\n"
                     out += "    }\n"
+                }
+                if let str3Lbl = str3DoneAtPc[pc] {
+                    out += "    \(str3Lbl): ;\n"
                 }
 
             case UInt32(CH_OP_SUB.rawValue), UInt32(CH_OP_MUL.rawValue), UInt32(CH_OP_DIV.rawValue), UInt32(CH_OP_MOD.rawValue):
@@ -3209,6 +3260,7 @@ public enum AOTEmitter {
         let emitObjRestFast = (argc == 2 && !hasExplicitThis && methodAtom == nil && globalHint == "__ch_obj_rest")
         let emitToNumericFast = (argc == 1 && !hasExplicitThis && methodAtom == nil && globalHint == "__ch_to_numeric")
         let emitToStrFast = (argc == 1 && !hasExplicitThis && methodAtom == nil && globalHint == "__ch_to_str")
+        let emitRegExpLitFast = (argc == 2 && !hasExplicitThis && methodAtom == nil && globalHint == "__ch_regexp")
         let emitMath1Fast: (kind: String, cFn: String)? = {
             guard argc == 1, let name = methodName else { return nil }
             switch name {
@@ -3391,6 +3443,15 @@ public enum AOTEmitter {
             out += "            }\n"
             out += "        }\n"
         }
+        if emitRegExpLitFast {
+            out += "        if (__builtin_expect(!vm->hasFuelLimit && ch_is_native_fast_kind(cage, _callee, CH_NATIVE_FAST_REGEXP_LITERAL), 1)) {\n"
+            out += "            uint64_t _rlRet = CH_ETAG_UNDEFINED;\n"
+            out += "            if (__builtin_expect(ch_aot_regexp_literal_fast(vm, r\(argBase), r\(argBase + 1), &_rlRet), 1)) {\n"
+            if hasPropCache { out += "                _propValidMask = 0u;\n" }
+            out += "                r\(dst) = _rlRet; goto L_call_done_\(callPc);\n"
+            out += "            }\n"
+            out += "        }\n"
+        }
         if let m1 = emitMath1Fast {
             let numCond = knownNums.contains(argBase) ? "" : " && ch_is_number(r\(argBase))"
             out += "        if (__builtin_expect(ch_is_native_fast_kind(cage, _callee, \(m1.kind))\(numCond), 1)) {\n"
@@ -3463,7 +3524,7 @@ public enum AOTEmitter {
             out += "        }\n"
         }
 
-        let hasFastCallPath = !matchingUnboxed.isEmpty || !matchingLeaves.isEmpty || emitArrayPushFast || emitArrayPopFast || emitArrayIndexOfFast || emitArrayIncludesFast || emitRegExpTestFast || emitRegExpExecFast || emitStrReplaceFast || emitStrCharCodeAtFast || emitArrayIsArrayFast || emitRequireObjFast || emitToPropKeyFast || emitGetIterFast || emitIterCloseFast || emitObjRestFast || emitToNumericFast || emitToStrFast || emitMath1Fast != nil || emitMath2Fast != nil || emitCollFast != nil
+        let hasFastCallPath = !matchingUnboxed.isEmpty || !matchingLeaves.isEmpty || emitArrayPushFast || emitArrayPopFast || emitArrayIndexOfFast || emitArrayIncludesFast || emitRegExpTestFast || emitRegExpExecFast || emitStrReplaceFast || emitStrCharCodeAtFast || emitArrayIsArrayFast || emitRequireObjFast || emitToPropKeyFast || emitGetIterFast || emitIterCloseFast || emitObjRestFast || emitToNumericFast || emitToStrFast || emitRegExpLitFast || emitMath1Fast != nil || emitMath2Fast != nil || emitCollFast != nil
         let argExpr = argc > 0 ? "&fregs[\(argBase)]" : "NULL"
         let hasRegDirect = arityFilteredDirect.contains { $0 < regEntryMask.count && regEntryMask[$0] }
         let useRegCallFast = !(useCompactOps || (hasFastCallPath && arityFilteredDirect.isEmpty)) && argc <= 4 && hasRegDirect

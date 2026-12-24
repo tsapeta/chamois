@@ -143,6 +143,7 @@ typedef struct {
     ChJsonKeyPred nextPred[CH_JSON_PRED_CAP];
     ChJsonValStrEntry valStrs[CH_JSON_VALSTR_CAP];
     ChJsonObjTemplate objTpl[CH_JSON_TPL_DEPTHS];
+    ChJsonTplKey trainKeys[CH_JSON_TPL_DEPTHS][CH_JSON_TPL_MAX_KEYS];
     uint32_t valStrEpoch;
     uint32_t padValStr;
 } ChJsonParseCache;
@@ -1451,7 +1452,7 @@ static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
     uint8_t trainOk = (p->depth < CH_JSON_TPL_DEPTHS) ? 1u : 0u;
     uint32_t startEpoch = p->cache->valStrEpoch;
     uint32_t localSvs[32];
-    ChJsonTplKey trainKeys[CH_JSON_TPL_MAX_KEYS];
+    ChJsonTplKey *trainKeys = trainOk ? p->cache->trainKeys[p->depth] : NULL;
 
     if (p->pos < p->len && p->src[p->pos] == '}') {
         p->pos++;

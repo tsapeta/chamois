@@ -598,4 +598,230 @@ struct RuntimeOptimizationTests {
         #expect(res.contains("|-0|true|-0|"))
         #expect(res.contains("|caught:"))
     }
+
+    @Test("RegExp Tier-0 trim, word-boundary runs, literal fast path, and dead-result replace preserve exact JS semantics")
+    func testRegExpTier0TrimWordRunsAndLiterals() throws {
+        let js = """
+        function runTrimAndWords() {
+            const s1 = "   hello world   ";
+            const s2 = "///alpha/beta///";
+            const s3 = "no_trim_here";
+            const s4 = "      ";
+            const s5 = "";
+            const t1 = s1.replace(/^\\s+|\\s+$/g, "");
+            const t2 = s1.replace(/^\\s*|\\s*$/g, "");
+            const t3 = s2.replace(/^\\/+|\\/+$/g, "");
+            const t4 = s3.replace(/^\\s+|\\s+$/g, "");
+            const t5 = s4.replace(/^\\s+|\\s+$/g, "");
+            const t6 = s5.replace(/^\\s*|\\s*$/g, "");
+            const t7 = s1.replace(/^\\s+|\\s+$/g, "X");
+            const t8 = "   abc   ".replace(/^\\s+|\\s+$/, "!");
+
+            const wSrc = "foo_1, bar! baz22 --- qux9";
+            const w1 = wSrc.replace(/\\b\\w+\\b/g, "");
+            const w2 = wSrc.replace(/\\b\\w+\\b/g, "#");
+            const w3 = wSrc.replace(/\\b\\w{4,}\\b/g, "*");
+            const wRe = /\\b\\w+\\b/y;
+            wRe.lastIndex = 7;
+            const wy1 = wRe.exec(wSrc);
+            wRe.lastIndex = 5;
+            const wy2 = wRe.exec(wSrc);
+
+            // Dead-result replace and exec with stateful /g lastIndex and fresh literals.
+            const gRe = /\\b\\w+\\b/g;
+            gRe.lastIndex = 7;
+            wSrc.replace(gRe, "");
+            const afterDeadReplace = gRe.lastIndex;
+            const litTests = [];
+            for (let i = 0; i < 6; i++) {
+                const re = /^ba/i;
+                litTests.push(re.test(i % 2 === 0 ? "BAR" : "foo"));
+                "   abc def   ".replace(/^\\s+|\\s+$/g, "");
+            }
+
+            // O(1) nullable DFA early-out on anchored and unanchored patterns.
+            const n1 = /^a*/.test("bbb");
+            const n2 = /z*/.test("xyz");
+            const n3 = /^a*/g;
+            n3.lastIndex = 1;
+            const n3Res = n3.test("bbb");
+
+            return [
+                t1, t2, t3, t4, t5, t6, t7, t8,
+                w1, w2, w3,
+                wy1 ? wy1[0] + "@" + wy1.index + ":" + wRe.lastIndex : "null",
+                wy2 === null,
+                afterDeadReplace,
+                litTests.join(","),
+                n1, n2, n3Res,
+            ].join("|");
+        }
+
+        let out = "";
+        for (let iter = 0; iter < 5; iter++) {
+            out = runTrimAndWords();
+        }
+        out;
+        """
+        let res = try runAcrossModes(js, moduleName: "regexp_trim_words_lit")
+        let expected = [
+            "hello world", "hello world", "alpha/beta", "no_trim_here", "", "", "Xhello worldX", "!abc   ",
+            ", !  --- ", "#, #! # --- #", "*, bar! * --- *",
+            "bar@7:0", "true", "0",
+            "true,false,true,false,true,false",
+            "true", "true", "false",
+        ].joined(separator: "|")
+        #expect(res == expected)
+    }
+
+    @Test("Old-gen ADD_INLINE, megamorphic SET_PROP, inline remembered set, and 3-operand ASCII concat stay GC-sound")
+    func testOldGenMegamorphicSetPropAndStr3Concat() throws {
+        let js = """
+        function Node(k, v) {
+            this.key = k;
+            this.value = v;
+        }
+        Node.prototype.left = null;
+        Node.prototype.right = null;
+
+        function buildAndMutate() {
+            const nodes = [];
+            for (let i = 0; i < 80; i++) {
+                const n = new Node(i, "prefix-" + String(i) + "-suffix");
+                nodes.push(n);
+            }
+            // Exercise all 5 Splay-style shapes across a single megamorphic site:
+            // {k,v}, {k,v,l}, {k,v,r}, {k,v,l,r}, {k,v,r,l}.
+            function setLR(n, l, r, mode) {
+                if (mode === 1) { n.left = l; }
+                else if (mode === 2) { n.right = r; }
+                else if (mode === 3) { n.left = l; n.right = r; }
+                else if (mode === 4) { n.right = r; n.left = l; }
+                return (n.left ? n.left.key : -1) + ":" + (n.right ? n.right.key : -1);
+            }
+
+            let acc = 0;
+            for (let round = 0; round < 3; round++) {
+                for (let i = 0; i < nodes.length; i++) {
+                    const freshL = new Node(i * 10 + round, "L:" + String(i) + ":" + String(round));
+                    const freshR = new Node(i * 10 + round + 1, "R:" + String(i) + ":" + String(round));
+                    const s = setLR(nodes[i], freshL, freshR, i % 5);
+                    acc += s.length;
+                }
+            }
+            // Verify non-ASCII and numeric 3-operand chains still follow exact JS semantics.
+            const nonAscii = "a\\u00e9" + "b" + "c";
+            const rightNum = "x" + (1 + 2);
+            const leftNum = (1 + 2) + "x";
+
+            // Mutate Node.prototype.left after megamorphic caching and confirm holderShape invalidation.
+            Node.prototype.left = new Node(999, "proto");
+            const protoCheck = nodes[0].left.key;
+            Node.prototype.left = null;
+
+            return [
+                acc,
+                nodes[1].left.value,
+                nodes[4].right.value,
+                nodes[3].value,
+                nonAscii,
+                rightNum,
+                leftNum,
+                protoCheck,
+            ].join("|");
+        }
+        buildAndMutate();
+        """
+        let res = try runAcrossModes(js, moduleName: "oldgen_mega_set_str3")
+        #expect(res.contains("|L:1:2|R:4:2|prefix-3-suffix|a\u{00e9}bc|x3|3x|999"))
+    }
+
+    @Test("AOT array append/hole-fill fast path and ArrayLoopOpt linear-IV BCE + int44 guard handle traps and edge cases")
+    func testArrayAppendFastPathAndLinearIVBce() throws {
+        let js = """
+        // 1. Append-at-length and reverse hole-fill on plain arrays (like bnpFromString / bnpSquareTo).
+        function buildAppendAndHoles(n) {
+            const a = [];
+            for (let i = 0; i < n; i++) {
+                a[i] = i * 3 + 1;
+            }
+            const b = [];
+            let k = n;
+            while (--k >= 0) {
+                b[k] = k * 2;
+            }
+            return a[n - 1] + ":" + a.length + ":" + b[0] + ":" + b[n - 1] + ":" + b.length;
+        }
+
+        // 2. Linear-IV BCE on countdown (--n >= 0), countup (i < lim), and countup-len (i < a.length),
+        //    plus int44 overflow fallback when carry exceeds 2^43.
+        function countdownCopy(src, i, dst, j, carry, n) {
+            while (--n >= 0) {
+                const v = src[i++] + dst[j] + carry;
+                carry = v >> 4;
+                dst[j++] = v & 0x3fff;
+            }
+            return carry;
+        }
+        function countupSum(arr, start, limit) {
+            let sum = 0;
+            for (let i = start; i < limit; i++) {
+                sum += arr[i];
+            }
+            return sum;
+        }
+        function countupLenDouble(arr) {
+            let sum = 0;
+            for (let i = 0; i < arr.length; i++) {
+                sum += arr[i];
+            }
+            return sum;
+        }
+
+        const r1 = buildAppendAndHoles(40);
+        const sArr = [10, 20, 30, 40, 50, 60];
+        const dArr = [1, 2, 3, 4, 5, 6];
+        const cNormal = countdownCopy(sArr, 0, dArr, 0, 5, 6);
+        // Zero trips and negative trips must not touch arrays or fail BCE.
+        const cZero = countdownCopy(sArr, 99, dArr, 99, 7, 0);
+        const cNeg = countdownCopy(sArr, 99, dArr, 99, 9, -3);
+        // Large carry (> 2^43) must fall back cleanly to general loop with exact IEEE-754 result.
+        const dBig = [1, 2];
+        const cBig = countdownCopy([10, 20], 0, dBig, 0, 10000000000000, 2);
+        // OOB trip count must bail out to general loop cleanly.
+        const dOob = [1, 2];
+        const cOob = countdownCopy([10, 20], 0, dOob, 0, 0, 3);
+        const sumUp = countupSum(sArr, 1, 5);
+        const sumLen = countupLenDouble(sArr);
+
+        // Prototype setter on Array.prototype must NOT be bypassed by ch_set_elem_append_fast!
+        let setterCalls = 0;
+        Object.defineProperty(Array.prototype, "0", {
+            configurable: true,
+            set(v) { setterCalls += v; },
+            get() { return 0; },
+        });
+        const trapped = [];
+        trapped[0] = 42;
+        const trappedHoley = new Array(2);
+        trappedHoley[0] = 58;
+        delete Array.prototype[0];
+
+        [
+            r1,
+            cNormal, dArr.join(","),
+            cZero, cNeg,
+            cBig, dBig.join(","),
+            String(cOob), dOob.length,
+            sumUp, sumLen,
+            setterCalls, trapped.length,
+        ].join("|");
+        """
+        let mod = try JSCompiler.compile(js, moduleName: "array_append_bce.js")
+        let emittedC = try AOTEmitter.emitCModule(mod)
+        #expect(emittedC.contains("_bceTrips"), "expected ArrayLoopOpt linear-IV BCE to emit _bceTrips")
+        let res = try runAcrossModes(js, moduleName: "array_append_bce")
+        #expect(res.contains("118:40:0:78:40|"))
+        #expect(res.hasSuffix("|140|210|100|0"))
+    }
 }

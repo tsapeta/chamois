@@ -306,6 +306,25 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_MOST int32_t ch_aot_set_prop_slow_impl(
         uint64_t ign = CH_ETAG_UNDEFINED;
         return ch_slow_call_native_id(vm, accFn, objVal, &v, 1, &ign);
     }
+    if (hit == 0 && ch_is_object(objVal) && vm->megaSetCache != NULL &&
+        fp != NULL && fp->fnId < vm->numFuncs) {
+        const ChFuncMeta *fm = &vm->funcs[fp->fnId];
+        const uint32_t localAtom = rawAtom & 0x7fffffffu;
+        const uint32_t globalAtom = localAtom < fm->atomMapCount ? fm->atomMap[localAtom] : localAtom;
+        if (globalAtom != 0u) {
+            ChPic4 *backfillIc = (ic != NULL && ic->entries[0].shapeId == CH_PIC_MEGA_SENTINEL) ? NULL : ic;
+            if (ch_mega_set_fast(vm, objVal, globalAtom, val, 0, backfillIc)) {
+                if (ic != NULL && ic->entries[0].shapeId != CH_PIC_MEGA_SENTINEL &&
+                    (ic->entries[3].kindEpoch & 0xffu) != CH_PIC_EMPTY &&
+                    (ic->entries[3].kindEpoch >> 8) == vm->picEpoch) {
+                    ic->entries[0].shapeId = CH_PIC_MEGA_SENTINEL;
+                    ic->entries[0].slot = globalAtom;
+                    ic->entries[0].kindEpoch = (vm->picEpoch << 8) | CH_PIC_OWN_INLINE;
+                }
+                return CH_DISPATCH_OK;
+            }
+        }
+    }
     return ch_slow_set_prop(vm, objVal, rawAtom, val, ic);
 }
 

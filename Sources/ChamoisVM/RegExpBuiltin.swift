@@ -464,16 +464,18 @@ extension JSVM {
                 nr = compiled.peekNativeRegex
                 checked = compiled.isNativeRegexChecked
             }
-            oldGenRegExpCache[idx] = OldGenRegExpCacheEntry(
-                patOff: patOff,
-                flgOff: flgOff,
-                nativeRegex: nr,
-                flagsRaw: compiled.flags.rawValue,
-                hasNamedGroups: !compiled.namedGroups.isEmpty,
-                nativeChecked: checked,
-                compiled: compiled
-            )
-            syncRegExpFastCacheEntry(idx: idx, majorEpoch: majorEpoch)
+            if rawFlags == compiled.flags.canonicalString {
+                oldGenRegExpCache[idx] = OldGenRegExpCacheEntry(
+                    patOff: patOff,
+                    flgOff: flgOff,
+                    nativeRegex: nr,
+                    flagsRaw: compiled.flags.rawValue,
+                    hasNamedGroups: !compiled.namedGroups.isEmpty,
+                    nativeChecked: checked,
+                    compiled: compiled
+                )
+                syncRegExpFastCacheEntry(idx: idx, majorEpoch: majorEpoch)
+            }
             return compiled
         }
         let rawFlags = flagsVal.flatMap { readString($0) } ?? ""
@@ -823,9 +825,22 @@ extension JSVM {
 
     func createRegExpObject(patternVal: JSValue, flagsVal: JSValue?, proto: HeapPtr32? = nil) throws -> JSValue {
         let patRoot = pushTempRoot(patternVal)
+        let rawFlgRoot = flagsVal.map { pushTempRoot($0) }
         defer { popTempRoots(to: patRoot) }
-        let compiled = try compileRegExpFromValues(patternVal: patternVal, flagsVal: flagsVal)
-        let flgVal = try cachedRegExpFlagsString(compiled.flags)
+        let patOff0 = patternVal.asPtr?.raw ?? 0
+        let flgOff0 = flagsVal?.asPtr?.raw ?? 0
+        let isOldLiteral = patOff0 != 0 && !heap.isInNursery(patOff0) && flgOff0 != 0 && !heap.isInNursery(flgOff0)
+        let compiled = try compileRegExpFromValues(patternVal: patternVal, flagsVal: flagsVal, resolveNative: isOldLiteral)
+        let flgVal: JSValue
+        if isOldLiteral, let rfIdx = rawFlgRoot,
+           let rawFlgStr = readString(tempRoot(at: rfIdx)),
+           rawFlgStr == compiled.flags.canonicalString {
+            // Preserve the module's old-gen canonical flags string so __ch_regexp(pat, flg)
+            // and RegExp.prototype.{exec,test,replace} share one regExpFastCache key.
+            flgVal = tempRoot(at: rfIdx)
+        } else {
+            flgVal = try cachedRegExpFlagsString(compiled.flags)
+        }
         let flgIdx = pushTempRoot(flgVal)
         let protoPtr = proto ?? regexpProto
         if regExpShapeId != 0 {
