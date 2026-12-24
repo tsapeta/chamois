@@ -13,8 +13,14 @@
 #include "RegExpABI.h"
 
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -1859,9 +1865,11 @@ typedef enum {
     CH_RE_FAST_LITERAL,
     CH_RE_FAST_LITERAL_ICASE,
     CH_RE_FAST_CLASS_PLUS,
+    CH_RE_FAST_LAZY_PAIR,
 } ChReFastKind;
 
 struct ChRegex {
+    uint64_t id;           /* monotonic unique id for ABA-safe short-subject cache keys */
     uint8_t flags;
     uint8_t utf8_safe;
     uint8_t utf16_safe;
@@ -1870,6 +1878,8 @@ struct ChRegex {
     uint8_t fast_eol;      /* requires $ (non-m) */
     uint8_t fast_wb_start; /* requires \b before literal */
     uint8_t fast_wb_end;   /* requires \b after literal */
+    uint8_t fast_pair_delim;   /* ASCII delimiter for CH_RE_FAST_LAZY_PAIR */
+    uint8_t fast_pair_has_cap; /* 1 if CH_RE_FAST_LAZY_PAIR captures inner span as group 1 */
     uint8_t anchored_start;
     uint8_t anchored_line_start;
     uint8_t has_first_mask;
@@ -1892,6 +1902,9 @@ struct ChRegex {
 
     /* Tier-1 DFA (optional) */
     ChRegexDfa *dfa;
+
+    /* Equivalence-class ASCII alphabet (128 bytes, optional, immutable after compile) */
+    uint8_t *alphabet;
 
     /* Tier-2 Bytecode program */
     ChReInsn *code;
@@ -2179,16 +2192,66 @@ static int compile_node(ChRegex *re, const ReParser *p, int32_t id, int dir) {
     return 0;
 }
 
-/* Classify Tier-0 fast paths (pure literal / icase literal / single class+) */
+/* Classify Tier-0 fast paths (pure literal / icase literal / single class+ / lazy delimiter pair) */
+static int ast_is_match_all_char(const ReParser *p, int32_t id) {
+    if (id < 0) return 0;
+    const ReNode *n = &p->nodes[id];
+    if (n->kind == NODE_DOT) {
+        return (n->flags & CH_RE_FLAG_DOTALL) != 0;
+    }
+    if (n->kind == NODE_CLASS) {
+        const ReMask *rm = &p->masks[n->val];
+        return mask_is_all(rm->m) && rm->non_ascii_mode == 1u;
+    }
+    return 0;
+}
+
 static void classify_fast_path(ChRegex *re, const ReParser *p, int32_t root) {
     if (p->has_modifiers || p->has_non_ascii_char || p->has_lookbehind) return;
     if (ast_never_matches(p, root)) {
         re->fast_kind = CH_RE_FAST_NEVER;
         return;
     }
-    if (p->total_captures > 0) return;
     int icase = (p->flags & CH_RE_FLAG_ICASE) != 0;
     int multiline = (p->flags & CH_RE_FLAG_MULTILINE) != 0;
+
+    /* Check lazy delimiter pair: /d([^]*?)d/, /d([\s\S]*?)d/, /d(.*?)d/s, or non-capturing variant.
+     * Linear memchr scan for opening and closing ASCII delimiter d < 128. */
+    if (!icase && (p->flags & (CH_RE_FLAG_UNICODE | CH_RE_FLAG_UNICODE_SETS)) == 0 &&
+        p->total_captures <= 1 && p->nodes[root].kind == NODE_SEQ) {
+        int32_t parts[4];
+        int nparts = 0;
+        for (int32_t c = p->nodes[root].child; c >= 0; c = p->nodes[c].next) {
+            if (p->nodes[c].kind == NODE_EMPTY) continue;
+            if (nparts < 4) parts[nparts] = c;
+            nparts++;
+        }
+        if (nparts == 3 &&
+            p->nodes[parts[0]].kind == NODE_CHAR &&
+            p->nodes[parts[2]].kind == NODE_CHAR &&
+            p->nodes[parts[0]].val == p->nodes[parts[2]].val &&
+            p->nodes[parts[0]].val >= 0 && p->nodes[parts[0]].val < 128) {
+            int32_t mid = parts[1];
+            uint8_t has_cap = 0;
+            if (p->nodes[mid].kind == NODE_CAPTURE && p->nodes[mid].val == 1) {
+                has_cap = 1;
+                mid = p->nodes[mid].child;
+            }
+            if (mid >= 0 &&
+                p->nodes[mid].kind == NODE_QUANT &&
+                p->nodes[mid].min_rep == 0 &&
+                p->nodes[mid].max_rep == CH_RE_INF &&
+                p->nodes[mid].greedy == 0 &&
+                ast_is_match_all_char(p, p->nodes[mid].child)) {
+                re->fast_kind = CH_RE_FAST_LAZY_PAIR;
+                re->fast_pair_delim = (uint8_t)p->nodes[parts[0]].val;
+                re->fast_pair_has_cap = has_cap;
+                return;
+            }
+        }
+    }
+
+    if (p->total_captures > 0) return;
 
     /* Check single class or class+ (e.g. /\s+/g, /\W/g, /[<>]/g, /[+, ]/) */
     if (p->nodes[root].kind == NODE_CLASS) {
@@ -2258,6 +2321,118 @@ static void classify_fast_path(ChRegex *re, const ReParser *p, int32_t root) {
     re->fast_wb_end = has_wb_e;
 }
 
+/* Partition ASCII [0..127] into equivalence classes so structurally identical short subjects
+ * share cached match spans/captures without losing exact literal, boundary, or class semantics. */
+static void build_alphabet(ChRegex *re, const ReParser *p) {
+    if (re->fast_kind != CH_RE_FAST_NONE) return;
+    if ((re->flags & CH_RE_FLAG_ICASE) != 0) return;
+    if (p->has_modifiers || p->has_non_ascii_char || p->has_lookbehind) return;
+    if (re->dfa && re->dfa->exact_end && re->num_captures == 1) return;
+    if (re->num_captures > 12 || re->code_len < 8 || re->code_len > 1024 || re->mask_count > 64) return;
+
+    uint8_t fixed[128];
+    memset(fixed, 0, sizeof(fixed));
+    fixed[(uint8_t)'\n'] = 1;
+    fixed[(uint8_t)'\r'] = 1;
+    if (re->first_single_byte >= 0 && re->first_single_byte < 128) {
+        fixed[re->first_single_byte] = 1;
+    }
+    for (uint8_t i = 0; i < re->req_lit_len; i++) {
+        if (re->req_lit[i] < 128) fixed[re->req_lit[i]] = 1;
+    }
+    for (uint32_t i = 0; i < re->code_len; i++) {
+        const ChReInsn *ins = &re->code[i];
+        switch ((ChReOp)ins->op) {
+        case OP_BACKREF:
+        case OP_CHAR_ICASE:
+        case OP_LIT_ICASE:
+            return;
+        case OP_CHAR:
+            if (ins->a < 128u) fixed[ins->a] = 1;
+            break;
+        case OP_LIT:
+            for (uint32_t k = 0; k < ins->b; k++) {
+                uint8_t b = re->lit_pool[ins->a + k];
+                if (b < 128u) fixed[b] = 1;
+            }
+            break;
+        case OP_REP_CHAR_GREEDY:
+        case OP_REP_CHAR_LAZY:
+            if ((ins->a >> 8) != 0u) return;
+            if ((ins->a & 0xFFu) < 128u) fixed[ins->a & 0xFFu] = 1;
+            break;
+        default:
+            break;
+        }
+    }
+
+    uint64_t groups[128][2];
+    groups[0][0] = UINT64_MAX;
+    groups[0][1] = UINT64_MAX;
+    int gcount = 1;
+
+    /* Refine equivalence classes by built-in character classes, first_mask, and every pattern class. */
+    uint64_t builtin_masks[3][2];
+    mask_clear(builtin_masks[0]); mask_add_digit(builtin_masks[0]);
+    mask_clear(builtin_masks[1]); mask_add_word(builtin_masks[1]);
+    mask_clear(builtin_masks[2]); mask_add_space(builtin_masks[2]);
+
+    for (int m_idx = 0; m_idx < 3 + (re->has_first_mask ? 1 : 0) + re->mask_count; m_idx++) {
+        uint64_t m0, m1;
+        if (m_idx < 3) {
+            m0 = builtin_masks[m_idx][0];
+            m1 = builtin_masks[m_idx][1];
+        } else if (re->has_first_mask && m_idx == 3) {
+            m0 = re->first_mask[0];
+            m1 = re->first_mask[1];
+        } else {
+            int ci = m_idx - 3 - (re->has_first_mask ? 1 : 0);
+            m0 = re->masks[ci].m[0];
+            m1 = re->masks[ci].m[1];
+        }
+        int existing = gcount;
+        for (int g = 0; g < existing; g++) {
+            uint64_t p0 = groups[g][0] & m0;
+            uint64_t p1 = groups[g][1] & m1;
+            if ((p0 | p1) != 0ULL && (p0 != groups[g][0] || p1 != groups[g][1])) {
+                groups[g][0] ^= p0;
+                groups[g][1] ^= p1;
+                groups[gcount][0] = p0;
+                groups[gcount][1] = p1;
+                gcount++;
+            }
+        }
+    }
+
+    uint8_t sym[128];
+    for (int i = 0; i < 128; i++) sym[i] = (uint8_t)i;
+    int collapsed_any = 0;
+    for (int g = 0; g < gcount; g++) {
+        int first = -1;
+        for (int word = 0; word < 2; word++) {
+            uint64_t bits = groups[g][word];
+            while (bits != 0ULL) {
+                int b = word * 64 + __builtin_ctzll(bits);
+                bits &= bits - 1ULL;
+                if (!fixed[b]) {
+                    if (first < 0) first = b;
+                    else {
+                        sym[b] = (uint8_t)first;
+                        collapsed_any = 1;
+                    }
+                }
+            }
+        }
+    }
+    if (!collapsed_any) return;
+    uint8_t *tbl = (uint8_t *)malloc(128u);
+    if (!tbl) return;
+    memcpy(tbl, sym, 128u);
+    re->alphabet = tbl;
+}
+
+static _Atomic uint64_t g_ch_re_next_id = 0;
+
 ChRegex *ch_re_compile(const uint8_t *pattern, size_t pattern_len, uint8_t flags) {
     if (!pattern && pattern_len > 0) return NULL;
     ReParser p;
@@ -2282,6 +2457,7 @@ ChRegex *ch_re_compile(const uint8_t *pattern, size_t pattern_len, uint8_t flags
         free(p.masks);
         return NULL;
     }
+    re->id = atomic_fetch_add_explicit(&g_ch_re_next_id, 1ULL, memory_order_relaxed) + 1ULL;
     re->flags = flags;
     re->num_captures = p.total_captures + 1;
     re->first_single_byte = -1;
@@ -2354,6 +2530,8 @@ ChRegex *ch_re_compile(const uint8_t *pattern, size_t pattern_len, uint8_t flags
         return NULL;
     }
 
+    build_alphabet(re, &p);
+
     free(p.nodes);
     free(p.masks);
     return re;
@@ -2362,6 +2540,7 @@ ChRegex *ch_re_compile(const uint8_t *pattern, size_t pattern_len, uint8_t flags
 void ch_re_free(ChRegex *re) {
     if (!re) return;
     free(re->dfa);
+    free(re->alphabet);
     free(re->code);
     free(re->masks);
     free(re->lit_pool);
@@ -2657,6 +2836,25 @@ static int32_t ch_re_exec_fast_tier0(
             pos = p;
         }
         return 0;
+    }
+    case CH_RE_FAST_LAZY_PAIR: {
+        uint8_t d = re->fast_pair_delim;
+        if (start_pos >= len) return 0;
+        size_t open_pos;
+        if (sticky) {
+            if (s[start_pos] != d) return 0;
+            open_pos = start_pos;
+        } else {
+            const uint8_t *open = (const uint8_t *)memchr(s + start_pos, d, len - start_pos);
+            if (!open) return 0;
+            open_pos = (size_t)(open - s);
+        }
+        if (open_pos + 1u >= len) return 0;
+        const uint8_t *close = (const uint8_t *)memchr(s + open_pos + 1u, d, len - open_pos - 1u);
+        if (!close) return 0;
+        *out_start = (int32_t)open_pos;
+        *out_end = (int32_t)((size_t)(close - s) + 1u);
+        return 1;
     }
     default:
         return -2;
@@ -3443,6 +3641,186 @@ static int32_t vm_run(
 }
 
 /* ============================================================================
+ * Thread-Safe Short-Subject Match Cache (4-Way LFU + Cold-Streak Bypass)
+ * ============================================================================ */
+
+#define CH_RE_SHORT_MAX_LEN 120u
+#define CH_RE_SHORT_MAX_CAPS 12
+#define CH_RE_SHORT_SLOTS 256u
+#define CH_RE_SHORT_COLD 128u
+
+typedef struct {
+    uint64_t re_id;
+    uint16_t tag;
+    uint8_t len;
+    int8_t matched;
+    uint8_t life;
+    uint8_t pad[3];
+    int8_t caps[CH_RE_SHORT_MAX_CAPS * 2];
+    uint8_t key[CH_RE_SHORT_MAX_LEN];
+} ChReShortEntry;
+
+typedef struct {
+    uint8_t misses[32];
+    ChReShortEntry entries[CH_RE_SHORT_SLOTS];
+} ChReShortCache;
+
+#if defined(_MSC_VER) && !defined(__clang__)
+static __declspec(thread) ChReShortCache *g_ch_re_short_tls = NULL;
+#else
+static _Thread_local ChReShortCache *g_ch_re_short_tls = NULL;
+#endif
+
+#if defined(_WIN32)
+static INIT_ONCE g_ch_re_fls_once = INIT_ONCE_STATIC_INIT;
+static DWORD g_ch_re_fls_idx = FLS_OUT_OF_INDEXES;
+static void WINAPI ch_re_fls_free(PVOID ptr) {
+    free(ptr);
+}
+static BOOL CALLBACK ch_re_fls_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    g_ch_re_fls_idx = FlsAlloc(ch_re_fls_free);
+    return TRUE;
+}
+#else
+static pthread_once_t g_ch_re_tls_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_ch_re_tls_key;
+static int g_ch_re_tls_key_ok = 0;
+static void ch_re_tls_free(void *ptr) {
+    free(ptr);
+}
+static void ch_re_tls_init(void) {
+    if (pthread_key_create(&g_ch_re_tls_key, ch_re_tls_free) == 0) {
+        g_ch_re_tls_key_ok = 1;
+    }
+}
+#endif
+
+static ChReShortCache *ch_re_short_cache_alloc_slow(void) {
+    ChReShortCache *c = (ChReShortCache *)calloc(1, sizeof(ChReShortCache));
+    if (!c) return NULL;
+#if defined(_WIN32)
+    InitOnceExecuteOnce(&g_ch_re_fls_once, ch_re_fls_init, NULL, NULL);
+    if (g_ch_re_fls_idx != FLS_OUT_OF_INDEXES) {
+        FlsSetValue(g_ch_re_fls_idx, c);
+    }
+#else
+    pthread_once(&g_ch_re_tls_once, ch_re_tls_init);
+    if (g_ch_re_tls_key_ok) {
+        pthread_setspecific(g_ch_re_tls_key, c);
+    }
+#endif
+    g_ch_re_short_tls = c;
+    return c;
+}
+
+static inline ChReShortCache *ch_re_short_cache_get(void) {
+    ChReShortCache *c = g_ch_re_short_tls;
+    if (__builtin_expect(c != NULL, 1)) return c;
+    return ch_re_short_cache_alloc_slow();
+}
+
+static inline uint8_t *ch_re_short_streak(ChReShortCache *c, uint64_t re_id) {
+    uint32_t h = (uint32_t)(re_id ^ (re_id >> 32)) * 0x9e3779b9u;
+    return &c->misses[h >> 27];
+}
+
+static inline int ch_re_short_worth_probing(ChReShortCache *c, uint64_t re_id) {
+    uint8_t *n = ch_re_short_streak(c, re_id);
+    if (__builtin_expect(*n < CH_RE_SHORT_COLD, 1)) return 1;
+    *n = (uint8_t)(CH_RE_SHORT_COLD | ((*n + 1u) & 15u));
+    return *n == CH_RE_SHORT_COLD;
+}
+
+static inline uint32_t ch_re_short_hash(uint64_t re_id, uint16_t tag, const uint8_t *key, size_t len) {
+    uint64_t h = re_id ^ ((uint64_t)tag * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)len << 48);
+    size_t i = 0;
+    while (i + 8u <= len) {
+        uint64_t w;
+        memcpy(&w, key + i, 8u);
+        h = (h ^ w) * 0xbf58476d1ce4e5b9ULL;
+        i += 8u;
+    }
+    if (i < len) {
+        uint64_t tail = 0;
+        memcpy(&tail, key + i, len - i);
+        h = (h ^ tail) * 0x94d049bb133111ebULL;
+    }
+    h ^= h >> 31;
+    return (uint32_t)(h ^ (h >> 32));
+}
+
+static inline int ch_re_short_lookup(
+    ChReShortCache *c,
+    uint64_t re_id,
+    uint16_t tag,
+    const uint8_t *key,
+    uint8_t len,
+    uint32_t hash,
+    uint32_t *out_slot
+) {
+    uint32_t mixed = (hash ^ (uint32_t)len ^ ((uint32_t)tag << 3)) * 0x9e3779b9u;
+    uint32_t choices[4];
+    for (int k = 0; k < 4; k++) {
+        choices[k] = (uint32_t)(((uint64_t)mixed * CH_RE_SHORT_SLOTS) >> 32);
+        mixed = (mixed ^ ((mixed << 15) | (mixed >> 17))) * 0xab8379a5u;
+    }
+    uint32_t victim = choices[0];
+    uint8_t score = 255u;
+    for (int k = 0; k < 4; k++) {
+        uint32_t idx = choices[k];
+        ChReShortEntry *e = &c->entries[idx];
+        if (e->re_id == re_id && e->tag == tag && e->len == len &&
+            (len == 0u || memcmp(e->key, key, len) == 0)) {
+            uint8_t nl = (uint8_t)(e->life + 3u);
+            e->life = nl > 16u ? 16u : nl;
+            *ch_re_short_streak(c, re_id) = 0u;
+            *out_slot = idx;
+            return 1;
+        }
+        if (e->life < score) {
+            score = e->life;
+            victim = idx;
+        }
+    }
+    if (score != 0u) {
+        for (int k = 0; k < 4; k++) {
+            ChReShortEntry *e = &c->entries[choices[k]];
+            if (e->life > 0u) e->life--;
+        }
+    }
+    uint8_t *st = ch_re_short_streak(c, re_id);
+    if (*st < CH_RE_SHORT_COLD) (*st)++;
+    *out_slot = victim;
+    return 0;
+}
+
+static inline void ch_re_short_store(
+    ChReShortCache *c,
+    uint32_t slot,
+    uint64_t re_id,
+    uint16_t tag,
+    const uint8_t *key,
+    uint8_t len,
+    int32_t matched,
+    const int32_t *caps,
+    int32_t num_captures
+) {
+    ChReShortEntry *e = &c->entries[slot];
+    e->re_id = re_id;
+    e->tag = tag;
+    e->len = len;
+    e->matched = (int8_t)matched;
+    e->life = 2u;
+    if (len > 0u) memcpy(e->key, key, len);
+    if (matched == 1 && caps) {
+        int32_t n = num_captures * 2;
+        if (n > CH_RE_SHORT_MAX_CAPS * 2) n = CH_RE_SHORT_MAX_CAPS * 2;
+        for (int32_t k = 0; k < n; k++) e->caps[k] = (int8_t)caps[k];
+    }
+}
+
+/* ============================================================================
  * Public Exec / Test API
  * ============================================================================ */
 
@@ -3460,10 +3838,27 @@ int32_t ch_re_exec_ascii(
     if (start_pos > input_len) return 0;
     if (input_len > (size_t)INT32_MAX) return -1;
 
-    /* Tier 0 fast paths (always group 0 only) */
+    /* Tier 0 fast paths (literal, class+, lazy delimiter pair) */
     if (re->fast_kind != CH_RE_FAST_NONE) {
         int32_t ms = 0, me = 0;
         int32_t r = ch_re_exec_fast_tier0(re, input, input_len, start_pos, sticky, &ms, &me);
+        if (r == 1 && out_caps) {
+            if (out_caps_len >= 2) {
+                out_caps[0] = ms;
+                out_caps[1] = me;
+            }
+            if (re->fast_kind == CH_RE_FAST_LAZY_PAIR && re->fast_pair_has_cap && out_caps_len >= 4) {
+                out_caps[2] = ms + 1;
+                out_caps[3] = me - 1;
+            }
+        }
+        return r;
+    }
+
+    /* Tier 1 pure DFA fast path (exact_end && num_captures == 1): already O(N) table lookup */
+    if (re->dfa && re->dfa->exact_end && re->num_captures == 1) {
+        int32_t ms = 0, me = 0;
+        int32_t r = dfa_search(re->dfa, input, input_len, start_pos, sticky, &ms, &me);
         if (r == 1 && out_caps && out_caps_len >= 2) {
             out_caps[0] = ms;
             out_caps[1] = me;
@@ -3471,35 +3866,65 @@ int32_t ch_re_exec_ascii(
         return r;
     }
 
-    /* Tier 1 DFA fast path:
-     *   - exact_end && num_captures == 1: pure O(N) DFA match directly.
-     *   - otherwise (captures > 1 or alternation with overlapping prefixes): use DFA to find
-     *     the exact leftmost match start in O(N), then run Tier 2 VM once at that exact start! */
+    /* Short-subject equivalence-class match cache for Tier-2 backtracking patterns */
+    int short_cache_active = 0;
+    ChReShortCache *short_cache = NULL;
+    uint32_t short_slot = 0;
+    uint16_t short_tag = 0;
+    uint8_t short_key_buf[CH_RE_SHORT_MAX_LEN];
+    const uint8_t *short_key_ptr = input;
+    if (input_len <= CH_RE_SHORT_MAX_LEN &&
+        re->num_captures <= CH_RE_SHORT_MAX_CAPS &&
+        (max_steps == 0 || max_steps == CH_RE_DEFAULT_MAX_STEPS)) {
+        short_cache = ch_re_short_cache_get();
+        if (short_cache && ch_re_short_worth_probing(short_cache, re->id)) {
+            short_tag = (uint16_t)((start_pos << 1) | (sticky ? 1u : 0u));
+            if (re->alphabet) {
+                const uint8_t *alpha = re->alphabet;
+                for (size_t i = 0; i < input_len; i++) {
+                    uint8_t b = input[i];
+                    short_key_buf[i] = b < 128u ? alpha[b] : b;
+                }
+                short_key_ptr = short_key_buf;
+            }
+            uint32_t h = ch_re_short_hash(re->id, short_tag, short_key_ptr, input_len);
+            if (ch_re_short_lookup(short_cache, re->id, short_tag, short_key_ptr, (uint8_t)input_len, h, &short_slot)) {
+                const ChReShortEntry *e = &short_cache->entries[short_slot];
+                if (e->matched == 1 && out_caps) {
+                    int32_t n = re->num_captures * 2;
+                    if (n > out_caps_len) n = out_caps_len;
+                    for (int32_t k = 0; k < n; k++) out_caps[k] = (int32_t)e->caps[k];
+                }
+                return (int32_t)e->matched;
+            }
+            short_cache_active = 1;
+        }
+    }
+
+    /* Tier 1 DFA leftmost-start accelerator for multi-capture / non-exact-end patterns */
     size_t dfa_exact_start = 0;
     int has_dfa_start = 0;
-    if (re->dfa) {
-        if (re->dfa->exact_end && re->num_captures == 1) {
-            int32_t ms = 0, me = 0;
-            int32_t r = dfa_search(re->dfa, input, input_len, start_pos, sticky, &ms, &me);
-            if (r == 1 && out_caps && out_caps_len >= 2) {
-                out_caps[0] = ms;
-                out_caps[1] = me;
+    if (re->dfa && !sticky) {
+        int32_t ms = 0;
+        int32_t r = dfa_search(re->dfa, input, input_len, start_pos, 0, &ms, NULL);
+        if (r == 0) {
+            if (short_cache_active) {
+                ch_re_short_store(short_cache, short_slot, re->id, short_tag, short_key_ptr, (uint8_t)input_len, 0, NULL, re->num_captures);
             }
-            return r;
-        } else if (!sticky) {
-            int32_t ms = 0;
-            int32_t r = dfa_search(re->dfa, input, input_len, start_pos, 0, &ms, NULL);
-            if (r == 0) return 0;
-            if (r == 1) {
-                dfa_exact_start = (size_t)ms;
-                has_dfa_start = 1;
-            }
+            return 0;
+        }
+        if (r == 1) {
+            dfa_exact_start = (size_t)ms;
+            has_dfa_start = 1;
         }
     }
 
     /* Quick pre-check: required literal must exist somewhere in remaining slice */
     if (!has_dfa_start && re->req_lit_len >= 2 && !re->req_is_prefix && !sticky) {
         if (!ch_re_find_lit(input + start_pos, input_len - start_pos, re->req_lit, re->req_lit_len, re->req_lit_icase)) {
+            if (short_cache_active) {
+                ch_re_short_store(short_cache, short_slot, re->id, short_tag, short_key_ptr, (uint8_t)input_len, 0, NULL, re->num_captures);
+            }
             return 0;
         }
     }
@@ -3573,6 +3998,13 @@ int32_t ch_re_exec_ascii(
         }
     }
 
+    if (short_cache_active && result >= 0) {
+        ch_re_short_store(
+            short_cache, short_slot, re->id, short_tag,
+            short_key_ptr, (uint8_t)input_len, result,
+            result == 1 ? vm.caps : NULL, re->num_captures
+        );
+    }
     if (result == 1 && out_caps) {
         int32_t copy_n = re->num_captures * 2;
         if (copy_n > out_caps_len) copy_n = out_caps_len;

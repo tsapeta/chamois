@@ -332,4 +332,86 @@ struct RuntimeOptimizationTests {
         let checkSum = limitVm.readString(try limitVm.evaluate("String(globalThis.__hold[0].x + globalThis.__hold[44999].y)")) ?? ""
         #expect(checkSum == "45000")
     }
+
+    @Test("RegExp short-subject equivalence cache and lazy delimiter pair scan stay exact across captures, backrefs, flags, and AOT UBSan")
+    func testRegExpShortCacheAndLazyPair() throws {
+        let js = """
+        function testPairs() {
+            const p1 = /~([^]*?)~/g;
+            const s1 = "a~one\\ntwo~b~~c~three~tail~unclosed";
+            const out1 = [];
+            let m;
+            while ((m = p1.exec(s1)) !== null) out1.push(m[0] + "=" + m[1]);
+            const rep1 = s1.replace(/~(.*?)~/gs, "[$1]");
+            const nonCap = s1.replace(/~[^]*?~/g, "#");
+            const pSticky = /~([\\s\\S]*?)~/y;
+            pSticky.lastIndex = 1;
+            const sm1 = pSticky.exec(s1);
+            const sm2 = pSticky.exec(s1);
+            return [out1.join(","), rep1, nonCap, sm1 ? sm1[1] : "null", sm2 ? sm2[1] : "null"].join("|");
+        }
+
+        function testShortCacheAndAlphabet() {
+            // Structurally equivalent short subjects share cache entries but must return original slices.
+            const rec = /^([a-z]+):([0-9]+)(?:;([^!]{1,12}))?$/;
+            const a = rec.exec("cd:34;foo");
+            const b = rec.exec("zz:81;bar");
+            const c = rec.exec("zz:81!bar");
+            const d = rec.exec("zz;81;bar");
+            const e = rec.exec("cd:34;foo");
+
+            // Backreference must NOT collapse distinct characters into one equivalence class.
+            const br = /^([a-z]+)-\\1$/;
+            const br1 = br.test("ab-ab");
+            const br2 = br.test("ab-cd");
+            const br3 = br.test("xy-xy");
+            const br4 = br.test("xy-xz");
+
+            // Lookahead literal + multiline anchors + word boundary.
+            const la = /^([a-z]+):(?=q|\\d)(\\w+)\\b$/m;
+            const la1 = la.exec("foo:q12");
+            const la2 = la.exec("bar:p12");
+            const la3 = la.exec("top\\nbaz:99");
+
+            // Case-insensitive exact-key caching.
+            const ci = /([a-z]+)-(\\d+)/i;
+            const ci1 = ci.exec("AbC-12")[1];
+            const ci2 = ci.exec("AbC-12")[1];
+            const ci3 = ci.exec("XyZ-99")[1];
+
+            // Exercise cold-streak (>128 unique misses) then repeat hit.
+            const coldRe = /^([a-z]+)_(\\d+)_end$/;
+            let coldOk = true;
+            for (let i = 0; i < 160; i++) {
+                const sub = "k" + String.fromCharCode(97 + (i % 26)) + "_" + (1000 + i) + "_end";
+                const r = coldRe.exec(sub);
+                if (!r || r[2] !== String(1000 + i)) coldOk = false;
+            }
+            const repeatHit = coldRe.exec("ka_1000_end")[2];
+
+            return [
+                a[1] + ":" + a[2] + ":" + a[3],
+                b[1] + ":" + b[2] + ":" + b[3],
+                c === null,
+                d === null,
+                e[1] + ":" + e[3],
+                br1, br2, br3, br4,
+                la1 ? la1[1] + "/" + la1[2] : "null",
+                la2 === null,
+                la3 ? la3[1] + "/" + la3[2] : "null",
+                ci1, ci2, ci3, coldOk, repeatHit,
+            ].join("|");
+        }
+
+        let res = "";
+        for (let iter = 0; iter < 5; iter++) {
+            res = testPairs() + " || " + testShortCacheAndAlphabet();
+        }
+        res;
+        """
+        let res = try runAcrossModes(js, moduleName: "regexp_short_pair")
+        let expectedPairs = "~one\ntwo~=one\ntwo,~~=,~three~=three|a[one\ntwo]b[]c[three]tail~unclosed|a#b#c#tail~unclosed|one\ntwo|null"
+        let expectedShort = "cd:34:foo|zz:81:bar|true|true|cd:foo|true|false|true|false|foo/q12|true|baz/99|AbC|AbC|XyZ|true|1000"
+        #expect(res == "\(expectedPairs) || \(expectedShort)")
+    }
 }
