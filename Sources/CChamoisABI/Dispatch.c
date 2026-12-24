@@ -4014,7 +4014,14 @@ static inline const ChRegExpFastEntry *ch_regexp_fast_lookup(
     uint32_t flgOff
 ) {
     if (vm->regExpFastCache == NULL || vm->regExpCacheEpoch != vm->majorGCs) return NULL;
-    if (patOff < vm->nurseryEnd || (flgOff != 0 && flgOff < vm->nurseryEnd)) return NULL;
+    ChCellHeader patHdr;
+    memcpy(&patHdr, vm->cageBase + patOff, sizeof(patHdr));
+    if ((patHdr.flags & CH_FLAG_OLD_GEN) == 0u) return NULL;
+    if (flgOff != 0) {
+        ChCellHeader flgHdr;
+        memcpy(&flgHdr, vm->cageBase + flgOff, sizeof(flgHdr));
+        if ((flgHdr.flags & CH_FLAG_OLD_GEN) == 0u) return NULL;
+    }
     const uint32_t base = (((patOff * 2654435761u) ^ (flgOff * 2246822519u)) >> 20) & (CH_REGEXP_FAST_CACHE_MASK & ~1u);
     const ChRegExpFastEntry *e0 = &vm->regExpFastCache[base];
     if (e0->patOff == patOff && e0->flgOff == flgOff && e0->nativeRegex != NULL) return e0;
@@ -10637,7 +10644,7 @@ static __attribute__((noinline)) int ch_interp_load_mapped_str(
             if (len > 64u) {
                 const uint32_t cellSize = (uint32_t)((sizeof(ChStringExternalCell) + 7u) & ~7u);
                 const uint32_t cellOff = vm->oldPtr;
-                if (__builtin_expect(cellOff < vm->nurseryEnd || cellOff + cellSize > vm->oldEnd, 0)) return 0;
+                if (__builtin_expect(vm->barrierLimit <= 8u || cellOff < vm->nurseryEnd || cellOff + cellSize > vm->oldEnd, 0)) return 0;
                 vm->oldPtr = cellOff + cellSize;
                 ChStringExternalCell ext = { { CH_CELL_STRING_EXT, CH_FLAG_OLD_GEN | CH_FLAG_ASCII, 0, len }, 0, 0, p };
                 memcpy(vm->cageBase + cellOff, &ext, sizeof(ext));
@@ -10645,7 +10652,7 @@ static __attribute__((noinline)) int ch_interp_load_mapped_str(
             } else {
                 const uint32_t cellSize = (uint32_t)((sizeof(ChStringInlineCell) + len + 7u) & ~7u);
                 const uint32_t cellOff = vm->oldPtr;
-                if (__builtin_expect(cellOff < vm->nurseryEnd || cellOff + cellSize > vm->oldEnd, 0)) return 0;
+                if (__builtin_expect(vm->barrierLimit <= 8u || cellOff < vm->nurseryEnd || cellOff + cellSize > vm->oldEnd, 0)) return 0;
                 vm->oldPtr = cellOff + cellSize;
                 ChStringInlineCell sc = { { CH_CELL_STRING_INLINE, CH_FLAG_OLD_GEN | CH_FLAG_ASCII, 0, len }, 0, 0 };
                 memcpy(vm->cageBase + cellOff, &sc, sizeof(sc));

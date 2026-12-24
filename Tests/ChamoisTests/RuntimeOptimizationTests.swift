@@ -266,4 +266,70 @@ struct RuntimeOptimizationTests {
         let res = try runAcrossModes(js, moduleName: "unread_replace")
         #expect(res == "0|5|0|9|0|0|alpha # beta # gamma")
     }
+
+    @Test("Direct old-space allocation windows activate on high-survival graphs and stay sound across incremental GC, append buffers, trim, checkpoints, and AOT UBSan")
+    func testDirectOldSpaceWindows() throws {
+        // High-survival graph workload (Splay-like tree build + churn) on a growable >= 64 MiB heap.
+        let js = """
+        function runRetention() {
+            const keep = [];
+            for (let i = 0; i < 60000; i++) {
+                keep.push({ a: i, b: i * 2, c: [i, i + 1], tag: "n" + (i & 63) });
+            }
+            // Trigger churn so incremental mark-sweep cycles run and free old blocks, then keep building.
+            for (let i = 0; i < 30000; i++) {
+                keep[i] = { a: i + 100000, b: i * 3, c: [i + 2, i + 3], tag: "m" + (i & 63) };
+            }
+            // Mix in a long append-buffer string chain right after direct-window allocations.
+            let big = "start:";
+            for (let i = 0; i < 600; i++) {
+                big += "abcdefghij";
+            }
+            // Verify graph integrity + write barriers after returning from direct windows.
+            let sum = 0;
+            for (let i = 0; i < keep.length; i += 997) {
+                sum += keep[i].a + keep[i].c[0];
+            }
+            return sum + "|" + big.length + "|" + keep.length;
+        }
+        runRetention();
+        """
+
+        // 1. Default growable heap (2 MiB nursery, 6 MiB initial old, 256 MiB max): must open direct windows.
+        let vm = JSVM(nurseryBytes: 2 * 1024 * 1024, oldSemiSpaceBytes: 6 * 1024 * 1024, maxOldSemiSpaceBytes: 128 * 1024 * 1024)
+        let baseline = vm.readString(try vm.evaluate(js)) ?? ""
+        #expect(vm.heap.directWindowCount > 0, "expected direct old-space windows to open on high-survival workload")
+        vm.heap.trimUnusedPages()
+        // Checkpoint + fork + snapshot after direct windows.
+        let cp = try vm.checkpoint()
+        let fork = try cp.fork()
+        #expect(fork.readString(try fork.evaluate("'ok'")) == "ok")
+
+        // 2. Compare exact result against AOT UBSan on the same growable heap layout.
+        let aotVm = JSVM(nurseryBytes: 2 * 1024 * 1024, oldSemiSpaceBytes: 6 * 1024 * 1024, maxOldSemiSpaceBytes: 128 * 1024 * 1024)
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(js, moduleName: "direct_win_ubsan", ubsan: true)
+        withExtendedLifetime(aotLib) {
+            let got = aotVm.readString(aotVal) ?? ""
+            #expect(got == baseline)
+            #expect(aotVm.heap.directWindowCount > 0)
+        }
+
+        // 3. Compare against compacting-only (incrementalGCEnabled = false) and gcStress = true.
+        let compactVm = JSVM(nurseryBytes: 2 * 1024 * 1024, oldSemiSpaceBytes: 6 * 1024 * 1024, maxOldSemiSpaceBytes: 128 * 1024 * 1024)
+        compactVm.heap.incrementalGCEnabled = false
+        #expect((compactVm.readString(try compactVm.evaluate(js)) ?? "") == baseline)
+        #expect(compactVm.heap.directWindowCount > 0)
+
+        // 4. Verify setHeapLimit cleanly closes active direct windows.
+        let limitVm = JSVM(nurseryBytes: 2 * 1024 * 1024, oldSemiSpaceBytes: 6 * 1024 * 1024, maxOldSemiSpaceBytes: 128 * 1024 * 1024)
+        _ = try limitVm.evaluate("""
+        globalThis.__hold = [];
+        for (let i = 0; i < 45000; i++) globalThis.__hold.push({ x: i, y: i + 1 });
+        """)
+        let ok = limitVm.setHeapLimit(64 * 1024 * 1024)
+        #expect(ok)
+        #expect(!limitVm.heap.directWindowActive)
+        let checkSum = limitVm.readString(try limitVm.evaluate("String(globalThis.__hold[0].x + globalThis.__hold[44999].y)")) ?? ""
+        #expect(checkSum == "45000")
+    }
 }

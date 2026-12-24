@@ -379,6 +379,9 @@ public final class HeapCage {
     public var nurseryPtr: UInt32
     /// Initial nursery upper bound from creation (restored on major GC and snapshots).
     private let initialNurseryEnd: UInt32
+    /// Active normal nursery upper bound (updated by adaptive nursery sizing; restored when leaving
+    /// a sample nursery or direct old-space allocation window).
+    private var normalNurseryEnd: UInt32
     /// Maximum virtual nursery upper bound (`<= spaceAStart`) that adaptive sizing can grow to.
     private let nurseryMaxEnd: UInt32
     /// Bytes committed in `[0 ..< spaceAStart)` for the nursery.
@@ -386,6 +389,23 @@ public final class HeapCage {
     /// Consecutive full-nursery minor GCs with low (<20%) or high (>=50%) survival.
     private var lowSurvivalStreak: Int = 0
     private var highSurvivalStreak: Int = 0
+
+    // Direct old-space allocation windows (bypass nursery copying when survival >= 75%)
+    public private(set) var directWindowActive: Bool = false {
+        didSet {
+            cBarrierLimitPtr?.pointee = barrierLimit
+        }
+    }
+    private var directWindowStart: UInt32 = 0
+    private var directWindowIsFrontier: Bool = false
+    /// Start of contiguous frontier range in `oldFrom` allocated during direct windows that still
+    /// needs `CH_FLAG_OLD_GEN` stamped before returning to the normal nursery or incremental marking.
+    private var directUnstampedStart: UInt32 = 0
+    private var directWindowsLeft: Int = 0
+    private var directRunLen: Int = 0
+    private var inSampleNursery: Bool = false
+    /// Telemetry: number of direct old-space windows opened on this cage.
+    public private(set) var directWindowCount: Int = 0
 
     private var oldFromStart: UInt32
     public private(set) var oldFromEnd: UInt32
@@ -487,10 +507,15 @@ public final class HeapCage {
     @inline(__always)
     public var isIncrementalMarking: Bool { incrementalPhase == .marking }
 
-    /// Upper bound synced to `ChVmState.barrierLimit`: `nurseryEnd` when idle/sweeping,
-    /// `0xFFFF_FFF8` while incremental marking is active so old->old stores record in `rememberedSet`.
+    /// Upper bound synced to `ChVmState.barrierLimit`: `0xFFFF_FFF8` while incremental marking is
+    /// active, `8` during a direct old-space allocation window (nursery is empty so no barrier can
+    /// fire), and `nurseryEnd` during normal nursery allocation.
     @inline(__always)
-    public var barrierLimit: UInt32 { incrementalPhase == .marking ? 0xFFFF_FFF8 : nurseryEnd }
+    public var barrierLimit: UInt32 {
+        if incrementalPhase == .marking { return 0xFFFF_FFF8 }
+        if directWindowActive { return 8 }
+        return nurseryEnd
+    }
 
     /// Optional direct pointer to `ChVmState.barrierLimit` updated immediately on phase changes.
     public var cBarrierLimitPtr: UnsafeMutablePointer<UInt32>?
@@ -526,11 +551,13 @@ public final class HeapCage {
     private var evacStack: UnsafeMutablePointer<UInt32>
     private var evacStackCap: UInt32 = 4096
 
-    public var nurseryUsedBytes: Int { Int(nurseryPtr &- nurseryStart) }
-    public var nurseryCapacityBytes: Int { Int(nurseryEnd &- nurseryStart) }
+    public var nurseryUsedBytes: Int { directWindowActive ? 0 : Int(nurseryPtr &- nurseryStart) }
+    public var nurseryCapacityBytes: Int { Int(normalNurseryEnd &- nurseryStart) }
     public var oldUsedBytes: Int {
-        let span = Int(oldPtr &- oldFromStart)
-        let free = Int(min(freeListBytes, UInt64(span)))
+        let frontier = (directWindowActive && directWindowIsFrontier) ? nurseryPtr : oldPtr
+        let span = Int(frontier &- oldFromStart)
+        let openUnused = (directWindowActive && !directWindowIsFrontier) ? Int(nurseryEnd &- nurseryPtr) : 0
+        let free = Int(min(freeListBytes + UInt64(openUnused), UInt64(span)))
         return span - free
     }
     public var oldFreeListBytes: Int { Int(freeListBytes) }
@@ -631,6 +658,7 @@ public final class HeapCage {
 
         self.nurseryStart = 8 + stagger
         self.initialNurseryEnd = self.nurseryStart + UInt32(nBytes)
+        self.normalNurseryEnd = self.initialNurseryEnd
         self.nurseryMaxEnd = (self.isMmapBacked && rBytes >= 64 * 1024 * 1024)
             ? (self.nurseryStart + UInt32(nurseryReserveBytes))
             : self.initialNurseryEnd
@@ -693,6 +721,7 @@ public final class HeapCage {
 
         self.nurseryStart = snapshot.nurseryStart
         self.initialNurseryEnd = snapshot.nurseryEnd
+        self.normalNurseryEnd = snapshot.nurseryEnd
         let canAdaptNursery = self.isMmapBacked
             && rBytes >= 64 * 1024 * 1024
             && Int(snapshot.nurseryEnd &- snapshot.nurseryStart) >= 1 * 1024 * 1024
@@ -770,7 +799,7 @@ public final class HeapCage {
     /// Adjusts active `nurseryEnd` after an empty-nursery minor GC based on survival streaks:
     /// grows toward `nurseryMaxEnd` (up to 16 MiB) on low survival (<20%) to cut minor GC count,
     /// and shrinks toward 4 MiB on high survival (>=50%) so evacuated working sets stay L2-resident.
-    private func adaptNurserySize(used: UInt64, promoted: UInt64) {
+    private func adaptNurserySize(used: UInt64, promoted: UInt64, isSample: Bool = false) {
         let initialCap = Int(initialNurseryEnd &- nurseryStart)
         guard !gcStress, isMmapBacked,
               oldHardLimitBytes >= 64 * 1024 * 1024,
@@ -779,11 +808,12 @@ public final class HeapCage {
             highSurvivalStreak = 0
             return
         }
-        let curCap = Int(nurseryEnd &- nurseryStart)
+        let curCap = Int(normalNurseryEnd &- nurseryStart)
+        let refCap = isSample ? min(curCap, directSampleBytes) : curCap
         // Only adapt on natural full-nursery collections (>= 75% full), not early explicit/arena GCs.
-        guard used >= UInt64(curCap) * 3 / 4 else { return }
+        guard used >= UInt64(refCap) * 3 / 4 else { return }
 
-        if promoted * 100 < used * 20 {
+        if !isSample && promoted * 100 < used * 20 {
             lowSurvivalStreak += 1
             highSurvivalStreak = 0
             if lowSurvivalStreak >= 2 {
@@ -794,8 +824,11 @@ public final class HeapCage {
                 let targetCap = min(curCap * 2, maxAllowed) & ~(pageBytes - 1)
                 if targetCap >= curCap + curCap / 2 {
                     let newEnd = min(nurseryMaxEnd, nurseryStart &+ UInt32(targetCap))
-                    if newEnd > nurseryEnd && commitNursery(upTo: newEnd) {
-                        nurseryEnd = newEnd
+                    if newEnd > normalNurseryEnd && commitNursery(upTo: newEnd) {
+                        normalNurseryEnd = newEnd
+                        if !directWindowActive && !inSampleNursery {
+                            nurseryEnd = newEnd
+                        }
                         lowSurvivalStreak = 0
                     }
                 }
@@ -808,8 +841,11 @@ public final class HeapCage {
                 if curCap > minCap {
                     let targetCap = max(minCap, (curCap / 2) & ~(pageBytes - 1))
                     let newEnd = nurseryStart &+ UInt32(targetCap)
-                    if newEnd < nurseryEnd {
-                        nurseryEnd = newEnd
+                    if newEnd < normalNurseryEnd {
+                        normalNurseryEnd = newEnd
+                        if !directWindowActive && !inSampleNursery {
+                            nurseryEnd = newEnd
+                        }
                         highSurvivalStreak = 0
                     }
                 }
@@ -849,11 +885,210 @@ public final class HeapCage {
         oldToEnd = oldToStart &+ UInt32(max(toUsable, 0))
     }
 
+    // MARK: - Direct Old-Space Allocation Windows
+
+    private var directSampleBytes: Int {
+        max(min(Int(initialNurseryEnd &- nurseryStart) / 4, 512 * 1024), 256 * 1024)
+    }
+
+    private var directWindowBytes: Int {
+        min(max(Int(initialNurseryEnd &- nurseryStart), 2 * 1024 * 1024), 4 * 1024 * 1024)
+    }
+
+    private func stampUnstampedDirectRange() {
+        if directUnstampedStart != 0 && directUnstampedStart < oldPtr {
+            ch_gc_stamp_old_gen(base.assumingMemoryBound(to: UInt8.self), directUnstampedStart, oldPtr)
+        }
+        directUnstampedStart = 0
+    }
+
+    /// Closes an active direct old-space window and returns the mutator cursor to the empty nursery.
+    /// Stamps `CH_FLAG_OLD_GEN` on newly allocated cells whenever `stampNow` is true so future
+    /// write barriers and incremental marking cycles treat them identically to promoted cells.
+    private func closeDirectWindow(stampNow: Bool, toSampleNursery: Bool) {
+        if directWindowActive {
+            let allocEnd = nurseryPtr
+            let winStart = directWindowStart
+            let winEnd = nurseryEnd
+            let wasFrontier = directWindowIsFrontier
+            directWindowActive = false
+            directWindowStart = 0
+            directWindowIsFrontier = false
+            if wasFrontier {
+                oldPtr = allocEnd
+                if stampNow {
+                    stampUnstampedDirectRange()
+                }
+            } else {
+                if stampNow && allocEnd > winStart {
+                    ch_gc_stamp_old_gen(base.assumingMemoryBound(to: UInt8.self), winStart, allocEnd)
+                }
+                if winEnd > allocEnd {
+                    ch_gc_free_list_return_span(
+                        base.assumingMemoryBound(to: UInt8.self),
+                        allocEnd,
+                        winEnd &- allocEnd,
+                        freeListHeads,
+                        &freeListMask,
+                        &freeListBytes
+                    )
+                }
+            }
+            nurseryPtr = nurseryStart
+            if toSampleNursery {
+                let sampleEnd = min(normalNurseryEnd, nurseryStart &+ UInt32(directSampleBytes))
+                inSampleNursery = sampleEnd < normalNurseryEnd
+                nurseryEnd = sampleEnd
+            } else {
+                inSampleNursery = false
+                nurseryEnd = normalNurseryEnd
+            }
+        } else if stampNow {
+            stampUnstampedDirectRange()
+        }
+    }
+
+    /// Exits direct old-space window mode so nursery-lifetime host string append buffers can allocate
+    /// in the real nursery without ever placing `CH_FLAG_HOST_ARENA` cells in old gen.
+    public func exitDirectWindowForHostArena() {
+        closeDirectWindow(stampNow: true, toSampleNursery: false)
+        directWindowsLeft = 0
+        directRunLen = 0
+    }
+
+    private func tryOpenDirectWindow() -> Bool {
+        guard !gcStress, isMmapBacked, incrementalPhase == .idle, !majorGCRequested,
+              directWindowsLeft > 0, hostArena.allocatedBytes == 0,
+              oldHardLimitBytes >= 64 * 1024 * 1024,
+              Int(initialNurseryEnd &- nurseryStart) >= 1 * 1024 * 1024 else {
+            return false
+        }
+        if incrementalGCEnabled && oldUsedBytes >= nextMarkTriggerBytes {
+            return false
+        }
+        let winMax = UInt32(directWindowBytes)
+        let minFrontierWin: UInt32 = 512 * 1024
+        // 1. Prefer reusing a large coalesced free block (>= 256 KiB) directly as a bump window.
+        if freeListMask != 0 && freeListBytes >= 256 * 1024 {
+            var blkSize: UInt32 = 0
+            let blkOff = ch_gc_free_list_pop_window(
+                base.assumingMemoryBound(to: UInt8.self),
+                256 * 1024,
+                freeListHeads,
+                &freeListMask,
+                &freeListBytes,
+                &blkSize
+            )
+            if blkOff != 0 && blkSize >= 256 * 1024 {
+                stampUnstampedDirectRange()
+                let winSz = min(blkSize, winMax)
+                if blkSize > winSz {
+                    ch_gc_free_list_return_span(
+                        base.assumingMemoryBound(to: UInt8.self),
+                        blkOff &+ winSz,
+                        blkSize &- winSz,
+                        freeListHeads,
+                        &freeListMask,
+                        &freeListBytes
+                    )
+                }
+                directWindowsLeft -= 1
+                directWindowCount += 1
+                directWindowStart = blkOff
+                directWindowIsFrontier = false
+                inSampleNursery = false
+                directWindowActive = true
+                nurseryPtr = blkOff
+                nurseryEnd = blkOff &+ winSz
+                return true
+            } else if blkOff != 0 {
+                ch_gc_free_list_return_span(
+                    base.assumingMemoryBound(to: UInt8.self),
+                    blkOff,
+                    blkSize,
+                    freeListHeads,
+                    &freeListMask,
+                    &freeListBytes
+                )
+            }
+        }
+        // 2. Otherwise open a contiguous window at the old-gen bump frontier while keeping
+        //    enough frontier reserve for a future minor GC without triggering compaction.
+        let reserve = UInt64(nurseryCapacityBytes) + 65_536
+        if oldFromEnd > oldPtr {
+            let avail = UInt64(oldFromEnd &- oldPtr)
+            if avail >= UInt64(minFrontierWin) + reserve {
+                let usable = UInt32(min(UInt64(winMax), avail - reserve)) & ~UInt32(7)
+                if usable >= minFrontierWin {
+                    if directUnstampedStart == 0 {
+                        directUnstampedStart = oldPtr
+                    }
+                    directWindowsLeft -= 1
+                    directWindowCount += 1
+                    directWindowStart = oldPtr
+                    directWindowIsFrontier = true
+                    inSampleNursery = false
+                    directWindowActive = true
+                    nurseryPtr = oldPtr
+                    nurseryEnd = oldPtr &+ usable
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func sampleDirectSurvival(used: UInt64, promoted: UInt64) {
+        guard !gcStress, isMmapBacked, incrementalPhase == .idle, !majorGCRequested,
+              hostArena.allocatedBytes == 0,
+              oldHardLimitBytes >= 64 * 1024 * 1024,
+              Int(initialNurseryEnd &- nurseryStart) >= 1 * 1024 * 1024 else {
+            directRunLen = 0
+            directWindowsLeft = 0
+            if inSampleNursery || nurseryEnd != normalNurseryEnd {
+                inSampleNursery = false
+                nurseryEnd = normalNurseryEnd
+            }
+            return
+        }
+        let reserve = nurseryCapacityBytes + 65_536
+        let frontierAvail = oldFromEnd > oldPtr ? max(0, Int(oldFromEnd &- oldPtr) - reserve) : 0
+        let room: Int
+        if incrementalGCEnabled {
+            let roomToTrigger = nextMarkTriggerBytes > oldUsedBytes ? (nextMarkTriggerBytes - oldUsedBytes) : 0
+            room = min(roomToTrigger, frontierAvail + Int(freeListBytes))
+        } else {
+            room = frontierAvail
+        }
+        let maxWaste = max(oldCapacityBytes / 8, directWindowBytes)
+        let minRoom = 512 * 1024
+        let most = room >= minRoom ? max(1, min(maxWaste, room) / directWindowBytes) : 0
+        if used < UInt64(directSampleBytes) / 2 || promoted * 4 < used * 3 || most < 1 {
+            directRunLen = 0
+            directWindowsLeft = 0
+            if inSampleNursery || nurseryEnd != normalNurseryEnd {
+                inSampleNursery = false
+                nurseryEnd = normalNurseryEnd
+            }
+            return
+        }
+        directRunLen = min(max(directRunLen * 2, 1), most)
+        directWindowsLeft = min(directRunLen, most)
+        if !tryOpenDirectWindow() {
+            directWindowsLeft = 0
+            inSampleNursery = false
+            nurseryEnd = normalNurseryEnd
+        }
+    }
+
     /// Sets a runtime hard ceiling on old-generation and external (`ArrayBuffer`) bytes inside the
     /// fixed virtual reservation (`nil` restores the full reservation). Returns `false` if the
     /// requested ceiling is below current live old-gen or external usage or exceeds `oldReservedBytes`.
     @discardableResult
     public func setHeapLimit(_ bytes: Int?) -> Bool {
+        closeDirectWindow(stampNow: true, toSampleNursery: false)
+        directWindowsLeft = 0
+        directRunLen = 0
         guard let bytes else {
             oldHardLimitBytes = oldReservedBytes
             externalHardLimitBytes = maxExternalBytes
@@ -878,6 +1113,9 @@ public final class HeapCage {
             let maxNurseryForLimit = (aligned < 64 * 1024 * 1024)
                 ? initialNurseryEnd
                 : min(nurseryMaxEnd, max(initialNurseryEnd, nurseryStart &+ UInt32(aligned / 8)))
+            if normalNurseryEnd > maxNurseryForLimit {
+                normalNurseryEnd = maxNurseryForLimit
+            }
             if nurseryEnd > maxNurseryForLimit {
                 nurseryEnd = maxNurseryForLimit
             }
@@ -1055,6 +1293,7 @@ public final class HeapCage {
 
         self.nurseryStart = nStart
         self.initialNurseryEnd = clampedInitialEnd
+        self.normalNurseryEnd = clampedInitialEnd
         self.nurseryMaxEnd = (self.isMmapBacked && canGrow && rBytes >= 64 * 1024 * 1024) ? oldFromStart : clampedInitialEnd
         self.nurseryEnd = clampedInitialEnd
         self.nurseryPtr = nStart
@@ -1294,16 +1533,25 @@ public final class HeapCage {
             box.detach()
         }
         abortIncrementalGC()
+        directWindowActive = false
+        directWindowStart = 0
+        directWindowIsFrontier = false
+        directUnstampedStart = 0
+        directWindowsLeft = 0
+        directRunLen = 0
+        inSampleNursery = false
         externalBuffers.removeAll(keepingCapacity: true)
         hostArena.clear()
         rememberedSet.removeAll(keepingCapacity: true)
         nurseryFinalizers.removeAll(keepingCapacity: true)
         isPoisoned = false
 
-        if nurseryPtr > nurseryDirtyHighWater {
+        if nurseryPtr > nurseryDirtyHighWater && nurseryPtr <= spaceAStart {
             nurseryDirtyHighWater = nurseryPtr
         }
         nurseryPtr = nurseryStart
+        normalNurseryEnd = initialNurseryEnd
+        nurseryEnd = initialNurseryEnd
         oldPtr = oldFromStart &+ UInt32(oldUsedBytes)
         updateNextMarkTrigger(liveBytes: oldUsedBytes)
 
@@ -1389,7 +1637,9 @@ public final class HeapCage {
     /// Captures a snapshot of a freshly major-GC-compacted cage (`nurseryPtr == nurseryStart`).
     /// Must only be called immediately after `collectMajor(roots:)`.
     public func captureCompactedOldGenSnapshot() throws -> HeapSnapshotImage {
-        precondition(nurseryPtr == nurseryStart, "captureCompactedOldGenSnapshot requires an empty nursery")
+        precondition(!directWindowActive && nurseryPtr == nurseryStart, "captureCompactedOldGenSnapshot requires an empty nursery")
+        normalNurseryEnd = initialNurseryEnd
+        inSampleNursery = false
         if nurseryEnd != initialNurseryEnd {
             nurseryEnd = initialNurseryEnd
         }
@@ -1517,6 +1767,13 @@ public final class HeapCage {
             box.detach()
         }
         abortIncrementalGC()
+        directWindowActive = false
+        directWindowStart = 0
+        directWindowIsFrontier = false
+        directUnstampedStart = 0
+        directWindowsLeft = 0
+        directRunLen = 0
+        inSampleNursery = false
         externalBuffers.removeAll(keepingCapacity: true)
         hostArena.clear()
         rememberedSet.removeAll(keepingCapacity: true)
@@ -1528,10 +1785,11 @@ public final class HeapCage {
         oldFromEnd = snapshot.oldFromStart &+ UInt32(effectiveLimit)
         oldToStart = snapshot.oldToStart
         oldToEnd = oldToStart &+ UInt32(commitSpace(start: snapshot.oldToStart, bytes: effectiveLimit))
-        if nurseryPtr > nurseryDirtyHighWater {
+        if nurseryPtr > nurseryDirtyHighWater && nurseryPtr <= spaceAStart {
             nurseryDirtyHighWater = nurseryPtr
         }
         nurseryPtr = nurseryStart
+        normalNurseryEnd = snapshot.nurseryEnd
         nurseryEnd = snapshot.nurseryEnd
         lowSurvivalStreak = 0
         highSurvivalStreak = 0
@@ -1615,7 +1873,7 @@ public final class HeapCage {
 
     @inline(__always)
     public func isInNursery(_ off: UInt32) -> Bool {
-        off >= nurseryStart && off < nurseryEnd
+        off >= nurseryStart && off < spaceAStart
     }
 
     @inline(__always)
@@ -1630,7 +1888,19 @@ public final class HeapCage {
         guard off >= nurseryStart && (off & 7) == 0 else { return false }
         let regionEnd: UInt32
         let effectiveNurseryPtr = min(max(nurseryPtr, liveNurseryPtr), nurseryEnd)
-        if off < effectiveNurseryPtr {
+        if directWindowActive {
+            if directWindowIsFrontier {
+                let effectiveOldEnd = max(oldPtr, effectiveNurseryPtr)
+                guard off >= oldFromStart && off < effectiveOldEnd else { return false }
+                regionEnd = effectiveOldEnd
+            } else if off >= directWindowStart && off < effectiveNurseryPtr {
+                regionEnd = effectiveNurseryPtr
+            } else if off >= oldFromStart && off < oldPtr {
+                regionEnd = oldPtr
+            } else {
+                return false
+            }
+        } else if off < effectiveNurseryPtr {
             regionEnd = effectiveNurseryPtr
         } else if off >= oldFromStart && off < oldPtr {
             regionEnd = oldPtr
@@ -1702,30 +1972,35 @@ public final class HeapCage {
             try collectMinor(roots: roots)
         }
 
-        // Fast nursery bump
-        if sz <= (nurseryEnd - nurseryStart) && nurseryPtr &+ sz <= nurseryEnd {
+        // Fast nursery (or active direct old-space window) bump
+        let winStart = directWindowActive ? directWindowStart : nurseryStart
+        if sz <= (nurseryEnd &- winStart) && nurseryPtr &+ sz <= nurseryEnd && nurseryPtr &+ sz >= nurseryPtr {
             let off = nurseryPtr
             nurseryPtr &+= sz
             return HeapPtr32(unchecked: off)
         }
 
-        // Try minor GC first
+        // Try minor GC first (or roll to the next direct old-space window)
         if let roots {
             try collectMinor(roots: roots)
         }
-        if sz <= (nurseryEnd - nurseryStart) && nurseryPtr &+ sz <= nurseryEnd {
+        let winStart2 = directWindowActive ? directWindowStart : nurseryStart
+        if sz <= (nurseryEnd &- winStart2) && nurseryPtr &+ sz <= nurseryEnd && nurseryPtr &+ sz >= nurseryPtr {
             let off = nurseryPtr
             nurseryPtr &+= sz
             return HeapPtr32(unchecked: off)
         }
 
-        // Large object (> nursery) or still full: allocate in old gen (major GC if needed)
+        // Large object (> nursery/window) or still full: allocate in old gen (major GC if needed)
         return try bumpOld(size: sz, roots: roots)
     }
 
     /// Allocates `sz` bytes in old gen (reusing segregated free lists first, then bumping `oldPtr`).
     /// Runs major GC when the soft limit is reached, then moves the limit up when the reservation permits it.
     private func bumpOld(size sz: UInt32, roots: GCRootVisitor?) throws -> HeapPtr32 {
+        if directWindowActive {
+            closeDirectWindow(stampNow: true, toSampleNursery: false)
+        }
         // 1. Try segregated free list reuse first (avoids advancing the contiguous frontier).
         if freeListMask != 0 && freeListBytes >= UInt64(sz) {
             let off = ch_gc_free_list_alloc(
@@ -2312,6 +2587,104 @@ public final class HeapCage {
     // MARK: - Minor GC (Nursery -> Old From-Space LABs + Incremental Slices)
 
     public func collectMinor(roots: GCRootVisitor) throws {
+        // Direct old-space allocation window fast path: cells already live in oldFrom, and the real
+        // nursery is empty (zero copying, zero root scan).
+        if directWindowActive {
+            if hostArena.allocatedBytes > 0 {
+                closeDirectWindow(stampNow: false, toSampleNursery: false)
+                try collectMajor(roots: roots, allowRetainVacatedPages: true)
+                return
+            }
+            let currentOldUsed = oldUsedBytes
+            let reserve = UInt64(nurseryCapacityBytes) + 65_536
+            let effectiveOldPtr = directWindowIsFrontier ? nurseryPtr : oldPtr
+            let frontierHeadroom = oldFromEnd > effectiveOldPtr
+                ? max(Int64(0), Int64(UInt64(oldFromEnd &- effectiveOldPtr)) - Int64(reserve))
+                : 0
+            let lowHeadroom = frontierHeadroom <= Int64(nurseryCapacityBytes)
+                && freeListBytes < UInt64(nurseryCapacityBytes)
+                && currentOldUsed >= oldCapacityBytes / 2
+            let needMark: Bool
+            if incrementalGCEnabled {
+                needMark = majorGCRequested
+                    || currentOldUsed >= nextMarkTriggerBytes
+                    || lowHeadroom
+            } else {
+                needMark = majorGCRequested
+                    || frontierHeadroom < 512 * 1024
+            }
+
+            if !needMark && directWindowsLeft > 0 {
+                minorGCs += 1
+                let pauseStart = onGCPause != nil ? ch_monotonic_ns() : 0
+                if directWindowIsFrontier {
+                    oldPtr = nurseryPtr
+                    directWindowActive = false
+                    directWindowStart = 0
+                    directWindowIsFrontier = false
+                } else {
+                    closeDirectWindow(stampNow: true, toSampleNursery: false)
+                }
+                if !tryOpenDirectWindow() {
+                    stampUnstampedDirectRange()
+                    nurseryPtr = nurseryStart
+                    let sampleEnd = min(normalNurseryEnd, nurseryStart &+ UInt32(directSampleBytes))
+                    inSampleNursery = sampleEnd < normalNurseryEnd
+                    nurseryEnd = sampleEnd
+                }
+                if let report = onGCPause { report(false, ch_monotonic_ns() &- pauseStart) }
+                return
+            }
+
+            if !needMark {
+                minorGCs += 1
+                let pauseStart = onGCPause != nil ? ch_monotonic_ns() : 0
+                closeDirectWindow(stampNow: true, toSampleNursery: true)
+                if let report = onGCPause { report(false, ch_monotonic_ns() &- pauseStart) }
+                return
+            }
+
+            // Old generation reached mark trigger (or majorGCRequested): close window and start
+            // incremental marking (or compacting major GC) with zero nursery copying.
+            closeDirectWindow(stampNow: true, toSampleNursery: false)
+            directWindowsLeft = 0
+            if !incrementalGCEnabled {
+                try collectMajor(roots: roots, allowRetainVacatedPages: true)
+                return
+            }
+            if UInt64(oldPtr) + UInt64(nurseryCapacityBytes) + 4096 > UInt64(oldFromEnd)
+                && freeListBytes < UInt64(nurseryCapacityBytes) {
+                try collectMajor(roots: roots, allowRetainVacatedPages: true)
+                return
+            }
+            minorGCs += 1
+            let pauseStart = onGCPause != nil ? ch_monotonic_ns() : 0
+            var minorPauseReported = false
+            func finishDirectMinorTimer() {
+                if !minorPauseReported {
+                    minorPauseReported = true
+                    if let report = onGCPause { report(false, ch_monotonic_ns() &- pauseStart) }
+                }
+            }
+            defer { finishDirectMinorTimer() }
+            if oldPtr > oldFromStart {
+                startIncrementalMark(roots: roots)
+                let postHeadroom = oldFromEnd > oldPtr
+                    ? max(Int64(0), Int64(UInt64(oldFromEnd &- oldPtr)) - Int64(reserve))
+                    : 0
+                let budget = computeMarkSliceBudget(
+                    promotedBytes: UInt64(directWindowBytes),
+                    frontierHeadroom: postHeadroom
+                )
+                stepIncrementalMark(byteBudget: budget)
+                if incrementalPhase == .marking && markStackCount == 0 {
+                    finishDirectMinorTimer()
+                    try finishIncrementalMarkRemark(roots: roots)
+                }
+            }
+            return
+        }
+
         // Ensure worst-case nursery evacuation fits in the contiguous old-gen frontier reserve.
         // The bytes of the host arena are an estimate: live arena strings become inline cells,
         // and many views of one append buffer can need more (`ChGcCtx.growDst`).
@@ -2503,13 +2876,14 @@ public final class HeapCage {
 
         // 5. Reset nursery & clear HostArena (all live arena strings were copied on promotion)
         let prevNurseryPtr = nurseryPtr
+        let wasSampleNursery = inSampleNursery
+        inSampleNursery = false
         nurseryPtr = nurseryStart
         hostArena.clear()
         discardNurseryTailIfQuiet(prevNurseryPtr: prevNurseryPtr)
         if isPoisoned {
             throw HeapError.outOfMemory
         }
-        adaptNurserySize(used: UInt64(nurseryUsed), promoted: ctx.promotedBytes)
 
         // 6. Piggyback incremental old-gen marking step now that nursery and rememberedSet are empty.
         if incrementalGCEnabled {
@@ -2557,6 +2931,18 @@ public final class HeapCage {
                 try finishIncrementalMarkRemark(roots: roots)
             }
         }
+
+        // 7. Adapt normal nursery size, then open direct old-space windows when survival >= 75%.
+        adaptNurserySize(used: UInt64(nurseryUsed), promoted: ctx.promotedBytes, isSample: wasSampleNursery)
+        if incrementalPhase == .idle && !majorGCRequested {
+            sampleDirectSurvival(used: UInt64(nurseryUsed), promoted: ctx.promotedBytes)
+        } else {
+            directRunLen = 0
+            directWindowsLeft = 0
+            if wasSampleNursery || nurseryEnd != normalNurseryEnd {
+                nurseryEnd = normalNurseryEnd
+            }
+        }
     }
 
     /// Returns unused committed physical pages in the nursery tail and inactive old semi-space
@@ -2564,8 +2950,9 @@ public final class HeapCage {
     public func trimUnusedPages() {
         guard isMmapBacked else { return }
         let committedNurseryEnd = UInt32(committedNursery)
-        let liveNurseryEnd = min(committedNurseryEnd, UInt32(max(pageBytes, pageAlign(Int(nurseryPtr)))))
-        let nurseryHigh = min(committedNurseryEnd, UInt32(pageAlign(Int(max(nurseryDirtyHighWater, nurseryPtr)))))
+        let effectiveNurseryPtr = directWindowActive ? nurseryStart : nurseryPtr
+        let liveNurseryEnd = min(committedNurseryEnd, UInt32(max(pageBytes, pageAlign(Int(effectiveNurseryPtr)))))
+        let nurseryHigh = min(committedNurseryEnd, UInt32(pageAlign(Int(max(nurseryDirtyHighWater, effectiveNurseryPtr)))))
         if nurseryHigh > liveNurseryEnd {
             ch_vm_discard(base.advanced(by: Int(liveNurseryEnd)), Int(nurseryHigh &- liveNurseryEnd))
             nurseryDirtyHighWater = liveNurseryEnd
@@ -2575,7 +2962,8 @@ public final class HeapCage {
             ch_vm_discard(base.advanced(by: Int(oldToStart)), inactiveCommitted)
         }
         let activeCommitted = min((oldFromStart == spaceAStart) ? committedA : committedB, oldReservedBytes)
-        let liveOldAligned = pageAlign(Int(oldPtr &- oldFromStart))
+        let effectiveOldPtr = (directWindowActive && directWindowIsFrontier) ? nurseryPtr : oldPtr
+        let liveOldAligned = pageAlign(Int(effectiveOldPtr &- oldFromStart))
         if activeCommitted > liveOldAligned {
             ch_vm_discard(base.advanced(by: Int(oldFromStart) + liveOldAligned), activeCommitted - liveOldAligned)
         }
@@ -2612,6 +3000,13 @@ public final class HeapCage {
     /// Used by explicit `collectMajorGC()`, `VMCheckpoint`, `.chsnap` snapshots, external-memory
     /// reclamation, and fragmentation fallback.
     public func collectMajor(roots: GCRootVisitor, allowRetainVacatedPages: Bool = false) throws {
+        // Close any open direct window without stamping CH_FLAG_OLD_GEN (semi-space copy stamps
+        // every live cell into oldTo and discards oldFrom).
+        closeDirectWindow(stampNow: false, toSampleNursery: false)
+        directUnstampedStart = 0
+        directWindowsLeft = 0
+        directRunLen = 0
+        inSampleNursery = false
         abortIncrementalGC()
         majorGCs += 1
         compactingMajorGCs += 1
@@ -2708,6 +3103,7 @@ public final class HeapCage {
         swap(&oldFromEnd, &oldToEnd)
         oldPtr = toPtr
         nurseryPtr = nurseryStart
+        normalNurseryEnd = initialNurseryEnd
         if nurseryEnd != initialNurseryEnd {
             nurseryEnd = initialNurseryEnd
         }

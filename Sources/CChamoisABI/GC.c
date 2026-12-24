@@ -236,6 +236,43 @@ uint32_t ch_gc_free_list_alloc(
     return blkOff;
 }
 
+uint32_t ch_gc_free_list_pop_window(
+    uint8_t *base,
+    uint32_t minSize,
+    uint32_t *freeListHeads,
+    uint32_t *freeListMask,
+    uint64_t *freeListBytes,
+    uint32_t *outBlockSize
+) {
+    return ch_gc_free_pop(base, minSize, 1, freeListHeads, freeListMask, freeListBytes, outBlockSize);
+}
+
+void ch_gc_free_list_return_span(
+    uint8_t *base,
+    uint32_t off,
+    uint32_t spanBytes,
+    uint32_t *freeListHeads,
+    uint32_t *freeListMask,
+    uint64_t *freeListBytes
+) {
+    ch_gc_free_stamp_and_push(base, off, spanBytes, freeListHeads, freeListMask, freeListBytes);
+}
+
+void ch_gc_stamp_old_gen(uint8_t *base, uint32_t start, uint32_t end) {
+    uint32_t cur = start;
+    while (cur < end) {
+        uint8_t *raw = base + cur;
+        ChCellHeader hdr;
+        memcpy(&hdr, raw, sizeof(hdr));
+        uint32_t sz = ch_gc_cell_size(raw, hdr);
+        if ((hdr.flags & (uint8_t)CH_FLAG_OLD_GEN) == 0u) {
+            hdr.flags |= (uint8_t)CH_FLAG_OLD_GEN;
+            memcpy(raw, &hdr, sizeof(hdr));
+        }
+        cur += sz;
+    }
+}
+
 /* -------------------------------------------------------------------------
  * Incremental Tri-Color Marking Helpers
  * ------------------------------------------------------------------------- */

@@ -2219,7 +2219,9 @@ public final class JSVM: GCRootVisitor {
     @inline(__always)
     public func syncFromC() {
         heap.nurseryPtr = statePtr.pointee.nurseryPtr
-        heap.oldPtr = statePtr.pointee.oldPtr
+        if !heap.directWindowActive {
+            heap.oldPtr = statePtr.pointee.oldPtr
+        }
     }
 
     @inline(__always)
@@ -4671,7 +4673,7 @@ public final class JSVM: GCRootVisitor {
         // reset on every minor GC), and never push into HostArena before a potentially GC-triggering alloc.
         syncFromC()
         let aligned = UInt32(align8(MemoryLayout<ChStringExternalCell>.stride))
-        if heap.gcStress || heap.isPoisoned || aligned > heap.nurseryEnd &- heap.nurseryPtr {
+        if heap.gcStress || heap.isPoisoned || heap.directWindowActive || aligned > heap.nurseryEnd &- heap.nurseryPtr {
             return try allocStringInlineLocked(bytes: bytes)
         }
         var isAscii = true

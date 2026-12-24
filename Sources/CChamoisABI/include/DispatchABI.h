@@ -6134,6 +6134,23 @@ uint32_t ch_gc_free_list_alloc(
     uint32_t *freeListMask,
     uint64_t *freeListBytes
 );
+uint32_t ch_gc_free_list_pop_window(
+    uint8_t *base,
+    uint32_t minSize,
+    uint32_t *freeListHeads,
+    uint32_t *freeListMask,
+    uint64_t *freeListBytes,
+    uint32_t *outBlockSize
+);
+void ch_gc_free_list_return_span(
+    uint8_t *base,
+    uint32_t off,
+    uint32_t spanBytes,
+    uint32_t *freeListHeads,
+    uint32_t *freeListMask,
+    uint64_t *freeListBytes
+);
+void ch_gc_stamp_old_gen(uint8_t *base, uint32_t start, uint32_t end);
 
 #if !defined(__swift__)
 /* Stores undefined in n registers, two per store pair. The empty asm statements keep Clang from

@@ -182,6 +182,9 @@ extension JSVM {
         let cellBytes = MemoryLayout<ChStringExternalCell>.stride
         guard !heap.isPoisoned, heap.nurseryCapacityBytes >= cellBytes * 4 else { return nil }
         syncFromC()
+        if heap.directWindowActive {
+            heap.exitDirectWindowForHostArena()
+        }
         // Arena bytes do not fill the nursery, so a new buffer starts a minor GC when the arena
         // holds more bytes than the nursery can. The GC copies the live views and clears the arena.
         let canAppend = mergedCP == nil && appendBufferTail(tempRoot(at: lIdx), byteLen: lLen, extra: rLen) != nil
