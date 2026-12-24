@@ -1025,6 +1025,19 @@ public enum AOTEmitter {
                 labelPcs: &labelPcs
             )
             : [:]
+        // Detect tiled 2D in-place numeric stencils (e.g. Gauss-Seidel relaxation)
+        let gridStencils: [Int: GridStencilSpec] = if let lv = liveness, hasBackJump {
+            GridStencilOpt.detectLoops(
+                insts: decodedInsts,
+                nregs: nregs,
+                catchPcs: catchPcs,
+                liveness: lv,
+                pcToInstIdx: pcToInstIdx,
+                labelPcs: &labelPcs
+            )
+        } else {
+            [:]
+        }
         // Detect untyped JS array inner/nested loops for PACKED_DOUBLE / PACKED_SV fast loop versioning
         let arrayLoops: [Int: ArrayLoopSpec] = if let lv = liveness, hasBackJump {
             ArrayLoopOpt.detectLoops(
@@ -1033,6 +1046,7 @@ public enum AOTEmitter {
                 atoms: module.atoms,
                 nregs: nregs,
                 existingLoopPcs: Set(specializedLoops.keys).union(allocLoops.keys),
+                enclosingSkipPcs: Set(gridStencils.keys),
                 catchPcs: catchPcs,
                 liveness: lv,
                 pcToInstIdx: pcToInstIdx,
@@ -1442,6 +1456,11 @@ public enum AOTEmitter {
                     out += "    _propValidMask = 0u;\n"
                     mayBeCached.removeAll(keepingCapacity: true)
                 }
+            }
+            if let gridStencil = gridStencils[pc] {
+                knownConstTag.removeAll(keepingCapacity: true)
+                if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
+                GridStencilOpt.emitFastStencil(gridStencil, into: &out)
             }
             if let loop = specializedLoops[pc] {
                 knownConstTag.removeAll(keepingCapacity: true)

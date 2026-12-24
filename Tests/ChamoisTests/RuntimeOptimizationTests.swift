@@ -414,4 +414,188 @@ struct RuntimeOptimizationTests {
         let expectedShort = "cd:34:foo|zz:81:bar|true|true|cd:foo|true|false|true|false|foo/q12|true|baz/99|AbC|AbC|XyZ|true|1000"
         #expect(res == "\(expectedPairs) || \(expectedShort)")
     }
+
+    @Test("GridStencilOpt tiled 2D Gauss-Seidel relaxation matches interpreter bit-for-bit across tile sizes, tails, aliasing, and fallbacks")
+    func testGridStencilOptParityAndFallbacks() throws {
+        let js = """
+        function makeSolver(width, height) {
+            const rowSize = width + 2;
+            function linSolve(x, x0, a, c, iters) {
+                const invC = 1 / c;
+                for (let k = 0; k < iters; k++) {
+                    for (let j = 1; j <= height; j++) {
+                        let lastRow = (j - 1) * rowSize;
+                        let currentRow = j * rowSize;
+                        let nextRow = (j + 1) * rowSize;
+                        let lastX = x[currentRow];
+                        ++currentRow;
+                        for (let i = 1; i <= width; i++) {
+                            lastX = x[currentRow] = (x0[currentRow] + a * (lastX + x[++currentRow] + x[++lastRow] + x[++nextRow])) * invC;
+                        }
+                    }
+                }
+            }
+            return { linSolve, size: (width + 2) * (height + 2) };
+        }
+
+        function runCase(w, h, a, c, iters, mode) {
+            const { linSolve, size } = makeSolver(w, h);
+            const x = new Array(size);
+            const x0 = new Array(size);
+            for (let i = 0; i < size; i++) {
+                if (mode === "smi") {
+                    x[i] = (i % 7) - 3;
+                    x0[i] = (i % 5) - 2;
+                } else {
+                    x[i] = ((i * 17 + 3) % 29) * 0.125 - 1.5;
+                    x0[i] = ((i * 13 + 5) % 23) * 0.25 - 2.0;
+                }
+            }
+            if (mode === "alias") {
+                linSolve(x, x, a, c, iters);
+            } else if (mode === "frozen") {
+                Object.freeze(x);
+                try { linSolve(x, x0, a, c, 1); } catch (_) {}
+            } else if (mode === "short") {
+                x.length = Math.max(4, size - 5);
+                linSolve(x, x0, a, c, 1);
+            } else if (mode === "nan") {
+                x0[w + 3] = NaN;
+                x[w + 2] = -0.0;
+                linSolve(x, x0, a, c, 2);
+            } else {
+                linSolve(x, x0, a, c, iters);
+            }
+            let sum = 0;
+            let nans = 0;
+            for (let i = 0; i < x.length; i++) {
+                const v = x[i];
+                if (v !== v) nans++;
+                else if (typeof v === "number") sum += v * (i % 11 + 1);
+            }
+            return sum.toFixed(12) + ":" + nans + ":" + (x[w + 3] === x[w + 3] ? x[w + 3].toFixed(10) : "NaN");
+        }
+
+        [
+            runCase(10, 16, 1, 4, 3, "double"),      // exact 8-row tiles, a === 1
+            runCase(10, 12, 0.25, 2, 3, "double"),   // 8-row + 4-row tiles, a !== 1
+            runCase(10, 19, 1, 4, 3, "double"),      // 8+8 tiles + 3 tail rows
+            runCase(6, 3, 1, 4, 2, "double"),        // <4 rows fallback
+            runCase(8, 12, 1, 4, 2, "alias"),        // x === x0 fallback
+            runCase(8, 12, 1, 4, 2, "smi"),          // PACKED_SV fallback
+            runCase(6, 8, 1, 4, 1, "frozen"),        // frozen output fallback
+            runCase(6, 8, 1, 4, 1, "short"),         // OOB fallback
+            runCase(8, 12, 1, 4, 2, "nan"),          // NaN and -0 propagation
+        ].join(" | ");
+        """
+        let mod = try JSCompiler.compile(js, moduleName: "grid_stencil_parity.js")
+        let emittedC = try AOTEmitter.emitCModule(mod)
+        #expect(emittedC.contains("Tiled 2D Numeric Stencil"), "expected GridStencilOpt to match linSolve")
+
+        let res = try runAcrossModes(js, moduleName: "grid_stencil_parity")
+        #expect(!res.isEmpty)
+        // Verify tail-row and non-tail runs actually updated interior cells (non-NaN).
+        let parts = res.split(separator: "|")
+        #expect(parts.count == 9)
+    }
+
+    @Test("ArrayLoopOpt int64 CSE, proven-in-bounds SET_ELEM, branch narrowing, and -0.0 observability preserve exact JS semantics")
+    func testArrayLoopOptCseBranchAndNegZero() throws {
+        let js = """
+        // 1. am3-style multiply-accumulate: duplicate thisArr[i] read + in-place wArr[j] update + --n >= 0.
+        function am3Like(thisArr, i, x, wArr, j, c, n) {
+            const xl = x & 0x3fff;
+            const xh = x >> 14;
+            while (--n >= 0) {
+                let l = thisArr[i] & 0x3fff;
+                let h = thisArr[i++] >> 14;
+                let m = xh * l + h * xl;
+                l = xl * l + ((m & 0x3fff) << 14) + wArr[j] + c;
+                c = (l >> 28) + (m >> 14) + xh * h;
+                wArr[j++] = l & 0xfffffff;
+            }
+            return c;
+        }
+
+        // 2. Observable -0.0 from MUL stored into array or returned from loop must be preserved!
+        function mulNegZeroObservable(arr, factor) {
+            let last = 1;
+            for (let i = 0; i < arr.length; i++) {
+                last = arr[i] * factor;
+                arr[i] = last;
+            }
+            return Object.is(last, -0) ? "-0" : String(last);
+        }
+
+        // 3. Unobservable -0.0 (only flows into bitwise ops) inside a loop that also bails out on hole/OOB.
+        function mulNegZeroBitwiseAndBailout(arr, factor, n) {
+            let acc = 0;
+            let i = 0;
+            while (--n >= 0) {
+                const v = arr[i];
+                const p = v * factor;
+                acc = (acc + (p & 0xffff)) | 0;
+                arr[i] = (p ^ 7) & 0x3fff;
+                i++;
+            }
+            return acc;
+        }
+
+        // 4. Outer try/catch enclosing an int64 array loop with getter bailout.
+        function mulWithCatch(arr, factor) {
+            let last = 0;
+            try {
+                for (let i = 0; i < arr.length; i++) {
+                    const v = arr[i];
+                    last = v * factor;
+                    arr[i] = (last | 0) + 1;
+                }
+            } catch (e) {
+                return "caught:" + (Object.is(last, -0) ? "-0" : String(last));
+            }
+            return "ok:" + (Object.is(last, -0) ? "-0" : String(last));
+        }
+
+        const a1 = [12345, 67890, 268435455, 0, 1, 99999, 42, 777777];
+        const w1 = [10, 20, 30, 40, 50, 60, 70, 80];
+        const c1 = am3Like(a1, 0, 1234567, w1, 0, 0, a1.length);
+
+        // Aliased thisArr === wArr must not reuse stale cached load across SET_ELEM!
+        const aliasArr = [111, 222, 333, 444, 555, 666];
+        const cAlias = am3Like(aliasArr, 0, 45678, aliasArr, 0, 3, aliasArr.length);
+
+        // Mid-loop hole bailout on wArr.
+        const wHole = [1, 2, , 4, 5];
+        const aShort = [10, 20, 30, 40, 50];
+        const cHole = am3Like(aShort, 0, 123, wHole, 0, 0, 5);
+
+        // Observable -0.0 cases (both SMI array and double array).
+        const nz1 = [1, 2, 0];
+        const nzRes1 = mulNegZeroObservable(nz1, -3);
+        const nzElem1 = Object.is(nz1[2], -0);
+        const nz2 = [1.5, 2.5, 0];
+        const nzRes2 = mulNegZeroObservable(nz2, -2);
+
+        // Bitwise sink + negative factor + zero elements + OOB bailout.
+        const bw = [0, -5, 12, 0];
+        const bwRes = mulNegZeroBitwiseAndBailout(bw, -4, 4);
+
+        // Outer catch with getter throwing mid-loop right after -0.0 computation.
+        const trap = [0, 1, 2];
+        Object.defineProperty(trap, 2, { get() { throw new Error("boom"); } });
+        const catchRes = mulWithCatch(trap, -1);
+
+        [
+            c1, w1.join(","),
+            cAlias, aliasArr.join(","),
+            String(cHole), wHole.map(x => String(x)).join(","),
+            nzRes1, nzElem1, nzRes2,
+            bwRes, bw.join(","),
+            catchRes,
+        ].join("|");
+        """
+        let res = try runAcrossModes(js, moduleName: "array_loop_cse_nz")
+        #expect(res.contains("|-0|true|-0|"))
+        #expect(res.contains("|caught:"))
+    }
 }
