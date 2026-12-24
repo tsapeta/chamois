@@ -3820,6 +3820,69 @@ int32_t ch_re_replace_ascii(
     return 0;
 }
 
+int32_t ch_re_replace_discard_ascii(
+    const ChRegex *re,
+    const uint8_t *input,
+    size_t input_len,
+    size_t start_pos,
+    int32_t global,
+    int32_t sticky,
+    size_t replacement_len,
+    size_t *out_len,
+    int32_t *out_matched,
+    int32_t *out_last_index,
+    int32_t max_steps
+) {
+    *out_len = 0;
+    *out_matched = 0;
+    if (out_last_index) *out_last_index = 0;
+
+    if (!re) return -1;
+    if (start_pos > input_len) return 0;
+
+    int32_t caps[2];
+    size_t search_pos = global ? 0 : start_pos;
+    size_t next_copy = 0;
+    uint64_t total_len = 0;
+    int matched_any = 0;
+
+    for (;;) {
+        int32_t r = ch_re_exec_ascii(re, input, input_len, search_pos, sticky, caps, 2, max_steps);
+        if (r < 0) return -1;
+        if (r == 0) break;
+
+        matched_any = 1;
+        size_t m0 = (size_t)caps[0];
+        size_t m1 = (size_t)caps[1];
+
+        if (m0 >= next_copy) {
+            total_len += (uint64_t)(m0 - next_copy) + (uint64_t)replacement_len;
+            if (total_len > 0x0fffffffu) return -1;
+            next_copy = m1;
+        }
+
+        if (!global) {
+            if (sticky && out_last_index) *out_last_index = (int32_t)m1;
+            break;
+        }
+        if (m1 == m0) {
+            search_pos = m0 + 1;
+            if (search_pos > input_len) break;
+        } else {
+            search_pos = m1;
+        }
+    }
+
+    if (!matched_any) return 0;
+    if (next_copy < input_len) {
+        total_len += (uint64_t)(input_len - next_copy);
+        if (total_len > 0x0fffffffu) return -1;
+    }
+    *out_len = (size_t)total_len;
+    *out_matched = 1;
+    return 0;
+}
+
 /* ============================================================================
  * BMP WTF-8 Bytecode VM & Replace (for non-ASCII UTF-8 strings with ASCII regex)
  * ============================================================================ */

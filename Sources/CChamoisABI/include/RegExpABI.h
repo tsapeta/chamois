@@ -108,6 +108,23 @@ int32_t ch_re_replace_ascii(
     int32_t max_steps
 );
 
+/* Fast ASCII RegExp replace length-only pass for unread AOT results (no '$' substitution).
+ * Runs the identical match loop and computes *out_len, *out_matched, and *out_last_index
+ * without allocating or copying output string bytes. Returns 0 = ok, -1 = bailout. */
+int32_t ch_re_replace_discard_ascii(
+    const ChRegex *re,
+    const uint8_t *input,
+    size_t input_len,
+    size_t start_pos,
+    int32_t global,
+    int32_t sticky,
+    size_t replacement_len,
+    size_t *out_len,
+    int32_t *out_matched,
+    int32_t *out_last_index,
+    int32_t max_steps
+);
+
 /* Fast UTF-8/WTF-8 RegExp replace (same contract as ch_re_replace_ascii, requires
  * ch_re_is_utf8_safe(re) != 0; bails with -1 on 4-byte astral sequences). */
 int32_t ch_re_replace_utf8(

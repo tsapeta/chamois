@@ -1102,6 +1102,10 @@ public extension JSVM {
 
         // 1. First major GC empties the nursery and compacts live cells into old-gen.
         try collectMajorGC()
+        if !lazyErrorStacks.isEmpty {
+            try materializeAllLazyErrorStacks()
+            try collectMajorGC()
+        }
 
         // 2. Collect mapped .chbc UTF-8 blob address ranges and promote small/unmapped CH_CELL_STRING_EXT inline.
         var mappedBlobRanges: [(modIndex: Int, start: UInt, end: UInt)] = []
@@ -1977,10 +1981,15 @@ private extension JSVM {
             let b = weakSetBackings[id]!
             w.writeU32(id)
             w.writePtr(b.ownerPtr)
-            w.writeU32(UInt32(b.entries.count))
-            for e in b.entries {
-                w.writePtr(e.keyPtr)
-                w.writeU64(e.keyTag)
+            let t = b.table
+            let n = Int(t.pointee.count)
+            w.writeU32(t.pointee.liveCount)
+            if n > 0, let ents = t.pointee.entries {
+                for i in 0..<n where ents[i].alive != 0 {
+                    let raw = ents[i].key
+                    w.writePtr(HeapPtr32(unchecked: UInt32(truncatingIfNeeded: raw)))
+                    w.writeU64(raw & CH_PTAG_MASK)
+                }
             }
         }
 
@@ -3311,20 +3320,37 @@ private extension JSVM {
         }
 
         weakSetBackings.removeAll(keepingCapacity: true)
+        lazyErrorStacks.removeAll(keepingCapacity: true)
+        nextLazyErrorStackId = 1
         let wsCount = Int(try r.readU32())
         for _ in 0..<wsCount {
             let id = try r.readU32()
             let owner = try r.readPtr()
             let ec = Int(try r.readU32())
-            var ents: [JSWeakSetEntry] = []
-            ents.reserveCapacity(ec)
-            for _ in 0..<ec {
-                ents.append(JSWeakSetEntry(
-                    keyPtr: try r.readPtr(),
-                    keyTag: try r.readU64()
-                ))
+            let backing = JSWeakSetBacking(ownerPtr: owner)
+            if ec > 0 {
+                let t = backing.table
+                JSCollTables.reserve(t, ec)
+                for i in 0..<ec {
+                    let kp = try r.readPtr()
+                    let kt = try r.readU64()
+                    let raw = kt | UInt64(kp.raw)
+                    t.pointee.entries[i] = ChCollEntry(
+                        key: raw,
+                        value: JSValue.undefined.raw,
+                        hash: Self.collectionMix(raw),
+                        alive: 1,
+                        byAddress: 1,
+                        pad: 0
+                    )
+                }
+                t.pointee.count = UInt32(ec)
+                t.pointee.liveCount = UInt32(ec)
+                t.pointee.addressKeys = UInt32(ec)
+                t.pointee.minorGCs = UInt32.max
+                t.pointee.majorGCs = UInt32.max
             }
-            weakSetBackings[id] = JSWeakSetBacking(ownerPtr: owner, entries: ents)
+            weakSetBackings[id] = backing
         }
 
         weakRefBackings.removeAll(keepingCapacity: true)

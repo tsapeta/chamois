@@ -91,6 +91,8 @@ public final class VMCheckpoint: @unchecked Sendable {
     let weakMapBackings: [UInt32: JSWeakMapBacking]
     let weakSetBackings: [UInt32: JSWeakSetBacking]
     let weakRefBackings: [UInt32: JSWeakRefBacking]
+    let lazyErrorStacks: [UInt32: JSVM.LazyErrorStack]
+    let nextLazyErrorStackId: UInt32
     let finalizationRegistryBackings: [UInt32: JSFinalizationRegistryBacking]
     let arrayExpandos: [UInt32: JSValue]
     let nextCollectionId: UInt32
@@ -354,8 +356,13 @@ public final class VMCheckpoint: @unchecked Sendable {
         weakMapsCopy.reserveCapacity(vm.weakMapBackings.count)
         for (id, b) in vm.weakMapBackings { weakMapsCopy[id] = b.clone() }
         self.weakMapBackings = weakMapsCopy
-        self.weakSetBackings = vm.weakSetBackings
+        var weakSetsCopy: [UInt32: JSWeakSetBacking] = [:]
+        weakSetsCopy.reserveCapacity(vm.weakSetBackings.count)
+        for (id, b) in vm.weakSetBackings { weakSetsCopy[id] = b.clone() }
+        self.weakSetBackings = weakSetsCopy
         self.weakRefBackings = vm.weakRefBackings
+        self.lazyErrorStacks = vm.lazyErrorStacks
+        self.nextLazyErrorStackId = vm.nextLazyErrorStackId
         self.finalizationRegistryBackings = vm.finalizationRegistryBackings
         self.arrayExpandos = vm.arrayExpandos
         self.nextCollectionId = vm.nextCollectionId
@@ -805,8 +812,13 @@ extension JSVM {
         restoredWeakMaps.reserveCapacity(cp.weakMapBackings.count)
         for (id, b) in cp.weakMapBackings { restoredWeakMaps[id] = b.clone() }
         weakMapBackings = restoredWeakMaps
-        weakSetBackings = cp.weakSetBackings
+        var restoredWeakSets: [UInt32: JSWeakSetBacking] = [:]
+        restoredWeakSets.reserveCapacity(cp.weakSetBackings.count)
+        for (id, b) in cp.weakSetBackings { restoredWeakSets[id] = b.clone() }
+        weakSetBackings = restoredWeakSets
         weakRefBackings = cp.weakRefBackings
+        lazyErrorStacks = cp.lazyErrorStacks
+        nextLazyErrorStackId = cp.nextLazyErrorStackId
         finalizationRegistryBackings = cp.finalizationRegistryBackings
         arrayExpandos = cp.arrayExpandos
         nextCollectionId = cp.nextCollectionId
@@ -990,7 +1002,7 @@ extension JSVM {
             || !arrayExpandos.isEmpty || !finalizationRegistryBackings.isEmpty
         heap.hasActiveEphemerons = hasEph
         heap.hasActiveWeakRefs = hasEph || !weakSetBackings.isEmpty || !weakRefBackings.isEmpty
-            || !hostIdentityMap.isEmpty || activeWeakObjectCount > 0
+            || !lazyErrorStacks.isEmpty || !hostIdentityMap.isEmpty || activeWeakObjectCount > 0
 
         invalidatePICs()
         syncToC()
@@ -1008,6 +1020,7 @@ extension JSVM {
             for i in collCacheOwners.indices { collCacheOwners[i] = nil }
         }
         for i in mapBackingCache.indices { mapBackingCache[i] = (0, nil) }
+        for i in weakSetBackingCache.indices { weakSetBackingCache[i] = (0, nil) }
         for i in setBackingCache.indices { setBackingCache[i] = (0, nil) }
         for i in weakMapBackingCache.indices { weakMapBackingCache[i] = (0, nil) }
 

@@ -95,14 +95,27 @@ final class JSWeakMapBacking {
     deinit { JSCollTables.destroy(table) }
 }
 
-struct JSWeakSetEntry {
-    var keyPtr: HeapPtr32
-    var keyTag: UInt64
-}
-
-struct JSWeakSetBacking {
+/// The entries and hash index of a WeakSet live in `table` (isSet == CH_COLL_KIND_WEAKSET) so the
+/// interpreter and AOT can run WeakSet.prototype.has/add/delete directly in C.
+final class JSWeakSetBacking {
     var ownerPtr: HeapPtr32
-    var entries: [JSWeakSetEntry]
+    let table: UnsafeMutablePointer<ChCollTable>
+
+    init(ownerPtr: HeapPtr32) {
+        self.ownerPtr = ownerPtr
+        self.table = JSCollTables.make(kind: CH_COLL_KIND_WEAKSET)
+    }
+
+    init(ownerPtr: HeapPtr32, table: UnsafeMutablePointer<ChCollTable>) {
+        self.ownerPtr = ownerPtr
+        self.table = table
+    }
+
+    func clone() -> JSWeakSetBacking {
+        JSWeakSetBacking(ownerPtr: ownerPtr, table: JSCollTables.clone(table))
+    }
+
+    deinit { JSCollTables.destroy(table) }
 }
 
 struct JSWeakRefBacking {
@@ -331,22 +344,71 @@ extension JSVM {
         if !weakSetBackings.isEmpty {
             var next: [UInt32: JSWeakSetBacking] = [:]
             next.reserveCapacity(weakSetBackings.count)
-            for (id, var b) in weakSetBackings {
+            for (id, b) in weakSetBackings {
                 if let newOwner = resolveAlive(b.ownerPtr.raw) {
                     b.ownerPtr = HeapPtr32(unchecked: newOwner)
-                    var liveEntries: [JSWeakSetEntry] = []
-                    liveEntries.reserveCapacity(b.entries.count)
-                    for var e in b.entries {
-                        if let newKey = resolveAlive(e.keyPtr.raw) {
-                            e.keyPtr = HeapPtr32(unchecked: newKey)
-                            liveEntries.append(e)
+                    let t = b.table
+                    let n = Int(t.pointee.count)
+                    if n > 0, let ents = t.pointee.entries {
+                        var w = 0
+                        var anyChanged = false
+                        var anyYoung = false
+                        for i in 0..<n {
+                            if ents[i].alive == 0 {
+                                anyChanged = true
+                                continue
+                            }
+                            let oldRaw = ents[i].key
+                            let oldOff = UInt32(truncatingIfNeeded: oldRaw)
+                            if let newOff = resolveAlive(oldOff) {
+                                var e = ents[i]
+                                if newOff != oldOff {
+                                    e.key = (oldRaw & CH_PTAG_MASK) | UInt64(newOff)
+                                    anyChanged = true
+                                }
+                                if heap.isInNursery(newOff) { anyYoung = true }
+                                if w != i {
+                                    ents[w] = e
+                                    anyChanged = true
+                                } else if newOff != oldOff {
+                                    ents[w] = e
+                                }
+                                w += 1
+                            } else {
+                                anyChanged = true
+                            }
+                        }
+                        t.pointee.count = UInt32(w)
+                        t.pointee.liveCount = UInt32(w)
+                        t.pointee.addressKeys = UInt32(w)
+                        t.pointee.youngAddressKeys = anyYoung ? 1 : 0
+                        if w == 0 {
+                            JSCollTables.resetSlots(t, count: 0)
+                            t.pointee.minorGCs = 0
+                            t.pointee.majorGCs = 0
+                            t.pointee.validEpoch = 0
+                        } else if anyChanged {
+                            JSCollTables.resetSlots(t, count: 0)
+                            t.pointee.minorGCs = UInt32.max
+                            t.pointee.majorGCs = UInt32.max
+                            t.pointee.validEpoch = 0
                         }
                     }
-                    b.entries = liveEntries
                     next[id] = b
                 }
             }
             weakSetBackings = next
+        }
+        if !lazyErrorStacks.isEmpty {
+            var next: [UInt32: LazyErrorStack] = [:]
+            next.reserveCapacity(lazyErrorStacks.count)
+            for (id, var entry) in lazyErrorStacks {
+                if let newOwner = resolveAlive(entry.ownerPtr.raw) {
+                    entry.ownerPtr = HeapPtr32(unchecked: newOwner)
+                    next[id] = entry
+                }
+            }
+            lazyErrorStacks = next
         }
         if !weakRefBackings.isEmpty {
             var next: [UInt32: JSWeakRefBacking] = [:]
@@ -4123,8 +4185,10 @@ extension JSVM {
             let objIdx = vm.pushTempRoot(.object(objPtr))
             let id = vm.nextCollectionId
             vm.nextCollectionId &+= 1
-            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: cidAtom, value: .number(Double(id)), attrs: [])
-            vm.weakSetBackings[id] = JSWeakSetBacking(ownerPtr: vm.tempRoot(at: objIdx).asPtr!, entries: [])
+            try vm.setCollectionId(objIdx: objIdx, id: id, cidAtom: cidAtom)
+            let backing = JSWeakSetBacking(ownerPtr: vm.tempRoot(at: objIdx).asPtr!)
+            vm.weakSetBackings[id] = backing
+            vm.publishCollTable(id: id, owner: backing, table: backing.table)
             if iterIdx >= 0 {
                 let addFn = try vm.getPropertyThrowing(vm.tempRoot(at: objIdx), atomId: vm.internAtom("add"))
                 guard vm.isCallable(addFn) else {
@@ -4175,39 +4239,34 @@ extension JSVM {
         try defineBuiltin(wsProtoVal, name: JSVM.symToStringTag, value: try allocString("WeakSet", oldGen: true), attrs: .builtinMeta)
 
         try defineBuiltin(wsProtoVal, name: "has", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), let b = vm.weakSetBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.weakSetBacking(id) else {
                 throw VMError.jsException("TypeError: Method WeakSet.prototype.has called on incompatible receiver")
             }
-            guard let first = args.first, let (kp, kt) = weakKeyPtr(vm, first) else { return .bool(false) }
-            return .bool(b.entries.contains { $0.keyPtr == kp && $0.keyTag == kt })
+            guard let first = args.first, weakKeyPtr(vm, first) != nil else { return .bool(false) }
+            return .bool(vm.weakSetFind(b, first) != nil)
         }, name: "has", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(wsProtoVal, name: "add", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), var b = vm.weakSetBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.weakSetBacking(id) else {
                 throw VMError.jsException("TypeError: Method WeakSet.prototype.add called on incompatible receiver")
             }
-            guard let first = args.first, let (kp, kt) = weakKeyPtr(vm, first) else {
+            guard let first = args.first, weakKeyPtr(vm, first) != nil else {
                 throw VMError.jsException("TypeError: Invalid value used in weak set")
             }
-            if !b.entries.contains(where: { $0.keyPtr == kp && $0.keyTag == kt }) {
-                b.entries.append(JSWeakSetEntry(keyPtr: kp, keyTag: kt))
-                vm.weakSetBackings[id] = b
-            }
+            vm.weakSetAdd(b, key: first)
             return thisVal
         }, name: "add", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(wsProtoVal, name: "delete", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), var b = vm.weakSetBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.weakSetBacking(id) else {
                 throw VMError.jsException("TypeError: Method WeakSet.prototype.delete called on incompatible receiver")
             }
-            guard let first = args.first, let (kp, kt) = weakKeyPtr(vm, first) else { return .bool(false) }
-            if let idx = b.entries.firstIndex(where: { $0.keyPtr == kp && $0.keyTag == kt }) {
-                b.entries.remove(at: idx)
-                vm.weakSetBackings[id] = b
-                return .bool(true)
-            }
-            return .bool(false)
+            guard let first = args.first, weakKeyPtr(vm, first) != nil else { return .bool(false) }
+            return .bool(vm.weakSetDelete(b, key: first))
         }, name: "delete", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(wsProtoVal, atomId: internAtom("has")), CH_NATIVE_FAST_WEAKSET_HAS)
+        setNativeFastKind(getProperty(wsProtoVal, atomId: internAtom("add")), CH_NATIVE_FAST_WEAKSET_ADD)
+        setNativeFastKind(getProperty(wsProtoVal, atomId: internAtom("delete")), CH_NATIVE_FAST_WEAKSET_DELETE)
         try defineBuiltin(.object(globalObject), name: "WeakSet", value: wsCtor, attrs: .builtinMethod)
     }
 

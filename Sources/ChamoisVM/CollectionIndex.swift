@@ -167,6 +167,7 @@ extension JSIndexedCollection {
 extension JSMapBacking: JSIndexedCollection {}
 extension JSSetBacking: JSIndexedCollection {}
 extension JSWeakMapBacking: JSIndexedCollection {}
+extension JSWeakSetBacking: JSIndexedCollection {}
 
 /// A key prepared for an index operation: normalized (-0 becomes +0) and hashed.
 struct JSCollectionKey {
@@ -243,7 +244,7 @@ extension JSVM {
         var young = false
         var n = Int(t.pointee.count)
         if n > 0, let ents = t.pointee.entries {
-            if t.pointee.isSet == CH_COLL_KIND_WEAKMAP && Int(t.pointee.liveCount) < n {
+            if (t.pointee.isSet == CH_COLL_KIND_WEAKMAP || t.pointee.isSet == CH_COLL_KIND_WEAKSET) && Int(t.pointee.liveCount) < n {
                 var w = 0
                 for pos in 0..<n where ents[pos].alive != 0 {
                     if w != pos { ents[w] = ents[pos] }
@@ -497,6 +498,35 @@ extension JSVM {
 
     func weakMapDelete(_ b: JSWeakMapBacking, key rawKey: JSValue) -> Bool {
         guard let pos = weakMapFind(b, rawKey) else { return false }
+        collectionIndexRemove(b, position: pos)
+        let ents = b.table.pointee.entries!
+        ents[pos].alive = 0
+        ents[pos].key = JSValue.undefined.raw
+        ents[pos].value = JSValue.undefined.raw
+        b.liveCount -= 1
+        return true
+    }
+
+    func weakSetFind(_ b: JSWeakSetBacking, _ rawKey: JSValue) -> Int? {
+        collectionIndexRefresh(b)
+        return collectionIndexFind(b, weakMapKey(rawKey))
+    }
+
+    func weakSetAdd(_ b: JSWeakSetBacking, key rawKey: JSValue) {
+        collectionIndexRefresh(b)
+        let key = weakMapKey(rawKey)
+        if collectionIndexFind(b, key) != nil { return }
+        let t = b.table
+        let pos = Int(t.pointee.count)
+        JSCollTables.reserve(t, pos + 1)
+        t.pointee.entries[pos] = ChCollEntry(key: key.value.raw, value: JSValue.undefined.raw, hash: key.hash, alive: 1, byAddress: 1, pad: 0)
+        t.pointee.count = UInt32(pos + 1)
+        t.pointee.liveCount += 1
+        collectionIndexInsert(b, position: pos, key: key)
+    }
+
+    func weakSetDelete(_ b: JSWeakSetBacking, key rawKey: JSValue) -> Bool {
+        guard let pos = weakSetFind(b, rawKey) else { return false }
         collectionIndexRemove(b, position: pos)
         let ents = b.table.pointee.entries!
         ents[pos].alive = 0

@@ -1384,8 +1384,8 @@ extension JSVM {
                 try vm.defineOwnProperty(vm.tempRoot(at: errIdx), atomId: vm.internAtom("message"), value: msgVal, attrs: .builtinMethod)
             }
             let stackHeader = msgStr.isEmpty ? "SuppressedError" : "SuppressedError: \(msgStr)"
-            let stackVal = try vm.allocString(vm.captureStackTrace(header: stackHeader))
-            try vm.defineOwnProperty(vm.tempRoot(at: errIdx), atomId: vm.internAtom(JSVM.errorDataAtomName), value: stackVal, attrs: [])
+            let stackToken = vm.captureLazyErrorStack(owner: vm.tempRoot(at: errIdx).asPtr!, header: stackHeader)
+            try vm.defineOwnProperty(vm.tempRoot(at: errIdx), atomId: vm.internAtom(JSVM.errorDataAtomName), value: stackToken, attrs: [])
             try vm.defineOwnProperty(vm.tempRoot(at: errIdx), atomId: errorAtom, value: vm.tempRoot(at: mark), attrs: .builtinMethod)
             try vm.defineOwnProperty(vm.tempRoot(at: errIdx), atomId: suppressedAtom, value: vm.tempRoot(at: supIdx), attrs: .builtinMethod)
             return vm.tempRoot(at: errIdx)

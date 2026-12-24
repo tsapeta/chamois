@@ -660,6 +660,9 @@ typedef struct {
 #define CH_NATIVE_FAST_DV_GET_F64            163u
 #define CH_NATIVE_FAST_DV_SET_F64            164u
 #define CH_NATIVE_FAST_STR_FROM_CHAR_CODE    165u
+#define CH_NATIVE_FAST_WEAKSET_HAS           166u
+#define CH_NATIVE_FAST_WEAKSET_ADD           167u
+#define CH_NATIVE_FAST_WEAKSET_DELETE        168u
 
 #define CH_FREEZE_CACHE_SIZE                 256u
 #define CH_FREEZE_CACHE_MASK                 255u
@@ -1256,13 +1259,14 @@ typedef struct {
     uint32_t minorGCs;   /* HeapCage GC counts when Swift computed the address hashes */
     uint32_t majorGCs;
     uint32_t validEpoch;
-    uint32_t isSet;      /* 0 = Map, 1 = Set, 2 = WeakMap */
+    uint32_t isSet;      /* 0 = Map, 1 = Set, 2 = WeakMap, 3 = WeakSet */
     uint32_t pad;
 } ChCollTable;
 
 #define CH_COLL_KIND_MAP     0u
 #define CH_COLL_KIND_SET     1u
 #define CH_COLL_KIND_WEAKMAP 2u
+#define CH_COLL_KIND_WEAKSET 3u
 
 #define CH_COLL_EMPTY_SLOT   0u
 #define CH_COLL_DELETED_SLOT 0xffffffffu
@@ -2336,7 +2340,7 @@ struct ChAotHelpers {
     int (CH_PRESERVE_MOST *regExpExec)(
         ChVmState *vm, uint64_t thisVal, uint64_t arg0, int discardResult, uint64_t *outVal);
     int (CH_PRESERVE_MOST *strReplace)(
-        ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t arg1, uint64_t *outVal);
+        ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t arg1, int discardResult, uint64_t *outVal);
     void (CH_PRESERVE_MOST *initRegFrame)(
         ChVmState *vm, ChCallFrame *fp, uint64_t *fregs, uint32_t nregs,
         uint32_t fnId, uint32_t clOff, uint64_t thisVal);
@@ -8581,6 +8585,20 @@ static inline int ch_aot_coll_insert_in_cap(
     return 1;
 }
 
+static inline int ch_aot_is_weak_key(const uint8_t *cage, uint64_t raw) {
+    if (ch_is_object(raw) || ch_is_closure(raw)) {
+        return ch_as_ptr(raw) != 0u;
+    }
+    if (ch_is_cell(raw)) {
+        uint32_t off = ch_as_ptr(raw);
+        if (off == 0u) return 0;
+        ChCellHeader hdr;
+        memcpy(&hdr, cage + off, sizeof(hdr));
+        return hdr.kind == CH_CELL_SYMBOL && (hdr.aux & 1u) == 0u;
+    }
+    return 0;
+}
+
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_coll_get_fast(
     const ChVmState *vm,
     const uint8_t *cage,
@@ -8589,8 +8607,28 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_coll_get_fast(
     uint64_t keyArg,
     uint64_t *outRet
 ) {
-    if (__builtin_expect(!ch_is_native_fast_kind(cage, callee, CH_NATIVE_FAST_MAP_GET), 0)) return 0;
-    ChCollTable *t = ch_aot_coll_table(vm, cage, thisVal, 0u);
+    if (__builtin_expect(!ch_is_object(callee), 0)) return 0;
+    uint32_t fnOff = ch_as_ptr(callee);
+    if (__builtin_expect(fnOff == 0, 0)) return 0;
+    ChCellHeader fnHdr;
+    memcpy(&fnHdr, cage + fnOff, sizeof(fnHdr));
+    if (__builtin_expect(fnHdr.kind != CH_CELL_NATIVE_FN || (fnHdr.flags & CH_FLAG_JSI_HOST_FN) != 0, 0)) {
+        return 0;
+    }
+    if (fnHdr.aux == CH_NATIVE_FAST_WEAKMAP_GET) {
+        ChCollTable *t = ch_aot_coll_table(vm, cage, thisVal, CH_COLL_KIND_WEAKMAP);
+        if (__builtin_expect(t == NULL, 0)) return 0;
+        if (!ch_aot_is_weak_key(cage, keyArg)) {
+            *outRet = CH_ETAG_UNDEFINED;
+            return 1;
+        }
+        if (__builtin_expect(!ch_aot_coll_refresh_fast(vm, t), 0)) return 0;
+        int64_t pos = ch_aot_coll_find(cage, t, keyArg, ch_aot_coll_mix(keyArg));
+        *outRet = pos >= 0 ? t->entries[pos].value : CH_ETAG_UNDEFINED;
+        return 1;
+    }
+    if (__builtin_expect(fnHdr.aux != CH_NATIVE_FAST_MAP_GET, 0)) return 0;
+    ChCollTable *t = ch_aot_coll_table(vm, cage, thisVal, CH_COLL_KIND_MAP);
     if (__builtin_expect(t == NULL, 0)) return 0;
     uint64_t key;
     uint32_t hash;
@@ -8615,11 +8653,26 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_coll_has_fast(
     if (__builtin_expect(fnOff == 0, 0)) return 0;
     ChCellHeader fnHdr;
     memcpy(&fnHdr, cage + fnOff, sizeof(fnHdr));
-    if (__builtin_expect(fnHdr.kind != CH_CELL_NATIVE_FN || (fnHdr.flags & CH_FLAG_JSI_HOST_FN) != 0 ||
-                         (fnHdr.aux != CH_NATIVE_FAST_MAP_HAS && fnHdr.aux != CH_NATIVE_FAST_SET_HAS), 0)) {
+    if (__builtin_expect(fnHdr.kind != CH_CELL_NATIVE_FN || (fnHdr.flags & CH_FLAG_JSI_HOST_FN) != 0, 0)) {
         return 0;
     }
-    const uint32_t isSet = (fnHdr.aux == CH_NATIVE_FAST_SET_HAS) ? 1u : 0u;
+    if (fnHdr.aux == CH_NATIVE_FAST_WEAKMAP_HAS || fnHdr.aux == CH_NATIVE_FAST_WEAKSET_HAS) {
+        const uint32_t collKind = (fnHdr.aux == CH_NATIVE_FAST_WEAKSET_HAS) ? CH_COLL_KIND_WEAKSET : CH_COLL_KIND_WEAKMAP;
+        ChCollTable *t = ch_aot_coll_table(vm, cage, thisVal, collKind);
+        if (__builtin_expect(t == NULL, 0)) return 0;
+        if (!ch_aot_is_weak_key(cage, keyArg)) {
+            *outRet = CH_ETAG_FALSE;
+            return 1;
+        }
+        if (__builtin_expect(!ch_aot_coll_refresh_fast(vm, t), 0)) return 0;
+        int64_t pos = ch_aot_coll_find(cage, t, keyArg, ch_aot_coll_mix(keyArg));
+        *outRet = pos >= 0 ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+        return 1;
+    }
+    if (__builtin_expect(fnHdr.aux != CH_NATIVE_FAST_MAP_HAS && fnHdr.aux != CH_NATIVE_FAST_SET_HAS, 0)) {
+        return 0;
+    }
+    const uint32_t isSet = (fnHdr.aux == CH_NATIVE_FAST_SET_HAS) ? CH_COLL_KIND_SET : CH_COLL_KIND_MAP;
     ChCollTable *t = ch_aot_coll_table(vm, cage, thisVal, isSet);
     if (__builtin_expect(t == NULL, 0)) return 0;
     uint64_t key;
@@ -8641,8 +8694,30 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_coll_set_fast(
     uint64_t valArg,
     uint64_t *outRet
 ) {
-    if (__builtin_expect(!ch_is_native_fast_kind(cage, callee, CH_NATIVE_FAST_MAP_SET), 0)) return 0;
-    ChCollTable *t = ch_aot_coll_table(vm, cage, thisVal, 0u);
+    if (__builtin_expect(!ch_is_object(callee), 0)) return 0;
+    uint32_t fnOff = ch_as_ptr(callee);
+    if (__builtin_expect(fnOff == 0, 0)) return 0;
+    ChCellHeader fnHdr;
+    memcpy(&fnHdr, cage + fnOff, sizeof(fnHdr));
+    if (__builtin_expect(fnHdr.kind != CH_CELL_NATIVE_FN || (fnHdr.flags & CH_FLAG_JSI_HOST_FN) != 0, 0)) {
+        return 0;
+    }
+    if (fnHdr.aux == CH_NATIVE_FAST_WEAKMAP_SET) {
+        ChCollTable *t = ch_aot_coll_table(vm, cage, thisVal, CH_COLL_KIND_WEAKMAP);
+        if (__builtin_expect(t == NULL || !ch_aot_is_weak_key(cage, keyArg), 0)) return 0;
+        if (__builtin_expect(!ch_aot_coll_refresh_fast(vm, t), 0)) return 0;
+        uint32_t hash = ch_aot_coll_mix(keyArg);
+        int64_t pos = ch_aot_coll_find(cage, t, keyArg, hash);
+        if (pos >= 0) {
+            t->entries[pos].value = valArg;
+        } else if (__builtin_expect(!ch_aot_coll_insert_in_cap(vm, t, keyArg, hash, 1, valArg), 0)) {
+            return 0;
+        }
+        *outRet = thisVal;
+        return 1;
+    }
+    if (__builtin_expect(fnHdr.aux != CH_NATIVE_FAST_MAP_SET, 0)) return 0;
+    ChCollTable *t = ch_aot_coll_table(vm, cage, thisVal, CH_COLL_KIND_MAP);
     if (__builtin_expect(t == NULL, 0)) return 0;
     uint64_t key;
     uint32_t hash;
@@ -8667,8 +8742,28 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_coll_add_fast(
     uint64_t keyArg,
     uint64_t *outRet
 ) {
-    if (__builtin_expect(!ch_is_native_fast_kind(cage, callee, CH_NATIVE_FAST_SET_ADD), 0)) return 0;
-    ChCollTable *t = ch_aot_coll_table(vm, cage, thisVal, 1u);
+    if (__builtin_expect(!ch_is_object(callee), 0)) return 0;
+    uint32_t fnOff = ch_as_ptr(callee);
+    if (__builtin_expect(fnOff == 0, 0)) return 0;
+    ChCellHeader fnHdr;
+    memcpy(&fnHdr, cage + fnOff, sizeof(fnHdr));
+    if (__builtin_expect(fnHdr.kind != CH_CELL_NATIVE_FN || (fnHdr.flags & CH_FLAG_JSI_HOST_FN) != 0, 0)) {
+        return 0;
+    }
+    if (fnHdr.aux == CH_NATIVE_FAST_WEAKSET_ADD) {
+        ChCollTable *t = ch_aot_coll_table(vm, cage, thisVal, CH_COLL_KIND_WEAKSET);
+        if (__builtin_expect(t == NULL || !ch_aot_is_weak_key(cage, keyArg), 0)) return 0;
+        if (__builtin_expect(!ch_aot_coll_refresh_fast(vm, t), 0)) return 0;
+        uint32_t hash = ch_aot_coll_mix(keyArg);
+        int64_t pos = ch_aot_coll_find(cage, t, keyArg, hash);
+        if (pos < 0 && __builtin_expect(!ch_aot_coll_insert_in_cap(vm, t, keyArg, hash, 1, CH_ETAG_UNDEFINED), 0)) {
+            return 0;
+        }
+        *outRet = thisVal;
+        return 1;
+    }
+    if (__builtin_expect(fnHdr.aux != CH_NATIVE_FAST_SET_ADD, 0)) return 0;
+    ChCollTable *t = ch_aot_coll_table(vm, cage, thisVal, CH_COLL_KIND_SET);
     if (__builtin_expect(t == NULL, 0)) return 0;
     uint64_t key;
     uint32_t hash;
@@ -8740,7 +8835,7 @@ extern CH_PRESERVE_MOST int ch_aot_regexp_test_fast(
 extern CH_PRESERVE_MOST int ch_aot_regexp_exec_fast(
     ChVmState *vm, uint64_t thisVal, uint64_t arg0, int discardResult, uint64_t *outVal);
 extern CH_PRESERVE_MOST int ch_aot_str_replace_fast(
-    ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t arg1, uint64_t *outVal);
+    ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t arg1, int discardResult, uint64_t *outVal);
 #else
 static inline int ch_aot_array_index_of_fast(
     ChVmState *vm, uint64_t thisVal, uint64_t search, uint64_t *outVal
@@ -8763,9 +8858,9 @@ static inline int ch_aot_regexp_exec_fast(
     return vm->aotHelpers->regExpExec(vm, thisVal, arg0, discardResult, outVal);
 }
 static inline int ch_aot_str_replace_fast(
-    ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t arg1, uint64_t *outVal
+    ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t arg1, int discardResult, uint64_t *outVal
 ) {
-    return vm->aotHelpers->strReplace(vm, thisVal, arg0, arg1, outVal);
+    return vm->aotHelpers->strReplace(vm, thisVal, arg0, arg1, discardResult, outVal);
 }
 #endif /* !defined(CH_AOT_MODULE) */
 #endif /* !defined(__swift__) */

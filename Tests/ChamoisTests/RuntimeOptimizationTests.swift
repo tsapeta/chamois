@@ -1,0 +1,269 @@
+import Chamois
+import ChamoisCore
+@testable import ChamoisVM
+import Foundation
+import Testing
+
+@Suite("Runtime Optimizations: Lazy Error Stacks, Dict Keys, WeakSet Fast Paths, Unread Replace")
+struct RuntimeOptimizationTests {
+    private func runAcrossModes(_ source: String, moduleName: String, checkAOT: Bool = true) throws -> String {
+        let vm = JSVM()
+        let baseline = vm.readString(try vm.evaluate(source)) ?? ""
+
+        // Small nursery (4 KiB)
+        do {
+            let smallVm = JSVM(nurseryBytes: 4096, oldSemiSpaceBytes: 4 * 1024 * 1024)
+            let got = smallVm.readString(try smallVm.evaluate(source)) ?? ""
+            #expect(got == baseline, "small nursery mismatch")
+        }
+
+        // gcStress = true
+        do {
+            let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 4 * 1024 * 1024)
+            stressVm.heap.gcStress = true
+            let got = stressVm.readString(try stressVm.evaluate(source)) ?? ""
+            #expect(got == baseline, "gcStress mismatch")
+        }
+
+        // Opt-in JIT (when supported)
+        do {
+            let jitVm = JSVM()
+            jitVm.jitEnabled = true
+            let got = jitVm.readString(try jitVm.evaluate(source)) ?? ""
+            #expect(got == baseline, "JIT mismatch")
+        }
+
+        // AOT with Clang UBSan + gcStress
+        if checkAOT {
+            let aotVm = JSVM()
+            let (aotVal, aotLib) = try aotVm.evaluateAOT(source, moduleName: "\(moduleName)_ubsan", ubsan: true)
+            withExtendedLifetime(aotLib) {
+                let got = aotVm.readString(aotVal) ?? ""
+                #expect(got == baseline, "AOT UBSan mismatch")
+            }
+
+            let aotStressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 4 * 1024 * 1024)
+            aotStressVm.heap.gcStress = true
+            let (sVal, sLib) = try aotStressVm.evaluateAOT(source, moduleName: "\(moduleName)_stress")
+            withExtendedLifetime(sLib) {
+                let got = aotStressVm.readString(sVal) ?? ""
+                #expect(got == baseline, "AOT gcStress mismatch")
+            }
+        }
+
+        return baseline
+    }
+
+    @Test("Lazy Error.stack materializes accurately across frozen errors, AggregateError, SuppressedError, GC, checkpoints, and .chsnap")
+    func testLazyErrorStack() throws {
+        let js = """
+        function innerThrow(msg) {
+            throw new TypeError(msg);
+        }
+        function midThrow(msg) {
+            return innerThrow(msg);
+        }
+        // Unread errors should never break Error.isError or GC cleanup.
+        let caughtCount = 0;
+        for (let i = 0; i < 64; i++) {
+            try {
+                midThrow("u" + i);
+            } catch (e) {
+                if (Error.isError(e) && e.message === "u" + i) caughtCount++;
+            }
+        }
+        // Read stack on a frozen error (materializes into internal slot even when frozen).
+        let frozenErr;
+        try { midThrow("frozen-msg"); } catch (e) { frozenErr = Object.freeze(e); }
+        const s1 = frozenErr.stack;
+        const s2 = frozenErr.stack;
+
+        // AggregateError and SuppressedError lazy stack capture.
+        function makeAgg() { return new AggregateError([new Error("a")], "agg-msg"); }
+        function makeSup() { return new SuppressedError(new Error("e1"), new Error("e2"), "sup-msg"); }
+        const agg = makeAgg();
+        const sup = makeSup();
+        const aggHas = agg.stack.indexOf("AggregateError: agg-msg") === 0 && agg.stack.indexOf("makeAgg") >= 0;
+        const supHas = sup.stack.indexOf("SuppressedError: sup-msg") === 0 && sup.stack.indexOf("makeSup") >= 0;
+        const hasFrames = s1 === s2
+            && s1.indexOf("TypeError: frozen-msg") === 0
+            && s1.indexOf("innerThrow") >= 0
+            && s1.indexOf("midThrow") >= 0;
+        [caughtCount, hasFrames, aggHas, supHas, Error.isError(agg), Error.isError(sup)].join("|");
+        """
+        let res = try runAcrossModes(js, moduleName: "lazy_err_stack")
+        #expect(res == "64|true|true|true|true|true")
+
+        // Verify VMCheckpoint rollback/fork and .chsnap preserve unread lazy Error stacks.
+        let vm = JSVM()
+        _ = try vm.evaluate("""
+        function buildLazyErr() {
+            return new RangeError("snap-err");
+        }
+        globalThis.__lazyErr = buildLazyErr();
+        """)
+        let cp = try vm.checkpoint()
+        let fork = try cp.fork()
+        let forkStack = fork.readString(try fork.evaluate("globalThis.__lazyErr.stack")) ?? ""
+        #expect(forkStack.hasPrefix("RangeError: snap-err"))
+        #expect(forkStack.contains("buildLazyErr"))
+
+        let snapData = try vm.serializeSnapshot()
+        let restored = try JSVM(snapshotData: snapData)
+        let restoredStack = restored.readString(try restored.evaluate("globalThis.__lazyErr.stack")) ?? ""
+        #expect(restoredStack.hasPrefix("RangeError: snap-err"))
+        #expect(restoredStack.contains("buildLazyErr"))
+    }
+
+    @Test("DictionaryShape cached keys stay accurate across additions, deletes, and descriptor changes")
+    func testDictionaryShapeKeyCache() throws {
+        let js = """
+        const obj = {};
+        // Push obj into dictionary mode via delete churn.
+        for (let i = 0; i < 40; i++) obj["k" + i] = i;
+        for (let i = 0; i < 30; i++) delete obj["k" + i];
+        const before = Object.keys(obj).join(",");
+        const beforeAgain = Object.keys(obj).join(",");
+        // Toggle enumerable to false -> must invalidate enum key cache.
+        Object.defineProperty(obj, "k32", { enumerable: false });
+        const afterNonEnum = Object.keys(obj).join(",");
+        const allNames = Object.getOwnPropertyNames(obj).join(",");
+        // Delete + add a fresh key -> must invalidate both caches.
+        delete obj.k35;
+        obj.fresh = 99;
+        const afterMut = Object.keys(obj).join(",");
+        // Toggle enumerable back to true -> must reappear in keys.
+        Object.defineProperty(obj, "k32", { enumerable: true });
+        const afterReEnum = Object.keys(obj).join(",");
+        [before === beforeAgain, before, afterNonEnum, allNames, afterMut, afterReEnum].join("|");
+        """
+        let res = try runAcrossModes(js, moduleName: "dict_key_cache")
+        let expected = [
+            "true",
+            "k30,k31,k32,k33,k34,k35,k36,k37,k38,k39",
+            "k30,k31,k33,k34,k35,k36,k37,k38,k39",
+            "k30,k31,k32,k33,k34,k35,k36,k37,k38,k39",
+            "k30,k31,k33,k34,k36,k37,k38,k39,fresh",
+            "k30,k31,k32,k33,k34,k36,k37,k38,k39,fresh",
+        ].joined(separator: "|")
+        #expect(res == expected)
+    }
+
+    @Test("WeakSet ChCollTable C and AOT fast paths handle add, has, delete, invalid keys, GC, checkpoints, and .chsnap")
+    func testWeakSetFastPaths() throws {
+        let js = """
+        function runWeakSet() {
+            const ws = new WeakSet();
+            const keys = [];
+            for (let i = 0; i < 60; i++) {
+                const o = { id: i };
+                keys.push(o);
+                if (ws.add(o) !== ws) return "bad-return";
+            }
+            // Add transient objects that become garbage across GC.
+            for (let i = 0; i < 80; i++) {
+                ws.add({ temp: i });
+            }
+            let hits = 0;
+            for (let i = 0; i < keys.length; i++) {
+                if (ws.has(keys[i])) hits++;
+            }
+            let deleted = 0;
+            for (let i = 0; i < keys.length; i += 2) {
+                if (ws.delete(keys[i])) deleted++;
+                if (ws.delete(keys[i])) deleted += 1000;
+            }
+            let remaining = 0;
+            for (let i = 0; i < keys.length; i++) {
+                if (ws.has(keys[i])) remaining++;
+            }
+            // Primitives are valid false returns for has/delete, TypeError for add.
+            const primHas = ws.has(42) || ws.has("x") || ws.has(null) || ws.has(undefined);
+            const primDel = ws.delete(42) || ws.delete("x") || ws.delete(null);
+            let threw = false;
+            try { ws.add(123); } catch (e) { threw = e instanceof TypeError; }
+            return [hits, deleted, remaining, primHas, primDel, threw].join("|");
+        }
+        // Call multiple times so interpreter quickening and AOT/JIT fast paths all trigger.
+        let out = "";
+        for (let r = 0; r < 25; r++) out = runWeakSet();
+        out;
+        """
+        let res = try runAcrossModes(js, moduleName: "weakset_fast")
+        #expect(res == "60|30|30|false|false|true")
+
+        // Verify VMCheckpoint fork + .chsnap snapshot round-trip with WeakSet.
+        let vm = JSVM()
+        _ = try vm.evaluate("""
+        globalThis.__wsObj = { tag: "keep" };
+        globalThis.__wsOther = { tag: "other" };
+        globalThis.__ws = new WeakSet([globalThis.__wsObj]);
+        """)
+        let cp = try vm.checkpoint()
+        let fork = try cp.fork()
+        let forkRes = fork.readString(try fork.evaluate("""
+        [
+            globalThis.__ws.has(globalThis.__wsObj),
+            globalThis.__ws.has(globalThis.__wsOther),
+            globalThis.__ws.delete(globalThis.__wsObj),
+            globalThis.__ws.has(globalThis.__wsObj),
+        ].join("|")
+        """)) ?? ""
+        #expect(forkRes == "true|false|true|false")
+
+        let snap = try vm.serializeSnapshot()
+        let restored = try JSVM(snapshotData: snap)
+        let snapRes = restored.readString(try restored.evaluate("""
+        [
+            globalThis.__ws.has(globalThis.__wsObj),
+            globalThis.__ws.has(globalThis.__wsOther),
+        ].join("|")
+        """)) ?? ""
+        #expect(snapRes == "true|false")
+    }
+
+    @Test("Unread AOT String.prototype.replace preserves lastIndex and matches interpreter on all flags and replacements")
+    func testUnreadStringReplace() throws {
+        let js = """
+        function runUnread() {
+            const s = "alpha 123 beta 456 gamma";
+            const gRe = /[0-9]+/g;
+            gRe.lastIndex = 7;
+            s.replace(gRe, "");
+            const afterG = gRe.lastIndex;
+
+            const yRe = /[a-z]+/y;
+            yRe.lastIndex = 0;
+            s.replace(yRe, "X");
+            const afterYHit = yRe.lastIndex;
+            s.replace(yRe, "X");
+            const afterYMiss = yRe.lastIndex;
+
+            const plainRe = /beta/;
+            plainRe.lastIndex = 9;
+            s.replace(plainRe, "");
+            const afterPlain = plainRe.lastIndex;
+
+            // Global with $ substitution and non-matching global still reset lastIndex to 0.
+            const gDollar = /([0-9]+)/g;
+            gDollar.lastIndex = 5;
+            s.replace(gDollar, "[$1]");
+            const afterGDollar = gDollar.lastIndex;
+
+            const gMiss = /zzzz/g;
+            gMiss.lastIndex = 4;
+            s.replace(gMiss, "");
+            const afterGMiss = gMiss.lastIndex;
+
+            // Read result still works normally right alongside unread calls.
+            const kept = s.replace(/[0-9]+/g, "#");
+            return [afterG, afterYHit, afterYMiss, afterPlain, afterGDollar, afterGMiss, kept].join("|");
+        }
+        let res = "";
+        for (let i = 0; i < 30; i++) res = runUnread();
+        res;
+        """
+        let res = try runAcrossModes(js, moduleName: "unread_replace")
+        #expect(res == "0|5|0|9|0|0|alpha # beta # gamma")
+    }
+}

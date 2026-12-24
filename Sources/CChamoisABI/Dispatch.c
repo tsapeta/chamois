@@ -3112,7 +3112,7 @@ static int ch_interp_coll_rebuild(const ChVmState *vm, ChCollTable *t) {
     const uint32_t mask = cap - 1u;
     uint32_t n = t->count;
     ChCollEntry *ents = t->entries;
-    if (t->isSet == CH_COLL_KIND_WEAKMAP && t->liveCount < n) {
+    if ((t->isSet == CH_COLL_KIND_WEAKMAP || t->isSet == CH_COLL_KIND_WEAKSET) && t->liveCount < n) {
         uint32_t w = 0u;
         for (uint32_t pos = 0u; pos < n; pos++) {
             if (ents[pos].alive != 0u) {
@@ -3279,8 +3279,10 @@ static inline int ch_interp_is_weak_key(const uint8_t *cage, uint64_t raw) {
  * keys, entry growth, and post-GC index rebuilds. Only BigInt keys, invalid WeakMap.set keys, or
  * C heap OOM fall back to Swift. Never allocates in the GC cage. */
 static int ch_interp_coll_op(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
-    if (kind >= CH_NATIVE_FAST_WEAKMAP_GET && kind <= CH_NATIVE_FAST_WEAKMAP_DELETE) {
-        ChCollTable *t = ch_interp_coll_table(vm, thisVal, CH_COLL_KIND_WEAKMAP);
+    if ((kind >= CH_NATIVE_FAST_WEAKMAP_GET && kind <= CH_NATIVE_FAST_WEAKMAP_DELETE) ||
+        (kind >= CH_NATIVE_FAST_WEAKSET_HAS && kind <= CH_NATIVE_FAST_WEAKSET_DELETE)) {
+        const uint32_t isWeakSet = (kind >= CH_NATIVE_FAST_WEAKSET_HAS && kind <= CH_NATIVE_FAST_WEAKSET_DELETE) ? 1u : 0u;
+        ChCollTable *t = ch_interp_coll_table(vm, thisVal, isWeakSet ? CH_COLL_KIND_WEAKSET : CH_COLL_KIND_WEAKMAP);
         if (t == NULL) return 0;
         const uint8_t *cage = vm->cageBase;
         const uint64_t rawKey = argc > 0u ? args[0] : CH_ETAG_UNDEFINED;
@@ -3289,11 +3291,12 @@ static int ch_interp_coll_op(ChVmState *vm, uint32_t kind, uint64_t thisVal, con
                 *out = CH_ETAG_UNDEFINED;
                 return 1;
             }
-            if (kind == CH_NATIVE_FAST_WEAKMAP_HAS || kind == CH_NATIVE_FAST_WEAKMAP_DELETE) {
+            if (kind == CH_NATIVE_FAST_WEAKMAP_HAS || kind == CH_NATIVE_FAST_WEAKMAP_DELETE ||
+                kind == CH_NATIVE_FAST_WEAKSET_HAS || kind == CH_NATIVE_FAST_WEAKSET_DELETE) {
                 *out = CH_ETAG_FALSE;
                 return 1;
             }
-            return 0; /* WeakMap.prototype.set throws TypeError via Swift */
+            return 0; /* WeakMap.set / WeakSet.add throws TypeError via Swift */
         }
         if (!ch_interp_coll_refresh(vm, t)) return 0;
         const uint32_t hash = ch_coll_mix(rawKey);
@@ -3304,6 +3307,7 @@ static int ch_interp_coll_op(ChVmState *vm, uint32_t kind, uint64_t thisVal, con
             *out = pos >= 0 ? t->entries[pos].value : CH_ETAG_UNDEFINED;
             return 1;
         case CH_NATIVE_FAST_WEAKMAP_HAS:
+        case CH_NATIVE_FAST_WEAKSET_HAS:
             *out = pos >= 0 ? CH_ETAG_TRUE : CH_ETAG_FALSE;
             return 1;
         case CH_NATIVE_FAST_WEAKMAP_SET: {
@@ -3316,7 +3320,15 @@ static int ch_interp_coll_op(ChVmState *vm, uint32_t kind, uint64_t thisVal, con
             *out = thisVal;
             return 1;
         }
-        case CH_NATIVE_FAST_WEAKMAP_DELETE: {
+        case CH_NATIVE_FAST_WEAKSET_ADD: {
+            if (pos < 0 && !ch_interp_coll_append(vm, t, rawKey, hash, 1, CH_ETAG_UNDEFINED, slotIdx)) {
+                return 0;
+            }
+            *out = thisVal;
+            return 1;
+        }
+        case CH_NATIVE_FAST_WEAKMAP_DELETE:
+        case CH_NATIVE_FAST_WEAKSET_DELETE: {
             if (pos < 0) {
                 *out = CH_ETAG_FALSE;
                 return 1;
@@ -6025,8 +6037,8 @@ static int ch_interp_regexp_test_exec(
     return ch_interp_regexp_test_exec_ex(vm, isExec, 0, thisVal, args, argc, out);
 }
 
-static __attribute__((noinline)) int ch_interp_str_replace_regexp(
-    ChVmState *vm, uint64_t thisVal, uint64_t rxArg, uint64_t repArg, uint64_t *out
+static __attribute__((noinline)) int ch_interp_str_replace_regexp_ex(
+    ChVmState *vm, int discardResult, uint64_t thisVal, uint64_t rxArg, uint64_t repArg, uint64_t *out
 ) {
     const uint8_t *cage = vm->cageBase;
     if (vm->regExpFastCache == NULL || vm->regExpCacheEpoch != vm->majorGCs ||
@@ -6129,6 +6141,49 @@ static __attribute__((noinline)) int ch_interp_str_replace_regexp(
             return 1;
         }
         startIdx = (size_t)(uint32_t)liVal;
+    }
+    if (discardResult && sIsAscii && rIsAscii && (rLen == 0u || memchr(rPtr, '$', (size_t)rLen) == NULL)) {
+        const uint32_t avail = vm->nurseryEnd >= vm->nurseryPtr ? (vm->nurseryEnd - vm->nurseryPtr) : 0u;
+        if (!isGlobal && !isSticky) {
+            const uint64_t maxCell = ((uint64_t)sizeof(ChStringInlineCell) + (uint64_t)sLen + (uint64_t)rLen + 7u) & ~(uint64_t)7u;
+            if (maxCell <= (uint64_t)avail) {
+                const int32_t trc = ch_re_test_ascii(nre, sPtr, (size_t)sLen, 0u, 0, NULL, NULL, 0);
+                if (trc == 0 || trc == 1) {
+                    *out = CH_ETAG_UNDEFINED;
+                    return 1;
+                }
+                return 0;
+            }
+        }
+        size_t discLen = 0;
+        int32_t discMatched = 0;
+        int32_t discLastIdx = 0;
+        const int32_t drc = ch_re_replace_discard_ascii(
+            nre, sPtr, (size_t)sLen, startIdx, isGlobal ? 1 : 0, isSticky ? 1 : 0,
+            (size_t)rLen, &discLen, &discMatched, &discLastIdx, 0
+        );
+        if (drc != 0) return 0;
+        if (discMatched == 0) {
+            if (isGlobal || isSticky) {
+                const uint32_t zeroSv = CH_STAG_SMI;
+                memcpy(vm->cageBase + rxOff + sizeof(ChObjectCell) + 8u, &zeroSv, 4);
+            }
+            *out = CH_ETAG_UNDEFINED;
+            return 1;
+        }
+        const uint64_t needCell = discLen <= 1u ? 0u : (((uint64_t)sizeof(ChStringInlineCell) + (uint64_t)discLen + 7u) & ~(uint64_t)7u);
+        if (needCell <= (uint64_t)avail) {
+            if (isGlobal) {
+                const uint32_t zeroSv = CH_STAG_SMI;
+                memcpy(vm->cageBase + rxOff + sizeof(ChObjectCell) + 8u, &zeroSv, 4);
+            } else if (isSticky) {
+                const uint32_t endSv = ((uint32_t)discLastIdx << 3) | CH_STAG_SMI;
+                memcpy(vm->cageBase + rxOff + sizeof(ChObjectCell) + 8u, &endSv, 4);
+            }
+            *out = CH_ETAG_UNDEFINED;
+            return 1;
+        }
+        return 0;
     }
     uint8_t inlineBuf[1024];
     uint8_t *outBuf = NULL;
@@ -6452,8 +6507,8 @@ static __attribute__((noinline)) int ch_interp_str_split_regexp(
     return 1;
 }
 
-static __attribute__((noinline)) int ch_interp_str_replace_fast(
-    ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t arg1, uint64_t *out
+static __attribute__((noinline)) int ch_interp_str_replace_fast_ex(
+    ChVmState *vm, int discardResult, uint64_t thisVal, uint64_t arg0, uint64_t arg1, uint64_t *out
 ) {
     if (vm->gcStress != 0 || !ch_is_string(thisVal) || !ch_is_string(arg1)) {
         return 0;
@@ -6509,6 +6564,10 @@ static __attribute__((noinline)) int ch_interp_str_replace_fast(
         if (__builtin_expect(dstOff + cellSize > vm->nurseryEnd || dstOff + cellSize < dstOff, 0)) {
             return 0;
         }
+        if (discardResult) {
+            *out = CH_ETAG_UNDEFINED;
+            return 1;
+        }
         vm->nurseryPtr = dstOff + cellSize;
         uint8_t *wCage = vm->cageBase;
         ChStringInlineCell sc = { { CH_CELL_STRING_INLINE, CH_FLAG_ASCII, 0, outLen }, 0, 0 };
@@ -6525,7 +6584,13 @@ static __attribute__((noinline)) int ch_interp_str_replace_fast(
     if (!ch_is_object(arg0)) {
         return 0;
     }
-    return ch_interp_str_replace_regexp(vm, thisVal, arg0, arg1, out);
+    return ch_interp_str_replace_regexp_ex(vm, discardResult, thisVal, arg0, arg1, out);
+}
+
+static inline int ch_interp_str_replace_fast(
+    ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t arg1, uint64_t *out
+) {
+    return ch_interp_str_replace_fast_ex(vm, 0, thisVal, arg0, arg1, out);
 }
 
 static __attribute__((noinline)) int ch_interp_array_includes_fast(
@@ -6722,9 +6787,9 @@ CH_NOINLINE CH_PRESERVE_MOST int ch_aot_regexp_exec_fast(
 }
 
 CH_NOINLINE CH_PRESERVE_MOST int ch_aot_str_replace_fast(
-    ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t arg1, uint64_t *outVal
+    ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t arg1, int discardResult, uint64_t *outVal
 ) {
-    return ch_interp_str_replace_fast(vm, thisVal, arg0, arg1, outVal);
+    return ch_interp_str_replace_fast_ex(vm, discardResult, thisVal, arg0, arg1, outVal);
 }
 
 /* Fast C DataView.{get,set}{Uint8,Int8,Uint16,Int16,Uint32,Int32,Float32,Float64} operations. */
@@ -7530,6 +7595,9 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
     case CH_NATIVE_FAST_WEAKMAP_HAS:
     case CH_NATIVE_FAST_WEAKMAP_SET:
     case CH_NATIVE_FAST_WEAKMAP_DELETE:
+    case CH_NATIVE_FAST_WEAKSET_HAS:
+    case CH_NATIVE_FAST_WEAKSET_ADD:
+    case CH_NATIVE_FAST_WEAKSET_DELETE:
         return ch_interp_coll_op(vm, kind, thisVal, args, argc, out);
     case CH_NATIVE_FAST_STR_TRIM:
         return ch_interp_string_trim_ascii(vm, thisVal, 3u, out);
@@ -14452,7 +14520,8 @@ L_x_call_method_builtin: {
                     }
                 } else if ((bKind >= CH_NATIVE_FAST_MAP_GET && bKind <= CH_NATIVE_FAST_SET_ADD) ||
                            bKind == CH_NATIVE_FAST_MAP_DELETE || bKind == CH_NATIVE_FAST_SET_DELETE ||
-                           (bKind >= CH_NATIVE_FAST_WEAKMAP_GET && bKind <= CH_NATIVE_FAST_WEAKMAP_DELETE)) {
+                           (bKind >= CH_NATIVE_FAST_WEAKMAP_GET && bKind <= CH_NATIVE_FAST_WEAKMAP_DELETE) ||
+                           (bKind >= CH_NATIVE_FAST_WEAKSET_HAS && bKind <= CH_NATIVE_FAST_WEAKSET_DELETE)) {
                     if (__builtin_expect(ch_interp_coll_op(vm, bKind, thisVal, &regs[reg + 1u], argc, &out), 1)) {
                         ip++;
                         regs[dst] = out;

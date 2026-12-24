@@ -485,7 +485,7 @@ extension JSVM {
             guard thisVal.isObject || thisVal.isClosure else {
                 throw VMError.jsException("TypeError: Method get Error.prototype.stack called on non-object")
             }
-            return vm.getErrorDataValue(thisVal) ?? .undefined
+            return try vm.materializeErrorStack(thisVal) ?? .undefined
         }, name: "get stack", length: 0)
         let errStackSetter = try registerNativeFunction({ vm, thisVal, args in
             guard thisVal.isObject || thisVal.isClosure else {
@@ -556,8 +556,8 @@ extension JSVM {
                 try vm.defineOwnProperty(vm.tempRoot(at: errIdx), atomId: vm.internAtom("message"), value: msgVal, attrs: .builtinMethod)
             }
             let stackHeader = msgStr.isEmpty ? "AggregateError" : "AggregateError: \(msgStr)"
-            let stackVal = try vm.allocString(vm.captureStackTrace(header: stackHeader))
-            try vm.defineOwnProperty(vm.tempRoot(at: errIdx), atomId: vm.internAtom(JSVM.errorDataAtomName), value: stackVal, attrs: [])
+            let stackToken = vm.captureLazyErrorStack(owner: vm.tempRoot(at: errIdx).asPtr!, header: stackHeader)
+            try vm.defineOwnProperty(vm.tempRoot(at: errIdx), atomId: vm.internAtom(JSVM.errorDataAtomName), value: stackToken, attrs: [])
             try vm.installErrorCause(vm.tempRoot(at: errIdx), options: vm.tempRoot(at: optIdx))
             let errList = try vm.collectIterableToArray(vm.tempRoot(at: mark))
             try vm.defineOwnProperty(vm.tempRoot(at: errIdx), atomId: vm.internAtom("errors"), value: errList, attrs: .builtinMethod)

@@ -3424,9 +3424,10 @@ public enum AOTEmitter {
             out += "        }\n"
         }
         if emitStrReplaceFast {
+            let discardFlag = dstIsDead ? "1" : "0"
             out += "        if (__builtin_expect(!vm->hasFuelLimit && ch_is_native_fast_kind(cage, _callee, CH_NATIVE_FAST_STR_REPLACE), 1)) {\n"
             out += "            uint64_t _srRet = CH_ETAG_UNDEFINED;\n"
-            out += "            if (__builtin_expect(ch_aot_str_replace_fast(vm, _thisVal, r\(argBase), r\(argBase + 1), &_srRet), 1)) {\n"
+            out += "            if (__builtin_expect(ch_aot_str_replace_fast(vm, _thisVal, r\(argBase), r\(argBase + 1), \(discardFlag), &_srRet), 1)) {\n"
             if hasPropCache { out += "                _propValidMask = 0u;\n" }
             out += "                r\(dst) = _srRet; goto L_call_done_\(callPc);\n"
             out += "            }\n"

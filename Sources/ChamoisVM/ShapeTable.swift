@@ -696,8 +696,45 @@ public final class ShapeTable {
         var marked = false
         /// In `pinnedDictionaries`: a sweep keeps the shape.
         var pinned = false
+        /// Cached compacted entry lists (invalidated on any add/delete/attr change).
+        var cachedAllEntries: [(atomId: UInt32, slot: UInt32)]? = nil
+        var cachedEnumEntries: [(atomId: UInt32, slot: UInt32)]? = nil
+        var cachedEnumAttrs: [UInt8]? = nil
 
         init() {}
+
+        @inline(__always)
+        func invalidateEntryCache() {
+            cachedAllEntries = nil
+            cachedEnumEntries = nil
+            cachedEnumAttrs = nil
+        }
+
+        func allEntries() -> [(atomId: UInt32, slot: UInt32)] {
+            if let cached = cachedAllEntries { return cached }
+            var out: [(atomId: UInt32, slot: UInt32)] = []
+            out.reserveCapacity(liveCount)
+            for e in entries where e.atom != Self.deadAtom {
+                out.append((e.atom, e.slot))
+            }
+            cachedAllEntries = out
+            return out
+        }
+
+        func enumerableEntries() -> [(atomId: UInt32, slot: UInt32)] {
+            if let cached = cachedEnumEntries { return cached }
+            var out: [(atomId: UInt32, slot: UInt32)] = []
+            var attrs: [UInt8] = []
+            out.reserveCapacity(liveCount)
+            attrs.reserveCapacity(liveCount)
+            for e in entries where e.atom != Self.deadAtom && (e.attrs & PropAttrs.enumerable.rawValue) != 0 {
+                out.append((e.atom, e.slot))
+                attrs.append(e.attrs)
+            }
+            cachedEnumEntries = out
+            cachedEnumAttrs = attrs
+            return out
+        }
 
         func copy() -> DictionaryShape {
             let c = DictionaryShape()
@@ -746,6 +783,7 @@ public final class ShapeTable {
         /// Appends a live entry. A dead entry keeps its bucket until the index is built again,
         /// so the load counts the dead entries too.
         func append(_ e: DictEntry) {
+            invalidateEntryCache()
             entries.append(e)
             liveCount += 1
             if e.attrs != PropAttrs.defaultData.rawValue { nonDefaultAttrCount += 1 }
@@ -764,6 +802,7 @@ public final class ShapeTable {
         }
 
         func remove(at i: Int) {
+            invalidateEntryCache()
             let e = entries[i]
             if e.attrs != PropAttrs.defaultData.rawValue { nonDefaultAttrCount -= 1 }
             entries[i].atom = Self.deadAtom
@@ -1652,6 +1691,7 @@ public final class ShapeTable {
                 if old != PropAttrs.defaultData.rawValue { d.nonDefaultAttrCount -= 1 }
                 if attrs != .defaultData { d.nonDefaultAttrCount += 1 }
                 d.entries[i].attrs = attrs.rawValue
+                d.invalidateEntryCache()
             }
             return renewDictionaryId(d, from: shapeId)
         }
@@ -1772,10 +1812,17 @@ public final class ShapeTable {
         _ body: (UInt32, UInt32, PropAttrs) throws -> Void
     ) rethrows {
         if Self.isDictionary(shapeId) {
-            // `body` can run JS that changes the dictionary: visit the entries of this moment.
-            let snapshot = dictionary(shapeId).entries
-            for e in snapshot where e.atom != DictionaryShape.deadAtom {
-                if !enumerableOnly || (e.attrs & PropAttrs.enumerable.rawValue) != 0 {
+            let d = dictionary(shapeId)
+            // `body` can run JS that changes the dictionary: Swift Array COW keeps the snapshot safe.
+            if enumerableOnly {
+                let list = d.enumerableEntries()
+                let attrsList = d.cachedEnumAttrs!
+                for i in 0..<list.count {
+                    try body(list[i].atomId, list[i].slot, PropAttrs(rawValue: attrsList[i]))
+                }
+            } else {
+                let snapshot = d.entries
+                for e in snapshot where e.atom != DictionaryShape.deadAtom {
                     try body(e.atom, e.slot, PropAttrs(rawValue: e.attrs))
                 }
             }
@@ -1798,13 +1845,7 @@ public final class ShapeTable {
         var result: [(atomId: UInt32, slot: UInt32)] = []
         if Self.isDictionary(shapeId) {
             let d = dictionary(shapeId)
-            result.reserveCapacity(d.liveCount)
-            for e in d.entries where e.atom != DictionaryShape.deadAtom {
-                if !enumerableOnly || (e.attrs & PropAttrs.enumerable.rawValue) != 0 {
-                    result.append((e.atom, e.slot))
-                }
-            }
-            return result
+            return enumerableOnly ? d.enumerableEntries() : d.allEntries()
         }
         let s = shapes[Int(shapeId)]
         let count = Int(s.tableCount)

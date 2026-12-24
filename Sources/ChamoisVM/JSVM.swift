@@ -1099,8 +1099,40 @@ public final class JSVM: GCRootVisitor {
         publishCollTable(id: id, owner: b, table: b.table)
         return b
     }
+    struct LazyErrorStackFrame {
+        let fnId: UInt32
+        let pc: Int32
+    }
+    struct LazyErrorStack {
+        var ownerPtr: HeapPtr32
+        let header: String
+        let frames: [LazyErrorStackFrame]
+    }
+    var lazyErrorStacks: [UInt32: LazyErrorStack] = [:] {
+        didSet { if !lazyErrorStacks.isEmpty { heap.hasActiveWeakRefs = true } }
+    }
+    var nextLazyErrorStackId: UInt32 = 1
+
     var weakSetBackings: [UInt32: JSWeakSetBacking] = [:] {
-        didSet { if !weakSetBackings.isEmpty { heap.hasActiveWeakRefs = true } }
+        didSet {
+            for i in weakSetBackingCache.indices { weakSetBackingCache[i] = (0, nil) }
+            if !weakSetBackings.isEmpty { heap.hasActiveWeakRefs = true }
+        }
+    }
+    var weakSetBackingCache = ContiguousArray<(UInt32, JSWeakSetBacking?)>(repeating: (0, nil), count: 8)
+
+    @inline(__always)
+    func weakSetBacking(_ id: UInt32) -> JSWeakSetBacking? {
+        let slot = Int(id & 7)
+        let e = weakSetBackingCache[slot]
+        if e.0 == id, let b = e.1 {
+            publishCollTable(id: id, owner: b, table: b.table)
+            return b
+        }
+        guard let b = weakSetBackings[id] else { return nil }
+        weakSetBackingCache[slot] = (id, b)
+        publishCollTable(id: id, owner: b, table: b.table)
+        return b
     }
     var weakRefBackings: [UInt32: JSWeakRefBacking] = [:] {
         didSet { if !weakRefBackings.isEmpty { heap.hasActiveWeakRefs = true } }
@@ -1885,7 +1917,7 @@ public final class JSVM: GCRootVisitor {
             self.updateLazyPropertyWeakRefs(resolveAlive: resolveAlive)
             let hasEph = !self.mapBackings.isEmpty || !self.setBackings.isEmpty || !self.weakMapBackings.isEmpty || !self.arrayExpandos.isEmpty || !self.finalizationRegistryBackings.isEmpty
             self.heap.hasActiveEphemerons = hasEph
-            self.heap.hasActiveWeakRefs = hasEph || !self.weakSetBackings.isEmpty || !self.weakRefBackings.isEmpty || !self.hostIdentityMap.isEmpty || self.activeWeakObjectCount > 0 || self.activeLazyTableCount > 0
+            self.heap.hasActiveWeakRefs = hasEph || !self.weakSetBackings.isEmpty || !self.weakRefBackings.isEmpty || !self.lazyErrorStacks.isEmpty || !self.hostIdentityMap.isEmpty || self.activeWeakObjectCount > 0 || self.activeLazyTableCount > 0
         }
 
         guard bootstrapBuiltins else {
@@ -6892,6 +6924,139 @@ public final class JSVM: GCRootVisitor {
     /// `    at name (address at url:1:column)` as Hermes does: the column is the code address of
     /// the instruction plus 1, and the source map from `BytecodeModule.sourceMapJSON` maps it to
     /// the source. A frame that runs AOT or JIT code has no location after the URL (see `framePc`).
+    /// Captures compact `(fnId, pc)` frame tuples without resolving symbols or allocating strings.
+    /// Formatted lazily on the first `Error.prototype.stack` read (`materializeErrorStack`).
+    func captureLazyErrorStack(owner: HeapPtr32, header: String) -> JSValue {
+        var frames: [LazyErrorStackFrame] = []
+        if let topFp = statePtr.pointee.fp {
+            frames.reserveCapacity(8)
+            var cur = topFp
+            var above: UnsafeMutablePointer<ChCallFrame>? = nil
+            var count = 0
+            while cur >= frameStack && count < 64 {
+                let fnId = cur.pointee.fnId
+                let pc = framePc(cur, above: above).map { Int32($0) } ?? -1
+                frames.append(LazyErrorStackFrame(fnId: fnId, pc: pc))
+                if cur == frameStack { break }
+                above = cur
+                cur = cur.advanced(by: -1)
+                count += 1
+            }
+        }
+        let id = nextLazyErrorStackId
+        nextLazyErrorStackId = nextLazyErrorStackId == UInt32.max ? 1 : (nextLazyErrorStackId &+ 1)
+        lazyErrorStacks[id] = LazyErrorStack(ownerPtr: owner, header: header, frames: frames)
+        return .number(Double(id))
+    }
+
+    func formatLazyErrorStack(_ entry: LazyErrorStack) -> String {
+        var lines: [String] = [entry.header]
+        lines.reserveCapacity(entry.frames.count + 1)
+        for f in entry.frames {
+            let fnId = Int(f.fnId)
+            var fnName = "<anonymous>"
+            var url = ""
+            var position: SourcePosition? = nil
+            var codeAddress: Int? = nil
+            var isTopLevel = false
+            if let (mod, localId) = resolveFunctionOrigin(fnId) {
+                url = mod.sourceURL
+                if localId >= 0 && localId < mod.functionCount {
+                    let raw = mod.functionName(localId: localId)
+                    if !raw.isEmpty { fnName = raw }
+                    isTopLevel = localId == Int(mod.entryFunctionId)
+                    if f.pc >= 0 {
+                        let pc = Int(f.pc)
+                        if mod.hasSourcePositions {
+                            position = mod.sourcePosition(localId: localId, pc: pc)
+                        } else {
+                            codeAddress = mod.codeAddress(localId: localId, pc: pc)
+                        }
+                    }
+                }
+            }
+            var location = url
+            if let position {
+                location = "\(url.isEmpty ? "<anonymous>" : url):\(position.line):\(position.column)"
+            } else if let codeAddress {
+                location = "address at \(url.isEmpty ? "<anonymous>" : url):1:\(codeAddress + 1)"
+            }
+            if location.isEmpty {
+                lines.append("    at \(fnName)")
+            } else if isTopLevel {
+                lines.append(codeAddress != nil && position == nil ? "    at global (\(location))" : "    at \(location)")
+            } else {
+                lines.append("    at \(fnName) (\(location))")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    func writeOwnInternalSlot(_ val: JSValue, atomId: UInt32, value: JSValue) throws {
+        guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return }
+        let mark = pushTempRoot(val)
+        let valIdx = pushTempRoot(value)
+        defer { popTempRoots(to: mark) }
+        syncFromC()
+        let sv = try heap.packSmallValue(tempRoot(at: valIdx), roots: self)
+        syncToC()
+        let objPtr = tempRoot(at: mark).asPtr!
+        let raw = heap.rawPtr(objPtr)
+        let hdr = raw.load(as: ChCellHeader.self)
+        guard UInt32(hdr.kind) == CH_CELL_OBJECT else { return }
+        guard let slot = shapes.lookupSlot(shapeId: hdr.extra, atomId: atomId) else { return }
+        if slot < hdr.aux {
+            let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+            slots[Int(slot)] = sv.raw
+            heap.writeBarrier(container: objPtr.raw, stored: sv)
+        } else {
+            let obj = raw.load(as: ChObjectCell.self)
+            guard obj.overflow != 0 else { return }
+            let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: obj.overflow))
+            let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+            slots[Int(slot) - Int(hdr.aux)] = sv.raw
+            heap.writeBarrier(container: obj.overflow, stored: sv)
+        }
+    }
+
+    func materializeErrorStack(_ val: JSValue) throws -> JSValue? {
+        let errDataAtom = internAtom(JSVM.errorDataAtomName)
+        guard let rawSlot = readOwnInternalSlot(val, atomId: errDataAtom) else { return nil }
+        if rawSlot.isString { return rawSlot }
+        guard let num = rawSlot.asNumber, num >= 1.0, num <= Double(UInt32.max) else {
+            return rawSlot
+        }
+        let id = UInt32(num)
+        guard let entry = lazyErrorStacks[id] else {
+            return try allocString("")
+        }
+        let mark = pushTempRoot(val)
+        defer { popTempRoots(to: mark) }
+        let text = formatLazyErrorStack(entry)
+        let strVal = try allocString(text)
+        let strIdx = pushTempRoot(strVal)
+        try writeOwnInternalSlot(tempRoot(at: mark), atomId: errDataAtom, value: tempRoot(at: strIdx))
+        lazyErrorStacks.removeValue(forKey: id)
+        return tempRoot(at: strIdx)
+    }
+
+    func materializeAllLazyErrorStacks() throws {
+        guard !lazyErrorStacks.isEmpty else { return }
+        let errDataAtom = internAtom(JSVM.errorDataAtomName)
+        let ids = Array(lazyErrorStacks.keys)
+        for id in ids {
+            guard let entry = lazyErrorStacks[id] else { continue }
+            let ownerVal = JSValue.object(entry.ownerPtr)
+            let mark = pushTempRoot(ownerVal)
+            let text = formatLazyErrorStack(entry)
+            let strVal = try allocString(text)
+            let strIdx = pushTempRoot(strVal)
+            try writeOwnInternalSlot(tempRoot(at: mark), atomId: errDataAtom, value: tempRoot(at: strIdx))
+            popTempRoots(to: mark)
+            lazyErrorStacks.removeValue(forKey: id)
+        }
+    }
+
     func captureStackTrace(header: String) -> String {
         var lines: [String] = [header]
         if let topFp = statePtr.pointee.fp {
@@ -7071,8 +7236,8 @@ public final class JSVM: GCRootVisitor {
         let objIdx = pushTempRoot(.object(objPtr))
 
         let header = message.isEmpty ? name : "\(name): \(message)"
-        let stackStr = try allocString(captureStackTrace(header: header))
-        try defineOwnProperty(tempRoot(at: objIdx), atomId: internAtom(JSVM.errorDataAtomName), value: stackStr, attrs: [])
+        let stackToken = captureLazyErrorStack(owner: tempRoot(at: objIdx).asPtr!, header: header)
+        try defineOwnProperty(tempRoot(at: objIdx), atomId: internAtom(JSVM.errorDataAtomName), value: stackToken, attrs: [])
         let shouldDefineMsg = hasMessage ?? !message.isEmpty
         if shouldDefineMsg {
             let msgVal = try allocString(message)
