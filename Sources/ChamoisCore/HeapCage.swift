@@ -892,7 +892,8 @@ public final class HeapCage {
     }
 
     private var directWindowBytes: Int {
-        min(max(Int(initialNurseryEnd &- nurseryStart), 2 * 1024 * 1024), 4 * 1024 * 1024)
+        let cap = oldCapacityBytes >= 128 * 1024 * 1024 ? 8 * 1024 * 1024 : 4 * 1024 * 1024
+        return min(max(Int(initialNurseryEnd &- nurseryStart), 2 * 1024 * 1024), cap)
     }
 
     private func stampUnstampedDirectRange() {
@@ -957,29 +958,32 @@ public final class HeapCage {
     }
 
     private func tryOpenDirectWindow() -> Bool {
-        guard !gcStress, isMmapBacked, incrementalPhase == .idle, !majorGCRequested,
+        guard !gcStress, isMmapBacked,
+              (incrementalPhase == .idle || incrementalPhase == .sweeping),
+              !majorGCRequested,
               directWindowsLeft > 0, hostArena.allocatedBytes == 0,
               oldHardLimitBytes >= 64 * 1024 * 1024,
               Int(initialNurseryEnd &- nurseryStart) >= 1 * 1024 * 1024 else {
             return false
         }
-        if incrementalGCEnabled && oldUsedBytes >= nextMarkTriggerBytes {
+        if incrementalGCEnabled && incrementalPhase == .idle && oldUsedBytes >= nextMarkTriggerBytes {
             return false
         }
         let winMax = UInt32(directWindowBytes)
+        let minFreeWin: UInt32 = 64 * 1024
         let minFrontierWin: UInt32 = 512 * 1024
-        // 1. Prefer reusing a large coalesced free block (>= 256 KiB) directly as a bump window.
-        if freeListMask != 0 && freeListBytes >= 256 * 1024 {
+        // 1. Prefer reusing a coalesced free block (>= 64 KiB) directly as a bump window.
+        if freeListMask != 0 && freeListBytes >= UInt64(minFreeWin) {
             var blkSize: UInt32 = 0
             let blkOff = ch_gc_free_list_pop_window(
                 base.assumingMemoryBound(to: UInt8.self),
-                256 * 1024,
+                minFreeWin,
                 freeListHeads,
                 &freeListMask,
                 &freeListBytes,
                 &blkSize
             )
-            if blkOff != 0 && blkSize >= 256 * 1024 {
+            if blkOff != 0 && blkSize >= minFreeWin {
                 stampUnstampedDirectRange()
                 let winSz = min(blkSize, winMax)
                 if blkSize > winSz {
@@ -1039,7 +1043,9 @@ public final class HeapCage {
     }
 
     private func sampleDirectSurvival(used: UInt64, promoted: UInt64) {
-        guard !gcStress, isMmapBacked, incrementalPhase == .idle, !majorGCRequested,
+        guard !gcStress, isMmapBacked,
+              (incrementalPhase == .idle || incrementalPhase == .sweeping),
+              !majorGCRequested,
               hostArena.allocatedBytes == 0,
               oldHardLimitBytes >= 64 * 1024 * 1024,
               Int(initialNurseryEnd &- nurseryStart) >= 1 * 1024 * 1024 else {
@@ -1055,13 +1061,17 @@ public final class HeapCage {
         let frontierAvail = oldFromEnd > oldPtr ? max(0, Int(oldFromEnd &- oldPtr) - reserve) : 0
         let room: Int
         if incrementalGCEnabled {
-            let roomToTrigger = nextMarkTriggerBytes > oldUsedBytes ? (nextMarkTriggerBytes - oldUsedBytes) : 0
-            room = min(roomToTrigger, frontierAvail + Int(freeListBytes))
+            if incrementalPhase == .sweeping {
+                room = frontierAvail + Int(freeListBytes)
+            } else {
+                let roomToTrigger = nextMarkTriggerBytes > oldUsedBytes ? (nextMarkTriggerBytes - oldUsedBytes) : 0
+                room = min(roomToTrigger, frontierAvail + Int(freeListBytes))
+            }
         } else {
             room = frontierAvail
         }
-        let maxWaste = max(oldCapacityBytes / 8, directWindowBytes)
-        let minRoom = 512 * 1024
+        let maxWaste = max(oldCapacityBytes / 4, directWindowBytes)
+        let minRoom = 64 * 1024
         let most = room >= minRoom ? max(1, min(maxWaste, room) / directWindowBytes) : 0
         if used < UInt64(directSampleBytes) / 2 || promoted * 4 < used * 3 || most < 1 {
             directRunLen = 0
@@ -2607,8 +2617,7 @@ public final class HeapCage {
             let needMark: Bool
             if incrementalGCEnabled {
                 needMark = majorGCRequested
-                    || currentOldUsed >= nextMarkTriggerBytes
-                    || lowHeadroom
+                    || (incrementalPhase == .idle && (currentOldUsed >= nextMarkTriggerBytes || lowHeadroom))
             } else {
                 needMark = majorGCRequested
                     || frontierHeadroom < 512 * 1024
@@ -2625,6 +2634,11 @@ public final class HeapCage {
                 } else {
                     closeDirectWindow(stampNow: true, toSampleNursery: false)
                 }
+                if incrementalPhase == .sweeping {
+                    let remaining = sweepEnd &- sweepCursor
+                    let bgSweepBudget = min(max(6 * 1024 * 1024, remaining / 2), 16 * 1024 * 1024)
+                    stepIncrementalSweep(byteBudget: bgSweepBudget)
+                }
                 if !tryOpenDirectWindow() {
                     stampUnstampedDirectRange()
                     nurseryPtr = nurseryStart
@@ -2640,6 +2654,11 @@ public final class HeapCage {
                 minorGCs += 1
                 let pauseStart = onGCPause != nil ? ch_monotonic_ns() : 0
                 closeDirectWindow(stampNow: true, toSampleNursery: true)
+                if incrementalPhase == .sweeping {
+                    let remaining = sweepEnd &- sweepCursor
+                    let bgSweepBudget = min(max(6 * 1024 * 1024, remaining / 2), 16 * 1024 * 1024)
+                    stepIncrementalSweep(byteBudget: bgSweepBudget)
+                }
                 if let report = onGCPause { report(false, ch_monotonic_ns() &- pauseStart) }
                 return
             }
@@ -2934,10 +2953,14 @@ public final class HeapCage {
 
         // 7. Adapt normal nursery size, then open direct old-space windows when survival >= 75%.
         adaptNurserySize(used: UInt64(nurseryUsed), promoted: ctx.promotedBytes, isSample: wasSampleNursery)
-        if incrementalPhase == .idle && !majorGCRequested {
+        if (incrementalPhase == .idle || incrementalPhase == .sweeping) && !majorGCRequested {
             sampleDirectSurvival(used: UInt64(nurseryUsed), promoted: ctx.promotedBytes)
         } else {
-            directRunLen = 0
+            // Preserve directRunLen across incremental marking so high-survival workloads resume
+            // direct windows immediately once Final Remark completes.
+            if majorGCRequested {
+                directRunLen = 0
+            }
             directWindowsLeft = 0
             if wasSampleNursery || nurseryEnd != normalNurseryEnd {
                 nurseryEnd = normalNurseryEnd

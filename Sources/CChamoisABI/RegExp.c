@@ -3646,7 +3646,7 @@ static int32_t vm_run(
 
 #define CH_RE_SHORT_MAX_LEN 120u
 #define CH_RE_SHORT_MAX_CAPS 12
-#define CH_RE_SHORT_SLOTS 256u
+#define CH_RE_SHORT_SLOTS 1024u
 #define CH_RE_SHORT_COLD 128u
 
 typedef struct {
@@ -3855,18 +3855,7 @@ int32_t ch_re_exec_ascii(
         return r;
     }
 
-    /* Tier 1 pure DFA fast path (exact_end && num_captures == 1): already O(N) table lookup */
-    if (re->dfa && re->dfa->exact_end && re->num_captures == 1) {
-        int32_t ms = 0, me = 0;
-        int32_t r = dfa_search(re->dfa, input, input_len, start_pos, sticky, &ms, &me);
-        if (r == 1 && out_caps && out_caps_len >= 2) {
-            out_caps[0] = ms;
-            out_caps[1] = me;
-        }
-        return r;
-    }
-
-    /* Short-subject equivalence-class match cache for Tier-2 backtracking patterns */
+    /* Short-subject equivalence-class match cache (covers both Tier-1 DFA and Tier-2 VM) */
     int short_cache_active = 0;
     ChReShortCache *short_cache = NULL;
     uint32_t short_slot = 0;
@@ -3878,7 +3867,7 @@ int32_t ch_re_exec_ascii(
         (max_steps == 0 || max_steps == CH_RE_DEFAULT_MAX_STEPS)) {
         short_cache = ch_re_short_cache_get();
         if (short_cache && ch_re_short_worth_probing(short_cache, re->id)) {
-            short_tag = (uint16_t)((start_pos << 1) | (sticky ? 1u : 0u));
+            short_tag = (uint16_t)((start_pos << 2) | (sticky ? 1u : 0u));
             if (re->alphabet) {
                 const uint8_t *alpha = re->alphabet;
                 for (size_t i = 0; i < input_len; i++) {
@@ -3899,6 +3888,25 @@ int32_t ch_re_exec_ascii(
             }
             short_cache_active = 1;
         }
+    }
+
+    /* Tier 1 pure DFA fast path (exact_end && num_captures == 1): already O(N) table lookup */
+    if (re->dfa && re->dfa->exact_end && re->num_captures == 1) {
+        int32_t ms = 0, me = 0;
+        int32_t r = dfa_search(re->dfa, input, input_len, start_pos, sticky, &ms, &me);
+        if (short_cache_active && r >= 0) {
+            int32_t dfa_caps[2] = { ms, me };
+            ch_re_short_store(
+                short_cache, short_slot, re->id, short_tag,
+                short_key_ptr, (uint8_t)input_len, r,
+                r == 1 ? dfa_caps : NULL, 1
+            );
+        }
+        if (r == 1 && out_caps && out_caps_len >= 2) {
+            out_caps[0] = ms;
+            out_caps[1] = me;
+        }
+        return r;
     }
 
     /* Tier 1 DFA leftmost-start accelerator for multi-capture / non-exact-end patterns */
@@ -4029,6 +4037,33 @@ int32_t ch_re_test_ascii(
 
     /* For non-global/non-sticky boolean test, DFA is exact even if exact_end == 0 or captures > 1! */
     if (re->dfa && !sticky && !out_start && !out_end) {
+        if (input_len <= CH_RE_SHORT_MAX_LEN &&
+            (max_steps == 0 || max_steps == CH_RE_DEFAULT_MAX_STEPS)) {
+            ChReShortCache *sc = ch_re_short_cache_get();
+            if (sc && ch_re_short_worth_probing(sc, re->id)) {
+                uint16_t tag = (uint16_t)((start_pos << 2) | 2u);
+                uint8_t kbuf[CH_RE_SHORT_MAX_LEN];
+                const uint8_t *kptr = input;
+                if (re->alphabet) {
+                    const uint8_t *alpha = re->alphabet;
+                    for (size_t i = 0; i < input_len; i++) {
+                        uint8_t b = input[i];
+                        kbuf[i] = b < 128u ? alpha[b] : b;
+                    }
+                    kptr = kbuf;
+                }
+                uint32_t h = ch_re_short_hash(re->id, tag, kptr, input_len);
+                uint32_t slot = 0;
+                if (ch_re_short_lookup(sc, re->id, tag, kptr, (uint8_t)input_len, h, &slot)) {
+                    return (int32_t)sc->entries[slot].matched;
+                }
+                int32_t r = dfa_search(re->dfa, input, input_len, start_pos, 0, NULL, NULL);
+                if (r >= 0) {
+                    ch_re_short_store(sc, slot, re->id, tag, kptr, (uint8_t)input_len, r, NULL, 0);
+                }
+                return r;
+            }
+        }
         return dfa_search(re->dfa, input, input_len, start_pos, 0, NULL, NULL);
     }
     int32_t caps[2] = {-1, -1};
