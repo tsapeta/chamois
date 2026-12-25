@@ -375,6 +375,51 @@ Unmodified 8-suite `v8-v7` composite score across embeddable JIT-less JS engines
 
 </details>
 
+<details>
+<summary>Reproduce V8-v7 benchmarks (Chamois, Ibex, V8, JSC, Hermes)</summary>
+
+[scripts/bench-v8-v7.mjs](scripts/bench-v8-v7.mjs) fetches the unmodified upstream V8-v7 files into `~/.cache/chamois-v8-v7`, assembles `v8-v7-bundle.js`, and runs 3 alternating rounds (scheduled on macOS P-cores with `taskpolicy -a`, reporting the median run by composite score):
+
+```bash
+# Build Chamois in release mode
+CHAMOIS_FAST_BUILD=1 swift build -c release --product chamois
+
+# Run Chamois AOT and Interpreter
+node scripts/bench-v8-v7.mjs
+
+# Compare against a local expo/ibex checkout (builds ibex3c, libibex_aot_rt.a, and ibex3 with/without JIT)
+node scripts/bench-v8-v7.mjs --ibex-dir /path/to/ibex --build-ibex --jit
+
+# Include V8 (--jitless), JSC (--useJIT=false), and Hermes/Static Hermes
+HERMES_BIN=/path/to/hermes SHERMES_BIN=/path/to/shermes \
+  node scripts/bench-v8-v7.mjs --ibex-dir /path/to/ibex --v8-jitless --jsc --hermes --jit
+```
+
+To run the same bundle manually without the script:
+
+```bash
+BUNDLE=$(node scripts/bench-v8-v7.mjs --bundle-only)
+BIN="$(CHAMOIS_FAST_BUILD=1 swift build -c release --show-bin-path)/chamois"
+
+# Chamois
+"$BIN" build --aot "$BUNDLE" -o chamois-v8-v7-aot
+taskpolicy -a ./chamois-v8-v7-aot
+taskpolicy -a "$BIN" "$BUNDLE"
+taskpolicy -a "$BIN" --jit "$BUNDLE"
+
+# Ibex (from an expo/ibex checkout)
+cargo build --locked --release -p ibex-compiler-cli -p ibex-aot-rt
+cargo build --locked --release -p ibex-cli && cp target/release/ibex3 ibex3-nojit
+cargo build --locked --release -p ibex-cli --features jit && cp target/release/ibex3 ibex3-jit
+./target/release/ibex3c --script "$BUNDLE" -o ibex-v8-v7.ibc
+./target/release/ibex3c --script --aot "$BUNDLE" -o ibex-v8-v7-aot
+taskpolicy -a ./ibex-v8-v7-aot --no-lockdown --max-heap-mb 512
+taskpolicy -a ./ibex3-nojit --no-lockdown --max-heap-mb 512 ibex-v8-v7.ibc
+taskpolicy -a ./ibex3-jit --jit --no-lockdown --max-heap-mb 512 ibex-v8-v7.ibc
+```
+
+</details>
+
 ### Meta Hermes Showcase Suite (10 Workloads, JIT-less VMs)
 
 Untyped JavaScript workloads from `facebook/hermes/benchmarks` on Apple M5 Pro (median of 3 runs in `ms`, lower is faster). Chamois AOT beats Static Hermes (`-O`) on **9 of 10**, Hermes on **9 of 10**, V8 (`--jitless`) on **9 of 10**, and sweeps JSC (`--useJIT=false`) **10 of 10**; the pure interpreter beats Hermes on **8 of 10**, V8 (`--jitless`) on **9 of 10**, and sweeps JSC **10 of 10**:
