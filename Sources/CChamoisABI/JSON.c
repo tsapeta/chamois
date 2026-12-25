@@ -2250,6 +2250,33 @@ static inline uint8_t *js_emit_double_unchecked(uint8_t *dst, double d) {
     return dst + ch_dtoa_ecma(d, dst);
 }
 
+/* Format any IEEE-754 double according to ECMA-262 Number::toString into `out` (at least 36 bytes). */
+uint32_t chamois_ecma_number_to_ascii(double d, uint8_t *out) {
+    if (__builtin_expect(!isfinite(d), 0)) {
+        if (isnan(d)) {
+            memcpy(out, "NaN", 3u);
+            return 3u;
+        }
+        if (signbit(d)) {
+            memcpy(out, "-Infinity", 9u);
+            return 9u;
+        }
+        memcpy(out, "Infinity", 8u);
+        return 8u;
+    }
+    if (d == 0.0) {
+        out[0] = '0';
+        return 1u;
+    }
+    if (d >= -9007199254740991.0 && d <= 9007199254740991.0) {
+        int64_t iv = (int64_t)d;
+        if ((double)iv == d) {
+            return (uint32_t)(js_emit_i64_unchecked(out, iv) - out);
+        }
+    }
+    return ch_dtoa_ecma(d, out);
+}
+
 static inline int js_write_double(JsonStringifier *s, double d) {
     if (!js_reserve(s, 36u)) return 0;
     uint8_t *start = s->buf + s->len;

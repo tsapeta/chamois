@@ -2752,21 +2752,16 @@ enum ArrayLoopOpt {
                 if spec.provenExactIntLiveIn.contains(r) {
                     g += "\(ind)int64_t _iv0_\(r) = (int64_t)ch_u64_to_f64(r\(r));\n"
                 } else if spec.writtenRegs.contains(r) {
-                    g += "\(ind)double _id0_\(r) = ch_u64_to_f64(r\(r));\n"
-                    g += "\(ind)if (__builtin_expect(!(_id0_\(r) >= -8796093022208.0 && _id0_\(r) <= 8796093022207.0 && r\(r) != UINT64_C(0x8000000000000000)), 0)) goto \(genLabel);\n"
-                    g += "\(ind)int64_t _iv0_\(r) = (int64_t)_id0_\(r);\n"
-                    g += "\(ind)if (__builtin_expect((double)_iv0_\(r) != _id0_\(r), 0)) goto \(genLabel);\n"
+                    g += "\(ind)int64_t _iv0_\(r) = 0LL;\n"
+                    g += "\(ind)if (__builtin_expect(!ch_aot_try_exact_i44(r\(r), &_iv0_\(r)), 0)) goto \(genLabel);\n"
                 } else {
-                    g += "\(ind)double _id0_\(r) = ch_u64_to_f64(r\(r));\n"
-                    g += "\(ind)if (__builtin_expect(!(_id0_\(r) >= -4503599627370495.0 && _id0_\(r) <= 4503599627370494.0 && r\(r) != UINT64_C(0x8000000000000000)), 0)) goto \(genLabel);\n"
-                    g += "\(ind)int64_t _iv0_\(r) = (int64_t)_id0_\(r);\n"
-                    g += "\(ind)if (__builtin_expect((double)_iv0_\(r) != _id0_\(r), 0)) goto \(genLabel);\n"
+                    g += "\(ind)int64_t _iv0_\(r) = 0LL;\n"
+                    g += "\(ind)if (__builtin_expect(!ch_aot_try_exact_safe53(r\(r), &_iv0_\(r)), 0)) goto \(genLabel);\n"
                 }
             }
             for hIdx in 0..<spec.hoistedScalars.count {
-                g += "\(ind)if (__builtin_expect(!(_hsD_\(hIdx) >= -4503599627370495.0 && _hsD_\(hIdx) <= 4503599627370494.0 && _hsRaw_\(hIdx) != UINT64_C(0x8000000000000000)), 0)) goto \(genLabel);\n"
-                g += "\(ind)int64_t _hsI_\(hIdx) = (int64_t)_hsD_\(hIdx);\n"
-                g += "\(ind)if (__builtin_expect((double)_hsI_\(hIdx) != _hsD_\(hIdx), 0)) goto \(genLabel);\n"
+                g += "\(ind)int64_t _hsI_\(hIdx) = 0LL;\n"
+                g += "\(ind)if (__builtin_expect(!ch_aot_try_exact_safe53(_hsRaw_\(hIdx), &_hsI_\(hIdx)), 0)) goto \(genLabel);\n"
             }
             return g
         }
@@ -2799,15 +2794,12 @@ enum ArrayLoopOpt {
         let emitHybridGuards: (ArrayLoopHybridPlan, String) -> String = { hp, ind in
             var g = ""
             for r in hp.liveInIntRegs {
-                g += "\(ind)double _id0_\(r) = ch_u64_to_f64(r\(r));\n"
-                g += "\(ind)if (__builtin_expect(!(_id0_\(r) >= -4503599627370495.0 && _id0_\(r) <= 4503599627370494.0 && r\(r) != UINT64_C(0x8000000000000000)), 0)) goto \(genLabel);\n"
-                g += "\(ind)int64_t _iv0_\(r) = (int64_t)_id0_\(r);\n"
-                g += "\(ind)if (__builtin_expect((double)_iv0_\(r) != _id0_\(r), 0)) goto \(genLabel);\n"
+                g += "\(ind)int64_t _iv0_\(r) = 0LL;\n"
+                g += "\(ind)if (__builtin_expect(!ch_aot_try_exact_safe53(r\(r), &_iv0_\(r)), 0)) goto \(genLabel);\n"
             }
             for hIdx in hp.hoistedIntIndices.sorted() {
-                g += "\(ind)if (__builtin_expect(!(_hsD_\(hIdx) >= -4503599627370495.0 && _hsD_\(hIdx) <= 4503599627370494.0 && _hsRaw_\(hIdx) != UINT64_C(0x8000000000000000)), 0)) goto \(genLabel);\n"
-                g += "\(ind)int64_t _hsI_\(hIdx) = (int64_t)_hsD_\(hIdx);\n"
-                g += "\(ind)if (__builtin_expect((double)_hsI_\(hIdx) != _hsD_\(hIdx), 0)) goto \(genLabel);\n"
+                g += "\(ind)int64_t _hsI_\(hIdx) = 0LL;\n"
+                g += "\(ind)if (__builtin_expect(!ch_aot_try_exact_safe53(_hsRaw_\(hIdx), &_hsI_\(hIdx)), 0)) goto \(genLabel);\n"
             }
             return g
         }
@@ -3185,7 +3177,7 @@ enum ArrayLoopOpt {
                         out += "\(ind){ uint32_t _idx; if (__builtin_expect(!ch_aot_array_index(_d\(ins.c), &_idx) || _idx >= _len_\(sIdx), 0)) goto \(bl); double _v; memcpy(&_v, _p_\(sIdx) + (size_t)_idx * 8u, 8u); _d\(ins.a) = _v; }\n"
                     }
                 case .packedDoubleInt64:
-                    out += "\(ind){ \(bcePrefix)double _v; memcpy(&_v, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 8u, 8u); uint64_t _vb; memcpy(&_vb, &_v, 8u); if (__builtin_expect(!(_v >= -4503599627370496.0 && _v <= 4503599627370495.0 && _vb != UINT64_C(0x8000000000000000)), 0)) goto \(bl); int64_t _vi = (int64_t)_v; if (__builtin_expect((double)_vi != _v, 0)) goto \(bl); _i\(ins.a) = _vi; }\n"
+                    out += "\(ind){ \(bcePrefix)double _v; memcpy(&_v, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 8u, 8u); int64_t _vi = 0LL; if (__builtin_expect(!ch_aot_try_exact_elem_i52(_v, &_vi), 0)) goto \(bl); _i\(ins.a) = _vi; }\n"
                 case .packedSVDouble:
                     if isIntAt(ins.c, idx) {
                         out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.c) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); uint32_t _sv; memcpy(&_sv, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 4u, 4u); if (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_SMI, 1)) { _d\(ins.a) = (double)((int32_t)_sv >> 3); } else if ((_sv & CH_STAG_MASK) == CH_STAG_BOXED_DOUBLE) { double _v; memcpy(&_v, cage + (_sv & ~CH_STAG_MASK) + offsetof(ChBoxedDoubleCell, value), 8u); _d\(ins.a) = _v; } else goto \(bl); }\n"
@@ -3195,7 +3187,7 @@ enum ArrayLoopOpt {
                 case .packedSVInt64:
                     out += "\(ind){ \(bcePrefix)uint32_t _sv; memcpy(&_sv, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 4u, 4u); if (__builtin_expect((_sv & CH_STAG_MASK) != CH_STAG_SMI, 0)) goto \(bl); _i\(ins.a) = (int64_t)((int32_t)_sv >> 3); }\n"
                 case .mixedInt64:
-                    out += "\(ind){ \(bcePrefix)if (_isD_\(sIdx)) { double _v; memcpy(&_v, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 8u, 8u); uint64_t _vb; memcpy(&_vb, &_v, 8u); if (__builtin_expect(!(_v >= -4503599627370496.0 && _v <= 4503599627370495.0 && _vb != UINT64_C(0x8000000000000000)), 0)) goto \(bl); int64_t _vi = (int64_t)_v; if (__builtin_expect((double)_vi != _v, 0)) goto \(bl); _i\(ins.a) = _vi; } else { uint32_t _sv; memcpy(&_sv, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 4u, 4u); if (__builtin_expect((_sv & CH_STAG_MASK) != CH_STAG_SMI, 0)) goto \(bl); _i\(ins.a) = (int64_t)((int32_t)_sv >> 3); } }\n"
+                    out += "\(ind){ \(bcePrefix)if (_isD_\(sIdx)) { double _v; memcpy(&_v, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 8u, 8u); int64_t _vi = 0LL; if (__builtin_expect(!ch_aot_try_exact_elem_i52(_v, &_vi), 0)) goto \(bl); _i\(ins.a) = _vi; } else { uint32_t _sv; memcpy(&_sv, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 4u, 4u); if (__builtin_expect((_sv & CH_STAG_MASK) != CH_STAG_SMI, 0)) goto \(bl); _i\(ins.a) = (int64_t)((int32_t)_sv >> 3); } }\n"
                 }
                 if isIntAt(ins.c, idx) {
                     let cseVar = "_cse_\(idx)"
@@ -3239,11 +3231,11 @@ enum ArrayLoopOpt {
                     bailoutSites.append((idx: idx, pc: ins.pc))
                     let wExpr = asDbl(ins.c, idx)
                     if provenLoaded {
-                        out += "\(ind){ double _wv = \(wExpr); uint64_t _wb; memcpy(&_wb, &_wv, 8u); if (__builtin_expect(!(_wv >= -268435456.0 && _wv <= 268435455.0 && _wb != UINT64_C(0x8000000000000000)), 0)) goto \(bl); int32_t _wi = (int32_t)_wv; if (__builtin_expect((double)_wi != _wv, 0)) goto \(bl); uint32_t _nsv = ((uint32_t)_wi << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); }\n"
+                        out += "\(ind){ uint32_t _nsv = 0u; if (__builtin_expect(!ch_aot_try_pack_smi_d(\(wExpr), &_nsv), 0)) goto \(bl); memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); }\n"
                     } else if isIntAt(ins.b, idx) {
-                        out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.b) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, 4u); double _wv = \(wExpr); uint64_t _wb; memcpy(&_wb, &_wv, 8u); if (__builtin_expect(_cur == CH_SV_EMPTY || !(_wv >= -268435456.0 && _wv <= 268435455.0 && _wb != UINT64_C(0x8000000000000000)), 0)) goto \(bl); int32_t _wi = (int32_t)_wv; if (__builtin_expect((double)_wi != _wv, 0)) goto \(bl); uint32_t _nsv = ((uint32_t)_wi << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); }\n"
+                        out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.b) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, 4u); uint32_t _nsv = 0u; if (__builtin_expect(_cur == CH_SV_EMPTY || !ch_aot_try_pack_smi_d(\(wExpr), &_nsv), 0)) goto \(bl); memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); }\n"
                     } else {
-                        out += "\(ind){ uint32_t _idx; if (__builtin_expect(!ch_aot_array_index(_d\(ins.b), &_idx) || _idx >= _len_\(sIdx), 0)) goto \(bl); uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)_idx * 4u, 4u); double _wv = \(wExpr); uint64_t _wb; memcpy(&_wb, &_wv, 8u); if (__builtin_expect(_cur == CH_SV_EMPTY || !(_wv >= -268435456.0 && _wv <= 268435455.0 && _wb != UINT64_C(0x8000000000000000)), 0)) goto \(bl); int32_t _wi = (int32_t)_wv; if (__builtin_expect((double)_wi != _wv, 0)) goto \(bl); uint32_t _nsv = ((uint32_t)_wi << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)_idx * 4u, &_nsv, 4u); }\n"
+                        out += "\(ind){ uint32_t _idx; if (__builtin_expect(!ch_aot_array_index(_d\(ins.b), &_idx) || _idx >= _len_\(sIdx), 0)) goto \(bl); uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)_idx * 4u, 4u); uint32_t _nsv = 0u; if (__builtin_expect(_cur == CH_SV_EMPTY || !ch_aot_try_pack_smi_d(\(wExpr), &_nsv), 0)) goto \(bl); memcpy(_p_\(sIdx) + (size_t)_idx * 4u, &_nsv, 4u); }\n"
                     }
                 case .packedSVInt64:
                     if spec.noSmiCheckSetElemPcs.contains(ins.pc) {

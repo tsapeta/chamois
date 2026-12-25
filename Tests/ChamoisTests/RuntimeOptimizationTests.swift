@@ -824,4 +824,303 @@ struct RuntimeOptimizationTests {
         #expect(res.contains("118:40:0:78:40|"))
         #expect(res.hasSuffix("|140|210|100|0"))
     }
+
+    @Test("Async/await spill-free fast path, boxed-double accumulators, microtask queue wrap, and old-gen Promise write barriers")
+    func testAsyncAwaitFastPathAndMicrotaskWrap() throws {
+        let js = """
+        let finalResult = "";
+        async function chainDoubles(n) {
+            let acc = 0.25;
+            for (let i = 0; i < n; i++) {
+                const v = await (i * 0.5 + 0.125);
+                acc += v;
+            }
+            return acc;
+        }
+        async function runAll() {
+            // 1. Boxed-double accumulator across many awaits + nested async call.
+            const sum = await chainDoubles(40);
+            // 2. Over 300 concurrent promises to exercise microtask queue wrap & compaction.
+            const ps = [];
+            for (let i = 0; i < 320; i++) {
+                ps.push(Promise.resolve(i).then(x => x + 1).then(x => x * 2));
+            }
+            const vals = await Promise.all(ps);
+            let total = 0;
+            for (let i = 0; i < vals.length; i++) total += vals[i];
+            // 3. Rejections and try/catch inside async functions.
+            let caught = "";
+            try {
+                await Promise.reject("boom-42");
+            } catch (e) {
+                caught = String(e);
+            }
+            // 4. Old-gen Promise resolved later with a fresh nursery object.
+            let resolveOld;
+            const oldP = new Promise(r => { resolveOld = r; });
+            const trash = [];
+            for (let i = 0; i < 600; i++) trash.push({ k: i, s: "x" + i });
+            resolveOld({ tag: "nursery-ok", len: trash.length });
+            const oldRes = await oldP;
+            finalResult = [sum, total, caught, oldRes.tag, oldRes.len].join("|");
+        }
+        runAll();
+        """
+        func runAsyncMode(_ setup: (JSVM) -> Void, aot: Bool = false, ubsan: Bool = false, name: String) throws -> String {
+            let vm = JSVM(nurseryBytes: 8192, oldSemiSpaceBytes: 4 * 1024 * 1024)
+            setup(vm)
+            if aot {
+                let (_, lib) = try vm.evaluateAOT(js, moduleName: name, ubsan: ubsan)
+                return withExtendedLifetime(lib) {
+                    try! vm.drainMicrotasks()
+                    return vm.readString(try! vm.evaluate("finalResult")) ?? ""
+                }
+            }
+            _ = try vm.evaluate(js)
+            try vm.drainMicrotasks()
+            return vm.readString(try vm.evaluate("finalResult")) ?? ""
+        }
+        let expected = "395.25|102720|boom-42|nursery-ok|600"
+        #expect(try runAsyncMode({ _ in }, name: "async_interp") == expected)
+        #expect(try runAsyncMode({ $0.heap.gcStress = true }, name: "async_stress") == expected)
+        #expect(try runAsyncMode({ $0.jitEnabled = true }, name: "async_jit") == expected)
+        #expect(try runAsyncMode({ _ in }, aot: true, ubsan: true, name: "async_aot_ubsan") == expected)
+    }
+
+    @Test("Float string concatenation and template formatting match ECMA-262 across interpreter, AOT UBSan, gcStress, and JIT")
+    func testFloatStringConcatAndTemplateFormatting() throws {
+        let js = """
+        function fmtAll() {
+            const nums = [0, -0, 1, -1, 0.5, 0.123456789012345, -123.456, 1e20, 1e21, 1e-6, 1e-7, NaN, Infinity, -Infinity];
+            const out = [];
+            for (let i = 0; i < nums.length; i++) {
+                const n = nums[i];
+                // 3-operand str + num + str, 2-operand str + num, num + str, template, String()
+                const s3 = "key=" + n + ":end";
+                const s2a = "L:" + n;
+                const s2b = n + ":R";
+                const tpl = `T(${n})`;
+                const st = String(n);
+                if (s3 !== "key=" + st + ":end") throw new Error("s3 mismatch: " + s3);
+                if (s2a !== "L:" + st) throw new Error("s2a mismatch: " + s2a);
+                if (s2b !== st + ":R") throw new Error("s2b mismatch: " + s2b);
+                if (tpl !== "T(" + st + ")") throw new Error("tpl mismatch: " + tpl);
+                out.push(s3);
+            }
+            // Left-associative evaluation order: (1.5 + 2.5) + "a" vs "a" + 1.5 + 2.5
+            const ord1 = 1.5 + 2.5 + "a";
+            const ord2 = "a" + 1.5 + 2.5;
+            // Non-ASCII prefix/suffix with float
+            const u3 = "caf\\u00e9:" + 3.14159 + ":ok";
+            out.push(ord1, ord2, u3);
+            return out.join("|");
+        }
+        // Run enough times to tier up JIT as well.
+        let r = "";
+        for (let k = 0; k < 200; k++) r = fmtAll();
+        r;
+        """
+        let res = try runAcrossModes(js, moduleName: "float_str_concat")
+        #expect(res.contains("key=0:end|key=0:end|key=1:end|key=-1:end|key=0.5:end|key=0.123456789012345:end"))
+        #expect(res.contains("key=1e+21:end|key=0.000001:end|key=1e-7:end|key=NaN:end|key=Infinity:end|key=-Infinity:end|4a|a1.52.5|caf\u{00e9}:3.14159:ok"))
+    }
+
+    @Test("Megamorphic inline SET_PROP cache and 6-arg indirect reg6-leaf AOT calls with FJCVTZS array loops")
+    func testMegaSetPropAndReg6LeafDirectCalls() throws {
+        let js = """
+        // 1. Megamorphic SET_PROP across 6 distinct shapes, add transitions, frozen object, and prototype setter trap.
+        function setVal(o, v) {
+            o.val = v;
+        }
+        function testMegaSet() {
+            const objs = [
+                { a: 1 },
+                { b: 1 },
+                { c: 1 },
+                { d: 1 },
+                { e: 1 },
+                { f: 1 },
+            ];
+            let sum = 0;
+            // Saturate SET_PROP PIC into CH_PIC_MEGA_SENTINEL and exercise inline megaSetCache ADD_INLINE_PROTO + OWN_INLINE.
+            for (let round = 0; round < 200; round++) {
+                for (let i = 0; i < objs.length; i++) {
+                    setVal(objs[i], round + i + 0.5);
+                }
+                const fresh = (round & 1) === 0 ? { a: 1 } : { f: 1 };
+                setVal(fresh, round);
+                sum += fresh.val;
+            }
+            // Frozen object must NOT be mutated by megaSetCache.
+            const frz = Object.freeze({ a: 1, val: 7 });
+            setVal(frz, 999);
+            // Prototype setter on Object.prototype must NOT be bypassed by ADD_INLINE_PROTO.
+            let trapHits = 0;
+            const protoWithSetter = {};
+            Object.defineProperty(protoWithSetter, "val", {
+                set(x) { trapHits += x; },
+                configurable: true,
+            });
+            const derived = Object.create(protoWithSetter);
+            derived.a = 1;
+            setVal(derived, 42);
+            return [sum, objs[0].val, objs[5].val, frz.val, trapHits].join(":");
+        }
+
+        // 2. 6-parameter call-free leaf registered indirectly through a setup helper (like Crypto am3).
+        function LimbBox(arr) { this.array = arr; }
+        function leaf6(i, x, w, j, c, n) {
+            const xl = x & 0x3fff;
+            const xh = x >> 14;
+            const a = this.array;
+            const b = w.array;
+            while (--n >= 0) {
+                let l = a[i] & 0x3fff;
+                let h = a[i++] >> 14;
+                const m = xh * l + h * xl;
+                l = xl * l + ((m & 0x3fff) << 14) + b[j] + c;
+                c = (l >> 28) + (m >> 14) + xh * h;
+                b[j++] = l & 0xfffffff;
+            }
+            return c;
+        }
+        function setupLeaf(fn) {
+            LimbBox.prototype.mulAdd = fn;
+        }
+        setupLeaf(leaf6);
+
+        function testReg6() {
+            // Test both PACKED_DOUBLE (float-initialized then integer) and PACKED_SV arrays, plus -0.0 and > 2^31 int52 bailout.
+            const a = new LimbBox([12345, 67890, 11111, 22222]);
+            const b = new LimbBox([1, 2, 3, 4]);
+            let carry = 0;
+            for (let k = 0; k < 200; k++) {
+                carry = a.mulAdd(0, 0x12345, b, 0, 0, 4);
+            }
+            // PACKED_DOUBLE array containing exact ints and -0.0 / >2^31 double values to test ch_aot_try_exact_elem_i52 fallback.
+            const dSrc = [1.5, 2.5, 3.5, 4.5];
+            dSrc[0] = 100; dSrc[1] = -0.0; dSrc[2] = 3000000000; dSrc[3] = 400;
+            const dDst = [0.5, 0.5, 0.5, 0.5];
+            dDst[0] = 1; dDst[1] = 2; dDst[2] = 3; dDst[3] = 4;
+            const cD = new LimbBox(dSrc).mulAdd(0, 7, new LimbBox(dDst), 0, 1, 4);
+            // Fewer args (n = undefined -> --n is NaN -> 0 iterations, returns c).
+            const cFew = a.mulAdd(0, 7, b, 0, 99);
+            return [carry, b.array.join(","), cD, dDst.join(","), cFew].join(":");
+        }
+
+        testMegaSet() + "|" + testReg6();
+        """
+        let mod = try JSCompiler.compile(js, moduleName: "mega_set_reg6.js")
+        let emittedC = try AOTEmitter.emitCModule(mod)
+        #expect(emittedC.contains("chamois_aot_reg6_"), "expected 6-arg leaf to emit intra-module reg6 entry")
+        let res = try runAcrossModes(js, moduleName: "mega_set_reg6")
+        #expect(res.hasPrefix("19900:199.5:204.5:7:42|"))
+        #expect(res.hasSuffix(":99"))
+    }
+
+    @Test("JIT RegExp/replace dead-result elision, CALL_THIS literals, String.prototype overflow, and inline remBuf write barriers")
+    func testJitRegExpAndInlineWriteBarrier() throws {
+        // Build a function with many statements plus hot loops exercising CALL_METHOD & CALL_THIS RegExp/replace,
+        // sticky/global lastIndex side effects, try/catch, String.prototype custom overflow method, and old-to-nursery writes.
+        let js = """
+        function runRegExpAndWB() {
+            const reG = /ab/g;
+            const reY = /ab/y;
+            const reC = /(\\w+)=(\\d+)/;
+            const inputs = ["xxabxxabxx", "abab", "none", "foo=123", "bar=456"];
+            let liveExec = 0;
+            let liveReplace = "";
+            let stickySum = 0;
+
+            for (let i = 0; i < 300; i++) {
+                const s = inputs[i % inputs.length];
+                // Dead-result CALL_METHOD exec/replace: lastIndex side effects MUST be preserved!
+                reG.lastIndex = 0;
+                reG.exec(s);
+                const liAfterDeadExec = reG.lastIndex;
+                reY.lastIndex = 0;
+                reY.exec(s);
+                stickySum += liAfterDeadExec + reY.lastIndex;
+
+                reG.lastIndex = 3;
+                s.replace(reG, "");
+                // Global replace MUST reset lastIndex to 0 even when result is dead!
+                stickySum += reG.lastIndex;
+
+                // Dead-result CALL_THIS (regex literal inside argument forces CALL_THIS!)
+                s.replace(/ab/g, "");
+                /foo=(\\d+)/.exec(s);
+
+                // Live-result exec/test/replace
+                const m = reC.exec(s);
+                if (m) liveExec += Number(m[2]);
+                if (reC.test(s)) liveExec += 1;
+                if (i === 299) liveReplace = "xxabxxabxx".replace(/ab/g, "Z");
+            }
+
+            // Inside try/catch: throwing RegExp-like custom object must still throw cleanly.
+            let caught = 0;
+            const badRe = { [Symbol.replace]() { throw new TypeError("custom-replace"); } };
+            for (let i = 0; i < 200; i++) {
+                try {
+                    "abc".replace(badRe, "");
+                } catch (e) {
+                    if (e instanceof TypeError) caught++;
+                }
+            }
+
+            // Old-to-nursery write barrier stress (old-gen objects & arrays receiving fresh nursery values).
+            const oldNodes = [];
+            for (let i = 0; i < 400; i++) {
+                oldNodes.push({ a: i, b: null, arr: [i, null] });
+            }
+            // Force promotion into old gen by allocating garbage, then write fresh nursery objects/strings into oldNodes.
+            for (let round = 0; round < 30; round++) {
+                for (let i = 0; i < oldNodes.length; i++) {
+                    const freshObj = { v: round * 1000 + i };
+                    const freshStr = "s_" + round + "_" + i;
+                    oldNodes[i].b = freshObj;
+                    oldNodes[i].arr[1] = freshStr;
+                }
+            }
+            let wbCheck = 0;
+            for (let i = 0; i < oldNodes.length; i++) {
+                wbCheck += oldNodes[i].b.v;
+                if (oldNodes[i].arr[1] !== "s_29_" + i) throw new Error("wb corrupt at " + i);
+            }
+
+            // Add overflow properties to String.prototype and invoke the last one through CALL_METHOD in JIT.
+            for (let k = 0; k < 24; k++) {
+                String.prototype["__ch_ovf_m" + k] = function () { return this.length + k; };
+            }
+            let ovfSum = 0;
+            for (let i = 0; i < 250; i++) {
+                ovfSum += "hello".__ch_ovf_m23();
+            }
+            for (let k = 0; k < 24; k++) {
+                delete String.prototype["__ch_ovf_m" + k];
+            }
+
+            return [liveExec, liveReplace, stickySum, caught, wbCheck, ovfSum].join("|");
+        }
+        runRegExpAndWB();
+        """
+        let expected = try runAcrossModes(js, moduleName: "jit_regexp_wb")
+        // Also run specifically with --jit + 4 KiB small nursery and --jit + gcStress to hammer remBuf & JIT helpers.
+        do {
+            let smallJitVm = JSVM(nurseryBytes: 4096, oldSemiSpaceBytes: 4 * 1024 * 1024)
+            smallJitVm.jitEnabled = true
+            let got = smallJitVm.readString(try smallJitVm.evaluate(js)) ?? ""
+            #expect(got == expected, "JIT 4KiB nursery mismatch")
+        }
+        do {
+            let stressJitVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 4 * 1024 * 1024)
+            stressJitVm.heap.gcStress = true
+            stressJitVm.jitEnabled = true
+            let got = stressJitVm.readString(try stressJitVm.evaluate(js)) ?? ""
+            #expect(got == expected, "JIT gcStress mismatch")
+        }
+        #expect(expected.contains("|xxZxxZxx|"))
+        #expect(expected.hasSuffix("|200|11679800|7000"))
+    }
 }

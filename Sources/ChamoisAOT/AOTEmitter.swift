@@ -206,11 +206,15 @@ public enum AOTEmitter {
         for id in 0..<nf where compiled[id] {
             regEntryKinds[id] = classifyRegEntry(module.functions[id], totalFunctions: nf)
         }
-        let regEntryMask = regEntryKinds.map { $0 != .none }
+        let regEntryMask = regEntryKinds.map { $0 == .lazyLeaf }
+        let reg6EntryMask = regEntryKinds.map { $0 == .lazyLeaf6 }
         for id in 0..<nf where compiled[id] {
-            let noinl = (isLargeBundle && module.functions[id].code.count > 100) ? "CH_NOINLINE " : ""
+            let noinl = ((isLargeBundle && module.functions[id].code.count > 100) || (reg6EntryMask[id] && functionHasBackwardJump(module.functions[id]))) ? "CH_NOINLINE " : ""
             if regEntryMask[id] {
                 out += "static \(noinl)ChAotRegRet \(prefix)_reg_\(id)(ChVmState * __restrict vm, uint64_t * __restrict fregs, uint64_t _clAndFn, uint64_t _curThisVal, uint64_t _a0, uint64_t _a1, uint64_t _a2, uint64_t _a3);\n"
+                out += "static CH_NOINLINE CH_COLD int32_t \(prefix)_fn_\(id)(ChVmState * __restrict vm, ChCallFrame * __restrict fp, uint64_t * __restrict outRet);\n"
+            } else if reg6EntryMask[id] {
+                out += "static \(noinl)ChAotRegRet \(prefix)_reg6_\(id)(ChVmState * __restrict vm, uint64_t * __restrict fregs, uint64_t _clAndFn, uint64_t _curThisVal, uint64_t _a0, uint64_t _a1, uint64_t _a2, uint64_t _a3, uint64_t _a4, uint64_t _a5);\n"
                 out += "static CH_NOINLINE CH_COLD int32_t \(prefix)_fn_\(id)(ChVmState * __restrict vm, ChCallFrame * __restrict fp, uint64_t * __restrict outRet);\n"
             } else {
                 out += "static \(noinl)int32_t \(prefix)_fn_\(id)(ChVmState *vm, ChCallFrame *fp, uint64_t *outRet);\n"
@@ -245,6 +249,7 @@ public enum AOTEmitter {
                 compiled: compiled,
                 regEntryKind: regEntryKinds[id],
                 regEntryMask: regEntryMask,
+                reg6EntryMask: reg6EntryMask,
                 leafSpec: leafSpecs[id],
                 unboxedSpecs: unboxedSpecs,
                 inlineLeaves: activeInlineLeaves,
@@ -406,13 +411,15 @@ public enum AOTEmitter {
 
     private enum RegEntryKind {
         case none
-        /// Call-free small function: lazily materializes ChCallFrame only on genuinely cold slow paths.
+        /// Call-free small function (0..4 params): lazily materializes ChCallFrame only on cold slow paths.
         case lazyLeaf
+        /// Call-free small function (5..6 params): intra-module direct 6-arg lazy-frame entry.
+        case lazyLeaf6
     }
 
     private static func classifyRegEntry(_ fn: FunctionBytecode, totalFunctions: Int) -> RegEntryKind {
         let nregs = Int(fn.numRegs)
-        guard nregs <= 24, Int(fn.numParams) <= 4, !fn.isTopLevel, fn.generatorKind == 0 else {
+        guard nregs <= 24, Int(fn.numParams) <= 6, !fn.isTopLevel, fn.generatorKind == 0 else {
             return .none
         }
         let maxWords = 120
@@ -445,7 +452,7 @@ public enum AOTEmitter {
             pc += len
         }
         guard (fn.code.count - switchPayload) <= maxWords else { return .none }
-        return .lazyLeaf
+        return Int(fn.numParams) <= 4 ? .lazyLeaf : .lazyLeaf6
     }
 
     private static func functionUsesArguments(_ fn: FunctionBytecode) -> Bool {
@@ -568,13 +575,21 @@ public enum AOTEmitter {
             }
         }
 
-        // Run 2 passes so closure/class/factory bindings propagate across nested IIFE -> function -> arrow scopes.
-        for pass in 0..<2 {
+        var paramMap: [Int: [Int: [Int]]] = [:]
+        func recordParam(_ targetFn: Int, _ paramIdx: Int, _ argFn: Int) {
+            var byP = paramMap[targetFn] ?? [:]
+            var list = byP[paramIdx] ?? []
+            if list.count <= 4 && !list.contains(argFn) {
+                list.append(argFn)
+                byP[paramIdx] = list
+                paramMap[targetFn] = byP
+            }
+        }
+
+        // Run 3 passes so top-level SET_GLOBAL -> GET_GLOBAL -> paramMap -> SET_PROP chains propagate cleanly.
+        for _ in 0..<3 {
             for id in 0..<nf {
                 let fn = module.functions[id]
-                if pass == 0 && compiled[id] && !fn.name.isEmpty {
-                    record(&globalMap, name: fn.name, fnId: id, limit: 4)
-                }
                 let insts = decodeInstructions(fn.code)
                 var labels: Set<Int> = []
                 for ins in insts {
@@ -587,14 +602,18 @@ public enum AOTEmitter {
                         for t in ins.switchTargets { labels.insert(t) }
                     }
                 }
-                var clRegToFnIds: [Int: [Int]] = [:]
+                var clRegToFnIds: [Int: [Int]] = paramMap[id] ?? [:]
                 var cellIdAtReg: [Int: Int] = [:]
                 var cellFnIds: [Int: [Int]] = [:]
                 var upvalCellLinks: [(childFn: Int, uvIdx: Int, cellId: Int)] = []
+                var regGlobalName: [Int: String] = [:]
+                var regConstStr: [Int: String] = [:]
 
                 for ins in insts {
                     if labels.contains(ins.pc) {
                         clRegToFnIds.removeAll()
+                        regGlobalName.removeAll()
+                        regConstStr.removeAll()
                     }
                     switch ins.op {
                     case UInt32(CH_OP_NEW_CLOSURE.rawValue):
@@ -605,6 +624,17 @@ public enum AOTEmitter {
                             clRegToFnIds.removeValue(forKey: ins.a)
                         }
                         cellIdAtReg.removeValue(forKey: ins.a)
+                        regGlobalName.removeValue(forKey: ins.a)
+                        regConstStr.removeValue(forKey: ins.a)
+                    case UInt32(CH_OP_LOAD_STR.rawValue):
+                        if ins.bx < module.strings.count {
+                            regConstStr[ins.a] = module.strings[ins.bx]
+                        } else {
+                            regConstStr.removeValue(forKey: ins.a)
+                        }
+                        clRegToFnIds.removeValue(forKey: ins.a)
+                        cellIdAtReg.removeValue(forKey: ins.a)
+                        regGlobalName.removeValue(forKey: ins.a)
                     case UInt32(CH_OP_GET_UPVAL.rawValue):
                         if let cands = upvalMap[id]?[ins.b] {
                             clRegToFnIds[ins.a] = cands
@@ -612,6 +642,24 @@ public enum AOTEmitter {
                             clRegToFnIds.removeValue(forKey: ins.a)
                         }
                         cellIdAtReg.removeValue(forKey: ins.a)
+                        regGlobalName.removeValue(forKey: ins.a)
+                        regConstStr.removeValue(forKey: ins.a)
+                    case UInt32(CH_OP_GET_GLOBAL.rawValue):
+                        let atomIdx = Int(ins.extAtom)
+                        if atomIdx < module.atoms.count {
+                            let gName = module.atoms[atomIdx]
+                            regGlobalName[ins.a] = gName
+                            if let cands = globalMap[gName], cands.count == 1 {
+                                clRegToFnIds[ins.a] = cands
+                            } else {
+                                clRegToFnIds.removeValue(forKey: ins.a)
+                            }
+                        } else {
+                            regGlobalName.removeValue(forKey: ins.a)
+                            clRegToFnIds.removeValue(forKey: ins.a)
+                        }
+                        cellIdAtReg.removeValue(forKey: ins.a)
+                        regConstStr.removeValue(forKey: ins.a)
                     case UInt32(CH_OP_LOAD_CELL.rawValue):
                         if let cands = clRegToFnIds[ins.b] {
                             clRegToFnIds[ins.a] = cands
@@ -619,6 +667,8 @@ public enum AOTEmitter {
                             clRegToFnIds.removeValue(forKey: ins.a)
                         }
                         cellIdAtReg.removeValue(forKey: ins.a)
+                        regGlobalName.removeValue(forKey: ins.a)
+                        regConstStr.removeValue(forKey: ins.a)
                     case UInt32(CH_OP_NEW_CELL.rawValue):
                         let cid = ins.pc
                         cellIdAtReg[ins.a] = cid
@@ -629,6 +679,8 @@ public enum AOTEmitter {
                             }
                         }
                         clRegToFnIds.removeValue(forKey: ins.a)
+                        regGlobalName.removeValue(forKey: ins.a)
+                        regConstStr.removeValue(forKey: ins.a)
                     case UInt32(CH_OP_STORE_CELL.rawValue):
                         if let cid = cellIdAtReg[ins.a], let cands = clRegToFnIds[ins.b] {
                             for t in cands {
@@ -655,6 +707,16 @@ public enum AOTEmitter {
                         } else {
                             cellIdAtReg.removeValue(forKey: ins.a)
                         }
+                        if let gn = regGlobalName[ins.b] {
+                            regGlobalName[ins.a] = gn
+                        } else {
+                            regGlobalName.removeValue(forKey: ins.a)
+                        }
+                        if let cs = regConstStr[ins.b] {
+                            regConstStr[ins.a] = cs
+                        } else {
+                            regConstStr.removeValue(forKey: ins.a)
+                        }
                     case UInt32(CH_OP_SET_GLOBAL.rawValue):
                         let atomIdx = Int(ins.extAtom)
                         if let cands = clRegToFnIds[ins.a], cands.count == 1, let tid = cands.first, atomIdx < module.atoms.count {
@@ -662,16 +724,42 @@ public enum AOTEmitter {
                         }
                     case UInt32(CH_OP_SET_PROP.rawValue):
                         let atomIdx = Int(ins.extAtom)
-                        if let cands = clRegToFnIds[ins.b], cands.count == 1, let tid = cands.first, atomIdx < module.atoms.count {
-                            record(&propMap, name: module.atoms[atomIdx], fnId: tid, limit: 16)
+                        if let cands = clRegToFnIds[ins.b], cands.count <= 4, atomIdx < module.atoms.count {
+                            for tid in cands {
+                                record(&propMap, name: module.atoms[atomIdx], fnId: tid, limit: 16)
+                            }
                         }
                     case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue):
-                        if let cands = clRegToFnIds[ins.b], cands.count == 1, let fid = cands.first, let retTid = factoryReturnFnId[fid] {
-                            clRegToFnIds[ins.a] = [retTid]
+                        let argBase = (ins.op == UInt32(CH_OP_CALL.rawValue)) ? (ins.b + 1) : (ins.b + 2)
+                        if ins.op == UInt32(CH_OP_CALL.rawValue),
+                           let gName = regGlobalName[ins.b],
+                           (gName == "__ch_decl_func" || gName == "__ch_decl_lex"),
+                           ins.c >= 2,
+                           let declName = regConstStr[argBase],
+                           let valCands = clRegToFnIds[argBase + 1],
+                           valCands.count == 1, let tid = valCands.first {
+                            record(&globalMap, name: declName, fnId: tid, limit: 4)
+                        }
+                        if let cands = clRegToFnIds[ins.b], cands.count == 1, let fid = cands.first {
+                            if fid < nf {
+                                let maxP = min(ins.c, Int(module.functions[fid].numParams))
+                                for k in 0..<maxP {
+                                    if let argCands = clRegToFnIds[argBase + k] {
+                                        for t in argCands { recordParam(fid, k, t) }
+                                    }
+                                }
+                            }
+                            if let retTid = factoryReturnFnId[fid] {
+                                clRegToFnIds[ins.a] = [retTid]
+                            } else {
+                                clRegToFnIds.removeValue(forKey: ins.a)
+                            }
                         } else {
                             clRegToFnIds.removeValue(forKey: ins.a)
                         }
                         cellIdAtReg.removeValue(forKey: ins.a)
+                        regGlobalName.removeValue(forKey: ins.a)
+                        regConstStr.removeValue(forKey: ins.a)
                     case UInt32(CH_OP_CALL_METHOD.rawValue):
                         let atomIdx = Int(ins.extAtom)
                         if atomIdx < module.atoms.count,
@@ -682,6 +770,8 @@ public enum AOTEmitter {
                             clRegToFnIds.removeValue(forKey: ins.a)
                         }
                         cellIdAtReg.removeValue(forKey: ins.a)
+                        regGlobalName.removeValue(forKey: ins.a)
+                        regConstStr.removeValue(forKey: ins.a)
                     case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_JMP.rawValue),
                          UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue),
                          UInt32(CH_OP_ENTER_TRY.rawValue), UInt32(CH_OP_LEAVE_TRY.rawValue),
@@ -693,6 +783,8 @@ public enum AOTEmitter {
                     default:
                         clRegToFnIds.removeValue(forKey: ins.a)
                         cellIdAtReg.removeValue(forKey: ins.a)
+                        regGlobalName.removeValue(forKey: ins.a)
+                        regConstStr.removeValue(forKey: ins.a)
                     }
                 }
                 for link in upvalCellLinks {
@@ -728,6 +820,7 @@ public enum AOTEmitter {
         compiled: [Bool],
         regEntryKind: RegEntryKind,
         regEntryMask: [Bool],
+        reg6EntryMask: [Bool],
         leafSpec: NumericLeafSpec?,
         unboxedSpecs: [Int: UnboxedNumSpec],
         inlineLeaves: [InlineLeafSpec],
@@ -836,13 +929,15 @@ public enum AOTEmitter {
         var needsTdzThrowLabel = false
         let effectiveRegKind: RegEntryKind = useFullScalarRegs ? regEntryKind : .none
         let isRegEntry = effectiveRegKind != .none
-        let isLazyReg = effectiveRegKind == .lazyLeaf
-        let noinl = (isLargeBundle && fn.code.count > 100) ? "CH_NOINLINE " : ""
+        let isReg6Entry = effectiveRegKind == .lazyLeaf6
+        let isLazyReg = effectiveRegKind != .none
+        let noinl = ((isLargeBundle && fn.code.count > 100) || (isReg6Entry && hasBackJump)) ? "CH_NOINLINE " : ""
         let paramCount = Int(fn.numParams)
-        let regTag = isRegEntry ? ", reg-leaf" : ""
+        let regTag = isReg6Entry ? ", reg6-leaf" : (isRegEntry ? ", reg-leaf" : "")
         out += "/* JS function '\(fn.name)' (id=\(fnId), regs=\(nregs), params=\(fn.numParams)\(regTag)) */\n"
         if isRegEntry {
-            out += "static \(noinl)ChAotRegRet \(prefix)_reg_\(fnId)(\n"
+            let regFnName = isReg6Entry ? "\(prefix)_reg6_\(fnId)" : "\(prefix)_reg_\(fnId)"
+            out += "static \(noinl)ChAotRegRet \(regFnName)(\n"
             out += "    ChVmState * __restrict vm,\n"
             out += "    uint64_t * __restrict fregs,\n"
             out += "    uint64_t _clAndFn,\n"
@@ -850,7 +945,13 @@ public enum AOTEmitter {
             out += "    uint64_t _a0,\n"
             out += "    uint64_t _a1,\n"
             out += "    uint64_t _a2,\n"
-            out += "    uint64_t _a3\n"
+            if isReg6Entry {
+                out += "    uint64_t _a3,\n"
+                out += "    uint64_t _a4,\n"
+                out += "    uint64_t _a5\n"
+            } else {
+                out += "    uint64_t _a3\n"
+            }
             out += ") {\n"
             out += "    const uint32_t _curFnId = (uint32_t)(_clAndFn >> 32);\n"
             out += "    uint32_t _curClOff = (uint32_t)_clAndFn & ~7u;\n"
@@ -861,7 +962,11 @@ public enum AOTEmitter {
             out += "    uint8_t * __restrict cage = vm->cageBase;\n"
             out += "    ChPic4 * __restrict ics = fm->ics;\n"
             out += "    const double * __restrict consts = fm->consts;\n"
-            out += "    (void)_a0; (void)_a1; (void)_a2; (void)_a3; (void)_curThisVal; (void)_curClOff; (void)_callerFp; (void)_frameInit; (void)fp; (void)fregs;\n"
+            if isReg6Entry {
+                out += "    (void)_a0; (void)_a1; (void)_a2; (void)_a3; (void)_a4; (void)_a5; (void)_curThisVal; (void)_curClOff; (void)_callerFp; (void)_frameInit; (void)fp; (void)fregs;\n"
+            } else {
+                out += "    (void)_a0; (void)_a1; (void)_a2; (void)_a3; (void)_curThisVal; (void)_curClOff; (void)_callerFp; (void)_frameInit; (void)fp; (void)fregs;\n"
+            }
             out += "#define CH_ENSURE_FRAME() do { if (__builtin_expect(_frameInit == 0, 0)) { _frameInit = 1; ch_aot_init_reg_frame(vm, fp, fregs, \(nregs)u, _curFnId, _curClOff, _curThisVal); } } while (0)\n"
             out += "#define CH_RELOAD_THIS() do { _curThisVal = fp->thisVal; } while (0)\n"
             out += "#define CH_RET_OK(v_) do { uint64_t _rv_ = (v_); if (__builtin_expect(_frameInit == 1, 0)) { vm->aotDepth--; vm->fp = _callerFp; } return (ChAotRegRet){ CH_DISPATCH_OK, 0u, _rv_ }; } while (0)\n"
@@ -2355,11 +2460,11 @@ public enum AOTEmitter {
 
             case UInt32(CH_OP_CALL.rawValue):
                 let dstIsDead = (liveness != nil && pcToInstIdx[pc] != nil) ? !liveness!.liveOut[pcToInstIdx[pc]!].contains(a) : false
-                lastCallWasPureFast = emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, hasExplicitThis: false, nregs: nregs, scalarRegs: scalarRegs, useCompactOps: useCompactOps, hasPropCache: hasPropCache, dstIsDead: dstIsDead, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, curFnId: fnId, callPc: pc, module: module, prefix: prefix, regEntryMask: regEntryMask, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[pc] ?? [], globalHint: callGlobalNameAtPc[pc], usedInlineLeafIds: &usedInlineLeafIds, into: &out)
+                lastCallWasPureFast = emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, hasExplicitThis: false, nregs: nregs, scalarRegs: scalarRegs, useCompactOps: useCompactOps, hasPropCache: hasPropCache, dstIsDead: dstIsDead, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, curFnId: fnId, callPc: pc, module: module, prefix: prefix, regEntryMask: regEntryMask, reg6EntryMask: reg6EntryMask, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[pc] ?? [], globalHint: callGlobalNameAtPc[pc], usedInlineLeafIds: &usedInlineLeafIds, into: &out)
 
             case UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue):
                 let dstIsDead = (liveness != nil && pcToInstIdx[pc] != nil) ? !liveness!.liveOut[pcToInstIdx[pc]!].contains(a) : false
-                lastCallWasPureFast = emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, hasExplicitThis: true, nregs: nregs, scalarRegs: scalarRegs, useCompactOps: useCompactOps, hasPropCache: hasPropCache, dstIsDead: dstIsDead, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, curFnId: fnId, callPc: pc, module: module, prefix: prefix, regEntryMask: regEntryMask, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[pc] ?? [], propNameHint: callPropNameAtPc[pc], usedInlineLeafIds: &usedInlineLeafIds, into: &out)
+                lastCallWasPureFast = emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, hasExplicitThis: true, nregs: nregs, scalarRegs: scalarRegs, useCompactOps: useCompactOps, hasPropCache: hasPropCache, dstIsDead: dstIsDead, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, curFnId: fnId, callPc: pc, module: module, prefix: prefix, regEntryMask: regEntryMask, reg6EntryMask: reg6EntryMask, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[pc] ?? [], propNameHint: callPropNameAtPc[pc], usedInlineLeafIds: &usedInlineLeafIds, into: &out)
 
             case UInt32(CH_OP_CALL_METHOD.rawValue):
                 let callPc = pc
@@ -2368,7 +2473,7 @@ public enum AOTEmitter {
                 let ext = fn.code[pc]
                 let atomId = ext & 0xffff
                 let icIdx = ext >> 16
-                lastCallWasPureFast = emitCall(dst: a, calleeReg: b, argc: c, methodAtom: atomId, icIdx: icIdx, hasExplicitThis: false, nregs: nregs, scalarRegs: scalarRegs, useCompactOps: useCompactOps, hasPropCache: hasPropCache, isClosureReceiverHint: callMethodClosureHintAtPc.contains(callPc), dstIsDead: dstIsDead, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, curFnId: fnId, callPc: callPc, module: module, prefix: prefix, regEntryMask: regEntryMask, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[callPc] ?? [], usedInlineLeafIds: &usedInlineLeafIds, into: &out)
+                lastCallWasPureFast = emitCall(dst: a, calleeReg: b, argc: c, methodAtom: atomId, icIdx: icIdx, hasExplicitThis: false, nregs: nregs, scalarRegs: scalarRegs, useCompactOps: useCompactOps, hasPropCache: hasPropCache, isClosureReceiverHint: callMethodClosureHintAtPc.contains(callPc), dstIsDead: dstIsDead, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, curFnId: fnId, callPc: callPc, module: module, prefix: prefix, regEntryMask: regEntryMask, reg6EntryMask: reg6EntryMask, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[callPc] ?? [], usedInlineLeafIds: &usedInlineLeafIds, into: &out)
 
             case UInt32(CH_OP_CONSTRUCT.rawValue):
                 lastCallWasPureFast = emitConstruct(dst: a, calleeReg: b, argc: c, nregs: nregs, scalarRegs: scalarRegs, useCompactOps: useCompactOps, hasPropCache: hasPropCache, spillMask: spillMask, reloadEndMask: reloadEndMask, curFnId: fnId, ctorPc: pc, module: module, prefix: prefix, ctorLeavesById: ctorLeavesById, forwardingWrappers: forwardingWrappers, directCandidates: callCandidatesAtPc[pc] ?? [], globalHint: callGlobalNameAtPc[pc], usedCtorLeafIds: &usedCtorLeafIds, usedForwardingWrapperIds: &usedForwardingWrapperIds, into: &out)
@@ -2677,7 +2782,13 @@ public enum AOTEmitter {
             out += "    uint64_t * __restrict fregs = fp->regs;\n"
             out += "    (void)fregs;\n"
             out += "    ChAotRegRet _rr;\n"
-            out += "    CH_NOINLINE_CALL _rr = \(prefix)_reg_\(fnId)(vm, fregs, ((uint64_t)fp->fnId << 32) | (uint64_t)fp->closure | 1u, fp->thisVal, \(p0), \(p1), \(p2), \(p3));\n"
+            if isReg6Entry {
+                let p4 = paramCount > 4 ? "fregs[4]" : "CH_ETAG_UNDEFINED"
+                let p5 = paramCount > 5 ? "fregs[5]" : "CH_ETAG_UNDEFINED"
+                out += "    CH_NOINLINE_CALL _rr = \(prefix)_reg6_\(fnId)(vm, fregs, ((uint64_t)fp->fnId << 32) | (uint64_t)fp->closure | 1u, fp->thisVal, \(p0), \(p1), \(p2), \(p3), \(p4), \(p5));\n"
+            } else {
+                out += "    CH_NOINLINE_CALL _rr = \(prefix)_reg_\(fnId)(vm, fregs, ((uint64_t)fp->fnId << 32) | (uint64_t)fp->closure | 1u, fp->thisVal, \(p0), \(p1), \(p2), \(p3));\n"
+            }
             out += "    *outRet = _rr.val;\n"
             out += "    return _rr.status;\n"
             out += "}\n\n"
@@ -3149,6 +3260,7 @@ public enum AOTEmitter {
         module: BytecodeModule? = nil,
         prefix: String,
         regEntryMask: [Bool] = [],
+        reg6EntryMask: [Bool] = [],
         unboxedSpecs: [Int: UnboxedNumSpec] = [:],
         inlineLeaves: [InlineLeafSpec],
         inlineLeavesById: [Int: InlineLeafSpec],
@@ -3528,8 +3640,10 @@ public enum AOTEmitter {
         let argExpr = argc > 0 ? "&fregs[\(argBase)]" : "NULL"
         let hasRegDirect = arityFilteredDirect.contains { $0 < regEntryMask.count && regEntryMask[$0] }
         let useRegCallFast = !(useCompactOps || (hasFastCallPath && arityFilteredDirect.isEmpty)) && argc <= 4 && hasRegDirect
+        let reg6Directs = arityFilteredDirect.filter { $0 < reg6EntryMask.count && reg6EntryMask[$0] }
+        let useReg6CallFast = !useRegCallFast && !(useCompactOps || (hasFastCallPath && arityFilteredDirect.isEmpty)) && argc <= 6 && !reg6Directs.isEmpty
         let singleNonRegNoArgs: Bool = {
-            guard !useRegCallFast,
+            guard !useRegCallFast && !useReg6CallFast,
                   !(useCompactOps || (hasFastCallPath && arityFilteredDirect.isEmpty)),
                   arityFilteredDirect.count == 1,
                   let cid = arityFilteredDirect.first,
@@ -3544,7 +3658,7 @@ public enum AOTEmitter {
                 }
             }
         }
-        if useRegCallFast || singleNonRegNoArgs {
+        if useRegCallFast || useReg6CallFast || singleNonRegNoArgs {
             // Only spill registers live after the call; dead argument registers travel in CPU registers
             // and are spilled lazily only on fallback paths that may read fp->argPtr.
             out += spillCode(mask: reloadEndMask, scalarRegs: scalarRegs, clearPropCache: hasPropCache, indent: "        ")
@@ -3638,6 +3752,49 @@ public enum AOTEmitter {
                 out += "                }\n"
                 out += "            }\n"
             }
+            out += "        }\n"
+            out += "        if (__builtin_expect(!_fastCall, 0)) {\n"
+            emitExtraArgSpill("            ")
+            out += "            _st = ch_aot_call_generic(vm, fp, \(nregs)u, _callee, _thisVal, \(argExpr), \(argc)u, &_ret);\n"
+            out += "        }\n"
+        } else if useReg6CallFast {
+            let reg6ArgList = (0..<6).map { $0 < argc ? "r\(argBase + $0)" : "CH_ETAG_UNDEFINED" }.joined(separator: ", ")
+            out += "        int32_t _st = CH_DISPATCH_OK;\n"
+            out += "        int _fastCall = 0;\n"
+            out += "        if (__builtin_expect(ch_is_closure(_callee) && vm->aotDepth < CH_AOT_MAX_DEPTH, 1)) {\n"
+            out += "            uint32_t _clOff = ch_as_ptr(_callee);\n"
+            out += "            ChCellHeader _hdr; memcpy(&_hdr, cage + _clOff, sizeof(_hdr));\n"
+            out += "            uint32_t _calleeFnId = _hdr.extra;\n"
+            out += "            ChFuncMeta *_cfm;\n"
+            out += "            ChCallFrame *_nxt = fp + 1;\n"
+            out += "            uint64_t *_newRegs = fregs + \(nregs);\n"
+            out += "            if (__builtin_expect((_hdr.flags & CH_FLAG_CLASS_CTOR) == 0 && _calleeFnId < vm->numFuncs && (_cfm = &vm->funcs[_calleeFnId])->pad1 == (uint16_t)vm->padFast && _nxt < vm->frameEnd && _newRegs + _cfm->numRegs <= vm->regEnd, 1)) {\n"
+            out += "                uint32_t _baseFn = _curFnId - \(curFnId)u;\n"
+            for (ci, cid) in reg6Directs.enumerated() {
+                let kw = ci == 0 ? "if" : "else if"
+                let cond = (ci == 0 && reg6Directs.count == 1)
+                    ? "__builtin_expect(_calleeFnId == _baseFn + \(cid)u, 1)"
+                    : "_calleeFnId == _baseFn + \(cid)u"
+                out += "                \(kw) (\(cond)) {\n"
+                out += "                    _fastCall = 1;\n"
+                out += "                    ChAotRegRet _rr = \(prefix)_reg6_\(cid)(vm, _newRegs, ((uint64_t)_calleeFnId << 32) | (uint64_t)_clOff, _thisVal, \(reg6ArgList));\n"
+                out += "                    _st = _rr.status; _ret = _rr.val;\n"
+                out += "                }\n"
+            }
+            out += "                else if (_cfm->aotFn != NULL) {\n"
+            out += "                    _fastCall = 1;\n"
+            emitExtraArgSpill("                    ")
+            for i in 0..<argc {
+                out += "                    if (\(i)u < _cfm->numRegs) _newRegs[\(i)] = r\(argBase + i);\n"
+            }
+            out += "                    if (_cfm->numRegs > \(argc)u) ch_fill_undefined_regs(_newRegs + \(argc)u, _cfm->numRegs - \(argc)u);\n"
+            out += "                    _nxt->regs = _newRegs; _nxt->argPtr = \(argExpr); _nxt->fnId = _calleeFnId; _nxt->closure = _clOff;\n"
+            out += "                    _nxt->thisVal = _thisVal; _nxt->newTarget = CH_ETAG_UNDEFINED; _nxt->argc = \(argc)u; _nxt->tryDepth = 0; _nxt->savedIp = NULL;\n"
+            out += "                    vm->fp = _nxt; vm->aotDepth++;\n"
+            out += "                    _st = _cfm->aotFn(vm, _nxt, &_ret);\n"
+            out += "                    vm->aotDepth--; vm->fp = fp;\n"
+            out += "                }\n"
+            out += "            }\n"
             out += "        }\n"
             out += "        if (__builtin_expect(!_fastCall, 0)) {\n"
             emitExtraArgSpill("            ")
@@ -3922,6 +4079,7 @@ public enum AOTEmitter {
         curFnId: Int,
         prefix: String,
         regEntryMask: [Bool] = [],
+        reg6EntryMask: [Bool] = [],
         initLeafCandidates: [InlineCtorLeafSpec] = [],
         into out: inout String
     ) {

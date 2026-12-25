@@ -1976,7 +1976,7 @@ public final class JSCompiler {
         fb.superClassExpr = superClassExpr
         fb.homeObjectExpr = homeObjectExpr
         if name.hasPrefix("$ch_a_") || params.first?.hasPrefix("$ch_a_") == true {
-            fb.synthThisExpr = .identifier("$ch_a_this")
+            fb.synthThisExpr = .identifier("__ch_a_this")
         } else if name.hasPrefix("$ch_g_") || params.first?.hasPrefix("$ch_g_") == true {
             fb.synthThisExpr = .identifier("$ch_g_this")
         } else if isArrow {

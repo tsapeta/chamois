@@ -431,6 +431,10 @@ static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_set_elem_ol_impl(
     return ch_aot_set_elem(vm, objVal, keyVal, val);
 }
 
+static CH_NOINLINE CH_PRESERVE_MOST uint32_t ch_aot_format_number_impl(double d, uint8_t *out) {
+    return chamois_ecma_number_to_ascii(d, out);
+}
+
 static const ChAotHelpers g_chamois_aot_helpers = {
     .allocBoxedOwnedCold = ch_aot_alloc_boxed_owned_cold,
     .getGlobalCold       = ch_aot_get_global_cold_impl,
@@ -465,6 +469,7 @@ static const ChAotHelpers g_chamois_aot_helpers = {
     .regExpExec          = ch_aot_regexp_exec_fast,
     .strReplace          = ch_aot_str_replace_fast,
     .initRegFrame        = ch_aot_init_reg_frame_impl,
+    .formatNumber        = ch_aot_format_number_impl,
 };
 
 const ChAotHelpers *chamois_aot_helpers_table(void) {

@@ -67,7 +67,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
 
 #define CH_JIT_CHUNK_SIZE        (4u * 1024u * 1024u)
 #define CH_JIT_DEFAULT_THRESHOLD 128u
-#define CH_JIT_MAX_CODE_LEN      4096u
+#define CH_JIT_MAX_CODE_LEN      16384u
 #define CH_JIT_HOT_DONE          0xFFFFu
 #define CH_JIT_FAST_ENTRY_WORDS  32u
 #define CH_JIT_FAST_ENTRY_BYTES  (CH_JIT_FAST_ENTRY_WORDS * 4u) /* 128 bytes */
@@ -215,6 +215,9 @@ typedef struct {
     int32_t (*superInit)(ChVmState *vm, uint64_t inst, uint64_t targetCtor, uint64_t *outVal);
     int32_t (*loadArguments)(ChVmState *vm, ChCallFrame *fp, uint32_t restStart, uint64_t *outVal);
     uint64_t (*unpackSv)(const uint8_t *cage, uint32_t sv);
+    int32_t (*regexpTest)(ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t *outVal);
+    int32_t (*regexpExec)(ChVmState *vm, ChCallFrame *fp, uint64_t thisVal, uint64_t arg0, uint32_t dstIsDead, uint64_t *outVal);
+    int32_t (*strReplace)(ChVmState *vm, ChCallFrame *fp, uint64_t thisVal, uint64_t arg0, uint64_t arg1, uint32_t dstIsDead, uint64_t *outVal);
 } ChJitHelpers;
 
 static int32_t jit_h_dispatch_interp(ChVmState *vm, ChCallFrame *fp, uint64_t *outRet) {
@@ -245,6 +248,10 @@ static int32_t jit_h_op_add(ChVmState *vm, uint64_t lhs, uint64_t rhs, uint64_t 
     }
     if (ch_is_string(lhs) && ch_is_string(rhs)) {
         if (ch_concat_str_fast(vm, lhs, rhs, outVal)) {
+            return CH_DISPATCH_OK;
+        }
+    } else if ((ch_is_string(lhs) && ch_is_number(rhs)) || (ch_is_number(lhs) && ch_is_string(rhs))) {
+        if (ch_concat_str_int(vm, lhs, rhs, outVal)) {
             return CH_DISPATCH_OK;
         }
     }
@@ -543,24 +550,151 @@ static int32_t jit_h_call(
     ChVmState *vm, ChCallFrame *fp, uint32_t nregs,
     uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet
 ) {
-    return vm->aotHelpers->callGeneric(vm, fp, nregs, callee, thisVal, args, argc, outRet);
+    const int discard = ((argc >> 31) != 0u) && (vm->debugFlags & CH_DEBUG_FLAG_DEBUGGER) == 0u && fp->tryDepth == 0u;
+    const uint32_t rawArgc = argc & 0x7FFFFFFFu;
+    if (ch_is_object(callee)) {
+        const uint32_t cOff = ch_as_ptr(callee);
+        if (cOff != 0u) {
+            ChCellHeader ch;
+            memcpy(&ch, vm->cageBase + cOff, sizeof(ch));
+            if (ch.kind == CH_CELL_NATIVE_FN && (ch.flags & CH_FLAG_JSI_HOST_FN) == 0u) {
+                switch (ch.aux) {
+                case CH_NATIVE_FAST_REGEXP_LITERAL:
+                    if (rawArgc == 2u && ch_aot_regexp_literal_fast(vm, args[0], args[1], outRet)) return CH_DISPATCH_OK;
+                    break;
+                case CH_NATIVE_FAST_REGEXP_TEST:
+                    if (rawArgc >= 1u && ch_aot_regexp_test_fast(vm, thisVal, args[0], outRet)) return CH_DISPATCH_OK;
+                    break;
+                case CH_NATIVE_FAST_REGEXP_EXEC:
+                    if (rawArgc >= 1u && ch_aot_regexp_exec_fast(vm, thisVal, args[0], discard, outRet)) return CH_DISPATCH_OK;
+                    break;
+                case CH_NATIVE_FAST_STR_REPLACE:
+                    if (rawArgc >= 2u && ch_aot_str_replace_fast(vm, thisVal, args[0], args[1], discard, outRet)) return CH_DISPATCH_OK;
+                    break;
+                case CH_NATIVE_FAST_ARRAY_INDEX_OF:
+                    if (rawArgc == 1u && ch_aot_array_index_of_fast(vm, thisVal, args[0], outRet)) return CH_DISPATCH_OK;
+                    break;
+                case CH_NATIVE_FAST_ARRAY_INCLUDES:
+                    if (rawArgc == 1u && ch_aot_array_includes_fast(vm, thisVal, args[0], outRet)) return CH_DISPATCH_OK;
+                    break;
+                case CH_NATIVE_FAST_ARRAY_PUSH:
+                    if (rawArgc == 1u && ch_try_array_push_1_fast(vm, vm->cageBase, callee, thisVal, args[0], outRet)) return CH_DISPATCH_OK;
+                    break;
+                case CH_NATIVE_FAST_REQUIRE_OBJ:
+                    if (rawArgc >= 1u && args[0] != CH_ETAG_NULL && args[0] != CH_ETAG_UNDEFINED) {
+                        *outRet = args[0];
+                        return CH_DISPATCH_OK;
+                    }
+                    break;
+                case CH_NATIVE_FAST_TO_NUMERIC:
+                    if (rawArgc >= 1u) {
+                        double n = 0.0;
+                        if (ch_try_prim_to_number(args[0], &n)) {
+                            *outRet = ch_f64_to_u64(n);
+                            return CH_DISPATCH_OK;
+                        }
+                    }
+                    break;
+                case CH_NATIVE_FAST_OBJ_REST:
+                    if (rawArgc == 2u && ch_obj_rest_fast(vm, args[0], args[1], outRet)) return CH_DISPATCH_OK;
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+    }
+    return vm->aotHelpers->callGeneric(vm, fp, nregs, callee, thisVal, args, rawArgc, outRet);
 }
 
 static int32_t jit_h_call_method(
     ChVmState *vm, ChCallFrame *fp, uint32_t nregs,
     uint64_t thisVal, uint32_t atomId, ChPic4 *ic, const uint64_t *args, uint32_t argc, uint64_t *outRet
 ) {
+    const int discard = ((atomId >> 31) != 0u) && (vm->debugFlags & CH_DEBUG_FLAG_DEBUGGER) == 0u && fp->tryDepth == 0u;
+    const uint32_t rawAtom = atomId & 0x7FFFFFFFu;
     uint64_t callee = CH_ETAG_UNDEFINED;
     uint32_t accFn = 0;
-    int hit = ch_aot_get_method_mega(vm, &vm->funcs[fp->fnId], vm->cageBase, vm->picEpoch, thisVal, atomId, ic, &callee, &accFn);
+    int hit = 0;
+    if (ch_is_string(thisVal) && ic != NULL) {
+        const ChPicEntry *e0 = &ic->entries[0];
+        if (__builtin_expect(e0->kindEpoch == ((vm->picEpoch << 8) | CH_PIC_STRING_PROTO_INLINE), 1)) {
+            const uint32_t sp = vm->stringProto;
+            if (__builtin_expect(sp != 0u && sp == e0->aux, 1)) {
+                const uint8_t *cage = vm->cageBase;
+                ChObjectCell ho;
+                memcpy(&ho, cage + sp, sizeof(ho));
+                if (__builtin_expect(ho.header.kind == CH_CELL_OBJECT && ho.header.extra == e0->shapeId, 1)) {
+                    const uint32_t slot = e0->slot;
+                    uint32_t sv = CH_SV_EMPTY;
+                    if (slot < ho.header.aux) {
+                        memcpy(&sv, cage + sp + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+                    } else if (ho.overflow != 0u) {
+                        const uint32_t oi = slot - ho.header.aux;
+                        uint32_t olen = 0u;
+                        memcpy(&olen, cage + ho.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+                        if (oi < olen) {
+                            memcpy(&sv, cage + ho.overflow + sizeof(ChSmallValueArrayCell) + (size_t)oi * 4u, 4);
+                        }
+                    }
+                    if (sv != CH_SV_EMPTY) {
+                        int isAcc = 0;
+                        if ((sv & CH_STAG_MASK) == CH_STAG_OBJECT && (sv & ~7u) != 0u) {
+                            ChCellHeader vh;
+                            memcpy(&vh, cage + (sv & ~7u), sizeof(vh));
+                            if (vh.kind == CH_CELL_ACCESSOR) isAcc = 1;
+                        }
+                        if (!isAcc) {
+                            callee = ch_aot_unpack_sv(cage, sv);
+                            hit = 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!hit) {
+        hit = ch_aot_get_method_mega(vm, &vm->funcs[fp->fnId], vm->cageBase, vm->picEpoch, thisVal, rawAtom, ic, &callee, &accFn);
+    }
     if (__builtin_expect(hit != 1, 0)) {
         /* The slow lookup can run a getter or a proxy trap, and thus a GC that moves the receiver. */
         // @ref LLP 0002#jit-helper-arguments -- a helper argument is a copy that the GC does not update
         ChRootBlock block = { vm->cRootChain, &thisVal, 1u, 0 };
         vm->cRootChain = &block;
-        int32_t st = vm->aotHelpers->getPropSlow(vm, fp, hit, thisVal, atomId, ic, accFn, &callee);
+        int32_t st = vm->aotHelpers->getPropSlow(vm, fp, hit, thisVal, rawAtom, ic, accFn, &callee);
         vm->cRootChain = block.prev;
         if (st != CH_DISPATCH_OK) return st;
+    }
+    if (ch_is_object(callee)) {
+        const uint32_t cOff = ch_as_ptr(callee);
+        if (cOff != 0u) {
+            ChCellHeader ch;
+            memcpy(&ch, vm->cageBase + cOff, sizeof(ch));
+            if (ch.kind == CH_CELL_NATIVE_FN && (ch.flags & CH_FLAG_JSI_HOST_FN) == 0u) {
+                switch (ch.aux) {
+                case CH_NATIVE_FAST_REGEXP_TEST:
+                    if (argc >= 1u && ch_aot_regexp_test_fast(vm, thisVal, args[0], outRet)) return CH_DISPATCH_OK;
+                    break;
+                case CH_NATIVE_FAST_REGEXP_EXEC:
+                    if (argc >= 1u && ch_aot_regexp_exec_fast(vm, thisVal, args[0], discard, outRet)) return CH_DISPATCH_OK;
+                    break;
+                case CH_NATIVE_FAST_STR_REPLACE:
+                    if (argc >= 2u && ch_aot_str_replace_fast(vm, thisVal, args[0], args[1], discard, outRet)) return CH_DISPATCH_OK;
+                    break;
+                case CH_NATIVE_FAST_ARRAY_INDEX_OF:
+                    if (argc == 1u && ch_aot_array_index_of_fast(vm, thisVal, args[0], outRet)) return CH_DISPATCH_OK;
+                    break;
+                case CH_NATIVE_FAST_ARRAY_INCLUDES:
+                    if (argc == 1u && ch_aot_array_includes_fast(vm, thisVal, args[0], outRet)) return CH_DISPATCH_OK;
+                    break;
+                case CH_NATIVE_FAST_ARRAY_PUSH:
+                    if (argc == 1u && ch_try_array_push_1_fast(vm, vm->cageBase, callee, thisVal, args[0], outRet)) return CH_DISPATCH_OK;
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
     }
     return vm->aotHelpers->callGeneric(vm, fp, nregs, callee, thisVal, args, argc, outRet);
 }
@@ -624,6 +758,24 @@ static uint64_t jit_h_unpack_sv(const uint8_t *cage, uint32_t sv) {
     return ch_aot_unpack_sv(cage, sv);
 }
 
+static int32_t jit_h_regexp_test(ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t *outVal) {
+    return ch_aot_regexp_test_fast(vm, thisVal, arg0, outVal);
+}
+
+static int32_t jit_h_regexp_exec(
+    ChVmState *vm, ChCallFrame *fp, uint64_t thisVal, uint64_t arg0, uint32_t dstIsDead, uint64_t *outVal
+) {
+    const int discard = (dstIsDead != 0u) && (vm->debugFlags & CH_DEBUG_FLAG_DEBUGGER) == 0u && fp->tryDepth == 0u;
+    return ch_aot_regexp_exec_fast(vm, thisVal, arg0, discard, outVal);
+}
+
+static int32_t jit_h_str_replace(
+    ChVmState *vm, ChCallFrame *fp, uint64_t thisVal, uint64_t arg0, uint64_t arg1, uint32_t dstIsDead, uint64_t *outVal
+) {
+    const int discard = (dstIsDead != 0u) && (vm->debugFlags & CH_DEBUG_FLAG_DEBUGGER) == 0u && fp->tryDepth == 0u;
+    return ch_aot_str_replace_fast(vm, thisVal, arg0, arg1, discard, outVal);
+}
+
 static const ChJitHelpers g_jit_helpers = {
     .dispatchInterpreted = jit_h_dispatch_interp,
     .fuelTick            = jit_h_fuel_tick,
@@ -662,6 +814,9 @@ static const ChJitHelpers g_jit_helpers = {
     .superInit           = jit_h_super_init,
     .loadArguments       = jit_h_load_arguments,
     .unpackSv            = jit_h_unpack_sv,
+    .regexpTest          = jit_h_regexp_test,
+    .regexpExec          = jit_h_regexp_exec,
+    .strReplace          = jit_h_str_replace,
 };
 
 /* -------------------------------------------------------------------------
@@ -1589,10 +1744,11 @@ static inline void e_pack_sv_noalloc(JitCtx *jc, JitBuf *b, uint32_t coldFailIdx
     e_pack_sv_inline(jc, b, coldFailIdx, 0, 0, 0xFFu);
 }
 
-/* Exact generational write-barrier guard for storing `sv` (in w2) into a container whose
- * header.flags is in `flagsReg`. Jumps to `coldFailIdx` ONLY when container is old-gen,
- * not already remembered, AND `sv` is a nursery heap pointer! Clobbers w9, w11. */
-static void e_emit_wb_guard(JitCtx *jc, JitBuf *b, uint32_t flagsReg, uint32_t coldFailIdx) {
+/* Exact generational write-barrier guard for storing `sv` (in w2) into a container at
+ * `ptrReg` (`R_CAGE + containerOff`) whose header.flags is in `flagsReg`.
+ * Records `containerOff` into `vm->remBuf` inline in coldB (setting CH_FLAG_REMEMBERED) and
+ * jumps to `coldFailIdx` ONLY when `vm->remBuf` is full or NULL! Clobbers x9, x11. */
+static void e_emit_wb_guard(JitCtx *jc, JitBuf *b, uint32_t ptrReg, uint32_t flagsReg, uint32_t coldFailIdx) {
     uint8_t st = (b == &jc->coldB) ? 1u : 0u;
     e_tst32_0x08(b, flagsReg); /* CH_FLAG_OLD_GEN */
     uint32_t brNurs = e_bcond_raw(b, A64_EQ, 0);
@@ -1609,15 +1765,58 @@ static void e_emit_wb_guard(JitCtx *jc, JitBuf *b, uint32_t flagsReg, uint32_t c
     uint32_t brNull = e_cbz32_raw(b, 9, 0);
     e_ldr32(b, 11, R_VM, (uint32_t)offsetof(ChVmState, barrierLimit));
     e_cmp32(b, 9, 11);
-    uint32_t brNeedWb = e_bcond_raw(b, A64_LO, 0);
-    jc_add_fixup(jc, st, brNeedWb, FIX_BC19, TGT_COLD, coldFailIdx);
-    uint32_t okIdx = b->len;
-    patch_b19_local(b, brNurs, okIdx);
-    patch_b19_local(b, brRem, okIdx);
-    patch_b19_local(b, brSmi, okIdx);
-    patch_b19_local(b, brImm, okIdx);
-    patch_b19_local(b, brHost, okIdx);
-    patch_b19_local(b, brNull, okIdx);
+    if (st == 0u) {
+        JitBuf *cb = &jc->coldB;
+        uint32_t wbCold = cb->len;
+        e_ldr32(cb, 9, R_VM, (uint32_t)offsetof(ChVmState, remCount));
+        e_ldr32(cb, 11, R_VM, (uint32_t)offsetof(ChVmState, remCap));
+        e_cmp32(cb, 9, 11);
+        e_bcond_raw(cb, A64_HS, (int32_t)coldFailIdx - (int32_t)cb->len);
+        e_ldr64(cb, 11, R_VM, (uint32_t)offsetof(ChVmState, remBuf));
+        e_cbz64_raw(cb, 11, (int32_t)coldFailIdx - (int32_t)cb->len);
+        e_add64_lsl2(cb, 11, 11, 9);
+        e_add32_imm(cb, 9, 9, 1);
+        e_str32(cb, 9, R_VM, (uint32_t)offsetof(ChVmState, remCount));
+        e_sub64_reg(cb, 9, ptrReg, R_CAGE);
+        e_str32(cb, 9, 11, 0);
+        e_orr32_4(cb, 9, flagsReg);
+        e_str8(cb, 9, ptrReg, (uint32_t)offsetof(ChCellHeader, flags));
+        uint32_t brWbDone = e_b_raw(cb, 0);
+
+        uint32_t brNeedWb = e_bcond_raw(b, A64_LO, 0);
+        jc_add_fixup(jc, 0, brNeedWb, FIX_BC19, TGT_COLD, wbCold);
+        uint32_t okIdx = b->len;
+        jc_add_fixup(jc, 1, brWbDone, FIX_B26, TGT_MAIN, okIdx);
+        patch_b19_local(b, brNurs, okIdx);
+        patch_b19_local(b, brRem, okIdx);
+        patch_b19_local(b, brSmi, okIdx);
+        patch_b19_local(b, brImm, okIdx);
+        patch_b19_local(b, brHost, okIdx);
+        patch_b19_local(b, brNull, okIdx);
+    } else {
+        uint32_t brNoWb = e_bcond_raw(b, A64_HS, 0);
+        e_ldr32(b, 9, R_VM, (uint32_t)offsetof(ChVmState, remCount));
+        e_ldr32(b, 11, R_VM, (uint32_t)offsetof(ChVmState, remCap));
+        e_cmp32(b, 9, 11);
+        jc_add_fixup(jc, 1, e_bcond_raw(b, A64_HS, 0), FIX_BC19, TGT_COLD, coldFailIdx);
+        e_ldr64(b, 11, R_VM, (uint32_t)offsetof(ChVmState, remBuf));
+        jc_add_fixup(jc, 1, e_cbz64_raw(b, 11, 0), FIX_BC19, TGT_COLD, coldFailIdx);
+        e_add64_lsl2(b, 11, 11, 9);
+        e_add32_imm(b, 9, 9, 1);
+        e_str32(b, 9, R_VM, (uint32_t)offsetof(ChVmState, remCount));
+        e_sub64_reg(b, 9, ptrReg, R_CAGE);
+        e_str32(b, 9, 11, 0);
+        e_orr32_4(b, 9, flagsReg);
+        e_str8(b, 9, ptrReg, (uint32_t)offsetof(ChCellHeader, flags));
+        uint32_t okIdx = b->len;
+        patch_b19_local(b, brNoWb, okIdx);
+        patch_b19_local(b, brNurs, okIdx);
+        patch_b19_local(b, brRem, okIdx);
+        patch_b19_local(b, brSmi, okIdx);
+        patch_b19_local(b, brImm, okIdx);
+        patch_b19_local(b, brHost, okIdx);
+        patch_b19_local(b, brNull, okIdx);
+    }
 }
 
 static void e_check_status_cold(JitCtx *jc, JitBuf *b, uint32_t stream) {
@@ -6018,7 +6217,7 @@ static void jit_emit_set_prop_pic(
         patch_b19_local(b, brNotOldBox, packOwnBlk);
         patch_b19_local(b, brNotOwned, packOwnBlk);
         e_pack_sv_inline(jc, b, coldIdx, 1, (uint8_t)CH_FLAG_BOXED_OWNED, 12);
-        e_emit_wb_guard(jc, b, 12, coldIdx);
+        e_emit_wb_guard(jc, b, 10, 12, coldIdx);
         e_add64_imm(b, 10, 10, (uint32_t)sizeof(ChObjectCell));
         e_str32_idx(b, 2, 10, 15);
         if (hasBakedAdd) brDoneOwnM = e_b_raw(b, 0);
@@ -6097,7 +6296,7 @@ static void jit_emit_set_prop_pic(
         patch_b19_local(db, brNotOldBox, packOwnBlk);
         patch_b19_local(db, brNotOwned, packOwnBlk);
         e_pack_sv_inline(jc, db, coldIdx, 1, (uint8_t)CH_FLAG_BOXED_OWNED, 12);
-        e_emit_wb_guard(jc, db, 12, coldIdx);
+        e_emit_wb_guard(jc, db, 10, 12, coldIdx);
         e_add64_imm(db, 10, 10, (uint32_t)sizeof(ChObjectCell));
         e_str32_idx(db, 2, 10, 15);
         brDoneOwnD = e_b_raw(db, 0);
@@ -6119,7 +6318,7 @@ static void jit_emit_set_prop_pic(
     e_add64_uxtw(db, 16, R_CAGE, 16, 0);
     e_ldr8(db, 12, 16, (uint32_t)offsetof(ChCellHeader, flags)); /* overflow cell flags */
     e_pack_sv_inline(jc, db, coldIdx, 1, (uint8_t)CH_FLAG_BOXED_OWNED, 12);
-    e_emit_wb_guard(jc, db, 12, coldIdx);
+    e_emit_wb_guard(jc, db, 16, 12, coldIdx);
     e_ldr32(db, 9, 14, (uint32_t)offsetof(ChPicEntry, slot));
     e_add64_imm(db, 16, 16, (uint32_t)sizeof(ChSmallValueArrayCell));
     e_str32_idx(db, 2, 16, 9);
@@ -8095,7 +8294,7 @@ static void jit_emit_inlined_leaf(
                 patch_b19_local(b, brNotOldBox, packBlk);
                 patch_b19_local(b, brNotOwned, packBlk);
                 e_pack_sv_noalloc(jc, b, bailColdIdx);
-                e_emit_wb_guard(jc, b, 12, bailColdIdx);
+                e_emit_wb_guard(jc, b, ptrReg, 12, bailColdIdx);
                 e_add64_imm(b, 9, ptrReg, (uint32_t)sizeof(ChObjectCell));
                 e_str32_idx(b, 2, 9, 13);
                 patch_b26_local(b, brDoneInPlace, b->len);
@@ -8562,7 +8761,7 @@ static void jit_emit_inlined_leaf(
                     patch_b19_local(b, brPushSv, b->len);
                     e_pack_sv_noalloc(jc, b, bailColdIdx);
                     e_ldr8(b, 11, 12, (uint32_t)offsetof(ChCellHeader, flags));
-                    e_emit_wb_guard(jc, b, 11, bailColdIdx);
+                    e_emit_wb_guard(jc, b, 12, 11, bailColdIdx);
                     e_add64_imm(b, 9, 12, (uint32_t)sizeof(ChSmallValueArrayCell));
                     e_str32_idx(b, 2, 9, 13);
 
@@ -8963,7 +9162,7 @@ static uint32_t jit_emit_cand_guard_and_jump(
 static void jit_emit_call_method_pic(
     JitCtx *jc, JitBuf *b, uint32_t dst, uint32_t recvReg, uint32_t argc,
     uint32_t atomId, uint32_t icIdx, int32_t recvGlobalIc,
-    int hasPeekRecv, uint32_t peekRecvSv, int useBbObj,
+    int hasPeekRecv, uint32_t peekRecvSv, int useBbObj, int dstIsDead,
     const ChFuncMeta *fm, ChVmState *vm
 ) {
     uint32_t coldIdx = jc->coldB.len;
@@ -8974,7 +9173,7 @@ static void jit_emit_call_method_pic(
     e_mov64(&jc->coldB, 1, R_FP);
     e_imm32(&jc->coldB, 2, jc->numRegs);
     e_load_reg(&jc->coldB, 3, recvReg);
-    e_imm32(&jc->coldB, 4, atomId);
+    e_imm32(&jc->coldB, 4, atomId | (dstIsDead ? 0x80000000u : 0u));
     e_imm64(&jc->coldB, 5, (uint64_t)(uintptr_t)(fm->ics ? &fm->ics[icIdx] : NULL));
     uint32_t argByteOff = (recvReg + 1u) * 8u;
     if (argByteOff <= 0xFFFu) {
@@ -9022,6 +9221,7 @@ static void jit_emit_call_method_pic(
     uint32_t nativeMathCold = 0, nativeMathBack = 0;
     uint32_t nativeMath2Cold = 0, nativeMath2Back = 0;
     uint32_t strCharCodeCold = 0, strCharCodeBack = 0;
+    uint32_t strReplaceCold = 0, strReplaceBack = 0;
     if (argc == 0u) {
         /* Cold inline 0-arg Array.prototype.pop() fast path for CH_CELL_ARRAY (zero mainB bloat!) */
         JitBuf *cb = &jc->coldB;
@@ -9053,6 +9253,9 @@ static void jit_emit_call_method_pic(
         e_cmp32(cb, 11, 12);
         e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
         e_ldr32(cb, 15, 14, (uint32_t)offsetof(ChPicEntry, slot));
+        e_ldr16(cb, 11, 9, (uint32_t)offsetof(ChCellHeader, aux));
+        e_cmp32(cb, 15, 11);
+        e_bcond_raw(cb, A64_HS, (int32_t)coldIdx - (int32_t)cb->len);
         e_add64_imm(cb, 9, 9, (uint32_t)sizeof(ChObjectCell));
         e_ldr32_idx(cb, 0, 9, 15);
         e_and32_7(cb, 9, 0);
@@ -9162,6 +9365,9 @@ static void jit_emit_call_method_pic(
         e_cmp32(cb, 11, 12);
         e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
         e_ldr32(cb, 15, 14, (uint32_t)offsetof(ChPicEntry, slot));
+        e_ldr16(cb, 11, 9, (uint32_t)offsetof(ChCellHeader, aux));
+        e_cmp32(cb, 15, 11);
+        e_bcond_raw(cb, A64_HS, (int32_t)coldIdx - (int32_t)cb->len);
         e_add64_imm(cb, 9, 9, (uint32_t)sizeof(ChObjectCell));
         e_ldr32_idx(cb, 0, 9, 15);
         e_and32_7(cb, 9, 0);
@@ -9258,6 +9464,33 @@ static void jit_emit_call_method_pic(
         e_tst32_0x80(cb, 10); /* CH_FLAG_JSI_HOST_FN */
         e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
         e_ldr16(cb, 10, 9, (uint32_t)offsetof(ChCellHeader, aux));
+        /* Direct RegExp.prototype.exec / test fast path (avoids re-running PIC lookup in jit_h_call_method) */
+        e_cmp32_imm(cb, 10, CH_NATIVE_FAST_REGEXP_EXEC);
+        uint32_t brNotReExec = e_bcond_raw(cb, A64_NE, 0);
+        e_mov64(cb, 2, 1); /* thisVal */
+        e_mov64(cb, 0, R_VM);
+        e_mov64(cb, 1, R_FP);
+        e_load_reg(cb, 3, recvReg + 1u);
+        e_imm32(cb, 4, dstIsDead ? 1u : 0u);
+        e_add64_imm(cb, 5, R_SP, jc->scratch0Off);
+        e_call_helper(cb, (uint32_t)offsetof(ChJitHelpers, regexpExec));
+        e_cbz32_raw(cb, 0, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr64(cb, 0, R_SP, jc->scratch0Off);
+        uint32_t brReExecDone = e_b_raw(cb, 0);
+
+        patch_b19_local(cb, brNotReExec, cb->len);
+        e_cmp32_imm(cb, 10, CH_NATIVE_FAST_REGEXP_TEST);
+        uint32_t brNotReTest = e_bcond_raw(cb, A64_NE, 0);
+        /* x1 already holds thisVal */
+        e_mov64(cb, 0, R_VM);
+        e_load_reg(cb, 2, recvReg + 1u);
+        e_add64_imm(cb, 3, R_SP, jc->scratch0Off);
+        e_call_helper(cb, (uint32_t)offsetof(ChJitHelpers, regexpTest));
+        e_cbz32_raw(cb, 0, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr64(cb, 0, R_SP, jc->scratch0Off);
+        uint32_t brReTestDone = e_b_raw(cb, 0);
+
+        patch_b19_local(cb, brNotReTest, cb->len);
         e_load_reg(cb, 11, recvReg + 1u);
         e_cmp64(cb, 11, R_TAGBASE);
         e_bcond_raw(cb, A64_HS, (int32_t)coldIdx - (int32_t)cb->len);
@@ -9302,7 +9535,10 @@ static void jit_emit_call_method_pic(
         uint32_t brMathStore = e_b_raw(cb, 0);
         patch_b19_local(cb, brMathOk, cb->len);
         e_fmov_x_d(cb, 0, 0);
-        patch_b26_local(cb, brMathStore, cb->len);
+        uint32_t nativeStoreBlk = cb->len;
+        patch_b26_local(cb, brReExecDone, nativeStoreBlk);
+        patch_b26_local(cb, brReTestDone, nativeStoreBlk);
+        patch_b26_local(cb, brMathStore, nativeStoreBlk);
         e_store_reg(cb, 0, dst);
         nativeMathBack = e_b_raw(cb, 0);
 
@@ -9332,6 +9568,9 @@ static void jit_emit_call_method_pic(
         e_cmp32(cb, 11, 12);
         e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
         e_ldr32(cb, 15, 14, (uint32_t)offsetof(ChPicEntry, slot));
+        e_ldr16(cb, 11, 9, (uint32_t)offsetof(ChCellHeader, aux));
+        e_cmp32(cb, 15, 11);
+        e_bcond_raw(cb, A64_HS, (int32_t)coldIdx - (int32_t)cb->len);
         e_add64_imm(cb, 9, 9, (uint32_t)sizeof(ChObjectCell));
         e_ldr32_idx(cb, 0, 9, 15);
         e_and32_7(cb, 9, 0);
@@ -9416,6 +9655,64 @@ static void jit_emit_call_method_pic(
         e_fmov_x_d(cb, 0, 0);
         e_store_reg(cb, 0, dst);
         nativeMath2Back = e_b_raw(cb, 0);
+
+        /* Cold inline String.prototype.replace(pat, rep) fast path (zero mainB bloat!) */
+        strReplaceCold = cb->len;
+        e_cmp32_val(cb, 9, 0xFFFCu, 10); /* CH_PTAG_STRING */
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_mov32(cb, 10, 1);
+        e_cbz32_raw(cb, 10, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr32(cb, 12, R_VM, (uint32_t)offsetof(ChVmState, picEpoch));
+        e_imm64(cb, 14, (uint64_t)(uintptr_t)&fm->ics[icIdx]);
+        e_ldr32(cb, 13, 14, (uint32_t)offsetof(ChPicEntry, kindEpoch));
+        e_lsr32(cb, 9, 13, 8);
+        e_cmp32(cb, 9, 12);
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_and32_ff(cb, 13, 13);
+        e_cmp32_imm(cb, 13, CH_PIC_STRING_PROTO_INLINE);
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr32(cb, 9, R_VM, (uint32_t)offsetof(ChVmState, stringProto));
+        e_cbz32_raw(cb, 9, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr32(cb, 11, 14, (uint32_t)offsetof(ChPicEntry, aux));
+        e_cmp32(cb, 9, 11);
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_add64_uxtw(cb, 9, R_CAGE, 9, 0);
+        e_ldr32(cb, 11, 9, (uint32_t)offsetof(ChCellHeader, extra));
+        e_ldr32(cb, 12, 14, (uint32_t)offsetof(ChPicEntry, shapeId));
+        e_cmp32(cb, 11, 12);
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr32(cb, 15, 14, (uint32_t)offsetof(ChPicEntry, slot));
+        e_ldr16(cb, 11, 9, (uint32_t)offsetof(ChCellHeader, aux));
+        e_cmp32(cb, 15, 11);
+        e_bcond_raw(cb, A64_HS, (int32_t)coldIdx - (int32_t)cb->len);
+        e_add64_imm(cb, 9, 9, (uint32_t)sizeof(ChObjectCell));
+        e_ldr32_idx(cb, 0, 9, 15);
+        e_and32_7(cb, 9, 0);
+        e_cbnz32_raw(cb, 9, (int32_t)coldIdx - (int32_t)cb->len);
+        e_cbz32_raw(cb, 0, (int32_t)coldIdx - (int32_t)cb->len);
+        e_add64_uxtw(cb, 9, R_CAGE, 0, 0);
+        e_ldr8(cb, 11, 9, (uint32_t)offsetof(ChCellHeader, kind));
+        e_cmp32_imm(cb, 11, CH_CELL_NATIVE_FN);
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr8(cb, 11, 9, (uint32_t)offsetof(ChCellHeader, flags));
+        e_tst32_0x80(cb, 11);
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr16(cb, 11, 9, (uint32_t)offsetof(ChCellHeader, aux));
+        e_cmp32_imm(cb, 11, CH_NATIVE_FAST_STR_REPLACE);
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+
+        e_mov64(cb, 2, 1); /* thisVal */
+        e_mov64(cb, 0, R_VM);
+        e_mov64(cb, 1, R_FP);
+        e_load_reg(cb, 3, recvReg + 1u);
+        e_load_reg(cb, 4, recvReg + 2u);
+        e_imm32(cb, 5, dstIsDead ? 1u : 0u);
+        e_add64_imm(cb, 6, R_SP, jc->scratch0Off);
+        e_call_helper(cb, (uint32_t)offsetof(ChJitHelpers, strReplace));
+        e_cbz32_raw(cb, 0, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr64(cb, 0, R_SP, jc->scratch0Off);
+        e_store_reg(cb, 0, dst);
+        strReplaceBack = e_b_raw(cb, 0);
     }
 
     uint32_t doneAllBrs[64];
@@ -9467,7 +9764,7 @@ static void jit_emit_call_method_pic(
     if (useBbObj && !hasClCand) {
         JitBuf *cb = &jc->coldB;
         uint32_t bbReloadCold = cb->len;
-        uint32_t notObjTgt = (argc == 1u) ? strCharCodeCold : coldIdx;
+        uint32_t notObjTgt = (argc == 1u) ? strCharCodeCold : (argc == 2u ? strReplaceCold : coldIdx);
         uint32_t notCellTgt = (argc == 1u) ? arrPushCold : (argc == 0u ? arrPopCold : coldIdx);
         e_lsr64(cb, 9, 1, 48);
         e_cmp32_val(cb, 9, 0xFFFEu, 10);
@@ -9492,7 +9789,8 @@ static void jit_emit_call_method_pic(
         e_lsr64(b, 9, 1, 48);
         e_cmp32_val(b, 9, 0xFFFEu, 10);
         uint32_t br1 = e_bcond_raw(b, A64_NE, 0);
-        jc_add_fixup(jc, 0, br1, FIX_BC19, TGT_COLD, argc == 1u ? strCharCodeCold : coldIdx);
+        jc_add_fixup(jc, 0, br1, FIX_BC19, TGT_COLD,
+                     argc == 1u ? strCharCodeCold : (argc == 2u ? strReplaceCold : coldIdx));
         e_mov32(b, 9, 1);
         uint32_t brNull = e_cbz32_raw(b, 9, 0);
         jc_add_fixup(jc, 0, brNull, FIX_BC19, TGT_COLD, coldIdx);
@@ -9858,6 +10156,7 @@ static void jit_emit_call_method_pic(
         jc_add_fixup(jc, 1, strCharCodeBack, FIX_B26, TGT_MAIN, doneAllOff);
     } else if (argc == 2u) {
         jc_add_fixup(jc, 1, nativeMath2Back, FIX_B26, TGT_MAIN, doneAllOff);
+        jc_add_fixup(jc, 1, strReplaceBack, FIX_B26, TGT_MAIN, doneAllOff);
     } else if (argc == 0u) {
         jc_add_fixup(jc, 1, arrPopBack, FIX_B26, TGT_MAIN, doneAllOff);
     }
@@ -12071,11 +12370,12 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                     jc_add_fixup(&jc, 0, br2, FIX_BC19, TGT_COLD, coldIdx);
                 }
                 e_fmov_d_x(b, 1, 1);
-                e_fcvtzu_x_d(b, 11, 1);
-                e_ucvtf_d_x(b, 2, 11);
-                e_fcmp(b, 1, 2);
+                e_fjcvtzs(b, 11, 1);
                 uint32_t br3 = e_bcond_raw(b, A64_NE, 0);
                 jc_add_fixup(&jc, 0, br3, FIX_BC19, TGT_COLD, coldIdx);
+                e_cmp32(b, 11, R_ZR);
+                uint32_t br3Neg = e_bcond_raw(b, A64_LT, 0);
+                jc_add_fixup(&jc, 0, br3Neg, FIX_BC19, TGT_COLD, coldIdx);
 
                 e_add64_uxtw(b, 10, R_CAGE, 0, 0);
                 e_ldr8(b, 9, 10, (uint32_t)offsetof(ChCellHeader, kind));
@@ -12346,7 +12646,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 uint32_t brSvHole = e_bcond_raw(b, A64_EQ, 0);
                 jc_add_fixup(&jc, 0, brSvHole, FIX_BC19, TGT_COLD, coldIdx);
                 e_pack_sv_inline(&jc, b, coldIdx, 1, 0, 12);
-                e_emit_wb_guard(&jc, b, 12, coldIdx);
+                e_emit_wb_guard(&jc, b, 14, 12, coldIdx);
                 e_str32_idx(b, 2, 15, 13);
                 uint32_t brDoneSv = e_b_raw(b, 0);
 
@@ -12553,7 +12853,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 patch_b19_local(b, brIsSv, b->len);
                 e_ldr8(b, 12, 14, (uint32_t)offsetof(ChCellHeader, flags));
                 e_pack_sv_inline(&jc, b, coldIdx, 1, 0, 12);
-                e_emit_wb_guard(&jc, b, 12, coldIdx);
+                e_emit_wb_guard(&jc, b, 14, 12, coldIdx);
                 e_add64_imm(b, 15, 14, (uint32_t)sizeof(ChSmallValueArrayCell));
                 e_str32_idx(b, 2, 15, 13);
                 e_add32_imm(b, 13, 13, 1);
@@ -12634,7 +12934,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 e_add64_uxtw(b, 10, R_CAGE, 0, 0);
                 e_ldr8(b, 12, 10, (uint32_t)offsetof(ChCellHeader, flags));
                 e_pack_sv_inline(&jc, b, coldIdx, 1, 0, 12);
-                e_emit_wb_guard(&jc, b, 12, coldIdx);
+                e_emit_wb_guard(&jc, b, 10, 12, coldIdx);
                 e_str32(b, 2, 10, (uint32_t)sizeof(ChClosureCell) + rb * 4u);
                 jc_add_fixup(&jc, 1, brBack, FIX_B26, TGT_MAIN, b->len);
                 break;
@@ -12727,7 +13027,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 }
                 e_ldr8(b, 12, 10, (uint32_t)offsetof(ChCellHeader, flags));
                 e_pack_sv_inline(&jc, b, coldIdx, 1, 0, 12);
-                e_emit_wb_guard(&jc, b, 12, coldIdx);
+                e_emit_wb_guard(&jc, b, 10, 12, coldIdx);
                 e_str32(b, 2, 10, (uint32_t)offsetof(ChUpvalCell, slot));
                 jc_add_fixup(&jc, 1, brBack, FIX_B26, TGT_MAIN, b->len);
                 break;
@@ -12948,7 +13248,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                     e_add64_uxtw(b, 10, R_CAGE, 10, 0);
                     e_ldr8(b, 12, 10, (uint32_t)offsetof(ChCellHeader, flags));
                     e_pack_sv_inline(&jc, b, coldIdx, 1, (uint8_t)CH_FLAG_BOXED_OWNED, 12);
-                    e_emit_wb_guard(&jc, b, 12, coldIdx);
+                    e_emit_wb_guard(&jc, b, 10, 12, coldIdx);
                     e_add64_imm(b, 10, 10, (uint32_t)sizeof(ChSmallValueArrayCell));
                     e_str32_idx(b, 2, 10, 15);
                     uint32_t brDoneGO = e_b_raw(b, 0);
@@ -12968,7 +13268,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                     jc_add_fixup(&jc, 0, brGISh, FIX_BC19, TGT_COLD, coldIdx);
                     e_ldr8(b, 12, 10, (uint32_t)offsetof(ChCellHeader, flags));
                     e_pack_sv_inline(&jc, b, coldIdx, 1, (uint8_t)CH_FLAG_BOXED_OWNED, 12);
-                    e_emit_wb_guard(&jc, b, 12, coldIdx);
+                    e_emit_wb_guard(&jc, b, 10, 12, coldIdx);
                     e_add64_imm(b, 10, 10, (uint32_t)sizeof(ChObjectCell));
                     e_str32_idx(b, 2, 10, 15);
 
@@ -13110,6 +13410,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
 
             case CH_OP_CALL_THIS:
             case CH_OP_TAIL_CALL: {
+                int dstIsDead = (op == CH_OP_CALL_THIS) ? jit_reg_is_dead_at(canon, codeLen, hasTry, pc + 1u, a) : 0;
                 uint32_t coldIdx = jc.coldB.len;
                 e_mov64(&jc.coldB, 0, R_VM);
                 e_mov64(&jc.coldB, 1, R_FP);
@@ -13119,7 +13420,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 uint32_t argByteOff = (rb + 2u) * 8u;
                 if (argByteOff <= 0xFFFu) e_add64_imm(&jc.coldB, 5, R_REGS, argByteOff);
                 else { e_imm32(&jc.coldB, 5, argByteOff); e_add64_reg(&jc.coldB, 5, R_REGS, 5); }
-                e_imm32(&jc.coldB, 6, rc);
+                e_imm32(&jc.coldB, 6, rc | (dstIsDead ? 0x80000000u : 0u));
                 e_add64_imm(&jc.coldB, 7, R_SP, jc.scratch0Off);
                 e_call_helper(&jc.coldB, (uint32_t)offsetof(ChJitHelpers, call));
                 e_check_status_cold(&jc, &jc.coldB, 1);
@@ -13145,8 +13446,9 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 if (jc.lazyArgsActive && callPcHere == jc.lazyArgsCallPc) {
                     jit_emit_apply_arguments_fast(&jc, b, a, rb, ext & 0xFFFFu, ext >> 16, fm);
                 } else {
+                    int dstIsDead = jit_reg_is_dead_at(canon, codeLen, hasTry, pc + 1u, a);
                     jit_emit_call_method_pic(&jc, b, a, rb, rc, ext & 0xFFFFu, ext >> 16,
-                                             jc.regGlobalIc[rb], jc.regPeekValid[rb], jc.regPeekSv[rb], useBb, fm, vm);
+                                             jc.regGlobalIc[rb], jc.regPeekValid[rb], jc.regPeekSv[rb], useBb, dstIsDead, fm, vm);
                 }
                 kn_clr(&jc, a);
                 reg_global_clear_all(&jc);

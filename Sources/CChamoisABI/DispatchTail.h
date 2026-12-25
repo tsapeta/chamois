@@ -1967,7 +1967,11 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_slow(CH_TC_PARAMS) {
                 if (_bhdr.kind == CH_CELL_NATIVE_FN &&
                     (_bhdr.flags & CH_FLAG_JSI_HOST_FN) == 0u &&
                     ch_is_call_builtin_quicken_kind(_bhdr.aux)) {
-                    ch_interp_quicken(fm, ip - 1, CH_XOP_CALL_BUILTIN);
+                    const uint32_t _cop = (_bhdr.aux == CH_NATIVE_FAST_AWAIT_THEN ||
+                                           _bhdr.aux == CH_NATIVE_FAST_ASYNC_PROMISE ||
+                                           _bhdr.aux == CH_NATIVE_FAST_ASYNC_RESOLVE)
+                        ? CH_XOP_CALL_ASYNC : CH_XOP_CALL_BUILTIN;
+                    ch_interp_quicken(fm, ip - 1, _cop);
                 }
             }
         }
@@ -2064,7 +2068,9 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_method_slow(CH_TC_PARAMS)
                     ic2->entries[0].kindEpoch = (vm->picEpoch << 8) | CH_PIC_OWN_INLINE;
                 }
                 if (OP_OF(ip[-2]) == CH_OP_CALL_METHOD || OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_JSI ||
-                    OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_BUILTIN || OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_MAP_GET ||
+                    OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_BUILTIN || OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_BUILTIN_DEAD ||
+                    OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_PROMISE_RESOLVE ||
+                    OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_MAP_GET ||
                     OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_MAP_SET || OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_STATIC) {
                     ch_interp_quicken(fm, ip - 2, CH_XOP_CALL_METHOD_MEGA);
                 }
@@ -2119,7 +2125,15 @@ L_have_callee:
                         ch_interp_quicken(fm, ip - 2, mop);
                     } else if (ch_is_builtin_quicken_kind(_bhdr.aux) &&
                                ch_is_builtin_quicken_pic_entry(&ic->entries[0], vm->picEpoch)) {
-                        ch_interp_quicken(fm, ip - 2, CH_XOP_CALL_METHOD_BUILTIN);
+                        uint32_t _bop = CH_XOP_CALL_METHOD_BUILTIN;
+                        if (_bhdr.aux == CH_NATIVE_FAST_PROMISE_RESOLVE) {
+                            _bop = CH_XOP_CALL_METHOD_PROMISE_RESOLVE;
+                        } else if ((_bhdr.aux == CH_NATIVE_FAST_REGEXP_EXEC || _bhdr.aux == CH_NATIVE_FAST_STR_REPLACE) &&
+                            ch_ip_in_code(fm, ip) &&
+                            ch_interp_reg_dead_soon_static(fm->code, ip, fm->code + fm->codeLen, dst)) {
+                            _bop = CH_XOP_CALL_METHOD_BUILTIN_DEAD;
+                        }
+                        ch_interp_quicken(fm, ip - 2, _bop);
                     }
                 }
             }
@@ -2426,8 +2440,16 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_builtin(CH_TC_PA
         }
         CH_TC_TAIL(ch_tc_call_method_slow);
     }
+    if (__builtin_expect(bKind == CH_NATIVE_FAST_REGEXP_TEST, 0)) {
+        if (__builtin_expect(ch_interp_regexp_test_exec_ex(vm, 0, 0, thisVal, &regs[reg + 1u], argc, &out), 1)) {
+            ip++;
+            regs[dst] = out;
+            CH_TC_DISPATCH();
+        }
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
     if (__builtin_expect(bKind == CH_NATIVE_FAST_REGEXP_EXEC, 0)) {
-        if (__builtin_expect(ch_interp_regexp_exec_tail(vm, fp, fm, ip + 1, dst, thisVal, &regs[reg + 1u], argc, &out), 1)) {
+        if (__builtin_expect(ch_interp_regexp_test_exec_ex(vm, 1, 0, thisVal, &regs[reg + 1u], argc, &out), 1)) {
             ip++;
             regs[dst] = out;
             CH_TC_DISPATCH();
@@ -2435,7 +2457,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_builtin(CH_TC_PA
         CH_TC_TAIL(ch_tc_call_method_slow);
     }
     if (__builtin_expect(bKind == CH_NATIVE_FAST_STR_REPLACE, 0)) {
-        if (__builtin_expect(ch_interp_str_replace_tail(vm, fp, fm, ip + 1, dst, thisVal, &regs[reg + 1u], argc, &out), 1)) {
+        if (__builtin_expect(argc >= 2u && ch_interp_str_replace_fast_ex(vm, 0, thisVal, regs[reg + 1u], regs[(uint8_t)(reg + 2u)], &out), 1)) {
             ip++;
             regs[dst] = out;
             CH_TC_DISPATCH();
@@ -2446,6 +2468,111 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_builtin(CH_TC_PA
         ip++;
         regs[dst] = out;
         CH_TC_DISPATCH();
+    }
+    CH_TC_TAIL(ch_tc_call_method_slow);
+}
+
+/* Spill-free quickened Promise.resolve(v) site: zero C calls on the hot path. */
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_promise_resolve(CH_TC_PARAMS) {
+    if (__builtin_expect(ics == NULL || vm->hasFuelLimit != 0u, 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    const uint8_t dst = A_OF(w);
+    const uint8_t reg = B_OF(w);
+    const uint8_t argc = C_OF(w);
+    const uint64_t thisVal = regs[reg];
+    if (__builtin_expect(vm->promiseCtor == 0u || thisVal != vm->promiseCtor, 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    const ChPicEntry *e0 = &ics[ip[0] >> 16].entries[0];
+    if (__builtin_expect(e0->kindEpoch != ((vm->picEpoch << 8) | CH_PIC_FN_OWN_INLINE), 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    const uint32_t ctorOff = ch_as_ptr(thisVal);
+    if (__builtin_expect(ctorOff == 0u, 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+    ChNativeFnCell nf;
+    memcpy(&nf, cage + ctorOff, sizeof(nf));
+    if (__builtin_expect(nf.header.kind != CH_CELL_NATIVE_FN ||
+            (nf.header.flags & CH_FLAG_JSI_HOST_FN) != 0u ||
+            nf.hostId == 0u, 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    const uint32_t holder = nf.hostId;
+    ChObjectCell ho;
+    memcpy(&ho, cage + holder, sizeof(ho));
+    if (__builtin_expect(ho.header.kind != CH_CELL_OBJECT || ho.header.extra != e0->shapeId, 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    const uint32_t slot = e0->slot;
+    uint32_t sv;
+    if (__builtin_expect(slot < ho.header.aux, 1)) {
+        memcpy(&sv, cage + holder + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+    } else {
+        if (__builtin_expect(ho.overflow == 0u, 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+        const uint32_t oi = slot - ho.header.aux;
+        uint32_t olen;
+        memcpy(&olen, cage + ho.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+        if (__builtin_expect(oi >= olen, 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+        memcpy(&sv, cage + ho.overflow + sizeof(ChSmallValueArrayCell) + (size_t)oi * 4u, 4);
+    }
+    if (__builtin_expect((sv & CH_STAG_MASK) != CH_STAG_OBJECT || (sv & ~7u) == 0u, 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    ChCellHeader nhdr;
+    memcpy(&nhdr, cage + (sv & ~7u), sizeof(nhdr));
+    if (__builtin_expect(nhdr.kind != CH_CELL_NATIVE_FN ||
+            (nhdr.flags & CH_FLAG_JSI_HOST_FN) != 0u ||
+            nhdr.aux != CH_NATIVE_FAST_PROMISE_RESOLVE, 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    uint64_t out = CH_ETAG_UNDEFINED;
+    const uint64_t pv = argc >= 1u ? regs[reg + 1u] : CH_ETAG_UNDEFINED;
+    if (__builtin_expect(ch_interp_promise_resolve_fast(vm, CH_NATIVE_FAST_PROMISE_RESOLVE, thisVal, pv, &out), 1)) {
+        ip++;
+        regs[dst] = out;
+        CH_TC_DISPATCH();
+    }
+    CH_TC_TAIL(ch_tc_call_method_slow);
+}
+
+/* Quickened RegExp.prototype.exec / String.prototype.replace whose destination register was
+ * statically proven dead at quicken time (zero per-call bytecode scan). */
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_builtin_dead(CH_TC_PARAMS) {
+    if (__builtin_expect(ics == NULL || vm->hasFuelLimit != 0u, 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    const uint8_t dst = A_OF(w);
+    const uint8_t reg = B_OF(w);
+    const uint8_t argc = C_OF(w);
+    const uint64_t thisVal = regs[reg];
+    uint32_t fnOff;
+    if (__builtin_expect(!ch_interp_get_builtin_method_off(vm, cage, vm->picEpoch, thisVal, &ics[ip[0] >> 16], &fnOff), 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    ChCellHeader nhdr;
+    memcpy(&nhdr, cage + fnOff, sizeof(nhdr));
+    if (__builtin_expect(nhdr.kind != CH_CELL_NATIVE_FN ||
+            (nhdr.flags & CH_FLAG_JSI_HOST_FN) != 0u, 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    const uint16_t bKind = nhdr.aux;
+    const int discard = (fp->tryDepth == 0u && (vm->debugFlags & CH_DEBUG_FLAG_DEBUGGER) == 0u) ? 1 : 0;
+    uint64_t out = CH_ETAG_UNDEFINED;
+    if (bKind == CH_NATIVE_FAST_REGEXP_EXEC) {
+        if (__builtin_expect(ch_interp_regexp_test_exec_ex(vm, 1, discard, thisVal, &regs[reg + 1u], argc, &out), 1)) {
+            ip++;
+            regs[dst] = out;
+            CH_TC_DISPATCH();
+        }
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    if (bKind == CH_NATIVE_FAST_STR_REPLACE) {
+        if (__builtin_expect(argc >= 2u && ch_interp_str_replace_fast_ex(vm, discard, thisVal, regs[reg + 1u], regs[(uint8_t)(reg + 2u)], &out), 1)) {
+            ip++;
+            regs[dst] = out;
+            CH_TC_DISPATCH();
+        }
+        CH_TC_TAIL(ch_tc_call_method_slow);
     }
     CH_TC_TAIL(ch_tc_call_method_slow);
 }
@@ -2821,6 +2948,49 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_builtin(CH_TC_PARAMS) {
     CH_TC_TAIL(ch_tc_call_slow);
 }
 
+/* Spill-free quickened async helper calls (__ch_await_then / __ch_async_promise / __ch_async_resolve). */
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_async(CH_TC_PARAMS) {
+    if (__builtin_expect(vm->hasFuelLimit != 0u, 0)) CH_TC_TAIL(ch_tc_call_slow);
+    const uint8_t dst = A_OF(w);
+    const uint8_t reg = B_OF(w);
+    const uint8_t argc = C_OF(w);
+    const uint64_t callee = regs[reg];
+    if (__builtin_expect(!ch_is_object(callee), 0)) CH_TC_TAIL(ch_tc_call_slow);
+    const uint32_t off = ch_as_ptr(callee);
+    if (__builtin_expect(off == 0u, 0)) CH_TC_TAIL(ch_tc_call_slow);
+    ChCellHeader nhdr;
+    memcpy(&nhdr, cage + off, sizeof(nhdr));
+    if (__builtin_expect(nhdr.kind != CH_CELL_NATIVE_FN ||
+            (nhdr.flags & CH_FLAG_JSI_HOST_FN) != 0u, 0)) {
+        CH_TC_TAIL(ch_tc_call_slow);
+    }
+    const uint16_t bKind = nhdr.aux;
+    uint64_t out = CH_ETAG_UNDEFINED;
+    if (bKind == CH_NATIVE_FAST_AWAIT_THEN && argc == 2u) {
+        if (__builtin_expect(ch_interp_await_then_step_fast(vm, regs[reg + 1u], regs[(uint8_t)(reg + 2u)]), 1)) {
+            regs[dst] = CH_ETAG_UNDEFINED;
+            CH_TC_DISPATCH();
+        }
+        CH_TC_TAIL(ch_tc_call_slow);
+    }
+    if (bKind == CH_NATIVE_FAST_ASYNC_PROMISE) {
+        if (__builtin_expect(ch_interp_async_promise_fast(vm, &out), 1)) {
+            regs[dst] = out;
+            CH_TC_DISPATCH();
+        }
+        CH_TC_TAIL(ch_tc_call_slow);
+    }
+    if (bKind == CH_NATIVE_FAST_ASYNC_RESOLVE && argc >= 1u) {
+        const uint64_t rv = argc >= 2u ? regs[(uint8_t)(reg + 2u)] : CH_ETAG_UNDEFINED;
+        if (__builtin_expect(ch_interp_async_resolve_fast(vm, regs[reg + 1u], rv), 1)) {
+            regs[dst] = CH_ETAG_UNDEFINED;
+            CH_TC_DISPATCH();
+        }
+        CH_TC_TAIL(ch_tc_call_slow);
+    }
+    CH_TC_TAIL(ch_tc_call_slow);
+}
+
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_this_builtin(CH_TC_PARAMS) {
     if (__builtin_expect(vm->hasFuelLimit != 0u, 0)) CH_TC_TAIL(ch_tc_call_this_slow);
     const uint8_t dst = A_OF(w);
@@ -3091,8 +3261,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_ret_construct(CH_TC_PARAMS) {
     CH_TC_DISPATCH();
 }
 
-static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_microtask_next(CH_TC_PARAMS) {
-    vm->microtaskDrainCount++;
+static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_microtask_next_slow(CH_TC_PARAMS) {
     for (;;) {
         if (vm->microtaskDrainLimit >= 0 && vm->microtaskDrainCount >= vm->microtaskDrainLimit) {
             return CH_DISPATCH_OK;
@@ -3119,9 +3288,32 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_microtask_next(CH_TC_PARAMS) {
             vm->microtaskDrainCount++;
             continue;
         }
+        if (vm->microtaskHead >= 256u) {
+            const uint32_t live = vm->microtaskTail - vm->microtaskHead;
+            memmove(vm->microtasks, vm->microtasks + vm->microtaskHead, (size_t)live * sizeof(ChMicrotaskEntry));
+            vm->microtaskHead = 0u;
+            vm->microtaskTail = live;
+        }
         break;
     }
+    vm->microtaskDrainCount--;
+    CH_TC_TAIL(ch_tc_microtask_next);
+}
+
+/* Spill-free fast microtask chaining (zero C calls on the common closure-resume path). */
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_microtask_next(CH_TC_PARAMS) {
+    vm->microtaskDrainCount++;
+    if (__builtin_expect(vm->microtaskDrainLimit >= 0 && vm->microtaskDrainCount >= vm->microtaskDrainLimit, 0)) {
+        return CH_DISPATCH_OK;
+    }
+    if (__builtin_expect(vm->microtasks == NULL || vm->microtaskHead >= vm->microtaskTail ||
+            vm->hasFuelLimit != 0u || vm->hostCallFastEnabled == 0u || vm->debugFlags != 0u, 0)) {
+        return CH_DISPATCH_OK;
+    }
     const ChMicrotaskEntry entry = vm->microtasks[vm->microtaskHead];
+    if (__builtin_expect((entry.pad & CH_MICROTASK_FLAG_RESOLVE_PROMISE) != 0u || vm->microtaskHead >= 255u, 0)) {
+        CH_TC_TAIL(ch_tc_microtask_next_slow);
+    }
     if (__builtin_expect(!ch_is_closure(entry.callback), 0)) {
         return CH_DISPATCH_OK;
     }
@@ -3154,11 +3346,6 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_microtask_next(CH_TC_PARAMS) {
     if (vm->microtaskHead == vm->microtaskTail) {
         vm->microtaskHead = 0u;
         vm->microtaskTail = 0u;
-    } else if (vm->microtaskHead >= 256u) {
-        const uint32_t live = vm->microtaskTail - vm->microtaskHead;
-        memmove(vm->microtasks, vm->microtasks + vm->microtaskHead, (size_t)live * sizeof(ChMicrotaskEntry));
-        vm->microtaskHead = 0u;
-        vm->microtaskTail = live;
     }
     if (argc >= 1u) base[0] = entry.arg0;
     if (argc >= 2u) base[1] = CH_ETAG_TRUE;
@@ -3542,8 +3729,9 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_move2(CH_TC_PARAMS) {
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_move_call(CH_TC_PARAMS) {
     regs[A_OF(w)] = regs[B_OF(w)];
     w = *ip++;
-    if (__builtin_expect(OP_OF(w) == CH_XOP_CALL_BUILTIN, 0)) {
-        CH_TC_TAIL(ch_tc_x_call_builtin);
+    if (__builtin_expect(OP_OF(w) != CH_OP_CALL, 0)) {
+        const ChTcHandler *_t = (const ChTcHandler *)tbl;
+        CH_MUSTTAIL return _t[OP_OF(w)](CH_TC_ARGS);
     }
     CH_TC_TAIL(ch_tc_call);
 }
@@ -3658,18 +3846,42 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_upval_store_cell(CH_TC_PARAM
     const uint32_t cellOff = sv & ~7u;
     regs[A_OF(w)] = CH_PTAG_CELL | (uint64_t)cellOff;
     const uint32_t w2 = ip[0];
-    uint32_t prevSv;
-    memcpy(&prevSv, cage + cellOff + offsetof(ChUpvalCell, slot), 4);
+    if (__builtin_expect(C_OF(w2) != 0u, 0)) {
+        uint32_t prevSv;
+        memcpy(&prevSv, cage + cellOff + offsetof(ChUpvalCell, slot), 4);
+        if (__builtin_expect(prevSv == CH_SV_EMPTY, 0)) CH_TC_DISPATCH();
+    }
+    const uint64_t val = regs[B_OF(w2)];
     uint32_t nsv;
-    if (__builtin_expect((C_OF(w2) == 0 || prevSv != CH_SV_EMPTY) && ch_interp_pack_sv_noalloc(regs[B_OF(w2)], &nsv), 1)) {
+    if (__builtin_expect(!ch_interp_pack_sv_noalloc(val, &nsv), 0)) {
+        if (__builtin_expect(!ch_is_number(val) || vm->gcStress != 0, 0)) CH_TC_DISPATCH();
+        const uint32_t boxOff = vm->nurseryPtr;
+        const uint32_t nextOff = boxOff + 16u;
+        if (__builtin_expect(nextOff > vm->nurseryEnd || nextOff < boxOff, 0)) CH_TC_DISPATCH();
         uint8_t flags = cage[cellOff + 1];
-        if (__builtin_expect((flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_barrier_ptr(vm->barrierLimit, nsv), 0)) {
-            CH_TC_DISPATCH();
+        if (__builtin_expect((flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN &&
+                boxOff < vm->barrierLimit, 0)) {
+            if (__builtin_expect(vm->remBuf == NULL || vm->remCount >= vm->remCap, 0)) CH_TC_DISPATCH();
+            cage[cellOff + 1] = (uint8_t)(flags | CH_FLAG_REMEMBERED);
+            vm->remBuf[vm->remCount++] = cellOff;
         }
+        vm->nurseryPtr = nextOff;
+        ChCellHeader bhdr = { CH_CELL_BOXED_DOUBLE, 0, 0, 0 };
+        memcpy(cage + boxOff, &bhdr, sizeof(bhdr));
+        memcpy(cage + boxOff + 8u, &val, sizeof(val));
+        nsv = boxOff | CH_STAG_BOXED_DOUBLE;
         memcpy(cage + cellOff + offsetof(ChUpvalCell, slot), &nsv, 4);
         ip++;
         CH_TC_DISPATCH();
     }
+    uint8_t flags = cage[cellOff + 1];
+    if (__builtin_expect((flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_barrier_ptr(vm->barrierLimit, nsv), 0)) {
+        if (__builtin_expect(vm->remBuf == NULL || vm->remCount >= vm->remCap, 0)) CH_TC_DISPATCH();
+        cage[cellOff + 1] = (uint8_t)(flags | CH_FLAG_REMEMBERED);
+        vm->remBuf[vm->remCount++] = cellOff;
+    }
+    memcpy(cage + cellOff + offsetof(ChUpvalCell, slot), &nsv, 4);
+    ip++;
     CH_TC_DISPATCH();
 }
 
@@ -4519,10 +4731,13 @@ static const ChTcHandler ch_tc_dispatch[CH_XOP_COUNT] = {
     [CH_XOP_CALL_METHOD_MEGA] = ch_tc_x_call_method_mega,
     [CH_XOP_CALL_METHOD_JSI] = ch_tc_x_call_method_jsi,
     [CH_XOP_CALL_METHOD_BUILTIN] = ch_tc_x_call_method_builtin,
+    [CH_XOP_CALL_METHOD_BUILTIN_DEAD] = ch_tc_x_call_method_builtin_dead,
+    [CH_XOP_CALL_METHOD_PROMISE_RESOLVE] = ch_tc_x_call_method_promise_resolve,
     [CH_XOP_CALL_METHOD_MAP_GET] = ch_tc_x_call_method_map_get,
     [CH_XOP_CALL_METHOD_MAP_SET] = ch_tc_x_call_method_map_set,
     [CH_XOP_CALL_METHOD_STATIC] = ch_tc_x_call_method_static,
     [CH_XOP_CALL_BUILTIN] = ch_tc_x_call_builtin,
+    [CH_XOP_CALL_ASYNC] = ch_tc_x_call_async,
     [CH_XOP_GET_ELEM_BYVAL] = ch_tc_x_get_elem_byval,
     [CH_XOP_SET_ELEM_BYVAL] = ch_tc_x_set_elem_byval,
     [CH_XOP_GET_PROP_PRIM] = ch_tc_x_get_prop_prim,

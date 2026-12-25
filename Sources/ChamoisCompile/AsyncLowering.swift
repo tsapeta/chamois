@@ -915,10 +915,10 @@ enum AsyncLowering {
                     emitPopCatchHandlers(tryCatchDepth - firstTarget.tryCatchDepth)
                 }
                 closeAsyncIterators(from: 0)
-                emit(.expr(.call(.identifier("__ch_async_resolve"), [.identifier("$ch_a_p"), .identifier(retTmp)])))
+                emit(.expr(.call(.identifier("__ch_async_resolve"), [.identifier("__ch_a_p"), .identifier(retTmp)])))
                 emit(.returnStmt(nil))
             } else {
-                emit(.expr(.call(.identifier("__ch_async_resolve"), [.identifier("$ch_a_p"), val])))
+                emit(.expr(.call(.identifier("__ch_async_resolve"), [.identifier("__ch_a_p"), val])))
                 emit(.returnStmt(nil))
             }
         }
@@ -935,7 +935,7 @@ enum AsyncLowering {
                 lowerStmt(s)
             }
             // Implicit return undefined at end of body
-            emit(.expr(.call(.identifier("__ch_async_resolve"), [.identifier("$ch_a_p"), .undefined])))
+            emit(.expr(.call(.identifier("__ch_async_resolve"), [.identifier("__ch_a_p"), .undefined])))
             emit(.returnStmt(nil))
 
             // Partition hoisted vars: any `$ch_*` binding (alpha-renamed lexical var or temp)
@@ -947,7 +947,7 @@ enum AsyncLowering {
             var execBody: [Stmt] = []
             execBody.append(.varDecl(kind: .varKind, name: "$ch_a_st", initExpr: .number(0)))
             if usesCatchStack {
-                execBody.append(.varDecl(kind: .varKind, name: "$ch_a_cs", initExpr: .array([])))
+                execBody.append(.varDecl(kind: .constKind, name: "__ch_a_cs", initExpr: .array([])))
                 execBody.append(.varDecl(kind: .varKind, name: "$ch_a_ev", initExpr: .undefined))
             }
             for v in outerHoistedVars {
@@ -963,20 +963,20 @@ enum AsyncLowering {
             if usesCatchStack {
                 catchBody = [
                     .ifStmt(
-                        cond: .binary(.gt, .member(.identifier("$ch_a_cs"), "length"), .number(0)),
+                        cond: .binary(.gt, .member(.identifier("__ch_a_cs"), "length"), .number(0)),
                         thenBranch: .block([
                             .expr(.assign(.identifier("$ch_a_ev"), .assign, .identifier("$ch_a_err"))),
-                            .expr(.assign(.identifier("$ch_a_st"), .assign, .call(.member(.identifier("$ch_a_cs"), "pop"), []))),
+                            .expr(.assign(.identifier("$ch_a_st"), .assign, .call(.member(.identifier("__ch_a_cs"), "pop"), []))),
                             .continueStmt(nil),
                         ]),
                         elseBranch: nil
                     ),
-                    .expr(.call(.identifier("__ch_async_reject"), [.identifier("$ch_a_p"), .identifier("$ch_a_err")])),
+                    .expr(.call(.identifier("__ch_async_reject"), [.identifier("__ch_a_p"), .identifier("$ch_a_err")])),
                     .returnStmt(nil),
                 ]
             } else {
                 catchBody = [
-                    .expr(.call(.identifier("__ch_async_reject"), [.identifier("$ch_a_p"), .identifier("$ch_a_err")])),
+                    .expr(.call(.identifier("__ch_async_reject"), [.identifier("__ch_a_p"), .identifier("$ch_a_err")])),
                     .returnStmt(nil),
                 ]
             }
@@ -1000,19 +1000,32 @@ enum AsyncLowering {
                 )
             )
 
-            // Hoisted `$ch_a_step` is read-only inside the async function, so it stays unboxed;
-            // `__ch_await_then(awaited, $ch_a_step)` invokes `$ch_a_step(val)` on fulfillment and
-            // `$ch_a_step(reason, true)` on rejection without allocating wrapper closures.
-            execBody.append(.funcDecl(name: "$ch_a_step", params: ["$ch_a_v", "$ch_a_throw"], formalLength: 2, restParam: nil, body: stepBody))
-            execBody.append(.expr(.call(.identifier("$ch_a_step"), [])))
+            // Bind `__ch_a_step` as a named function expression AFTER `__ch_a_p`, `__ch_a_this`,
+            // and `__ch_a_cs` so those `const` bindings stay unboxed direct upvalues (no ChUpvalCell)
+            // and self-references to `$ch_a_step` load `fp->closure` directly without an upval slot.
+            execBody.append(.varDecl(
+                kind: .constKind,
+                name: "__ch_a_step",
+                initExpr: .functionExpr(
+                    name: "$ch_a_step",
+                    params: ["$ch_a_v", "$ch_a_throw"],
+                    formalLength: 2,
+                    restParam: nil,
+                    body: stepBody,
+                    isArrow: false,
+                    isNonConstructor: true,
+                    hasExplicitName: true
+                )
+            ))
+            execBody.append(.expr(.call(.identifier("__ch_a_step"), [])))
 
             var outer: [Stmt] = []
             if usesAsyncThis {
-                outer.append(.varDecl(kind: .varKind, name: "$ch_a_this", initExpr: .this))
+                outer.append(.varDecl(kind: .constKind, name: "__ch_a_this", initExpr: .this))
             }
-            outer.append(.varDecl(kind: .varKind, name: "$ch_a_p", initExpr: .call(.identifier("__ch_async_promise"), [])))
+            outer.append(.varDecl(kind: .constKind, name: "__ch_a_p", initExpr: .call(.identifier("__ch_async_promise"), [])))
             outer.append(contentsOf: execBody)
-            outer.append(.returnStmt(.identifier("$ch_a_p")))
+            outer.append(.returnStmt(.identifier("__ch_a_p")))
             return outer
         }
 
@@ -1023,7 +1036,7 @@ enum AsyncLowering {
             var usesAsyncThis = false
 
             func noteIdent(_ name: String, stateIdx: Int, inNested: Bool) {
-                if name == "$ch_a_this" { usesAsyncThis = true }
+                if name == "__ch_a_this" { usesAsyncThis = true }
                 if inNested {
                     escaped.insert(name)
                 }
@@ -1460,7 +1473,7 @@ enum AsyncLowering {
                     let finState = newState()
                     let afterState = newState()
 
-                    emit(.expr(.call(.member(.identifier("$ch_a_cs"), "push"), [.number(Double(finThrowState))])))
+                    emit(.expr(.call(.member(.identifier("__ch_a_cs"), "push"), [.number(Double(finThrowState))])))
                     tryCatchDepth += 1
                     let finInfo = FinallyTarget(
                         finallyState: finState,
@@ -1474,12 +1487,12 @@ enum AsyncLowering {
 
                     if let catchBody {
                         let catchState = newState()
-                        emit(.expr(.call(.member(.identifier("$ch_a_cs"), "push"), [.number(Double(catchState))])))
+                        emit(.expr(.call(.member(.identifier("__ch_a_cs"), "push"), [.number(Double(catchState))])))
                         tryCatchDepth += 1
                         for s in tryBody { lowerStmt(s) }
                         tryCatchDepth -= 1
-                        emit(.expr(.call(.member(.identifier("$ch_a_cs"), "pop"), [])))
-                        emit(.expr(.call(.member(.identifier("$ch_a_cs"), "pop"), [])))
+                        emit(.expr(.call(.member(.identifier("__ch_a_cs"), "pop"), [])))
+                        emit(.expr(.call(.member(.identifier("__ch_a_cs"), "pop"), [])))
                         emit(.expr(.assign(.identifier(modeVar), .assign, .number(0))))
                         jumpTo(finState)
 
@@ -1489,12 +1502,12 @@ enum AsyncLowering {
                             emit(.expr(.assign(.identifier(catchVar), .assign, .identifier("$ch_a_ev"))))
                         }
                         for s in catchBody { lowerStmt(s) }
-                        emit(.expr(.call(.member(.identifier("$ch_a_cs"), "pop"), [])))
+                        emit(.expr(.call(.member(.identifier("__ch_a_cs"), "pop"), [])))
                         emit(.expr(.assign(.identifier(modeVar), .assign, .number(0))))
                         jumpTo(finState)
                     } else {
                         for s in tryBody { lowerStmt(s) }
-                        emit(.expr(.call(.member(.identifier("$ch_a_cs"), "pop"), [])))
+                        emit(.expr(.call(.member(.identifier("__ch_a_cs"), "pop"), [])))
                         emit(.expr(.assign(.identifier(modeVar), .assign, .number(0))))
                         jumpTo(finState)
                     }
@@ -1544,7 +1557,7 @@ enum AsyncLowering {
                         let popCount = tryCatchDepth - (outerFin.tryCatchDepth - 1)
                         if popCount > 0 {
                             for _ in 0..<popCount {
-                                propStmts.append(.expr(.call(.member(.identifier("$ch_a_cs"), "pop"), [])))
+                                propStmts.append(.expr(.call(.member(.identifier("__ch_a_cs"), "pop"), [])))
                             }
                         }
                         propStmts.append(.expr(.assign(.identifier(outerFin.modeVar), .assign, .number(3))))
@@ -1566,11 +1579,11 @@ enum AsyncLowering {
                     usesCatchStack = true
                     let catchState = newState()
                     let afterState = newState()
-                    emit(.expr(.call(.member(.identifier("$ch_a_cs"), "push"), [.number(Double(catchState))])))
+                    emit(.expr(.call(.member(.identifier("__ch_a_cs"), "push"), [.number(Double(catchState))])))
                     tryCatchDepth += 1
                     for s in tryBody { lowerStmt(s) }
                     tryCatchDepth -= 1
-                    emit(.expr(.call(.member(.identifier("$ch_a_cs"), "pop"), [])))
+                    emit(.expr(.call(.member(.identifier("__ch_a_cs"), "pop"), [])))
                     jumpTo(afterState)
 
                     currentState = catchState
@@ -1690,7 +1703,7 @@ enum AsyncLowering {
             guard count > 0 else { return }
             usesCatchStack = true
             for _ in 0..<count {
-                emit(.expr(.call(.member(.identifier("$ch_a_cs"), "pop"), [])))
+                emit(.expr(.call(.member(.identifier("__ch_a_cs"), "pop"), [])))
             }
         }
 
@@ -1747,12 +1760,12 @@ enum AsyncLowering {
             let afterCloseState = newState()
             let retFn = freshTemp()
             let retRaw = freshTemp()
-            emit(.expr(.call(.member(.identifier("$ch_a_cs"), "push"), [.number(Double(swallowState))])))
+            emit(.expr(.call(.member(.identifier("__ch_a_cs"), "push"), [.number(Double(swallowState))])))
             emit(.expr(.assign(.identifier(retFn), .assign, .call(.identifier("__ch_async_get_method"), [.identifier(iterVar), .string("return")]))))
             emit(.ifStmt(
                 cond: .binary(.strictEq, .identifier(retFn), .undefined),
                 thenBranch: .block([
-                    .expr(.call(.member(.identifier("$ch_a_cs"), "pop"), [])),
+                    .expr(.call(.member(.identifier("__ch_a_cs"), "pop"), [])),
                     .expr(.assign(.identifier("$ch_a_st"), .assign, .number(Double(afterCloseState)))),
                     .breakStmt(nil),
                 ]),
@@ -1760,7 +1773,7 @@ enum AsyncLowering {
             ))
             emit(.expr(.assign(.identifier(retRaw), .assign, .call(.identifier("__ch_async_call_method"), [.identifier(iterVar), .identifier(retFn)]))))
             _ = emitAwaitValue(.identifier(retRaw))
-            emit(.expr(.call(.member(.identifier("$ch_a_cs"), "pop"), [])))
+            emit(.expr(.call(.member(.identifier("__ch_a_cs"), "pop"), [])))
             jumpTo(afterCloseState)
             currentState = swallowState
             jumpTo(afterCloseState)
@@ -1964,7 +1977,7 @@ enum AsyncLowering {
                 emit(.expr(.assign(.identifier(valVar), .assign, .member(.identifier(stepVar), "value"))))
 
                 let outerTryDepth = tryCatchDepth
-                emit(.expr(.call(.member(.identifier("$ch_a_cs"), "push"), [.number(Double(bodyCatchState))])))
+                emit(.expr(.call(.member(.identifier("__ch_a_cs"), "push"), [.number(Double(bodyCatchState))])))
                 tryCatchDepth += 1
                 if case .identifier(let vn) = target {
                     if isDecl { addHoistedVar(vn) }
@@ -1977,7 +1990,7 @@ enum AsyncLowering {
                 lowerStmt(body)
                 loopTargets.removeLast()
                 tryCatchDepth -= 1
-                emit(.expr(.call(.member(.identifier("$ch_a_cs"), "pop"), [])))
+                emit(.expr(.call(.member(.identifier("__ch_a_cs"), "pop"), [])))
                 jumpTo(condState)
 
                 currentState = bodyCatchState
@@ -2399,7 +2412,7 @@ enum AsyncLowering {
                 ))
             case .returnStmt(let e):
                 return .block([
-                    .expr(.call(.identifier("__ch_async_resolve"), [.identifier("$ch_a_p"), e.map { rewriteThis($0) } ?? .undefined])),
+                    .expr(.call(.identifier("__ch_async_resolve"), [.identifier("__ch_a_p"), e.map { rewriteThis($0) } ?? .undefined])),
                     .returnStmt(nil),
                 ])
             case .throwStmt(let e):
@@ -2419,7 +2432,7 @@ enum AsyncLowering {
 
         private func rewriteThis(_ expr: Expr) -> Expr {
             switch expr {
-            case .this: return .identifier("$ch_a_this")
+            case .this: return .identifier("__ch_a_this")
             case .functionExpr, .classExpr: return expr
             case .array(let es): return .array(es.map { rewriteThis($0) })
             case .object(let ps): return .object(ps.map { ($0.0, rewriteThis($0.1)) })

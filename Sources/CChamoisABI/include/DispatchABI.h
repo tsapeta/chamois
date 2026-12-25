@@ -2348,7 +2348,12 @@ struct ChAotHelpers {
     void (CH_PRESERVE_MOST *initRegFrame)(
         ChVmState *vm, ChCallFrame *fp, uint64_t *fregs, uint32_t nregs,
         uint32_t fnId, uint32_t clOff, uint64_t thisVal);
+    uint32_t (CH_PRESERVE_MOST *formatNumber)(double d, uint8_t *out);
 };
+#endif
+
+#if !defined(CH_AOT_MODULE)
+uint32_t chamois_ecma_number_to_ascii(double d, uint8_t *out);
 #endif
 
 /* -------------------------------------------------------------------------
@@ -2614,6 +2619,15 @@ CH_HOT_INLINE int ch_try_pack_sv_fast(ChVmState *vm, uint64_t v, uint32_t *outSv
             return 1;
         }
         double d = ch_u64_to_f64(v);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_JCVT)
+        int32_t i;
+        uint32_t exact;
+        __asm__("fjcvtzs %w0, %d2\n\tcset %w1, eq" : "=r"(i), "=r"(exact) : "w"(d) : "cc");
+        if (__builtin_expect(exact != 0u && ((uint32_t)i + 268435456u) < 536870912u, 1)) {
+            *outSv = ((uint32_t)i << 3) | CH_STAG_SMI;
+            return 1;
+        }
+#else
         if (__builtin_expect(d >= -268435456.0 && d <= 268435455.0, 1)) {
             int32_t i = (int32_t)d;
             if (__builtin_expect((double)i == d && v != UINT64_C(0x8000000000000000), 1)) {
@@ -2621,6 +2635,7 @@ CH_HOT_INLINE int ch_try_pack_sv_fast(ChVmState *vm, uint64_t v, uint32_t *outSv
                 return 1;
             }
         }
+#endif
         uint32_t off = vm->nurseryPtr;
         uint32_t next = off + 16u;
         if (next <= vm->nurseryEnd) {
@@ -5320,6 +5335,17 @@ static inline int ch_new_arr_buf_fast(ChVmState *vm, const ChFuncMeta *fm, uint3
 static inline __attribute__((always_inline)) uint32_t ch_switch_int_slot(uint64_t val, int32_t minVal, uint32_t range) {
     if (__builtin_expect(ch_is_number(val), 1)) {
         double d = ch_u64_to_f64(val);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_JCVT)
+        int32_t iv;
+        uint32_t exact;
+        __asm__("fjcvtzs %w0, %d2\n\tcset %w1, eq" : "=r"(iv), "=r"(exact) : "w"(d) : "cc");
+        if (__builtin_expect(exact != 0u || val == UINT64_C(0x8000000000000000), 1)) {
+            int64_t diff = (int64_t)iv - (int64_t)minVal;
+            if (__builtin_expect((uint64_t)diff < (uint64_t)range, 1)) {
+                return (uint32_t)diff;
+            }
+        }
+#else
         double diff = d - (double)minVal;
         if (__builtin_expect(diff >= 0.0 && diff < (double)range, 1)) {
             uint32_t idx = (uint32_t)diff;
@@ -5327,6 +5353,7 @@ static inline __attribute__((always_inline)) uint32_t ch_switch_int_slot(uint64_
                 return idx;
             }
         }
+#endif
     }
     return range;
 }
@@ -5562,35 +5589,45 @@ static __attribute__((noinline, unused)) int ch_append_tail_bytes(ChVmState *vm,
     return 1;
 }
 
-/* `s + n` and `n + s` for an inline string s and an integral number n of magnitude below 2^53:
- * the digits of n are its ToString (every such integer is exact, so its shortest round-trip form
- * is the integer itself, and -0 is "0"). The digits are ASCII, so the result keeps the ASCII flag
- * of s. `s + n` also handles the tail view of an append buffer. Returns 0 for other values; the
- * caller then takes the generic slow path. */
+/* `s + n` and `n + s` for an inline string s (or tail view of an append buffer for `s + n`)
+ * and any IEEE-754 number n, formatted with exact ECMA-262 Number::toString rules (inline integer
+ * fast path + Ryu double-to-ASCII fallback). The formatted digits are always ASCII, so the result
+ * keeps the ASCII flag of s. */
 static __attribute__((noinline, unused)) int ch_concat_str_int(ChVmState *vm, uint64_t lhs, uint64_t rhs, uint64_t *outVal) {
     const int numLeft = ch_is_number(lhs);
     const uint64_t sv = numLeft ? rhs : lhs;
     const double d = ch_u64_to_f64(numLeft ? lhs : rhs);
-    if (!(d > -9007199254740992.0 && d < 9007199254740992.0)) return 0;
-    const int64_t iv = (int64_t)d;
-    if ((double)iv != d) return 0;
     uint8_t *cage = vm->cageBase;
     const uint32_t soff = ch_as_ptr(sv);
     if (soff == 0) return 0;
     ChCellHeader sh;
     memcpy(&sh, cage + soff, sizeof(sh));
     if (sh.kind != CH_CELL_STRING_INLINE && (numLeft || sh.kind != CH_CELL_STRING_EXT)) return 0;
-    uint8_t num[20];
-    uint32_t pos = sizeof(num);
-    uint64_t u = iv < 0 ? (uint64_t)0 - (uint64_t)iv : (uint64_t)iv;
-    do {
-        num[--pos] = (uint8_t)('0' + (u % 10u));
-        u /= 10u;
-    } while (u != 0);
-    if (iv < 0) num[--pos] = '-';
-    const uint32_t nlen = (uint32_t)sizeof(num) - pos;
+    uint8_t num[36];
+    const uint8_t *numPtr;
+    uint32_t nlen;
+    if (__builtin_expect(d > -9007199254740992.0 && d < 9007199254740992.0, 1)) {
+        const int64_t iv = (int64_t)d;
+        if ((double)iv == d) {
+            uint32_t pos = sizeof(num);
+            uint64_t u = iv < 0 ? (uint64_t)0 - (uint64_t)iv : (uint64_t)iv;
+            do {
+                num[--pos] = (uint8_t)('0' + (u % 10u));
+                u /= 10u;
+            } while (u != 0);
+            if (iv < 0) num[--pos] = '-';
+            numPtr = num + pos;
+            nlen = (uint32_t)sizeof(num) - pos;
+        } else {
+            numPtr = num;
+            nlen = chamois_ecma_number_to_ascii(d, num);
+        }
+    } else {
+        numPtr = num;
+        nlen = chamois_ecma_number_to_ascii(d, num);
+    }
     if (sh.kind == CH_CELL_STRING_EXT) {
-        return ch_append_tail_bytes(vm, soff, num + pos, nlen, (uint8_t)CH_FLAG_ASCII, outVal);
+        return ch_append_tail_bytes(vm, soff, numPtr, nlen, (uint8_t)CH_FLAG_ASCII, outVal);
     }
     const uint32_t slen = sh.extra;
     const uint32_t totalLen = slen + nlen;
@@ -5605,11 +5642,11 @@ static __attribute__((noinline, unused)) int ch_concat_str_int(ChVmState *vm, ui
     uint8_t *body = cage + off + sizeof(ChStringInlineCell);
     const uint8_t *ssrc = cage + soff + sizeof(ChStringInlineCell);
     if (numLeft) {
-        memcpy(body, num + pos, nlen);
+        memcpy(body, numPtr, nlen);
         if (slen > 0) memcpy(body + nlen, ssrc, slen);
     } else {
         if (slen > 0) memcpy(body, ssrc, slen);
-        memcpy(body + slen, num + pos, nlen);
+        memcpy(body + slen, numPtr, nlen);
     }
     *outVal = CH_PTAG_STRING | (uint64_t)off;
     return 1;
@@ -5637,7 +5674,7 @@ static __attribute__((noinline, unused)) int ch_concat_str_append(ChVmState *vm,
 
 /* Inline byte copy for short strings (<= 64 bytes) using exact-bounds head+tail loads/stores,
  * avoiding dynamic _platform_memmove PLT calls in string concat and Array.prototype.join. */
-static inline void ch_copy_small_bytes(uint8_t *dst, const uint8_t *src, uint32_t len) {
+CH_HOT_INLINE void ch_copy_small_bytes(uint8_t *dst, const uint8_t *src, uint32_t len) {
     if (len <= 8u) {
         if (len >= 4u) {
             uint32_t a, b;
@@ -5764,7 +5801,7 @@ static inline int ch_concat_str_fast(ChVmState *vm, uint64_t lhs, uint64_t rhs, 
 #else
 /* Inline byte copy for short strings (<= 64 bytes) using exact-bounds head+tail loads/stores,
  * avoiding dynamic _platform_memmove PLT calls in string concat and Array.prototype.join. */
-static inline void ch_copy_small_bytes(uint8_t *dst, const uint8_t *src, uint32_t len) {
+CH_HOT_INLINE void ch_copy_small_bytes(uint8_t *dst, const uint8_t *src, uint32_t len) {
     if (len <= 8u) {
         if (len >= 4u) {
             uint32_t a, b;
@@ -5829,24 +5866,46 @@ static inline int ch_concat_str_fast(ChVmState *vm, uint64_t lhs, uint64_t rhs, 
 }
 #endif /* !defined(CH_AOT_MODULE) */
 
-/* Single-allocation 3-way ASCII string concatenation (eliminates intermediate string garbage for a + b + c). */
-static inline int ch_str_ascii_bytes_inline(const uint8_t *cage, uint64_t v, const uint8_t **outPtr, uint32_t *outLen) {
-    if (__builtin_expect(!ch_is_string(v), 0)) return 0;
-    const uint32_t off = ch_as_ptr(v);
-    if (__builtin_expect(off == 0u, 0)) return 0;
-    ChCellHeader hdr;
-    memcpy(&hdr, cage + off, sizeof(hdr));
-    if (__builtin_expect((hdr.flags & CH_FLAG_ASCII) == 0u, 0)) return 0;
-    *outLen = hdr.extra;
-    if (__builtin_expect(hdr.kind == CH_CELL_STRING_INLINE, 1)) {
-        *outPtr = cage + off + sizeof(ChStringInlineCell);
-        return 1;
+/* Single-allocation 3-way ASCII string/number concatenation (eliminates intermediate string garbage
+ * for `a + b + c` and `a + (b + c)`). Requires neither `(a, b)` nor `(b, c)` to be a pair of numbers
+ * so both left- and right-associated JS `+` chains evaluate identically as string concatenation. */
+CH_HOT_INLINE int ch_str_or_num_ascii_inline(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint64_t v,
+    uint8_t *numBuf,
+    const uint8_t **outPtr,
+    uint32_t *outLen
+) {
+    if (ch_is_string(v)) {
+        const uint32_t off = ch_as_ptr(v);
+        if (__builtin_expect(off == 0u, 0)) return 0;
+        ChCellHeader hdr;
+        memcpy(&hdr, cage + off, sizeof(hdr));
+        if (__builtin_expect((hdr.flags & CH_FLAG_ASCII) == 0u, 0)) return 0;
+        *outLen = hdr.extra;
+        if (__builtin_expect(hdr.kind == CH_CELL_STRING_INLINE, 1)) {
+            *outPtr = cage + off + sizeof(ChStringInlineCell);
+            return 1;
+        }
+        if (hdr.kind == CH_CELL_STRING_EXT) {
+            ChStringExternalCell ext;
+            memcpy(&ext, cage + off, sizeof(ext));
+            if (ext.ptr == NULL && hdr.extra > 0u) return 0;
+            *outPtr = ext.ptr;
+            return 1;
+        }
+        return 0;
     }
-    if (hdr.kind == CH_CELL_STRING_EXT) {
-        ChStringExternalCell ext;
-        memcpy(&ext, cage + off, sizeof(ext));
-        if (ext.ptr == NULL && hdr.extra > 0u) return 0;
-        *outPtr = ext.ptr;
+    if (ch_is_number(v)) {
+        const double d = ch_u64_to_f64(v);
+        *outPtr = numBuf;
+#if defined(CH_AOT_MODULE)
+        *outLen = vm->aotHelpers->formatNumber(d, numBuf);
+#else
+        (void)vm;
+        *outLen = chamois_ecma_number_to_ascii(d, numBuf);
+#endif
         return 1;
     }
     return 0;
@@ -5856,12 +5915,16 @@ CH_AOT_INLINE int ch_concat_str3_fast(
     ChVmState *vm, uint64_t a, uint64_t b, uint64_t c, uint64_t *outVal
 ) {
     if (__builtin_expect(vm->gcStress != 0, 0)) return 0;
+    if (__builtin_expect((ch_is_number(a) && ch_is_number(b)) || (ch_is_number(b) && ch_is_number(c)), 0)) {
+        return 0;
+    }
     uint8_t *cage = vm->cageBase;
+    uint8_t na[36], nb[36], nc[36];
     const uint8_t *pa, *pb, *pc;
     uint32_t la, lb, lc;
-    if (__builtin_expect(!ch_str_ascii_bytes_inline(cage, a, &pa, &la) ||
-                         !ch_str_ascii_bytes_inline(cage, b, &pb, &lb) ||
-                         !ch_str_ascii_bytes_inline(cage, c, &pc, &lc), 0)) {
+    if (__builtin_expect(!ch_str_or_num_ascii_inline(vm, cage, a, na, &pa, &la) ||
+                         !ch_str_or_num_ascii_inline(vm, cage, b, nb, &pb, &lb) ||
+                         !ch_str_or_num_ascii_inline(vm, cage, c, nc, &pc, &lc), 0)) {
         return 0;
     }
     const uint64_t total64 = (uint64_t)la + (uint64_t)lb + (uint64_t)lc;
@@ -7379,8 +7442,22 @@ CH_AOT_INLINE int ch_aot_set_prop(
             if (__builtin_expect(hdr.kind == CH_CELL_OBJECT && !(hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS)), 1)) {
                 uint32_t sh = hdr.extra;
                 const ChPicEntry *e = &ic->entries[0];
+                uint32_t ke, slot, aux;
                 if (__builtin_expect(e->shapeId != sh, 0)) {
                     if (e->shapeId == CH_PIC_MEGA_SENTINEL) {
+                        if (__builtin_expect((e->kindEpoch >> 8) == epoch && vm->megaSetCache != NULL && off != vm->arrayProto, 1)) {
+                            const uint32_t gAtom = e->slot;
+                            const ChMegaSetEntry *me = &vm->megaSetCache[CH_MEGA_SET_INDEX(sh, gAtom)];
+                            if (__builtin_expect(me->shapeId == sh && me->atomId == gAtom, 1)) {
+                                ke = me->kindEpoch;
+                                if (__builtin_expect(ke == ((epoch << 8) | CH_PIC_OWN_INLINE) ||
+                                                     ke == ((epoch << 8) | CH_PIC_ADD_INLINE_PROTO), 1)) {
+                                    slot = me->slot;
+                                    aux = me->aux;
+                                    goto apply_entry;
+                                }
+                            }
+                        }
                         return ch_aot_set_prop_cold(vm, epoch, objVal, val, ic, outAccFnId);
                     }
                     const ChPicEntry *end = &ic->entries[4];
@@ -7394,10 +7471,13 @@ CH_AOT_INLINE int ch_aot_set_prop(
                     return 0;
                 }
             found:;
-                uint32_t ke = e->kindEpoch;
+                ke = e->kindEpoch;
+                slot = e->slot;
+                aux = e->aux;
+            apply_entry:;
                 uint32_t sv;
                 if (__builtin_expect(ke == ((epoch << 8) | CH_PIC_OWN_INLINE), 1)) {
-                    if (__builtin_expect(ch_aot_store_slot_owned(vm, cage, off, hdr.flags, off + (uint32_t)sizeof(ChObjectCell) + e->slot * 4u, val), 1)) {
+                    if (__builtin_expect(ch_aot_store_slot_owned(vm, cage, off, hdr.flags, off + (uint32_t)sizeof(ChObjectCell) + slot * 4u, val), 1)) {
                         return 1;
                     }
                 } else if (!(hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_PROTO_HOLDER)) &&
@@ -7406,13 +7486,13 @@ CH_AOT_INLINE int ch_aot_set_prop(
                     if (ke == ((epoch << 8) | CH_PIC_ADD_INLINE_PROTO)) {
                         uint32_t objProto;
                         memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
-                        if (__builtin_expect(objProto == e->aux, 1)) {
-                            addSlot = CH_PIC_ADD_PROTO_SLOT(e->slot);
-                            newSh = CH_PIC_ADD_PROTO_SHAPE(e->slot);
+                        if (__builtin_expect(objProto == aux, 1)) {
+                            addSlot = CH_PIC_ADD_PROTO_SLOT(slot);
+                            newSh = CH_PIC_ADD_PROTO_SHAPE(slot);
                         }
                     } else if (ke == ((epoch << 8) | CH_PIC_ADD_INLINE)) {
-                        addSlot = e->slot;
-                        newSh = e->aux;
+                        addSlot = slot;
+                        newSh = aux;
                     }
                     if (addSlot < hdr.aux && ch_aot_pack_sv_owned(vm, val, &sv)) {
                         memcpy(cage + off + sizeof(ChObjectCell) + (size_t)addSlot * 4u, &sv, 4);
@@ -8181,7 +8261,7 @@ CH_AOT_INLINE int ch_aot_lookup_ctor_init_wrapper(
 
 /* 1 when vm->absentCache says that the plain object `obj` and its prototype have no property
  * `globalAtom` (see ChAbsentCacheEntry): the read gives undefined. */
-static inline int ch_absent_cache_hit(const ChVmState *vm, const uint8_t *cage, uint64_t obj, uint32_t globalAtom) {
+CH_AOT_INLINE int ch_absent_cache_hit(const ChVmState *vm, const uint8_t *cage, uint64_t obj, uint32_t globalAtom) {
     if (!ch_is_object(obj) || vm->absentCache == NULL || globalAtom == 0u) return 0;
     const uint32_t off = ch_as_ptr(obj);
     if (off == 0) return 0;
@@ -8270,6 +8350,93 @@ CH_AOT_INLINE int ch_aot_array_index(double kd, uint32_t *outIdx) {
     uint32_t i = (uint32_t)kd;
     if ((double)i != kd) return 0;
     *outIdx = i;
+    return 1;
+#endif
+}
+
+/* Exact non-negative-zero integer guard for ArrayLoopOpt preheaders.
+ * On ARM64 with JCVT, FJCVTZS validates exact non-(-0.0) int32 values in a single instruction
+ * and falls back to the full 44-bit / 53-bit range check only outside int32. */
+CH_HOT_INLINE int ch_aot_try_exact_i44(uint64_t raw, int64_t *out) {
+    double d = ch_u64_to_f64(raw);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_JCVT)
+    int32_t i32;
+    uint32_t eq;
+    __asm__("fjcvtzs %w0, %d2\n\tcset %w1, eq" : "=r"(i32), "=r"(eq) : "w"(d) : "cc");
+    if (__builtin_expect(eq != 0u, 1)) {
+        *out = (int64_t)i32;
+        return 1;
+    }
+#endif
+    if (__builtin_expect(!(d >= -8796093022208.0 && d <= 8796093022207.0 && raw != UINT64_C(0x8000000000000000)), 0)) {
+        return 0;
+    }
+    int64_t iv = (int64_t)d;
+    if (__builtin_expect((double)iv != d, 0)) return 0;
+    *out = iv;
+    return 1;
+}
+
+CH_HOT_INLINE int ch_aot_try_exact_safe53(uint64_t raw, int64_t *out) {
+    double d = ch_u64_to_f64(raw);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_JCVT)
+    int32_t i32;
+    uint32_t eq;
+    __asm__("fjcvtzs %w0, %d2\n\tcset %w1, eq" : "=r"(i32), "=r"(eq) : "w"(d) : "cc");
+    if (__builtin_expect(eq != 0u, 1)) {
+        *out = (int64_t)i32;
+        return 1;
+    }
+#endif
+    if (__builtin_expect(!(d >= -4503599627370495.0 && d <= 4503599627370494.0 && raw != UINT64_C(0x8000000000000000)), 0)) {
+        return 0;
+    }
+    int64_t iv = (int64_t)d;
+    if (__builtin_expect((double)iv != d, 0)) return 0;
+    *out = iv;
+    return 1;
+}
+
+CH_HOT_INLINE int ch_aot_try_exact_elem_i52(double d, int64_t *out) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_JCVT)
+    int32_t i32;
+    uint32_t eq;
+    __asm__("fjcvtzs %w0, %d2\n\tcset %w1, eq" : "=r"(i32), "=r"(eq) : "w"(d) : "cc");
+    if (__builtin_expect(eq != 0u, 1)) {
+        *out = (int64_t)i32;
+        return 1;
+    }
+#endif
+    uint64_t vb;
+    memcpy(&vb, &d, 8u);
+    if (__builtin_expect(!(d >= -4503599627370496.0 && d <= 4503599627370495.0 && vb != UINT64_C(0x8000000000000000)), 0)) {
+        return 0;
+    }
+    int64_t iv = (int64_t)d;
+    if (__builtin_expect((double)iv != d, 0)) return 0;
+    *out = iv;
+    return 1;
+}
+
+CH_HOT_INLINE int ch_aot_try_pack_smi_d(double d, uint32_t *outSv) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_JCVT)
+    int32_t i32;
+    uint32_t eq;
+    __asm__("fjcvtzs %w0, %d2\n\tcset %w1, eq" : "=r"(i32), "=r"(eq) : "w"(d) : "cc");
+    if (__builtin_expect(eq == 0u || ((uint32_t)i32 + 268435456u) >= 536870912u, 0)) {
+        return 0;
+    }
+    *outSv = ((uint32_t)i32 << 3) | CH_STAG_SMI;
+    return 1;
+#else
+    uint64_t wb;
+    memcpy(&wb, &d, 8u);
+    if (__builtin_expect(!(d >= -268435456.0 && d <= 268435455.0 && wb != UINT64_C(0x8000000000000000)), 0)) {
+        return 0;
+    }
+    int32_t wi = (int32_t)d;
+    if (__builtin_expect((double)wi != d, 0)) return 0;
+    *outSv = ((uint32_t)wi << 3) | CH_STAG_SMI;
     return 1;
 #endif
 }
