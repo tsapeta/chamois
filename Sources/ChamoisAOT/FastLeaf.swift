@@ -747,6 +747,7 @@ enum FastLeaf {
         var allocates = false
         var mutatesExisting = false
         var freshObjRegs: Set<Int> = []
+        var knownStrings: Set<Int> = []
         var bailoutIndices: Set<Int> = []
         var regCalleeHint: [Int: [Int]] = [:]
         var inlineNativeCalls: [Int: InlineNativeCallKind] = [:]
@@ -755,24 +756,42 @@ enum FastLeaf {
         for (idx, ins) in insts.enumerated() {
             if jumpTargets.contains(ins.pc) {
                 freshObjRegs.removeAll()
+                knownStrings.removeAll()
                 regCalleeHint.removeAll()
             }
             switch ins.op {
             case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_RET.rawValue),
                  UInt32(CH_OP_JMP.rawValue), UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue):
                 break
+            case UInt32(CH_OP_LOAD_STR.rawValue):
+                freshObjRegs.remove(ins.a)
+                knownStrings.insert(ins.a)
+                regCalleeHint.removeValue(forKey: ins.a)
+            case UInt32(CH_OP_ADD.rawValue):
+                freshObjRegs.remove(ins.a)
+                regCalleeHint.removeValue(forKey: ins.a)
+                if knownStrings.contains(ins.b) || knownStrings.contains(ins.c) {
+                    guard !mutatesExisting else { return nil }
+                    allocates = true
+                    knownStrings.insert(ins.a)
+                } else {
+                    knownStrings.remove(ins.a)
+                }
             case UInt32(CH_OP_MOVE.rawValue):
                 if freshObjRegs.contains(ins.b) { freshObjRegs.insert(ins.a) } else { freshObjRegs.remove(ins.a) }
+                if knownStrings.contains(ins.b) { knownStrings.insert(ins.a) } else { knownStrings.remove(ins.a) }
                 if let cands = regCalleeHint[ins.b] { regCalleeHint[ins.a] = cands } else { regCalleeHint.removeValue(forKey: ins.a) }
             case UInt32(CH_OP_NEW_OBJECT.rawValue), UInt32(CH_OP_NEW_OBJ_BUF.rawValue):
                 guard !mutatesExisting else { return nil }
                 allocates = true
                 freshObjRegs.insert(ins.a)
+                knownStrings.remove(ins.a)
                 regCalleeHint.removeValue(forKey: ins.a)
             case UInt32(CH_OP_NEW_ARR_BUF.rawValue):
                 guard !mutatesExisting else { return nil }
                 allocates = true
                 freshObjRegs.remove(ins.a)
+                knownStrings.remove(ins.a)
                 regCalleeHint.removeValue(forKey: ins.a)
             case UInt32(CH_OP_SET_PROP.rawValue):
                 if freshObjRegs.contains(ins.a) {
@@ -796,6 +815,7 @@ enum FastLeaf {
                 mutatesExisting = true
             case UInt32(CH_OP_GET_GLOBAL.rawValue):
                 freshObjRegs.remove(ins.a)
+                knownStrings.remove(ins.a)
                 let atomIdx = Int(ins.extAtom)
                 if atomIdx < atoms.count, let cands = globalCandidates[atoms[atomIdx]] {
                     regCalleeHint[ins.a] = cands
@@ -804,6 +824,7 @@ enum FastLeaf {
                 }
             case UInt32(CH_OP_GET_PROP.rawValue):
                 freshObjRegs.remove(ins.a)
+                knownStrings.remove(ins.a)
                 let atomIdx = Int(ins.extAtom)
                 if atomIdx < atoms.count, let cands = propCandidates[atoms[atomIdx]] {
                     regCalleeHint[ins.a] = cands
@@ -812,6 +833,7 @@ enum FastLeaf {
                 }
             case UInt32(CH_OP_CALL_METHOD.rawValue):
                 freshObjRegs.remove(ins.a)
+                knownStrings.remove(ins.a)
                 regCalleeHint.removeValue(forKey: ins.a)
                 let atomIdx = Int(ins.extAtom)
                 if atomIdx < atoms.count {
@@ -855,6 +877,7 @@ enum FastLeaf {
                         )
                         allocates = true
                         if allFresh { freshObjRegs.insert(ins.a) } else { freshObjRegs.remove(ins.a) }
+                        knownStrings.remove(ins.a)
                         regCalleeHint.removeValue(forKey: ins.a)
                         break
                     }
@@ -862,11 +885,12 @@ enum FastLeaf {
                 guard !mutatesExisting else { return nil }
                 bailoutIndices.insert(idx)
                 freshObjRegs.removeAll()
+                knownStrings.removeAll()
                 regCalleeHint.removeAll()
             case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue),
-                 UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_LOAD_STR.rawValue),
+                 UInt32(CH_OP_LOAD_IMM.rawValue),
                  UInt32(CH_OP_LOAD_THIS.rawValue), UInt32(CH_OP_TYPEOF.rawValue),
-                 UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue),
+                 UInt32(CH_OP_SUB.rawValue),
                  UInt32(CH_OP_MUL.rawValue), UInt32(CH_OP_DIV.rawValue),
                  UInt32(CH_OP_MOD.rawValue), UInt32(CH_OP_NEG.rawValue),
                  UInt32(CH_OP_NOT.rawValue), UInt32(CH_OP_BIT_AND.rawValue),
@@ -883,12 +907,14 @@ enum FastLeaf {
                  UInt32(CH_OP_GET_LENGTH.rawValue), UInt32(CH_OP_INC_REG.rawValue),
                  UInt32(CH_OP_DEC_REG.rawValue), UInt32(CH_OP_BIT_NOT.rawValue):
                 freshObjRegs.remove(ins.a)
+                knownStrings.remove(ins.a)
                 regCalleeHint.removeValue(forKey: ins.a)
             default:
                 // Cold-branch bailout: only allowed when no existing object or global can have been mutated.
                 guard !mutatesExisting else { return nil }
                 bailoutIndices.insert(idx)
                 freshObjRegs.removeAll()
+                knownStrings.removeAll()
                 regCalleeHint.removeAll()
             }
         }
@@ -1577,7 +1603,7 @@ enum FastLeaf {
             csePropSlot[pKey] = csePropSlot.count
         }
         let hasSetElem = spec.insts.contains { $0.op == UInt32(CH_OP_SET_ELEM.rawValue) }
-        let inlineAttr = (liveInstCount <= 22 && !hasSetElem && spec.inlineConstructs.isEmpty) ? "static __attribute__((always_inline)) inline" : "static inline"
+        let inlineAttr = (liveInstCount <= 26 && !hasSetElem && spec.inlineConstructs.isEmpty) ? "static __attribute__((always_inline)) inline" : "static inline"
         out += "\(inlineAttr) int \(prefix)_inl_\(spec.fnId)(\(params)) {\n"
         out += "    const ChPic4 *ics = fm->ics;\n"
         out += "    const double *consts = fm->consts;\n"
@@ -1609,6 +1635,7 @@ enum FastLeaf {
         let liveAtPc = AllocLoopOpt.computeLiveness(insts: spec.insts, pcToIdx: pcToIdx, nregs: spec.numRegs)
         var knownObjRegs: Set<Int> = []
         var freshObjRegs: Set<Int> = []
+        var knownStrings: Set<Int> = []
         var validPropKeys: Set<UInt64> = []
         func invalidatePropCacheForReg(_ reg: Int) {
             if !validPropKeys.isEmpty {
@@ -1623,6 +1650,7 @@ enum FastLeaf {
                 out += "L_fl_\(ins.pc):\n"
                 knownObjRegs.removeAll()
                 freshObjRegs.removeAll()
+                knownStrings.removeAll()
                 validPropKeys.removeAll()
             }
             if mustBail[idx] {
@@ -1652,10 +1680,20 @@ enum FastLeaf {
                 let reqCap = b == 0 ? 4 : max(b, 2)
                 var props: [(ic: UInt32, constSv: String?, srcReg: Int?)] = []
                 var scan = idx + 1
-                while scan + 1 < spec.insts.count && props.count < min(reqCap, 8) {
-                    let valIns = spec.insts[scan]
+                while scan < spec.insts.count && props.count < min(reqCap, 8) {
+                    let curIns = spec.insts[scan]
+                    if labelPcs.contains(curIns.pc) { break }
+                    if curIns.op == UInt32(CH_OP_SET_PROP.rawValue),
+                       curIns.a == objReg,
+                       curIns.b != objReg {
+                        props.append((curIns.extIC, nil, curIns.b))
+                        scan += 1
+                        continue
+                    }
+                    guard scan + 1 < spec.insts.count else { break }
+                    let valIns = curIns
                     let setIns = spec.insts[scan + 1]
-                    if labelPcs.contains(valIns.pc) || labelPcs.contains(setIns.pc) { break }
+                    if labelPcs.contains(setIns.pc) { break }
                     guard setIns.op == UInt32(CH_OP_SET_PROP.rawValue),
                           setIns.a == objReg,
                           setIns.b == valIns.a,
@@ -1697,10 +1735,10 @@ enum FastLeaf {
                     out += "        uint32_t _sz = (uint32_t)(((sizeof(ChObjectCell) + (size_t)\(allocCap)u * 4u) + 7u) & ~7u);\n"
                     out += "        uint32_t _off = vm->nurseryPtr;\n"
                     out += "        uint32_t _next = _off + _sz;\n"
-                    out += "        if (__builtin_expect(_next > vm->nurseryEnd, 0)) \(bail)\n"
+                    out += "        if (__builtin_expect(_next > vm->nurseryEnd || _next < _off, 0)) \(bail)\n"
                     out += "        vm->nurseryPtr = _next;\n"
                     out += "        uint8_t *_dst = vm->cageBase + _off;\n"
-                    out += "        ChObjectCell _cell = { { CH_CELL_OBJECT, 0, \(allocCap)u, _curSh }, 0, vm->objectProto };\n"
+                    out += "        ChObjectCell _cell = { { CH_CELL_OBJECT, vm->allocFlags, \(allocCap)u, _curSh }, 0, vm->objectProto };\n"
                     out += "        memcpy(_dst, &_cell, sizeof(_cell));\n"
                     out += "        uint8_t *_slots = _dst + sizeof(ChObjectCell);\n"
                     out += "        memcpy(_slots, _svs, \(props.count * 4)u);\n"
@@ -1714,12 +1752,14 @@ enum FastLeaf {
                     out += "    }\n"
                     knownObjRegs.remove(objReg)
                     freshObjRegs.insert(objReg)
+                    knownStrings.remove(objReg)
                     invalidatePropCacheForReg(objReg)
                     idx = scan
                     continue
                 }
             }
 
+            let isKnownStrAdd = (ins.op == UInt32(CH_OP_ADD.rawValue)) && (knownStrings.contains(b) || knownStrings.contains(c))
             switch ins.op {
             case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_JMP.rawValue),
                  UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue),
@@ -1727,16 +1767,29 @@ enum FastLeaf {
                  UInt32(CH_OP_SET_GLOBAL.rawValue), UInt32(CH_OP_SET_ELEM.rawValue),
                  UInt32(CH_OP_GET_PROP.rawValue):
                 break
+            case UInt32(CH_OP_LOAD_STR.rawValue):
+                knownObjRegs.remove(a)
+                freshObjRegs.remove(a)
+                knownStrings.insert(a)
+                invalidatePropCacheForReg(a)
+            case UInt32(CH_OP_ADD.rawValue):
+                knownObjRegs.remove(a)
+                freshObjRegs.remove(a)
+                if isKnownStrAdd { knownStrings.insert(a) } else { knownStrings.remove(a) }
+                invalidatePropCacheForReg(a)
             case UInt32(CH_OP_MOVE.rawValue):
                 knownObjRegs.remove(a)
                 if freshObjRegs.contains(b) { freshObjRegs.insert(a) } else { freshObjRegs.remove(a) }
+                if knownStrings.contains(b) { knownStrings.insert(a) } else { knownStrings.remove(a) }
                 invalidatePropCacheForReg(a)
             case UInt32(CH_OP_NEW_OBJECT.rawValue), UInt32(CH_OP_NEW_OBJ_BUF.rawValue):
                 knownObjRegs.remove(a)
                 freshObjRegs.insert(a)
+                knownStrings.remove(a)
                 invalidatePropCacheForReg(a)
             case UInt32(CH_OP_CONSTRUCT.rawValue):
                 knownObjRegs.remove(a)
+                knownStrings.remove(a)
                 if spec.inlineConstructs[ins.pc]?.returnsFreshThisOnly == true {
                     freshObjRegs.insert(a)
                 } else {
@@ -1746,6 +1799,7 @@ enum FastLeaf {
             default:
                 knownObjRegs.remove(a)
                 freshObjRegs.remove(a)
+                knownStrings.remove(a)
                 invalidatePropCacheForReg(a)
             }
 
@@ -1773,17 +1827,63 @@ enum FastLeaf {
                 } else if b != 0 {
                     out += "    r\(a) = thisVal;\n"
                 } else {
-                    out += "    if (thisVal == CH_ETAG_UNDEFINED || thisVal == CH_ETAG_NULL) {\n"
+                    out += "    if (__builtin_expect(ch_is_object(thisVal), 1)) {\n"
+                    out += "        r\(a) = thisVal;\n"
+                    out += "    } else if (thisVal == CH_ETAG_UNDEFINED || thisVal == CH_ETAG_NULL) {\n"
                     out += "        r\(a) = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;\n"
-                    out += "    } else if (__builtin_expect(ch_is_object(thisVal) || ch_is_closure(thisVal), 1)) {\n"
+                    out += "    } else if (ch_is_closure(thisVal)) {\n"
                     out += "        r\(a) = thisVal;\n"
                     out += "    } else {\n"
                     out += "        \(bail)\n"
                     out += "    }\n"
                 }
             case UInt32(CH_OP_ADD.rawValue):
-                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
-                out += "    r\(a) = ch_box_arith_result(ch_u64_to_f64(r\(b)) + ch_u64_to_f64(r\(c)));\n"
+                if isKnownStrAdd {
+                    // Fuse 3-operand ASCII string concat chains (`(a + b) + c` or `c + (a + b)`,
+                    // with optional intervening LOAD_STR) directly in FastLeaf.
+                    var fused3 = false
+                    if idx + 1 < spec.insts.count && !labelPcs.contains(spec.insts[idx + 1].pc) {
+                        let ins1 = spec.insts[idx + 1]
+                        if ins1.op == UInt32(CH_OP_LOAD_STR.rawValue),
+                           idx + 2 < spec.insts.count,
+                           !labelPcs.contains(spec.insts[idx + 2].pc) {
+                            let ins2 = spec.insts[idx + 2]
+                            let sreg = ins1.a
+                            let isLeft = (ins2.op == UInt32(CH_OP_ADD.rawValue) && ins2.b == a && ins2.c == sreg)
+                            let isRight = (ins2.op == UInt32(CH_OP_ADD.rawValue) && ins2.b == sreg && ins2.c == a)
+                            let aDead = (ins2.a == a) || (idx + 3 < spec.insts.count && ((liveAtPc[spec.insts[idx + 3].pc] ?? 0) & (1 << UInt32(a))) == 0)
+                            if (isLeft || isRight) && sreg != a && aDead {
+                                let args3 = isLeft ? "r\(b), r\(c), _s3c" : "_s3c, r\(b), r\(c)"
+                                out += "    { if (__builtin_expect(fm->strPool == NULL || \(ins1.bx)u >= fm->numStrings || fm->strPool[\(ins1.bx)] == 0u, 0)) \(bail)\n"
+                                out += "      uint64_t _s3c = fm->strPool[\(ins1.bx)], _s3out = CH_ETAG_UNDEFINED;\n"
+                                out += "      if (__builtin_expect(!ch_concat_str3_fast(vm, \(args3), &_s3out), 0)) \(bail)\n"
+                                out += "      r\(sreg) = _s3c; r\(ins2.a) = _s3out; }\n"
+                                knownObjRegs.remove(sreg); freshObjRegs.remove(sreg); knownStrings.insert(sreg); invalidatePropCacheForReg(sreg)
+                                knownObjRegs.remove(ins2.a); freshObjRegs.remove(ins2.a); knownStrings.insert(ins2.a); invalidatePropCacheForReg(ins2.a)
+                                idx += 3
+                                fused3 = true
+                            }
+                        } else if ins1.op == UInt32(CH_OP_ADD.rawValue) {
+                            let isLeft = (ins1.b == a && ins1.c != a)
+                            let isRight = (ins1.c == a && ins1.b != a)
+                            let aDead = (ins1.a == a) || (idx + 2 < spec.insts.count && ((liveAtPc[spec.insts[idx + 2].pc] ?? 0) & (1 << UInt32(a))) == 0)
+                            if (isLeft || isRight) && aDead {
+                                let args3 = isLeft ? "r\(b), r\(c), r\(ins1.c)" : "r\(ins1.b), r\(b), r\(c)"
+                                out += "    { uint64_t _s3out = CH_ETAG_UNDEFINED;\n"
+                                out += "      if (__builtin_expect(!ch_concat_str3_fast(vm, \(args3), &_s3out), 0)) \(bail)\n"
+                                out += "      r\(ins1.a) = _s3out; }\n"
+                                knownObjRegs.remove(ins1.a); freshObjRegs.remove(ins1.a); knownStrings.insert(ins1.a); invalidatePropCacheForReg(ins1.a)
+                                idx += 2
+                                fused3 = true
+                            }
+                        }
+                    }
+                    if fused3 { continue }
+                    out += "    { uint64_t _so = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_concat_str_fast(vm, r\(b), r\(c), &_so), 0)) \(bail) r\(a) = _so; }\n"
+                } else {
+                    out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
+                    out += "    r\(a) = ch_box_arith_result(ch_u64_to_f64(r\(b)) + ch_u64_to_f64(r\(c)));\n"
+                }
             case UInt32(CH_OP_SUB.rawValue):
                 out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
                 out += "    r\(a) = ch_box_arith_result(ch_u64_to_f64(r\(b)) - ch_u64_to_f64(r\(c)));\n"
@@ -1857,34 +1957,28 @@ enum FastLeaf {
             case UInt32(CH_OP_GET_PROP.rawValue):
                 let pKey = (UInt64(b) << 32) | UInt64(ins.extAtom)
                 if let slot = csePropSlot[pKey], validPropKeys.contains(pKey) && knownObjRegs.contains(b) {
-                    // Guard on `_koOff_b != 0` so non-plain receivers (e.g. HostObject fastGetters)
-                    // re-read via `ch_aot_get_prop_cold` instead of reusing a cached value or bailing.
-                    out += "    if (__builtin_expect(_koOff_\(b) != 0u, 1)) {\n"
-                    out += "        r\(a) = _fpv_\(slot);\n"
-                    out += "    } else {\n"
-                    out += "        uint64_t _p = CH_ETAG_UNDEFINED; uint32_t _ac = 0;\n"
-                    out += "        if (__builtin_expect(ch_aot_get_prop_cold(vm, cage, _ep, r\(b), &ics[\(ins.extIC)], &_p, &_ac) != 1, 0)) \(bail)\n"
-                    out += "        r\(a) = _p;\n"
-                    out += "    }\n"
+                    // `ch_aot_leaf_get_prop_capture_obj` only succeeds on plain non-arguments CH_CELL_OBJECTs,
+                    // so `_koOff_b` is guaranteed valid and non-HostObject here.
+                    out += "    r\(a) = _fpv_\(slot);\n"
                 } else {
                     if multiGetPropRegs.contains(b) {
                         if knownObjRegs.contains(b) {
-                            out += "    { uint64_t _p = CH_ETAG_UNDEFINED; uint32_t _ac = 0;\n"
-                            out += "      if (__builtin_expect(ch_aot_get_prop_known_obj(vm, cage, _ep, _koOff_\(b), _koSh_\(b), r\(b), &ics[\(ins.extIC)], &_p, &_ac) != 1, 0)) \(bail)\n"
+                            out += "    { uint64_t _p = CH_ETAG_UNDEFINED;\n"
+                            out += "      if (__builtin_expect(!ch_aot_leaf_get_prop_known_obj(vm, cage, _ep, _koOff_\(b), _koSh_\(b), &ics[\(ins.extIC)], &_p), 0)) \(bail)\n"
                             out += "      r\(a) = _p; }\n"
                         } else if a != b {
-                            out += "    { uint64_t _p = CH_ETAG_UNDEFINED; uint32_t _ac = 0;\n"
-                            out += "      if (__builtin_expect(ch_aot_get_prop_capture_obj(vm, cage, _ep, r\(b), &ics[\(ins.extIC)], &_p, &_ac, &_koOff_\(b), &_koSh_\(b)) != 1, 0)) \(bail)\n"
+                            out += "    { uint64_t _p = CH_ETAG_UNDEFINED;\n"
+                            out += "      if (__builtin_expect(!ch_aot_leaf_get_prop_capture_obj(vm, cage, _ep, r\(b), &ics[\(ins.extIC)], &_p, &_koOff_\(b), &_koSh_\(b)), 0)) \(bail)\n"
                             out += "      r\(a) = _p; }\n"
                             knownObjRegs.insert(b)
                         } else {
-                            out += "    { uint64_t _p = CH_ETAG_UNDEFINED; uint32_t _ac = 0;\n"
-                            out += "      if (__builtin_expect(ch_aot_get_prop(vm, cage, _ep, r\(b), &ics[\(ins.extIC)], &_p, &_ac) != 1, 0)) \(bail)\n"
+                            out += "    { uint64_t _p = CH_ETAG_UNDEFINED;\n"
+                            out += "      if (__builtin_expect(!ch_aot_leaf_get_prop(vm, cage, _ep, r\(b), &ics[\(ins.extIC)], &_p), 0)) \(bail)\n"
                             out += "      r\(a) = _p; }\n"
                         }
                     } else {
-                        out += "    { uint64_t _p = CH_ETAG_UNDEFINED; uint32_t _ac = 0;\n"
-                        out += "      if (__builtin_expect(ch_aot_get_prop(vm, cage, _ep, r\(b), &ics[\(ins.extIC)], &_p, &_ac) != 1, 0)) \(bail)\n"
+                        out += "    { uint64_t _p = CH_ETAG_UNDEFINED;\n"
+                        out += "      if (__builtin_expect(!ch_aot_leaf_get_prop(vm, cage, _ep, r\(b), &ics[\(ins.extIC)], &_p), 0)) \(bail)\n"
                         out += "      r\(a) = _p; }\n"
                     }
                     if let slot = csePropSlot[pKey], a != b {
@@ -1894,14 +1988,15 @@ enum FastLeaf {
                 }
                 knownObjRegs.remove(a)
                 freshObjRegs.remove(a)
+                knownStrings.remove(a)
                 invalidatePropCacheForReg(a)
             case UInt32(CH_OP_GET_ELEM.rawValue):
                 out += "    { uint64_t _ev = CH_ETAG_UNDEFINED;\n"
-                out += "      if (__builtin_expect(!ch_aot_get_elem(vm, cage, r\(b), r\(c), &_ev), 0)) \(bail)\n"
+                out += "      if (__builtin_expect(!ch_aot_leaf_get_elem_idx(cage, r\(b), r\(c), &_ev), 0)) \(bail)\n"
                 out += "      r\(a) = _ev; }\n"
             case UInt32(CH_OP_GET_GLOBAL.rawValue):
                 out += "    { uint64_t _gv = CH_ETAG_UNDEFINED;\n"
-                out += "      if (__builtin_expect(!ch_aot_get_global(vm, cage, _ep, vm->globalObj, vm->globalLexEnv, &ics[\(ins.extIC)], &_gv), 0)) \(bail)\n"
+                out += "      if (__builtin_expect(!ch_aot_leaf_get_global(cage, _ep, vm->globalObj, vm->globalLexEnv, &ics[\(ins.extIC)], &_gv), 0)) \(bail)\n"
                 out += "      r\(a) = _gv; }\n"
             case UInt32(CH_OP_INSTANCEOF.rawValue):
                 out += "    { int _io = ch_instanceof_fast(vm, cage, r\(b), r\(c));\n"
@@ -1909,12 +2004,11 @@ enum FastLeaf {
                 out += "      r\(a) = _io ? CH_ETAG_TRUE : CH_ETAG_FALSE; }\n"
             case UInt32(CH_OP_SET_PROP.rawValue):
                 if freshObjRegs.contains(a) {
-                    out += "    if (__builtin_expect(!ch_aot_set_prop_fresh_obj(vm, vm->cageBase, _ep, r\(a), r\(b), &ics[\(ins.extIC)]), 0)) \(bail)\n"
+                    out += "    if (__builtin_expect(!ch_aot_leaf_set_prop_fresh_obj(vm, vm->cageBase, _ep, r\(a), r\(b), &ics[\(ins.extIC)]), 0)) \(bail)\n"
                     knownObjRegs.remove(a)
                     validPropKeys.removeAll()
                 } else {
-                    out += "    { uint32_t _ac = 0;\n"
-                    out += "      if (__builtin_expect(ch_aot_set_prop(vm, _ep, r\(a), r\(b), &ics[\(ins.extIC)], &_ac) != 1, 0)) \(bail) }\n"
+                    out += "    if (__builtin_expect(!ch_aot_leaf_set_prop(vm, _ep, r\(a), r\(b), &ics[\(ins.extIC)]), 0)) \(bail)\n"
                     knownObjRegs.removeAll()
                     validPropKeys.removeAll()
                 }
@@ -1926,17 +2020,17 @@ enum FastLeaf {
                 validPropKeys.removeAll()
             case UInt32(CH_OP_GET_UPVAL.rawValue):
                 if idx + 1 < spec.insts.count && spec.insts[idx + 1].op == UInt32(CH_OP_LOAD_CELL.rawValue) && spec.insts[idx + 1].b == a {
-                    out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); r\(a) = (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_CELL, 1)) ? (CH_PTAG_CELL | (uint64_t)(_sv & ~7u)) : ch_aot_unpack_sv(cage, _sv); }\n"
+                    out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); if (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_CELL, 1)) { r\(a) = CH_PTAG_CELL | (uint64_t)(_sv & ~7u); } else { uint64_t _uv = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_aot_leaf_unpack_sv(cage, _sv, &_uv), 0)) \(bail) r\(a) = _uv; } }\n"
                 } else {
-                    out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); r\(a) = ch_aot_unpack_sv(cage, _sv); }\n"
+                    out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); uint64_t _uv = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_aot_leaf_unpack_sv(cage, _sv, &_uv), 0)) \(bail) r\(a) = _uv; }\n"
                 }
             case UInt32(CH_OP_LOAD_CELL.rawValue):
-                out += "    { uint32_t _sv; memcpy(&_sv, cage + ch_as_ptr(r\(b)) + offsetof(ChUpvalCell, slot), 4); if (__builtin_expect(_sv == CH_SV_EMPTY, 0)) \(bail) r\(a) = ch_aot_unpack_sv(cage, _sv); }\n"
+                out += "    { uint32_t _sv; memcpy(&_sv, cage + ch_as_ptr(r\(b)) + offsetof(ChUpvalCell, slot), 4); if (__builtin_expect(_sv == CH_SV_EMPTY, 0)) \(bail) uint64_t _uv = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_aot_leaf_unpack_sv(cage, _sv, &_uv), 0)) \(bail) r\(a) = _uv; }\n"
             case UInt32(CH_OP_GET_LENGTH.rawValue):
-                out += "    if (ch_is_object(r\(b)) && ch_as_ptr(r\(b)) != 0) {\n"
+                out += "    if (__builtin_expect(ch_is_object(r\(b)) && ch_as_ptr(r\(b)) != 0, 1)) {\n"
                 out += "        uint32_t _lo = ch_as_ptr(r\(b));\n"
                 out += "        ChCellHeader _h; memcpy(&_h, cage + _lo, sizeof(_h));\n"
-                out += "        if (_h.kind == CH_CELL_ARRAY) { r\(a) = ch_f64_to_u64_nonan((double)_h.extra); } else if (_h.kind == CH_CELL_TYPED_ARRAY && (_h.flags & CH_FLAG_TA_HAS_PROPS) == 0) { r\(a) = ch_f64_to_u64_nonan((double)ch_typed_array_live_len(cage, _lo)); } else \(bail)\n"
+                out += "        if (__builtin_expect(_h.kind == CH_CELL_ARRAY, 1)) { r\(a) = ch_f64_to_u64_nonan((double)_h.extra); } else \(bail)\n"
                 out += "    } else if (ch_is_string(r\(b)) && ch_as_ptr(r\(b)) != 0) {\n"
                 out += "        ChCellHeader _h; memcpy(&_h, cage + ch_as_ptr(r\(b)), sizeof(_h));\n"
                 out += "        if (_h.flags & CH_FLAG_ASCII) { r\(a) = ch_f64_to_u64_nonan((double)_h.extra); } else \(bail)\n"
@@ -1954,8 +2048,13 @@ enum FastLeaf {
                 if let nativeKind = spec.inlineNativeCalls[ins.pc] {
                     out += "    {\n"
                     out += "        uint64_t _mc = CH_ETAG_UNDEFINED;\n"
-                    out += "        uint32_t _mAcc = 0;\n"
-                    out += "        if (__builtin_expect(ch_aot_get_method(vm, cage, _ep, r\(b), &ics[\(ins.extIC)], &_mc, &_mAcc) != 1, 0)) \(bail)\n"
+                    switch nativeKind {
+                    case .math1, .math2:
+                        out += "        if (__builtin_expect(!ch_aot_leaf_get_method(vm, cage, _ep, r\(b), &ics[\(ins.extIC)], &_mc), 0)) \(bail)\n"
+                    case .strCharCodeAt1, .arrayPush1, .arrayPop0:
+                        out += "        uint32_t _mAcc = 0;\n"
+                        out += "        if (__builtin_expect(ch_aot_get_method(vm, cage, _ep, r\(b), &ics[\(ins.extIC)], &_mc, &_mAcc) != 1, 0)) \(bail)\n"
+                    }
                     switch nativeKind {
                     case .math1(let fastKind, let cFn):
                         out += "        if (__builtin_expect(!ch_is_native_fast_kind(cage, _mc, \(fastKind)) || !ch_is_number(r\(b + 1)), 0)) \(bail)\n"
@@ -1984,8 +2083,7 @@ enum FastLeaf {
                     out += "    {\n"
                     out += "        uint64_t _mt = r\(b);\n"
                     out += "        uint64_t _mc = CH_ETAG_UNDEFINED;\n"
-                    out += "        uint32_t _mAcc = 0;\n"
-                    out += "        if (__builtin_expect(ch_aot_get_method(vm, cage, _ep, _mt, &ics[\(ins.extIC)], &_mc, &_mAcc) != 1, 0)) \(bail)\n"
+                    out += "        if (__builtin_expect(!ch_aot_leaf_get_method(vm, cage, _ep, _mt, &ics[\(ins.extIC)], &_mc), 0)) \(bail)\n"
                     out += "        if (__builtin_expect(!ch_is_closure(_mc), 0)) \(bail)\n"
                     out += "        uint32_t _mClOff = ch_as_ptr(_mc);\n"
                     out += "        ChCellHeader _mHdr; memcpy(&_mHdr, cage + _mClOff, sizeof(_mHdr));\n"
@@ -2092,6 +2190,62 @@ enum FastLeaf {
         out += "static CH_NOINLINE CH_UNUSED uint64_t \(prefix)_inlwrapN_\(spec.fnId)(ChVmState * __restrict vm, uint32_t baseFn, uint64_t ctorVal, const uint64_t * __restrict wArgs, uint32_t argcFlags);\n"
     }
 
+    /// Count leading distinct `this.<prop> = <expr>` writes executed unconditionally before any
+    /// branch, label, call, construct, or read/escape of `this`. Because `_thisSh` starts at 0 and
+    /// all atoms are distinct, `ch_aot_set_prop_fresh` is guaranteed to initialize slots `0..<k`
+    /// (and any bailout rolls back `vm->nurseryPtr = _savedNursery`), so callers only need to
+    /// undefined-fill trailing slots `k..<_cap`.
+    private static func unconditionalInitSlotCount(_ spec: InlineCtorLeafSpec) -> Int {
+        var labelPcs: Set<Int> = []
+        for ins in spec.insts {
+            if ins.op == UInt32(CH_OP_JMP.rawValue) ||
+               ins.op == UInt32(CH_OP_JMP_FALSE.rawValue) ||
+               ins.op == UInt32(CH_OP_JMP_TRUE.rawValue) {
+                labelPcs.insert(ins.pc + ins.len + ins.sbx)
+            }
+        }
+        var thisRegs: Set<Int> = []
+        var seenAtoms: Set<UInt32> = []
+        for ins in spec.insts {
+            if labelPcs.contains(ins.pc) { break }
+            switch ins.op {
+            case UInt32(CH_OP_NOP.rawValue):
+                break
+            case UInt32(CH_OP_LOAD_THIS.rawValue):
+                if ins.b <= 1 { thisRegs.insert(ins.a) } else { thisRegs.remove(ins.a) }
+            case UInt32(CH_OP_MOVE.rawValue):
+                if thisRegs.contains(ins.b) { thisRegs.insert(ins.a) } else { thisRegs.remove(ins.a) }
+            case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue),
+                 UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_LOAD_STR.rawValue),
+                 UInt32(CH_OP_GET_GLOBAL.rawValue), UInt32(CH_OP_GET_UPVAL.rawValue),
+                 UInt32(CH_OP_LOAD_CELL.rawValue):
+                thisRegs.remove(ins.a)
+            case UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue),
+                 UInt32(CH_OP_MUL.rawValue), UInt32(CH_OP_DIV.rawValue),
+                 UInt32(CH_OP_MOD.rawValue), UInt32(CH_OP_BIT_AND.rawValue),
+                 UInt32(CH_OP_BIT_OR.rawValue), UInt32(CH_OP_BIT_XOR.rawValue),
+                 UInt32(CH_OP_SHL.rawValue), UInt32(CH_OP_SHR.rawValue),
+                 UInt32(CH_OP_USHR.rawValue), UInt32(CH_OP_LT.rawValue),
+                 UInt32(CH_OP_LE.rawValue), UInt32(CH_OP_GT.rawValue),
+                 UInt32(CH_OP_GE.rawValue), UInt32(CH_OP_EQ.rawValue),
+                 UInt32(CH_OP_NEQ.rawValue), UInt32(CH_OP_STRICT_EQ.rawValue),
+                 UInt32(CH_OP_STRICT_NEQ.rawValue):
+                if thisRegs.contains(ins.b) || thisRegs.contains(ins.c) { return seenAtoms.count }
+                thisRegs.remove(ins.a)
+            case UInt32(CH_OP_NEG.rawValue), UInt32(CH_OP_NOT.rawValue),
+                 UInt32(CH_OP_BIT_NOT.rawValue), UInt32(CH_OP_TYPEOF.rawValue):
+                if thisRegs.contains(ins.b) { return seenAtoms.count }
+                thisRegs.remove(ins.a)
+            case UInt32(CH_OP_SET_PROP.rawValue):
+                guard thisRegs.contains(ins.a), !thisRegs.contains(ins.b) else { return seenAtoms.count }
+                if !seenAtoms.insert(ins.extAtom).inserted { return seenAtoms.count }
+            default:
+                return seenAtoms.count
+            }
+        }
+        return seenAtoms.count
+    }
+
     static func emitConstructorLeafHelper(
         _ spec: InlineCtorLeafSpec,
         ctorLeavesById: [Int: InlineCtorLeafSpec] = [:],
@@ -2104,6 +2258,7 @@ enum FastLeaf {
         params += ", uint64_t *outRet"
         let bail = "{ vm->nurseryPtr = _savedNursery; return 0; }"
         let inlineAttr = (spec.insts.count <= 28 && !spec.hasNestedJsCtor) ? "static __attribute__((always_inline)) inline" : "static inline"
+        let guaranteedSlots = unconditionalInitSlotCount(spec)
         out += "\(inlineAttr) int \(prefix)_inlctor_\(spec.fnId)(\(params)) {\n"
         if spec.hasNestedJsCtor {
             out += "    if (__builtin_expect(vm->gcStress != 0 || vm->hasFuelLimit != 0, 0)) return 0;\n"
@@ -2117,9 +2272,13 @@ enum FastLeaf {
         out += "    uint32_t _objSize = (uint32_t)((sizeof(ChObjectCell) + (size_t)_cap * 4u + 7u) & ~7u);\n"
         out += "    if (__builtin_expect(_savedNursery + _objSize > vm->nurseryEnd || _savedNursery + _objSize < _savedNursery, 0)) return 0;\n"
         out += "    vm->nurseryPtr = _savedNursery + _objSize;\n"
-        out += "    ChObjectCell _oc = { { CH_CELL_OBJECT, 0, (uint16_t)_cap, 0 }, 0, protoOff };\n"
+        out += "    ChObjectCell _oc = { { CH_CELL_OBJECT, vm->allocFlags, (uint16_t)_cap, 0 }, 0, protoOff };\n"
         out += "    memcpy(cage + _savedNursery, &_oc, sizeof(_oc));\n"
-        out += "    ch_fill_undefined_slots(cage + _savedNursery + sizeof(ChObjectCell), _cap);\n"
+        if guaranteedSlots > 0 {
+            out += "    if (_cap > \(guaranteedSlots)u) ch_fill_undefined_slots(cage + _savedNursery + sizeof(ChObjectCell) + \(guaranteedSlots * 4)u, _cap - \(guaranteedSlots)u);\n"
+        } else {
+            out += "    ch_fill_undefined_slots(cage + _savedNursery + sizeof(ChObjectCell), _cap);\n"
+        }
         out += "    uint32_t _thisOff = _savedNursery;\n"
         out += "    uint32_t _thisProto = protoOff;\n"
         out += "    uint32_t _thisCap = _cap;\n"
@@ -2184,15 +2343,15 @@ enum FastLeaf {
             out += "    uint32_t _nextNursery = _savedNursery + _objSize;\n"
             out += "    if (__builtin_expect(_nextNursery > vm->nurseryEnd || _nextNursery < _savedNursery, 0)) return CH_ETAG_EMPTY;\n"
             out += "    vm->nurseryPtr = _nextNursery;\n"
-            out += "    ChObjectCell _oc = { { CH_CELL_OBJECT, 0, (uint16_t)_cap, 0 }, 0, _cl.env };\n"
+            out += "    ChObjectCell _oc = { { CH_CELL_OBJECT, vm->allocFlags, (uint16_t)_cap, 0 }, 0, _cl.env };\n"
             out += "    memcpy(cage + _savedNursery, &_oc, sizeof(_oc));\n"
-            out += "    ch_fill_undefined_slots(cage + _savedNursery + sizeof(ChObjectCell), _cap);\n"
             out += "    const ChFuncMeta *_ifm = &vm->funcs[_initFnId];\n"
             out += "    uint64_t _initRet = CH_ETAG_UNDEFINED;\n"
             out += "    int _ok = 0;\n"
             out += "    switch (_initFnId - baseFn) {\n"
             for cid in spec.initLeafIds {
                 guard let cspec = ctorLeavesById[cid] else { continue }
+                let gSlots = unconditionalInitSlotCount(cspec)
                 var argStr = "vm, cage, _ep, _ifm, _initClOff, _savedNursery, _cl.env, _cap"
                 for p in 0..<cspec.numParams {
                     if usePtrArgs {
@@ -2209,6 +2368,11 @@ enum FastLeaf {
                 }
                 argStr += ", &_initRet"
                 out += "    case \(cid)u:\n"
+                if gSlots > 0 {
+                    out += "        if (_cap > \(gSlots)u) ch_fill_undefined_slots(cage + _savedNursery + sizeof(ChObjectCell) + \(gSlots * 4)u, _cap - \(gSlots)u);\n"
+                } else {
+                    out += "        ch_fill_undefined_slots(cage + _savedNursery + sizeof(ChObjectCell), _cap);\n"
+                }
                 if cspec.hasNestedWrapper {
                     out += "        if (__builtin_expect(!isNested, 1)) _ok = \(prefix)_inlinit_\(cid)(\(argStr));\n"
                 } else {
@@ -2407,17 +2571,17 @@ enum FastLeaf {
                 out += "    { uint64_t _na = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_new_arr_buf_fast(vm, fm, \(ins.bx)u, &_na), 0)) \(bail) r\(a) = _na; }\n"
             case UInt32(CH_OP_GET_PROP.rawValue):
                 flushThisShape()
-                out += "    { uint64_t _p = CH_ETAG_UNDEFINED; uint32_t _ac = 0;\n"
-                out += "      if (__builtin_expect(ch_aot_get_prop(vm, cage, _ep, r\(b), &ics[\(ins.extIC)], &_p, &_ac) != 1, 0)) \(bail)\n"
+                out += "    { uint64_t _p = CH_ETAG_UNDEFINED;\n"
+                out += "      if (__builtin_expect(!ch_aot_leaf_get_prop(vm, cage, _ep, r\(b), &ics[\(ins.extIC)], &_p), 0)) \(bail)\n"
                 out += "      r\(a) = _p; }\n"
             case UInt32(CH_OP_GET_ELEM.rawValue):
                 flushThisShape()
                 out += "    { uint64_t _ev = CH_ETAG_UNDEFINED;\n"
-                out += "      if (__builtin_expect(!ch_aot_get_elem(vm, cage, r\(b), r\(c), &_ev), 0)) \(bail)\n"
+                out += "      if (__builtin_expect(!ch_aot_leaf_get_elem_idx(cage, r\(b), r\(c), &_ev), 0)) \(bail)\n"
                 out += "      r\(a) = _ev; }\n"
             case UInt32(CH_OP_GET_GLOBAL.rawValue):
                 out += "    { uint64_t _gv = CH_ETAG_UNDEFINED;\n"
-                out += "      if (__builtin_expect(!ch_aot_get_global(vm, cage, _ep, vm->globalObj, vm->globalLexEnv, &ics[\(ins.extIC)], &_gv), 0)) \(bail)\n"
+                out += "      if (__builtin_expect(!ch_aot_leaf_get_global(cage, _ep, vm->globalObj, vm->globalLexEnv, &ics[\(ins.extIC)], &_gv), 0)) \(bail)\n"
                 out += "      r\(a) = _gv; }\n"
             case UInt32(CH_OP_INSTANCEOF.rawValue):
                 flushThisShape()
@@ -2427,11 +2591,10 @@ enum FastLeaf {
             case UInt32(CH_OP_SET_PROP.rawValue):
                 if knownThisRegs.contains(a) {
                     sawFastThisSet = true
-                    out += "    if (__builtin_expect(!ch_aot_set_prop_fresh(vm, cage, _ep, _thisOff, _thisProto, _thisCap, &_thisSh, r\(b), &ics[\(ins.extIC)]), 0)) \(bail)\n"
+                    out += "    if (__builtin_expect(!ch_aot_leaf_set_prop_fresh(vm, cage, _ep, _thisOff, _thisProto, _thisCap, &_thisSh, r\(b), &ics[\(ins.extIC)]), 0)) \(bail)\n"
                 } else {
                     flushThisShape()
-                    out += "    { uint32_t _ac = 0;\n"
-                    out += "      if (__builtin_expect(ch_aot_set_prop(vm, _ep, r\(a), r\(b), &ics[\(ins.extIC)], &_ac) != 1, 0)) \(bail) }\n"
+                    out += "    if (__builtin_expect(!ch_aot_leaf_set_prop(vm, _ep, r\(a), r\(b), &ics[\(ins.extIC)]), 0)) \(bail)\n"
                     out += "    memcpy(&_thisSh, cage + _thisOff + offsetof(ChCellHeader, extra), 4);\n"
                 }
             case UInt32(CH_OP_SET_GLOBAL.rawValue):
@@ -2514,18 +2677,18 @@ enum FastLeaf {
                 }
             case UInt32(CH_OP_GET_UPVAL.rawValue):
                 if idx + 1 < spec.insts.count && spec.insts[idx + 1].op == UInt32(CH_OP_LOAD_CELL.rawValue) && spec.insts[idx + 1].b == a {
-                    out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); r\(a) = (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_CELL, 1)) ? (CH_PTAG_CELL | (uint64_t)(_sv & ~7u)) : ch_aot_unpack_sv(cage, _sv); }\n"
+                    out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); if (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_CELL, 1)) { r\(a) = CH_PTAG_CELL | (uint64_t)(_sv & ~7u); } else { uint64_t _uv = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_aot_leaf_unpack_sv(cage, _sv, &_uv), 0)) \(bail) r\(a) = _uv; } }\n"
                 } else {
-                    out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); r\(a) = ch_aot_unpack_sv(cage, _sv); }\n"
+                    out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); uint64_t _uv = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_aot_leaf_unpack_sv(cage, _sv, &_uv), 0)) \(bail) r\(a) = _uv; }\n"
                 }
             case UInt32(CH_OP_LOAD_CELL.rawValue):
-                out += "    { uint32_t _sv; memcpy(&_sv, cage + ch_as_ptr(r\(b)) + offsetof(ChUpvalCell, slot), 4); if (__builtin_expect(_sv == CH_SV_EMPTY, 0)) \(bail) r\(a) = ch_aot_unpack_sv(cage, _sv); }\n"
+                out += "    { uint32_t _sv; memcpy(&_sv, cage + ch_as_ptr(r\(b)) + offsetof(ChUpvalCell, slot), 4); if (__builtin_expect(_sv == CH_SV_EMPTY, 0)) \(bail) uint64_t _uv = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_aot_leaf_unpack_sv(cage, _sv, &_uv), 0)) \(bail) r\(a) = _uv; }\n"
             case UInt32(CH_OP_GET_LENGTH.rawValue):
                 flushThisShape()
-                out += "    if (ch_is_object(r\(b)) && ch_as_ptr(r\(b)) != 0) {\n"
+                out += "    if (__builtin_expect(ch_is_object(r\(b)) && ch_as_ptr(r\(b)) != 0, 1)) {\n"
                 out += "        uint32_t _lo = ch_as_ptr(r\(b));\n"
                 out += "        ChCellHeader _h; memcpy(&_h, cage + _lo, sizeof(_h));\n"
-                out += "        if (_h.kind == CH_CELL_ARRAY) { r\(a) = ch_f64_to_u64_nonan((double)_h.extra); } else if (_h.kind == CH_CELL_TYPED_ARRAY && (_h.flags & CH_FLAG_TA_HAS_PROPS) == 0) { r\(a) = ch_f64_to_u64_nonan((double)ch_typed_array_live_len(cage, _lo)); } else \(bail)\n"
+                out += "        if (__builtin_expect(_h.kind == CH_CELL_ARRAY, 1)) { r\(a) = ch_f64_to_u64_nonan((double)_h.extra); } else \(bail)\n"
                 out += "    } else if (ch_is_string(r\(b)) && ch_as_ptr(r\(b)) != 0) {\n"
                 out += "        ChCellHeader _h; memcpy(&_h, cage + ch_as_ptr(r\(b)), sizeof(_h));\n"
                 out += "        if (_h.flags & CH_FLAG_ASCII) { r\(a) = ch_f64_to_u64_nonan((double)_h.extra); } else \(bail)\n"
@@ -2709,8 +2872,8 @@ enum FastLeaf {
             case UInt32(CH_OP_JMP_TRUE.rawValue):
                 out += "    if (r\(a) == CH_ETAG_TRUE || (r\(a) != CH_ETAG_FALSE && ch_inline_truthy(vm, r\(a)))) goto L_sf_\(ins.pc + ins.len + ins.sbx);\n"
             case UInt32(CH_OP_GET_PROP.rawValue):
-                out += "    { uint64_t _p = CH_ETAG_UNDEFINED; uint32_t _ac = 0;\n"
-                out += "      if (__builtin_expect(ch_aot_get_prop(vm, cage, vm->picEpoch, r\(b), &ics[\(ins.extIC)], &_p, &_ac) != 1, 0)) return 0;\n"
+                out += "    { uint64_t _p = CH_ETAG_UNDEFINED;\n"
+                out += "      if (__builtin_expect(!ch_aot_leaf_get_prop(vm, cage, vm->picEpoch, r\(b), &ics[\(ins.extIC)], &_p), 0)) return 0;\n"
                 out += "      r\(a) = _p; }\n"
             case UInt32(CH_OP_GET_UPVAL.rawValue):
                 if idx + 1 < spec.insts.count && spec.insts[idx + 1].op == UInt32(CH_OP_LOAD_CELL.rawValue) && spec.insts[idx + 1].b == a {
@@ -3107,7 +3270,7 @@ enum FastLeaf {
         out += "                else if (__builtin_expect(!ch_try_pack_sv_fast(vm, _rVal, &_packSv), 0)) { vm->nurseryPtr = _savedNursery; return 0; }\n"
         out += "                _outSvs[_hitPlan->outSlot[_i]] = _packSv;\n"
         out += "            }\n"
-        out += "            ChObjectCell _outCell = { { CH_CELL_OBJECT, 0, (uint16_t)_outCap, _hitPlan->outShape }, 0, vm->objectProto };\n"
+        out += "            ChObjectCell _outCell = { { CH_CELL_OBJECT, vm->allocFlags, (uint16_t)_outCap, _hitPlan->outShape }, 0, vm->objectProto };\n"
         out += "            uint8_t *_outDst = cage + _outOff;\n"
         out += "            memcpy(_outDst, &_outCell, sizeof(_outCell));\n"
         out += "            memcpy(_outDst + sizeof(ChObjectCell), _outSvs, (size_t)_outCap * 4u);\n"
@@ -3180,7 +3343,7 @@ enum FastLeaf {
         out += "        plans->entries[_idx] = _tmpPlan;\n"
         out += "        plans->nextIdx = _idx + 1u;\n"
         out += "    }\n"
-        out += "    ChObjectCell _outCell = { { CH_CELL_OBJECT, 0, (uint16_t)_outCap, _outShape }, 0, vm->objectProto };\n"
+        out += "    ChObjectCell _outCell = { { CH_CELL_OBJECT, vm->allocFlags, (uint16_t)_outCap, _outShape }, 0, vm->objectProto };\n"
         out += "    uint8_t *_outDst = cage + _outOff;\n"
         out += "    memcpy(_outDst, &_outCell, sizeof(_outCell));\n"
         out += "    memcpy(_outDst + sizeof(ChObjectCell), _outSvs, (size_t)_outCap * 4u);\n"

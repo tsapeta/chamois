@@ -472,7 +472,7 @@ static inline uint32_t jp_alloc(JsonParser *p, uint32_t rawBytes, uint8_t *outIs
     uint32_t off = vm->nurseryPtr;
     if (__builtin_expect(!vm->gcStress && off + sz <= vm->nurseryEnd && off + sz >= off, 1)) {
         vm->nurseryPtr = off + sz;
-        *outIsOld = 0;
+        *outIsOld = (vm->allocFlags != 0u) ? 1u : 0u;
         return off;
     }
     return jp_alloc_slow(p, sz, outIsOld);
@@ -1165,7 +1165,8 @@ static int jp_parse_array(JsonParser *p, uint64_t *outVal) {
             vm->nurseryPtr = stOff + totalSz;
             uint32_t arrOff = stOff + stSz;
             uint8_t *cage = vm->cageBase;
-            ChSmallValueArrayCell stHdr = { { CH_CELL_SV_ARRAY, 0u, 0, cap }, count, 0 };
+            uint8_t aFlags = vm->allocFlags;
+            ChSmallValueArrayCell stHdr = { { CH_CELL_SV_ARRAY, aFlags, 0, cap }, count, 0 };
             memcpy(cage + stOff, &stHdr, sizeof(stHdr));
             uint32_t *slots = (uint32_t *)(cage + stOff + sizeof(ChSmallValueArrayCell));
             const uint64_t *vals = p->roots + base;
@@ -1174,7 +1175,7 @@ static int jp_parse_array(JsonParser *p, uint64_t *outVal) {
             }
             ChArrayCell arrCell;
             arrCell.header.kind = CH_CELL_ARRAY;
-            arrCell.header.flags = 0u;
+            arrCell.header.flags = aFlags;
             arrCell.header.aux = CH_ELEM_PACKED_SV;
             arrCell.header.extra = count;
             arrCell.storage = stOff;
@@ -1398,7 +1399,7 @@ static __attribute__((noinline)) int jp_parse_object_template(
 
     ChObjectCell objCell;
     objCell.header.kind = CH_CELL_OBJECT;
-    objCell.header.flags = 0u;
+    objCell.header.flags = vm->allocFlags;
     objCell.header.aux = tpl->inlineCap;
     objCell.header.extra = tpl->finalShapeId;
     objCell.overflow = 0u;
@@ -3594,6 +3595,7 @@ int32_t ch_json_stringify(
         uint32_t off = vm->nurseryPtr;
         if (!vm->gcStress && off + cellBytes <= vm->nurseryEnd && off + cellBytes >= off) {
             vm->nurseryPtr = off + cellBytes;
+            isOld = (vm->allocFlags != 0u) ? 1u : 0u;
         } else {
             off = host->allocBytes(vm, cellBytes, &isOld);
             if (!off) s.status = CH_JSON_ERR_OOM;

@@ -1267,10 +1267,9 @@ static int ch_interp_spread_array(ChVmState *vm, uint64_t target, uint64_t src) 
             const uint64_t kv = st->entries[i].key;
             uint32_t sv;
             if (!ch_try_pack_sv_noalloc(kv, &sv)) {
-                double d = ch_u64_to_f64(kv);
                 ChCellHeader dh = { CH_CELL_BOXED_DOUBLE, 0, 0, 0 };
                 memcpy(cage + boxOff, &dh, sizeof(dh));
-                memcpy(cage + boxOff + 8u, &d, sizeof(d));
+                memcpy(cage + boxOff + 8u, &kv, sizeof(kv));
                 sv = boxOff | CH_STAG_BOXED_DOUBLE;
                 boxOff += 16u;
             }
@@ -1350,7 +1349,7 @@ static int ch_interp_spread_array(ChVmState *vm, uint64_t target, uint64_t src) 
             if (!(bits < CH_FIRST_TAG_BITS && ch_try_pack_sv_noalloc(bits, &sv))) {
                 ChCellHeader dh = { CH_CELL_BOXED_DOUBLE, 0, 0, 0 };
                 memcpy(cage + boxOff, &dh, sizeof(dh));
-                memcpy(cage + boxOff + 8u, &d, sizeof(d));
+                memcpy(cage + boxOff + 8u, &bits, sizeof(bits));
                 sv = boxOff | CH_STAG_BOXED_DOUBLE;
                 boxOff += 16u;
             }
@@ -1911,7 +1910,7 @@ static int ch_interp_array_iter_next(ChVmState *vm, uint64_t iterVal, uint64_t *
     int clearTarget = 0;
     uint32_t valueSv = CH_SV_UNDEFINED;
     int boxDouble = 0;
-    double boxed = 0.0;
+    uint64_t boxedBits = 0u;
     if (it[0] == CH_SV_UNDEFINED) {
         exhausted = 1;
     } else {
@@ -1942,7 +1941,7 @@ static int ch_interp_array_iter_next(ChVmState *vm, uint64_t iterVal, uint64_t *
                     valueSv = sv;
                 } else {
                     boxDouble = 1;
-                    boxed = d;
+                    boxedBits = bits;
                 }
             } else {
                 uint32_t slen;
@@ -1963,7 +1962,7 @@ static int ch_interp_array_iter_next(ChVmState *vm, uint64_t iterVal, uint64_t *
         const uint32_t dOff = resOff + resSize;
         ChCellHeader dh = { CH_CELL_BOXED_DOUBLE, 0, 0, 0 };
         memcpy(cage + dOff, &dh, sizeof(dh));
-        memcpy(cage + dOff + 8u, &boxed, sizeof(boxed));
+        memcpy(cage + dOff + 8u, &boxedBits, sizeof(boxedBits));
         valueSv = dOff | CH_STAG_BOXED_DOUBLE;
     }
     ChObjectCell rc = { { CH_CELL_OBJECT, 0, 4u, vm->iterResultShape }, 0, vm->objectProto };
@@ -11341,6 +11340,7 @@ static __attribute__((noinline)) uint32_t ch_interp_array_run(uint8_t *cage, uin
 #include "DispatchTail.h"
 #else
 int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet) {
+    CH_MARK_DIRECT_UNSTAMPED(vm);
     ChCallFrame *prevEntry = vm->entryFp;
     vm->entryFp = entryFp;
 
@@ -16047,15 +16047,19 @@ static int32_t chamois_aot_call_native_c(ChVmState *vm, ChCallFrame *fp, uint64_
             if (hdr.kind == CH_CELL_NATIVE_FN) {
                 if ((hdr.flags & CH_FLAG_JSI_HOST_FN) == 0) {
                     if (hdr.aux == CH_NATIVE_FAST_GEN_NEXT && fp != NULL) {
+                        CH_MARK_DIRECT_UNSTAMPED(vm);
                         const int32_t st = ch_interp_gen_next(vm, fp, NULL, thisVal, args, argc, outRet);
                         if (st != CH_DISPATCH_FALLBACK) return st;
                     } else if (hdr.aux == CH_NATIVE_FAST_ASYNC_GEN_NEXT && fp != NULL) {
+                        CH_MARK_DIRECT_UNSTAMPED(vm);
                         const int32_t st = ch_interp_async_gen_next(vm, fp, NULL, thisVal, args, argc, outRet);
                         if (st != CH_DISPATCH_FALLBACK) return st;
                     } else if (hdr.aux == CH_NATIVE_FAST_ASYNC_GEN_RESUME && fp != NULL) {
+                        CH_MARK_DIRECT_UNSTAMPED(vm);
                         const int32_t st = ch_interp_async_gen_resume(vm, fp, NULL, args, argc, outRet);
                         if (st != CH_DISPATCH_FALLBACK) return st;
                     } else if (hdr.aux == CH_NATIVE_FAST_ASYNC_CALL_METHOD && fp != NULL) {
+                        CH_MARK_DIRECT_UNSTAMPED(vm);
                         const int32_t st = ch_interp_async_call_method(vm, fp, NULL, args, argc, outRet);
                         if (st != CH_DISPATCH_FALLBACK) return st;
                     } else if (hdr.aux == CH_NATIVE_FAST_BOUND && fp != NULL && vm->hasFuelLimit == 0 &&
@@ -16097,6 +16101,7 @@ static int32_t chamois_aot_call_native_c(ChVmState *vm, ChCallFrame *fp, uint64_
                         }
                     } else if (((hdr.aux >= CH_NATIVE_FAST_ARRAY_FOR_EACH && hdr.aux <= CH_NATIVE_FAST_ARRAY_FIND_INDEX) ||
                                 hdr.aux == CH_NATIVE_FAST_ARRAY_REDUCE || hdr.aux == CH_NATIVE_FAST_ARRAY_FLAT_MAP) && fp != NULL) {
+                        CH_MARK_DIRECT_UNSTAMPED(vm);
                         const int32_t st = ch_interp_array_iter(vm, fp, NULL, hdr.aux, thisVal, args, argc, outRet);
                         if (st != CH_DISPATCH_FALLBACK) return st;
                     } else if ((hdr.aux == CH_NATIVE_FAST_FN_APPLY || hdr.aux == CH_NATIVE_FAST_FN_CALL || hdr.aux == CH_NATIVE_FAST_REFLECT_APPLY) &&
@@ -16127,8 +16132,12 @@ static int32_t chamois_aot_call_native_c(ChVmState *vm, ChCallFrame *fp, uint64_
                                         }
                                     }
                                 }
-                            } else if (ch_interp_call_builtin(vm, hdr.aux, thisVal, args, argc, outRet)) {
-                                return CH_DISPATCH_OK;
+                            } else {
+                                const uint32_t _savedNP = vm->nurseryPtr;
+                                if (ch_interp_call_builtin(vm, hdr.aux, thisVal, args, argc, outRet)) {
+                                    if (vm->nurseryPtr != _savedNP) CH_MARK_DIRECT_UNSTAMPED(vm);
+                                    return CH_DISPATCH_OK;
+                                }
                             }
                         }
                     } else if ((hdr.aux == CH_NATIVE_FAST_CONSTRUCT_ARGS || hdr.aux == CH_NATIVE_FAST_CONSTRUCT_FORWARD || hdr.aux == CH_NATIVE_FAST_REFLECT_CONSTRUCT) &&
@@ -16159,8 +16168,12 @@ static int32_t chamois_aot_call_native_c(ChVmState *vm, ChCallFrame *fp, uint64_
                                 }
                             }
                         }
-                    } else if (hdr.aux != CH_NATIVE_FAST_NONE && ch_interp_call_builtin(vm, hdr.aux, thisVal, args, argc, outRet)) {
-                        return CH_DISPATCH_OK;
+                    } else if (hdr.aux != CH_NATIVE_FAST_NONE) {
+                        const uint32_t _savedNP = vm->nurseryPtr;
+                        if (ch_interp_call_builtin(vm, hdr.aux, thisVal, args, argc, outRet)) {
+                            if (vm->nurseryPtr != _savedNP) CH_MARK_DIRECT_UNSTAMPED(vm);
+                            return CH_DISPATCH_OK;
+                        }
                     }
                     if (argc == 1u && hdr.extra == vm->arrayPushNativeId &&
                         ch_try_array_push_1_fast(vm, vm->cageBase, callee, thisVal, args[0], outRet)) {
@@ -16217,7 +16230,7 @@ static int32_t ch_aot_construct_closure(ChVmState *vm, ChCallFrame *fp, uint64_t
         const uint32_t objOff = vm->nurseryPtr;
         if (objOff + objSize > vm->nurseryEnd || objOff + objSize < objOff) return CH_DISPATCH_FALLBACK;
         vm->nurseryPtr = objOff + objSize;
-        ChObjectCell oc = { { CH_CELL_OBJECT, 0, (uint16_t)cap, 0 }, 0, nt.env };
+        ChObjectCell oc = { { CH_CELL_OBJECT, vm->allocFlags, (uint16_t)cap, 0 }, 0, nt.env };
         memcpy(cage + objOff, &oc, sizeof(oc));
         ch_fill_undefined_slots(cage + objOff + sizeof(ChObjectCell), cap);
         thisObj = CH_PTAG_OBJECT | (uint64_t)objOff;
@@ -16348,13 +16361,16 @@ static int32_t chamois_aot_set_prop_slow_c(ChVmState *vm, ChCallFrame *fp, uint6
 
 static int32_t chamois_aot_set_elem_slow_c(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint64_t key, uint64_t val) {
     (void)fp;
+    const uint32_t _savedNP = vm->nurseryPtr;
     if (ch_interp_set_elem_append(vm, obj, key, val)) {
+        if (vm->nurseryPtr != _savedNP) CH_MARK_DIRECT_UNSTAMPED(vm);
         return CH_DISPATCH_OK;
     }
     return vm->ops.setElem(vm, obj, key, val);
 }
 
 static int32_t chamois_aot_new_arguments_c(ChVmState *vm, ChCallFrame *fp, uint32_t restStart, uint64_t *outVal) {
+    CH_MARK_DIRECT_UNSTAMPED(vm);
     if (fp != NULL) {
         if (restStart == 0xffffu) {
             if (ch_interp_new_arguments(vm, fp, outVal)) return CH_DISPATCH_OK;

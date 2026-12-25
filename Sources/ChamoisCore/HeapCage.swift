@@ -394,19 +394,25 @@ public final class HeapCage {
     public private(set) var directWindowActive: Bool = false {
         didSet {
             cBarrierLimitPtr?.pointee = barrierLimit
+            cRemStatePtr?.pointee.allocFlags = directWindowActive ? UInt8(CH_FLAG_OLD_GEN) : 0
         }
     }
     private var directWindowStart: UInt32 = 0
     private var directWindowIsFrontier: Bool = false
-    /// Start of contiguous frontier range in `oldFrom` allocated during direct windows that still
-    /// needs `CH_FLAG_OLD_GEN` stamped before returning to the normal nursery or incremental marking.
+    /// Start of contiguous frontier range in `oldFrom` allocated during direct windows that may
+    /// need `CH_FLAG_OLD_GEN` stamped if a legacy allocator ran without stamping `allocFlags`.
     private var directUnstampedStart: UInt32 = 0
+    /// True if any legacy C/JIT path bumped `nurseryPtr` during a direct window without stamping
+    /// `CH_FLAG_OLD_GEN`, requiring a fallback `ch_gc_stamp_old_gen` sweep on window close.
+    public var directHasUnstamped: Bool = false
     private var directWindowBudgetBytes: Int = 0
     private var directSweepAccumBytes: Int = 0
     private var directRunLen: Int = 0
     private var inSampleNursery: Bool = false
     /// Telemetry: number of direct old-space windows opened on this cage.
     public private(set) var directWindowCount: Int = 0
+    /// Telemetry: number of fallback `ch_gc_stamp_old_gen` sweeps performed on direct windows.
+    public private(set) var directStampSweeps: Int = 0
 
     private var oldFromStart: UInt32
     public private(set) var oldFromEnd: UInt32
@@ -903,16 +909,52 @@ public final class HeapCage {
         return min(max(Int(initialNurseryEnd &- nurseryStart), 2 * 1024 * 1024), cap)
     }
 
+    private func consumeDirectHasUnstamped() -> Bool {
+        let dirty = directHasUnstamped || (cRemStatePtr?.pointee.directHasUnstamped ?? 0) != 0
+        directHasUnstamped = false
+        cRemStatePtr?.pointee.directHasUnstamped = 0
+        return dirty
+    }
+
     private func stampUnstampedDirectRange() {
-        if directUnstampedStart != 0 && directUnstampedStart < oldPtr {
+        let needsStamp = consumeDirectHasUnstamped()
+        if needsStamp && directUnstampedStart != 0 && directUnstampedStart < oldPtr {
             ch_gc_stamp_old_gen(base.assumingMemoryBound(to: UInt8.self), directUnstampedStart, oldPtr)
+            directStampSweeps += 1
         }
         directUnstampedStart = 0
     }
 
+    /// Walks the active old-gen range `[oldFromStart ..< effectiveOldPtr)` (skipping `CH_CELL_FREE`
+    /// and any open free-list window tail) and returns the count of live cells missing `CH_FLAG_OLD_GEN`.
+    /// Intended for tests verifying zero-sweep direct-window stamping invariants.
+    public func countUnstampedOldGenCells() -> Int {
+        let effectiveEnd = (directWindowActive && directWindowIsFrontier) ? nurseryPtr : oldPtr
+        let openFreeStart = (directWindowActive && !directWindowIsFrontier) ? nurseryPtr : 0
+        let openFreeEnd = (directWindowActive && !directWindowIsFrontier) ? nurseryEnd : 0
+        var off = oldFromStart
+        var unstamped = 0
+        while off < effectiveEnd {
+            if openFreeEnd > openFreeStart && off >= openFreeStart && off < openFreeEnd {
+                off = openFreeEnd
+                continue
+            }
+            let raw = base.advanced(by: Int(off))
+            let hdr = raw.load(as: ChCellHeader.self)
+            let sz = Self.cellByteSize(at: raw)
+            if sz <= 0 { break }
+            if hdr.kind != UInt8(CH_CELL_FREE) && (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) == 0 {
+                unstamped += 1
+            }
+            off &+= UInt32(sz)
+        }
+        return unstamped
+    }
+
     /// Closes an active direct old-space window and returns the mutator cursor to the empty nursery.
-    /// Stamps `CH_FLAG_OLD_GEN` on newly allocated cells whenever `stampNow` is true so future
-    /// write barriers and incremental marking cycles treat them identically to promoted cells.
+    /// Stamps `CH_FLAG_OLD_GEN` on newly allocated cells whenever `stampNow` is true and a legacy
+    /// allocator set `directHasUnstamped` so future write barriers and incremental marking cycles
+    /// treat them identically to promoted cells.
     private func closeDirectWindow(stampNow: Bool, toSampleNursery: Bool) {
         if directWindowActive {
             let allocEnd = nurseryPtr
@@ -926,10 +968,18 @@ public final class HeapCage {
                 oldPtr = allocEnd
                 if stampNow {
                     stampUnstampedDirectRange()
+                } else {
+                    _ = consumeDirectHasUnstamped()
+                    directUnstampedStart = 0
                 }
             } else {
-                if stampNow && allocEnd > winStart {
-                    ch_gc_stamp_old_gen(base.assumingMemoryBound(to: UInt8.self), winStart, allocEnd)
+                if stampNow {
+                    if consumeDirectHasUnstamped() && allocEnd > winStart {
+                        ch_gc_stamp_old_gen(base.assumingMemoryBound(to: UInt8.self), winStart, allocEnd)
+                        directStampSweeps += 1
+                    }
+                } else {
+                    _ = consumeDirectHasUnstamped()
                 }
                 if winEnd > allocEnd {
                     ch_gc_free_list_return_span(
@@ -1571,6 +1621,8 @@ public final class HeapCage {
         directWindowStart = 0
         directWindowIsFrontier = false
         directUnstampedStart = 0
+        directHasUnstamped = false
+        cRemStatePtr?.pointee.directHasUnstamped = 0
         directWindowBudgetBytes = 0
         directSweepAccumBytes = 0
         directRunLen = 0
@@ -1806,6 +1858,8 @@ public final class HeapCage {
         directWindowStart = 0
         directWindowIsFrontier = false
         directUnstampedStart = 0
+        directHasUnstamped = false
+        cRemStatePtr?.pointee.directHasUnstamped = 0
         directWindowBudgetBytes = 0
         directSweepAccumBytes = 0
         directRunLen = 0
@@ -2244,7 +2298,7 @@ public final class HeapCage {
                 aux: 0,
                 extra: 0
             )
-            cell.pointee.value = d
+            cell.pointee.value = d.isNaN ? Double(bitPattern: CH_CANONICAL_NAN_BITS) : d
             return SmallValue.boxedDouble(ptr)
         }
         if val.isObject, let p = val.asPtr { return .object(p) }
@@ -3113,6 +3167,8 @@ public final class HeapCage {
         // every live cell into oldTo and discards oldFrom).
         closeDirectWindow(stampNow: false, toSampleNursery: false)
         directUnstampedStart = 0
+        directHasUnstamped = false
+        cRemStatePtr?.pointee.directHasUnstamped = 0
         directWindowBudgetBytes = 0
         directSweepAccumBytes = 0
         directRunLen = 0

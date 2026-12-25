@@ -16098,17 +16098,25 @@ struct ChamoisTests {
         #expect(manualVm.aotFunctionCount(for: manualLoaded) == selectedCount)
         #expect(try manualVm.run(manualLoaded).asNumber == expectedVal.asNumber)
 
-        // 4. --aot-size (`sizeMode: true`) emits CH_AOT_SIZE_MODE, shrinks shared library, and matches interpreter
+        // 4. --aot-size (`sizeMode: true`) emits CH_AOT_SIZE_MODE, shrinks shared library, and matches interpreter.
+        //    Use a multi-function script large enough to exceed macOS arm64's 16 KiB Mach-O segment alignment.
+        let sizeScript = script + """
+        function szHelper1(o, k) { return o.a + o.b + o.c + o.d + o[k]; }
+        function szHelper2(o, x) { o.a = x; o.b = x + 1; o.c = x + 2; return o.a + o.b + o.c; }
+        function szHelper3(a, b) { return szHelper1(a, "a") + szHelper2(b, 3); }
+        function szHelper4(arr) { let t = 0; for (let i = 0; i < arr.length; i++) t += arr[i].a + arr[i].b; return t; }
+        """
+        let sizeBytecode = try JSCompiler.compile(sizeScript, moduleName: "size_demo.js")
         let shExt = ClangAOTDriver.sharedLibraryExtension
         let fullDylib = tmpDir.appendingPathComponent("full.\(shExt)")
         let sizeDylib = tmpDir.appendingPathComponent("size.\(shExt)")
         let fullC = try ClangAOTDriver.compileDylib(
-            bytecode,
+            sizeBytecode,
             outputDylibURL: fullDylib,
             options: AOTEmitOptions(symbolPrefix: "sz_full", sizeMode: false)
         )
         let sizeC = try ClangAOTDriver.compileDylib(
-            bytecode,
+            sizeBytecode,
             outputDylibURL: sizeDylib,
             options: AOTEmitOptions(symbolPrefix: "sz_small", sizeMode: true)
         )
@@ -16122,7 +16130,7 @@ struct ChamoisTests {
         #expect(sizeBytes > 0 && sizeBytes < fullBytes)
         #endif
 
-        let (sizeVal, sizeLib) = try JSVM().evaluateAOT(script, sizeMode: true)
+        let (sizeVal, sizeLib) = try JSVM().evaluateAOT(sizeScript, sizeMode: true)
         withExtendedLifetime(sizeLib) {}
         #expect(sizeVal.asNumber == expectedVal.asNumber)
 

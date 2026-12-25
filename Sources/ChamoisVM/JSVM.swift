@@ -830,6 +830,7 @@ public final class JSVM: GCRootVisitor {
     var pristineMapIterProtoNextSlot: UInt32 = .max
     var pristineSetIterProtoNextSlot: UInt32 = .max
     var defaultMapEntriesFn: JSValue = .undefined
+    var defaultFnApplyFn: JSValue = .undefined
     var dateShapeId: UInt32 = 0
     public var regexpProto: HeapPtr32 = .null
     public var iteratorProto: HeapPtr32 = .null
@@ -1553,6 +1554,10 @@ public final class JSVM: GCRootVisitor {
             if newValue && chamois_jit_is_supported() != 0 {
                 chamois_jit_init(statePtr)
                 statePtr.pointee.jitEnabled = 1
+                if heap.directWindowActive {
+                    heap.directHasUnstamped = true
+                    statePtr.pointee.directHasUnstamped = 1
+                }
                 ch_vm_debug_flags_set(statePtr, UInt32(CH_DEBUG_FLAG_JIT))
             } else {
                 statePtr.pointee.jitEnabled = 0
@@ -2224,6 +2229,9 @@ public final class JSVM: GCRootVisitor {
     @inline(__always)
     public func syncFromC() {
         heap.nurseryPtr = statePtr.pointee.nurseryPtr
+        if statePtr.pointee.directHasUnstamped != 0 {
+            heap.directHasUnstamped = true
+        }
         if !heap.directWindowActive {
             heap.oldPtr = statePtr.pointee.oldPtr
         }
@@ -2236,6 +2244,11 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.nurseryPtr = heap.nurseryPtr
         statePtr.pointee.nurseryEnd = heap.nurseryEnd
         statePtr.pointee.barrierLimit = heap.barrierLimit
+        if heap.directWindowActive && statePtr.pointee.jitEnabled != 0 {
+            heap.directHasUnstamped = true
+        }
+        statePtr.pointee.allocFlags = heap.directWindowActive ? UInt8(CH_FLAG_OLD_GEN) : 0
+        statePtr.pointee.directHasUnstamped = heap.directHasUnstamped ? 1 : 0
         statePtr.pointee.oldPtr = heap.oldPtr
         statePtr.pointee.oldEnd = heap.oldFromEnd
         statePtr.pointee.gcStress = heap.gcStress ? 1 : 0
@@ -2257,6 +2270,8 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.objectProto = objectProto.raw
         statePtr.pointee.arrayProto = arrayProto.raw
         statePtr.pointee.functionProto = functionProto.raw
+        statePtr.pointee.fnApplySv = (activeRealmId == 0 && defaultFnApplyFn.isObject)
+            ? ((defaultFnApplyFn.asPtr?.raw ?? 0) | UInt32(CH_STAG_OBJECT)) : 0
         statePtr.pointee.stringProto = stringProto.raw
         statePtr.pointee.numberProto = numberProto.raw
         statePtr.pointee.dataViewProto = dataViewProto.raw
@@ -2949,6 +2964,7 @@ public final class JSVM: GCRootVisitor {
         visitValue(&defaultIteratorCtor)
         visitValue(&defaultSetValuesFn)
         visitValue(&defaultMapEntriesFn)
+        visitValue(&defaultFnApplyFn)
         visitValue(&defaultSetIterNextFn)
         visitValue(&defaultStringIterFn)
         visitValue(&defaultStringIterNextFn)
@@ -10726,10 +10742,25 @@ public final class JSVM: GCRootVisitor {
             ? (shapeId ^ aux)
             : ((shapeId == 0 && aux != 0) ? aux : shapeId)
         let idx = Int((((hashKey &* 2_654_435_761) ^ (atomId &* 2_246_822_519)) >> 21) & CH_MEGA_GET_MASK)
-        let ke = (statePtr.pointee.picEpoch << 8) | (kind & 0xff)
-        ensureMegaGetCache()[idx] = ChMegaGetEntry(
+        let epoch = statePtr.pointee.picEpoch
+        let ke = (epoch << 8) | (kind & 0xff)
+        let entry = ChMegaGetEntry(
             shapeId: shapeId, atomId: atomId, aux: aux, slot: slot, kindEpoch: ke, holderShape: holderShape
         )
+        let cache = ensureMegaGetCache()
+        cache[idx] = entry
+        // Mirror single-hop CH_PIC_PROTO_INLINE for non-dictionary shapes at primary (shapeId, atomId)
+        // when that slot is empty/stale or already belongs to the same (shapeId, atomId). That lets
+        // megamorphic GET_PROP hit prototype defaults in one cache probe without evicting live keys.
+        if kind == CH_PIC_PROTO_INLINE && aux != 0 && (shapeId & 0xC000_0000) == 0 && !ShapeTable.isDictionary(shapeId) {
+            let primaryIdx = Int((((shapeId &* 2_654_435_761) ^ (atomId &* 2_246_822_519)) >> 21) & CH_MEGA_GET_MASK)
+            if primaryIdx != idx {
+                let cur = cache[primaryIdx]
+                if (cur.kindEpoch >> 8) != epoch || (cur.shapeId == shapeId && cur.atomId == atomId) {
+                    cache[primaryIdx] = entry
+                }
+            }
+        }
     }
 
     @inline(__always)

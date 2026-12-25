@@ -20,7 +20,7 @@ Every binary layout shared across Swift, the C bytecode interpreter (`Dispatch.c
 ## NaN-Boxing and SmallValue
 
 - **Registers (`JSValue`, 64-bit):** IEEE-754 doubles live unboxed; non-double values (SMIs, booleans, `null`, `undefined`, symbols, and 32-bit cage pointers) use quiet-NaN tag space. Canonical NaN is enforced so JS NaN bit patterns never collide with tagged pointers.
-- **Heap slots (`SmallValue`, 32-bit):** Object slots, `PACKED_SV` arrays, and upvalue cells store compressed 32-bit `SmallValue` words holding 29-bit signed SMIs, immediates, or 8-byte-aligned 32-bit `HeapPtr32` cage offsets (box-on-demand `ChDoubleCell` for non-SMI doubles).
+- **Heap slots (`SmallValue`, 32-bit):** Object slots, `PACKED_SV` arrays, and upvalue cells store compressed 32-bit `SmallValue` words holding 29-bit signed SMIs, immediates, or 8-byte-aligned 32-bit `HeapPtr32` cage offsets (box-on-demand `ChDoubleCell` for non-SMI doubles). Every `CH_CELL_BOXED_DOUBLE` write across Swift, C, and AOT stores canonical NaN bits (`CH_CANON_NAN_BITS`) so unpack paths read the 64-bit IEEE-754 payload directly without re-canonicalization.
 - **Zero-bit preservation:** `-0.0` and `NaN` must round-trip faithfully between `JSValue` and `SmallValue` (for example `-0.0` must box rather than collapse into integer `0`).
 
 ## String Inline Pad

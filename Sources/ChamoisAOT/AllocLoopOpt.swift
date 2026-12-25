@@ -864,10 +864,11 @@ enum AllocLoopOpt {
             out += "        int64_t _ir\(r) = (int64_t)_id_\(r);\n"
         }
 
-        // 6. Hoist nursery bump pointer into CPU registers
+        // 6. Hoist nursery bump pointer and direct-window allocation flags into CPU registers
         out += "        uint32_t _nPtr = vm->nurseryPtr;\n"
         out += "        const uint32_t _nEnd = vm->nurseryEnd;\n"
-        out += "        (void)_nEnd;\n"
+        out += "        const uint8_t _aFlags = vm->allocFlags;\n"
+        out += "        (void)_nEnd; (void)_aFlags;\n"
 
         // Snapshot variables for clean rollback on bailout
         out += "        uint32_t _snap_nPtr = _nPtr;\n"
@@ -1265,7 +1266,7 @@ enum AllocLoopOpt {
                                         uint32_t _next = _off + 24u;
                                         if (__builtin_expect(_next > _nEnd, 0)) \(bail);
                                         _nPtr = _next;
-                                        ChStringInlineCell _sh = { { CH_CELL_STRING_INLINE, _fl, 0, _tl }, 0, 0 };
+                                        ChStringInlineCell _sh = { { CH_CELL_STRING_INLINE, (uint8_t)(_fl | _aFlags), 0, _tl }, 0, 0 };
                                         uint8_t *_dst = _cage + _off;
                                         memcpy(_dst, &_sh, sizeof(_sh));
                                         uint64_t _wl, _wr;
@@ -1280,7 +1281,7 @@ enum AllocLoopOpt {
                                         uint32_t _next = _off + _sz;
                                         if (__builtin_expect(_next > _nEnd, 0)) \(bail);
                                         _nPtr = _next;
-                                        ChStringInlineCell _sh = { { CH_CELL_STRING_INLINE, _fl, 0, _tl }, 0, 0 };
+                                        ChStringInlineCell _sh = { { CH_CELL_STRING_INLINE, (uint8_t)(_fl | _aFlags), 0, _tl }, 0, 0 };
                                         uint8_t *_dst = _cage + _off;
                                         memcpy(_dst, &_sh, sizeof(_sh));
                                         uint8_t *_bd = _dst + sizeof(ChStringInlineCell);
@@ -1429,7 +1430,7 @@ enum AllocLoopOpt {
                 out += "                if (__builtin_expect(_next > _nEnd, 0)) \(bail);\n"
                 out += "                _nPtr = _next;\n"
                 out += "                uint8_t *_dst = _cage + _off;\n"
-                out += "                ChObjectCell _cell = { { CH_CELL_OBJECT, 0, \(cap)u, 0 }, 0, _objProto };\n"
+                out += "                ChObjectCell _cell = { { CH_CELL_OBJECT, _aFlags, \(cap)u, 0 }, 0, _objProto };\n"
                 out += "                memcpy(_dst, &_cell, sizeof(_cell));\n"
                 out += "                uint64_t _u2 = ((uint64_t)CH_SV_UNDEFINED << 32) | (uint64_t)CH_SV_UNDEFINED;\n"
                 var sOff = 0
@@ -1587,7 +1588,7 @@ enum AllocLoopOpt {
                 out += "                _nPtr = _ncNext;\n"
                 out += "                const uint32_t _ncSv = ((uint32_t)(int32_t)_cellVal_\(cr) << 3) | CH_STAG_SMI;\n"
                 out += "                memcpy(_cage + _cellOff_\(cr) + offsetof(ChUpvalCell, slot), &_ncSv, 4);\n"
-                out += "                const ChUpvalCell _nc = { { CH_CELL_UPVAL_CELL, 0, 0, 0 }, _ncSv, 0 };\n"
+                out += "                const ChUpvalCell _nc = { { CH_CELL_UPVAL_CELL, _aFlags, 0, 0 }, _ncSv, 0 };\n"
                 out += "                memcpy(_cage + _ncOff, &_nc, sizeof(_nc));\n"
                 out += "                _cellOff_\(cr) = _ncOff;\n"
                 out += "                _cellSv_\(cr) = CH_STAG_CELL | _ncOff;\n"
@@ -1977,7 +1978,7 @@ enum AllocLoopOpt {
             out += "                if (__builtin_expect(_next > _nEnd, 0)) \(bail);\n"
             out += "                _nPtr = _next;\n"
             out += "                uint8_t *_dst = _cage + _off;\n"
-            out += "                ChObjectCell _cell = { { CH_CELL_OBJECT, 0, \(cap)u, _fsh_\(spc) }, 0, _objProto };\n"
+            out += "                ChObjectCell _cell = { { CH_CELL_OBJECT, _aFlags, \(cap)u, _fsh_\(spc) }, 0, _objProto };\n"
             out += "                memcpy(_dst, &_cell, sizeof(_cell));\n"
             out += "                memcpy(_dst + sizeof(ChObjectCell), _svs, \(fields.count * 4)u);\n"
             for s in fields.count..<cap {
@@ -2007,9 +2008,9 @@ enum AllocLoopOpt {
             out += "                uint32_t _arrOff = _nPtr, _stOff = _arrOff + _arrSz, _next = _stOff + _stSz;\n"
             out += "                if (__builtin_expect(_next > _nEnd, 0)) \(bail);\n"
             out += "                _nPtr = _next;\n"
-            out += "                ChArrayCell _ac = { { CH_CELL_ARRAY, 0, CH_ELEM_PACKED_SV, \(elems.count)u }, _stOff, _arrProto };\n"
+            out += "                ChArrayCell _ac = { { CH_CELL_ARRAY, _aFlags, CH_ELEM_PACKED_SV, \(elems.count)u }, _stOff, _arrProto };\n"
             out += "                memcpy(_cage + _arrOff, &_ac, sizeof(_ac));\n"
-            out += "                ChSmallValueArrayCell _sa = { { CH_CELL_SV_ARRAY, 0, 0, \(actualCap)u }, \(elems.count)u, 0 };\n"
+            out += "                ChSmallValueArrayCell _sa = { { CH_CELL_SV_ARRAY, _aFlags, 0, \(actualCap)u }, \(elems.count)u, 0 };\n"
             out += "                memcpy(_cage + _stOff, &_sa, sizeof(_sa));\n"
             out += "                memcpy(_cage + _stOff + sizeof(ChSmallValueArrayCell), _svs, \(elems.count * 4)u);\n"
             for s in elems.count..<actualCap {
@@ -2038,9 +2039,9 @@ enum AllocLoopOpt {
             out += "                uint32_t _arrOff = _nPtr, _stOff = _arrOff + _arrSz, _next = _stOff + _stSz;\n"
             out += "                if (__builtin_expect(_next > _nEnd, 0)) \(bail);\n"
             out += "                _nPtr = _next;\n"
-            out += "                ChArrayCell _ac = { { CH_CELL_ARRAY, 0, CH_ELEM_PACKED_DOUBLE, \(elems.count)u }, _stOff, _arrProto };\n"
+            out += "                ChArrayCell _ac = { { CH_CELL_ARRAY, _aFlags, CH_ELEM_PACKED_DOUBLE, \(elems.count)u }, _stOff, _arrProto };\n"
             out += "                memcpy(_cage + _arrOff, &_ac, sizeof(_ac));\n"
-            out += "                ChDoubleArrayCell _da = { { CH_CELL_DOUBLE_ARRAY, 0, 0, \(actualCap)u }, \(elems.count)u, 0 };\n"
+            out += "                ChDoubleArrayCell _da = { { CH_CELL_DOUBLE_ARRAY, _aFlags, 0, \(actualCap)u }, \(elems.count)u, 0 };\n"
             out += "                memcpy(_cage + _stOff, &_da, sizeof(_da));\n"
             out += "                memcpy(_cage + _stOff + sizeof(ChDoubleArrayCell), _ds, \(elems.count * 8)u);\n"
             out += "                r\(arrReg) = CH_PTAG_OBJECT | (uint64_t)_arrOff;\n"
@@ -2069,7 +2070,7 @@ enum AllocLoopOpt {
             for (ui, u) in upvals.enumerated() where u.srcReg == dstReg {
                 out += "                _usvs[\(ui)] = _off | CH_STAG_CLOSURE;\n"
             }
-            out += "                ChClosureCell _cl = { { CH_CELL_CLOSURE, \(clFlags)u, \(upvals.count)u, _clGfn_\(spc) }, 0, 0 };\n"
+            out += "                ChClosureCell _cl = { { CH_CELL_CLOSURE, (uint8_t)(\(clFlags)u | _aFlags), \(upvals.count)u, _clGfn_\(spc) }, 0, 0 };\n"
             out += "                memcpy(_cage + _off, &_cl, sizeof(_cl));\n"
             if !upvals.isEmpty {
                 out += "                memcpy(_cage + _off + sizeof(ChClosureCell), _usvs, \(upvals.count * 4)u);\n"

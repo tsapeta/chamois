@@ -1721,7 +1721,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       uint32_t ptr = vmState_->nurseryPtr;
       if (static_cast<uint64_t>(ptr) + sz <= vmState_->nurseryEnd) {
         vmState_->nurseryPtr = ptr + sz;
-        ChObjectCell cell = {{CH_CELL_OBJECT, 0, 4, 0}, 0, protoOff};
+        ChObjectCell cell = {{CH_CELL_OBJECT, vmState_->allocFlags, 4, 0}, 0, protoOff};
         uint8_t* dst = vmState_->cageBase + ptr;
         std::memcpy(dst, &cell, sizeof(cell));
         uint32_t emptySlots[4] = {
@@ -2398,8 +2398,9 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
               uint32_t arrOff = curPtr + stSz;
               curPtr += stSz + arrSz;
 
+              uint8_t aFlags = vmState_->allocFlags;
               ChSmallValueArrayCell sa = {
-                  {CH_CELL_SV_ARRAY, 0, 0, cap},
+                  {CH_CELL_SV_ARRAY, aFlags, 0, cap},
                   static_cast<uint32_t>(count),
                   0};
               std::memcpy(cage + stOff, &sa, sizeof(sa));
@@ -2423,7 +2424,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
                 curPtr += strSz;
                 ChStringInlineCell sc;
                 sc.header.kind = CH_CELL_STRING_INLINE;
-                sc.header.flags = ae.isAscii ? CH_FLAG_ASCII : 0;
+                sc.header.flags = static_cast<uint8_t>((ae.isAscii ? CH_FLAG_ASCII : 0) | aFlags);
                 sc.header.aux = 0;
                 sc.header.extra = static_cast<uint32_t>(len);
                 sc.hash = 0;
@@ -2444,7 +2445,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
               if (ok) {
                 ChArrayCell ac = {
                     {CH_CELL_ARRAY,
-                     0,
+                     aFlags,
                      CH_ELEM_PACKED_SV,
                      static_cast<uint32_t>(count)},
                     stOff,
@@ -2501,14 +2502,15 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
         uint32_t arrOff = ptr;
         uint32_t stOff = ptr + arrSz;
         uint8_t* cage = vmState_->cageBase;
+        uint8_t aFlags = vmState_->allocFlags;
 
         ChArrayCell ac = {
-            {CH_CELL_ARRAY, 0, CH_ELEM_PACKED_SV, static_cast<uint32_t>(length)},
+            {CH_CELL_ARRAY, aFlags, CH_ELEM_PACKED_SV, static_cast<uint32_t>(length)},
             stOff,
             vmState_->arrayProto};
         std::memcpy(cage + arrOff, &ac, sizeof(ac));
         ChSmallValueArrayCell sa = {
-            {CH_CELL_SV_ARRAY, 0, 0, cap}, static_cast<uint32_t>(length), 0};
+            {CH_CELL_SV_ARRAY, aFlags, 0, cap}, static_cast<uint32_t>(length), 0};
         std::memcpy(cage + stOff, &sa, sizeof(sa));
         if (length > 0) {
           uint64_t undef2 =
@@ -2813,7 +2815,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
                 if (static_cast<uint64_t>(ptr) + daSz <= vmState_->nurseryEnd) {
                   vmState_->nurseryPtr = ptr + daSz;
                   ChDoubleArrayCell newDa = {
-                      {CH_CELL_DOUBLE_ARRAY, 0, 0, newCap}, newLen, 0};
+                      {CH_CELL_DOUBLE_ARRAY, vmState_->allocFlags, 0, newCap}, newLen, 0};
                   std::memcpy(cage + ptr, &newDa, sizeof(newDa));
                   uint8_t* dst = cage + ptr + sizeof(ChDoubleArrayCell);
                   for (size_t i = 0; i < count; ++i) {
@@ -2881,7 +2883,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
                     dstStOff = vmState_->nurseryPtr;
                     vmState_->nurseryPtr = dstStOff + newSz;
                     ChDoubleArrayCell newDa = {
-                        {CH_CELL_DOUBLE_ARRAY, 0, 0, newCap}, newLen, 0};
+                        {CH_CELL_DOUBLE_ARRAY, vmState_->allocFlags, 0, newCap}, newLen, 0};
                     std::memcpy(cage + dstStOff, &newDa, sizeof(newDa));
                     if (curLen > 0) {
                       std::memcpy(
@@ -2963,9 +2965,9 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
                     vmState_->nurseryEnd) {
                   dstStOff = vmState_->nurseryPtr;
                   vmState_->nurseryPtr = dstStOff + newStSz;
-                  dstStFlags = 0;
+                  dstStFlags = vmState_->allocFlags;
                   ChSmallValueArrayCell newSa = {
-                      {CH_CELL_SV_ARRAY, 0, 0, newCap}, curLen, 0};
+                      {CH_CELL_SV_ARRAY, dstStFlags, 0, newCap}, curLen, 0};
                   std::memcpy(cage + dstStOff, &newSa, sizeof(newSa));
                   if (curLen > 0) {
                     std::memcpy(
@@ -3156,7 +3158,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
         }
         ChArrayBufferCell ab;
         ab.header.kind = CH_CELL_ARRAY_BUFFER;
-        ab.header.flags = 0;
+        ab.header.flags = vmState_->allocFlags;
         ab.header.aux = static_cast<uint16_t>(CH_AB_AUX_INLINE);
         ab.header.extra = static_cast<uint32_t>(length);
         ab.externalId = 0;
@@ -3165,7 +3167,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
         std::memcpy(cage + abOff, &ab, sizeof(ab));
         ChTypedArrayCell ta;
         ta.header.kind = CH_CELL_TYPED_ARRAY;
-        ta.header.flags = 0;
+        ta.header.flags = vmState_->allocFlags;
         ta.header.aux = static_cast<uint16_t>(CH_TA_UINT8);
         ta.header.extra = static_cast<uint32_t>(length);
         ta.buffer = abOff;
@@ -3282,7 +3284,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
           vmState_->nurseryPtr = objOff + kDateCellSz;
           uint8_t* dst = vmState_->cageBase + objOff;
           ChObjectCell cell = {
-              {CH_CELL_OBJECT, 0, static_cast<uint16_t>(kDateInlineCap),
+              {CH_CELL_OBJECT, vmState_->allocFlags, static_cast<uint16_t>(kDateInlineCap),
                vmState_->dateShapeId},
               0,
               vmState_->dateProto};
@@ -3424,7 +3426,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       uint32_t next = off + 16u;
       if (next <= vmState_->nurseryEnd) {
         vmState_->nurseryPtr = next;
-        ChCellHeader hdr = {CH_CELL_BOXED_DOUBLE, 0, 0, 0};
+        ChCellHeader hdr = {CH_CELL_BOXED_DOUBLE, vmState_->allocFlags, 0, 0};
         std::memcpy(vmState_->cageBase + off, &hdr, sizeof(hdr));
         uint64_t bits = ch_f64_to_u64(d);
         std::memcpy(vmState_->cageBase + off + 8u, &bits, sizeof(bits));
@@ -3575,7 +3577,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     vmState_->nurseryPtr = ptr + totalBytes;
     ChBigIntCell cell;
     cell.header.kind = CH_CELL_BIGINT;
-    cell.header.flags = 0;
+    cell.header.flags = vmState_->allocFlags;
     cell.header.aux = (neg && limbs > 0) ? 1u : 0u;
     cell.header.extra = limbs;
     std::memcpy(vmState_->cageBase + ptr, &cell, sizeof(cell));
@@ -3601,7 +3603,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     vmState_->nurseryPtr = ptr + static_cast<uint32_t>(totalBytes);
     ChStringInlineCell cell;
     cell.header.kind = CH_CELL_STRING_INLINE;
-    cell.header.flags = isAscii ? CH_FLAG_ASCII : 0;
+    cell.header.flags = static_cast<uint8_t>((isAscii ? CH_FLAG_ASCII : 0) | vmState_->allocFlags);
     cell.header.aux = 0;
     cell.header.extra = static_cast<uint32_t>(len);
     cell.hash = 0;

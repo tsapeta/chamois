@@ -4851,6 +4851,7 @@ static CH_NOINLINE int32_t chamois_drain_c_microtasks_tail(ChVmState *vm, int32_
 }
 
 static CH_NOINLINE int32_t chamois_dispatch_run_tail(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet) {
+    CH_MARK_DIRECT_UNSTAMPED(vm);
     ChCallFrame *prevEntry = vm->entryFp;
     uint64_t *prevOutRet = vm->dispatchOutRet;
     vm->entryFp = entryFp;

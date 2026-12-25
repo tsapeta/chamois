@@ -508,7 +508,7 @@ public extension JSVM {
                     let obj = raw.assumingMemoryBound(to: ChObjectCell.self)
                     obj.pointee.header = ChCellHeader(
                         kind: UInt8(CH_CELL_OBJECT),
-                        flags: 0,
+                        flags: heap.directWindowActive ? UInt8(CH_FLAG_OLD_GEN) : 0,
                         aux: shape.inlineCap,
                         extra: shape.shapeId
                     )

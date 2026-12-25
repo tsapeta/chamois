@@ -422,7 +422,9 @@ extension JSVM {
             }
             return try vm.call(thisVal, thisVal: targetThis, args: [])
         }, name: "apply", length: 2), attrs: .builtinMethod)
-        setNativeFastKind(getProperty(fnProtoVal, atomId: internAtom("apply")), CH_NATIVE_FAST_FN_APPLY)
+        let fnApplyVal = getProperty(fnProtoVal, atomId: internAtom("apply"))
+        defaultFnApplyFn = fnApplyVal
+        setNativeFastKind(fnApplyVal, CH_NATIVE_FAST_FN_APPLY)
         try defineBuiltin(fnProtoVal, name: "bind", value: try registerNativeFunction({ vm, thisVal, args in
             guard vm.isCallable(thisVal) else {
                 throw VMError.jsException("TypeError: Bind must be called on a function")

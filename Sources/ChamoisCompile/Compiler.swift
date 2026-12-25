@@ -5794,6 +5794,41 @@ public final class JSCompiler {
             }
         }
         if emittedStart == 0 {
+            let canDeferAlloc: Bool = {
+                guard entries.count >= 2 && entries.count <= 6,
+                      Int(fb.nextReg) + entries.count < 235 else { return false }
+                var seenKeys = Set<RawUTF8Key>()
+                seenKeys.reserveCapacity(entries.count)
+                for (k, v) in entries {
+                    guard Self.isSafeLiteralPropKey(k) else { return false }
+                    if case .functionExpr(_, _, _, _, _, _, _, true, _, _, _, _, _) = v { return false }
+                    if !seenKeys.insert(RawUTF8Key(k)).inserted { return false }
+                }
+                return true
+            }()
+            if canDeferAlloc {
+                // Evaluate property value expressions before allocating the object so the object
+                // stays in the nursery across child calls and back-to-back NEW_OBJECT + SET_PROP
+                // instructions fuse cleanly in AOT (`detectFusedLiterals`).
+                var valRegs: [UInt8] = []
+                valRegs.reserveCapacity(entries.count)
+                for (_, v) in entries {
+                    let vr = try fb.allocReg()
+                    try emitExpr(v, into: vr, fb: fb)
+                    fb.nextReg = vr &+ 1
+                    valRegs.append(vr)
+                }
+                let cap: UInt8 = (entries.count == 1 || entries.count == 2) ? 2 : UInt8(min(max(entries.count, 4), 64))
+                fb.emit(Insn.abc(CH_OP_NEW_OBJECT, a: dst, b: cap))
+                for (i, (k, _)) in entries.enumerated() {
+                    let atom = internAtom(k)
+                    let ic = fb.allocIC()
+                    fb.emit(Insn.abc(CH_OP_SET_PROP, a: dst, b: valRegs[i], c: 1))
+                    fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
+                }
+                fb.nextReg = savedReg
+                return
+            }
             let cap: UInt8 = (entries.count == 1 || entries.count == 2) ? 2 : UInt8(min(max(entries.count, 4), 64))
             fb.emit(Insn.abc(CH_OP_NEW_OBJECT, a: dst, b: cap))
         }

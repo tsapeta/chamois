@@ -1123,4 +1123,282 @@ struct RuntimeOptimizationTests {
         #expect(expected.contains("|xxZxxZxx|"))
         #expect(expected.hasSuffix("|200|11679800|7000"))
     }
+
+    @Test("Canonical NaN boxed double unpack, String(x) fast path, and megamorphic primary PROTO_INLINE mirroring")
+    func testCanonicalNanStringFastPathAndPrimaryProtoMirror() throws {
+        let js = """
+        function Base() {}
+        Base.prototype.tag = "base-default";
+        Base.prototype.calc = function(x) { return x + 1; };
+
+        function SubA() {}
+        SubA.prototype = Object.create(Base.prototype);
+        SubA.prototype.shared = 10;
+
+        function SubB() {}
+        SubB.prototype = Object.create(Base.prototype);
+        SubB.prototype.shared = 20;
+
+        function readTag(o) { return o.tag; }
+        function readShared(o) { return o.shared; }
+        function callCalc(o, x) { return o.calc(x); }
+
+        function runAll() {
+            // 1. Canonical NaN, -0.0, Infinity, -Infinity stored into object slots, double arrays, and JSON,
+            //    plus primitive property reads (number, string, boolean, symbol) through cold PIC fallback.
+            const boxObj = { a: NaN, b: -0.0, c: Infinity, d: -Infinity, e: 1.5 };
+            const dArr = [1.5, NaN, -0.0, Infinity, -Infinity, 0 / 0];
+            boxObj.a = 0 / 0;
+            const primPropOk = (1.23456789).missingProp === undefined
+                && typeof (1.23456789).toFixed === "function"
+                && ("hello").missingProp === undefined
+                && (true).missingProp === undefined
+                && (Symbol("s")).missingProp === undefined;
+            const nanOk = primPropOk && Number.isNaN(boxObj.a) && Number.isNaN(dArr[1]) && Number.isNaN(dArr[5]);
+            const negZeroOk = Object.is(boxObj.b, -0) && Object.is(dArr[2], -0);
+            const infOk = boxObj.c === Infinity && boxObj.d === -Infinity && dArr[3] === Infinity && dArr[4] === -Infinity;
+
+            // 2. String(x) AOT fast path across int32 boundaries, floats, NaN, -0, Infinity, strings, and Symbol.
+            const strCases = [
+                String(0), String(-0), String(42), String(-2147483648), String(2147483647),
+                String(2147483648), String(-2147483649), String(0.25), String(1e21),
+                String(NaN), String(Infinity), String(-Infinity), String("already"),
+                String(Symbol("sym-tag")),
+            ].join(",");
+
+            // 3. Megamorphic 5-shape PROTO_INLINE mirroring on Base.prototype.
+            const five = [
+                Object.assign(new Base(), { p1: 1 }),
+                Object.assign(new Base(), { p2: 2 }),
+                Object.assign(new Base(), { p3: 3 }),
+                Object.assign(new Base(), { p4: 4 }),
+                Object.assign(new Base(), { p5: 5 }),
+            ];
+            let protoHits = 0;
+            let calcSum = 0;
+            for (let r = 0; r < 60; r++) {
+                for (let i = 0; i < five.length; i++) {
+                    if (readTag(five[i]) === "base-default") protoHits++;
+                    calcSum += callCalc(five[i], i);
+                }
+            }
+            // Mutate Base.prototype.tag and verify picEpoch invalidates primary megaGetCache mirror.
+            Base.prototype.tag = "mutated";
+            const afterMut = readTag(five[0]) + ":" + readTag(five[4]);
+            Base.prototype.tag = "base-default";
+
+            // 4. Two subclasses sharing the same object shape (empty own shape) with distinct prototypes.
+            const sa = new SubA();
+            const sb = new SubB();
+            let subSum = 0;
+            for (let r = 0; r < 40; r++) {
+                subSum += readShared(sa) + readShared(sb);
+            }
+            // Push 5 distinct shapes through readShared to force megamorphic mode with shared shapes on different protos.
+            const subMix = [
+                sa, sb,
+                Object.assign(new SubA(), { k1: 1 }),
+                Object.assign(new SubA(), { k2: 2 }),
+                Object.assign(new SubA(), { k3: 3 }),
+                Object.assign(new SubB(), { k1: 1 }),
+            ];
+            let mixSum = 0;
+            for (let r = 0; r < 30; r++) {
+                for (let i = 0; i < subMix.length; i++) mixSum += readShared(subMix[i]);
+            }
+
+            return [nanOk, negZeroOk, infOk, strCases, protoHits, calcSum, afterMut, subSum, mixSum].join("|");
+        }
+        runAll();
+        """
+        let res = try runAcrossModes(js, moduleName: "canon_nan_str_proto_mirror")
+        #expect(res.hasPrefix("true|true|true|0,0,42,-2147483648,2147483647,2147483648,-2147483649,0.25,1e+21,NaN,Infinity,-Infinity,already,Symbol(sym-tag)|300|900|mutated:mutated|1200|2400"))
+    }
+
+    @Test("Deferred object literals, call-free FastLeaf bailouts, lazyLeaf method calls, and intra-block knownObj invalidation")
+    func testDeferredLiteralsCallFreeFastLeafAndLazyLeaf() throws {
+        let js = """
+        const log = [];
+        function rec(tag, v) { log.push(tag); return v; }
+
+        // 1. Deferred 2..6 key plain object literal evaluation order, duplicate keys, __proto__, and self-ref.
+        function testLiterals() {
+            log.length = 0;
+            const o1 = { a: rec("a", 1), b: rec("b", 2), c: rec("c", 3), d: rec("d", 4) };
+            const dup = { x: rec("x1", 10), y: rec("y", 20), x: rec("x2", 30) };
+            const protoObj = { inherited: 77 };
+            const withProto = { __proto__: protoObj, k: 5 };
+            let selfVar = 100;
+            selfVar = { a: selfVar, b: selfVar + 1 };
+            return [
+                log.join(","),
+                o1.a + o1.b + o1.c + o1.d,
+                dup.x + ":" + dup.y,
+                withProto.inherited + ":" + withProto.k,
+                selfVar.a + ":" + selfVar.b,
+            ].join("/");
+        }
+
+        // 2. Call-free FastLeaf (string concat, fused literal, closure static prop, 1-hop proto, OWN_OVERFLOW, atomic set_prop bailout)
+        //    plus expanded lazyLeaf (_reg_*) containing FastLeaf-inlined CALL_METHOD sites and cold exception unwind.
+        function Holder(x) {
+            this.x = x;
+            this.p1 = 1; this.p2 = 2; this.p3 = 3; this.p4 = 4;
+            this.p5 = 5; this.p6 = 6; this.p7 = 7; this.p8 = 8;
+            this.ovf = x * 10;
+        }
+        Holder.BIAS = 7;
+        Holder.prototype.bump = function(d) {
+            this.x = this.x + d + Holder.BIAS;
+            return this.x;
+        };
+        Holder.prototype.makePair = function(tag) {
+            const label = "H:" + tag + ":" + this.x;
+            return { label: label, ovf: this.ovf, total: this.x + this.ovf };
+        };
+        function SubHolder(x) { Holder.call(this, x); }
+        SubHolder.prototype = Object.create(Holder.prototype);
+        SubHolder.prototype.wrapBump = function(d) {
+            // Small function whose only calls are FastLeaf-inlined CALL_METHODs -> expanded lazyLeaf (_reg_*).
+            const v = this.bump(d);
+            return v + this.ovf;
+        };
+
+        // 3. Intra-block knownObj invalidation across getters, arguments, and mutations.
+        function readTwice(o) {
+            const a = o.first;
+            const b = o.second;
+            return a + b;
+        }
+        function readArgsLike() {
+            const a = arguments[0];
+            const b = arguments.length;
+            return a + b;
+        }
+
+        function runAll() {
+            const litRes = testLiterals();
+            const h = new SubHolder(3);
+            let sum = 0;
+            let lastPair = null;
+            for (let i = 0; i < 60; i++) {
+                sum += h.wrapBump(1.5);
+                lastPair = h.makePair("ok");
+            }
+            // Cold bailout from expanded lazyLeaf: getter on `bump` throws -> must materialize frame & unwind cleanly.
+            const trapHolder = {
+                ovf: 5,
+                get bump() { throw new RangeError("lazy-leaf-bail"); },
+            };
+            let caught = "";
+            try {
+                SubHolder.prototype.wrapBump.call(trapHolder, 1);
+            } catch (e) {
+                caught = e.name + ":" + e.message;
+            }
+            // Frozen target bails atomically out of ch_aot_leaf_set_prop without mutating.
+            const frozenH = Object.freeze(new Holder(9));
+            frozenH.bump(5);
+
+            // knownObj getter mutation mid-read: `first` getter mutates `second`!
+            const mutObj = {
+                _s: 10,
+                get first() { this._s = 99; return 1; },
+                get second() { return this._s; },
+            };
+            const plainA = { first: 2, second: 3 };
+            let kSum = 0;
+            for (let i = 0; i < 40; i++) {
+                kSum += readTwice(plainA);
+            }
+            const mutRes = readTwice(mutObj);
+            const argRes = readArgsLike(40, 2);
+
+            return [
+                litRes,
+                sum,
+                lastPair.label + ":" + lastPair.total,
+                caught,
+                frozenH.x,
+                kSum,
+                mutRes,
+                argRes,
+            ].join("|");
+        }
+        runAll();
+        """
+        let res = try runAcrossModes(js, moduleName: "deferred_lit_leaf_lazy")
+        #expect(res.contains("a,b,c,d,x1,y,x2/10/30:20/77:5/100:101|"))
+        #expect(res.contains("|H:ok:513:543|RangeError:lazy-leaf-bail|9|200|100|42"))
+    }
+
+    @Test("Direct old-space windows stamp CH_FLAG_OLD_GEN via allocFlags with zero stamp sweeps in AOT and stay sound across mixed paths")
+    func testDirectWindowZeroSweepAllocFlags() throws {
+        let js = """
+        function TreeNode(k, l, r) {
+            this.key = k;
+            this.left = l;
+            this.right = r;
+        }
+        function buildAotGraph(count) {
+            const roots = [];
+            for (let i = 0; i < count; i++) {
+                const leaf = {
+                    arr: [0, 1, 2, 3, 4],
+                    str: "node-" + String(i) + "-val",
+                    dbl: i + 0.25,
+                };
+                const n = new TreeNode(i + 0.5, leaf, i > 0 ? roots[i - 1] : null);
+                roots.push(n);
+            }
+            // Churn first half so incremental mark-sweep runs and opens free-list direct windows too.
+            for (let i = 0; i < (count >> 1); i++) {
+                roots[i] = new TreeNode(i + 100000.5, { arr: [i, i + 1], str: "r-" + String(i), dbl: i + 0.75 }, null);
+            }
+            // Verify JSON.parse allocations inside/after direct windows also stamp cleanly.
+            const parsed = JSON.parse('{"k":42,"nums":[1.5,2.5,3.5],"nested":{"ok":true}}');
+            // Verify append buffer right after direct window stays nursery-lifetime and promotes cleanly.
+            let big = "head:";
+            for (let i = 0; i < 400; i++) big += "0123456789";
+
+            let acc = 0;
+            for (let i = 0; i < roots.length; i += 503) {
+                acc += roots[i].key + roots[i].left.dbl + roots[i].left.arr[0];
+            }
+            return acc.toFixed(2) + "|" + parsed.k + "|" + parsed.nums[1] + "|" + big.length + "|" + roots.length;
+        }
+        buildAotGraph(55000);
+        """
+
+        // 1. Interpreter baseline on growable heap.
+        let interpVm = JSVM(nurseryBytes: 2 * 1024 * 1024, oldSemiSpaceBytes: 6 * 1024 * 1024, maxOldSemiSpaceBytes: 128 * 1024 * 1024)
+        let baseline = interpVm.readString(try interpVm.evaluate(js)) ?? ""
+        #expect(interpVm.heap.directWindowCount > 0)
+        // Force final closure of any open direct window via checkpoint and verify zero unstamped cells remain.
+        _ = try interpVm.checkpoint()
+        #expect(interpVm.heap.countUnstampedOldGenCells() == 0)
+
+        // 2. Pure AOT on growable heap: must open direct windows with ZERO ch_gc_stamp_old_gen sweeps!
+        let aotVm = JSVM(nurseryBytes: 2 * 1024 * 1024, oldSemiSpaceBytes: 6 * 1024 * 1024, maxOldSemiSpaceBytes: 128 * 1024 * 1024)
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(js, moduleName: "direct_zero_sweep_ubsan", ubsan: true)
+        withExtendedLifetime(aotLib) {
+            let got = aotVm.readString(aotVal) ?? ""
+            #expect(got == baseline)
+            #expect(aotVm.heap.directWindowCount > 0, "expected AOT run to open direct windows")
+            #expect(aotVm.heap.directStampSweeps == 0, "expected zero ch_gc_stamp_old_gen sweeps on pure AOT/C direct windows")
+        }
+        let cp = try aotVm.checkpoint()
+        #expect(aotVm.heap.directStampSweeps == 0)
+        #expect(aotVm.heap.countUnstampedOldGenCells() == 0)
+        let fork = try cp.fork()
+        #expect(fork.heap.countUnstampedOldGenCells() == 0)
+
+        // 3. Opt-in JIT on growable heap must stamp all direct-window cells safely before any GC/checkpoint.
+        let jitVm = JSVM(nurseryBytes: 2 * 1024 * 1024, oldSemiSpaceBytes: 6 * 1024 * 1024, maxOldSemiSpaceBytes: 128 * 1024 * 1024)
+        jitVm.jitEnabled = true
+        let jitGot = jitVm.readString(try jitVm.evaluate(js)) ?? ""
+        #expect(jitGot == baseline)
+        _ = try jitVm.checkpoint()
+        #expect(jitVm.heap.countUnstampedOldGenCells() == 0)
+    }
 }

@@ -14231,6 +14231,7 @@ void chamois_jit_reset(ChVmState *vm) {
 
 void chamois_jit_record_event(ChVmState *vm, uint32_t fnId, uint32_t eventKind) {
     if (!vm || !vm->jitEnabled || !vm->jitState || fnId >= vm->numFuncs) return;
+    CH_MARK_DIRECT_UNSTAMPED(vm);
     /* JIT code does not report debugger events, so no function is compiled while a debugger is
      * on. A function that was compiled before stays compiled. */
     if ((vm->debugFlags & CH_DEBUG_FLAG_DEBUGGER) != 0u) return;

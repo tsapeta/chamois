@@ -163,7 +163,7 @@ static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_construct_generic_impl(
                                                             objOff + objSize >= objOff)), 1)) {
                             if (!isDerived) {
                                 vm->nurseryPtr = objOff + objSize;
-                                ChObjectCell oc = { { CH_CELL_OBJECT, 0, (uint16_t)cap, 0 }, 0, cl.env };
+                                ChObjectCell oc = { { CH_CELL_OBJECT, vm->allocFlags, (uint16_t)cap, 0 }, 0, cl.env };
                                 memcpy(cage + objOff, &oc, sizeof(oc));
                                 ch_fill_undefined_slots(cage + objOff + sizeof(ChObjectCell), cap);
                             }
@@ -245,9 +245,10 @@ static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_construct_generic_impl(
                     if (arrOff + totalSize <= vm->nurseryEnd && arrOff + totalSize >= arrOff) {
                         uint32_t storOff = arrOff + arrSize;
                         vm->nurseryPtr = arrOff + totalSize;
-                        ChArrayCell ac = { { CH_CELL_ARRAY, 0, CH_ELEM_PACKED_SV, initLen }, storOff, vm->arrayProto };
+                        uint8_t aFlags = vm->allocFlags;
+                        ChArrayCell ac = { { CH_CELL_ARRAY, aFlags, CH_ELEM_PACKED_SV, initLen }, storOff, vm->arrayProto };
                         memcpy(cage + arrOff, &ac, sizeof(ac));
-                        ChSmallValueArrayCell sc = { { CH_CELL_SV_ARRAY, 0, 0, cap }, initLen, 0 };
+                        ChSmallValueArrayCell sc = { { CH_CELL_SV_ARRAY, aFlags, 0, cap }, initLen, 0 };
                         memcpy(cage + storOff, &sc, sizeof(sc));
                         const uint32_t empty = CH_SV_EMPTY;
                         uint8_t *slotBase = cage + storOff + sizeof(ChSmallValueArrayCell);
@@ -470,6 +471,8 @@ static const ChAotHelpers g_chamois_aot_helpers = {
     .strReplace          = ch_aot_str_replace_fast,
     .initRegFrame        = ch_aot_init_reg_frame_impl,
     .formatNumber        = ch_aot_format_number_impl,
+    .getPropMegaCold     = ch_aot_get_prop_mega_cold,
+    .getMethodMegaCold   = ch_aot_get_method_mega_cold,
 };
 
 const ChAotHelpers *chamois_aot_helpers_table(void) {
