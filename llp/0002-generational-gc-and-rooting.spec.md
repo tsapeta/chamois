@@ -4,7 +4,7 @@
 **Status:** Active
 **Systems:** CChamoisABI, ChamoisCore, ChamoisVM, ChamoisSeam
 **Author:** Tomasz Sapeta
-**Date:** 2026-12-17
+**Date:** 2026-12-25
 **Related:** LLP 0000, LLP 0001, LLP 0003, LLP 0005, LLP 0006
 
 ## Moving GC Model
@@ -68,6 +68,7 @@ The cage reserves address space for the largest old generation at creation and n
 
 - In `Dispatch.c`, `JSON.c`, `AotHelpers.c`, and generated AOT C11 code, push in-flight heap values onto `vm->cTempRoots` / `vm->cTempRootCount` (traced by `JSVM.visitRoots`) before any safepoint that may allocate or collect, and re-derive raw cage pointers (`vm->cageBase + off`) afterward.
 - Initialize newly allocated cell headers and slot arrays (`CH_SV_EMPTY`, `len = 0`, `pad = 0`, valid `header.kind` and `header.extra`) before performing any subsequent allocation that could trigger GC while scanning the heap.
+- **Per-frame live-register bitmasks (`CH_FRAME_LIVE_MASK_FLAG`):** Small AOT functions (`nregs <= 31`, `liveMaskSafe`) may omit caller `ch_fill_undefined_regs` on unused local slots by stamping `fp->pad = CH_FRAME_LIVE_MASK_FLAG | mask` before every safepoint (`CH_SET_LIVE_MASK`), directing `GC.c` (`ch_gc_evacuate_frames`, `ch_gc_mark_frames`), `JSVM.visitRoots`, and `SourceLocations.swift` to scan only the bits set in `mask`. Every `ChCallFrame` push/init site across C, JIT, AOT, and Swift, as well as every `liveMaskSafe` AOT return (`CH_RET_OK`/`CH_RET_ST` and `_fn_` wrappers), must reset `pad = 0u` so subsequent interpreter, JIT, microtask, or JSI frames reusing that slot never inherit a stale mask.
 
 ## JIT Helper Arguments
 

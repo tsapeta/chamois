@@ -1942,6 +1942,7 @@ static void e_emit_direct_call(JitCtx *jc, JitBuf *b, uint32_t dst, uint32_t arg
     e_imm32(b, 9, argc);
     e_str16(b, 9, 12, (uint32_t)offsetof(ChCallFrame, argc));
     e_str8(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, tryDepth));
+    e_str32(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, pad));
     e_str64(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, savedIp)); /* no interpreter ip (JSVM.framePc) */
 
     /* vm->fp = nxt; vm->aotDepth++ */
@@ -9062,6 +9063,7 @@ static void jit_emit_baked_direct_call(
     e_imm32(b, 9, argc);
     e_str16(b, 9, 12, (uint32_t)offsetof(ChCallFrame, argc));
     e_str8(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, tryDepth));
+    e_str32(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, pad));
     e_str64(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, savedIp)); /* no interpreter ip (JSVM.framePc) */
 
     e_str64(b, 12, R_VM, (uint32_t)offsetof(ChVmState, fp));
@@ -10384,6 +10386,7 @@ static void jit_emit_apply_arguments_fast(
     e_str64(b, R_UNDEF, 12, (uint32_t)offsetof(ChCallFrame, newTarget));
     e_str16(b, 6, 12, (uint32_t)offsetof(ChCallFrame, argc));
     e_str8(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, tryDepth));
+    e_str32(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, pad));
     e_str64(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, savedIp)); /* no interpreter ip (JSVM.framePc) */
 
     e_str64(b, 12, R_VM, (uint32_t)offsetof(ChVmState, fp));
@@ -13774,6 +13777,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 e_imm32(cbC, 9, rc);
                 e_str16(cbC, 9, 12, (uint32_t)offsetof(ChCallFrame, argc));
                 e_str8(cbC, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, tryDepth));
+                e_str32(cbC, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, pad));
 
                 e_str64(cbC, 12, R_VM, (uint32_t)offsetof(ChVmState, fp));
                 e_add32_imm(cbC, 14, 14, 1);

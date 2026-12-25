@@ -1718,6 +1718,7 @@ enum AllocLoopOpt {
             out += "                ch_check_write_barrier(vm, _gbase_\(a), _gsv);\n"
             out += "            } else {\n"
             out += "                CH_ENSURE_FRAME();\n"
+            out += "                fp->pad = 0u;\n"
             for r in 0..<nregs { out += "                fregs[\(r)] = r\(r);\n" }
             out += "                vm->fp = fp;\n"
             out += "                int32_t _st = ch_slow_set_global(vm, \(a)u, _gv_\(a), &ics[\(g.repIC)]);\n"
@@ -1758,6 +1759,7 @@ enum AllocLoopOpt {
             out += "                ch_check_write_barrier(vm, _gbase_\(a), _gsv);\n"
             out += "            } else {\n"
             out += "                CH_ENSURE_FRAME();\n"
+            out += "                fp->pad = 0u;\n"
             for r in 0..<nregs { out += "                fregs[\(r)] = r\(r);\n" }
             out += "                vm->fp = fp;\n"
             out += "                int32_t _st = ch_slow_set_global(vm, \(a)u, _snap_gv_\(a), &ics[\(g.repIC)]);\n"

@@ -1603,7 +1603,12 @@ enum FastLeaf {
             csePropSlot[pKey] = csePropSlot.count
         }
         let hasSetElem = spec.insts.contains { $0.op == UInt32(CH_OP_SET_ELEM.rawValue) }
-        let inlineAttr = (liveInstCount <= 26 && !hasSetElem && spec.inlineConstructs.isEmpty) ? "static __attribute__((always_inline)) inline" : "static inline"
+        let inlineLimit = (!spec.allocates && !spec.hasNestedCalls && spec.inlineConstructs.isEmpty) ? 44 : 26
+        let forceAlwaysInline = !hasSetElem && !spec.hasNestedCalls && (
+            (spec.inlineConstructs.isEmpty && liveInstCount <= inlineLimit) ||
+            (spec.inlineConstructs.count == 1 && liveInstCount <= 12)
+        )
+        let inlineAttr = forceAlwaysInline ? "static __attribute__((always_inline)) inline" : "static inline"
         out += "\(inlineAttr) int \(prefix)_inl_\(spec.fnId)(\(params)) {\n"
         out += "    const ChPic4 *ics = fm->ics;\n"
         out += "    const double *consts = fm->consts;\n"
@@ -1633,6 +1638,29 @@ enum FastLeaf {
             out += "    uint64_t _fpv_\(k) = CH_ETAG_UNDEFINED; (void)_fpv_\(k);\n"
         }
         let liveAtPc = AllocLoopOpt.computeLiveness(insts: spec.insts, pcToIdx: pcToIdx, nregs: spec.numRegs)
+        // Registers written at most once (before the first jump target) and never mutated by SET_PROP
+        // can retain their validated `(off, sh)` across forward branch labels (e.g., `this` across if/else).
+        let firstLabelPc = labelPcs.min() ?? Int.max
+        var writtenAfterFirstLabel: Set<Int> = []
+        var mutatedBySetProp: Set<Int> = []
+        for ins in spec.insts {
+            if ins.op == UInt32(CH_OP_SET_PROP.rawValue) {
+                mutatedBySetProp.insert(ins.a)
+            }
+            if ins.pc >= firstLabelPc {
+                switch ins.op {
+                case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_JMP.rawValue),
+                     UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue),
+                     UInt32(CH_OP_RET.rawValue), UInt32(CH_OP_SET_PROP.rawValue),
+                     UInt32(CH_OP_SET_ELEM.rawValue), UInt32(CH_OP_SET_GLOBAL.rawValue):
+                    break
+                default:
+                    writtenAfterFirstLabel.insert(ins.a)
+                }
+            }
+        }
+        var domKnownObjRegs: Set<Int> = []
+        var sawFirstLabel = false
         var knownObjRegs: Set<Int> = []
         var freshObjRegs: Set<Int> = []
         var knownStrings: Set<Int> = []
@@ -1648,7 +1676,8 @@ enum FastLeaf {
             let ins = spec.insts[idx]
             if labelPcs.contains(ins.pc) {
                 out += "L_fl_\(ins.pc):\n"
-                knownObjRegs.removeAll()
+                sawFirstLabel = true
+                knownObjRegs = domKnownObjRegs
                 freshObjRegs.removeAll()
                 knownStrings.removeAll()
                 validPropKeys.removeAll()
@@ -1971,6 +2000,22 @@ enum FastLeaf {
                             out += "      if (__builtin_expect(!ch_aot_leaf_get_prop_capture_obj(vm, cage, _ep, r\(b), &ics[\(ins.extIC)], &_p, &_koOff_\(b), &_koSh_\(b)), 0)) \(bail)\n"
                             out += "      r\(a) = _p; }\n"
                             knownObjRegs.insert(b)
+                            if !sawFirstLabel && !writtenAfterFirstLabel.contains(b) && !mutatedBySetProp.contains(b) && !spec.mutatesExisting {
+                                domKnownObjRegs.insert(b)
+                            } else if !sawFirstLabel && !writtenAfterFirstLabel.contains(b) && !mutatedBySetProp.contains(b) && spec.mutatesExisting {
+                                // Preserve `this` / immutable objects across forward branches when no SET_PROP
+                                // precedes the first branch instruction (so a branch target like `else` cannot
+                                // have executed an aliasing SET_PROP before reaching the label).
+                                let firstBranchPc = spec.insts.first(where: {
+                                    $0.op == UInt32(CH_OP_JMP.rawValue) ||
+                                    $0.op == UInt32(CH_OP_JMP_FALSE.rawValue) ||
+                                    $0.op == UInt32(CH_OP_JMP_TRUE.rawValue)
+                                })?.pc ?? firstLabelPc
+                                let anySetBeforeBranch = spec.insts.contains { $0.pc < firstBranchPc && $0.op == UInt32(CH_OP_SET_PROP.rawValue) }
+                                if !anySetBeforeBranch {
+                                    domKnownObjRegs.insert(b)
+                                }
+                            }
                         } else {
                             out += "    { uint64_t _p = CH_ETAG_UNDEFINED;\n"
                             out += "      if (__builtin_expect(!ch_aot_leaf_get_prop(vm, cage, _ep, r\(b), &ics[\(ins.extIC)], &_p), 0)) \(bail)\n"
@@ -2191,35 +2236,79 @@ enum FastLeaf {
     }
 
     /// Count leading distinct `this.<prop> = <expr>` writes executed unconditionally before any
-    /// branch, label, call, construct, or read/escape of `this`. Because `_thisSh` starts at 0 and
-    /// all atoms are distinct, `ch_aot_set_prop_fresh` is guaranteed to initialize slots `0..<k`
-    /// (and any bailout rolls back `vm->nurseryPtr = _savedNursery`), so callers only need to
-    /// undefined-fill trailing slots `k..<_cap`.
+    /// call, construct, escaping branch, or read/escape of `this`. Forward value-selection diamonds
+    /// (such as `x = x || 0` or `x ? x : 0` with no `SET_PROP` or `this` mutations inside) are
+    /// stepped over because all paths rejoin before the subsequent `SET_PROP`. Because `_thisSh`
+    /// starts at 0 and all atoms are distinct, `ch_aot_set_prop_fresh` is guaranteed to initialize
+    /// slots `0..<k` (and any bailout rolls back `vm->nurseryPtr = _savedNursery`), so callers only
+    /// need to undefined-fill trailing slots `k..<_cap`.
     private static func unconditionalInitSlotCount(_ spec: InlineCtorLeafSpec) -> Int {
-        var labelPcs: Set<Int> = []
+        var pcToIdx: [Int: Int] = [:]
+        var incomingFromBefore: [Int: Int] = [:]
+        for (i, ins) in spec.insts.enumerated() {
+            pcToIdx[ins.pc] = i
+        }
         for ins in spec.insts {
             if ins.op == UInt32(CH_OP_JMP.rawValue) ||
                ins.op == UInt32(CH_OP_JMP_FALSE.rawValue) ||
                ins.op == UInt32(CH_OP_JMP_TRUE.rawValue) {
-                labelPcs.insert(ins.pc + ins.len + ins.sbx)
+                let tgt = ins.pc + ins.len + ins.sbx
+                incomingFromBefore[tgt, default: 0] += 1
+            }
+        }
+        func isPureValueSelectionOp(_ ins: DecodedInst, thisRegs: Set<Int>) -> Bool {
+            switch ins.op {
+            case UInt32(CH_OP_NOP.rawValue):
+                return true
+            case UInt32(CH_OP_MOVE.rawValue):
+                return !thisRegs.contains(ins.a) && !thisRegs.contains(ins.b)
+            case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue),
+                 UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_LOAD_STR.rawValue),
+                 UInt32(CH_OP_GET_GLOBAL.rawValue), UInt32(CH_OP_GET_UPVAL.rawValue),
+                 UInt32(CH_OP_LOAD_CELL.rawValue):
+                return !thisRegs.contains(ins.a)
+            case UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue),
+                 UInt32(CH_OP_MUL.rawValue), UInt32(CH_OP_DIV.rawValue),
+                 UInt32(CH_OP_MOD.rawValue), UInt32(CH_OP_BIT_AND.rawValue),
+                 UInt32(CH_OP_BIT_OR.rawValue), UInt32(CH_OP_BIT_XOR.rawValue),
+                 UInt32(CH_OP_SHL.rawValue), UInt32(CH_OP_SHR.rawValue),
+                 UInt32(CH_OP_USHR.rawValue), UInt32(CH_OP_LT.rawValue),
+                 UInt32(CH_OP_LE.rawValue), UInt32(CH_OP_GT.rawValue),
+                 UInt32(CH_OP_GE.rawValue), UInt32(CH_OP_EQ.rawValue),
+                 UInt32(CH_OP_NEQ.rawValue), UInt32(CH_OP_STRICT_EQ.rawValue),
+                 UInt32(CH_OP_STRICT_NEQ.rawValue):
+                return !thisRegs.contains(ins.a) && !thisRegs.contains(ins.b) && !thisRegs.contains(ins.c)
+            case UInt32(CH_OP_NEG.rawValue), UInt32(CH_OP_NOT.rawValue),
+                 UInt32(CH_OP_BIT_NOT.rawValue), UInt32(CH_OP_TYPEOF.rawValue):
+                return !thisRegs.contains(ins.a) && !thisRegs.contains(ins.b)
+            default:
+                return false
             }
         }
         var thisRegs: Set<Int> = []
         var seenAtoms: Set<UInt32> = []
-        for ins in spec.insts {
-            if labelPcs.contains(ins.pc) { break }
+        var idx = 0
+        var allowedLabelPc = -1
+        while idx < spec.insts.count {
+            let ins = spec.insts[idx]
+            if (incomingFromBefore[ins.pc] ?? 0) > 0 && ins.pc != allowedLabelPc {
+                break
+            }
             switch ins.op {
             case UInt32(CH_OP_NOP.rawValue):
-                break
+                idx += 1
             case UInt32(CH_OP_LOAD_THIS.rawValue):
                 if ins.b <= 1 { thisRegs.insert(ins.a) } else { thisRegs.remove(ins.a) }
+                idx += 1
             case UInt32(CH_OP_MOVE.rawValue):
                 if thisRegs.contains(ins.b) { thisRegs.insert(ins.a) } else { thisRegs.remove(ins.a) }
+                idx += 1
             case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue),
                  UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_LOAD_STR.rawValue),
                  UInt32(CH_OP_GET_GLOBAL.rawValue), UInt32(CH_OP_GET_UPVAL.rawValue),
                  UInt32(CH_OP_LOAD_CELL.rawValue):
                 thisRegs.remove(ins.a)
+                idx += 1
             case UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue),
                  UInt32(CH_OP_MUL.rawValue), UInt32(CH_OP_DIV.rawValue),
                  UInt32(CH_OP_MOD.rawValue), UInt32(CH_OP_BIT_AND.rawValue),
@@ -2232,13 +2321,51 @@ enum FastLeaf {
                  UInt32(CH_OP_STRICT_NEQ.rawValue):
                 if thisRegs.contains(ins.b) || thisRegs.contains(ins.c) { return seenAtoms.count }
                 thisRegs.remove(ins.a)
+                idx += 1
             case UInt32(CH_OP_NEG.rawValue), UInt32(CH_OP_NOT.rawValue),
                  UInt32(CH_OP_BIT_NOT.rawValue), UInt32(CH_OP_TYPEOF.rawValue):
                 if thisRegs.contains(ins.b) { return seenAtoms.count }
                 thisRegs.remove(ins.a)
+                idx += 1
+            case UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue):
+                let tgtPc = ins.pc + ins.len + ins.sbx
+                guard tgtPc > ins.pc, let tgtIdx = pcToIdx[tgtPc], !thisRegs.contains(ins.a) else {
+                    return seenAtoms.count
+                }
+                var joinPc = tgtPc
+                var joinIdx = tgtIdx
+                var ok = true
+                // Check if instruction right before tgtIdx is a forward JMP (ternary diamond).
+                if tgtIdx > idx + 1 && spec.insts[tgtIdx - 1].op == UInt32(CH_OP_JMP.rawValue) {
+                    let jmpIns = spec.insts[tgtIdx - 1]
+                    let candJoin = jmpIns.pc + jmpIns.len + jmpIns.sbx
+                    if candJoin > tgtPc, let cIdx = pcToIdx[candJoin] {
+                        joinPc = candJoin
+                        joinIdx = cIdx
+                    } else {
+                        ok = false
+                    }
+                }
+                if ok {
+                    for k in (idx + 1)..<joinIdx {
+                        let sub = spec.insts[k]
+                        if sub.op == UInt32(CH_OP_JMP.rawValue) {
+                            if sub.pc + sub.len + sub.sbx != joinPc { ok = false; break }
+                        } else if sub.op == UInt32(CH_OP_JMP_FALSE.rawValue) || sub.op == UInt32(CH_OP_JMP_TRUE.rawValue) {
+                            let sTgt = sub.pc + sub.len + sub.sbx
+                            if sTgt <= sub.pc || sTgt > joinPc || thisRegs.contains(sub.a) { ok = false; break }
+                        } else if !isPureValueSelectionOp(sub, thisRegs: thisRegs) {
+                            ok = false; break
+                        }
+                    }
+                }
+                guard ok else { return seenAtoms.count }
+                allowedLabelPc = joinPc
+                idx = joinIdx
             case UInt32(CH_OP_SET_PROP.rawValue):
                 guard thisRegs.contains(ins.a), !thisRegs.contains(ins.b) else { return seenAtoms.count }
                 if !seenAtoms.insert(ins.extAtom).inserted { return seenAtoms.count }
+                idx += 1
             default:
                 return seenAtoms.count
             }
@@ -2336,7 +2463,7 @@ enum FastLeaf {
             out += "    if (__builtin_expect(_wfm->pad1 != (uint16_t)vm->padFast || (_wfm->pad0 & CH_FUNC_FLAG_DERIVED_CTOR) != 0, 0)) return CH_ETAG_EMPTY;\n"
             out += "    uint32_t _ep = vm->picEpoch;\n"
             out += "    uint32_t _initClOff = 0u, _initFnId = 0u;\n"
-            out += "    if (__builtin_expect(!ch_aot_lookup_ctor_init_wrapper(vm, cage, _ep, _cl.env, _wfm, \(spec.initIc)u, \(spec.applyIc)u, &_initClOff, &_initFnId), 0)) return CH_ETAG_EMPTY;\n"
+            out += "    if (__builtin_expect(!ch_aot_lookup_ctor_init_wrapper(vm, cage, _ep, _cl.env, _wFnId, _wfm, \(spec.initIc)u, \(spec.applyIc)u, &_initClOff, &_initFnId), 0)) return CH_ETAG_EMPTY;\n"
             out += "    uint32_t _cap = ch_ctor_inline_cap(_wfm);\n"
             out += "    uint32_t _objSize = (uint32_t)((sizeof(ChObjectCell) + (size_t)_cap * 4u + 7u) & ~7u);\n"
             out += "    uint32_t _savedNursery = vm->nurseryPtr;\n"

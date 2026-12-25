@@ -1073,6 +1073,9 @@ extension JSVM {
         withUnsafeMutablePointer(to: &statePtr.pointee.longDefineCache) {
             zeroTuple($0, MemoryLayout.size(ofValue: $0.pointee))
         }
+        withUnsafeMutablePointer(to: &statePtr.pointee.ctorInitCache) {
+            zeroTuple($0, MemoryLayout.size(ofValue: $0.pointee))
+        }
 
         oldGenRegExpCacheEpoch = -1
         if let buf = regExpFastCacheBuf {

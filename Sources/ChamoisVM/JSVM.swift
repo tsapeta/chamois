@@ -2373,6 +2373,7 @@ public final class JSVM: GCRootVisitor {
             picPrototypeHolders.removeAll(keepingCapacity: true)
         }
         hasNurseryProtoInPIC = false
+        statePtr.pointee.hasNurseryMethodInPIC = 0
     }
 
     /// Marks every `CH_CELL_OBJECT` (nursery or old-gen) on the prototype chain starting at
@@ -2626,7 +2627,7 @@ public final class JSVM: GCRootVisitor {
         let isMajor = ctx.pointee.isMajor != 0
         let skipPicInvalidate = ctx.pointee.skipPicInvalidate != 0
         clearForInCache()
-        if (!skipPicInvalidate && isMajor) || hasNurseryProtoInPIC { invalidatePICs() }
+        if (!skipPicInvalidate && isMajor) || hasNurseryProtoInPIC || statePtr.pointee.hasNurseryMethodInPIC != 0 { invalidatePICs() }
         clearObjectKeysCache()
         clearSymbolForCache()
         clearUTF16DecodeCache()
@@ -2678,7 +2679,7 @@ public final class JSVM: GCRootVisitor {
         // updating them.
         clearForInCache()
         // PIC entries hold prototype/holder offsets; invalidate on major GC (or minor GC if any nursery prototype was cached).
-        if isMajor || hasNurseryProtoInPIC { invalidatePICs() }
+        if isMajor || hasNurseryProtoInPIC || statePtr.pointee.hasNurseryMethodInPIC != 0 { invalidatePICs() }
         clearObjectKeysCache()
         clearSymbolForCache()
         clearUTF16DecodeCache()
@@ -2711,10 +2712,21 @@ public final class JSVM: GCRootVisitor {
                             }
                         }
                     }
-                    for i in 0..<Int(fm.numRegs) {
-                        var v = JSValue(raw: rBase[i])
-                        visitValue(&v)
-                        rBase[i] = v.raw
+                    if (cur.pointee.pad & UInt32(CH_FRAME_LIVE_MASK_FLAG)) != 0 {
+                        var lm = cur.pointee.pad & 0x7fff_ffff
+                        while lm != 0 {
+                            let idx = lm.trailingZeroBitCount
+                            lm &= lm - 1
+                            var v = JSValue(raw: rBase[idx])
+                            visitValue(&v)
+                            rBase[idx] = v.raw
+                        }
+                    } else {
+                        for i in 0..<Int(fm.numRegs) {
+                            var v = JSValue(raw: rBase[i])
+                            visitValue(&v)
+                            rBase[i] = v.raw
+                        }
                     }
                     prevRegsEnd = rBase.advanced(by: Int(fm.numRegs))
                 }
@@ -4338,6 +4350,7 @@ public final class JSVM: GCRootVisitor {
         frame.pointee.newTarget = newTarget.raw
         frame.pointee.argc = UInt16(args.count)
         frame.pointee.tryDepth = 0
+        frame.pointee.pad = 0
 
         statePtr.pointee.fp = frame
         syncToC()

@@ -4,7 +4,7 @@
 **Status:** Active
 **Systems:** CChamoisABI, ChamoisCore, ChamoisAOT
 **Author:** Tomasz Sapeta
-**Date:** 2026-12-18
+**Date:** 2026-12-25
 **Related:** LLP 0000, LLP 0002, LLP 0004
 
 ## Single Source of Truth
@@ -13,7 +13,7 @@ Every binary layout shared across Swift, the C bytecode interpreter (`Dispatch.c
 - Value tags and encodings (`JSValue`, `SmallValue`)
 - Cell kinds, flags, and 8-byte-aligned cage cell structs
 - Inline cache structs (`ChPic4`, `ChByValEntry`)
-- VM execution state (`ChVmState`), 64-byte `ChCallFrame` (with per-frame `tryStacks` out-of-line in `ChVmState.tryStacks` indexed by `frameIdx * CH_MAX_TRY_DEPTH`, and caller `regs`/`fm` derived from `(fp - 1)` on return), `ChFuncMeta` (including `leafKind`/`leafAux` for zero-frame interpreter leaf functions and constructors), `regExpPristineEpoch` (epoch-cached pristine `RegExp.prototype` fast-path guard), slow-path vtable (`ChSlowOps`), and variable-length bytecode word-count decoding (`ch_insn_word_count` for `CH_OP_SWITCH_INT` / `CH_OP_SWITCH_STR` tables). Binary ABI changes bump `CH_AOT_ABI_VERSION` (currently `4u`).
+- VM execution state (`ChVmState`), 64-byte `ChCallFrame` (with per-frame `tryStacks` out-of-line in `ChVmState.tryStacks` indexed by `frameIdx * CH_MAX_TRY_DEPTH`, caller `regs`/`fm` derived from `(fp - 1)` on return, and `CH_FRAME_LIVE_MASK_FLAG` bit 31 in `ChCallFrame.pad` indicating that bits `0..30` hold an exact live-register bitmask for GC scanning), `ChFuncMeta` (including `leafKind`/`leafAux` for zero-frame interpreter leaf functions and constructors), `regExpPristineEpoch` (epoch-cached pristine `RegExp.prototype` fast-path guard), `ChCtorInitCacheEntry` (`ctorInitCache[32]` direct-mapped cache for forwarding constructor wrappers), slow-path vtable (`ChSlowOps`), and variable-length bytecode word-count decoding (`ch_insn_word_count` for `CH_OP_SWITCH_INT` / `CH_OP_SWITCH_STR` tables). Every `ChCallFrame` push/init site across Swift, C, AOT, and JIT (and every `CH_FRAME_LIVE_MASK_FLAG` AOT return) must clear `pad = 0` so no reused frame slot can inherit a stale live-register bitmask. Binary ABI changes bump `CH_AOT_ABI_VERSION` (currently `5u`).
 
 `ChamoisAOT` emits `#include "DispatchABI.h"` directly rather than duplicating struct definitions. Any edit to `ChVmState` or a cage cell layout requires rebuilding `CChamoisABI` and running the full test suite (including AOT parity tests) so Swift, C, and generated AOT stay layout-identical.
 

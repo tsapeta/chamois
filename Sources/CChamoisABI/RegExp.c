@@ -1904,7 +1904,7 @@ struct ChRegex {
     /* Tier-1 DFA (optional) */
     ChRegexDfa *dfa;
 
-    /* Equivalence-class ASCII alphabet (128 bytes, optional, immutable after compile) */
+    /* Equivalence-class ASCII alphabet (256 bytes, identity on 128..255, optional, immutable after compile) */
     uint8_t *alphabet;
 
     /* Tier-2 Bytecode program */
@@ -2508,9 +2508,10 @@ static void build_alphabet(ChRegex *re, const ReParser *p) {
         }
     }
     if (!collapsed_any) return;
-    uint8_t *tbl = (uint8_t *)malloc(128u);
+    uint8_t *tbl = (uint8_t *)malloc(256u);
     if (!tbl) return;
     memcpy(tbl, sym, 128u);
+    for (int i = 128; i < 256; i++) tbl[i] = (uint8_t)i;
     re->alphabet = tbl;
 }
 
@@ -2634,6 +2635,45 @@ int32_t ch_re_capture_count(const ChRegex *re) {
     return re ? re->num_captures : 1;
 }
 
+void ch_re_inline_fast_info(
+    const ChRegex *re,
+    uint8_t *out_kind,
+    uint8_t *out_lit_len,
+    uint8_t out_lit[6]
+) {
+    *out_kind = CH_RE_INLINE_GENERAL;
+    *out_lit_len = 0u;
+    memset(out_lit, 0, 6);
+    if (!re) return;
+    if (re->fast_kind == CH_RE_FAST_NONE) {
+        if (re->dfa && dfa_bit_test(re->dfa->accept, 0) && !re->dfa->anchored_start) {
+            *out_kind = CH_RE_INLINE_ALWAYS_EMPTY;
+        }
+        return;
+    }
+    if (re->fast_kind == CH_RE_FAST_TRIM) {
+        const uint64_t ws0 = (1ULL << '\t') | (1ULL << '\n') | (1ULL << '\v') |
+                             (1ULL << '\f') | (1ULL << '\r') | (1ULL << ' ');
+        const uint64_t *m = re->masks[re->fast_class_idx].m;
+        if (m[0] == ws0 && m[1] == 0ULL && re->fast_class_min <= 1u) {
+            *out_kind = CH_RE_INLINE_TRIM_WS;
+            *out_lit_len = (uint8_t)re->fast_class_min;
+        }
+        return;
+    }
+    if (re->fast_kind == CH_RE_FAST_LITERAL && !re->fast_eol && !re->fast_wb_start && !re->fast_wb_end) {
+        if (re->fast_bol && re->fast_lit_len >= 1u && re->fast_lit_len <= 6u) {
+            *out_kind = CH_RE_INLINE_BOL_LIT;
+            *out_lit_len = (uint8_t)re->fast_lit_len;
+            memcpy(out_lit, re->lit_pool + re->fast_lit_off, re->fast_lit_len);
+        } else if (!re->fast_bol && re->fast_lit_len == 1u) {
+            *out_kind = CH_RE_INLINE_BYTE_LIT;
+            *out_lit_len = 1u;
+            out_lit[0] = re->lit_pool[re->fast_lit_off];
+        }
+    }
+}
+
 int32_t ch_re_is_utf8_safe(const ChRegex *re) {
     return (re && re->utf8_safe) ? 1 : 0;
 }
@@ -2646,6 +2686,49 @@ int32_t ch_re_is_utf16_safe(const ChRegex *re) {
  * Tier-0 Fast Search Helpers
  * ============================================================================ */
 
+static inline int ch_re_memeq_short(const uint8_t *a, const uint8_t *b, size_t n) {
+    if (n <= 8u) {
+        if (n >= 4u) {
+            uint32_t a0, b0, a1, b1;
+            memcpy(&a0, a, 4u);
+            memcpy(&b0, b, 4u);
+            memcpy(&a1, a + n - 4u, 4u);
+            memcpy(&b1, b + n - 4u, 4u);
+            return ((a0 ^ b0) | (a1 ^ b1)) == 0u;
+        }
+        if (n >= 2u) {
+            uint16_t a0, b0;
+            memcpy(&a0, a, 2u);
+            memcpy(&b0, b, 2u);
+            return a0 == b0 && a[n - 1u] == b[n - 1u];
+        }
+        return n == 0u || a[0] == b[0];
+    }
+    if (n <= 16u) {
+        uint64_t a0, b0, a1, b1;
+        memcpy(&a0, a, 8u);
+        memcpy(&b0, b, 8u);
+        memcpy(&a1, a + n - 8u, 8u);
+        memcpy(&b1, b + n - 8u, 8u);
+        return ((a0 ^ b0) | (a1 ^ b1)) == 0ULL;
+    }
+    size_t i = 0u;
+    while (i + 8u <= n) {
+        uint64_t av, bv;
+        memcpy(&av, a + i, 8u);
+        memcpy(&bv, b + i, 8u);
+        if (av != bv) return 0;
+        i += 8u;
+    }
+    if (i < n) {
+        uint64_t av, bv;
+        memcpy(&av, a + n - 8u, 8u);
+        memcpy(&bv, b + n - 8u, 8u);
+        if (av != bv) return 0;
+    }
+    return 1;
+}
+
 static inline int ch_re_lit_eq(const uint8_t *s, const uint8_t *lit, size_t n) {
     if (n == 0u) return 1;
     if (s[0] != lit[0]) return 0;
@@ -2654,7 +2737,7 @@ static inline int ch_re_lit_eq(const uint8_t *s, const uint8_t *lit, size_t n) {
     if (s[n - 1u] != lit[n - 1u]) return 0;
     if (n == 3u) return s[1] == lit[1];
     if (n == 4u) return s[1] == lit[1] && s[2] == lit[2];
-    return memcmp(s + 1u, lit + 1u, n - 2u) == 0;
+    return ch_re_memeq_short(s + 1u, lit + 1u, n - 2u);
 }
 
 static inline int ch_re_memeq_icase(const uint8_t *s, const uint8_t *lower_lit, size_t n) {
@@ -2675,7 +2758,7 @@ static __attribute__((noinline)) const uint8_t *ch_re_verify_lit_vec(
         if (nlen <= 2u ||
             (icase ? ch_re_memeq_icase(hay + idx + 1u, needle + 1u, nlen - 2u)
                    : (nlen == 3u ? (hay[idx + 1u] == needle[1])
-                                 : (memcmp(hay + idx + 1u, needle + 1u, nlen - 2u) == 0)))) {
+                                 : ch_re_memeq_short(hay + idx + 1u, needle + 1u, nlen - 2u)))) {
             return hay + idx;
         }
         lo64 &= ~((uint64_t)0xFFu << bit);
@@ -2687,7 +2770,7 @@ static __attribute__((noinline)) const uint8_t *ch_re_verify_lit_vec(
         if (nlen <= 2u ||
             (icase ? ch_re_memeq_icase(hay + idx + 1u, needle + 1u, nlen - 2u)
                    : (nlen == 3u ? (hay[idx + 1u] == needle[1])
-                                 : (memcmp(hay + idx + 1u, needle + 1u, nlen - 2u) == 0)))) {
+                                 : ch_re_memeq_short(hay + idx + 1u, needle + 1u, nlen - 2u)))) {
             return hay + idx;
         }
         hi64 &= ~((uint64_t)0xFFu << bit);
@@ -2695,6 +2778,298 @@ static __attribute__((noinline)) const uint8_t *ch_re_verify_lit_vec(
     return NULL;
 }
 #endif
+
+#if defined(__aarch64__)
+static inline void ch_re_count_lit_vec(
+    const uint8_t *hay,
+    size_t base,
+    uint8x16_t eq,
+    const uint8_t *needle,
+    size_t nlen,
+    size_t *min_pos,
+    uint64_t *count
+) {
+    uint64_t lo64 = vgetq_lane_u64(vreinterpretq_u64_u8(eq), 0);
+    while (lo64 != 0) {
+        unsigned bit = (unsigned)__builtin_ctzll(lo64);
+        size_t idx = base + (size_t)(bit >> 3);
+        if (idx >= *min_pos &&
+            (nlen <= 2u ||
+             (nlen == 3u ? (hay[idx + 1u] == needle[1])
+                         : ch_re_memeq_short(hay + idx + 1u, needle + 1u, nlen - 2u)))) {
+            (*count)++;
+            *min_pos = idx + nlen;
+        }
+        lo64 &= ~((uint64_t)0xFFu << bit);
+    }
+    uint64_t hi64 = vgetq_lane_u64(vreinterpretq_u64_u8(eq), 1);
+    while (hi64 != 0) {
+        unsigned bit = (unsigned)__builtin_ctzll(hi64);
+        size_t idx = base + 8u + (size_t)(bit >> 3);
+        if (idx >= *min_pos &&
+            (nlen <= 2u ||
+             (nlen == 3u ? (hay[idx + 1u] == needle[1])
+                         : ch_re_memeq_short(hay + idx + 1u, needle + 1u, nlen - 2u)))) {
+            (*count)++;
+            *min_pos = idx + nlen;
+        }
+        hi64 &= ~((uint64_t)0xFFu << bit);
+    }
+}
+#endif
+
+static inline int ch_re_lit_no_overlap(const uint8_t *needle, size_t nlen) {
+    for (size_t k = 1u; k < nlen; k++) {
+        if (ch_re_memeq_short(needle, needle + k, nlen - k)) return 0;
+    }
+    return 1;
+}
+
+static inline const uint8_t *ch_re_find_lit(
+    const uint8_t *hay, size_t hay_len,
+    const uint8_t *needle, size_t nlen,
+    int icase
+);
+
+/* Count non-overlapping occurrences of `needle[0..nlen)` in `hay[0..hay_len)` in a single pass. */
+static uint64_t ch_re_count_lit(
+    const uint8_t *hay, size_t hay_len,
+    const uint8_t *needle, size_t nlen,
+    int icase
+) {
+    if (nlen == 0u || nlen > hay_len) return 0u;
+    if (!icase) {
+        const uint8_t b0 = needle[0];
+        if (nlen == 1u) {
+            uint64_t total = 0u;
+            size_t i = 0u;
+#if defined(__aarch64__)
+            if (hay_len >= 16u) {
+                const uint8x16_t v0 = vdupq_n_u8(b0);
+                while (i + 64u <= hay_len) {
+                    uint8x16_t acc = vdupq_n_u8(0);
+                    size_t blk_end = i + 63u * 64u;
+                    if (blk_end > hay_len) blk_end = hay_len;
+                    while (i + 64u <= blk_end) {
+                        uint8x16_t e0 = vceqq_u8(vld1q_u8(hay + i), v0);
+                        uint8x16_t e1 = vceqq_u8(vld1q_u8(hay + i + 16u), v0);
+                        uint8x16_t e2 = vceqq_u8(vld1q_u8(hay + i + 32u), v0);
+                        uint8x16_t e3 = vceqq_u8(vld1q_u8(hay + i + 48u), v0);
+                        acc = vsubq_u8(acc, vaddq_u8(vaddq_u8(e0, e1), vaddq_u8(e2, e3)));
+                        i += 64u;
+                    }
+                    total += (uint64_t)vaddlvq_u8(acc);
+                }
+                if (i + 16u <= hay_len) {
+                    uint8x16_t acc = vdupq_n_u8(0);
+                    while (i + 16u <= hay_len) {
+                        acc = vsubq_u8(acc, vceqq_u8(vld1q_u8(hay + i), v0));
+                        i += 16u;
+                    }
+                    total += (uint64_t)vaddlvq_u8(acc);
+                }
+            }
+#endif
+            for (; i < hay_len; i++) {
+                if (hay[i] == b0) total++;
+            }
+            return total;
+        }
+        const size_t end_pos = hay_len - nlen + 1u;
+        if (nlen == 2u && needle[0] != needle[1]) {
+            /* Distinct 2-byte literal cannot self-overlap: branchless NEON count. */
+            const uint8_t b1 = needle[1];
+            uint64_t total = 0u;
+            size_t i = 0u;
+#if defined(__aarch64__)
+            if (end_pos >= 16u) {
+                const uint8x16_t v0 = vdupq_n_u8(b0);
+                const uint8x16_t v1 = vdupq_n_u8(b1);
+                while (i + 64u <= end_pos) {
+                    uint8x16_t acc = vdupq_n_u8(0);
+                    size_t blk_end = i + 63u * 64u;
+                    if (blk_end > end_pos) blk_end = end_pos;
+                    while (i + 64u <= blk_end) {
+                        uint8x16_t e0 = vandq_u8(vceqq_u8(vld1q_u8(hay + i), v0),
+                                                 vceqq_u8(vld1q_u8(hay + i + 1u), v1));
+                        uint8x16_t e1 = vandq_u8(vceqq_u8(vld1q_u8(hay + i + 16u), v0),
+                                                 vceqq_u8(vld1q_u8(hay + i + 17u), v1));
+                        uint8x16_t e2 = vandq_u8(vceqq_u8(vld1q_u8(hay + i + 32u), v0),
+                                                 vceqq_u8(vld1q_u8(hay + i + 33u), v1));
+                        uint8x16_t e3 = vandq_u8(vceqq_u8(vld1q_u8(hay + i + 48u), v0),
+                                                 vceqq_u8(vld1q_u8(hay + i + 49u), v1));
+                        acc = vsubq_u8(acc, vaddq_u8(vaddq_u8(e0, e1), vaddq_u8(e2, e3)));
+                        i += 64u;
+                    }
+                    total += (uint64_t)vaddlvq_u8(acc);
+                }
+                if (i + 16u <= end_pos) {
+                    uint8x16_t acc = vdupq_n_u8(0);
+                    while (i + 16u <= end_pos) {
+                        uint8x16_t eq = vandq_u8(vceqq_u8(vld1q_u8(hay + i), v0),
+                                                 vceqq_u8(vld1q_u8(hay + i + 1u), v1));
+                        acc = vsubq_u8(acc, eq);
+                        i += 16u;
+                    }
+                    total += (uint64_t)vaddlvq_u8(acc);
+                }
+            }
+#endif
+            for (; i < end_pos; i++) {
+                if (hay[i] == b0 && hay[i + 1u] == b1) total++;
+            }
+            return total;
+        }
+#if defined(__aarch64__)
+        if (nlen >= 3u && nlen <= 5u && end_pos >= 16u && ch_re_lit_no_overlap(needle, nlen)) {
+            /* Non-overlapping 3..5 byte literal: 100% branchless NEON counting (zero per-hit branches/memcmp). */
+            const uint8x16_t v0 = vdupq_n_u8(needle[0]);
+            const uint8x16_t v1 = vdupq_n_u8(needle[1]);
+            const uint8x16_t v2 = vdupq_n_u8(needle[2]);
+            const uint8x16_t v3 = vdupq_n_u8(nlen > 3u ? needle[3] : 0u);
+            const uint8x16_t v4 = vdupq_n_u8(nlen > 4u ? needle[4] : 0u);
+            uint64_t total = 0u;
+            size_t i = 0u;
+            if (nlen == 3u) {
+                while (i + 64u <= end_pos) {
+                    uint8x16_t acc = vdupq_n_u8(0);
+                    size_t blk_end = i + 63u * 64u;
+                    if (blk_end > end_pos) blk_end = end_pos;
+                    while (i + 64u <= blk_end) {
+                        uint8x16_t e0 = vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(hay + i), v0), vceqq_u8(vld1q_u8(hay + i + 1u), v1)), vceqq_u8(vld1q_u8(hay + i + 2u), v2));
+                        uint8x16_t e1 = vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(hay + i + 16u), v0), vceqq_u8(vld1q_u8(hay + i + 17u), v1)), vceqq_u8(vld1q_u8(hay + i + 18u), v2));
+                        uint8x16_t e2 = vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(hay + i + 32u), v0), vceqq_u8(vld1q_u8(hay + i + 33u), v1)), vceqq_u8(vld1q_u8(hay + i + 34u), v2));
+                        uint8x16_t e3 = vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(hay + i + 48u), v0), vceqq_u8(vld1q_u8(hay + i + 49u), v1)), vceqq_u8(vld1q_u8(hay + i + 50u), v2));
+                        acc = vsubq_u8(acc, vaddq_u8(vaddq_u8(e0, e1), vaddq_u8(e2, e3)));
+                        i += 64u;
+                    }
+                    total += (uint64_t)vaddlvq_u8(acc);
+                }
+                if (i + 16u <= end_pos) {
+                    uint8x16_t acc = vdupq_n_u8(0);
+                    while (i + 16u <= end_pos) {
+                        uint8x16_t eq = vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(hay + i), v0), vceqq_u8(vld1q_u8(hay + i + 1u), v1)), vceqq_u8(vld1q_u8(hay + i + 2u), v2));
+                        acc = vsubq_u8(acc, eq);
+                        i += 16u;
+                    }
+                    total += (uint64_t)vaddlvq_u8(acc);
+                }
+            } else if (nlen == 4u) {
+                while (i + 64u <= end_pos) {
+                    uint8x16_t acc = vdupq_n_u8(0);
+                    size_t blk_end = i + 63u * 64u;
+                    if (blk_end > end_pos) blk_end = end_pos;
+                    while (i + 64u <= blk_end) {
+                        uint8x16_t e0 = vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(hay + i), v0), vceqq_u8(vld1q_u8(hay + i + 1u), v1)), vandq_u8(vceqq_u8(vld1q_u8(hay + i + 2u), v2), vceqq_u8(vld1q_u8(hay + i + 3u), v3)));
+                        uint8x16_t e1 = vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(hay + i + 16u), v0), vceqq_u8(vld1q_u8(hay + i + 17u), v1)), vandq_u8(vceqq_u8(vld1q_u8(hay + i + 18u), v2), vceqq_u8(vld1q_u8(hay + i + 19u), v3)));
+                        uint8x16_t e2 = vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(hay + i + 32u), v0), vceqq_u8(vld1q_u8(hay + i + 33u), v1)), vandq_u8(vceqq_u8(vld1q_u8(hay + i + 34u), v2), vceqq_u8(vld1q_u8(hay + i + 35u), v3)));
+                        uint8x16_t e3 = vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(hay + i + 48u), v0), vceqq_u8(vld1q_u8(hay + i + 49u), v1)), vandq_u8(vceqq_u8(vld1q_u8(hay + i + 50u), v2), vceqq_u8(vld1q_u8(hay + i + 51u), v3)));
+                        acc = vsubq_u8(acc, vaddq_u8(vaddq_u8(e0, e1), vaddq_u8(e2, e3)));
+                        i += 64u;
+                    }
+                    total += (uint64_t)vaddlvq_u8(acc);
+                }
+                if (i + 16u <= end_pos) {
+                    uint8x16_t acc = vdupq_n_u8(0);
+                    while (i + 16u <= end_pos) {
+                        uint8x16_t eq = vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(hay + i), v0), vceqq_u8(vld1q_u8(hay + i + 1u), v1)), vandq_u8(vceqq_u8(vld1q_u8(hay + i + 2u), v2), vceqq_u8(vld1q_u8(hay + i + 3u), v3)));
+                        acc = vsubq_u8(acc, eq);
+                        i += 16u;
+                    }
+                    total += (uint64_t)vaddlvq_u8(acc);
+                }
+            } else {
+                while (i + 64u <= end_pos) {
+                    uint8x16_t acc = vdupq_n_u8(0);
+                    size_t blk_end = i + 63u * 64u;
+                    if (blk_end > end_pos) blk_end = end_pos;
+                    while (i + 64u <= blk_end) {
+                        uint8x16_t e0 = vandq_u8(vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(hay + i), v0), vceqq_u8(vld1q_u8(hay + i + 1u), v1)), vandq_u8(vceqq_u8(vld1q_u8(hay + i + 2u), v2), vceqq_u8(vld1q_u8(hay + i + 3u), v3))), vceqq_u8(vld1q_u8(hay + i + 4u), v4));
+                        uint8x16_t e1 = vandq_u8(vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(hay + i + 16u), v0), vceqq_u8(vld1q_u8(hay + i + 17u), v1)), vandq_u8(vceqq_u8(vld1q_u8(hay + i + 18u), v2), vceqq_u8(vld1q_u8(hay + i + 19u), v3))), vceqq_u8(vld1q_u8(hay + i + 20u), v4));
+                        uint8x16_t e2 = vandq_u8(vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(hay + i + 32u), v0), vceqq_u8(vld1q_u8(hay + i + 33u), v1)), vandq_u8(vceqq_u8(vld1q_u8(hay + i + 34u), v2), vceqq_u8(vld1q_u8(hay + i + 35u), v3))), vceqq_u8(vld1q_u8(hay + i + 36u), v4));
+                        uint8x16_t e3 = vandq_u8(vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(hay + i + 48u), v0), vceqq_u8(vld1q_u8(hay + i + 49u), v1)), vandq_u8(vceqq_u8(vld1q_u8(hay + i + 50u), v2), vceqq_u8(vld1q_u8(hay + i + 51u), v3))), vceqq_u8(vld1q_u8(hay + i + 52u), v4));
+                        acc = vsubq_u8(acc, vaddq_u8(vaddq_u8(e0, e1), vaddq_u8(e2, e3)));
+                        i += 64u;
+                    }
+                    total += (uint64_t)vaddlvq_u8(acc);
+                }
+                if (i + 16u <= end_pos) {
+                    uint8x16_t acc = vdupq_n_u8(0);
+                    while (i + 16u <= end_pos) {
+                        uint8x16_t eq = vandq_u8(vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(hay + i), v0), vceqq_u8(vld1q_u8(hay + i + 1u), v1)), vandq_u8(vceqq_u8(vld1q_u8(hay + i + 2u), v2), vceqq_u8(vld1q_u8(hay + i + 3u), v3))), vceqq_u8(vld1q_u8(hay + i + 4u), v4));
+                        acc = vsubq_u8(acc, eq);
+                        i += 16u;
+                    }
+                    total += (uint64_t)vaddlvq_u8(acc);
+                }
+            }
+            for (; i < end_pos; i++) {
+                if (ch_re_lit_eq(hay + i, needle, nlen)) total++;
+            }
+            return total;
+        }
+#endif
+        uint64_t total = 0u;
+        size_t i = 0u;
+        size_t min_pos = 0u;
+#if defined(__aarch64__)
+        if (end_pos >= 16u) {
+            const uint8x16_t v_first = vdupq_n_u8(b0);
+            const uint8x16_t v_last = vdupq_n_u8(needle[nlen - 1u]);
+            const size_t last_off = nlen - 1u;
+            while (i + 64u <= end_pos) {
+                uint8x16_t eq0 = vandq_u8(vceqq_u8(vld1q_u8(hay + i), v_first),
+                                          vceqq_u8(vld1q_u8(hay + i + last_off), v_last));
+                uint8x16_t eq1 = vandq_u8(vceqq_u8(vld1q_u8(hay + i + 16u), v_first),
+                                          vceqq_u8(vld1q_u8(hay + i + 16u + last_off), v_last));
+                uint8x16_t eq2 = vandq_u8(vceqq_u8(vld1q_u8(hay + i + 32u), v_first),
+                                          vceqq_u8(vld1q_u8(hay + i + 32u + last_off), v_last));
+                uint8x16_t eq3 = vandq_u8(vceqq_u8(vld1q_u8(hay + i + 48u), v_first),
+                                          vceqq_u8(vld1q_u8(hay + i + 48u + last_off), v_last));
+                uint8x16_t any = vorrq_u8(vorrq_u8(eq0, eq1), vorrq_u8(eq2, eq3));
+                if (__builtin_expect(vmaxvq_u8(any) != 0, 0)) {
+                    if (vmaxvq_u8(eq0) != 0) ch_re_count_lit_vec(hay, i, eq0, needle, nlen, &min_pos, &total);
+                    if (vmaxvq_u8(eq1) != 0) ch_re_count_lit_vec(hay, i + 16u, eq1, needle, nlen, &min_pos, &total);
+                    if (vmaxvq_u8(eq2) != 0) ch_re_count_lit_vec(hay, i + 32u, eq2, needle, nlen, &min_pos, &total);
+                    if (vmaxvq_u8(eq3) != 0) ch_re_count_lit_vec(hay, i + 48u, eq3, needle, nlen, &min_pos, &total);
+                }
+                i += 64u;
+            }
+            while (i + 16u <= end_pos) {
+                uint8x16_t eq = vandq_u8(vceqq_u8(vld1q_u8(hay + i), v_first),
+                                         vceqq_u8(vld1q_u8(hay + i + last_off), v_last));
+                if (__builtin_expect(vmaxvq_u8(eq) != 0, 0)) {
+                    ch_re_count_lit_vec(hay, i, eq, needle, nlen, &min_pos, &total);
+                }
+                i += 16u;
+            }
+        }
+#endif
+        size_t pos = i < min_pos ? min_pos : i;
+        const uint8_t *end = hay + end_pos;
+        const uint8_t *p = hay + pos;
+        while (p < end) {
+            const uint8_t *hit = (const uint8_t *)memchr(p, b0, (size_t)(end - p));
+            if (!hit) break;
+            if (ch_re_lit_eq(hit + 1u, needle + 1u, nlen - 1u)) {
+                total++;
+                p = hit + nlen;
+            } else {
+                p = hit + 1u;
+            }
+        }
+        return total;
+    }
+    uint64_t total = 0u;
+    size_t pos = 0u;
+    while (pos + nlen <= hay_len) {
+        const uint8_t *hit = ch_re_find_lit(hay + pos, hay_len - pos, needle, nlen, 1);
+        if (!hit) break;
+        total++;
+        pos = (size_t)(hit - hay) + nlen;
+    }
+    return total;
+}
 
 static inline const uint8_t *ch_re_find_lit(
     const uint8_t *hay, size_t hay_len,
@@ -3879,7 +4254,7 @@ static inline int ch_re_short_worth_probing(ChReShortCache *c, uint64_t re_id) {
     return *n == CH_RE_SHORT_COLD;
 }
 
-static inline uint32_t ch_re_short_hash(uint64_t re_id, uint16_t tag, const uint8_t *key, size_t len) {
+static __attribute__((always_inline)) inline uint32_t ch_re_short_hash(uint64_t re_id, uint16_t tag, const uint8_t *key, size_t len) {
     uint64_t h = re_id ^ ((uint64_t)tag * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)len << 48);
     size_t i = 0;
     while (i + 8u <= len) {
@@ -3897,7 +4272,7 @@ static inline uint32_t ch_re_short_hash(uint64_t re_id, uint16_t tag, const uint
     return (uint32_t)(h ^ (h >> 32));
 }
 
-static inline int ch_re_short_lookup(
+static __attribute__((always_inline)) inline int ch_re_short_lookup(
     ChReShortCache *c,
     uint64_t re_id,
     uint16_t tag,
@@ -3918,7 +4293,7 @@ static inline int ch_re_short_lookup(
         uint32_t idx = choices[k];
         ChReShortEntry *e = &c->entries[idx];
         if (e->re_id == re_id && e->tag == tag && e->len == len &&
-            (len == 0u || memcmp(e->key, key, len) == 0)) {
+            (len == 0u || ch_re_memeq_short(e->key, key, (size_t)len))) {
             uint8_t nl = (uint8_t)(e->life + 3u);
             e->life = nl > 16u ? 16u : nl;
             *ch_re_short_streak(c, re_id) = 0u;
@@ -4017,9 +4392,15 @@ int32_t ch_re_exec_ascii(
             short_tag = (uint16_t)((start_pos << 2) | (sticky ? 1u : 0u));
             if (re->alphabet) {
                 const uint8_t *alpha = re->alphabet;
-                for (size_t i = 0; i < input_len; i++) {
-                    uint8_t b = input[i];
-                    short_key_buf[i] = b < 128u ? alpha[b] : b;
+                size_t i = 0u;
+                for (; i + 4u <= input_len; i += 4u) {
+                    short_key_buf[i] = alpha[input[i]];
+                    short_key_buf[i + 1u] = alpha[input[i + 1u]];
+                    short_key_buf[i + 2u] = alpha[input[i + 2u]];
+                    short_key_buf[i + 3u] = alpha[input[i + 3u]];
+                }
+                for (; i < input_len; i++) {
+                    short_key_buf[i] = alpha[input[i]];
                 }
                 short_key_ptr = short_key_buf;
             }
@@ -4037,10 +4418,30 @@ int32_t ch_re_exec_ascii(
         }
     }
 
+    /* Quick NEON required-literal pre-check before DFA / Tier-2 search on longer non-anchored slices. */
+    size_t dfa_search_start = start_pos;
+    if (!sticky && !re->anchored_start && re->req_lit_len >= 2u &&
+        !(re->dfa && re->dfa->anchored_start) &&
+        (input_len - start_pos) >= 24u) {
+        const uint8_t *hit = ch_re_find_lit(
+            input + start_pos, input_len - start_pos,
+            re->req_lit, re->req_lit_len, re->req_lit_icase
+        );
+        if (!hit) {
+            if (short_cache_active) {
+                ch_re_short_store(short_cache, short_slot, re->id, short_tag, short_key_ptr, (uint8_t)input_len, 0, NULL, re->num_captures);
+            }
+            return 0;
+        }
+        if (re->req_is_prefix) {
+            dfa_search_start = (size_t)(hit - input);
+        }
+    }
+
     /* Tier 1 pure DFA fast path (exact_end && num_captures == 1): already O(N) table lookup */
     if (re->dfa && re->dfa->exact_end && re->num_captures == 1) {
         int32_t ms = 0, me = 0;
-        int32_t r = dfa_search(re->dfa, input, input_len, start_pos, sticky, &ms, &me);
+        int32_t r = dfa_search(re->dfa, input, input_len, dfa_search_start, sticky, &ms, &me);
         if (short_cache_active && r >= 0) {
             int32_t dfa_caps[2] = { ms, me };
             ch_re_short_store(
@@ -4061,7 +4462,7 @@ int32_t ch_re_exec_ascii(
     int has_dfa_start = 0;
     if (re->dfa && !sticky) {
         int32_t ms = 0;
-        int32_t r = dfa_search(re->dfa, input, input_len, start_pos, 0, &ms, NULL);
+        int32_t r = dfa_search(re->dfa, input, input_len, dfa_search_start, 0, &ms, NULL);
         if (r == 0) {
             if (short_cache_active) {
                 ch_re_short_store(short_cache, short_slot, re->id, short_tag, short_key_ptr, (uint8_t)input_len, 0, NULL, re->num_captures);
@@ -4199,6 +4600,16 @@ int32_t ch_re_test_ascii(
         if (dfa_bit_test(re->dfa->accept, 0) && (!re->dfa->anchored_start || start_pos == 0u)) {
             return 1;
         }
+        size_t test_start = start_pos;
+        if (!re->dfa->anchored_start && !re->anchored_start && re->req_lit_len >= 2u &&
+            (input_len - start_pos) >= 24u) {
+            const uint8_t *hit = ch_re_find_lit(
+                input + start_pos, input_len - start_pos,
+                re->req_lit, re->req_lit_len, re->req_lit_icase
+            );
+            if (!hit) return 0;
+            if (re->req_is_prefix) test_start = (size_t)(hit - input);
+        }
         if (input_len <= CH_RE_SHORT_MAX_LEN &&
             (max_steps == 0 || max_steps == CH_RE_DEFAULT_MAX_STEPS)) {
             ChReShortCache *sc = ch_re_short_cache_get();
@@ -4208,9 +4619,15 @@ int32_t ch_re_test_ascii(
                 const uint8_t *kptr = input;
                 if (re->alphabet) {
                     const uint8_t *alpha = re->alphabet;
-                    for (size_t i = 0; i < input_len; i++) {
-                        uint8_t b = input[i];
-                        kbuf[i] = b < 128u ? alpha[b] : b;
+                    size_t i = 0u;
+                    for (; i + 4u <= input_len; i += 4u) {
+                        kbuf[i] = alpha[input[i]];
+                        kbuf[i + 1u] = alpha[input[i + 1u]];
+                        kbuf[i + 2u] = alpha[input[i + 2u]];
+                        kbuf[i + 3u] = alpha[input[i + 3u]];
+                    }
+                    for (; i < input_len; i++) {
+                        kbuf[i] = alpha[input[i]];
                     }
                     kptr = kbuf;
                 }
@@ -4219,14 +4636,14 @@ int32_t ch_re_test_ascii(
                 if (ch_re_short_lookup(sc, re->id, tag, kptr, (uint8_t)input_len, h, &slot)) {
                     return (int32_t)sc->entries[slot].matched;
                 }
-                int32_t r = dfa_search(re->dfa, input, input_len, start_pos, 0, NULL, NULL);
+                int32_t r = dfa_search(re->dfa, input, input_len, test_start, 0, NULL, NULL);
                 if (r >= 0) {
                     ch_re_short_store(sc, slot, re->id, tag, kptr, (uint8_t)input_len, r, NULL, 0);
                 }
                 return r;
             }
         }
-        return dfa_search(re->dfa, input, input_len, start_pos, 0, NULL, NULL);
+        return dfa_search(re->dfa, input, input_len, test_start, 0, NULL, NULL);
     }
     int32_t caps[2] = {-1, -1};
     int32_t r = ch_re_exec_ascii(re, input, input_len, start_pos, sticky, caps, 2, max_steps);
@@ -4375,26 +4792,108 @@ int32_t ch_re_replace_ascii(
     int has_dollar = (replacement_len > 0 && memchr(replacement, '$', replacement_len) != NULL);
     if (has_dollar && re->num_captures > CH_RE_MAX_CAPTURES) return -1;
 
-    /* Tier-0 direct ASCII trim replace (^\s*|\s*$ or ^\s+|\s+$ with empty replacement). */
-    if (re->fast_kind == CH_RE_FAST_TRIM && global && !sticky && replacement_len == 0u) {
-        const uint64_t *m = re->masks[re->fast_class_idx].m;
-        size_t lead = ch_re_skip_mask(m, input, input_len, 0u);
-        size_t tail = input_len;
-        while (tail > lead && mask_test(m, input[tail - 1u])) tail--;
-        if (re->fast_class_min >= 1u && lead == 0u && tail == input_len) {
+    /* Tier-0 / Tier-1 direct ASCII /g replace loops when replacement has no '$' substitutions. */
+    if (!has_dollar && global && !sticky) {
+        if (re->fast_kind == CH_RE_FAST_TRIM && replacement_len == 0u) {
+            const uint64_t *m = re->masks[re->fast_class_idx].m;
+            size_t lead = ch_re_skip_mask(m, input, input_len, 0u);
+            size_t tail = input_len;
+            while (tail > lead && mask_test(m, input[tail - 1u])) tail--;
+            if (re->fast_class_min >= 1u && lead == 0u && tail == input_len) {
+                return 0;
+            }
+            size_t nlen = tail - lead;
+            ChReBuf trim_out = { inline_buf, 0, inline_buf ? inline_cap : 0, 0 };
+            if (nlen > 0u && !buf_append(&trim_out, input + lead, nlen)) {
+                if (trim_out.is_heap) free(trim_out.buf);
+                return -1;
+            }
+            *out_buf = trim_out.buf;
+            *out_len = trim_out.len;
+            *out_heap = trim_out.is_heap;
+            *out_matched = 1;
             return 0;
         }
-        size_t nlen = tail - lead;
-        ChReBuf trim_out = { inline_buf, 0, inline_buf ? inline_cap : 0, 0 };
-        if (nlen > 0u && !buf_append(&trim_out, input + lead, nlen)) {
-            if (trim_out.is_heap) free(trim_out.buf);
-            return -1;
+        if (re->fast_kind == CH_RE_FAST_NONE && !re->anchored_start &&
+            re->req_lit_len >= 2u && input_len >= 24u &&
+            !(re->dfa && re->dfa->anchored_start)) {
+            if (!ch_re_find_lit(input, input_len, re->req_lit, re->req_lit_len, re->req_lit_icase)) {
+                return 0;
+            }
         }
-        *out_buf = trim_out.buf;
-        *out_len = trim_out.len;
-        *out_heap = trim_out.is_heap;
-        *out_matched = 1;
-        return 0;
+        if ((re->fast_kind == CH_RE_FAST_LITERAL || re->fast_kind == CH_RE_FAST_LITERAL_ICASE) &&
+            !re->fast_bol && !re->fast_eol && !re->fast_wb_start && !re->fast_wb_end) {
+            const int ic = (re->fast_kind == CH_RE_FAST_LITERAL_ICASE);
+            const uint8_t *lit = re->lit_pool + re->fast_lit_off;
+            const size_t llen = re->fast_lit_len;
+            const uint8_t *hit = (llen <= input_len) ? ch_re_find_lit(input, input_len, lit, llen, ic) : NULL;
+            if (!hit) return 0;
+            ChReBuf lout = { inline_buf, 0, inline_buf ? inline_cap : 0, 0 };
+            size_t next_copy = 0u;
+            while (hit != NULL) {
+                size_t m0 = (size_t)(hit - input);
+                if (m0 > next_copy && !buf_append(&lout, input + next_copy, m0 - next_copy)) {
+                    if (lout.is_heap) free(lout.buf);
+                    return -1;
+                }
+                if (replacement_len > 0u && !buf_append(&lout, replacement, replacement_len)) {
+                    if (lout.is_heap) free(lout.buf);
+                    return -1;
+                }
+                next_copy = m0 + llen;
+                if (next_copy + llen > input_len) break;
+                hit = ch_re_find_lit(input + next_copy, input_len - next_copy, lit, llen, ic);
+            }
+            if (next_copy < input_len && !buf_append(&lout, input + next_copy, input_len - next_copy)) {
+                if (lout.is_heap) free(lout.buf);
+                return -1;
+            }
+            *out_buf = lout.buf;
+            *out_len = lout.len;
+            *out_heap = lout.is_heap;
+            *out_matched = 1;
+            return 0;
+        }
+        if (re->fast_kind == CH_RE_FAST_NONE && re->dfa && re->dfa->exact_end) {
+            const ChRegexDfa *dfa = re->dfa;
+            int32_t m0 = 0, m1 = 0;
+            int32_t r = dfa_search(dfa, input, input_len, 0u, 0, &m0, &m1);
+            if (r < 0) return -1;
+            if (r == 0) return 0;
+            ChReBuf dout = { inline_buf, 0, inline_buf ? inline_cap : 0, 0 };
+            size_t next_copy = 0u;
+            for (;;) {
+                size_t s0 = (size_t)m0, s1 = (size_t)m1;
+                if (s0 >= next_copy) {
+                    if (s0 > next_copy && !buf_append(&dout, input + next_copy, s0 - next_copy)) {
+                        if (dout.is_heap) free(dout.buf);
+                        return -1;
+                    }
+                    if (replacement_len > 0u && !buf_append(&dout, replacement, replacement_len)) {
+                        if (dout.is_heap) free(dout.buf);
+                        return -1;
+                    }
+                    next_copy = s1;
+                }
+                size_t next_pos = (s1 == s0) ? (s0 + 1u) : s1;
+                if (next_pos > input_len) break;
+                r = dfa_search(dfa, input, input_len, next_pos, 0, &m0, &m1);
+                if (r < 0) {
+                    if (dout.is_heap) free(dout.buf);
+                    return -1;
+                }
+                if (r == 0) break;
+            }
+            if (next_copy < input_len && !buf_append(&dout, input + next_copy, input_len - next_copy)) {
+                if (dout.is_heap) free(dout.buf);
+                return -1;
+            }
+            *out_buf = dout.buf;
+            *out_len = dout.len;
+            *out_heap = dout.is_heap;
+            *out_matched = 1;
+            return 0;
+        }
     }
 
     int32_t caps[CH_RE_MAX_CAPTURES * 2];
@@ -4492,7 +4991,7 @@ int32_t ch_re_replace_discard_ascii(
     if (!re) return -1;
     if (start_pos > input_len) return 0;
 
-    /* Direct Tier-0 discard paths (avoid per-match ch_re_exec_ascii re-entry in /g loops). */
+    /* Direct Tier-0 / Tier-1 discard paths (avoid per-match ch_re_exec_ascii re-entry in /g loops). */
     if (global && !sticky) {
         if (re->fast_kind == CH_RE_FAST_TRIM && replacement_len == 0u) {
             const uint64_t *m = re->masks[re->fast_class_idx].m;
@@ -4507,17 +5006,38 @@ int32_t ch_re_replace_discard_ascii(
             return 0;
         }
         if ((re->fast_kind == CH_RE_FAST_LITERAL || re->fast_kind == CH_RE_FAST_LITERAL_ICASE) &&
-            !re->fast_bol && !re->fast_eol && !re->fast_wb_start && !re->fast_wb_end) {
+            !re->fast_bol && !re->fast_eol) {
             const int ic = (re->fast_kind == CH_RE_FAST_LITERAL_ICASE);
             const uint8_t *lit = re->lit_pool + re->fast_lit_off;
             const size_t llen = re->fast_lit_len;
-            size_t pos = 0u;
             uint64_t matches = 0u;
-            while (pos + llen <= input_len) {
-                const uint8_t *hit = ch_re_find_lit(input + pos, input_len - pos, lit, llen, ic);
-                if (!hit) break;
-                matches++;
-                pos = (size_t)(hit - input) + llen;
+            if (!re->fast_wb_start && !re->fast_wb_end) {
+                matches = ch_re_count_lit(input, input_len, lit, llen, ic);
+            } else {
+                size_t pos = 0u;
+                while (pos + llen <= input_len) {
+                    const uint8_t *hit = ch_re_find_lit(input + pos, input_len - pos, lit, llen, ic);
+                    if (!hit) break;
+                    size_t p = (size_t)(hit - input);
+                    int ok = 1;
+                    if (re->fast_wb_start) {
+                        int lw = (p > 0u) && ch_re_is_word(input[p - 1u]);
+                        int rw = ch_re_is_word(input[p]);
+                        if (lw == rw) ok = 0;
+                    }
+                    if (ok && re->fast_wb_end) {
+                        size_t e = p + llen;
+                        int lw = ch_re_is_word(input[e - 1u]);
+                        int rw = (e < input_len) && ch_re_is_word(input[e]);
+                        if (lw == rw) ok = 0;
+                    }
+                    if (ok) {
+                        matches++;
+                        pos = p + llen;
+                    } else {
+                        pos = p + 1u;
+                    }
+                }
             }
             if (matches == 0u) return 0;
             uint64_t kept = (uint64_t)input_len - matches * (uint64_t)llen;
@@ -4529,21 +5049,108 @@ int32_t ch_re_replace_discard_ascii(
             *out_matched = 1;
             return 0;
         }
-        if (re->fast_kind == CH_RE_FAST_CLASS_PLUS && re->fast_class_min == 1u && re->fast_class_max == CH_RE_INF) {
+        if (re->fast_kind == CH_RE_FAST_CLASS_PLUS && !re->fast_wb_start && re->fast_class_min == 1u) {
             const uint64_t *m = re->masks[re->fast_class_idx].m;
+            if (re->fast_class_max == CH_RE_INF) {
+                size_t pos = 0u;
+                size_t next_copy = 0u;
+                uint64_t total_len = 0u;
+                int matched_any = 0;
+                while (pos < input_len) {
+                    pos = ch_re_find_mask(m, input, input_len, pos);
+                    if (pos >= input_len) break;
+                    size_t end = ch_re_skip_mask(m, input, input_len, pos + 1u);
+                    matched_any = 1;
+                    total_len += (uint64_t)(pos - next_copy) + (uint64_t)replacement_len;
+                    if (total_len > 0x0fffffffu) return -1;
+                    next_copy = end;
+                    pos = end;
+                }
+                if (!matched_any) return 0;
+                total_len += (uint64_t)(input_len - next_copy);
+                if (total_len > 0x0fffffffu) return -1;
+                *out_len = (size_t)total_len;
+                *out_matched = 1;
+                return 0;
+            }
+            if (re->fast_class_max == 1u) {
+                size_t pos = 0u;
+                uint64_t matches = 0u;
+                while (pos < input_len) {
+                    pos = ch_re_find_mask(m, input, input_len, pos);
+                    if (pos >= input_len) break;
+                    matches++;
+                    pos++;
+                }
+                if (matches == 0u) return 0;
+                uint64_t kept = (uint64_t)input_len - matches;
+                uint64_t added = matches * (uint64_t)replacement_len;
+                if (replacement_len > 0u && (added / (uint64_t)replacement_len != matches || kept + added > 0x0fffffffu)) {
+                    return -1;
+                }
+                *out_len = (size_t)(kept + added);
+                *out_matched = 1;
+                return 0;
+            }
+        }
+        if (re->fast_kind == CH_RE_FAST_LAZY_PAIR) {
+            const uint8_t d = re->fast_pair_delim;
             size_t pos = 0u;
             size_t next_copy = 0u;
             uint64_t total_len = 0u;
             int matched_any = 0;
-            while (pos < input_len) {
-                pos = ch_re_find_mask(m, input, input_len, pos);
-                if (pos >= input_len) break;
-                size_t end = ch_re_skip_mask(m, input, input_len, pos + 1u);
+            while (pos + 1u < input_len) {
+                const uint8_t *open = (const uint8_t *)memchr(input + pos, d, input_len - pos);
+                if (!open) break;
+                size_t op = (size_t)(open - input);
+                if (op + 1u >= input_len) break;
+                const uint8_t *close = (const uint8_t *)memchr(input + op + 1u, d, input_len - op - 1u);
+                if (!close) break;
+                size_t end = (size_t)(close - input) + 1u;
                 matched_any = 1;
-                total_len += (uint64_t)(pos - next_copy) + (uint64_t)replacement_len;
+                total_len += (uint64_t)(op - next_copy) + (uint64_t)replacement_len;
                 if (total_len > 0x0fffffffu) return -1;
                 next_copy = end;
                 pos = end;
+            }
+            if (!matched_any) return 0;
+            total_len += (uint64_t)(input_len - next_copy);
+            if (total_len > 0x0fffffffu) return -1;
+            *out_len = (size_t)total_len;
+            *out_matched = 1;
+            return 0;
+        }
+        if (re->fast_kind == CH_RE_FAST_NONE && !re->anchored_start &&
+            re->req_lit_len >= 2u && input_len >= 24u &&
+            !(re->dfa && re->dfa->anchored_start)) {
+            if (!ch_re_find_lit(input, input_len, re->req_lit, re->req_lit_len, re->req_lit_icase)) {
+                return 0;
+            }
+        }
+        if (re->fast_kind == CH_RE_FAST_NONE && re->dfa && re->dfa->exact_end) {
+            const ChRegexDfa *dfa = re->dfa;
+            size_t search_pos = 0u;
+            size_t next_copy = 0u;
+            uint64_t total_len = 0u;
+            int matched_any = 0;
+            for (;;) {
+                int32_t m0 = 0, m1 = 0;
+                int32_t r = dfa_search(dfa, input, input_len, search_pos, 0, &m0, &m1);
+                if (r < 0) return -1;
+                if (r == 0) break;
+                matched_any = 1;
+                size_t s0 = (size_t)m0, s1 = (size_t)m1;
+                if (s0 >= next_copy) {
+                    total_len += (uint64_t)(s0 - next_copy) + (uint64_t)replacement_len;
+                    if (total_len > 0x0fffffffu) return -1;
+                    next_copy = s1;
+                }
+                if (s1 == s0) {
+                    search_pos = s0 + 1u;
+                    if (search_pos > input_len) break;
+                } else {
+                    search_pos = s1;
+                }
             }
             if (!matched_any) return 0;
             total_len += (uint64_t)(input_len - next_copy);
@@ -5356,26 +5963,108 @@ int32_t ch_re_replace_utf8(
     int has_dollar = (replacement_len > 0 && memchr(replacement, '$', replacement_len) != NULL);
     if (has_dollar && re->num_captures > CH_RE_MAX_CAPTURES) return -1;
 
-    /* Tier-0 direct ASCII trim replace (^\s*|\s*$ or ^\s+|\s+$ with empty replacement). */
-    if (re->fast_kind == CH_RE_FAST_TRIM && global && !sticky && replacement_len == 0u) {
-        const uint64_t *m = re->masks[re->fast_class_idx].m;
-        size_t lead = ch_re_skip_mask(m, input, input_len, 0u);
-        size_t tail = input_len;
-        while (tail > lead && mask_test(m, input[tail - 1u])) tail--;
-        if (re->fast_class_min >= 1u && lead == 0u && tail == input_len) {
+    /* Tier-0 / Tier-1 direct ASCII /g replace loops when replacement has no '$' substitutions. */
+    if (!has_dollar && global && !sticky) {
+        if (re->fast_kind == CH_RE_FAST_TRIM && replacement_len == 0u) {
+            const uint64_t *m = re->masks[re->fast_class_idx].m;
+            size_t lead = ch_re_skip_mask(m, input, input_len, 0u);
+            size_t tail = input_len;
+            while (tail > lead && mask_test(m, input[tail - 1u])) tail--;
+            if (re->fast_class_min >= 1u && lead == 0u && tail == input_len) {
+                return 0;
+            }
+            size_t nlen = tail - lead;
+            ChReBuf trim_out = { inline_buf, 0, inline_buf ? inline_cap : 0, 0 };
+            if (nlen > 0u && !buf_append(&trim_out, input + lead, nlen)) {
+                if (trim_out.is_heap) free(trim_out.buf);
+                return -1;
+            }
+            *out_buf = trim_out.buf;
+            *out_len = trim_out.len;
+            *out_heap = trim_out.is_heap;
+            *out_matched = 1;
             return 0;
         }
-        size_t nlen = tail - lead;
-        ChReBuf trim_out = { inline_buf, 0, inline_buf ? inline_cap : 0, 0 };
-        if (nlen > 0u && !buf_append(&trim_out, input + lead, nlen)) {
-            if (trim_out.is_heap) free(trim_out.buf);
-            return -1;
+        if (re->fast_kind == CH_RE_FAST_NONE && !re->anchored_start &&
+            re->req_lit_len >= 2u && input_len >= 24u &&
+            !(re->dfa && re->dfa->anchored_start)) {
+            if (!ch_re_find_lit(input, input_len, re->req_lit, re->req_lit_len, re->req_lit_icase)) {
+                return 0;
+            }
         }
-        *out_buf = trim_out.buf;
-        *out_len = trim_out.len;
-        *out_heap = trim_out.is_heap;
-        *out_matched = 1;
-        return 0;
+        if ((re->fast_kind == CH_RE_FAST_LITERAL || re->fast_kind == CH_RE_FAST_LITERAL_ICASE) &&
+            !re->fast_bol && !re->fast_eol && !re->fast_wb_start && !re->fast_wb_end) {
+            const int ic = (re->fast_kind == CH_RE_FAST_LITERAL_ICASE);
+            const uint8_t *lit = re->lit_pool + re->fast_lit_off;
+            const size_t llen = re->fast_lit_len;
+            const uint8_t *hit = (llen <= input_len) ? ch_re_find_lit(input, input_len, lit, llen, ic) : NULL;
+            if (!hit) return 0;
+            ChReBuf lout = { inline_buf, 0, inline_buf ? inline_cap : 0, 0 };
+            size_t next_copy = 0u;
+            while (hit != NULL) {
+                size_t m0 = (size_t)(hit - input);
+                if (m0 > next_copy && !buf_append(&lout, input + next_copy, m0 - next_copy)) {
+                    if (lout.is_heap) free(lout.buf);
+                    return -1;
+                }
+                if (replacement_len > 0u && !buf_append(&lout, replacement, replacement_len)) {
+                    if (lout.is_heap) free(lout.buf);
+                    return -1;
+                }
+                next_copy = m0 + llen;
+                if (next_copy + llen > input_len) break;
+                hit = ch_re_find_lit(input + next_copy, input_len - next_copy, lit, llen, ic);
+            }
+            if (next_copy < input_len && !buf_append(&lout, input + next_copy, input_len - next_copy)) {
+                if (lout.is_heap) free(lout.buf);
+                return -1;
+            }
+            *out_buf = lout.buf;
+            *out_len = lout.len;
+            *out_heap = lout.is_heap;
+            *out_matched = 1;
+            return 0;
+        }
+        if (re->fast_kind == CH_RE_FAST_NONE && re->dfa && re->dfa->exact_end) {
+            const ChRegexDfa *dfa = re->dfa;
+            int32_t m0 = 0, m1 = 0;
+            int32_t r = dfa_search(dfa, input, input_len, 0u, 0, &m0, &m1);
+            if (r < 0) return -1;
+            if (r == 0) return 0;
+            ChReBuf dout = { inline_buf, 0, inline_buf ? inline_cap : 0, 0 };
+            size_t next_copy = 0u;
+            for (;;) {
+                size_t s0 = (size_t)m0, s1 = (size_t)m1;
+                if (s0 >= next_copy) {
+                    if (s0 > next_copy && !buf_append(&dout, input + next_copy, s0 - next_copy)) {
+                        if (dout.is_heap) free(dout.buf);
+                        return -1;
+                    }
+                    if (replacement_len > 0u && !buf_append(&dout, replacement, replacement_len)) {
+                        if (dout.is_heap) free(dout.buf);
+                        return -1;
+                    }
+                    next_copy = s1;
+                }
+                size_t next_pos = (s1 == s0) ? (s0 + 1u) : s1;
+                if (next_pos > input_len) break;
+                r = dfa_search(dfa, input, input_len, next_pos, 0, &m0, &m1);
+                if (r < 0) {
+                    if (dout.is_heap) free(dout.buf);
+                    return -1;
+                }
+                if (r == 0) break;
+            }
+            if (next_copy < input_len && !buf_append(&dout, input + next_copy, input_len - next_copy)) {
+                if (dout.is_heap) free(dout.buf);
+                return -1;
+            }
+            *out_buf = dout.buf;
+            *out_len = dout.len;
+            *out_heap = dout.is_heap;
+            *out_matched = 1;
+            return 0;
+        }
     }
 
     int32_t caps[CH_RE_MAX_CAPTURES * 2];

@@ -1007,52 +1007,67 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_new_arr_buf(CH_TC_PARAMS) {
         const uint32_t arrOff = stOff + stSz;
         curPtr = arrOff + arrSz;
         const uint32_t *entries = litTbl->arrEntries + desc.entryOffset;
-        const uint64_t *strPool = fm->strPool;
         uint8_t *dstElems = cage + stOff + sizeof(ChSmallValueArrayCell);
-        for (uint32_t i = 0u; i < count; i++) {
-            const uint32_t packed = entries[i];
-            if (__builtin_expect((packed & 7u) == CH_LIT_SMI, 1)) {
-                memcpy(dstElems + (size_t)i * 4u, &packed, 4u);
-                continue;
+        if (__builtin_expect((desc.flags & CH_LIT_ARR_ALL_SMI) != 0u, 1)) {
+            uint32_t i = 0u;
+            const uint8_t *srcBytes = (const uint8_t *)entries;
+            for (; i + 2u <= count; i += 2u) {
+                __asm__("" : "+r"(dstElems));
+                uint64_t pair;
+                memcpy(&pair, srcBytes + (size_t)i * 4u, 8u);
+                memcpy(dstElems + (size_t)i * 4u, &pair, 8u);
             }
-            uint32_t sv;
-            const uint32_t kind = packed & 7u;
-            if (kind == CH_LIT_STR_IDX) {
-                const uint32_t sIdx = packed >> 3;
-                if (__builtin_expect(sIdx >= fm->numStrings, 0)) CH_TC_TAIL(ch_tc_new_arr_buf_slow);
-                const uint64_t sVal = strPool[sIdx];
-                if (__builtin_expect(sVal == 0u, 0)) CH_TC_TAIL(ch_tc_new_arr_buf_slow);
-                sv = ch_as_ptr(sVal) | CH_STAG_STRING;
-            } else if (kind == CH_LIT_DOUBLE) {
-                const uint32_t dIdx = packed >> 3;
-                if (__builtin_expect(dIdx >= litTbl->doubleCount, 0)) CH_TC_TAIL(ch_tc_new_arr_buf_slow);
-                const uint32_t dbSz = (uint32_t)((sizeof(ChBoxedDoubleCell) + 7u) & ~7u);
-                if (__builtin_expect((uint64_t)curPtr + (uint64_t)dbSz > (uint64_t)vm->nurseryEnd, 0)) {
-                    CH_TC_TAIL(ch_tc_new_arr_buf_slow);
+            if (i < count) {
+                uint32_t last = entries[i];
+                memcpy(dstElems + (size_t)i * 4u, &last, 4u);
+            }
+        } else {
+            const uint64_t *strPool = fm->strPool;
+            for (uint32_t i = 0u; i < count; i++) {
+                const uint32_t packed = entries[i];
+                if (__builtin_expect((packed & 7u) == CH_LIT_SMI, 1)) {
+                    memcpy(dstElems + (size_t)i * 4u, &packed, 4u);
+                    continue;
                 }
-                const uint32_t dbOff = curPtr;
-                curPtr += dbSz;
-                ChBoxedDoubleCell db;
-                db.header.kind = CH_CELL_BOXED_DOUBLE;
-                db.header.flags = (uint8_t)(CH_FLAG_BOXED_OWNED | aFlags);
-                db.header.aux = 0;
-                db.header.extra = 0;
-                double rawD;
-                memcpy(&rawD, &litTbl->doubles[dIdx], sizeof(double));
-                uint64_t dbits = ch_f64_to_u64(rawD);
-                memcpy(&db.value, &dbits, sizeof(dbits));
-                memcpy(cage + dbOff, &db, sizeof(db));
-                sv = dbOff | CH_STAG_BOXED_DOUBLE;
-            } else if (kind == CH_LIT_FALSE) {
-                sv = CH_SV_FALSE;
-            } else if (kind == CH_LIT_TRUE) {
-                sv = CH_SV_TRUE;
-            } else if (kind == CH_LIT_NULL) {
-                sv = CH_SV_NULL;
-            } else {
-                sv = CH_SV_UNDEFINED;
+                uint32_t sv;
+                const uint32_t kind = packed & 7u;
+                if (kind == CH_LIT_STR_IDX) {
+                    const uint32_t sIdx = packed >> 3;
+                    if (__builtin_expect(sIdx >= fm->numStrings, 0)) CH_TC_TAIL(ch_tc_new_arr_buf_slow);
+                    const uint64_t sVal = strPool[sIdx];
+                    if (__builtin_expect(sVal == 0u, 0)) CH_TC_TAIL(ch_tc_new_arr_buf_slow);
+                    sv = ch_as_ptr(sVal) | CH_STAG_STRING;
+                } else if (kind == CH_LIT_DOUBLE) {
+                    const uint32_t dIdx = packed >> 3;
+                    if (__builtin_expect(dIdx >= litTbl->doubleCount, 0)) CH_TC_TAIL(ch_tc_new_arr_buf_slow);
+                    const uint32_t dbSz = (uint32_t)((sizeof(ChBoxedDoubleCell) + 7u) & ~7u);
+                    if (__builtin_expect((uint64_t)curPtr + (uint64_t)dbSz > (uint64_t)vm->nurseryEnd, 0)) {
+                        CH_TC_TAIL(ch_tc_new_arr_buf_slow);
+                    }
+                    const uint32_t dbOff = curPtr;
+                    curPtr += dbSz;
+                    ChBoxedDoubleCell db;
+                    db.header.kind = CH_CELL_BOXED_DOUBLE;
+                    db.header.flags = (uint8_t)(CH_FLAG_BOXED_OWNED | aFlags);
+                    db.header.aux = 0;
+                    db.header.extra = 0;
+                    double rawD;
+                    memcpy(&rawD, &litTbl->doubles[dIdx], sizeof(double));
+                    uint64_t dbits = ch_f64_to_u64(rawD);
+                    memcpy(&db.value, &dbits, sizeof(dbits));
+                    memcpy(cage + dbOff, &db, sizeof(db));
+                    sv = dbOff | CH_STAG_BOXED_DOUBLE;
+                } else if (kind == CH_LIT_FALSE) {
+                    sv = CH_SV_FALSE;
+                } else if (kind == CH_LIT_TRUE) {
+                    sv = CH_SV_TRUE;
+                } else if (kind == CH_LIT_NULL) {
+                    sv = CH_SV_NULL;
+                } else {
+                    sv = CH_SV_UNDEFINED;
+                }
+                memcpy(dstElems + (size_t)i * 4u, &sv, 4u);
             }
-            memcpy(dstElems + (size_t)i * 4u, &sv, 4u);
         }
         ChSmallValueArrayCell sa = { { CH_CELL_SV_ARRAY, aFlags, 0, cap }, count, 0 };
         memcpy(cage + stOff, &sa, sizeof(sa));
@@ -4313,6 +4328,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_microtask_next(CH_TC_PARAMS) {
     ch_frame_store_ids(fp, fnId, clOff);
     ch_frame_store_argc_dst(fp, (uint16_t)argc, 0u);
     fp->tryDepth = 0;
+    fp->pad = 0u;
     vm->microtaskCurSwallow = entry.swallowJSException;
     fm = cfm;
     ip = cfm->code;
@@ -6744,6 +6760,7 @@ static CH_NOINLINE int32_t chamois_drain_c_microtasks_tail(ChVmState *vm, int32_
     frame->argc = (uint16_t)argc;
     frame->dstReg = 0;
     frame->tryDepth = 0;
+    frame->pad = 0u;
 
     ChCallFrame *prevEntry = vm->entryFp;
     uint64_t *prevOutRet = vm->dispatchOutRet;

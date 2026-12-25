@@ -398,12 +398,21 @@ extension JSVM {
         let e = oldGenRegExpCache[idx]
         if let nr = e.nativeRegex, !e.hasNamedGroups, e.patOff != 0 {
             let numRanges = UInt32(max(1, Int(ch_re_capture_count(nr))))
+            var fKind: UInt8 = 0
+            var fLitLen: UInt8 = 0
+            var fLit: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0, 0)
+            withUnsafeMutableBytes(of: &fLit) { raw in
+                ch_re_inline_fast_info(nr, &fKind, &fLitLen, raw.baseAddress!.assumingMemoryBound(to: UInt8.self))
+            }
             buf[idx] = ChRegExpFastEntry(
                 patOff: e.patOff,
                 flgOff: e.flgOff,
                 flagsRaw: UInt32(e.flagsRaw),
                 numRanges: numRanges,
-                nativeRegex: UnsafeMutableRawPointer(nr)
+                nativeRegex: UnsafeMutableRawPointer(nr),
+                fastMatchKind: fKind,
+                fastLitLen: fLitLen,
+                fastLit: fLit
             )
             statePtr.pointee.regExpCacheEpoch = UInt32(truncatingIfNeeded: majorEpoch)
         } else {

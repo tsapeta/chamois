@@ -3056,7 +3056,12 @@ enum ArrayLoopOpt {
             nextValId += 1
         }
 
+        var skipNextCount = 0
         for (idx, ins) in spec.body.enumerated() {
+            if skipNextCount > 0 {
+                skipNextCount -= 1
+                continue
+            }
             if spec.internalLabelPcs.contains(ins.pc) {
                 out += "\(lbl(ins.pc)):\n"
                 regValId.removeAll(keepingCapacity: true)
@@ -3100,6 +3105,42 @@ enum ArrayLoopOpt {
             if let ha = spec.hoistedArrayAtPc[ins.pc] {
                 defFresh(ha.dstReg)
                 continue
+            }
+
+            // Tree-height reduction on proven-no-overflow exact integer `((a + b) + (x * y))`:
+            // reassociate as `a + (b + (x * y))` so independent `b + (x * y)` executes off the
+            // loop-carried dependency chain of `a` (e.g., carry propagation in BigInt `am3`).
+            if mode.isInt64 && ins.op == UInt32(CH_OP_ADD.rawValue) && idx + 2 < spec.body.count &&
+               dstIsInt(ins.pc) && noOverflowAt(ins.pc) {
+                let i1 = spec.body[idx + 1]
+                let i2 = spec.body[idx + 2]
+                let noSpecial12 = !spec.internalLabelPcs.contains(i1.pc) && !spec.internalLabelPcs.contains(i2.pc) &&
+                    !spec.skippedPcs.contains(i1.pc) && !spec.skippedPcs.contains(i2.pc) &&
+                    !spec.skipRequireObjPcs.contains(i1.pc) && !spec.skipRequireObjPcs.contains(i2.pc) &&
+                    spec.fusedToPropKeyAtPc[i1.pc] == nil && spec.fusedToPropKeyAtPc[i2.pc] == nil &&
+                    spec.hoistedScalarAtPc[i1.pc] == nil && spec.hoistedScalarAtPc[i2.pc] == nil &&
+                    spec.hoistedArrayAtPc[i1.pc] == nil && spec.hoistedArrayAtPc[i2.pc] == nil
+                if noSpecial12 &&
+                   i1.op == UInt32(CH_OP_MUL.rawValue) && dstIsInt(i1.pc) && noOverflowAt(i1.pc) && mulNzAt(i1.pc) == .noGuard &&
+                   i2.op == UInt32(CH_OP_ADD.rawValue) && dstIsInt(i2.pc) && noOverflowAt(i2.pc) &&
+                   i1.b != ins.a && i1.c != ins.a &&
+                   ((i2.b == ins.a && i2.c == i1.a) || (i2.b == i1.a && i2.c == ins.a)) {
+                    let tLiveAfter = idx + 3 < spec.liveInAtBodyIdx.count ? spec.liveInAtBodyIdx[idx + 3].contains(ins.a) : true
+                    let mLiveAfter = idx + 3 < spec.liveInAtBodyIdx.count ? spec.liveInAtBodyIdx[idx + 3].contains(i1.a) : true
+                    out += "\(ind){ int64_t _ta = _i\(ins.b); int64_t _tb = _i\(ins.c); int64_t _tm = _i\(i1.b) * _i\(i1.c);"
+                    if tLiveAfter && ins.a != i1.a && ins.a != i2.a {
+                        out += " _i\(ins.a) = _ta + _tb;"
+                    }
+                    if mLiveAfter && i1.a != i2.a {
+                        out += " _i\(i1.a) = _tm;"
+                    }
+                    out += " _i\(i2.a) = (int64_t)((uint64_t)_ta + ((uint64_t)_tb + (uint64_t)_tm)); }\n"
+                    defFresh(ins.a)
+                    defFresh(i1.a)
+                    defFresh(i2.a)
+                    skipNextCount = 2
+                    continue
+                }
             }
 
             switch ins.op {

@@ -191,13 +191,53 @@ enum SpecializedLoop {
     /// `Int32Array`, `Uint32Array`, `Uint8Array`, `Uint8ClampedArray`, etc.) with hoisted
     /// type, detachment, immutability, alignment, bounds, and disjointness guards for NEON vectorization.
     case typedArrayKernel(TypedArrayKernelSpec)
+    /// Counted loop over a class-encapsulated `PACKED_SV` array (`for (i = 0; i < obj.size(); i++) obj.at(i).act()`,
+    /// 1-hop or 2-hop delegating getters) dispatching 0-arg non-allocating `InlineLeafSpec` methods directly from
+    /// preheader-verified `CH_PIC_PROTO_METHOD` entries with preheader shape-disjoint alias freedom.
+    case delegatingArrayMethodLoop(DelegatingArrayMethodLoopSpec)
+}
+
+struct DelegatingArrayGetterPair {
+    /// 1-hop: `[arrPropIC]`. 2-hop: `[outerPropIC, innerPropIC]`.
+    let sizeFnId: Int
+    let atFnId: Int
+    let innerSizeFnId: Int?       // nil for 1-hop
+    let innerAtFnId: Int?         // nil for 1-hop
+    let outerSizePropIC: UInt32?  // nil for 1-hop
+    let outerAtPropIC: UInt32?    // nil for 1-hop
+    let innerSizeMethodIC: UInt32? // nil for 1-hop
+    let innerAtMethodIC: UInt32?   // nil for 1-hop
+    let arrSizePropIC: UInt32
+    let arrAtPropIC: UInt32
+}
+
+struct DelegatingActionLeaf {
+    let fnId: Int
+    let isNoOp: Bool
+    let setPropICs: [UInt32]
+}
+
+struct DelegatingArrayMethodLoopSpec {
+    let loopTopPc: Int
+    let afterPc: Int
+    let counterReg: Int
+    let containerReg: Int
+    let condReg: Int
+    let sizeMethodIC: UInt32
+    let atMethodIC: UInt32
+    let actionMethodIC: UInt32
+    let getterPair: DelegatingArrayGetterPair
+    let actionLeaves: [DelegatingActionLeaf]
 }
 
 enum LoopOpt {
     static func detectLoops(
         insts: [DecodedInst],
         consts: [Double],
+        atoms: [String] = [],
         inlineLeaves: [InlineLeafSpec] = [],
+        inlineLeavesById: [Int: InlineLeafSpec] = [:],
+        propCandidates: [String: [Int]] = [:],
         unboxedSpecs: [Int: UnboxedNumSpec] = [:],
         paramTypeHints: [TypeHint] = [],
         catchPcs: Set<Int> = [],
@@ -360,6 +400,24 @@ enum LoopOpt {
             ) {
                 labelPcs.insert(afterPc)
                 result[loopTopPc] = arrLeaf
+                continue
+            }
+
+            // Check Pattern 5b: Delegating array-backed getter + 0-arg InlineLeaf method dispatch loop
+            if !inlineLeavesById.isEmpty && !atoms.isEmpty,
+               let delLoop = matchDelegatingArrayMethodLoop(
+                   loopTopPc: loopTopPc,
+                   afterPc: afterPc,
+                   header: header,
+                   condReg: condReg,
+                   body: body,
+                   atoms: atoms,
+                   inlineLeavesById: inlineLeavesById,
+                   propCandidates: propCandidates,
+                   liveOutAtAfterPc: liveAtPc(afterPc)
+               ) {
+                labelPcs.insert(afterPc)
+                result[loopTopPc] = .delegatingArrayMethodLoop(delLoop)
                 continue
             }
 
@@ -2148,7 +2206,516 @@ enum LoopOpt {
 
         case .typedArrayKernel(let spec):
             TypedArrayLoopOpt.emitKernel(spec, fnConsts: fnConsts, into: &out)
+
+        case .delegatingArrayMethodLoop(let spec):
+            emitDelegatingArrayMethodLoop(spec, curFnId: curFnId, prefix: prefix, into: &out)
         }
+    }
+
+    private struct MatchedArrayGetter {
+        let fnId: Int
+        let propAtoms: [UInt32]
+        let outerPropIC: UInt32?
+        let innerMethodIC: UInt32?
+        let innerFnId: Int?
+        let arrPropIC: UInt32
+    }
+
+    private static func matchLengthGetter(_ spec: InlineLeafSpec, inlineLeavesById: [Int: InlineLeafSpec]) -> MatchedArrayGetter? {
+        guard spec.numParams == 0, !spec.allocates, !spec.mutatesExisting, !spec.hasColdBailout,
+              spec.inlineNativeCalls.isEmpty, spec.inlineConstructs.isEmpty else {
+            return nil
+        }
+        var thisReg = -1
+        var propReg = -1
+        var propAtom: UInt32 = 0
+        var propIC: UInt32 = 0
+        var resReg = -1
+        var innerMethodIC: UInt32? = nil
+        var innerGetter: MatchedArrayGetter? = nil
+        for ins in spec.insts {
+            switch ins.op {
+            case UInt32(CH_OP_NOP.rawValue):
+                break
+            case UInt32(CH_OP_LOAD_THIS.rawValue):
+                guard ins.b <= 1, thisReg == -1 else { return nil }
+                thisReg = ins.a
+            case UInt32(CH_OP_GET_PROP.rawValue):
+                guard ins.b == thisReg, propReg == -1 else { return nil }
+                propReg = ins.a; propAtom = ins.extAtom; propIC = ins.extIC
+            case UInt32(CH_OP_GET_LENGTH.rawValue):
+                guard ins.b == propReg, resReg == -1, innerGetter == nil else { return nil }
+                resReg = ins.a
+            case UInt32(CH_OP_CALL_METHOD.rawValue):
+                guard ins.b == propReg, ins.c == 0, resReg == -1, innerGetter == nil,
+                      let cands = spec.nestedCallCandidates[ins.pc] else { return nil }
+                var found: MatchedArrayGetter? = nil
+                for cid in cands {
+                    if let childSpec = inlineLeavesById[cid],
+                       let m = matchLengthGetter(childSpec, inlineLeavesById: [:]),
+                       m.innerFnId == nil {
+                        found = m
+                        break
+                    }
+                }
+                guard let inner = found else { return nil }
+                innerGetter = inner
+                innerMethodIC = ins.extIC
+                resReg = ins.a
+            case UInt32(CH_OP_RET.rawValue):
+                guard ins.a == resReg, resReg != -1 else { return nil }
+                if let inner = innerGetter {
+                    return MatchedArrayGetter(
+                        fnId: spec.fnId,
+                        propAtoms: [propAtom] + inner.propAtoms,
+                        outerPropIC: propIC,
+                        innerMethodIC: innerMethodIC,
+                        innerFnId: inner.fnId,
+                        arrPropIC: inner.arrPropIC
+                    )
+                }
+                return MatchedArrayGetter(
+                    fnId: spec.fnId,
+                    propAtoms: [propAtom],
+                    outerPropIC: nil,
+                    innerMethodIC: nil,
+                    innerFnId: nil,
+                    arrPropIC: propIC
+                )
+            default:
+                return nil
+            }
+        }
+        return nil
+    }
+
+    private static func matchElemGetter(_ spec: InlineLeafSpec, inlineLeavesById: [Int: InlineLeafSpec]) -> MatchedArrayGetter? {
+        guard spec.numParams == 1, !spec.allocates, !spec.mutatesExisting, !spec.hasColdBailout,
+              spec.inlineNativeCalls.isEmpty, spec.inlineConstructs.isEmpty else {
+            return nil
+        }
+        var thisReg = -1
+        var idxRegs: Set<Int> = [0]
+        var propReg = -1
+        var propAtom: UInt32 = 0
+        var propIC: UInt32 = 0
+        var resReg = -1
+        var innerMethodIC: UInt32? = nil
+        var innerGetter: MatchedArrayGetter? = nil
+        for ins in spec.insts {
+            switch ins.op {
+            case UInt32(CH_OP_NOP.rawValue):
+                break
+            case UInt32(CH_OP_LOAD_THIS.rawValue):
+                guard ins.b <= 1, thisReg == -1 else { return nil }
+                thisReg = ins.a
+                idxRegs.remove(ins.a)
+            case UInt32(CH_OP_MOVE.rawValue):
+                if idxRegs.contains(ins.b) { idxRegs.insert(ins.a) } else { idxRegs.remove(ins.a) }
+                if ins.a == thisReg { thisReg = -1 }
+                if ins.a == propReg { propReg = -1 }
+            case UInt32(CH_OP_GET_PROP.rawValue):
+                guard ins.b == thisReg, propReg == -1 else { return nil }
+                propReg = ins.a; propAtom = ins.extAtom; propIC = ins.extIC
+                idxRegs.remove(ins.a)
+            case UInt32(CH_OP_GET_ELEM.rawValue):
+                guard ins.b == propReg, idxRegs.contains(ins.c), resReg == -1, innerGetter == nil else { return nil }
+                resReg = ins.a
+                idxRegs.remove(ins.a)
+            case UInt32(CH_OP_CALL_METHOD.rawValue):
+                guard ins.b == propReg, ins.c == 1, idxRegs.contains(ins.b + 1),
+                      resReg == -1, innerGetter == nil,
+                      let cands = spec.nestedCallCandidates[ins.pc] else { return nil }
+                var found: MatchedArrayGetter? = nil
+                for cid in cands {
+                    if let childSpec = inlineLeavesById[cid],
+                       let m = matchElemGetter(childSpec, inlineLeavesById: [:]),
+                       m.innerFnId == nil {
+                        found = m
+                        break
+                    }
+                }
+                guard let inner = found else { return nil }
+                innerGetter = inner
+                innerMethodIC = ins.extIC
+                resReg = ins.a
+                idxRegs.remove(ins.a)
+            case UInt32(CH_OP_RET.rawValue):
+                guard ins.a == resReg, resReg != -1 else { return nil }
+                if let inner = innerGetter {
+                    return MatchedArrayGetter(
+                        fnId: spec.fnId,
+                        propAtoms: [propAtom] + inner.propAtoms,
+                        outerPropIC: propIC,
+                        innerMethodIC: innerMethodIC,
+                        innerFnId: inner.fnId,
+                        arrPropIC: inner.arrPropIC
+                    )
+                }
+                return MatchedArrayGetter(
+                    fnId: spec.fnId,
+                    propAtoms: [propAtom],
+                    outerPropIC: nil,
+                    innerMethodIC: nil,
+                    innerFnId: nil,
+                    arrPropIC: propIC
+                )
+            default:
+                return nil
+            }
+        }
+        return nil
+    }
+
+    private static func isNoOpLeaf(_ spec: InlineLeafSpec) -> Bool {
+        guard !spec.allocates, !spec.mutatesExisting, !spec.hasColdBailout,
+              spec.nestedCallCandidates.isEmpty, spec.inlineNativeCalls.isEmpty, spec.inlineConstructs.isEmpty else {
+            return false
+        }
+        for ins in spec.insts {
+            switch ins.op {
+            case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_RET.rawValue):
+                break
+            default:
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func matchDelegatingArrayMethodLoop(
+        loopTopPc: Int,
+        afterPc: Int,
+        header: [DecodedInst],
+        condReg: Int,
+        body: [DecodedInst],
+        atoms: [String],
+        inlineLeavesById: [Int: InlineLeafSpec],
+        propCandidates: [String: [Int]],
+        liveOutAtAfterPc: [Int]?
+    ) -> DelegatingArrayMethodLoopSpec? {
+        // Header: [optional MOVEs], CALL_METHOD sizeDst = cont.<size>(), LT condReg = counterReg < sizeDst
+        guard header.count >= 2, let cmp = header.last,
+              cmp.op == UInt32(CH_OP_LT.rawValue), cmp.a == condReg else {
+            return nil
+        }
+        let counterReg = cmp.b
+        let sizeDst = cmp.c
+        var alias: [Int: Int] = [:]
+        var sizeCall: DecodedInst? = nil
+        var writtenScratch: Set<Int> = [condReg]
+        for ins in header.dropLast() {
+            switch ins.op {
+            case UInt32(CH_OP_NOP.rawValue):
+                break
+            case UInt32(CH_OP_MOVE.rawValue):
+                alias[ins.a] = alias[ins.b] ?? ins.b
+                writtenScratch.insert(ins.a)
+            case UInt32(CH_OP_CALL_METHOD.rawValue):
+                guard ins.c == 0, ins.a == sizeDst, sizeCall == nil else { return nil }
+                sizeCall = ins
+                writtenScratch.insert(ins.a)
+            default:
+                return nil
+            }
+        }
+        guard let sc = sizeCall else { return nil }
+        let containerReg = alias[sc.b] ?? sc.b
+        guard containerReg != counterReg else { return nil }
+
+        // Body: [optional MOVEs], CALL_METHOD item = cont.<at>(counter), [optional MOVEs],
+        //       CALL_METHOD _ = item.<action>(), INC_REG counter (or LOAD_INT 1; ADD counter)
+        var bodyAlias: [Int: Int] = [:]
+        var atCall: DecodedInst? = nil
+        var actionCall: DecodedInst? = nil
+        var incremented = false
+        var constOneRegs: Set<Int> = []
+        for ins in body {
+            switch ins.op {
+            case UInt32(CH_OP_NOP.rawValue):
+                break
+            case UInt32(CH_OP_MOVE.rawValue):
+                guard ins.a != containerReg, ins.a != counterReg else { return nil }
+                bodyAlias[ins.a] = bodyAlias[ins.b] ?? ins.b
+                constOneRegs.remove(ins.a)
+                writtenScratch.insert(ins.a)
+            case UInt32(CH_OP_LOAD_INT.rawValue):
+                guard ins.sbx == 1, ins.a != containerReg, ins.a != counterReg else { return nil }
+                constOneRegs.insert(ins.a)
+                bodyAlias.removeValue(forKey: ins.a)
+                writtenScratch.insert(ins.a)
+            case UInt32(CH_OP_CALL_METHOD.rawValue):
+                if atCall == nil {
+                    guard ins.c == 1 else { return nil }
+                    let rcv = bodyAlias[ins.b] ?? ins.b
+                    let arg0 = bodyAlias[ins.b + 1] ?? (ins.b + 1)
+                    guard rcv == containerReg, arg0 == counterReg,
+                          ins.a != containerReg, ins.a != counterReg else { return nil }
+                    atCall = ins
+                    bodyAlias.removeValue(forKey: ins.a)
+                    writtenScratch.insert(ins.a)
+                } else if actionCall == nil {
+                    guard ins.c == 0, let ac = atCall else { return nil }
+                    let rcv = bodyAlias[ins.b] ?? ins.b
+                    guard rcv == ac.a, ins.a != containerReg, ins.a != counterReg else { return nil }
+                    actionCall = ins
+                    bodyAlias.removeValue(forKey: ins.a)
+                    writtenScratch.insert(ins.a)
+                } else {
+                    return nil
+                }
+            case UInt32(CH_OP_INC_REG.rawValue):
+                guard ins.a == counterReg, actionCall != nil, !incremented else { return nil }
+                incremented = true
+            case UInt32(CH_OP_ADD.rawValue):
+                guard ins.a == counterReg, actionCall != nil, !incremented,
+                      (ins.b == counterReg && constOneRegs.contains(ins.c)) ||
+                      (ins.c == counterReg && constOneRegs.contains(ins.b)) else { return nil }
+                incremented = true
+            default:
+                return nil
+            }
+        }
+        guard let atC = atCall, let actC = actionCall, incremented else { return nil }
+        // Scratch registers written inside the loop must not be live after loop exit (only counterReg and condReg are restored).
+        writtenScratch.remove(counterReg)
+        writtenScratch.remove(condReg)
+        if let liveOut = liveOutAtAfterPc {
+            for r in liveOut where writtenScratch.contains(r) {
+                return nil
+            }
+        } else {
+            return nil
+        }
+
+        let sizeAtomIdx = Int(sc.extAtom)
+        let atAtomIdx = Int(atC.extAtom)
+        let actAtomIdx = Int(actC.extAtom)
+        guard sizeAtomIdx < atoms.count, atAtomIdx < atoms.count, actAtomIdx < atoms.count else { return nil }
+        let sizeCands = propCandidates[atoms[sizeAtomIdx]] ?? []
+        let atCands = propCandidates[atoms[atAtomIdx]] ?? []
+        let actCands = propCandidates[atoms[actAtomIdx]] ?? []
+
+        var matchedPair: DelegatingArrayGetterPair? = nil
+        outerLoop: for sid in sizeCands {
+            guard let sSpec = inlineLeavesById[sid],
+                  let sMatch = matchLengthGetter(sSpec, inlineLeavesById: inlineLeavesById) else { continue }
+            for aid in atCands {
+                guard let aSpec = inlineLeavesById[aid],
+                      let aMatch = matchElemGetter(aSpec, inlineLeavesById: inlineLeavesById) else { continue }
+                if sMatch.propAtoms == aMatch.propAtoms && (sMatch.innerFnId == nil) == (aMatch.innerFnId == nil) {
+                    matchedPair = DelegatingArrayGetterPair(
+                        sizeFnId: sMatch.fnId,
+                        atFnId: aMatch.fnId,
+                        innerSizeFnId: sMatch.innerFnId,
+                        innerAtFnId: aMatch.innerFnId,
+                        outerSizePropIC: sMatch.outerPropIC,
+                        outerAtPropIC: aMatch.outerPropIC,
+                        innerSizeMethodIC: sMatch.innerMethodIC,
+                        innerAtMethodIC: aMatch.innerMethodIC,
+                        arrSizePropIC: sMatch.arrPropIC,
+                        arrAtPropIC: aMatch.arrPropIC
+                    )
+                    break outerLoop
+                }
+            }
+        }
+        guard let getterPair = matchedPair else { return nil }
+
+        var actionLeaves: [DelegatingActionLeaf] = []
+        for cid in actCands {
+            guard let spec = inlineLeavesById[cid],
+                  spec.numParams == 0,
+                  !spec.allocates,
+                  spec.inlineConstructs.isEmpty,
+                  spec.inlineNativeCalls.isEmpty else { continue }
+            var setICs: [UInt32] = []
+            var safe = true
+            for ins in spec.insts {
+                if ins.op == UInt32(CH_OP_SET_ELEM.rawValue) || ins.op == UInt32(CH_OP_SET_GLOBAL.rawValue) {
+                    safe = false; break
+                }
+                if ins.op == UInt32(CH_OP_SET_PROP.rawValue) {
+                    if !setICs.contains(ins.extIC) { setICs.append(ins.extIC) }
+                }
+            }
+            guard safe else { continue }
+            actionLeaves.append(DelegatingActionLeaf(fnId: cid, isNoOp: isNoOpLeaf(spec), setPropICs: setICs))
+        }
+        guard !actionLeaves.isEmpty else { return nil }
+
+        return DelegatingArrayMethodLoopSpec(
+            loopTopPc: loopTopPc,
+            afterPc: afterPc,
+            counterReg: counterReg,
+            containerReg: containerReg,
+            condReg: condReg,
+            sizeMethodIC: sc.extIC,
+            atMethodIC: atC.extIC,
+            actionMethodIC: actC.extIC,
+            getterPair: getterPair,
+            actionLeaves: actionLeaves
+        )
+    }
+
+    private static func emitDelegatingArrayMethodLoop(
+        _ spec: DelegatingArrayMethodLoopSpec,
+        curFnId: Int,
+        prefix: String,
+        into out: inout String
+    ) {
+        let gp = spec.getterPair
+        let is2Hop = gp.innerSizeFnId != nil
+        out += "    /* Specialized delegating array method loop @pc \(spec.loopTopPc) */\n"
+        out += "    if (__builtin_expect(!vm->hasFuelLimit && vm->debugFlags == 0 && vm->gcStress == 0 && ch_is_number(r\(spec.counterReg)) && ch_is_object(r\(spec.containerReg)), 1)) {\n"
+        out += "        double _cd = ch_u64_to_f64(r\(spec.counterReg));\n"
+        out += "        if (__builtin_expect(_cd >= 0.0 && _cd <= 2147483647.0 && (double)(uint32_t)_cd == _cd, 1)) {\n"
+        out += "            uint32_t _ep = vm->picEpoch;\n"
+        out += "            uint32_t _baseFn = _curFnId - \(curFnId)u;\n"
+        out += "            uint32_t _contOff = ch_as_ptr(r\(spec.containerReg));\n"
+        out += "            uint64_t _szCal = CH_ETAG_UNDEFINED, _atCal = CH_ETAG_UNDEFINED;\n"
+        out += "            if (__builtin_expect(_contOff != 0u && ch_aot_leaf_get_method(vm, cage, _ep, r\(spec.containerReg), &ics[\(spec.sizeMethodIC)], &_szCal) && ch_aot_leaf_get_method(vm, cage, _ep, r\(spec.containerReg), &ics[\(spec.atMethodIC)], &_atCal) && ch_is_closure(_szCal) && ch_is_closure(_atCal), 1)) {\n"
+        out += "                ChCellHeader _szH, _atH;\n"
+        out += "                memcpy(&_szH, cage + ch_as_ptr(_szCal), sizeof(_szH));\n"
+        out += "                memcpy(&_atH, cage + ch_as_ptr(_atCal), sizeof(_atH));\n"
+        out += "                if (__builtin_expect(_szH.extra == _baseFn + \(gp.sizeFnId)u && _atH.extra == _baseFn + \(gp.atFnId)u && (_szH.flags & CH_FLAG_CLASS_CTOR) == 0u && (_atH.flags & CH_FLAG_CLASS_CTOR) == 0u, 1)) {\n"
+        out += "                    ChCellHeader _contH; memcpy(&_contH, cage + _contOff, sizeof(_contH));\n"
+        out += "                    uint32_t _guardSh0 = _contH.extra;\n"
+        out += "                    uint32_t _guardSh1 = UINT32_MAX;\n"
+        out += "                    uint32_t _leafOff = _contOff, _leafSh = _guardSh0;\n"
+        out += "                    const ChFuncMeta *_arrSzFm = &vm->funcs[_szH.extra];\n"
+        out += "                    const ChFuncMeta *_arrAtFm = &vm->funcs[_atH.extra];\n"
+        out += "                    int _chainOk = (_contH.kind == CH_CELL_OBJECT && _arrSzFm->ics != NULL && _arrAtFm->ics != NULL);\n"
+        out += "                    const uint32_t _ownKE = (_ep << 8) | CH_PIC_OWN_INLINE;\n"
+        if is2Hop, let oSzIC = gp.outerSizePropIC, let oAtIC = gp.outerAtPropIC,
+           let iSzMIC = gp.innerSizeMethodIC, let iAtMIC = gp.innerAtMethodIC,
+           let iSzFn = gp.innerSizeFnId, let iAtFn = gp.innerAtFnId {
+            out += "                    if (__builtin_expect(_chainOk, 1)) {\n"
+            out += "                        const ChPicEntry *_se = &_arrSzFm->ics[\(oSzIC)].entries[0];\n"
+            out += "                        const ChPicEntry *_ae = &_arrAtFm->ics[\(oAtIC)].entries[0];\n"
+            out += "                        uint64_t _midVal = CH_ETAG_UNDEFINED;\n"
+            out += "                        if (__builtin_expect(_se->shapeId == _guardSh0 && _se->kindEpoch == _ownKE && _ae->shapeId == _guardSh0 && _ae->kindEpoch == _ownKE && _se->slot == _ae->slot, 1)) {\n"
+            out += "                            uint32_t _msv; memcpy(&_msv, cage + _contOff + sizeof(ChObjectCell) + (size_t)_se->slot * 4u, 4);\n"
+            out += "                            if (__builtin_expect((_msv & CH_STAG_MASK) == CH_STAG_OBJECT && _msv != 0u, 1)) {\n"
+            out += "                                _midVal = CH_PTAG_OBJECT | (uint64_t)_msv;\n"
+            out += "                                uint64_t _iszCal = CH_ETAG_UNDEFINED, _iatCal = CH_ETAG_UNDEFINED;\n"
+            out += "                                if (__builtin_expect(ch_aot_leaf_get_method(vm, cage, _ep, _midVal, &_arrSzFm->ics[\(iSzMIC)], &_iszCal) && ch_aot_leaf_get_method(vm, cage, _ep, _midVal, &_arrAtFm->ics[\(iAtMIC)], &_iatCal) && ch_is_closure(_iszCal) && ch_is_closure(_iatCal), 1)) {\n"
+            out += "                                    ChCellHeader _iszH, _iatH, _midH;\n"
+            out += "                                    memcpy(&_iszH, cage + ch_as_ptr(_iszCal), sizeof(_iszH));\n"
+            out += "                                    memcpy(&_iatH, cage + ch_as_ptr(_iatCal), sizeof(_iatH));\n"
+            out += "                                    memcpy(&_midH, cage + _msv, sizeof(_midH));\n"
+            out += "                                    if (__builtin_expect(_midH.kind == CH_CELL_OBJECT && _iszH.extra == _baseFn + \(iSzFn)u && _iatH.extra == _baseFn + \(iAtFn)u && (_iszH.flags & CH_FLAG_CLASS_CTOR) == 0u && (_iatH.flags & CH_FLAG_CLASS_CTOR) == 0u, 1)) {\n"
+            out += "                                        _leafOff = _msv; _leafSh = _midH.extra; _guardSh1 = _midH.extra;\n"
+            out += "                                        _arrSzFm = &vm->funcs[_iszH.extra];\n"
+            out += "                                        _arrAtFm = &vm->funcs[_iatH.extra];\n"
+            out += "                                        if (_arrSzFm->ics == NULL || _arrAtFm->ics == NULL) _chainOk = 0;\n"
+            out += "                                    } else { _chainOk = 0; }\n"
+            out += "                                } else { _chainOk = 0; }\n"
+            out += "                            } else { _chainOk = 0; }\n"
+            out += "                        } else { _chainOk = 0; }\n"
+            out += "                    }\n"
+        }
+        out += "                    if (__builtin_expect(_chainOk, 1)) {\n"
+        out += "                        const ChPicEntry *_ase = &_arrSzFm->ics[\(gp.arrSizePropIC)].entries[0];\n"
+        out += "                        const ChPicEntry *_aae = &_arrAtFm->ics[\(gp.arrAtPropIC)].entries[0];\n"
+        out += "                        if (__builtin_expect(_ase->shapeId == _leafSh && _ase->kindEpoch == _ownKE && _aae->shapeId == _leafSh && _aae->kindEpoch == _ownKE && _ase->slot == _aae->slot, 1)) {\n"
+        out += "                            uint32_t _asv; memcpy(&_asv, cage + _leafOff + sizeof(ChObjectCell) + (size_t)_ase->slot * 4u, 4);\n"
+        out += "                            if (__builtin_expect((_asv & CH_STAG_MASK) == CH_STAG_OBJECT && _asv != 0u, 1)) {\n"
+        out += "                                ChArrayCell _ac; memcpy(&_ac, cage + _asv, sizeof(_ac));\n"
+        out += "                                if (__builtin_expect(_ac.header.kind == CH_CELL_ARRAY && (_ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) == 0u && _ac.header.aux == CH_ELEM_PACKED_SV && _ac.storage != 0u, 1)) {\n"
+        out += "                                    ChSmallValueArrayCell _sac; memcpy(&_sac, cage + _ac.storage, sizeof(_sac));\n"
+        out += "                                    uint32_t _arrLen = _ac.header.extra;\n"
+        out += "                                    if (__builtin_expect(_sac.header.kind == CH_CELL_SV_ARRAY && _arrLen <= _sac.len, 1)) {\n"
+        out += "                                        uint32_t _dSh[4], _dProto[4], _dClOff[4], _dLocal[4];\n"
+        out += "                                        const ChFuncMeta *_dFm[4];\n"
+        out += "                                        int _dCount = 0;\n"
+        out += "                                        int _aliasOk = 1;\n"
+        out += "                                        const uint32_t _pmKE = (_ep << 8) | CH_PIC_PROTO_METHOD;\n"
+        out += "                                        for (int _k = 0; _k < 4; _k++) {\n"
+        out += "                                            const ChPicEntry *_pe = &ics[\(spec.actionMethodIC)].entries[_k];\n"
+        out += "                                            if ((_pe->kindEpoch & 0xffu) == CH_PIC_EMPTY) break;\n"
+        out += "                                            if (_pe->kindEpoch != _pmKE || _pe->slot == 0u) { _aliasOk = 0; break; }\n"
+        out += "                                            ChCellHeader _ch; memcpy(&_ch, cage + _pe->slot, sizeof(_ch));\n"
+        out += "                                            if ((_ch.flags & CH_FLAG_CLASS_CTOR) != 0u || (_ch.extra & CH_UNMAT_FN_BIT) != 0u || _ch.extra >= vm->numFuncs) { _aliasOk = 0; break; }\n"
+        out += "                                            uint32_t _lid = _ch.extra - _baseFn;\n"
+        out += "                                            const ChFuncMeta *_lfm = &vm->funcs[_ch.extra];\n"
+        out += "                                            int _knownAct = 0;\n"
+        out += "                                            switch (_lid) {\n"
+        for act in spec.actionLeaves {
+            out += "                                            case \(act.fnId)u:\n"
+            out += "                                                _knownAct = 1;\n"
+            if !act.setPropICs.isEmpty {
+                out += "                                                if (_lfm->ics == NULL) { _aliasOk = 0; break; }\n"
+                for sic in act.setPropICs {
+                    out += "                                                if (_lfm->ics[\(sic)].entries[0].shapeId == CH_PIC_MEGA_SENTINEL) { _aliasOk = 0; break; }\n"
+                    out += "                                                for (int _j = 0; _j < 4; _j++) {\n"
+                    out += "                                                    const ChPicEntry *_se2 = &_lfm->ics[\(sic)].entries[_j];\n"
+                    out += "                                                    if ((_se2->kindEpoch & 0xffu) == CH_PIC_EMPTY) break;\n"
+                    out += "                                                    if (_se2->kindEpoch != _ownKE || _se2->shapeId == _guardSh0 || _se2->shapeId == _guardSh1) { _aliasOk = 0; break; }\n"
+                    out += "                                                }\n"
+                }
+            }
+            out += "                                                break;\n"
+        }
+        out += "                                            default: break;\n"
+        out += "                                            }\n"
+        out += "                                            if (!_knownAct || !_aliasOk) { _aliasOk = 0; break; }\n"
+        out += "                                            _dSh[_dCount] = _pe->shapeId;\n"
+        out += "                                            _dProto[_dCount] = _pe->aux;\n"
+        out += "                                            _dClOff[_dCount] = _pe->slot;\n"
+        out += "                                            _dLocal[_dCount] = _lid;\n"
+        out += "                                            _dFm[_dCount] = _lfm;\n"
+        out += "                                            _dCount++;\n"
+        out += "                                        }\n"
+        out += "                                        if (__builtin_expect(_aliasOk, 1)) {\n"
+        out += "                                            const uint32_t *_svs = (const uint32_t *)(cage + _ac.storage + sizeof(ChSmallValueArrayCell));\n"
+        out += "                                            uint32_t _i = (uint32_t)_cd;\n"
+        out += "                                            int _bailed = 0;\n"
+        out += "                                            int _lastIdx = 0;\n"
+        out += "                                            for (; _i < _arrLen; _i++) {\n"
+        out += "                                                uint32_t _esv = _svs[_i];\n"
+        out += "                                                if (__builtin_expect((_esv & CH_STAG_MASK) != CH_STAG_OBJECT || _esv == 0u, 0)) { _bailed = 1; break; }\n"
+        out += "                                                ChObjectCell _coc; memcpy(&_coc, cage + _esv, sizeof(_coc));\n"
+        out += "                                                if (__builtin_expect(_coc.header.kind != CH_CELL_OBJECT, 0)) { _bailed = 1; break; }\n"
+        out += "                                                uint32_t _esh = _coc.header.extra, _epr = _coc.proto;\n"
+        out += "                                                int _mIdx = -1;\n"
+        out += "                                                if (__builtin_expect(_dCount > 0 && _dSh[_lastIdx] == _esh && _dProto[_lastIdx] == _epr, 1)) { _mIdx = _lastIdx; }\n"
+        out += "                                                else {\n"
+        out += "                                                    for (int _k = 0; _k < _dCount; _k++) {\n"
+        out += "                                                        if (_dSh[_k] == _esh && _dProto[_k] == _epr) { _mIdx = _k; _lastIdx = _k; break; }\n"
+        out += "                                                    }\n"
+        out += "                                                }\n"
+        out += "                                                if (__builtin_expect(_mIdx < 0, 0)) { _bailed = 1; break; }\n"
+        out += "                                                uint64_t _cVal = CH_PTAG_OBJECT | (uint64_t)_esv;\n"
+        out += "                                                uint64_t _actRet = CH_ETAG_UNDEFINED;\n"
+        out += "                                                int _actOk = 0;\n"
+        out += "                                                switch (_dLocal[_mIdx]) {\n"
+        for act in spec.actionLeaves {
+            if act.isNoOp {
+                out += "                                                case \(act.fnId)u: _actOk = 1; break;\n"
+            } else {
+                out += "                                                case \(act.fnId)u: _actOk = \(prefix)_inl_\(act.fnId)(vm, cage, _dFm[_mIdx], _dClOff[_mIdx], _cVal, &_actRet); break;\n"
+            }
+        }
+        out += "                                                default: break;\n"
+        out += "                                                }\n"
+        out += "                                                if (__builtin_expect(!_actOk, 0)) { _bailed = 1; break; }\n"
+        out += "                                            }\n"
+        out += "                                            r\(spec.counterReg) = ch_f64_to_u64_nonan((double)_i);\n"
+        out += "                                            if (__builtin_expect(!_bailed, 1)) {\n"
+        out += "                                                r\(spec.condReg) = CH_ETAG_FALSE;\n"
+        out += "                                                goto L_pc_\(spec.afterPc);\n"
+        out += "                                            }\n"
+        out += "                                        }\n"
+        out += "                                    }\n"
+        out += "                                }\n"
+        out += "                            }\n"
+        out += "                        }\n"
+        out += "                    }\n"
+        out += "                }\n"
+        out += "            }\n"
+        out += "        }\n"
+        out += "    }\n"
     }
 
     private static func emitUnboxedInt32Inst(_ ins: DecodedInst, fnConsts: [Double] = [], into out: inout String, indent: String) {

@@ -103,6 +103,7 @@ static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_call_generic_impl(
         nxt->newTarget = CH_ETAG_UNDEFINED;
         nxt->argc = (uint16_t)argc;
         nxt->tryDepth = 0;
+        nxt->pad = 0;
         nxt->savedIp = NULL;
         vm->fp = nxt;
         int32_t st;
@@ -181,6 +182,7 @@ static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_construct_generic_impl(
                             nxt->newTarget = ctor;
                             nxt->argc = (uint16_t)argc;
                             nxt->tryDepth = 0;
+                            nxt->pad = 0;
                             nxt->savedIp = NULL;
                             vm->fp = nxt;
                             uint64_t ret = CH_ETAG_UNDEFINED;
@@ -409,6 +411,7 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_MOST void ch_aot_init_reg_frame_impl(
     fp->newTarget = CH_ETAG_UNDEFINED;
     fp->argc = 0;
     fp->tryDepth = 0;
+    fp->pad = 0;
     fp->savedIp = NULL;
     vm->aotDepth++;
 }
@@ -471,8 +474,9 @@ static const ChAotHelpers g_chamois_aot_helpers = {
     .strReplace          = ch_aot_str_replace_fast,
     .initRegFrame        = ch_aot_init_reg_frame_impl,
     .formatNumber        = ch_aot_format_number_impl,
-    .getPropMegaCold     = ch_aot_get_prop_mega_cold,
-    .getMethodMegaCold   = ch_aot_get_method_mega_cold,
+    .getPropMegaCold           = ch_aot_get_prop_mega_cold,
+    .getMethodMegaCold         = ch_aot_get_method_mega_cold,
+    .lookupCtorInitWrapperCold = ch_aot_lookup_ctor_init_wrapper_cold,
 };
 
 const ChAotHelpers *chamois_aot_helpers_table(void) {

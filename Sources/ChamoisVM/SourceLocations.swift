@@ -451,6 +451,10 @@ extension JSVM {
                 for entry in table.locals {
                     guard Int(entry.startPc) <= pc && pc < Int(entry.endPc) else { continue }
                     guard Int(entry.reg) < numRegs else { continue }
+                    if (cur.pointee.pad & UInt32(CH_FRAME_LIVE_MASK_FLAG)) != 0 {
+                        let rIdx = Int(entry.reg)
+                        guard rIdx < 31 && (cur.pointee.pad & (1 &<< rIdx)) != 0 else { continue }
+                    }
                     let isBoxed = (entry.flags & DebugScopeTable.flagBoxed) != 0
                     let isSpilled = (entry.flags & DebugScopeTable.flagSpilled) != 0
                     let isConst = (entry.flags & DebugScopeTable.flagConst) != 0

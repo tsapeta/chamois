@@ -602,6 +602,7 @@ public final class JSCompiler {
         var pendingLabel: String? = nil
         var activeLabels: Set<String> = []
         var capturedNames: Set<String>
+        var selfBoundVarFuncs: Set<String> = []
         var derivedThisReg: UInt8? = nil
         var cachedThisReg: UInt8? = nil
         var derivedClassName: String? = nil
@@ -867,150 +868,592 @@ public final class JSCompiler {
         }
     }
 
-    // Collect identifiers that are BOTH referenced inside nested functions AND mutated anywhere,
-    // so read-only captures (e.g. `min`, `max`, `shape`, `keys` in validators, and single
-    // non-mutated hoisted helper functions) are stored directly in `ChClosureCell` slots
-    // without `ChUpvalCell` heap allocation or `LOAD_CELL` indirection!
-    private static func findCapturedNames(in stmts: [Stmt], paramNames: Set<String> = []) -> Set<String> {
-        var nestedIdents: Set<String> = []
-        var mutatedIdents: Set<String> = []
-        // Loop head bindings whose writes in the loop head do not count as mutations (see the
-        // `.forStmt` and `.forInStmt` / `.forOfStmt` cases).
-        var perIterationWrites: Set<String> = []
+    private static func isQualifyingSelfBoundFuncExpr(_ expr: Expr) -> Bool {
+        if case .functionExpr(_, _, _, _, _, let isArrow, _, let isMethod, let hasExplicitName, _, let genKind, _, _) = expr {
+            return !isArrow && !isMethod && !hasExplicitName && genKind == 0
+        }
+        return false
+    }
 
-        func markAssignTarget(_ e: Expr) {
+    // Identify local `var`/`let`/`const` bindings in the current function that are assigned
+    // exactly once to an unnamed plain `function(...) { ... }` expression, never mutated in any
+    // nested function, never shadowed inside the current function, and executed at most once per
+    // invocation (either outside loops or on a branch that unconditionally exits the function
+    // without an enclosing `try`). Such functions can bind their own name via `CH_OP_LOAD_THIS (b=2)`
+    // instead of boxing the outer variable in a `ChUpvalCell`.
+    private static func findSelfBoundVarFuncs(in stmts: [Stmt], paramNames: Set<String>) -> Set<String> {
+        var varDeclared: Set<String> = []
+        var lexDeclCounts: [String: Int] = [:]
+        var disqualified: Set<String> = paramNames
+        disqualified.insert("eval")
+        disqualified.insert("arguments")
+        var writeCounts: [String: Int] = [:]
+        var candidates: Set<String> = []
+        var hasWithOrEval = false
+
+        func stmtMayBreakOrContinue(_ s: Stmt) -> Bool {
+            switch s {
+            case .breakStmt, .continueStmt:
+                return true
+            case .block(let bs), .seq(let bs):
+                return bs.contains(where: stmtMayBreakOrContinue)
+            case .labeled(_, let b), .withStmt(_, let b):
+                return stmtMayBreakOrContinue(b)
+            case .ifStmt(_, let t, let e):
+                return stmtMayBreakOrContinue(t) || (e.map(stmtMayBreakOrContinue) ?? false)
+            case .whileStmt(_, let b), .doWhileStmt(let b, _), .forStmt(_, _, _, let b),
+                 .forInStmt(_, _, _, _, let b), .forOfStmt(_, _, _, _, let b), .forAwaitOfStmt(_, _, _, _, let b):
+                return stmtMayBreakOrContinue(b)
+            case .switchStmt(_, let cases):
+                return cases.contains { $0.body.contains(where: stmtMayBreakOrContinue) }
+            case .tryCatch(let tb, _, let cb, let fb, _):
+                return tb.contains(where: stmtMayBreakOrContinue) ||
+                    (cb?.contains(where: stmtMayBreakOrContinue) ?? false) ||
+                    (fb?.contains(where: stmtMayBreakOrContinue) ?? false)
+            default:
+                return false
+            }
+        }
+        func stmtAlwaysExits(_ s: Stmt) -> Bool {
+            switch s {
+            case .returnStmt, .throwStmt:
+                return true
+            case .block(let bs), .seq(let bs):
+                return stmtsAlwaysExit(bs)
+            case .ifStmt(_, let t, let e):
+                return stmtAlwaysExits(t) && (e.map { stmtAlwaysExits($0) } ?? false)
+            default:
+                return false
+            }
+        }
+        func stmtsAlwaysExit(_ list: [Stmt]) -> Bool {
+            for s in list {
+                if stmtAlwaysExits(s) { return true }
+                if stmtMayBreakOrContinue(s) { return false }
+            }
+            return false
+        }
+
+        func markDisqualTarget(_ e: Expr) {
             switch e {
-            case .identifier(let n):
-                if !perIterationWrites.contains(n) { mutatedIdents.insert(n) }
-            case .array(let xs):
-                for x in xs { markAssignTarget(x) }
-            case .object(let ps):
-                for (_, v) in ps { markAssignTarget(v) }
+            case .identifier(let n): disqualified.insert(n)
+            case .array(let xs): xs.forEach { markDisqualTarget($0) }
+            case .object(let ps): ps.forEach { markDisqualTarget($0.1) }
             case .objectRich(let items):
                 for it in items {
                     switch it {
                     case .staticProp(_, let v), .computedProp(_, let v), .spread(let v):
-                        markAssignTarget(v)
+                        markDisqualTarget(v)
+                    default: break
+                    }
+                }
+            case .spread(let inner): markDisqualTarget(inner)
+            case .assign(let subL, _, _): markDisqualTarget(subL)
+            default: break
+            }
+        }
+
+        // Scan nested function/class bodies only for mutations (any write to a name disqualifies it).
+        func scanNestedExpr(_ e: Expr) {
+            switch e {
+            case .identifier: break
+            case .array(let xs): xs.forEach { scanNestedExpr($0) }
+            case .object(let ps): ps.forEach { scanNestedExpr($0.1) }
+            case .objectRich(let items):
+                for it in items {
+                    switch it {
+                    case .staticProp(_, let v), .setProto(let v), .spread(let v): scanNestedExpr(v)
+                    case .computedProp(let k, let v), .getter(let k, let v), .setter(let k, let v):
+                        scanNestedExpr(k); scanNestedExpr(v)
+                    }
+                }
+            case .spread(let x), .unary(_, let x), .awaitExpr(let x), .member(let x, _),
+                 .privateMember(let x, _), .privateIn(_, let x), .superIndex(let x):
+                scanNestedExpr(x)
+            case .yieldExpr(let x, _): if let x { scanNestedExpr(x) }
+            case .binary(_, let l, let r), .index(let l, let r):
+                scanNestedExpr(l); scanNestedExpr(r)
+            case .ternary(let c, let t, let f):
+                scanNestedExpr(c); scanNestedExpr(t); scanNestedExpr(f)
+            case .assign(let l, _, let r):
+                markDisqualTarget(l)
+                scanNestedExpr(l); scanNestedExpr(r)
+            case .update(_, _, let t):
+                if case .identifier(let n) = t { disqualified.insert(n) }
+                scanNestedExpr(t)
+            case .optionalChain(let base, let ops):
+                scanNestedExpr(base)
+                for op in ops {
+                    switch op {
+                    case .member, .privateMember: break
+                    case .index(let k, _): scanNestedExpr(k)
+                    case .call(let args, _): args.forEach { scanNestedExpr($0) }
+                    }
+                }
+            case .sequence(let es): es.forEach { scanNestedExpr($0) }
+            case .call(let c, let args):
+                if case .identifier("eval") = c { hasWithOrEval = true }
+                scanNestedExpr(c); args.forEach { scanNestedExpr($0) }
+            case .newExpr(let c, let args):
+                scanNestedExpr(c); args.forEach { scanNestedExpr($0) }
+            case .dynamicImport(let s, let o, _):
+                scanNestedExpr(s); if let o { scanNestedExpr(o) }
+            case .superCall(let args): args.forEach { scanNestedExpr($0) }
+            case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _):
+                body.forEach { scanNestedStmt($0) }
+            case .classExpr(_, let sc, let ctor, let methods, let fields, let sbs):
+                if let sc { scanNestedExpr(sc) }
+                ctor?.body.forEach { scanNestedStmt($0) }
+                methods.forEach { m in
+                    if let ke = m.keyExpr { scanNestedExpr(ke) }
+                    m.body.forEach { scanNestedStmt($0) }
+                }
+                fields.forEach { f in
+                    if let ke = f.keyExpr { scanNestedExpr(ke) }
+                    if let ie = f.initExpr { scanNestedExpr(ie) }
+                }
+                sbs.forEach { b in b.forEach { scanNestedStmt($0) } }
+            default: break
+            }
+        }
+
+        func scanNestedStmt(_ s: Stmt) {
+            switch s {
+            case .expr(let e), .throwStmt(let e): scanNestedExpr(e)
+            case .returnStmt(let e): if let e { scanNestedExpr(e) }
+            case .varDecl(_, _, let initE): if let initE { scanNestedExpr(initE) }
+            case .block(let bs), .seq(let bs): bs.forEach { scanNestedStmt($0) }
+            case .labeled(_, let b): scanNestedStmt(b)
+            case .ifStmt(let c, let t, let e):
+                scanNestedExpr(c); scanNestedStmt(t); if let e { scanNestedStmt(e) }
+            case .whileStmt(let c, let b), .doWhileStmt(let b, let c):
+                scanNestedExpr(c); scanNestedStmt(b)
+            case .switchStmt(let d, let cases):
+                scanNestedExpr(d)
+                for c in cases {
+                    if let t = c.test { scanNestedExpr(t) }
+                    c.body.forEach { scanNestedStmt($0) }
+                }
+            case .forStmt(let i, let c, let u, let b):
+                if let i { scanNestedStmt(i) }
+                if let c { scanNestedExpr(c) }
+                if let u { scanNestedExpr(u) }
+                scanNestedStmt(b)
+            case .forInStmt(let isDecl, _, let target, let iterable, let b),
+                 .forOfStmt(let isDecl, _, let target, let iterable, let b),
+                 .forAwaitOfStmt(let isDecl, _, let target, let iterable, let b):
+                if !isDecl { markDisqualTarget(target) }
+                scanNestedExpr(target); scanNestedExpr(iterable); scanNestedStmt(b)
+            case .tryCatch(let tb, _, let cb, let fb, _):
+                tb.forEach { scanNestedStmt($0) }
+                cb?.forEach { scanNestedStmt($0) }
+                fb?.forEach { scanNestedStmt($0) }
+            case .withStmt(let obj, let b):
+                scanNestedExpr(obj); scanNestedStmt(b)
+            case .funcDecl(_, _, _, _, let body, _, _, _, _):
+                body.forEach { scanNestedStmt($0) }
+            case .classDecl(_, let sc, let ctor, let methods, let fields, let sbs):
+                if let sc { scanNestedExpr(sc) }
+                ctor?.body.forEach { scanNestedStmt($0) }
+                methods.forEach { m in
+                    if let ke = m.keyExpr { scanNestedExpr(ke) }
+                    m.body.forEach { scanNestedStmt($0) }
+                }
+                fields.forEach { f in
+                    if let ke = f.keyExpr { scanNestedExpr(ke) }
+                    if let ie = f.initExpr { scanNestedExpr(ie) }
+                }
+                sbs.forEach { b in b.forEach { scanNestedStmt($0) } }
+            case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .lazyBody: break
+            }
+        }
+
+        func recordWrite(_ name: String, rhs: Expr, op: AssignOp, loopDepth: Int, tryDepth: Int, exitsAfter: Bool) {
+            let count = (writeCounts[name] ?? 0) + 1
+            writeCounts[name] = count
+            if count == 1 && op == .assign && !name.hasPrefix("__ch_") && !name.hasPrefix("$ch_") &&
+               tryDepth == 0 && (loopDepth == 0 || exitsAfter) &&
+               isQualifyingSelfBoundFuncExpr(rhs) {
+                candidates.insert(name)
+            } else {
+                disqualified.insert(name)
+            }
+        }
+
+        func visitExpr(_ e: Expr, loopDepth: Int, tryDepth: Int, exitsAfter: Bool) {
+            switch e {
+            case .identifier: break
+            case .array(let xs): xs.forEach { visitExpr($0, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+            case .object(let ps): ps.forEach { visitExpr($0.1, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+            case .objectRich(let items):
+                for it in items {
+                    switch it {
+                    case .staticProp(_, let v), .setProto(let v), .spread(let v):
+                        visitExpr(v, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                    case .computedProp(let k, let v), .getter(let k, let v), .setter(let k, let v):
+                        visitExpr(k, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                        visitExpr(v, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                    }
+                }
+            case .spread(let x), .unary(_, let x), .awaitExpr(let x), .member(let x, _),
+                 .privateMember(let x, _), .privateIn(_, let x), .superIndex(let x):
+                visitExpr(x, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+            case .yieldExpr(let x, _):
+                if let x { visitExpr(x, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+            case .binary(_, let l, let r), .index(let l, let r):
+                visitExpr(l, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                visitExpr(r, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+            case .ternary(let c, let t, let f):
+                visitExpr(c, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                visitExpr(t, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: exitsAfter)
+                visitExpr(f, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: exitsAfter)
+            case .assign(let l, let op, let r):
+                if case .identifier(let n) = l {
+                    recordWrite(n, rhs: r, op: op, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: exitsAfter)
+                } else {
+                    markDisqualTarget(l)
+                    visitExpr(l, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                }
+                visitExpr(r, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+            case .update(_, _, let t):
+                if case .identifier(let n) = t { disqualified.insert(n) }
+                visitExpr(t, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+            case .optionalChain(let base, let ops):
+                visitExpr(base, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                for op in ops {
+                    switch op {
+                    case .member, .privateMember: break
+                    case .index(let k, _): visitExpr(k, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                    case .call(let args, _): args.forEach { visitExpr($0, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+                    }
+                }
+            case .sequence(let es):
+                for sub in es { visitExpr(sub, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: exitsAfter) }
+            case .call(let c, let args):
+                if case .identifier("eval") = c { hasWithOrEval = true }
+                visitExpr(c, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                args.forEach { visitExpr($0, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+            case .newExpr(let c, let args):
+                visitExpr(c, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                args.forEach { visitExpr($0, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+            case .dynamicImport(let s, let o, _):
+                visitExpr(s, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                if let o { visitExpr(o, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+            case .superCall(let args):
+                args.forEach { visitExpr($0, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+            case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _):
+                body.forEach { scanNestedStmt($0) }
+            case .classExpr(_, let sc, let ctor, let methods, let fields, let sbs):
+                if let sc { visitExpr(sc, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+                ctor?.body.forEach { scanNestedStmt($0) }
+                methods.forEach { m in
+                    if let ke = m.keyExpr { visitExpr(ke, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+                    m.body.forEach { scanNestedStmt($0) }
+                }
+                fields.forEach { f in
+                    if let ke = f.keyExpr { visitExpr(ke, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+                    if let ie = f.initExpr { scanNestedExpr(ie) }
+                }
+                sbs.forEach { b in b.forEach { scanNestedStmt($0) } }
+            default: break
+            }
+        }
+
+        func visitStmtList(_ list: [Stmt], loopDepth: Int, tryDepth: Int, exitsAfter: Bool) {
+            var suffixExits = [Bool](repeating: false, count: list.count)
+            var running = exitsAfter
+            for i in stride(from: list.count - 1, through: 0, by: -1) {
+                suffixExits[i] = running
+                if stmtAlwaysExits(list[i]) {
+                    running = true
+                } else if stmtMayBreakOrContinue(list[i]) {
+                    running = false
+                }
+            }
+            for (i, s) in list.enumerated() {
+                visitStmt(s, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: suffixExits[i])
+            }
+        }
+
+        func visitStmt(_ s: Stmt, loopDepth: Int, tryDepth: Int, exitsAfter: Bool) {
+            switch s {
+            case .expr(let e):
+                visitExpr(e, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: exitsAfter)
+            case .varDecl(let kind, let name, let initE):
+                if kind == .varKind {
+                    varDeclared.insert(name)
+                } else {
+                    lexDeclCounts[name, default: 0] += 1
+                    if kind.isUsing { disqualified.insert(name) }
+                }
+                if let initE {
+                    recordWrite(name, rhs: initE, op: .assign, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: exitsAfter)
+                    visitExpr(initE, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                } else if kind.isLexical {
+                    writeCounts[name, default: 0] += 1
+                    disqualified.insert(name)
+                }
+            case .block(let bs), .seq(let bs):
+                visitStmtList(bs, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: exitsAfter)
+            case .labeled(_, let b):
+                visitStmt(b, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+            case .ifStmt(let c, let t, let e):
+                visitExpr(c, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                visitStmt(t, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: exitsAfter)
+                if let e { visitStmt(e, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: exitsAfter) }
+            case .whileStmt(let c, let b):
+                visitExpr(c, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: false)
+                visitStmt(b, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: false)
+            case .doWhileStmt(let b, let c):
+                visitStmt(b, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: false)
+                visitExpr(c, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: false)
+            case .switchStmt(let d, let cases):
+                visitExpr(d, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                for c in cases {
+                    if let t = c.test { visitExpr(t, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+                    visitStmtList(c.body, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                }
+            case .forStmt(let i, let c, let u, let b):
+                if let i { visitStmt(i, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+                if let c { visitExpr(c, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: false) }
+                if let u { visitExpr(u, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: false) }
+                visitStmt(b, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: false)
+            case .forInStmt(_, _, let target, let iterable, let b),
+                 .forOfStmt(_, _, let target, let iterable, let b),
+                 .forAwaitOfStmt(_, _, let target, let iterable, let b):
+                markDisqualTarget(target)
+                visitExpr(iterable, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                visitStmt(b, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: false)
+            case .returnStmt(let e):
+                if let e { visitExpr(e, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: tryDepth == 0) }
+            case .throwStmt(let e):
+                visitExpr(e, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: tryDepth == 0)
+            case .tryCatch(let tb, let catchVar, let cb, let fb, _):
+                if let cv = catchVar { disqualified.insert(cv) }
+                visitStmtList(tb, loopDepth: loopDepth, tryDepth: tryDepth + 1, exitsAfter: false)
+                if let cb { visitStmtList(cb, loopDepth: loopDepth, tryDepth: tryDepth + 1, exitsAfter: false) }
+                if let fb { visitStmtList(fb, loopDepth: loopDepth, tryDepth: tryDepth + 1, exitsAfter: false) }
+            case .withStmt(let obj, let b):
+                hasWithOrEval = true
+                visitExpr(obj, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                visitStmt(b, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+            case .funcDecl(let fname, _, _, _, let body, _, _, _, _):
+                disqualified.insert(fname)
+                body.forEach { scanNestedStmt($0) }
+            case .classDecl(let cname, let sc, let ctor, let methods, let fields, let sbs):
+                disqualified.insert(cname)
+                if let sc { visitExpr(sc, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+                ctor?.body.forEach { scanNestedStmt($0) }
+                methods.forEach { m in
+                    if let ke = m.keyExpr { visitExpr(ke, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+                    m.body.forEach { scanNestedStmt($0) }
+                }
+                fields.forEach { f in
+                    if let ke = f.keyExpr { visitExpr(ke, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+                    if let ie = f.initExpr { scanNestedExpr(ie) }
+                }
+                sbs.forEach { b in b.forEach { scanNestedStmt($0) } }
+            case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos: break
+            case .lazyBody: hasWithOrEval = true
+            }
+        }
+
+        visitStmtList(stmts, loopDepth: 0, tryDepth: 0, exitsAfter: true)
+        if hasWithOrEval { return [] }
+        var result: Set<String> = []
+        for name in candidates where !disqualified.contains(name) {
+            let lexCount = lexDeclCounts[name] ?? 0
+            if (varDeclared.contains(name) && lexCount == 0) || (!varDeclared.contains(name) && lexCount == 1) {
+                result.insert(name)
+            }
+        }
+        return result
+    }
+
+    // Collect identifiers that are BOTH referenced inside nested functions AND mutated anywhere,
+    // so read-only captures (e.g. `min`, `max`, `shape`, `keys` in validators, and single
+    // non-mutated hoisted helper functions) are stored directly in `ChClosureCell` slots
+    // without `ChUpvalCell` heap allocation or `LOAD_CELL` indirection!
+    // When `allowAfterLastWriteUnboxing` is true, also unbox variables that are never mutated
+    // inside nested functions and never written after any closure capturing them can be created.
+    private static func findCapturedNames(
+        in stmts: [Stmt],
+        paramNames: Set<String> = [],
+        selfBoundVars: Set<String> = [],
+        allowAfterLastWriteUnboxing: Bool = false
+    ) -> Set<String> {
+        var nestedIdents: Set<String> = []
+        var mutatedIdents: Set<String> = []
+        var nestedMutated: Set<String> = []
+        var hoistedFuncReferenced: Set<String> = []
+        var hasWithOrLazy = false
+        // Loop head bindings whose writes in the loop head do not count as mutations (see the
+        // `.forStmt` and `.forInStmt` / `.forOfStmt` cases).
+        var perIterationWrites: Set<String> = []
+
+        func markAssignTarget(_ e: Expr, inNested: Bool) {
+            switch e {
+            case .identifier(let n):
+                if inNested { nestedMutated.insert(n) }
+                if !perIterationWrites.contains(n) { mutatedIdents.insert(n) }
+            case .array(let xs):
+                for x in xs { markAssignTarget(x, inNested: inNested) }
+            case .object(let ps):
+                for (_, v) in ps { markAssignTarget(v, inNested: inNested) }
+            case .objectRich(let items):
+                for it in items {
+                    switch it {
+                    case .staticProp(_, let v), .computedProp(_, let v), .spread(let v):
+                        markAssignTarget(v, inNested: inNested)
                     default:
                         break
                     }
                 }
             case .spread(let inner):
-                markAssignTarget(inner)
+                markAssignTarget(inner, inNested: inNested)
             case .assign(let subL, _, _):
-                markAssignTarget(subL)
+                markAssignTarget(subL, inNested: inNested)
             default:
                 break
             }
         }
 
-        func scanExpr(_ e: Expr, inNested: Bool) {
+        func scanExpr(_ e: Expr, inNested: Bool, skipSelfBoundName: String? = nil) {
             switch e {
             case .identifier(let s):
-                if inNested { nestedIdents.insert(s) }
+                if inNested && s != skipSelfBoundName { nestedIdents.insert(s) }
             case .array(let xs):
-                xs.forEach { scanExpr($0, inNested: inNested) }
+                xs.forEach { scanExpr($0, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
             case .object(let ps):
-                ps.forEach { scanExpr($0.1, inNested: inNested) }
+                ps.forEach { scanExpr($0.1, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
             case .objectRich(let items):
                 for it in items {
                     switch it {
-                    case .staticProp(_, let v), .setProto(let v): scanExpr(v, inNested: inNested)
-                    case .computedProp(let k, let v): scanExpr(k, inNested: inNested); scanExpr(v, inNested: inNested)
-                    case .spread(let e): scanExpr(e, inNested: inNested)
-                    case .getter(let k, let f), .setter(let k, let f): scanExpr(k, inNested: inNested); scanExpr(f, inNested: inNested)
+                    case .staticProp(_, let v), .setProto(let v):
+                        scanExpr(v, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                    case .computedProp(let k, let v):
+                        scanExpr(k, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                        scanExpr(v, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                    case .spread(let e):
+                        scanExpr(e, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                    case .getter(let k, let f), .setter(let k, let f):
+                        scanExpr(k, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                        scanExpr(f, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
                     }
                 }
             case .spread(let e):
-                scanExpr(e, inNested: inNested)
+                scanExpr(e, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
             case .unary(_, let x), .awaitExpr(let x):
-                scanExpr(x, inNested: inNested)
+                scanExpr(x, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
             case .yieldExpr(let x, _):
-                if let x { scanExpr(x, inNested: inNested) }
+                if let x { scanExpr(x, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
             case .binary(_, let l, let r):
-                scanExpr(l, inNested: inNested); scanExpr(r, inNested: inNested)
+                scanExpr(l, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                scanExpr(r, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
             case .ternary(let c, let t, let f):
-                scanExpr(c, inNested: inNested); scanExpr(t, inNested: inNested); scanExpr(f, inNested: inNested)
-            case .assign(let l, _, let r):
-                markAssignTarget(l)
-                scanExpr(l, inNested: inNested); scanExpr(r, inNested: inNested)
+                scanExpr(c, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                scanExpr(t, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                scanExpr(f, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+            case .assign(let l, let op, let r):
+                markAssignTarget(l, inNested: inNested)
+                scanExpr(l, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                if !inNested, op == .assign, case .identifier(let n) = l,
+                   selfBoundVars.contains(n), isQualifyingSelfBoundFuncExpr(r) {
+                    scanExpr(r, inNested: false, skipSelfBoundName: n)
+                } else {
+                    scanExpr(r, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                }
             case .update(_, _, let t):
-                if case .identifier(let n) = t, !perIterationWrites.contains(n) { mutatedIdents.insert(n) }
-                scanExpr(t, inNested: inNested)
+                if case .identifier(let n) = t {
+                    if inNested { nestedMutated.insert(n) }
+                    if !perIterationWrites.contains(n) { mutatedIdents.insert(n) }
+                }
+                scanExpr(t, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
             case .member(let o, _), .privateMember(let o, _):
-                scanExpr(o, inNested: inNested)
+                scanExpr(o, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
             case .privateIn(_, let o):
-                scanExpr(o, inNested: inNested)
+                scanExpr(o, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
             case .index(let o, let k):
-                scanExpr(o, inNested: inNested); scanExpr(k, inNested: inNested)
+                scanExpr(o, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                scanExpr(k, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
             case .optionalChain(let base, let ops):
-                scanExpr(base, inNested: inNested)
+                scanExpr(base, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
                 for op in ops {
                     switch op {
                     case .member, .privateMember: break
-                    case .index(let k, _): scanExpr(k, inNested: inNested)
-                    case .call(let args, _): args.forEach { scanExpr($0, inNested: inNested) }
+                    case .index(let k, _): scanExpr(k, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                    case .call(let args, _): args.forEach { scanExpr($0, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
                     }
                 }
             case .superIndex(let k):
-                scanExpr(k, inNested: inNested)
+                scanExpr(k, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
             case .sequence(let es):
-                es.forEach { scanExpr($0, inNested: inNested) }
+                es.forEach { scanExpr($0, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
             case .call(let c, let args), .newExpr(let c, let args):
-                scanExpr(c, inNested: inNested)
-                args.forEach { scanExpr($0, inNested: inNested) }
+                scanExpr(c, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                args.forEach { scanExpr($0, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
             case .dynamicImport(let spec, let opt, _):
-                scanExpr(spec, inNested: inNested)
-                if let opt { scanExpr(opt, inNested: inNested) }
+                scanExpr(spec, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                if let opt { scanExpr(opt, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
             case .superCall(let args):
-                args.forEach { scanExpr($0, inNested: inNested) }
+                args.forEach { scanExpr($0, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
             case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _):
-                body.forEach { scanStmt($0, inNested: true) }
+                body.forEach { scanStmt($0, inNested: true, skipSelfBoundName: skipSelfBoundName) }
             case .classExpr(_, let superClass, let ctor, let methods, let fields, let staticBlocks):
-                if let superClass { scanExpr(superClass, inNested: inNested) }
-                ctor?.body.forEach { scanStmt($0, inNested: true) }
+                if let superClass { scanExpr(superClass, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
+                ctor?.body.forEach { scanStmt($0, inNested: true, skipSelfBoundName: skipSelfBoundName) }
                 methods.forEach { m in
-                    if let ke = m.keyExpr { scanExpr(ke, inNested: inNested) }
-                    m.body.forEach { scanStmt($0, inNested: true) }
+                    if let ke = m.keyExpr { scanExpr(ke, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
+                    m.body.forEach { scanStmt($0, inNested: true, skipSelfBoundName: skipSelfBoundName) }
                 }
                 fields.forEach { f in
-                    if let ke = f.keyExpr { scanExpr(ke, inNested: inNested) }
-                    if let ie = f.initExpr { scanExpr(ie, inNested: true) }
+                    if let ke = f.keyExpr { scanExpr(ke, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
+                    if let ie = f.initExpr { scanExpr(ie, inNested: true, skipSelfBoundName: skipSelfBoundName) }
                 }
-                staticBlocks.forEach { b in b.forEach { scanStmt($0, inNested: true) } }
+                staticBlocks.forEach { b in b.forEach { scanStmt($0, inNested: true, skipSelfBoundName: skipSelfBoundName) } }
             default:
                 break
             }
         }
 
-        func scanStmt(_ s: Stmt, inNested: Bool) {
+        func scanStmt(_ s: Stmt, inNested: Bool, skipSelfBoundName: String? = nil) {
             switch s {
-            case .expr(let e): scanExpr(e, inNested: inNested)
+            case .expr(let e): scanExpr(e, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
             case .varDecl(let kind, let name, let initE):
                 if kind == .varKind && initE != nil { mutatedIdents.insert(name) }
                 // Scan the initializer BEFORE checking `nestedIdents.contains(name)` so a closure
                 // created inside `name`'s own initializer (e.g. `const r = make(() => r)` or a
                 // recursive arrow `const f = (n) => f(n - 1)`) boxes `name` in an UpvalCell rather
                 // than capturing its pre-initialization TDZ/undefined register value.
-                if let initE { scanExpr(initE, inNested: inNested) }
+                if let initE {
+                    if !inNested, selfBoundVars.contains(name), isQualifyingSelfBoundFuncExpr(initE) {
+                        scanExpr(initE, inNested: false, skipSelfBoundName: name)
+                    } else {
+                        scanExpr(initE, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                    }
+                }
                 if kind.isLexical && (!name.hasPrefix("__ch_") || name.hasPrefix("__ch_def")) && nestedIdents.contains(name) {
                     mutatedIdents.insert(name)
                 }
-            case .block(let bs), .seq(let bs): bs.forEach { scanStmt($0, inNested: inNested) }
-            case .labeled(_, let body): scanStmt(body, inNested: inNested)
+            case .block(let bs), .seq(let bs):
+                bs.forEach { scanStmt($0, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
+            case .labeled(_, let body):
+                scanStmt(body, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
             case .ifStmt(let c, let t, let e):
-                scanExpr(c, inNested: inNested)
-                scanStmt(t, inNested: inNested)
-                if let e { scanStmt(e, inNested: inNested) }
+                scanExpr(c, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                scanStmt(t, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                if let e { scanStmt(e, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
             case .whileStmt(let c, let b):
-                scanExpr(c, inNested: inNested); scanStmt(b, inNested: inNested)
+                scanExpr(c, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                scanStmt(b, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
             case .doWhileStmt(let b, let c):
-                scanStmt(b, inNested: inNested); scanExpr(c, inNested: inNested)
+                scanStmt(b, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                scanExpr(c, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
             case .switchStmt(let d, let cases):
-                scanExpr(d, inNested: inNested)
+                scanExpr(d, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
                 for c in cases {
-                    if let t = c.test { scanExpr(t, inNested: inNested) }
-                    c.body.forEach { scanStmt($0, inNested: inNested) }
+                    if let t = c.test { scanExpr(t, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
+                    c.body.forEach { scanStmt($0, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
                 }
             case .forStmt(let i, let c, let u, let b):
                 // A `let` of the head that only the update expression writes keeps one value for
@@ -1027,15 +1470,15 @@ public final class JSCompiler {
                         if let u { scanExpr(u, inNested: false) }
                     })
                 }
-                if let i { scanStmt(i, inNested: inNested) }
-                if let c { scanExpr(c, inNested: inNested) }
+                if let i { scanStmt(i, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
+                if let c { scanExpr(c, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
                 if let u {
                     let saved = perIterationWrites
                     perIterationWrites.formUnion(headLets)
-                    scanExpr(u, inNested: inNested)
+                    scanExpr(u, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
                     perIterationWrites = saved
                 }
-                scanStmt(b, inNested: inNested)
+                scanStmt(b, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
             case .forInStmt(let isDecl, let declKind, let target, let iterable, let b),
                  .forOfStmt(let isDecl, let declKind, let target, let iterable, let b),
                  .forAwaitOfStmt(let isDecl, let declKind, let target, let iterable, let b):
@@ -1045,53 +1488,60 @@ public final class JSCompiler {
                 if case .identifier(let n) = target {
                     let fresh = isDecl && declKind.isLexical
                         && !namesInNestedFunctions { scanExpr(iterable, inNested: false) }.contains(n)
-                    if !fresh { mutatedIdents.insert(n) }
+                    if !fresh {
+                        if inNested { nestedMutated.insert(n) }
+                        mutatedIdents.insert(n)
+                    }
                 } else if !isDecl {
-                    markAssignTarget(target)
+                    markAssignTarget(target, inNested: inNested)
                 }
-                scanExpr(target, inNested: inNested)
-                scanExpr(iterable, inNested: inNested)
-                scanStmt(b, inNested: inNested)
+                scanExpr(target, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                scanExpr(iterable, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                scanStmt(b, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
             case .returnStmt(let e):
-                if let e { scanExpr(e, inNested: inNested) }
+                if let e { scanExpr(e, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
             case .throwStmt(let e):
-                scanExpr(e, inNested: inNested)
+                scanExpr(e, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
             case .tryCatch(let tb, _, let cb, let fb, _):
-                tb.forEach { scanStmt($0, inNested: inNested) }
-                cb?.forEach { scanStmt($0, inNested: inNested) }
-                fb?.forEach { scanStmt($0, inNested: inNested) }
+                tb.forEach { scanStmt($0, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
+                cb?.forEach { scanStmt($0, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
+                fb?.forEach { scanStmt($0, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
             case .withStmt(let obj, let b):
-                scanExpr(obj, inNested: inNested)
-                scanStmt(b, inNested: inNested)
+                if !inNested { hasWithOrLazy = true }
+                scanExpr(obj, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                scanStmt(b, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
             case .funcDecl(let fname, _, _, _, let body, _, _, _, _):
                 mutatedIdents.insert(fname)
-                body.forEach { scanStmt($0, inNested: true) }
+                body.forEach { scanStmt($0, inNested: true, skipSelfBoundName: skipSelfBoundName) }
             case .classDecl(let cname, let superClass, let ctor, let methods, let fields, let staticBlocks):
                 mutatedIdents.insert(cname)
-                if let superClass { scanExpr(superClass, inNested: inNested) }
-                ctor?.body.forEach { scanStmt($0, inNested: true) }
+                if let superClass { scanExpr(superClass, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
+                ctor?.body.forEach { scanStmt($0, inNested: true, skipSelfBoundName: skipSelfBoundName) }
                 methods.forEach { m in
-                    if let ke = m.keyExpr { scanExpr(ke, inNested: inNested) }
-                    m.body.forEach { scanStmt($0, inNested: true) }
+                    if let ke = m.keyExpr { scanExpr(ke, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
+                    m.body.forEach { scanStmt($0, inNested: true, skipSelfBoundName: skipSelfBoundName) }
                 }
                 fields.forEach { f in
-                    if let ke = f.keyExpr { scanExpr(ke, inNested: inNested) }
-                    if let ie = f.initExpr { scanExpr(ie, inNested: true) }
+                    if let ke = f.keyExpr { scanExpr(ke, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
+                    if let ie = f.initExpr { scanExpr(ie, inNested: true, skipSelfBoundName: skipSelfBoundName) }
                 }
-                staticBlocks.forEach { b in b.forEach { scanStmt($0, inNested: true) } }
-            case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .lazyBody:
+                staticBlocks.forEach { b in b.forEach { scanStmt($0, inNested: true, skipSelfBoundName: skipSelfBoundName) } }
+            case .lazyBody:
+                if !inNested { hasWithOrLazy = true }
+            case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos:
                 break
             }
         }
 
         // The names that nested functions in `scan` refer to. It leaves the analysis state as it was.
         func namesInNestedFunctions(_ scan: () -> Void) -> Set<String> {
-            let savedNested = nestedIdents, savedMutated = mutatedIdents
+            let savedNested = nestedIdents, savedMutated = mutatedIdents, savedNestedMut = nestedMutated
             nestedIdents = []
             scan()
             let names = nestedIdents
             nestedIdents = savedNested
             mutatedIdents = savedMutated
+            nestedMutated = savedNestedMut
             return names
         }
 
@@ -1117,7 +1567,9 @@ public final class JSCompiler {
         // already initialized before every closure that captures it, so it needs no UpvalCell.
         for s in stmts {
             if case .funcDecl(let fname, _, _, _, let body, _, _, _, _) = s {
+                let before = nestedIdents
                 body.forEach { scanStmt($0, inNested: true) }
+                hoistedFuncReferenced.formUnion(nestedIdents.subtracting(before))
                 let canUnbox = !hasParamSplit
                     && !paramNames.contains(fname)
                     && seenTopFuncDecls.insert(fname).inserted
@@ -1135,7 +1587,9 @@ public final class JSCompiler {
                 case .funcDecl(let fname, _, _, _, let body, _, _, _, _):
                     if skipTopFuncDecls { return }
                     mutatedIdents.insert(fname)
+                    let before = nestedIdents
                     body.forEach { scanStmt($0, inNested: true) }
+                    hoistedFuncReferenced.formUnion(nestedIdents.subtracting(before))
                 case .block(let sub), .seq(let sub):
                     prescanHoistedFuncs(sub, skipTopFuncDecls: false)
                 case .labeled(_, let body), .withStmt(_, let body):
@@ -1165,7 +1619,732 @@ public final class JSCompiler {
             if case .funcDecl = s { continue }
             scanStmt(s, inNested: false)
         }
-        return nestedIdents.intersection(mutatedIdents)
+        var captured = nestedIdents.intersection(mutatedIdents)
+        if allowAfterLastWriteUnboxing && !hasWithOrLazy && !hasParamSplit && !captured.isEmpty {
+            let candidates = captured.subtracting(nestedMutated).subtracting(hoistedFuncReferenced)
+            if !candidates.isEmpty {
+                let bad = mayWriteAfterCapture(in: stmts, candidates: candidates, selfBoundVars: selfBoundVars)
+                captured.subtract(candidates.subtracting(bad))
+            }
+        }
+        return captured
+    }
+
+    // Conservative forward dataflow over the enclosing function's AST: returns the subset of
+    // `candidates` that MAY be written after a closure/class capturing that identifier has been
+    // created. Identifiers NOT in the returned set are immutable after their first capture and
+    // can be captured by value in `ChClosureCell` slots without a `ChUpvalCell`.
+    private static func mayWriteAfterCapture(
+        in stmts: [Stmt],
+        candidates: Set<String>,
+        selfBoundVars: Set<String>
+    ) -> Set<String> {
+        var bad: Set<String> = []
+        var loopRevisitBudget = 64
+
+        func markWrite(_ name: String, state: Set<String>) {
+            if candidates.contains(name) && state.contains(name) {
+                bad.insert(name)
+            }
+        }
+
+        func markTargetWrites(_ e: Expr, state: Set<String>) {
+            switch e {
+            case .identifier(let n): markWrite(n, state: state)
+            case .array(let xs): xs.forEach { markTargetWrites($0, state: state) }
+            case .object(let ps): ps.forEach { markTargetWrites($0.1, state: state) }
+            case .objectRich(let items):
+                for it in items {
+                    switch it {
+                    case .staticProp(_, let v), .computedProp(_, let v), .spread(let v):
+                        markTargetWrites(v, state: state)
+                    default: break
+                    }
+                }
+            case .spread(let inner): markTargetWrites(inner, state: state)
+            case .assign(let subL, _, _): markTargetWrites(subL, state: state)
+            default: break
+            }
+        }
+
+        func collectIdentsExpr(_ e: Expr, excluding: String?, into out: inout Set<String>) {
+            switch e {
+            case .identifier(let s):
+                if s != excluding && candidates.contains(s) { out.insert(s) }
+            case .array(let xs): xs.forEach { collectIdentsExpr($0, excluding: excluding, into: &out) }
+            case .object(let ps): ps.forEach { collectIdentsExpr($0.1, excluding: excluding, into: &out) }
+            case .objectRich(let items):
+                for it in items {
+                    switch it {
+                    case .staticProp(_, let v), .setProto(let v), .spread(let v):
+                        collectIdentsExpr(v, excluding: excluding, into: &out)
+                    case .computedProp(let k, let v), .getter(let k, let v), .setter(let k, let v):
+                        collectIdentsExpr(k, excluding: excluding, into: &out)
+                        collectIdentsExpr(v, excluding: excluding, into: &out)
+                    }
+                }
+            case .spread(let x), .unary(_, let x), .awaitExpr(let x), .member(let x, _),
+                 .privateMember(let x, _), .privateIn(_, let x), .superIndex(let x), .update(_, _, let x):
+                collectIdentsExpr(x, excluding: excluding, into: &out)
+            case .yieldExpr(let x, _): if let x { collectIdentsExpr(x, excluding: excluding, into: &out) }
+            case .binary(_, let l, let r), .index(let l, let r), .assign(let l, _, let r):
+                collectIdentsExpr(l, excluding: excluding, into: &out)
+                collectIdentsExpr(r, excluding: excluding, into: &out)
+            case .ternary(let c, let t, let f):
+                collectIdentsExpr(c, excluding: excluding, into: &out)
+                collectIdentsExpr(t, excluding: excluding, into: &out)
+                collectIdentsExpr(f, excluding: excluding, into: &out)
+            case .optionalChain(let base, let ops):
+                collectIdentsExpr(base, excluding: excluding, into: &out)
+                for op in ops {
+                    switch op {
+                    case .member, .privateMember: break
+                    case .index(let k, _): collectIdentsExpr(k, excluding: excluding, into: &out)
+                    case .call(let args, _): args.forEach { collectIdentsExpr($0, excluding: excluding, into: &out) }
+                    }
+                }
+            case .sequence(let es): es.forEach { collectIdentsExpr($0, excluding: excluding, into: &out) }
+            case .call(let c, let args), .newExpr(let c, let args):
+                collectIdentsExpr(c, excluding: excluding, into: &out)
+                args.forEach { collectIdentsExpr($0, excluding: excluding, into: &out) }
+            case .dynamicImport(let s, let o, _):
+                collectIdentsExpr(s, excluding: excluding, into: &out)
+                if let o { collectIdentsExpr(o, excluding: excluding, into: &out) }
+            case .superCall(let args): args.forEach { collectIdentsExpr($0, excluding: excluding, into: &out) }
+            case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _):
+                body.forEach { collectIdentsStmt($0, excluding: excluding, into: &out) }
+            case .classExpr(_, let sc, let ctor, let methods, let fields, let sbs):
+                if let sc { collectIdentsExpr(sc, excluding: excluding, into: &out) }
+                ctor?.body.forEach { collectIdentsStmt($0, excluding: excluding, into: &out) }
+                methods.forEach { m in
+                    if let ke = m.keyExpr { collectIdentsExpr(ke, excluding: excluding, into: &out) }
+                    m.body.forEach { collectIdentsStmt($0, excluding: excluding, into: &out) }
+                }
+                fields.forEach { f in
+                    if let ke = f.keyExpr { collectIdentsExpr(ke, excluding: excluding, into: &out) }
+                    if let ie = f.initExpr { collectIdentsExpr(ie, excluding: excluding, into: &out) }
+                }
+                sbs.forEach { b in b.forEach { collectIdentsStmt($0, excluding: excluding, into: &out) } }
+            default: break
+            }
+        }
+
+        func collectIdentsStmt(_ s: Stmt, excluding: String?, into out: inout Set<String>) {
+            switch s {
+            case .expr(let e), .throwStmt(let e): collectIdentsExpr(e, excluding: excluding, into: &out)
+            case .returnStmt(let e): if let e { collectIdentsExpr(e, excluding: excluding, into: &out) }
+            case .varDecl(_, _, let initE): if let initE { collectIdentsExpr(initE, excluding: excluding, into: &out) }
+            case .block(let bs), .seq(let bs): bs.forEach { collectIdentsStmt($0, excluding: excluding, into: &out) }
+            case .labeled(_, let b): collectIdentsStmt(b, excluding: excluding, into: &out)
+            case .ifStmt(let c, let t, let e):
+                collectIdentsExpr(c, excluding: excluding, into: &out)
+                collectIdentsStmt(t, excluding: excluding, into: &out)
+                if let e { collectIdentsStmt(e, excluding: excluding, into: &out) }
+            case .whileStmt(let c, let b), .doWhileStmt(let b, let c):
+                collectIdentsExpr(c, excluding: excluding, into: &out)
+                collectIdentsStmt(b, excluding: excluding, into: &out)
+            case .switchStmt(let d, let cases):
+                collectIdentsExpr(d, excluding: excluding, into: &out)
+                for c in cases {
+                    if let t = c.test { collectIdentsExpr(t, excluding: excluding, into: &out) }
+                    c.body.forEach { collectIdentsStmt($0, excluding: excluding, into: &out) }
+                }
+            case .forStmt(let i, let c, let u, let b):
+                if let i { collectIdentsStmt(i, excluding: excluding, into: &out) }
+                if let c { collectIdentsExpr(c, excluding: excluding, into: &out) }
+                if let u { collectIdentsExpr(u, excluding: excluding, into: &out) }
+                collectIdentsStmt(b, excluding: excluding, into: &out)
+            case .forInStmt(_, _, let target, let iterable, let b),
+                 .forOfStmt(_, _, let target, let iterable, let b),
+                 .forAwaitOfStmt(_, _, let target, let iterable, let b):
+                collectIdentsExpr(target, excluding: excluding, into: &out)
+                collectIdentsExpr(iterable, excluding: excluding, into: &out)
+                collectIdentsStmt(b, excluding: excluding, into: &out)
+            case .tryCatch(let tb, _, let cb, let fb, _):
+                tb.forEach { collectIdentsStmt($0, excluding: excluding, into: &out) }
+                cb?.forEach { collectIdentsStmt($0, excluding: excluding, into: &out) }
+                fb?.forEach { collectIdentsStmt($0, excluding: excluding, into: &out) }
+            case .withStmt(let obj, let b):
+                collectIdentsExpr(obj, excluding: excluding, into: &out)
+                collectIdentsStmt(b, excluding: excluding, into: &out)
+            case .funcDecl(_, _, _, _, let body, _, _, _, _):
+                body.forEach { collectIdentsStmt($0, excluding: excluding, into: &out) }
+            case .classDecl(_, let sc, let ctor, let methods, let fields, let sbs):
+                if let sc { collectIdentsExpr(sc, excluding: excluding, into: &out) }
+                ctor?.body.forEach { collectIdentsStmt($0, excluding: excluding, into: &out) }
+                methods.forEach { m in
+                    if let ke = m.keyExpr { collectIdentsExpr(ke, excluding: excluding, into: &out) }
+                    m.body.forEach { collectIdentsStmt($0, excluding: excluding, into: &out) }
+                }
+                fields.forEach { f in
+                    if let ke = f.keyExpr { collectIdentsExpr(ke, excluding: excluding, into: &out) }
+                    if let ie = f.initExpr { collectIdentsExpr(ie, excluding: excluding, into: &out) }
+                }
+                sbs.forEach { b in b.forEach { collectIdentsStmt($0, excluding: excluding, into: &out) } }
+            case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .lazyBody: break
+            }
+        }
+
+        // Collect all candidate names captured by any nested function/class inside `stmts` (for `try` throw edges).
+        func collectAllCapturesInStmts(_ list: [Stmt], into out: inout Set<String>) {
+            func scanE(_ e: Expr) {
+                switch e {
+                case .array(let xs): xs.forEach(scanE)
+                case .object(let ps): ps.forEach { scanE($0.1) }
+                case .objectRich(let items):
+                    for it in items {
+                        switch it {
+                        case .staticProp(_, let v), .setProto(let v), .spread(let v): scanE(v)
+                        case .computedProp(let k, let v), .getter(let k, let v), .setter(let k, let v): scanE(k); scanE(v)
+                        }
+                    }
+                case .spread(let x), .unary(_, let x), .awaitExpr(let x), .member(let x, _),
+                     .privateMember(let x, _), .privateIn(_, let x), .superIndex(let x), .update(_, _, let x): scanE(x)
+                case .yieldExpr(let x, _): if let x { scanE(x) }
+                case .binary(_, let l, let r), .index(let l, let r), .assign(let l, _, let r): scanE(l); scanE(r)
+                case .ternary(let c, let t, let f): scanE(c); scanE(t); scanE(f)
+                case .optionalChain(let b, let ops):
+                    scanE(b)
+                    for op in ops {
+                        if case .index(let k, _) = op { scanE(k) }
+                        else if case .call(let args, _) = op { args.forEach(scanE) }
+                    }
+                case .sequence(let es): es.forEach(scanE)
+                case .call(let c, let args), .newExpr(let c, let args): scanE(c); args.forEach(scanE)
+                case .dynamicImport(let s, let o, _): scanE(s); if let o { scanE(o) }
+                case .superCall(let args): args.forEach(scanE)
+                case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _):
+                    body.forEach { collectIdentsStmt($0, excluding: nil, into: &out) }
+                case .classExpr(_, let sc, let ctor, let methods, let fields, let sbs):
+                    if let sc { scanE(sc) }
+                    ctor?.body.forEach { collectIdentsStmt($0, excluding: nil, into: &out) }
+                    methods.forEach { m in
+                        if let ke = m.keyExpr { scanE(ke) }
+                        m.body.forEach { collectIdentsStmt($0, excluding: nil, into: &out) }
+                    }
+                    fields.forEach { f in
+                        if let ke = f.keyExpr { scanE(ke) }
+                        if let ie = f.initExpr { collectIdentsExpr(ie, excluding: nil, into: &out) }
+                    }
+                    sbs.forEach { b in b.forEach { collectIdentsStmt($0, excluding: nil, into: &out) } }
+                default: break
+                }
+            }
+            func scanS(_ s: Stmt) {
+                switch s {
+                case .expr(let e), .throwStmt(let e): scanE(e)
+                case .returnStmt(let e): if let e { scanE(e) }
+                case .varDecl(_, _, let ie): if let ie { scanE(ie) }
+                case .block(let bs), .seq(let bs): bs.forEach(scanS)
+                case .labeled(_, let b): scanS(b)
+                case .ifStmt(let c, let t, let e): scanE(c); scanS(t); if let e { scanS(e) }
+                case .whileStmt(let c, let b), .doWhileStmt(let b, let c): scanE(c); scanS(b)
+                case .switchStmt(let d, let cases):
+                    scanE(d)
+                    for c in cases {
+                        if let t = c.test { scanE(t) }
+                        c.body.forEach(scanS)
+                    }
+                case .forStmt(let i, let c, let u, let b):
+                    if let i { scanS(i) }; if let c { scanE(c) }; if let u { scanE(u) }; scanS(b)
+                case .forInStmt(_, _, let t, let it, let b), .forOfStmt(_, _, let t, let it, let b), .forAwaitOfStmt(_, _, let t, let it, let b):
+                    scanE(t); scanE(it); scanS(b)
+                case .tryCatch(let tb, _, let cb, let fb, _):
+                    tb.forEach(scanS); cb?.forEach(scanS); fb?.forEach(scanS)
+                case .withStmt(let o, let b): scanE(o); scanS(b)
+                case .funcDecl(_, _, _, _, let body, _, _, _, _):
+                    body.forEach { collectIdentsStmt($0, excluding: nil, into: &out) }
+                case .classDecl(_, let sc, let ctor, let methods, let fields, let sbs):
+                    if let sc { scanE(sc) }
+                    ctor?.body.forEach { collectIdentsStmt($0, excluding: nil, into: &out) }
+                    methods.forEach { m in
+                        if let ke = m.keyExpr { scanE(ke) }
+                        m.body.forEach { collectIdentsStmt($0, excluding: nil, into: &out) }
+                    }
+                    fields.forEach { f in
+                        if let ke = f.keyExpr { scanE(ke) }
+                        if let ie = f.initExpr { collectIdentsExpr(ie, excluding: nil, into: &out) }
+                    }
+                    sbs.forEach { b in b.forEach { collectIdentsStmt($0, excluding: nil, into: &out) } }
+                case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .lazyBody: break
+                }
+            }
+            list.forEach(scanS)
+        }
+
+        enum ControlKind {
+            case loop
+            case switchStmt
+            case block
+        }
+        struct ControlCtx {
+            let kind: ControlKind
+            let labels: Set<String>
+            var breakState: Set<String> = []
+            var contState: Set<String> = []
+            var canBreak: Bool = false
+            var canCont: Bool = false
+        }
+        var controlStack: [ControlCtx] = []
+
+        func visitExpr(_ e: Expr, state: inout Set<String>, selfBoundName: String? = nil) {
+            switch e {
+            case .identifier, .number, .bigInt, .string, .bool, .null, .undefined, .hole, .this, .newTarget, .importMeta, .superMember:
+                break
+            case .array(let xs): xs.forEach { visitExpr($0, state: &state) }
+            case .object(let ps): ps.forEach { visitExpr($0.1, state: &state) }
+            case .objectRich(let items):
+                for it in items {
+                    switch it {
+                    case .staticProp(_, let v), .setProto(let v), .spread(let v): visitExpr(v, state: &state)
+                    case .computedProp(let k, let v), .getter(let k, let v), .setter(let k, let v):
+                        visitExpr(k, state: &state); visitExpr(v, state: &state)
+                    }
+                }
+            case .spread(let x), .unary(_, let x), .awaitExpr(let x), .member(let x, _),
+                 .privateMember(let x, _), .privateIn(_, let x), .superIndex(let x):
+                visitExpr(x, state: &state)
+            case .yieldExpr(let x, _): if let x { visitExpr(x, state: &state) }
+            case .binary(_, let l, let r), .index(let l, let r):
+                visitExpr(l, state: &state); visitExpr(r, state: &state)
+            case .ternary(let c, let t, let f):
+                visitExpr(c, state: &state)
+                var s1 = state; visitExpr(t, state: &s1)
+                var s2 = state; visitExpr(f, state: &s2)
+                state = s1.union(s2)
+            case .assign(let l, let op, let r):
+                if case .identifier(let n) = l {
+                    if op == .assign && selfBoundVars.contains(n) && isQualifyingSelfBoundFuncExpr(r) {
+                        visitExpr(r, state: &state, selfBoundName: n)
+                    } else {
+                        visitExpr(r, state: &state)
+                    }
+                    markWrite(n, state: state)
+                } else {
+                    visitExpr(l, state: &state)
+                    visitExpr(r, state: &state)
+                    markTargetWrites(l, state: state)
+                }
+            case .update(_, _, let t):
+                visitExpr(t, state: &state)
+                if case .identifier(let n) = t { markWrite(n, state: state) }
+            case .optionalChain(let base, let ops):
+                visitExpr(base, state: &state)
+                for op in ops {
+                    switch op {
+                    case .member, .privateMember: break
+                    case .index(let k, _): visitExpr(k, state: &state)
+                    case .call(let args, _): args.forEach { visitExpr($0, state: &state) }
+                    }
+                }
+            case .sequence(let es): es.forEach { visitExpr($0, state: &state) }
+            case .call(let c, let args), .newExpr(let c, let args):
+                visitExpr(c, state: &state)
+                args.forEach { visitExpr($0, state: &state) }
+            case .dynamicImport(let s, let o, _):
+                visitExpr(s, state: &state); if let o { visitExpr(o, state: &state) }
+            case .superCall(let args): args.forEach { visitExpr($0, state: &state) }
+            case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _):
+                body.forEach { collectIdentsStmt($0, excluding: selfBoundName, into: &state) }
+            case .classExpr(_, let sc, let ctor, let methods, let fields, let sbs):
+                if let sc { visitExpr(sc, state: &state) }
+                ctor?.body.forEach { collectIdentsStmt($0, excluding: nil, into: &state) }
+                methods.forEach { m in
+                    if let ke = m.keyExpr { visitExpr(ke, state: &state) }
+                    m.body.forEach { collectIdentsStmt($0, excluding: nil, into: &state) }
+                }
+                fields.forEach { f in
+                    if let ke = f.keyExpr { visitExpr(ke, state: &state) }
+                    if let ie = f.initExpr { collectIdentsExpr(ie, excluding: nil, into: &state) }
+                }
+                sbs.forEach { b in b.forEach { collectIdentsStmt($0, excluding: nil, into: &state) } }
+            }
+        }
+
+        // Returns `true` if control CANNOT fall through normally to the next statement.
+        func visitStmtList(_ list: [Stmt], state: inout Set<String>) -> Bool {
+            for s in list {
+                if visitStmt(s, state: &state) { return true }
+            }
+            return false
+        }
+
+        func visitStmt(_ s: Stmt, state: inout Set<String>, labels: Set<String> = []) -> Bool {
+            switch s {
+            case .expr(let e):
+                visitExpr(e, state: &state)
+                return false
+            case .varDecl(let kind, let name, let initE):
+                if let initE {
+                    if selfBoundVars.contains(name) && isQualifyingSelfBoundFuncExpr(initE) {
+                        visitExpr(initE, state: &state, selfBoundName: name)
+                    } else {
+                        visitExpr(initE, state: &state)
+                    }
+                    markWrite(name, state: state)
+                } else if kind.isLexical {
+                    markWrite(name, state: state)
+                }
+                return false
+            case .block(let bs), .seq(let bs):
+                if !labels.isEmpty {
+                    controlStack.append(ControlCtx(kind: .block, labels: labels))
+                    var bodyState = state
+                    let bodyExits = visitStmtList(bs, state: &bodyState)
+                    let ctx = controlStack.removeLast()
+                    if bodyExits && !ctx.canBreak {
+                        return true
+                    }
+                    var exitState: Set<String> = bodyExits ? [] : bodyState
+                    if ctx.canBreak { exitState.formUnion(ctx.breakState) }
+                    state = exitState
+                    return false
+                }
+                return visitStmtList(bs, state: &state)
+            case .labeled(let lbl, let body):
+                var accLabels = labels
+                accLabels.insert(lbl)
+                var cur = body
+                while case .labeled(let nextLbl, let nextBody) = cur {
+                    accLabels.insert(nextLbl)
+                    cur = nextBody
+                }
+                switch cur {
+                case .whileStmt, .doWhileStmt, .forStmt, .forInStmt, .forOfStmt, .forAwaitOfStmt, .switchStmt, .block, .seq:
+                    return visitStmt(cur, state: &state, labels: accLabels)
+                default:
+                    controlStack.append(ControlCtx(kind: .block, labels: accLabels))
+                    var bodyState = state
+                    let bodyExits = visitStmt(cur, state: &bodyState)
+                    let ctx = controlStack.removeLast()
+                    if bodyExits && !ctx.canBreak {
+                        return true
+                    }
+                    var exitState: Set<String> = bodyExits ? [] : bodyState
+                    if ctx.canBreak { exitState.formUnion(ctx.breakState) }
+                    state = exitState
+                    return false
+                }
+            case .ifStmt(let c, let t, let e):
+                visitExpr(c, state: &state)
+                var sT = state
+                let tExits = visitStmt(t, state: &sT)
+                var sE = state
+                let eExits = e.map { visitStmt($0, state: &sE) } ?? false
+                if tExits && eExits {
+                    return true
+                } else if tExits {
+                    state = sE
+                    return false
+                } else if eExits {
+                    state = sT
+                    return false
+                } else {
+                    state = sT.union(sE)
+                    return false
+                }
+            case .whileStmt(let c, let b):
+                let entryState = state
+                var condState = entryState
+                visitExpr(c, state: &condState)
+                var exitState = condState
+                controlStack.append(ControlCtx(kind: .loop, labels: labels))
+                var bodyState = condState
+                let bodyExits = visitStmt(b, state: &bodyState)
+                let ctx1 = controlStack.removeLast()
+                if ctx1.canBreak { exitState.formUnion(ctx1.breakState) }
+                var backState: Set<String> = []
+                if !bodyExits { backState.formUnion(bodyState) }
+                if ctx1.canCont { backState.formUnion(ctx1.contState) }
+                if !backState.isSubset(of: entryState) {
+                    if loopRevisitBudget > 0 {
+                        loopRevisitBudget -= 1
+                        var condState2 = entryState.union(backState)
+                        visitExpr(c, state: &condState2)
+                        exitState.formUnion(condState2)
+                        controlStack.append(ControlCtx(kind: .loop, labels: labels))
+                        var bodyState2 = condState2
+                        _ = visitStmt(b, state: &bodyState2)
+                        let ctx2 = controlStack.removeLast()
+                        if ctx2.canBreak { exitState.formUnion(ctx2.breakState) }
+                    } else {
+                        bad.formUnion(candidates)
+                    }
+                }
+                state = exitState
+                return false
+            case .doWhileStmt(let b, let c):
+                let entryState = state
+                controlStack.append(ControlCtx(kind: .loop, labels: labels))
+                var bodyState = entryState
+                let bodyExits = visitStmt(b, state: &bodyState)
+                let ctx1 = controlStack.removeLast()
+                var exitState: Set<String> = ctx1.canBreak ? ctx1.breakState : []
+                var condIn: Set<String> = []
+                if !bodyExits { condIn.formUnion(bodyState) }
+                if ctx1.canCont { condIn.formUnion(ctx1.contState) }
+                let reachesCond = !bodyExits || ctx1.canCont
+                if reachesCond {
+                    visitExpr(c, state: &condIn)
+                    exitState.formUnion(condIn)
+                    if !condIn.isSubset(of: entryState) {
+                        if loopRevisitBudget > 0 {
+                            loopRevisitBudget -= 1
+                            controlStack.append(ControlCtx(kind: .loop, labels: labels))
+                            var bodyState2 = entryState.union(condIn)
+                            let bodyExits2 = visitStmt(b, state: &bodyState2)
+                            let ctx2 = controlStack.removeLast()
+                            if ctx2.canBreak { exitState.formUnion(ctx2.breakState) }
+                            var condIn2: Set<String> = []
+                            if !bodyExits2 { condIn2.formUnion(bodyState2) }
+                            if ctx2.canCont { condIn2.formUnion(ctx2.contState) }
+                            if !bodyExits2 || ctx2.canCont {
+                                visitExpr(c, state: &condIn2)
+                                exitState.formUnion(condIn2)
+                            }
+                        } else {
+                            bad.formUnion(candidates)
+                        }
+                    }
+                }
+                state = exitState
+                return !reachesCond && !ctx1.canBreak
+            case .forStmt(let initS, let c, let u, let b):
+                if let initS { _ = visitStmt(initS, state: &state) }
+                let entryState = state
+                var condState = entryState
+                if let c { visitExpr(c, state: &condState) }
+                var exitState = condState
+                controlStack.append(ControlCtx(kind: .loop, labels: labels))
+                var bodyState = condState
+                let bodyExits = visitStmt(b, state: &bodyState)
+                let ctx1 = controlStack.removeLast()
+                if ctx1.canBreak { exitState.formUnion(ctx1.breakState) }
+                var backState: Set<String> = []
+                if !bodyExits { backState.formUnion(bodyState) }
+                if ctx1.canCont { backState.formUnion(ctx1.contState) }
+                let reachesBack = !bodyExits || ctx1.canCont
+                if reachesBack, let u {
+                    visitExpr(u, state: &backState)
+                }
+                if reachesBack && !backState.isSubset(of: entryState) {
+                    if loopRevisitBudget > 0 {
+                        loopRevisitBudget -= 1
+                        var condState2 = entryState.union(backState)
+                        if let c { visitExpr(c, state: &condState2) }
+                        exitState.formUnion(condState2)
+                        controlStack.append(ControlCtx(kind: .loop, labels: labels))
+                        var bodyState2 = condState2
+                        let bodyExits2 = visitStmt(b, state: &bodyState2)
+                        let ctx2 = controlStack.removeLast()
+                        if ctx2.canBreak { exitState.formUnion(ctx2.breakState) }
+                        var backState2: Set<String> = []
+                        if !bodyExits2 { backState2.formUnion(bodyState2) }
+                        if ctx2.canCont { backState2.formUnion(ctx2.contState) }
+                        if (!bodyExits2 || ctx2.canCont), let u {
+                            visitExpr(u, state: &backState2)
+                        }
+                    } else {
+                        bad.formUnion(candidates)
+                    }
+                }
+                state = exitState
+                return false
+            case .forInStmt(_, _, let target, let iterable, let b),
+                 .forOfStmt(_, _, let target, let iterable, let b),
+                 .forAwaitOfStmt(_, _, let target, let iterable, let b):
+                visitExpr(iterable, state: &state)
+                let entryState = state
+                var exitState = entryState
+                var iterState = entryState
+                visitExpr(target, state: &iterState)
+                markTargetWrites(target, state: iterState)
+                controlStack.append(ControlCtx(kind: .loop, labels: labels))
+                var bodyState = iterState
+                let bodyExits = visitStmt(b, state: &bodyState)
+                let ctx1 = controlStack.removeLast()
+                if ctx1.canBreak { exitState.formUnion(ctx1.breakState) }
+                var backState: Set<String> = []
+                if !bodyExits { backState.formUnion(bodyState) }
+                if ctx1.canCont { backState.formUnion(ctx1.contState) }
+                exitState.formUnion(backState)
+                if !backState.isSubset(of: entryState) {
+                    if loopRevisitBudget > 0 {
+                        loopRevisitBudget -= 1
+                        var iterState2 = entryState.union(backState)
+                        visitExpr(target, state: &iterState2)
+                        markTargetWrites(target, state: iterState2)
+                        controlStack.append(ControlCtx(kind: .loop, labels: labels))
+                        var bodyState2 = iterState2
+                        _ = visitStmt(b, state: &bodyState2)
+                        let ctx2 = controlStack.removeLast()
+                        if ctx2.canBreak { exitState.formUnion(ctx2.breakState) }
+                        exitState.formUnion(bodyState2)
+                    } else {
+                        bad.formUnion(candidates)
+                    }
+                }
+                state = exitState
+                return false
+            case .switchStmt(let d, let cases):
+                visitExpr(d, state: &state)
+                let baseState = state
+                // Evaluate all `case` tests in source order; `default` is entered only after all tests fail.
+                var testState = baseState
+                var testStates: [Set<String>] = []
+                testStates.reserveCapacity(cases.count)
+                var hasDefault = false
+                for c in cases {
+                    if let t = c.test {
+                        visitExpr(t, state: &testState)
+                    } else {
+                        hasDefault = true
+                    }
+                    testStates.append(testState)
+                }
+                let afterAllTests = testState
+                controlStack.append(ControlCtx(kind: .switchStmt, labels: labels))
+                var fallthroughState = baseState
+                var prevFellThrough = false
+                for (ci, c) in cases.enumerated() {
+                    let entryForCase = (c.test == nil) ? afterAllTests : testStates[ci]
+                    var caseState = prevFellThrough ? fallthroughState.union(entryForCase) : entryForCase
+                    let exits = visitStmtList(c.body, state: &caseState)
+                    fallthroughState = caseState
+                    prevFellThrough = !exits
+                }
+                let ctx = controlStack.removeLast()
+                var exitState: Set<String> = hasDefault ? [] : afterAllTests
+                if ctx.canBreak { exitState.formUnion(ctx.breakState) }
+                if prevFellThrough { exitState.formUnion(fallthroughState) }
+                state = exitState
+                return hasDefault && !ctx.canBreak && !prevFellThrough
+            case .breakStmt(let lbl):
+                if let lbl {
+                    var matched = false
+                    for i in stride(from: controlStack.count - 1, through: 0, by: -1) {
+                        if controlStack[i].labels.contains(lbl) {
+                            controlStack[i].canBreak = true
+                            controlStack[i].breakState.formUnion(state)
+                            matched = true
+                            break
+                        }
+                    }
+                    if !matched {
+                        for i in 0..<controlStack.count {
+                            controlStack[i].canBreak = true
+                            controlStack[i].breakState.formUnion(state)
+                        }
+                    }
+                } else {
+                    for i in stride(from: controlStack.count - 1, through: 0, by: -1) {
+                        if controlStack[i].kind == .loop || controlStack[i].kind == .switchStmt {
+                            controlStack[i].canBreak = true
+                            controlStack[i].breakState.formUnion(state)
+                            break
+                        }
+                    }
+                }
+                return true
+            case .continueStmt(let lbl):
+                if let lbl {
+                    var matched = false
+                    for i in stride(from: controlStack.count - 1, through: 0, by: -1) {
+                        if controlStack[i].kind == .loop && controlStack[i].labels.contains(lbl) {
+                            controlStack[i].canCont = true
+                            controlStack[i].contState.formUnion(state)
+                            matched = true
+                            break
+                        }
+                    }
+                    if !matched {
+                        for i in 0..<controlStack.count where controlStack[i].kind == .loop {
+                            controlStack[i].canCont = true
+                            controlStack[i].contState.formUnion(state)
+                        }
+                    }
+                } else {
+                    for i in stride(from: controlStack.count - 1, through: 0, by: -1) {
+                        if controlStack[i].kind == .loop {
+                            controlStack[i].canCont = true
+                            controlStack[i].contState.formUnion(state)
+                            break
+                        }
+                    }
+                }
+                return true
+            case .returnStmt(let e):
+                if let e { visitExpr(e, state: &state) }
+                return true
+            case .throwStmt(let e):
+                visitExpr(e, state: &state)
+                return true
+            case .tryCatch(let tb, _, let cb, let fb, _):
+                var sTry = state
+                let tbExits = visitStmtList(tb, state: &sTry)
+                var sThrow = state
+                collectAllCapturesInStmts(tb, into: &sThrow)
+                var sAfterTryCatch: Set<String> = tbExits ? [] : sTry
+                var cbExits = false
+                if let cb {
+                    var sCatch = sThrow
+                    cbExits = visitStmtList(cb, state: &sCatch)
+                    if !cbExits { sAfterTryCatch.formUnion(sCatch) }
+                    if fb != nil {
+                        collectAllCapturesInStmts(cb, into: &sThrow)
+                    }
+                }
+                var sFin = sAfterTryCatch.union(sThrow)
+                var fbExits = false
+                if let fb {
+                    fbExits = visitStmtList(fb, state: &sFin)
+                    // `finally` executes on abrupt `break`/`continue` from `try`/`catch` before
+                    // control reaches the target loop/switch/label; propagate its captures there.
+                    var fbCaptures: Set<String> = []
+                    collectAllCapturesInStmts(fb, into: &fbCaptures)
+                    if !fbCaptures.isEmpty {
+                        for i in 0..<controlStack.count {
+                            if controlStack[i].canBreak {
+                                controlStack[i].breakState.formUnion(fbCaptures)
+                            }
+                            if controlStack[i].canCont {
+                                controlStack[i].contState.formUnion(fbCaptures)
+                            }
+                        }
+                    }
+                }
+                state = fb != nil ? sFin : sAfterTryCatch
+                return fbExits || (tbExits && (cb == nil || cbExits))
+            case .withStmt:
+                bad.formUnion(candidates)
+                return false
+            case .funcDecl:
+                return false
+            case .classDecl(let cname, let sc, let ctor, let methods, let fields, let sbs):
+                if let sc { visitExpr(sc, state: &state) }
+                ctor?.body.forEach { collectIdentsStmt($0, excluding: nil, into: &state) }
+                methods.forEach { m in
+                    if let ke = m.keyExpr { visitExpr(ke, state: &state) }
+                    m.body.forEach { collectIdentsStmt($0, excluding: nil, into: &state) }
+                }
+                fields.forEach { f in
+                    if let ke = f.keyExpr { visitExpr(ke, state: &state) }
+                    if let ie = f.initExpr { collectIdentsExpr(ie, excluding: nil, into: &state) }
+                }
+                sbs.forEach { b in b.forEach { collectIdentsStmt($0, excluding: nil, into: &state) } }
+                markWrite(cname, state: state)
+                return false
+            case .debuggerStmt, .sourcePos:
+                return false
+            case .lazyBody:
+                bad.formUnion(candidates)
+                return false
+            }
+        }
+
+        var initialState: Set<String> = []
+        _ = visitStmtList(stmts, state: &initialState)
+        return bad
     }
 
     private static func usesArguments(in stmts: [Stmt]) -> Bool {
@@ -1950,7 +3129,17 @@ public final class JSCompiler {
         let hasLocalEval = Self.containsDirectEval(in: body, recurseIntoFunctions: false)
         var allParamNames = Set(params)
         if let restParam { allParamNames.insert(restParam) }
-        let captured = Self.findCapturedNames(in: body, paramNames: allParamNames)
+        let canUnboxCaptures = !isTopLevel && evalContext == nil && !hasDescendantEval
+            && !debugEvalWriteback && !emitDebugLocals && generatorKind == 0 && !hasNonSimpleParams
+        let selfBoundVars: Set<String> = canUnboxCaptures
+            ? Self.findSelfBoundVarFuncs(in: body, paramNames: allParamNames)
+            : []
+        let captured = Self.findCapturedNames(
+            in: body,
+            paramNames: allParamNames,
+            selfBoundVars: selfBoundVars,
+            allowAfterLastWriteUnboxing: canUnboxCaptures
+        )
         let fb = FuncBuilder(
             name: name,
             parent: parent,
@@ -1959,6 +3148,7 @@ public final class JSCompiler {
             isArrow: isArrow,
             capturedNames: captured
         )
+        fb.selfBoundVarFuncs = selfBoundVars
         fb.forceBoxAllLocals = hasDescendantEval
         fb.trackDebugLocals = emitDebugLocals && !debugEvalWriteback
         fb.inClassFieldScope = inClassField
@@ -2760,7 +3950,7 @@ public final class JSCompiler {
            !(fb.isStrict && (name == "eval" || name == "arguments")),
            op != .andAssign && op != .orAssign && op != .nullishAssign {
             if op == .assign && Self.canEmitIntoLocal(name, rhs) {
-                try emitExpr(rhs, into: local.reg, fb: fb)
+                try emitExprForLocalBinding(name: name, expr: rhs, into: local.reg, fb: fb)
                 fb.nextReg = savedReg
                 return
             } else if op != .assign && op != .expAssign && (Self.isSideEffectFree(rhs) || !Self.mayAssignLocal(name, in: rhs)) {
@@ -4222,9 +5412,11 @@ public final class JSCompiler {
         var packedList: [UInt32] = []
         packedList.reserveCapacity(elems.count)
         var hasDouble = false
+        var allSmi = true
         for e in elems {
             guard let (packed, isD) = packLiteralValue(e) else { return nil }
             if isD { hasDouble = true }
+            if (packed & 7) != UInt32(CH_LIT_SMI) { allSmi = false }
             packedList.append(packed)
         }
         let key = LitArrKey(elemKind: UInt8(CH_ELEM_PACKED_SV), packedEntries: packedList, doubleBits: [])
@@ -4233,11 +5425,13 @@ public final class JSCompiler {
         let idx = UInt16(literalArrays.count)
         let entryOffset = UInt32(literalArrEntries.count)
         literalArrEntries.append(contentsOf: packedList)
+        let arrFlags: UInt8 = (hasDouble ? UInt8(CH_LIT_ARR_HAS_DOUBLE) : 0)
+            | (allSmi ? UInt8(CH_LIT_ARR_ALL_SMI) : 0)
         literalArrays.append(LiteralArrayDesc(
             entryOffset: entryOffset,
             count: UInt16(packedList.count),
             elemKind: UInt8(CH_ELEM_PACKED_SV),
-            flags: hasDouble ? UInt8(CH_LIT_ARR_HAS_DOUBLE) : 0
+            flags: arrFlags
         ))
         litArrMap[key] = idx
         return idx
@@ -4880,21 +6074,54 @@ public final class JSCompiler {
         fb.nextReg = saved
     }
 
-    private func emitToPropKey(from rawReg: UInt8, expr: Expr, into keyReg: UInt8, fb: FuncBuilder, requireObjReg: UInt8? = nil) throws {
+    private static func isGuaranteedNumOrStringKey(_ expr: Expr) -> Bool {
+        func isNumLit(_ e: Expr) -> Bool {
+            switch e {
+            case .number: return true
+            case .unary(.neg, .number), .unary(.pos, .number): return true
+            default: return false
+            }
+        }
         switch expr {
         case .number, .string:
-            if keyReg != rawReg { fb.emit(Insn.abc(CH_OP_MOVE, a: keyReg, b: rawReg)) }
+            return true
+        case .unary(.pos, _), .unary(.typeOf, _):
+            return true
+        case .binary(let bop, let l, let r):
+            switch bop {
+            case .ushr:
+                return true
+            case .add:
+                if case .string = l { return true }
+                if case .string = r { return true }
+                return false
+            case .sub, .mul, .div, .mod, .bitAnd, .bitOr, .bitXor, .shl, .shr:
+                return isNumLit(l) || isNumLit(r)
+            default:
+                return false
+            }
         default:
-            let saved = fb.nextReg
+            return false
+        }
+    }
+
+    private func emitToPropKey(from rawReg: UInt8, expr: Expr, into keyReg: UInt8, fb: FuncBuilder, requireObjReg: UInt8? = nil) throws {
+        if Self.isGuaranteedNumOrStringKey(expr) {
             if let reqObj = requireObjReg {
                 try emitRequireObjectCoercible(valueReg: reqObj, into: nil, fb: fb)
             }
-            let base = try fb.allocContiguous(2)
-            try emitExpr(.identifier("__ch_to_prop_key"), into: base, fb: fb)
-            fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: rawReg))
-            fb.emit(Insn.abc(CH_OP_CALL, a: keyReg, b: base, c: 1))
-            fb.nextReg = saved
+            if keyReg != rawReg { fb.emit(Insn.abc(CH_OP_MOVE, a: keyReg, b: rawReg)) }
+            return
         }
+        let saved = fb.nextReg
+        if let reqObj = requireObjReg {
+            try emitRequireObjectCoercible(valueReg: reqObj, into: nil, fb: fb)
+        }
+        let base = try fb.allocContiguous(2)
+        try emitExpr(.identifier("__ch_to_prop_key"), into: base, fb: fb)
+        fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: rawReg))
+        fb.emit(Insn.abc(CH_OP_CALL, a: keyReg, b: base, c: 1))
+        fb.nextReg = saved
     }
 
     private func emitObjMethodOrExpr(_ expr: Expr, into dst: UInt8, homeObjExpr: Expr?, fb: FuncBuilder) throws {
@@ -5225,33 +6452,50 @@ public final class JSCompiler {
                 fb.nextReg = savedReg
             }
 
-        case .functionExpr(let name, let params, let formalLength, let restParam, let body, let isArrow, let isNonConstructor, let isMethod, let hasExplicitName, let hasNonSimpleParams, let generatorKind, let srcText, let typeHints):
-            let isSynthLower = (name?.hasPrefix("$ch_") == true) || (params.first?.hasPrefix("$ch_") == true)
-            let fnId = try compileFunction(
-                name: name ?? "<anonymous>",
-                params: params,
-                formalLength: formalLength,
-                restParam: restParam,
-                body: body,
-                parent: fb,
-                isTopLevel: false,
-                isArrow: isArrow,
-                isNonConstructor: isNonConstructor,
-                hasNonSimpleParams: hasNonSimpleParams,
-                generatorKind: generatorKind,
-                derivedClassName: isArrow ? fb.derivedClassName : nil,
-                superClassExpr: isArrow ? fb.superClassExpr : nil,
-                homeObjectExpr: (isArrow || isMethod || isSynthLower) ? fb.homeObjectExpr : nil,
-                derivedFieldInitStmts: isArrow ? fb.derivedFieldInitStmts : [],
-                currentClassCtorName: isArrow ? fb.currentClassCtorName : nil,
-                selfBindingName: (!isMethod && !isArrow && hasExplicitName) ? name : nil,
-                sourceText: srcText,
-                typeHints: typeHints
-            )
-            try emitNewClosure(fnId: fnId, into: dst, fb: fb)
+        case .functionExpr:
+            try emitFunctionExpr(expr, overrideSelfBindingName: nil, into: dst, fb: fb)
 
         case .classExpr(let name, let superClass, let ctor, let methods, let fields, let staticBlocks):
             try emitClassValue(name: name, superClass: superClass, ctor: ctor, methods: methods, fields: fields, staticBlocks: staticBlocks, into: dst, fb: fb)
+        }
+    }
+
+    private func emitFunctionExpr(_ expr: Expr, overrideSelfBindingName: String?, into dst: UInt8, fb: FuncBuilder) throws {
+        guard case .functionExpr(let name, let params, let formalLength, let restParam, let body, let isArrow, let isNonConstructor, let isMethod, let hasExplicitName, let hasNonSimpleParams, let generatorKind, let srcText, let typeHints) = expr else {
+            try emitExpr(expr, into: dst, fb: fb)
+            return
+        }
+        let isSynthLower = (name?.hasPrefix("$ch_") == true) || (params.first?.hasPrefix("$ch_") == true)
+        let selfName: String? = overrideSelfBindingName ?? ((!isMethod && !isArrow && hasExplicitName) ? name : nil)
+        let fnId = try compileFunction(
+            name: name ?? "<anonymous>",
+            params: params,
+            formalLength: formalLength,
+            restParam: restParam,
+            body: body,
+            parent: fb,
+            isTopLevel: false,
+            isArrow: isArrow,
+            isNonConstructor: isNonConstructor,
+            hasNonSimpleParams: hasNonSimpleParams,
+            generatorKind: generatorKind,
+            derivedClassName: isArrow ? fb.derivedClassName : nil,
+            superClassExpr: isArrow ? fb.superClassExpr : nil,
+            homeObjectExpr: (isArrow || isMethod || isSynthLower) ? fb.homeObjectExpr : nil,
+            derivedFieldInitStmts: isArrow ? fb.derivedFieldInitStmts : [],
+            currentClassCtorName: isArrow ? fb.currentClassCtorName : nil,
+            selfBindingName: selfName,
+            sourceText: srcText,
+            typeHints: typeHints
+        )
+        try emitNewClosure(fnId: fnId, into: dst, fb: fb)
+    }
+
+    private func emitExprForLocalBinding(name: String, expr: Expr, into dst: UInt8, fb: FuncBuilder) throws {
+        if fb.selfBoundVarFuncs.contains(name), Self.isQualifyingSelfBoundFuncExpr(expr) {
+            try emitFunctionExpr(expr, overrideSelfBindingName: name, into: dst, fb: fb)
+        } else {
+            try emitExpr(expr, into: dst, fb: fb)
         }
     }
 
@@ -5302,10 +6546,10 @@ public final class JSCompiler {
                 if let initExpr {
                     if local.isBoxed || !Self.canEmitIntoLocal(name, initExpr) {
                         let tmp = try fb.allocReg()
-                        try emitExpr(initExpr, into: tmp, fb: fb)
+                        try emitExprForLocalBinding(name: name, expr: initExpr, into: tmp, fb: fb)
                         try emitStoreLocal(local, from: tmp, fb: fb)
                     } else {
-                        try emitExpr(initExpr, into: local.reg, fb: fb)
+                        try emitExprForLocalBinding(name: name, expr: initExpr, into: local.reg, fb: fb)
                     }
                     fb.nextReg = savedReg
                 }
@@ -5314,7 +6558,7 @@ public final class JSCompiler {
                 let boxed = fb.shouldBox(name)
                 let valReg = boxed ? try fb.allocReg() : r
                 if let initExpr {
-                    try emitExpr(initExpr, into: valReg, fb: fb)
+                    try emitExprForLocalBinding(name: name, expr: initExpr, into: valReg, fb: fb)
                 } else {
                     fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: valReg, b: 0))
                 }
@@ -5351,7 +6595,7 @@ public final class JSCompiler {
             let local = fb.locals[idx]
             let valReg = local.isBoxed ? try fb.allocReg() : local.reg
             if let initExpr {
-                try emitExpr(initExpr, into: valReg, fb: fb)
+                try emitExprForLocalBinding(name: name, expr: initExpr, into: valReg, fb: fb)
             } else {
                 fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: valReg, b: 0))
             }
@@ -5373,7 +6617,7 @@ public final class JSCompiler {
             let valReg = boxed ? try fb.allocReg() : r
             let knownPrim = (kind == .constKind) && !boxed && (initExpr.map { Self.isGuaranteedPrimitiveExpr($0, fb: fb) } ?? true)
             if let initExpr {
-                try emitExpr(initExpr, into: valReg, fb: fb)
+                try emitExprForLocalBinding(name: name, expr: initExpr, into: valReg, fb: fb)
             } else {
                 fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: valReg, b: 0))
             }
@@ -7301,7 +8545,13 @@ public final class JSCompiler {
                     }
                     fb.nextReg = chkReg
                 }
-                try emitExpr(rhs, into: valReg, fb: fb)
+                if case .identifier(let name) = target,
+                   fb.selfBoundVarFuncs.contains(name),
+                   Self.isQualifyingSelfBoundFuncExpr(rhs) {
+                    try emitFunctionExpr(rhs, overrideSelfBindingName: name, into: valReg, fb: fb)
+                } else {
+                    try emitExpr(rhs, into: valReg, fb: fb)
+                }
                 try emitStore(target: target, valueReg: valReg, fb: fb)
             }
             fb.nextReg = savedReg

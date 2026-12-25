@@ -1089,7 +1089,16 @@ void ch_gc_evacuate_frames(
                 if (argBase != NULL && argBase < rBase && (prevRegsEnd == NULL || argBase >= prevRegsEnd)) {
                     ch_gc_evacuate_val_slice(ctx, argBase, cur->argc);
                 }
-                ch_gc_evacuate_val_slice(ctx, rBase, numRegs);
+                if ((cur->pad & CH_FRAME_LIVE_MASK_FLAG) != 0u) {
+                    uint32_t lm = cur->pad & 0x7fffffffu;
+                    while (lm != 0u) {
+                        uint32_t idx = (uint32_t)__builtin_ctz(lm);
+                        lm &= lm - 1u;
+                        (void)ch_gc_evacuate_val(ctx, rBase[idx]);
+                    }
+                } else {
+                    ch_gc_evacuate_val_slice(ctx, rBase, numRegs);
+                }
                 prevRegsEnd = rBase + numRegs;
             }
             cur++;
@@ -1110,7 +1119,16 @@ void ch_gc_evacuate_frames(
             if (argBase != NULL && argBase < rBase && (prevRegsEnd == NULL || argBase >= prevRegsEnd)) {
                 ch_gc_evacuate_val_slice(ctx, argBase, cur->argc);
             }
-            ch_gc_evacuate_val_slice(ctx, rBase, numRegs);
+            if ((cur->pad & CH_FRAME_LIVE_MASK_FLAG) != 0u) {
+                uint32_t lm = cur->pad & 0x7fffffffu;
+                while (lm != 0u) {
+                    uint32_t idx = (uint32_t)__builtin_ctz(lm);
+                    lm &= lm - 1u;
+                    rBase[idx] = ch_gc_evacuate_val(ctx, rBase[idx]);
+                }
+            } else {
+                ch_gc_evacuate_val_slice(ctx, rBase, numRegs);
+            }
             prevRegsEnd = rBase + numRegs;
         }
         cur++;

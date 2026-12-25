@@ -1401,4 +1401,707 @@ struct RuntimeOptimizationTests {
         _ = try jitVm.checkpoint()
         #expect(jitVm.heap.countUnstampedOldGenCells() == 0)
     }
+
+    @Test("Ctor init cache invalidation, delegating array method loops, PtrLoopOpt MRU, and live-mask frame calls stay sound")
+    func testCtorInitCacheDelegatingLoopPtrLoopAndLiveMask() throws {
+        let js = """
+        // 1. Class.create() forwarding constructor + diamond initialize + ctorInitCache invalidation.
+        function makeClass(initFn) {
+            function C() {
+                this.initialize.apply(this, arguments);
+            }
+            C.prototype.initialize = initFn;
+            return C;
+        }
+        const Vec = makeClass(function(x, y, flag) {
+            this.x = x;
+            if (flag) {
+                this.y = y * 2;
+            } else {
+                this.y = y + 1;
+            }
+            this.tag = flag ? "t" : "f";
+        });
+        let vecSum = 0;
+        for (let i = 0; i < 40; i++) {
+            const v = new Vec(i, i + 1, (i & 1) === 0);
+            vecSum += v.x + v.y;
+        }
+        // Mutating prototype.initialize must invalidate ctorInitCache.
+        Vec.prototype.initialize = function(x, y) {
+            this.x = x + 100;
+            this.y = y + 200;
+            this.tag = "mut";
+        };
+        const vMut = new Vec(1, 2, false);
+        // Own .apply on initialize closure must invalidate ctorInitCache.
+        const origInit = Vec.prototype.initialize;
+        origInit.apply = function(self, args) {
+            self.x = args[0] * 10;
+            self.y = args[1] * 10;
+            self.tag = "ownApply";
+        };
+        const vOwnApply = new Vec(3, 4, true);
+        delete origInit.apply;
+        // Nursery initialize closure + minor GC survival (hasNurseryMethodInPIC).
+        let nurserySum = 0;
+        for (let k = 0; k < 12; k++) {
+            const K = makeClass(function(a) { this.a = a + k; });
+            const inst1 = new K(5);
+            const garbage = [];
+            for (let g = 0; g < 60; g++) garbage.push({ g: g, s: "x" + g });
+            const inst2 = new K(7);
+            nurserySum += inst1.a + inst2.a + (garbage.length & 1);
+        }
+        // Function.prototype.apply override must invalidate ctorInitCache.
+        const savedApply = Function.prototype.apply;
+        let applyIntercepts = 0;
+        Function.prototype.apply = function(self, args) {
+            applyIntercepts++;
+            return savedApply.call(this, self, args);
+        };
+        const vPatchedApply = new Vec(2, 3, false);
+        Function.prototype.apply = savedApply;
+
+        // 2. Delegating array method loop (1-hop and 2-hop) + mid-loop bailout + proto mutation.
+        function ItemA(v) { this.v = v; }
+        ItemA.prototype.score = function() { return this.v + 1; };
+        function ItemB(v) { this.v = v; this.extra = 2; }
+        ItemB.prototype.score = function() { return this.v * 2; };
+        function Box1(arr) { this.items = arr; }
+        Box1.prototype.total = function() {
+            let s = 0;
+            for (let i = 0; i < this.items.length; i++) {
+                s += this.items[i].score();
+            }
+            return s;
+        };
+        function Box2(b1) { this.inner = b1; }
+        Box2.prototype.total = function() {
+            let s = 0;
+            for (let i = 0; i < this.inner.items.length; i++) {
+                s += this.inner.items[i].score();
+            }
+            return s;
+        };
+        const list = [];
+        for (let i = 0; i < 40; i++) list.push((i & 1) === 0 ? new ItemA(i) : new ItemB(i));
+        const b1 = new Box1(list);
+        const b2 = new Box2(b1);
+        let delSum = 0;
+        for (let r = 0; r < 10; r++) delSum += b1.total() + b2.total();
+        // Mid-loop bailout with custom object + getter that mutates prototype.
+        list[20] = {
+            get score() {
+                ItemA.prototype.score = function() { return this.v + 10; };
+                return function() { return 500; };
+            }
+        };
+        const delAfter = b1.total() + b2.total();
+
+        // 3. Polymorphic pointer-chasing loop (PtrLoopOpt): 5 shapes, lazy proto defaults,
+        //    aliasing dummy === left === right, mid-loop bailout, and old->nursery write barriers.
+        function Node(key) { this.key = key; }
+        Node.prototype.left = null;
+        Node.prototype.right = null;
+        function splay(root, key) {
+            if (!root) return null;
+            const dummy = new Node(0);
+            let left = dummy;
+            let right = dummy;
+            let current = root;
+            while (true) {
+                if (key < current.key) {
+                    if (!current.left) break;
+                    if (key < current.left.key) {
+                        const tmp = current.left;
+                        current.left = tmp.right;
+                        tmp.right = current;
+                        current = tmp;
+                        if (!current.left) break;
+                    }
+                    right.left = current;
+                    right = current;
+                    current = current.left;
+                } else if (key > current.key) {
+                    if (!current.right) break;
+                    if (key > current.right.key) {
+                        const tmp = current.right;
+                        current.right = tmp.left;
+                        tmp.left = current;
+                        current = tmp;
+                        if (!current.right) break;
+                    }
+                    left.right = current;
+                    left = current;
+                    current = current.right;
+                } else {
+                    break;
+                }
+            }
+            left.right = current.left;
+            right.left = current.right;
+            current.left = dummy.right;
+            current.right = dummy.left;
+            return current;
+        }
+        let tree = null;
+        for (let i = 1; i <= 60; i++) {
+            const k = (i * 37) % 61;
+            const n = new Node(k);
+            // Vary shapes across 5 variants to force polymorphic MRU + proto cache paths.
+            if (i % 5 === 1) n.a = i;
+            else if (i % 5 === 2) n.b = i;
+            else if (i % 5 === 3) { n.c = i; n.d = i + 1; }
+            else if (i % 5 === 4) n.e = i;
+            if (!tree) {
+                tree = n;
+            } else {
+                tree = splay(tree, k);
+                if (k < tree.key) {
+                    n.left = tree.left;
+                    n.right = tree;
+                    tree.left = null;
+                    tree = n;
+                } else if (k > tree.key) {
+                    n.right = tree.right;
+                    n.left = tree;
+                    tree.right = null;
+                    tree = n;
+                }
+            }
+        }
+        let splayCheck = 0;
+        for (let i = 1; i <= 60; i++) {
+            tree = splay(tree, i);
+            splayCheck += tree.key;
+        }
+        // Mid-loop bailout with non-number key + proto getter.
+        const bailNode = { key: 5, get left() { return { key: 2, left: null, right: null }; }, right: null };
+        const bailRoot = splay(bailNode, 1);
+
+        // 4. CH_FRAME_LIVE_MASK_FLAG: direct & polymorphic calls with argc < / == / > numParams.
+        function variadic(a, b, c) {
+            const x = a === undefined ? 1 : a;
+            const y = b === undefined ? 2 : b;
+            const z = c === undefined ? 3 : c;
+            const tmp = { sum: x + y + z };
+            return tmp.sum;
+        }
+        function otherFn(a, b, c) { return (a || 0) * 2 + (b || 0) + (c || 0); }
+        const fns = [variadic, otherFn, function(a) { return (a || 0) + 7; }];
+        let liveMaskSum = 0;
+        for (let i = 0; i < 30; i++) {
+            liveMaskSum += variadic(i);
+            liveMaskSum += variadic(i, i + 1);
+            liveMaskSum += variadic(i, i + 1, i + 2);
+            liveMaskSum += variadic(i, i + 1, i + 2, 999);
+            const fn = fns[i % fns.length];
+            liveMaskSum += fn(i, i + 1);
+        }
+
+        [
+            vecSum,
+            vMut.x + ":" + vMut.y + ":" + vMut.tag,
+            vOwnApply.x + ":" + vOwnApply.y + ":" + vOwnApply.tag,
+            nurserySum,
+            applyIntercepts + ":" + vPatchedApply.x,
+            delSum,
+            delAfter,
+            splayCheck,
+            bailRoot.key,
+            liveMaskSum,
+        ].join("|");
+        """
+        let res = try runAcrossModes(js, moduleName: "ctor_del_ptr_livemask")
+        #expect(res == "2020|101:202:mut|30:40:ownApply|276|1:102|24000|3610|1830|2|5345")
+
+        // Verify VMCheckpoint rollback invalidates ctorInitCache cleanly.
+        let vm = JSVM()
+        let (_, lib) = try vm.evaluateAOT("""
+        function mkC(f) {
+            function C() { this.initialize.apply(this, arguments); }
+            C.prototype.initialize = f;
+            return C;
+        }
+        globalThis.__C = mkC(function(x) { this.x = x + 1; });
+        globalThis.__run = function(n) { return new globalThis.__C(n).x; };
+        globalThis.__run(10);
+        """, moduleName: "ctor_cache_cp")
+        withExtendedLifetime(lib) {
+            let cp = try? vm.checkpoint()
+            #expect(cp != nil)
+            _ = try? vm.evaluate("globalThis.__C.prototype.initialize = function(x) { this.x = x + 100; };")
+            let mutated = try? vm.evaluate("globalThis.__run(10)")
+            #expect(mutated?.asNumber == 110)
+            if let cp {
+                try? vm.rollback(to: cp)
+                let rolledBack = try? vm.evaluate("globalThis.__run(10)")
+                #expect(rolledBack?.asNumber == 11)
+            }
+        }
+    }
+
+    @Test("Unboxed self-bound & write-before-capture closures, guaranteed prop keys, AOT self-TCO, and int64 carry reassociation")
+    func testUnboxedCapturesPropKeysSelfTCOAndInt64Carry() throws {
+        let js = """
+        // 1. selfBoundVarFuncs: single-assignment unnamed functionExpr at loopDepth == 0 and on exiting branch.
+        function factOuter(n) {
+            var fact = function(k, acc) {
+                if (k <= 1) return acc;
+                return fact(k - 1, acc * k);
+            };
+            return fact(n, 1);
+        }
+        function exitingBranch(flag, n) {
+            for (let i = 0; i < 3; i++) {
+                if (flag) {
+                    const f = function(k) { return k <= 0 ? 1 : k + f(k - 1); };
+                    return f(n);
+                }
+            }
+            return -1;
+        }
+        // Negative cases for selfBoundVarFuncs: reassignment, loop without exit, loop with continue before return, sibling capture before init.
+        function negReassign() {
+            var f = function(x) { return x > 0 ? f(x - 1) + 1 : 0; };
+            const a = f(3);
+            f = function(x) { return x * 10; };
+            return a + f(2);
+        }
+        function negSiblingCapture() {
+            let captured;
+            function readF() { return f(4); }
+            var f = function(x) { return x <= 0 ? 0 : x + f(x - 1); };
+            captured = readF();
+            return captured;
+        }
+        function negLoopNoExit() {
+            const arr = [];
+            for (let i = 0; i < 3; i++) {
+                var g = function(x) { return x <= 0 ? i : g(x - 1); };
+                arr.push(g(1));
+            }
+            return arr.join(",");
+        }
+        function negLoopContinueBeforeReturn() {
+            var f;
+            const arr = [];
+            for (let i = 0; i < 2; i++) {
+                f = function() { return f; };
+                arr.push(f);
+                if (i === 0) continue;
+                return arr[0]() === f;
+            }
+            return false;
+        }
+        function negShadow(n) {
+            var s = function(k) {
+                const s = function(m) { return m * 2; };
+                return s(k);
+            };
+            return s(n);
+        }
+
+        // 2. mayWriteAfterCapture: write-before-capture unboxes; write-after-capture stays boxed;
+        //    loop back-edge, labeled block break, switch-nested loop break, try/finally break/continue,
+        //    sequential switch case tests, and TDZ all stay sound.
+        function writeBeforeCapture(base) {
+            let x = base;
+            x += 5;
+            const reader = function(d) { return x + d; };
+            return reader(10);
+        }
+        function writeAfterCapture(base) {
+            let x = base;
+            const reader = function() { return x; };
+            x = base + 50;
+            return reader();
+        }
+        function writeOnLoopBackEdge() {
+            let x = 0;
+            const fns = [];
+            for (let i = 0; i < 4; i++) {
+                fns.push(function() { return x; });
+                x += i + 1;
+            }
+            return fns[0]() + ":" + fns[3]();
+        }
+        function writeInTryCatch() {
+            let x = 1;
+            const reader = function() { return x; };
+            try {
+                x = 2;
+                throw new Error("boom");
+            } catch (e) {
+                x = 99;
+            }
+            return reader();
+        }
+        function labeledBreakCapture(flag) {
+            let x = 1, f;
+            L: {
+                if (flag) {
+                    f = () => x;
+                    break L;
+                }
+                return () => 0;
+            }
+            x = 2;
+            return f();
+        }
+        function switchNestedLoopBreak(k) {
+            let x = 1, f;
+            switch (k) {
+                case 1:
+                    while (true) {
+                        f = () => x;
+                        break;
+                    }
+                    x = 2;
+                    return f();
+            }
+            return -1;
+        }
+        function tryBreakFinallyCapture() {
+            let x = 1, f;
+            for (let i = 0; i < 1; i++) {
+                try {
+                    break;
+                } finally {
+                    f = () => x;
+                }
+            }
+            x = 2;
+            return f();
+        }
+        function tryContinueFinallyCapture() {
+            let x = 1, f;
+            for (let i = 0; i < 2; i++) {
+                if (i === 1) {
+                    x = 2;
+                    break;
+                }
+                try {
+                    continue;
+                } finally {
+                    f = () => x;
+                }
+            }
+            return f();
+        }
+        function switchSequentialCaseTests(k) {
+            let x = 1, f;
+            switch (k) {
+                case (f = () => x, 1): break;
+                case (x = 2, 2): return f();
+            }
+            return -1;
+        }
+        function switchDefaultAfterTests(k) {
+            let x = 1, f;
+            switch (k) {
+                default: x = 2; break;
+                case (f = () => x, 1): break;
+            }
+            return f();
+        }
+        function switchNoMatchPostWrite(k) {
+            let x = 1, f;
+            switch (k) {
+                case (f = () => x, 1): break;
+            }
+            x = 2;
+            return f();
+        }
+        function tdzCheck() {
+            const fn = function() { return late; };
+            let threw = false;
+            try { fn(); } catch (e) { threw = e instanceof ReferenceError; }
+            const late = 42;
+            return threw + ":" + fn();
+        }
+
+        // 3. isGuaranteedNumOrStringKey: compound indexed writes, null receiver throws, BigInt key works.
+        function testPropKeys() {
+            const a = [0, 0, 0, 0];
+            let i = 3;
+            a[i - 1] |= 5;
+            a[(i >>> 1)] += 7;
+            const obj = { k1: 10 };
+            obj["k" + 1] += 20;
+            let nullThrew = false;
+            try { const z = null; z[i - 1] += 1; } catch (e) { nullThrew = e instanceof TypeError; }
+            const biObj = {};
+            const b = 1n;
+            biObj[b - 0n] = 9;
+            return a.join(",") + "/" + obj.k1 + "/" + nullThrew + "/" + biObj["1"];
+        }
+
+        // 4. AOT Self-Tail-Call Elimination: strict ES6 PTC (> CH_MAX_CALL_DEPTH), non-strict RangeError,
+        //    arity mismatch, `this` binding, and sibling closure of same fnId.
+        function strictTcoSum(n, acc) {
+            "use strict";
+            if (n <= 0) return acc;
+            return strictTcoSum(n - 1, acc + n);
+        }
+        function tcoSum(n, acc) {
+            if (n <= 0) return acc;
+            return tcoSum(n - 1, acc + n);
+        }
+        function tcoArity(n, acc, extra) {
+            if (n <= 0) return acc + (extra === undefined ? 7 : extra);
+            if ((n & 1) === 0) return tcoArity(n - 1, acc + 1);
+            return tcoArity(n - 1, acc + 1, 3, 999);
+        }
+        const tcoObj = {
+            base: 100,
+            run(n, acc) {
+                if (n <= 0) return this.base + acc;
+                return this.run(n - 1, acc + 2);
+            }
+        };
+        function makeSiblingTco(tag, peerRef) {
+            return function step(n, acc) {
+                if (n <= 0) return acc + tag;
+                if (n === 2 && peerRef.peer) return peerRef.peer(n - 1, acc + tag);
+                return step(n - 1, acc + tag);
+            };
+        }
+        const peerBox = { peer: null };
+        const sibA = makeSiblingTco(1, peerBox);
+        const sibB = makeSiblingTco(10, { peer: null });
+        peerBox.peer = sibB;
+        function tcoInf(n) { return tcoInf(n + 1); }
+        let infRangeErr = false;
+        try { tcoInf(0); } catch (e) { infRangeErr = e instanceof RangeError; }
+
+        // 5. ArrayLoopOpt int64 tree-height carry reassociation (BigInt am3-style loop + negative inputs).
+        function am3Carry(src, i, x, dst, j, c, n) {
+            const xl = x & 0x3fff;
+            const xh = x >> 14;
+            while (--n >= 0) {
+                let l = src[i] & 0x3fff;
+                const h = src[i++] >> 14;
+                const m = xh * l + h * xl;
+                l = xl * l + ((m & 0x3fff) << 14) + dst[j] + c;
+                c = (l >> 28) + (m >> 14) + xh * h;
+                dst[j++] = l & 0xfffffff;
+            }
+            return c;
+        }
+        const srcLimbs = [0x0fffffff, 0x0abc1234, 0x05555555, 0x0fedcba9, 0x01234567, 0x08000001];
+        const dstLimbs = [0x0fffffff, 0x01111111, 0x0eeeeee0, 0x07654321, 0x0fffffff, 0x00000001];
+        const carryOut = am3Carry(srcLimbs, 0, 0x0e123456, dstLimbs, 0, 17, srcLimbs.length);
+        function signedReassoc(aArr, bArr, cArr) {
+            let acc = 0;
+            for (let i = 0; i < aArr.length; i++) {
+                acc += (aArr[i] + bArr[i]) + (cArr[i] * 1000000);
+            }
+            return acc;
+        }
+        const srRes = signedReassoc([-5000000, -1000000, 2000000], [3000000, 4000000, -1000000], [100, 200, 300]);
+
+        const cfFixes = [
+            negLoopContinueBeforeReturn(),
+            labeledBreakCapture(true),
+            switchNestedLoopBreak(1),
+            tryBreakFinallyCapture(),
+            tryContinueFinallyCapture(),
+            switchSequentialCaseTests(2),
+            switchDefaultAfterTests(99),
+            switchNoMatchPostWrite(99),
+        ].join(",");
+
+        [
+            factOuter(10),
+            exitingBranch(true, 10),
+            negReassign(),
+            negSiblingCapture(),
+            negLoopNoExit(),
+            negShadow(6),
+            writeBeforeCapture(7),
+            writeAfterCapture(7),
+            writeOnLoopBackEdge(),
+            writeInTryCatch(),
+            cfFixes,
+            tdzCheck(),
+            testPropKeys(),
+            strictTcoSum(3000, 0),
+            tcoSum(500, 0),
+            tcoArity(11, 0, 0),
+            tcoObj.run(50, 0),
+            sibA(4, 0),
+            infRangeErr,
+            carryOut + ":" + dstLimbs.join(",") + ":" + srRes,
+        ].join("|");
+        """
+        let res = try runAcrossModes(js, moduleName: "unboxed_propkey_tco_am3")
+        #expect(res == "3628800|56|23|10|0,1,2|12|22|57|10:10|99|true,2,2,2,2,2,2,2|true:42|0,7,5,0/30/true/9|4501500|125250|14|200|23|true|118037035:32361402,229372639,240755725,54050308,221408877,252861561:602000000")
+    }
+
+    @Test("All-SMI literal arrays, inline RegExp fast match kinds, NEON literal counting, and required-literal pre-checks")
+    func testAllSmiLiteralArraysAndRegExpWave4FastPaths() throws {
+        let js = """
+        // 1. CH_LIT_ARR_ALL_SMI vs mixed literal arrays.
+        function buildArrays() {
+            let sum = 0;
+            for (let i = 0; i < 40; i++) {
+                const smi = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+                const neg = [-10, -1, 0, 1, 10, 1000];
+                const mix = [0, 1.5, "ok", null, true];
+                smi[2] = i;
+                sum += smi[0] + smi[2] + smi[9] + neg[0] + neg[5] + mix[1];
+            }
+            return sum;
+        }
+
+        // 2. Inline RegExp fast match kinds (ALWAYS_EMPTY, BOL_LIT 1..6B, BYTE_LIT, TRIM_WS)
+        //    on test, exec (read & discarded), and replace (read & discarded), with /g and /y.
+        const reEmpty = /(((\\w+):\\/\\/)([^\\/:]*)(:(\\d+))?)?([^#?]*)(\\?([^#]*))?(#(.*))?/;
+        const reBol1 = /^x/;
+        const reBol2 = /^ba/;
+        const reBol5 = /^hello/;
+        const reBol2G = /^ba/g;
+        const reBol2Y = /^ba/y;
+        const reByte = /=/;
+        const reByteG = /=/g;
+        const reByteY = /=/y;
+        const reTrimPlus = /^\\s+|\\s+$/g;
+        const reTrimStar = /^\\s*|\\s*$/g;
+        const reTrimNbsp = /^[\\s\\xa0]+|[\\s\\xa0]+$/g;
+
+        let inlineStats = [];
+        inlineStats.push(reEmpty.test("abc"), reEmpty.exec("abc")[0]);
+        reEmpty.exec("discard-empty");
+        inlineStats.push(reBol1.test("xyz"), reBol1.test("abc"), reBol2.test("bar"), reBol2.test("foo"), reBol5.test("hello world"), reBol5.test("hell"));
+        reBol2.exec("bar");
+        reBol2.exec("foo");
+        reBol2G.lastIndex = 0;
+        const b2g1 = reBol2G.test("bar");
+        const b2gLi1 = reBol2G.lastIndex;
+        const b2g2 = reBol2G.test("bar");
+        const b2gLi2 = reBol2G.lastIndex;
+        reBol2Y.lastIndex = 1;
+        const b2yMiss = reBol2Y.test("xba");
+        reByteY.lastIndex = 2;
+        const byHit = reByteY.test("ab=cd");
+        const byLi = reByteY.lastIndex;
+        reByteG.lastIndex = 0;
+        let eqHits = 0;
+        while (reByteG.exec("a=b=c=d") !== null) eqHits++;
+        // Discarded global /g byte & trim replaces must still reset lastIndex to 0.
+        reByteG.lastIndex = 3;
+        "x=y=z".replace(reByteG, "");
+        const eqLiAfterDiscard = reByteG.lastIndex;
+        reTrimPlus.lastIndex = 4;
+        "  hello world  ".replace(reTrimPlus, "");
+        const tpLi = reTrimPlus.lastIndex;
+        reTrimStar.lastIndex = 4;
+        "no-ws".replace(reTrimStar, "");
+        const tsLi = reTrimStar.lastIndex;
+        reTrimNbsp.lastIndex = 4;
+        " \\ttrimmed\\n ".replace(reTrimNbsp, "");
+        const tnLi = reTrimNbsp.lastIndex;
+        const trimVals = [
+            "  hello  ".replace(reTrimPlus, ""),
+            "plain".replace(reTrimPlus, ""),
+            "  hi\\t".replace(reTrimStar, ""),
+            "  ok\\r\\n".replace(reTrimNbsp, ""),
+        ].join(",");
+
+        // 3. NEON ch_re_count_lit: 1-byte, distinct 2-byte, repeating 2-byte (overlap!),
+        //    non-overlapping 3/4/5-byte, overlapping 3/4/5-byte, \\b literals,
+        //    single-byte CLASS_PLUS, LAZY_PAIR, Tier-1 DFA /g replace, and req_lit pre-checks.
+        const longPrefix = "0123456789abcdef".repeat(16); // 256 bytes
+        const s2Distinct = (longPrefix + "d1" + "zzzzzzd1").repeat(4);
+        const s2Overlap = "aaaaa" + longPrefix + "aaaaaa";
+        const s3NoOv = (longPrefix + "abc---abc").repeat(3);
+        const s3Ov = "ababa" + longPrefix + "abababa";
+        const s4NoOv = (longPrefix + "abcd__abcd").repeat(3);
+        const s4Ov = "ababab" + longPrefix + "abababab";
+        const s5NoOv = (longPrefix + "NQ_VQ::NQ_VQ").repeat(3);
+        const s5Ov = "ababababa" + longPrefix + "ababababa";
+        const sWb = "foo foobar bar_foo foo! foo";
+        const sClass1 = "a1b2c3d4e5f6g7h8i9j0".repeat(8);
+        const sLazy = "pre|inner1|mid|inner2|post";
+        const sDfa = "123 abc 4567 def 89 ghi 0";
+        const sReqMiss = "z".repeat(120) + "no_date_here" + "y".repeat(120);
+        const sReqHit = "z".repeat(80) + "\\"\\\\/Date(12345)\\\\/\\"" + "y".repeat(80);
+        const reReq = /(^|[^\\\\])"\\\\\\/Date\\((-?[0-9]+)\\)\\\\\\/"/g;
+        const reReqPrefix = /Date\\((-?[0-9]+)\\)/g;
+
+        // Exercise discarded paths directly as well as materialized results.
+        for (let r = 0; r < 6; r++) {
+            s2Distinct.replace(/d1/g, "");
+            s2Overlap.replace(/aa/g, "X");
+            s3NoOv.replace(/abc/g, "");
+            s3Ov.replace(/aba/g, "X");
+            s4NoOv.replace(/abcd/g, "");
+            s4Ov.replace(/abab/g, "X");
+            s5NoOv.replace(/NQ_VQ/g, "");
+            s5Ov.replace(/ababa/g, "X");
+            sWb.replace(/\\bfoo\\b/g, "BAR");
+            sClass1.replace(/[aeiou]/g, "");
+            sLazy.replace(/\\|.*?\\|/g, "[]");
+            sDfa.replace(/[0-9]+/g, "#");
+            sReqMiss.replace(reReq, "");
+            sReqHit.replace(reReq, "");
+            reReqPrefix.test(sReqMiss);
+            reReqPrefix.test(sReqHit);
+        }
+
+        const counts = [
+            "aaaaa".replace(/aa/g, "X"),
+            "ababa".replace(/aba/g, "X"),
+            "ababab".replace(/abab/g, "X"),
+            "ababababa".replace(/ababa/g, "X"),
+            s2Distinct.length - s2Distinct.replace(/d1/g, "").length,
+            s2Overlap.length - s2Overlap.replace(/aa/g, "").length,
+            s3NoOv.length - s3NoOv.replace(/abc/g, "").length,
+            s3Ov.length - s3Ov.replace(/aba/g, "").length,
+            s4NoOv.length - s4NoOv.replace(/abcd/g, "").length,
+            s4Ov.length - s4Ov.replace(/abab/g, "").length,
+            s5NoOv.length - s5NoOv.replace(/NQ_VQ/g, "").length,
+            s5Ov.length - s5Ov.replace(/ababa/g, "").length,
+            sWb.replace(/\\bfoo\\b/g, "X"),
+            sClass1.length - sClass1.replace(/[aeiou]/g, "").length,
+            sLazy.replace(/\\|.*?\\|/g, "[]"),
+            sDfa.replace(/[0-9]+/g, "#"),
+            sReqMiss.replace(reReq, "HIT") === sReqMiss,
+            sReqHit.replace(reReq, "HIT").indexOf("HIT") >= 0,
+            reReqPrefix.test(sReqMiss),
+            reReqPrefix.test(sReqHit),
+        ].join("/");
+
+        // 4. Prototype override checks for ch_aot_get_method_str_mega & ch_aot_get_method_native_mega.
+        function callExec(r, s) { return r.exec(s); }
+        function callReplace(s, r, rep) { return s.replace(r, rep); }
+        let warmOk = 0;
+        for (let i = 0; i < 20; i++) {
+            if (callExec(reBol2, "bar")[0] === "ba") warmOk++;
+            if (callReplace("a=b", reByte, "-") === "a-b") warmOk++;
+        }
+        const savedExec = RegExp.prototype.exec;
+        const savedReplace = String.prototype.replace;
+        RegExp.prototype.exec = function() { return ["patched-exec"]; };
+        String.prototype.replace = function() { return "patched-replace"; };
+        const patchedExec = callExec(reBol2, "bar")[0];
+        const patchedRep = callReplace("a=b", reByte, "-");
+        RegExp.prototype.exec = savedExec;
+        String.prototype.replace = savedReplace;
+
+        [
+            buildArrays(),
+            inlineStats.join(","),
+            b2g1 + ":" + b2gLi1 + ":" + b2g2 + ":" + b2gLi2 + ":" + b2yMiss + ":" + byHit + ":" + byLi + ":" + eqHits,
+            eqLiAfterDiscard + ":" + tpLi + ":" + tsLi + ":" + tnLi,
+            trimVals,
+            counts,
+            warmOk + ":" + patchedExec + ":" + patchedRep,
+        ].join("|");
+        """
+        let res = try runAcrossModes(js, moduleName: "allsmi_regexp_w4")
+        #expect(res == "40800|true,abc,true,false,true,false,true,false|true:2:false:0:false:true:3:3|0:0:0:0|hello,plain,hi,ok|XXa/Xba/Xab/Xbaba/16/10/162/9/216/12/30/10/X foobar bar_foo X! X/24/pre[]mid[]post/# abc # def # ghi #/true/true/false/true|40:patched-exec:patched-replace")
+    }
 }

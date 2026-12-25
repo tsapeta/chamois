@@ -32,6 +32,20 @@ void ch_re_free(ChRegex *re);
 /* Number of capture groups INCLUDING group 0 (>= 1). */
 int32_t ch_re_capture_count(const ChRegex *re);
 
+/* Inline fast-match classification for ChRegExpFastEntry (avoids cross-TU calls on common patterns). */
+#define CH_RE_INLINE_GENERAL      0u
+#define CH_RE_INLINE_ALWAYS_EMPTY 1u
+#define CH_RE_INLINE_BOL_LIT      2u
+#define CH_RE_INLINE_BYTE_LIT     3u
+#define CH_RE_INLINE_TRIM_WS      4u
+
+void ch_re_inline_fast_info(
+    const ChRegex *re,
+    uint8_t *out_kind,
+    uint8_t *out_lit_len,
+    uint8_t out_lit[6]
+);
+
 /* Non-zero if this compiled regex can execute directly on BMP WTF-8 byte buffers. */
 int32_t ch_re_is_utf8_safe(const ChRegex *re);
 
