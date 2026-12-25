@@ -756,7 +756,7 @@ enum AllocLoopOpt {
             out += "        const uint32_t _globalOff = vm->globalObj;\n"
             out += "        const uint32_t _globalLexOff = vm->globalLexEnv;\n"
             out += "        ChCellHeader _gHdr; memcpy(&_gHdr, _cage + _globalOff, sizeof(_gHdr));\n"
-            out += "        if (__builtin_expect(_gHdr.kind != CH_CELL_OBJECT || (_gHdr.flags & CH_FLAG_FROZEN), 0)) break;\n"
+            out += "        if (__builtin_expect(_gHdr.kind != CH_CELL_OBJECT || (_gHdr.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)), 0)) break;\n"
             out += "        ChCellHeader _glHdr = { 0, 0, 0, 0 };\n"
             out += "        if (_globalLexOff != 0) memcpy(&_glHdr, _cage + _globalLexOff, sizeof(_glHdr));\n"
             out += "        const uint32_t _gOwnKe = (_epoch << 8) | CH_PIC_OWN_INLINE;\n"

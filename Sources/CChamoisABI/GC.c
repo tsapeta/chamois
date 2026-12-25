@@ -600,7 +600,7 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_core(ChGcCt
         }
     }
 
-    uint32_t size = ch_gc_cell_size(srcRaw, hdr);
+    uint32_t size = ch_gc_cell_size_fast(srcRaw, hdr);
     if (__builtin_expect(size > ctx->dstEnd - ctx->dstPtr, 0)) {
         if (ctx->isMajor == 0u && ctx->useFreeLists != 0u) {
             if (!ch_gc_refill_lab(ctx, size, 0)) {
@@ -618,13 +618,11 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_core(ChGcCt
     uint8_t *dstRaw = base + dstOff;
     ch_gc_copy_cell(dstRaw, srcRaw, size);
 
-    ChCellHeader dstHdr = hdr;
-    dstHdr.flags = (uint8_t)((dstHdr.flags & ~(CH_FLAG_REMEMBERED | CH_FLAG_FORWARDED)) | CH_FLAG_OLD_GEN);
-    memcpy(dstRaw, &dstHdr, sizeof(dstHdr));
+    dstRaw[offsetof(ChCellHeader, flags)] = (uint8_t)((hdr.flags & ~(CH_FLAG_REMEMBERED | CH_FLAG_FORWARDED)) | CH_FLAG_OLD_GEN);
 
-    if (__builtin_expect((uint32_t)dstHdr.kind == CH_CELL_ARRAY_BUFFER &&
-                         (dstHdr.aux & CH_AB_AUX_INLINE) != 0 &&
-                         (dstHdr.flags & CH_FLAG_DETACHED) == 0, 0)) {
+    if (__builtin_expect((uint32_t)hdr.kind == CH_CELL_ARRAY_BUFFER &&
+                         (hdr.aux & CH_AB_AUX_INLINE) != 0 &&
+                         (hdr.flags & CH_FLAG_DETACHED) == 0, 0)) {
         uint8_t *inlineData = dstRaw + sizeof(ChArrayBufferCell);
         memcpy(dstRaw + offsetof(ChArrayBufferCell, data), &inlineData, sizeof(inlineData));
     }
@@ -636,7 +634,7 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_core(ChGcCt
     /* Minor GC uses LIFO DFS evacuation so each object and its owned children promote
      * contiguously (preserving mutator cache locality and coalesced free-list spans). */
     if (__builtin_expect(ctx->isMajor == 0u, 1)) {
-        uint32_t k = (uint32_t)dstHdr.kind;
+        uint32_t k = (uint32_t)hdr.kind;
         if (k <= 20u && ((CH_GC_SCANNABLE_KIND_MASK >> k) & 1u) != 0u) {
             if (k != CH_CELL_DOUBLE_ARRAY) {
                 ch_gc_push_evac(ctx, dstOff);
@@ -737,12 +735,33 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_sv_major(Ch
                 }                                                                              \
                 uint32_t cap = (uint32_t)hdr.aux;                                              \
                 uint8_t *slotBase = raw + sizeof(ChObjectCell);                                \
-                for (uint32_t i = cap; i > 0u; ) {                                             \
+                uint32_t i = cap;                                                              \
+                if ((i & 1u) != 0u) {                                                          \
                     i--;                                                                       \
                     uint32_t sv = 0;                                                           \
                     memcpy(&sv, slotBase + (size_t)i * 4u, 4u);                                \
                     uint32_t nsv = EVAC_SV(ctx, sv);                                           \
                     if (nsv != sv) memcpy(slotBase + (size_t)i * 4u, &nsv, 4u);                \
+                }                                                                              \
+                while (i >= 2u) {                                                              \
+                    i -= 2u;                                                                   \
+                    uint64_t pair = 0;                                                         \
+                    memcpy(&pair, slotBase + (size_t)i * 4u, 8u);                              \
+                    /* Both slots SMI (tag 3) or IMM (tag 7): skip both without branching. */  \
+                    if ((pair & UINT64_C(0x0000000300000003)) == UINT64_C(0x0000000300000003)) { \
+                        continue;                                                              \
+                    }                                                                          \
+                    uint32_t sv0 = (uint32_t)pair;                                             \
+                    uint32_t sv1 = (uint32_t)(pair >> 32);                                     \
+                    if ((((0x37u >> (sv0 & 7u)) & 1u) != 0u) && (sv0 & ~7u) != 0u) {           \
+                        __builtin_prefetch(base + (sv0 & ~7u), 0, 1);                          \
+                    }                                                                          \
+                    uint32_t nsv1 = EVAC_SV(ctx, sv1);                                         \
+                    uint32_t nsv0 = EVAC_SV(ctx, sv0);                                         \
+                    if ((nsv0 ^ sv0) | (nsv1 ^ sv1)) {                                         \
+                        uint64_t npair = (uint64_t)nsv0 | ((uint64_t)nsv1 << 32);              \
+                        memcpy(slotBase + (size_t)i * 4u, &npair, 8u);                         \
+                    }                                                                          \
                 }                                                                              \
                 if (ov != 0) {                                                                 \
                     uint32_t nov = EVAC_PTR(ctx, ov);                                          \
@@ -760,7 +779,23 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_sv_major(Ch
                 uint32_t count = 0;                                                            \
                 memcpy(&count, raw + offsetof(ChSmallValueArrayCell, len), 4u);                \
                 uint8_t *slotBase = raw + sizeof(ChSmallValueArrayCell);                       \
-                for (uint32_t i = 0; i < count; i++) {                                         \
+                uint32_t i = 0;                                                                \
+                for (; i + 2u <= count; i += 2u) {                                             \
+                    uint64_t pair = 0;                                                         \
+                    memcpy(&pair, slotBase + (size_t)i * 4u, 8u);                              \
+                    if ((pair & UINT64_C(0x0000000300000003)) == UINT64_C(0x0000000300000003)) { \
+                        continue;                                                              \
+                    }                                                                          \
+                    uint32_t sv0 = (uint32_t)pair;                                             \
+                    uint32_t sv1 = (uint32_t)(pair >> 32);                                     \
+                    uint32_t nsv0 = EVAC_SV(ctx, sv0);                                         \
+                    uint32_t nsv1 = EVAC_SV(ctx, sv1);                                         \
+                    if ((nsv0 ^ sv0) | (nsv1 ^ sv1)) {                                         \
+                        uint64_t npair = (uint64_t)nsv0 | ((uint64_t)nsv1 << 32);              \
+                        memcpy(slotBase + (size_t)i * 4u, &npair, 8u);                         \
+                    }                                                                          \
+                }                                                                              \
+                if (i < count) {                                                               \
                     uint32_t sv = 0;                                                           \
                     memcpy(&sv, slotBase + (size_t)i * 4u, 4u);                                \
                     uint32_t nsv = EVAC_SV(ctx, sv);                                           \
@@ -1253,7 +1288,7 @@ uint32_t ch_gc_mark_slice(ChGcCtx *ctx, uint32_t byteBudget) {
         uint8_t *raw = base + off;
         ChCellHeader hdr;
         memcpy(&hdr, raw, sizeof(hdr));
-        uint32_t size = ch_gc_cell_size(raw, hdr);
+        uint32_t size = ch_gc_cell_size_fast(raw, hdr);
         ctx->markedBytes += (uint64_t)size;
         if (__builtin_expect((uint32_t)hdr.kind == CH_CELL_FREE, 0)) continue;
         CH_GC_SCAN_CELL_BODY(ch_gc_mark_ptr_noop, ch_gc_mark_sv_noop);

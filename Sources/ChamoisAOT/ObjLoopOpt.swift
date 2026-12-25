@@ -953,7 +953,7 @@ enum ObjLoopOpt {
                 out += "        const uint32_t _invOff_\(gIdx) = ch_as_ptr(_invVal_\(gIdx));\n"
                 out += "        if (__builtin_expect(_invOff_\(gIdx) == 0, 0)) goto \(genLabel);\n"
                 out += "        ChCellHeader _ih_\(gIdx); memcpy(&_ih_\(gIdx), cage + _invOff_\(gIdx), sizeof(_ih_\(gIdx)));\n"
-                let frozenChk = grp.isWritten ? " || (_ih_\(gIdx).flags & CH_FLAG_FROZEN) != 0" : ""
+                let frozenChk = grp.isWritten ? " || (_ih_\(gIdx).flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)) != 0" : ""
                 out += "        if (__builtin_expect(_ih_\(gIdx).kind != CH_CELL_OBJECT || _ih_\(gIdx).extra != _osh_\(gIdx)\(frozenChk), 0)) goto \(genLabel);\n"
             }
         }
@@ -1069,7 +1069,7 @@ enum ObjLoopOpt {
                 let grp = spec.groups[info.groupIdx]
                 let bailLbl = "L_ol_bail_\(id)_\(ins.pc)"
                 bailPcs.append((bi, ins.pc))
-                let frozenChk = grp.isWritten ? " || (_eh.flags & CH_FLAG_FROZEN) != 0" : ""
+                let frozenChk = grp.isWritten ? " || (_eh.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)) != 0" : ""
                 out += "        {\n"
                 out += "            uint32_t _idx;\n"
                 out += "            if (__builtin_expect(!ch_aot_array_index(_d_\(c), &_idx) || _idx >= _arrLen_\(info.arraySlot), 0)) goto \(bailLbl);\n"

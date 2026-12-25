@@ -1316,4 +1316,312 @@ struct InterpreterQuickeningTests {
             }
         }
     }
+
+    @Test("Direct leaf method PIC polymorphism, invalidation, frozen objects, and own shadowing")
+    func testDirectLeafMethodPICSoundness() throws {
+        let js = """
+        function Base() {}
+        Base.prototype.isInput = function() { return false; };
+        Base.prototype.getCode = function() { return 7; };
+        Base.prototype.getVal = function() { return this.val; };
+        Base.prototype.reset = function() { this.flag = false; };
+        Base.prototype.size = function() { return this.elms.length; };
+        Base.prototype.at = function(i) { return this.elms[i]; };
+        Base.prototype.isMasked = function() {
+            return (this.state & MASK_A) != 0 || (this.state == STATE_B);
+        };
+
+        var MASK_A = 4;
+        var STATE_B = 2;
+
+        // Two subclasses with identical own-property shapeId but distinct prototypes.
+        function SubEdit(v) { this.val = v; this.flag = true; this.elms = [v, v + 1]; this.state = 0; }
+        SubEdit.prototype = Object.create(Base.prototype);
+        SubEdit.prototype.isInput = function() { return true; };
+
+        function SubStay(v) { this.val = v; this.flag = true; this.elms = [v * 10, v * 10 + 1]; this.state = 2; }
+        SubStay.prototype = Object.create(Base.prototype);
+
+        // Non-leaf sibling at same polymorphic callsite.
+        function SubComplex(v) { this.val = v; this.flag = true; this.elms = [v]; this.state = 4; }
+        SubComplex.prototype = Object.create(Base.prototype);
+        SubComplex.prototype.getVal = function() { var s = 0; for (var i = 0; i < 3; i++) s += this.val; return s; };
+
+        function exercise(items) {
+            var out = 0;
+            for (var r = 0; r < 6; r++) {
+                for (var i = 0; i < items.length; i++) {
+                    var o = items[i];
+                    out += (o.isInput() ? 1 : 0) + o.getCode() + o.getVal() + o.size() + o.at(0) + (o.isMasked() ? 1 : 0);
+                    o.reset();
+                }
+            }
+            return out;
+        }
+
+        var e = new SubEdit(3);
+        var s = new SubStay(4);
+        var c = new SubComplex(5);
+        var r1 = exercise([e, s, c]);
+        var flags1 = [e.flag, s.flag, c.flag].join(",");
+
+        // Out-of-bounds at() must fall back and observe Array.prototype[99] if installed.
+        Array.prototype[99] = 1234;
+        var oobHit = e.at(99);
+        delete Array.prototype[99];
+
+        // Mutating prototype method invalidates CH_PIC_PROTO_METHOD / CH_PIC_PROTO_LEAF_*.
+        SubEdit.prototype.isInput = function() { return false; };
+        Base.prototype.getCode = function() { return 11; };
+        var r2 = e.isInput() + ":" + e.getCode() + ":" + s.getCode();
+
+        // Shadowing own property on receiver must take precedence over prototype leaf.
+        e.getVal = function() { return 999; };
+        var r3 = e.getVal() + ":" + s.getVal();
+
+        // Freezing receiver must prevent CH_PIC_PROTO_LEAF_SET_IMM from mutating flag.
+        var f = new SubStay(9);
+        Object.freeze(f);
+        f.reset();
+        var frozenFlag = f.flag;
+
+        // setPrototypeOf must invalidate cached prototype leaf PICs.
+        var altProto = { getCode: function() { return 77; }, getVal: function() { return -1; } };
+        Object.setPrototypeOf(s, altProto);
+        var r4 = s.getCode() + ":" + s.getVal();
+
+        // Redefining own property as accessor must invalidate CH_PIC_PROTO_LEAF_PROP.
+        var gObj = new SubStay(2);
+        var beforeAcc = gObj.getVal();
+        Object.defineProperty(gObj, "val", { get: function() { return 555; }, configurable: true });
+        var afterAcc = gObj.getVal();
+
+        [r1, flags1, oobHit, r2, r3, frozenFlag, r4, beforeAcc, afterAcc].join("|");
+        """
+        let expected = "594|false,false,false|1234|false:11:11|999:4|true|77:-1|2|555"
+        for gcStress in [false, true] {
+            for jit in [false, true] {
+                let vm = JSVM()
+                vm.heap.gcStress = gcStress
+                vm.jitEnabled = jit
+                let got = vm.readString(try vm.evaluate(js))
+                #expect(got == expected)
+            }
+        }
+    }
+
+    @Test("Lazy non-escaping arguments, apply forwarding, OOB prototype lookup, and monkey-patched apply")
+    func testLazyArgumentsSoundness() throws {
+        let js = """
+        // Hoisted var alias pattern (var a = arguments)
+        function listSum() {
+            var a = arguments;
+            var s = 0;
+            for (var i = 0; i < a.length; i++) s += a[i];
+            return s;
+        }
+        // Class.create apply forwarding pattern
+        function makeClass(init) {
+            return function() {
+                this.initialize.apply(this, arguments);
+            };
+        }
+        var Box = makeClass();
+        Box.prototype.initialize = function(x, y, z) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+        };
+        // Escaping arguments must materialize normally.
+        function escapeArgs() { return arguments; }
+        // Out-of-bounds read must check Object.prototype.
+        function readIdx(i) { return arguments[i]; }
+
+        var sum = 0;
+        for (var i = 0; i < 40; i++) {
+            sum += listSum(1, 2, 3, i);
+            var b = new Box(i, i + 0.5, i * 2);
+            sum += b.x + b.y + b.z;
+        }
+        var esc = escapeArgs(10, 20);
+        Object.prototype[7] = "proto7";
+        var oob = readIdx(7);
+        delete Object.prototype[7];
+
+        // Monkey-patching Function.prototype.apply must bypass lazy-args apply fast path.
+        var origApply = Function.prototype.apply;
+        var patched = 0;
+        Function.prototype.apply = function(t, args) {
+            patched++;
+            return origApply.call(this, t, args);
+        };
+        var b2 = new Box(10, 20, 30);
+        Function.prototype.apply = origApply;
+
+        // Calling lazy-args function via .apply / .call (where fp->argPtr == fp->regs) must preserve args.
+        var applySum = listSum.apply(null, [10, 20, 30, 40]);
+        var callRecv = { initialize: Box.prototype.initialize, keep: 7 };
+        Box.call(callRecv, 4, 5, 6);
+        // Non-apply 2-arg method that mutates arguments must not use stale fp->argPtr.
+        var mutator = { tweak: function(tag, a) { a[0] = tag; } };
+        function mutAndRead() { mutator.tweak(88, arguments); return arguments[0]; }
+        var mutRes = mutAndRead(1, 2);
+
+        [sum, esc.length, esc[1], oob, patched, b2.x + b2.y + b2.z, applySum, callRecv.keep + callRecv.x + callRecv.y + callRecv.z, mutRes].join("|");
+        """
+        let expected = "4160|2|20|proto7|1|60|100|22|88"
+        for gcStress in [false, true] {
+            for jit in [false, true] {
+                let vm = JSVM()
+                vm.heap.gcStress = gcStress
+                vm.jitEnabled = jit
+                let got = vm.readString(try vm.evaluate(js))
+                #expect(got == expected)
+            }
+        }
+    }
+
+    @Test("Superinstructions, IEEE-754 non-fused MUL_ADD, LHS local aliasing, closure upvals, and RegExp pristine invalidation")
+    func testInterpreterWaveSuperinstructionsAndSoundness() throws {
+        let js = """
+        // 1. IEEE-754 non-fused MUL_ADD / MUL_ADD_MUL / MUL2_ADD rounding boundary (must NOT use FMA).
+        function fmaCheck(a, b, c) {
+            var p = a * b + c;
+            var q = (a * b + c) * 1.0;
+            var r = a * b + b * c;
+            return [p, q, r].join(",");
+        }
+        var x = 1 + Math.pow(2, -27);
+        var fmaOut = fmaCheck(x, x, -(x * x));
+        // Exact IEEE-754: (x*x) rounds first, so (x*x) + (-(x*x)) MUST be 0 (FMA would produce 2^-54).
+        var fmaZero = (fmaOut.split(",")[0] === "0") && (fmaOut.split(",")[1] === "0");
+
+        // 2. LHS local variable modified inside RHS must not observe mutated LHS.
+        function aliasCheck() {
+            var a = 10;
+            var r1 = a + (a = 20);
+            var b = 5;
+            var r2 = b * (++b);
+            var c = 7;
+            var d = 3;
+            var r3 = c + (++d);
+            return [r1, r2, r3, a, b, c, d].join(",");
+        }
+        var aliasOut = aliasCheck();
+
+        // 3. Crypto-style split-word loop & NavierStokes-style stencil loop with upvalue bound.
+        function cryptoAndStencil() {
+            var width = 8;
+            var arr = [0x1234567, 0x2345678, 0x3456789, 0x456789a, 0x56789ab, 0x6789abc, 0x789abcd, 0x1020304];
+            var out = [1, 2, 3, 4, 5, 6, 7, 8];
+            var xl = 0x1234, xh = 0x567, c = 0, i = 0, j = 0, n = 8;
+            while (--n >= 0) {
+                var l = arr[i] & 0x3fff;
+                var h = arr[i++] >> 14;
+                var m = xh * l + h * xl;
+                l = xl * l + ((m & 0x3fff) << 14) + out[j] + c;
+                c = (l >> 28) + (m >> 14) + xh * h;
+                out[j++] = l & 0xfffffff;
+            }
+            var grid = [];
+            var g0 = [];
+            for (var k = 0; k < 20; k++) { grid.push(k * 0.25); g0.push(k * 0.125); }
+            function step() {
+                var cur = 1, prev = 0, next = 2, lastX = grid[0];
+                for (var ii = 1; ii <= width; ii++) {
+                    lastX = grid[cur] = (g0[cur] + 0.5 * (lastX + grid[++cur] + grid[++prev] + grid[++next])) * 0.25;
+                }
+                return lastX;
+            }
+            var s1 = step(), s2 = step();
+            return c + "|" + out[7] + "|" + s2.toFixed(6);
+        }
+        var numOut = cryptoAndStencil();
+
+        // 4. Nested closure upvalue forwarding including boxed doubles & mutable cells.
+        function makeNested(dbl, obj) {
+            var mut = 1;
+            function mid() {
+                mut += 1;
+                return function inner() {
+                    return mut + dbl + obj.k;
+                };
+            }
+            return mid();
+        }
+        var fn1 = makeNested(1.5, { k: 10 });
+        var fn2 = makeNested(2.25, { k: 20 });
+        var clOut = fn1() + "," + fn2();
+
+        // 5. Object literal superinstruction (CH_XOP_NEW_OBJECT_PROPS) + Object.prototype setter guard.
+        function mkObj(a, b, c) {
+            return { x: a, y: b, z: c };
+        }
+        var o1 = mkObj(1, 2.5, "hi");
+        var setterHits = 0;
+        Object.defineProperty(Object.prototype, "y", {
+            set: function(v) { setterHits++; },
+            configurable: true
+        });
+        var o2 = mkObj(3, 4.5, "ok");
+        var o3 = {};
+        o3.y = 9.5;
+        delete Object.prototype.y;
+        var objOut = o1.x + "," + o1.y + "," + o1.z + "," + o2.y + "," + setterHits + "," + ("y" in o3);
+
+        // 6. Arg-only leaves (CH_LEAF_ARG0_STRICT_EQ_IMM, ARGS_STRICT_EQ, ARG0_SET_PROP_ARG1, ARG0_TYPEOF, NEW_GLOBAL_CTOR_2).
+        function Pair(a, b) { this.car = a; this.cdr = b; }
+        function makePair(a, b) { return new Pair(a, b); }
+        function isNull(x) { return x === null; }
+        function same(a, b) { return a === b; }
+        function setCar(p, v) { p.car = v; }
+        function kindOf(x) { return typeof x; }
+        var p = makePair(1, 2, 999);
+        setCar(p, 42);
+        var leafOut = [p.car, p.cdr, isNull(null), isNull(0), same(3, 3), same("a", "b"), kindOf(p), kindOf(1)].join(",");
+
+        // 7. RegExp pristine epoch invalidation when RegExp.prototype.exec / Symbol.replace are overridden.
+        var re = /foo/g;
+        var re1 = re.test("foo bar");
+        var execCalls = 0;
+        var origExec = RegExp.prototype.exec;
+        RegExp.prototype.exec = function(s) { execCalls++; return origExec.call(this, s); };
+        var re2 = /foo/.test("foo bar");
+        RegExp.prototype.exec = origExec;
+
+        var repCalls = 0;
+        var origRep = RegExp.prototype[Symbol.replace];
+        RegExp.prototype[Symbol.replace] = function(s, r) { repCalls++; return origRep.call(this, s, r); };
+        var repStr = "a1b2".replace(/\\d/g, "X");
+        RegExp.prototype[Symbol.replace] = origRep;
+
+        // 8. Out-of-line tryStacks across deep recursion and nested try/catch/finally.
+        function deepTry(n) {
+            try {
+                try {
+                    if (n === 0) throw "boom";
+                    return deepTry(n - 1) + 1;
+                } catch (e) {
+                    if (n > 2) throw e;
+                    return 100 + n;
+                }
+            } finally {
+                // Ensure finally unwinds out-of-line tryStack cleanly.
+            }
+        }
+        var tryOut = deepTry(40);
+
+        [fmaZero, aliasOut, numOut, clOut, objOut, leafOut, re1, re2, execCalls, repStr, repCalls, tryOut].join("#");
+        """
+        let expected = "true#30,30,11,20,6,7,4#1427614|199807079|1.106551#13.5,24.25#1,2.5,hi,4.5,1,false#42,2,true,false,true,false,object,number#true#true#1#aXbX#1#140"
+        for gcStress in [false, true] {
+            for jit in [false, true] {
+                let vm = JSVM()
+                vm.heap.gcStress = gcStress
+                vm.jitEnabled = jit
+                let got = vm.readString(try vm.evaluate(js))
+                #expect(got == expected)
+            }
+        }
+    }
 }

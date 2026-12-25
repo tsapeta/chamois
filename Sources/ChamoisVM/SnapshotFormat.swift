@@ -2747,6 +2747,8 @@ private extension JSVM {
                 pad0: pad0,
                 pad1: pad1,
                 ctorInlineCap: ctorInlineCap,
+                leafKind: 0,
+                leafAux: 0,
                 closureBase: closureBase,
                 nameVal: nameVal,
                 litBuf: mod.litBufPtr.map { UnsafePointer($0) }

@@ -1058,6 +1058,12 @@ static inline uint32_t ch_insn_word_count(uint32_t w) {
 #define CH_PIC_DATAVIEW_PROTO_INLINE 28u
 #define CH_PIC_DATAVIEW_BYTE_LEN     29u
 #define CH_PIC_DATAVIEW_BYTE_OFF     30u
+/* Direct old-gen prototype closure method call (CALL_METHOD only, upgraded in-place from
+ * CH_PIC_PROTO_INLINE / DEEP_INLINE / OVERFLOW when jitEnabled == 0 and the resolved closure
+ * is an old-gen non-class-constructor ChClosureCell):
+ * shapeId = receiver shape, aux = direct prototype offset, slot = closure cage offset.
+ * Valid while epoch == vm->picEpoch (every write to a cached prototype bumps picEpoch). */
+#define CH_PIC_PROTO_METHOD          31u
 
 typedef struct {
     uint32_t shapeId;
@@ -1223,7 +1229,7 @@ typedef struct {
 /* Returned only by chamois_jsi_call_fast: the call was not started; take the Swift call path. */
 #define CH_DISPATCH_FALLBACK    (-1)
 
-#define CH_AOT_ABI_VERSION      3u
+#define CH_AOT_ABI_VERSION      4u
 #define CH_AOT_MAX_DEPTH        256u
 #define CH_MAX_TRY_DEPTH        32u
 
@@ -1488,6 +1494,10 @@ typedef struct {
      * CH_CTOR_INLINE_DEFAULT. JSVM.noteConstructorOverflow raises it (a multiple of 4, at most
      * CH_CTOR_INLINE_MAX) when the constructor adds a property past the inline slots of `this`. */
     uint16_t ctorInlineCap;
+    /* Zero-frame tiny-leaf interpreter classification (CH_LEAF_NONE when unset). Fills the
+     * 2-byte alignment gap before closureBase so sizeof(ChFuncMeta) stays 96 bytes. */
+    uint8_t leafKind;
+    uint8_t leafAux;
     /* Global function id of this function's first NEW_CLOSURE target (the loaded module's first
      * function id plus FunctionBytecode.closureBase). NEW_CLOSURE creates closureBase + bx. */
     uint32_t closureBase;
@@ -1496,6 +1506,33 @@ typedef struct {
     /* Module-wide constant literal templates for CH_OP_NEW_OBJ_BUF / CH_OP_NEW_ARR_BUF, or NULL. */
     const ChLitBufTable *litBuf;
 } ChFuncMeta;
+#if !defined(__swift__) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(ChFuncMeta) == 96u, "ChFuncMeta must remain 96 bytes");
+#endif
+
+/* Zero-frame tiny leaf kinds stored in ChFuncMeta.leafKind (classified on canonical bytecode
+ * right before chamois_interp_fuse). Kinds 1..31 run in ch_tc_call_leaf_* without pushing a
+ * ChCallFrame; CH_LEAF_CTOR_SET_PROPS (32) runs in ch_tc_construct_leaf with nursery rollback. */
+#define CH_LEAF_NONE                     0u
+#define CH_LEAF_RET_IMM                  1u
+#define CH_LEAF_RET_INT                  2u
+#define CH_LEAF_RET_ARG                  3u
+#define CH_LEAF_RET_THIS                 4u
+#define CH_LEAF_THIS_GET_PROP            5u
+#define CH_LEAF_ARG0_GET_PROP            6u
+#define CH_LEAF_THIS_GET_PROP_LEN        7u
+#define CH_LEAF_THIS_GET_PROP_ELEM       8u
+#define CH_LEAF_THIS_SET_PROP_IMM        9u
+#define CH_LEAF_THIS_SET_PROP_ARG0      10u
+#define CH_LEAF_THIS_SET_PROP_GLOBAL    11u
+#define CH_LEAF_THIS_BITOP_GLOBAL_SET   12u
+#define CH_LEAF_THIS_INC_PROP           13u
+#define CH_LEAF_THIS_PROP_CMP_GLOB_PROP 14u
+#define CH_LEAF_THIS_TERNARY_PROP       15u
+#define CH_LEAF_ARG_PROP_CMP            16u
+#define CH_LEAF_ARG0_TYPEOF_IS          17u
+#define CH_LEAF_ARG0_INSTANCEOF_GLOBAL  18u
+#define CH_LEAF_CTOR_SET_PROPS          32u
 
 #define CH_CTOR_INLINE_DEFAULT 8u
 #define CH_CTOR_INLINE_MAX     64u
@@ -1516,9 +1553,7 @@ struct ChCallFrame {
      * Swift or a C helper) it is the caller's ip at the call when the caller runs in the
      * interpreter, and stack traces alone read it. Native code (AOT, JIT) stores NULL. */
     const uint32_t *savedIp;
-    uint64_t *savedRegs;
     ChPic4 *savedIcs;
-    ChFuncMeta *savedFm;
     uint64_t *regs;
     const uint64_t *argPtr;
     uint32_t fnId;
@@ -1528,8 +1563,11 @@ struct ChCallFrame {
     uint16_t argc;
     uint8_t dstReg;
     uint8_t tryDepth;
-    ChTryHandler tryStack[CH_MAX_TRY_DEPTH];
+    uint32_t pad;
 };
+#if !defined(__swift__) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(ChCallFrame) == 64u, "ChCallFrame must be 64 bytes (2 frames per 128B cache line)");
+#endif
 
 /* Slow-path C callbacks populated by Swift ChamoisVM on init */
 typedef struct {
@@ -1666,6 +1704,9 @@ struct ChVmState {
     uint32_t fnApplySv;
     ChFuncMeta *funcs;
     ChCallFrame *frames;
+    /* Out-of-line per-frame try-handler stacks (frameCapacity * CH_MAX_TRY_DEPTH entries,
+     * demand-paged mmap so frames without try/catch touch zero pages). */
+    ChTryHandler *tryStacks;
     ChCallFrame *fp;
     ChCallFrame *entryFp;
     uint64_t *dispatchOutRet;
@@ -1901,7 +1942,8 @@ struct ChVmState {
     uint32_t defaultRegExpExecNativeId;
     uint32_t defaultRegExpReplaceNativeId;
     uint32_t regExpProtoMutated;
-    uint32_t regExpFastPad;
+    /* Last vm->picEpoch at which RegExp.prototype exec/replace slots were verified pristine (0 = unverified). */
+    uint32_t regExpPristineEpoch;
     /* Opt-in runtime native JIT state (NULL / 0 when disabled; compiled out on iOS). */
     void *jitState;
     uint32_t jitEnabled;
@@ -1979,6 +2021,10 @@ struct ChVmState {
     uint32_t remCount;
     uint32_t remCap;
 };
+
+static inline ChTryHandler *ch_frame_try_stack(const ChVmState *vm, const ChCallFrame *fp) {
+    return vm->tryStacks + (size_t)(fp - vm->frames) * CH_MAX_TRY_DEPTH;
+}
 /* Sets or clears bits of ChVmState.debugFlags. A debugger can request a pause from a thread that
  * does not run the VM (CH_DEBUG_FLAG_DEBUGGER), so each write is one atomic operation and no
  * writer loses the bits of a different writer. The interpreter reads the field with a plain load. */
@@ -2183,6 +2229,7 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
  * fused opcodes. Opcodes it does not know are left unchanged. doneAtom and valueAtom are the
  * module-local atom ids of `done` and `value` (UINT32_MAX when the module has none), for the
  * iterator-step superinstructions. */
+void chamois_interp_classify_leaf(ChFuncMeta *fm);
 void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, uint32_t valueAtom);
 void chamois_interp_unfuse_copy(const uint32_t *src, uint32_t *dst, uint32_t codeLen);
 
@@ -2925,6 +2972,14 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_pic_get_prop_poly(const ChV
                         *outVal = ch_unpack_sv(cage, sv);
                         return 1;
                     }
+                } else if (kind == CH_PIC_PROTO_METHOD) {
+                    uint32_t protoOff = ic->entries[i].aux;
+                    uint32_t objProto;
+                    memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+                    if (protoOff != 0 && objProto == protoOff) {
+                        *outVal = CH_PTAG_CLOSURE | (uint64_t)slot;
+                        return 1;
+                    }
                 } else if (kind == CH_PIC_PROTO_INLINE) {
                     uint32_t protoOff = ic->entries[i].aux;
                     uint32_t objProto;
@@ -3076,6 +3131,14 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_pic_get_prop_poly(const ChV
                             return 1;
                         }
                     }
+                } else if (kind == CH_PIC_PROTO_METHOD) {
+                    uint32_t protoOff = ic->entries[i].aux;
+                    uint32_t objProto;
+                    memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+                    if (protoOff != 0 && objProto == protoOff) {
+                        *outVal = CH_PTAG_CLOSURE | (uint64_t)slot;
+                        return 1;
+                    }
                 } else if (kind == CH_PIC_PROTO_INLINE) {
                     uint32_t protoOff = ic->entries[i].aux;
                     if (protoOff != 0) {
@@ -3127,7 +3190,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_pic_set_prop_poly(ChVmState
     ChCellHeader hdr;
     memcpy(&hdr, cage + off, sizeof(hdr));
     if (hdr.kind == CH_CELL_OBJECT) {
-        if (hdr.flags & CH_FLAG_FROZEN) return 0;
+        if (hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)) return 0;
         uint32_t shapeId = hdr.extra;
         for (int i = 0; i < 4; i++) {
             uint32_t ke = ic->entries[i].kindEpoch;
@@ -3575,7 +3638,7 @@ CH_HOT_INLINE int ch_pic_set_prop_fast(ChVmState *vm, uint32_t epoch, uint64_t o
             uint8_t *cage = vm->cageBase;
             ChCellHeader hdr;
             memcpy(&hdr, cage + off, sizeof(hdr));
-            if (__builtin_expect(hdr.kind == CH_CELL_OBJECT && !(hdr.flags & CH_FLAG_FROZEN), 1)) {
+            if (__builtin_expect(hdr.kind == CH_CELL_OBJECT && !(hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)), 1)) {
                 const ChPicEntry *e0 = &ic->entries[0];
                 uint32_t e0ke = e0->kindEpoch;
                 if (__builtin_expect(e0->shapeId == hdr.extra && e0ke == ((epoch << 8) | CH_PIC_OWN_INLINE), 1)) {
@@ -3638,10 +3701,10 @@ CH_HOT_INLINE int ch_pic_set_prop_fast(ChVmState *vm, uint32_t epoch, uint64_t o
             uint8_t *cage = vm->cageBase;
             ChClosureCell cl;
             memcpy(&cl, cage + off, sizeof(cl));
-            if (!(cl.header.flags & CH_FLAG_FROZEN) && cl.pad != 0) {
+            if (!(cl.header.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)) && cl.pad != 0) {
                 ChObjectCell po;
                 memcpy(&po, cage + cl.pad, sizeof(po));
-                if (po.header.kind == CH_CELL_OBJECT && !(po.header.flags & CH_FLAG_FROZEN)) {
+                if (po.header.kind == CH_CELL_OBJECT && !(po.header.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER))) {
                     uint32_t wantKe = (epoch << 8) | CH_PIC_FN_OWN_INLINE;
                     for (int i = 0; i < 4; i++) {
                         const ChPicEntry *e = &ic->entries[i];
@@ -3748,7 +3811,7 @@ static inline int ch_pic_set_global_fast(ChVmState *vm, uint32_t epoch, uint64_t
         uint32_t off = vm->globalObj;
         ChObjectCell obj;
         memcpy(&obj, cage + off, sizeof(obj));
-        if (__builtin_expect(e0->shapeId == obj.header.extra && obj.overflow != 0, 1)) {
+        if (__builtin_expect(e0->shapeId == obj.header.extra && obj.overflow != 0 && !(obj.header.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)), 1)) {
             ChCellHeader oh;
             memcpy(&oh, cage + obj.overflow, sizeof(oh));
             return ch_store_slot_owned(vm, cage, obj.overflow, oh.flags, obj.overflow + (uint32_t)sizeof(ChSmallValueArrayCell) + e0->slot * 4u, val);
@@ -3759,7 +3822,7 @@ static inline int ch_pic_set_global_fast(ChVmState *vm, uint32_t epoch, uint64_t
         uint32_t off = vm->globalObj;
         ChCellHeader hdr;
         memcpy(&hdr, cage + off, sizeof(hdr));
-        if (__builtin_expect(e0->shapeId == hdr.extra, 1)) {
+        if (__builtin_expect(e0->shapeId == hdr.extra && !(hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)), 1)) {
             return ch_store_slot_owned(vm, cage, off, hdr.flags, off + (uint32_t)sizeof(ChObjectCell) + e0->slot * 4u, val);
         }
         return 0;
@@ -3975,6 +4038,11 @@ static inline int ch_mega_get_fast(const ChVmState *vm, const uint8_t *cage, uin
                 uint32_t sv;
                 memcpy(&sv, cage + ovfOff + sizeof(ChSmallValueArrayCell) + (size_t)e->slot * 4u, 4);
                 *outVal = ch_unpack_sv(cage, sv);
+            } else if (kind == CH_PIC_PROTO_METHOD) {
+                uint32_t objProto;
+                memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+                if (e->aux == 0 || objProto != e->aux) return 0;
+                *outVal = CH_PTAG_CLOSURE | (uint64_t)e->slot;
             } else if (kind == CH_PIC_PROTO_INLINE) {
                 uint32_t objProto;
                 memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
@@ -4231,7 +4299,7 @@ static inline int ch_mega_set_fast(ChVmState *vm, uint64_t objVal, uint32_t glob
     uint8_t *cage = vm->cageBase;
     ChCellHeader hdr;
     memcpy(&hdr, cage + off, sizeof(hdr));
-    if (hdr.kind != CH_CELL_OBJECT || (hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS)) != 0) return 0;
+    if (hdr.kind != CH_CELL_OBJECT || (hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_PROTO_HOLDER)) != 0) return 0;
     const ChMegaSetEntry *e = &vm->megaSetCache[CH_MEGA_SET_INDEX(hdr.extra, globalAtom)];
     const uint32_t ke = e->kindEpoch;
     if (e->shapeId != hdr.extra || e->atomId != globalAtom || (ke >> 8) != vm->picEpoch) return 0;
@@ -5023,7 +5091,7 @@ static inline int ch_set_elem_fast(ChVmState *vm, uint64_t objVal, uint64_t keyV
     if (ch_is_string(keyVal) && vm->byValSet != NULL) {
         ChCellHeader hdr;
         memcpy(&hdr, cage + off, sizeof(hdr));
-        if (hdr.kind == CH_CELL_OBJECT && !(hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS))) {
+        if (hdr.kind == CH_CELL_OBJECT && !(hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_PROTO_HOLDER))) {
             uint32_t shapeId = hdr.extra;
             uint64_t lo, hi, hi2, hi3; uint32_t len, cIdx;
             if (ch_byval_pack_key(cage, keyVal, &lo, &hi, &hi2, &hi3, &len, &cIdx, shapeId)) {
@@ -7000,7 +7068,7 @@ CH_AOT_INLINE int ch_aot_set_global(
     if (ke == ((epoch << 8) | CH_PIC_OWN_OVERFLOW)) {
         ChObjectCell obj;
         memcpy(&obj, cage + vm->globalObj, sizeof(obj));
-        if (__builtin_expect(e0->shapeId != obj.header.extra || obj.overflow == 0, 0)) return 0;
+        if (__builtin_expect(e0->shapeId != obj.header.extra || obj.overflow == 0 || (obj.header.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)) != 0, 0)) return 0;
         cOff = obj.overflow;
         ChCellHeader oh;
         memcpy(&oh, cage + cOff, sizeof(oh));
@@ -7672,7 +7740,7 @@ CH_AOT_INLINE int ch_aot_set_prop(
             uint8_t *cage = vm->cageBase;
             ChCellHeader hdr;
             memcpy(&hdr, cage + off, sizeof(hdr));
-            if (__builtin_expect(hdr.kind == CH_CELL_OBJECT && !(hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS)), 1)) {
+            if (__builtin_expect(hdr.kind == CH_CELL_OBJECT && !(hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_PROTO_HOLDER)), 1)) {
                 uint32_t sh = hdr.extra;
                 const ChPicEntry *e = &ic->entries[0];
                 uint32_t ke, slot, aux;
@@ -9308,7 +9376,7 @@ CH_AOT_INLINE int ch_aot_leaf_set_prop(
     uint8_t *cage = vm->cageBase;
     ChCellHeader hdr;
     memcpy(&hdr, cage + off, sizeof(hdr));
-    if (__builtin_expect(hdr.kind != CH_CELL_OBJECT || (hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS)) != 0u, 0)) {
+    if (__builtin_expect(hdr.kind != CH_CELL_OBJECT || (hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_PROTO_HOLDER)) != 0u, 0)) {
         return 0;
     }
     uint32_t sh = hdr.extra;
@@ -9617,7 +9685,7 @@ CH_AOT_INLINE int ch_aot_set_elem(
             } else if (ch_is_string(keyVal) && vm->byValSet != NULL) {
                 ChCellHeader hdr;
                 memcpy(&hdr, cage + off, sizeof(hdr));
-                if (__builtin_expect(hdr.kind == CH_CELL_OBJECT && !(hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS)), 1)) {
+                if (__builtin_expect(hdr.kind == CH_CELL_OBJECT && !(hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_PROTO_HOLDER)), 1)) {
                     uint32_t shapeId = hdr.extra;
                     uint64_t lo, hi, hi2, hi3; uint32_t len, cIdx;
                     if (__builtin_expect(ch_byval_pack_key(cage, keyVal, &lo, &hi, &hi2, &hi3, &len, &cIdx, shapeId), 1)) {

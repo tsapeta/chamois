@@ -2716,7 +2716,7 @@ public enum AOTEmitter {
             case UInt32(CH_OP_ENTER_TRY.rawValue):
                 let target = pc + 1 + sbx
                 out += "    if (fp->tryDepth < CH_MAX_TRY_DEPTH) {\n"
-                out += "        ChTryHandler *_h = &fp->tryStack[fp->tryDepth++];\n"
+                out += "        ChTryHandler *_h = &ch_frame_try_stack(vm, fp)[fp->tryDepth++];\n"
                 out += "        _h->excReg = \(a)u;\n"
                 out += "        _h->catchPc = \(target)u;\n"
                 out += "    }\n"
@@ -2975,7 +2975,7 @@ public enum AOTEmitter {
         out += "L_unwind_throw:\n"
         if !catchPcs.isEmpty {
             out += "    if (fp->tryDepth > 0) {\n"
-            out += "        ChTryHandler _h = fp->tryStack[--fp->tryDepth];\n"
+            out += "        ChTryHandler _h = ch_frame_try_stack(vm, fp)[--fp->tryDepth];\n"
             emitSpill()
             out += "        fregs[_h.excReg] = vm->exception;\n"
             emitReload()

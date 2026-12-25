@@ -2154,7 +2154,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       uint8_t* cage = vmState_->cageBase;
       ChObjectCell oc;
       std::memcpy(&oc, cage + off, sizeof(oc));
-      if (__builtin_expect(oc.header.kind == CH_CELL_OBJECT && (oc.header.flags & CH_FLAG_FROZEN) == 0, 1)) {
+      if (__builtin_expect(oc.header.kind == CH_CELL_OBJECT && (oc.header.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)) == 0, 1)) {
         const uint32_t beforeShape = oc.header.extra;
         const size_t cacheIdx = propCacheHash(beforeShape, atom);
 

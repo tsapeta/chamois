@@ -5120,7 +5120,13 @@ public final class JSCompiler {
                 fb.nextReg = savedReg
                 return
             }
-            let lr = try emitExprRead(lhs, fb: fb, allowDirectLocal: Self.isSideEffectFree(rhs))
+            let lhsAllowDirect: Bool
+            if case .identifier(let lhsName) = lhs {
+                lhsAllowDirect = Self.isSideEffectFree(rhs) || !Self.mayAssignLocal(lhsName, in: rhs)
+            } else {
+                lhsAllowDirect = Self.isSideEffectFree(rhs)
+            }
+            let lr = try emitExprRead(lhs, fb: fb, allowDirectLocal: lhsAllowDirect)
             let rr = try emitExprRead(rhs, fb: fb, allowDirectLocal: true)
             fb.emit(Insn.abc(Self.binaryOpcode(op), a: dst, b: lr, c: rr))
             fb.nextReg = savedReg

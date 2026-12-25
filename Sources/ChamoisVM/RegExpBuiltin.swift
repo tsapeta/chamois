@@ -3149,6 +3149,7 @@ extension JSVM {
         statePtr.pointee.regexpProto = regexpProto.raw
         statePtr.pointee.regExpShapeId = regExpShapeId
         if !regexpProto.isNull {
+            heap.rawPtr(regexpProto).assumingMemoryBound(to: ChCellHeader.self).pointee.flags |= UInt8(CH_FLAG_PROTO_HOLDER)
             let rpShape = heap.rawPtr(regexpProto).load(as: ChCellHeader.self).extra
             pristineRegExpProtoShape = rpShape
             pristineRegExpProtoExecSlot = shapes.lookupSlot(shapeId: rpShape, atomId: internAtom("exec")).map { UInt32($0) } ?? .max

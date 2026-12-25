@@ -585,6 +585,7 @@ extension JSVM {
                 self.errorProto = try allocObjectCell(inlineCap: 8, proto: self.objectProto, oldGen: true)
                 self.dateProto = try allocObjectCell(inlineCap: 16, proto: self.objectProto, oldGen: true)
                 self.regexpProto = try allocObjectCell(inlineCap: 24, proto: self.objectProto, oldGen: true)
+                heap.rawPtr(self.regexpProto).assumingMemoryBound(to: ChCellHeader.self).pointee.flags |= UInt8(CH_FLAG_PROTO_HOLDER)
                 self.iteratorProto = try allocObjectCell(inlineCap: 24, proto: self.objectProto, oldGen: true)
                 self.arrayIterProto = try allocObjectCell(inlineCap: 4, proto: self.iteratorProto, oldGen: true)
                 self.iteratorHelperProto = try allocObjectCell(inlineCap: 4, proto: self.iteratorProto, oldGen: true)

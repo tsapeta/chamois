@@ -1209,6 +1209,9 @@ static inline void e_lsr64(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t sh) {
 static inline void e_asr64(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t sh) {
     jb_emit(b, 0x9340FC00u | ((sh & 63u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
 }
+static inline void e_lsl64_2(JitBuf *b, uint32_t rd, uint32_t rn) {
+    jb_emit(b, 0xD37EF400u | ((rn & 31u) << 5) | (rd & 31u));
+}
 static inline void e_lsl64_3(JitBuf *b, uint32_t rd, uint32_t rn) {
     jb_emit(b, 0xD37DF000u | ((rn & 31u) << 5) | (rd & 31u));
 }
@@ -6053,6 +6056,9 @@ static void jit_emit_set_prop_pic(
         e_tst32_0x60(b, 12); /* CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS */
         uint32_t brFroz = e_bcond_raw(b, A64_NE, 0);
         jc_add_fixup(jc, 0, brFroz, FIX_BC19, TGT_COLD, coldIdx);
+        e_tst32_0x01(b, 12); /* CH_FLAG_PROTO_HOLDER */
+        uint32_t brProtoH = e_bcond_raw(b, A64_NE, 0);
+        jc_add_fixup(jc, 0, brProtoH, FIX_BC19, TGT_COLD, coldIdx);
     } else {
         e_load_reg(b, 0, objReg);
         e_load_reg(b, 1, valReg);
@@ -6072,6 +6078,9 @@ static void jit_emit_set_prop_pic(
         e_tst32_0x60(b, 12); /* CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS */
         uint32_t brFroz = e_bcond_raw(b, A64_NE, 0);
         jc_add_fixup(jc, 0, brFroz, FIX_BC19, TGT_COLD, coldIdx);
+        e_tst32_0x01(b, 12); /* CH_FLAG_PROTO_HOLDER */
+        uint32_t brProtoH = e_bcond_raw(b, A64_NE, 0);
+        jc_add_fixup(jc, 0, brProtoH, FIX_BC19, TGT_COLD, coldIdx);
 
         e_ldr32(b, 11, 10, (uint32_t)offsetof(ChCellHeader, extra)); /* w11 = shapeId */
         if (populateBbObj) {
@@ -8240,6 +8249,9 @@ static void jit_emit_inlined_leaf(
                 e_tst32_0x60(b, 12); /* CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS */
                 uint32_t brFr = e_bcond_raw(b, A64_NE, 0);
                 jc_add_fixup(jc, 0, brFr, FIX_BC19, TGT_COLD, bailColdIdx);
+                e_tst32_0x01(b, 12); /* CH_FLAG_PROTO_HOLDER */
+                uint32_t brPh = e_bcond_raw(b, A64_NE, 0);
+                jc_add_fixup(jc, 0, brPh, FIX_BC19, TGT_COLD, bailColdIdx);
 
                 int matchedUnique = 0;
                 uint32_t uniqueSlot = 0;
@@ -11158,8 +11170,13 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
         patch_b19_local(&jc.coldB, brHasCatch, jc.coldB.len);
         e_sub32_imm(&jc.coldB, 9, 9, 1);
         e_str8(&jc.coldB, 9, R_FP, (uint32_t)offsetof(ChCallFrame, tryDepth));
-        e_imm32(&jc.coldB, 10, (uint32_t)offsetof(ChCallFrame, tryStack));
-        e_add64_reg(&jc.coldB, 10, R_FP, 10);
+        _Static_assert(sizeof(ChCallFrame) == 64u && CH_MAX_TRY_DEPTH * sizeof(ChTryHandler) == 256u,
+                       "JIT tryStack offset assumes 64B ChCallFrame and 256B per-frame tryStack");
+        e_ldr64(&jc.coldB, 10, R_VM, (uint32_t)offsetof(ChVmState, frames));
+        e_sub64_reg(&jc.coldB, 10, R_FP, 10);
+        e_lsl64_2(&jc.coldB, 10, 10);
+        e_ldr64(&jc.coldB, 11, R_VM, (uint32_t)offsetof(ChVmState, tryStacks));
+        e_add64_reg(&jc.coldB, 10, 11, 10);
         e_add64_uxtw(&jc.coldB, 10, 10, 9, 3);
         e_ldr32(&jc.coldB, 11, 10, (uint32_t)offsetof(ChTryHandler, catchPc));
         e_ldr8(&jc.coldB, 12, 10, (uint32_t)offsetof(ChTryHandler, excReg));
@@ -13840,8 +13857,11 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 uint32_t brFull = e_bcond_raw(b, A64_HS, 0);
                 e_add32_imm(b, 10, 9, 1);
                 e_str8(b, 10, R_FP, (uint32_t)offsetof(ChCallFrame, tryDepth));
-                e_imm32(b, 11, (uint32_t)offsetof(ChCallFrame, tryStack));
-                e_add64_reg(b, 11, R_FP, 11);
+                e_ldr64(b, 11, R_VM, (uint32_t)offsetof(ChVmState, frames));
+                e_sub64_reg(b, 11, R_FP, 11);
+                e_lsl64_2(b, 11, 11);
+                e_ldr64(b, 12, R_VM, (uint32_t)offsetof(ChVmState, tryStacks));
+                e_add64_reg(b, 11, 12, 11);
                 e_add64_uxtw(b, 11, 11, 9, 3);
                 e_imm32(b, 12, targetPc);
                 e_str32(b, 12, 11, (uint32_t)offsetof(ChTryHandler, catchPc));
