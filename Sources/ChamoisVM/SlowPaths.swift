@@ -865,6 +865,18 @@ extension JSVM {
             return UInt32(recoverVM(state).rawCodePc(fnId: Int(fnId), ip: ip) ?? 0)
         }
 
+        ops.settleNursery = { state in
+            let vm = recoverVM(state)
+            guard vm.statePtr.pointee.nurserySettled == 0,
+                  vm.statePtr.pointee.gcStress == 0 else {
+                return
+            }
+            vm.statePtr.pointee.nurserySettled = 1
+            vm.syncFromC()
+            _ = try? vm.heap.collectMinor(roots: vm)
+            vm.syncToC()
+        }
+
         ops.prepareFunc = { state, fnId, warm in
             let vm = recoverVM(state)
             vm.syncFromC()

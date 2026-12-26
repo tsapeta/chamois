@@ -9051,12 +9051,12 @@ static int32_t ch_interp_call_closure_nested(ChVmState *vm, uint32_t clOff, uint
     frame->dstReg = 0;
     frame->tryDepth = 0;
     frame->pad = 0u;
+    vm->fp = frame;
     if (fm->aotFn == NULL && __builtin_expect(vm->jitEnabled != 0u, 0)) {
         chamois_jit_record_event(vm, fnId, CH_DEBUG_EVENT_CALL);
         fm = &vm->funcs[fnId];
     }
     const ChAotFn aotFn = fm->aotFn;
-    vm->fp = frame;
     vm->hostCallDepth++;
     uint64_t ret = CH_ETAG_UNDEFINED;
     int32_t st;

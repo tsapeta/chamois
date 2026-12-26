@@ -1061,6 +1061,7 @@ extension JSVM {
             memset(buf, 0, Int(CH_SHAPE_VIEW_CACHE_SIZE) * MemoryLayout<ChShapeViewEntry>.stride)
         }
         statePtr.pointee.nurserySettled = 0
+        statePtr.pointee.toPropKeyAtom = internAtom("__ch_to_prop_key")
 
         let zeroTuple: (UnsafeMutableRawPointer, Int) -> Void = { ptr, size in
             _ = memset(ptr, 0, size)

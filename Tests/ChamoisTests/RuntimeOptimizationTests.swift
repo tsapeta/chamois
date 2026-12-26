@@ -2776,4 +2776,262 @@ struct RuntimeOptimizationTests {
         #expect(restExpected.contains("|t_19_29|50|orig|20|"))
         #expect(restExpected.contains("|a,b,c,1,2|x---y|hello|p||q|zażółć gęślą"))
     }
+
+    @Test("Phase 1 Tier-1 JIT: Tier B array aliasing, PACKED_SV double promo, PtrLoopOpt, RegExp fast paths, fused object literals, Tier A bitwise ranges, and nursery settling")
+    func testPhase1Tier1JITOptimizations() throws {
+        let js = """
+        // 1. Tier B invariant array aliasing + PACKED_SV -> PACKED_DOUBLE promotion + compound +=/-=
+        //    with reused temp registers (addFields / project / advect patterns) and mid-loop bailouts.
+        function makeField(n, fill) {
+            const arr = new Array(n);
+            for (let i = 0; i < n; i++) arr[i] = fill;
+            return arr;
+        }
+        function addFieldsAlias(x, s, dt) {
+            for (let i = 0; i < x.length; i++) x[i] += dt * s[i];
+        }
+        function projectTwoLoops(u, v, p, div, N) {
+            const h = -0.5 / N;
+            const rowSize = N + 2;
+            for (let j = 1; j <= N; j++) {
+                let row = j * rowSize;
+                for (let i = 1; i <= N; i++) {
+                    div[row + i] = h * (u[row + i + 1] - u[row + i - 1] + v[row + i + rowSize] - v[row + i - rowSize]);
+                    p[row + i] = 0;
+                }
+            }
+            const halfN = 0.5 * N;
+            for (let j = 1; j <= N; j++) {
+                let row = j * rowSize;
+                for (let i = 1; i <= N; i++) {
+                    u[row + i] -= halfN * (p[row + i + 1] - p[row + i - 1]);
+                    v[row + i] -= halfN * (p[row + i + rowSize] - p[row + i - rowSize]);
+                }
+            }
+        }
+
+        // 2. PtrLoopOpt: polymorphic node shapes (lazy .left/.right via prototype default + ADD_INLINE_PROTO),
+        //    boxed double keys, write barriers on old-gen nodes, null deref and mixed-proto bailouts.
+        function TreeNode(key, value) {
+            this.key = key;
+            this.value = value;
+        }
+        TreeNode.prototype.left = null;
+        TreeNode.prototype.right = null;
+        function splayWalk(root, key) {
+            const dummy = new TreeNode(null, null);
+            let left = dummy, right = dummy, cur = root;
+            while (true) {
+                if (key < cur.key) {
+                    if (!cur.left) break;
+                    if (key < cur.left.key) {
+                        const tmp = cur.left;
+                        cur.left = tmp.right;
+                        tmp.right = cur;
+                        cur = tmp;
+                        if (!cur.left) break;
+                    }
+                    right.left = cur;
+                    right = cur;
+                    cur = cur.left;
+                } else if (key > cur.key) {
+                    if (!cur.right) break;
+                    if (key > cur.right.key) {
+                        const tmp = cur.right;
+                        cur.right = tmp.left;
+                        tmp.left = cur;
+                        cur = tmp;
+                        if (!cur.right) break;
+                    }
+                    left.right = cur;
+                    left = cur;
+                    cur = cur.right;
+                } else {
+                    break;
+                }
+            }
+            left.right = cur.left;
+            right.left = cur.right;
+            cur.left = dummy.right;
+            cur.right = dummy.left;
+            return cur;
+        }
+        function AltNode(k) { this.key = k; this.left = null; this.right = null; }
+
+        // 3. RegExp literal + straight-line exec/test/replace fast paths (including dead-result discard & lastIndex).
+        function runRegexBatch(items) {
+            let hits = 0;
+            let liSum = 0;
+            let repOut = "";
+            const reG = /foo([0-9]+)/g;
+            const reT = /^bar[0-9]+$/;
+            for (let i = 0; i < items.length; i++) {
+                const s = items[i];
+                reG.lastIndex = 0;
+                reG.exec(s); // dead result must still update lastIndex
+                liSum += reG.lastIndex;
+                if (reT.test(s)) hits++;
+                const dyn = /([a-z]+)([0-9]+)/;
+                const m = dyn.exec(s);
+                if (m) hits += m[2].length;
+                s.replace(/foo/g, "X"); // dead result
+                if (i === items.length - 1) repOut = s.replace(/foo/g, "Z");
+            }
+            return hits + ":" + liSum + ":" + repOut;
+        }
+
+        // 4. Fused object literals (NEW_OBJECT + define-mode SET_PROP chain, SMI/object/string/boxed double).
+        function buildTree(depth, tag) {
+            if (depth === 0) {
+                return { arr: [1, 2, 3], str: "k:" + tag + ":end", frac: depth + 0.25 };
+            }
+            return { left: buildTree(depth - 1, tag), right: buildTree(depth - 1, tag) };
+        }
+
+        // 5. Tier A 2-array PACKED_SV math with pre-loop bitwise bounds (am3 pattern) & mixed-kind arrays.
+        function am3Step(a, i, x, w, j, c, n) {
+            const xl = x & 0x3fff;
+            const xh = x >> 14;
+            while (--n >= 0) {
+                let l = a[i] & 0x3fff;
+                const h = a[i++] >> 14;
+                const m = xh * l + h * xl;
+                l = xl * l + ((m & 0x3fff) << 14) + w[j] + c;
+                c = (l >> 28) + (m >> 14) + xh * h;
+                w[j++] = l & 0xfffffff;
+            }
+            return c;
+        }
+
+        // 6. Startup nursery-method settling (constructor prototype methods defined before hot loop).
+        function Counter(v) { this.v = v; }
+        Counter.prototype.add = function(d) { this.v += d; return this.v; };
+
+        function runPhase1JIT() {
+            // Exercise nursery-method settling first.
+            const ctr = new Counter(1);
+            let cSum = 0;
+            for (let i = 0; i < 200; i++) cSum += ctr.add(2);
+
+            // Tier B: PACKED_SV initially filled with SMIs promoted to PACKED_DOUBLE on fractional write.
+            const N = 8;
+            const sz = (N + 2) * (N + 2);
+            const u = makeField(sz, 0);
+            const v = makeField(sz, 0);
+            const p = makeField(sz, 0);
+            const div = makeField(sz, 0);
+            const src = makeField(sz, 1);
+            for (let k = 0; k < 80; k++) {
+                addFieldsAlias(u, src, 0.125);
+                addFieldsAlias(v, src, 0.25);
+                projectTwoLoops(u, v, p, div, N);
+            }
+            // Mid-loop bailout when element becomes string.
+            const bailArr = [1, 2, 3, 4];
+            addFieldsAlias(bailArr, [1, 1, "2", 1], 0.5);
+
+            // PtrLoopOpt: build multi-shape tree, warm up, and splay repeatedly + test mixed-proto bailout.
+            let root = new TreeNode(0.5, 0);
+            for (let i = 1; i <= 40; i++) {
+                const k = ((i * 73) % 97) / 97.0;
+                root = splayWalk(root, k);
+                const node = new TreeNode(k, i);
+                if (k < root.key) {
+                    node.right = root;
+                    node.left = root.left;
+                    root.left = null;
+                    root = node;
+                } else if (k > root.key) {
+                    node.left = root;
+                    node.right = root.right;
+                    root.right = null;
+                    root = node;
+                }
+            }
+            let splaySum = 0;
+            for (let i = 0; i < 120; i++) {
+                const k = ((i * 31) % 97) / 97.0;
+                root = splayWalk(root, k);
+                splaySum += root.value;
+            }
+            // Mixed prototype node must bail cleanly to generic path without corrupting tree.
+            const altRoot = new AltNode(5);
+            altRoot.left = new AltNode(2);
+            altRoot.right = new AltNode(8);
+            const altRes = splayWalk(altRoot, 2);
+
+            // RegExp fast paths.
+            const items = [];
+            for (let i = 0; i < 120; i++) items.push((i % 2 === 0) ? ("foo" + i + "foo") : ("bar" + i));
+            let reRes = "";
+            for (let r = 0; r < 4; r++) reRes = runRegexBatch(items);
+
+            // Fused object literals.
+            let treeLeaf = null;
+            for (let i = 0; i < 80; i++) treeLeaf = buildTree(3, "t" + i);
+            let curLeaf = treeLeaf;
+            while (curLeaf.left) curLeaf = curLeaf.left;
+
+            // Tier A am3 (both PACKED_SV and mixed PACKED_SV + Int32Array).
+            const aArr = [1234567, 7654321, 9999999, 1357913, 2468024, 3141592, 2718281, 1618033];
+            const wArr = [0, 0, 0, 0, 0, 0, 0, 0];
+            let carrySum = 0;
+            for (let r = 0; r < 150; r++) {
+                carrySum += am3Step(aArr, 0, 0x123456 + r, wArr, 0, 0, 8);
+            }
+            const wI32 = new Int32Array(8);
+            const mixedCarry = am3Step(aArr, 0, 0x54321, wI32, 0, 0, 8);
+
+            return [
+                cSum,
+                Math.round(u[11] * 1000),
+                Math.round(div[11] * 1000),
+                bailArr.join(","),
+                splaySum,
+                altRes.key,
+                reRes,
+                curLeaf.str,
+                curLeaf.frac,
+                carrySum,
+                wArr[0],
+                mixedCarry,
+                wI32[0],
+            ].join("|");
+        }
+        runPhase1JIT();
+        """
+        let expected = try runAcrossModes(js, moduleName: "phase1_tier1_jit")
+        // Verify under 4 KiB nursery + JIT (hammers write barriers, nursery settling, and rollback paths)
+        do {
+            let smallJitVm = JSVM(nurseryBytes: 4096, oldSemiSpaceBytes: 8 * 1024 * 1024)
+            smallJitVm.jitEnabled = true
+            let got = smallJitVm.readString(try smallJitVm.evaluate(js)) ?? ""
+            #expect(got == expected, "Phase 1 JIT 4KiB nursery mismatch")
+        }
+        // Verify under gcStress + JIT
+        do {
+            let stressJitVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 8 * 1024 * 1024)
+            stressJitVm.heap.gcStress = true
+            stressJitVm.jitEnabled = true
+            let got = stressJitVm.readString(try stressJitVm.evaluate(js)) ?? ""
+            #expect(got == expected, "Phase 1 JIT gcStress mismatch")
+        }
+        // Verify VMCheckpoint capture / rollback / fork with JIT + nurserySettled
+        do {
+            let cpVm = JSVM(nurseryBytes: 64 * 1024, oldSemiSpaceBytes: 8 * 1024 * 1024)
+            cpVm.jitEnabled = true
+            let first = cpVm.readString(try cpVm.evaluate(js)) ?? ""
+            #expect(first == expected)
+            let cp = try cpVm.checkpoint()
+            let afterMut = cpVm.readString(try cpVm.evaluate("runPhase1JIT()")) ?? ""
+            #expect(afterMut == expected)
+            try cpVm.rollback(to: cp)
+            let afterRollback = cpVm.readString(try cpVm.evaluate("runPhase1JIT()")) ?? ""
+            #expect(afterRollback == expected)
+            let forked = try cp.fork()
+            forked.jitEnabled = true
+            let afterFork = forked.readString(try forked.evaluate("runPhase1JIT()")) ?? ""
+            #expect(afterFork == expected)
+        }
+    }
 }

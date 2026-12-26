@@ -1697,6 +1697,8 @@ typedef struct {
      * funcs[fnId].code: a frame that started in the cold tier keeps its ip in the raw code of
      * the file-mapped .chbc module after its function becomes warm (see ch_ip_in_code). */
     uint32_t (*rawCodePc)(ChVmState *vm, uint32_t fnId, const uint32_t *ip);
+    /* One-shot startup minor GC to promote nursery prototypes/methods to old gen before JIT baking. */
+    void (*settleNursery)(ChVmState *vm);
 } ChSlowOps;
 
 /* Heap values that C code keeps across a call back into JS (which can run a moving GC). The block
@@ -2094,7 +2096,8 @@ struct ChVmState {
     ChShapeViewEntry *shapeViewCache;
     /* Bounded nursery-method settling latch (0 until startup nursery prototypes/methods have been settled). */
     uint32_t nurserySettled;
-    uint32_t shapeViewPad;
+    /* Interned atom ID of compiler helper "__ch_to_prop_key" (for unwarmed Tier B loop matching). */
+    uint32_t toPropKeyAtom;
 };
 
 static inline ChTryHandler *ch_frame_try_stack(const ChVmState *vm, const ChCallFrame *fp) {

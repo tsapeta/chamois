@@ -3590,6 +3590,7 @@ extension JSVM {
             return try vm.allocString(s)
         })
         setNativeFastKind(getGlobal("__ch_to_prop_key"), CH_NATIVE_FAST_TO_PROP_KEY)
+        statePtr.pointee.toPropKeyAtom = internAtom("__ch_to_prop_key")
         try setGlobal("__ch_class_extends", try registerNativeFunction { vm, _, args in
             guard args.count >= 3 else { return .undefined }
             let ctor = args[0]
