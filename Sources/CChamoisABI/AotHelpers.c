@@ -439,6 +439,93 @@ static CH_NOINLINE CH_PRESERVE_MOST uint32_t ch_aot_format_number_impl(double d,
     return chamois_ecma_number_to_ascii(d, out);
 }
 
+/* Pure-C planned multi-field shape-view verifier: validates every (icIdx, expectedSlot, isWrite)
+ * entry against the function's warmed ChPic4s (or megaGetCache/megaSetCache on saturated sites)
+ * and records verified shared shapeIds in vm->shapeViewCache (2-way per siteKey). */
+CH_NOINLINE CH_PRESERVE_MOST int ch_aot_verify_shape_view_cold(
+    ChVmState *vm,
+    const ChFuncMeta *fm,
+    const ChPic4 *ics,
+    uint32_t epoch,
+    uint32_t siteKey,
+    uint32_t shapeId,
+    uint32_t inlineCap,
+    const uint32_t *icSlotsPacked,
+    uint32_t count
+) {
+    if (ics == NULL || count == 0u || shapeId == 0u || CH_SHAPE_IS_DICT(shapeId)) return 0;
+    const uint32_t ownKE = (epoch << 8) | CH_PIC_OWN_INLINE;
+    for (uint32_t i = 0u; i < count; i++) {
+        const uint32_t packed = icSlotsPacked[i];
+        const uint32_t icIdx = packed >> 16;
+        const uint32_t expectedSlot = packed & CH_SHAPE_VIEW_SLOT_MASK;
+        const int isWrite = (packed & CH_SHAPE_VIEW_WRITE_BIT) != 0u;
+        if (expectedSlot >= inlineCap || (fm != NULL && icIdx >= fm->numIcs)) return 0;
+        const ChPic4 *pic = &ics[icIdx];
+        int matched = 0;
+        if (pic->entries[0].shapeId == CH_PIC_MEGA_SENTINEL) {
+            if ((pic->entries[0].kindEpoch >> 8) == epoch) {
+                const uint32_t gAtom = pic->entries[0].slot;
+                if (isWrite) {
+                    if (vm->megaSetCache != NULL) {
+                        const ChMegaSetEntry *me = &vm->megaSetCache[CH_MEGA_SET_INDEX(shapeId, gAtom)];
+                        if (me->shapeId == shapeId && me->atomId == gAtom &&
+                            me->kindEpoch == ownKE && me->slot == expectedSlot) {
+                            matched = 1;
+                        }
+                    }
+                } else {
+                    if (vm->megaGetCache != NULL) {
+                        const ChMegaGetEntry *me = &vm->megaGetCache[CH_MEGA_GET_INDEX(shapeId, gAtom)];
+                        if (me->shapeId == shapeId && me->atomId == gAtom &&
+                            me->kindEpoch == ownKE && me->slot == expectedSlot) {
+                            matched = 1;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int k = 0; k < 4; k++) {
+                const ChPicEntry *e = &pic->entries[k];
+                if ((e->kindEpoch & 0xffu) == CH_PIC_EMPTY) break;
+                if (e->shapeId == shapeId && e->kindEpoch == ownKE && e->slot == expectedSlot) {
+                    matched = 1;
+                    break;
+                }
+            }
+        }
+        if (!matched) return 0;
+    }
+    ChShapeViewEntry *svc = vm->shapeViewCache;
+    if (svc == NULL) {
+        svc = (ChShapeViewEntry *)calloc(CH_SHAPE_VIEW_CACHE_SIZE, sizeof(ChShapeViewEntry));
+        if (svc == NULL) return 1; /* Verified for this call even if cache alloc fails */
+        vm->shapeViewCache = svc;
+    }
+    ChShapeViewEntry *entry = &svc[CH_SHAPE_VIEW_INDEX(siteKey)];
+    if (entry->siteKey == siteKey && entry->epoch == epoch) {
+        if (entry->shapeId != shapeId) {
+            entry->shapeId2 = shapeId;
+        }
+    } else {
+        entry->siteKey = siteKey;
+        entry->epoch = epoch;
+        entry->shapeId = shapeId;
+        entry->shapeId2 = 0u;
+    }
+    return 1;
+}
+
+CH_NOINLINE CH_PRESERVE_MOST int ch_aot_array_join_fast(
+    ChVmState *vm,
+    uint64_t thisVal,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *outVal
+) {
+    return chamois_array_join_ascii(vm, thisVal, args, argc, outVal);
+}
+
 static const ChAotHelpers g_chamois_aot_helpers = {
     .allocBoxedOwnedCold = ch_aot_alloc_boxed_owned_cold,
     .getGlobalCold       = ch_aot_get_global_cold_impl,
@@ -477,6 +564,8 @@ static const ChAotHelpers g_chamois_aot_helpers = {
     .getPropMegaCold           = ch_aot_get_prop_mega_cold,
     .getMethodMegaCold         = ch_aot_get_method_mega_cold,
     .lookupCtorInitWrapperCold = ch_aot_lookup_ctor_init_wrapper_cold,
+    .verifyShapeView           = ch_aot_verify_shape_view_cold,
+    .arrayJoin                 = ch_aot_array_join_fast,
 };
 
 const ChAotHelpers *chamois_aot_helpers_table(void) {

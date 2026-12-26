@@ -2553,4 +2553,227 @@ struct RuntimeOptimizationTests {
             #expect(dvm.heap.countUnstampedOldGenCells() == 0)
         }
     }
+
+    @Test("Phase 3 AOT: globalLexEnv sync, untyped UnboxedNum, planned shape views, CallSpecOpt, atomic write-log FastLeaf, if-else switches, trivial getters, and Array.join")
+    func testPhase3AotOptimizations() throws {
+        // 1. Top-level const/let/class globalLexEnv sync + untyped UnboxedNum + Math fast paths.
+        let jsLexAndUnboxed = """
+        const SCALE = 3;
+        let offset = 2;
+        class Acc {
+            constructor(base) { this.base = base; }
+            add(x) { return this.base + x; }
+        }
+        function polyKernel(a, b, c) {
+            let s = a * 0.5;
+            for (let i = 0; i < 4; i++) {
+                s += Math.imul(a + i, b) + Math.clz32(c + i);
+            }
+            return s + Math.sin(0) + Math.cos(0) + Math.log(1) + Math.exp(0) + Math.atan2(0, 1);
+        }
+        function runLexAndUnboxed() {
+            const acc = new Acc(SCALE + offset);
+            let total = 0;
+            for (let i = 0; i < 60; i++) {
+                total += polyKernel(i, 7, i + 1) + acc.add(i);
+            }
+            // Non-number, NaN, and -0.0 fallbacks must match interpreter exactly.
+            const nonNum = polyKernel("3", 4, 1);
+            const nanRes = Number.isNaN(polyKernel(NaN, 1, 1));
+            const negZeroOk = Object.is(Math.atan2(-0.0, 1), -0.0);
+            offset = 5;
+            return [total, nonNum, nanRes, negZeroOk, offset, SCALE].join("|");
+        }
+        runLexAndUnboxed();
+        """
+        let modUnb = try JSCompiler.compile(jsLexAndUnboxed, moduleName: "phase3_unboxed.js")
+        let cUnb = try AOTEmitter.emitCModule(modUnb)
+        #expect(cUnb.contains("chamois_aot_unboxed_"), "expected untyped JS numeric kernel to emit unboxed helper")
+        let unbExpected = try runAcrossModes(jsLexAndUnboxed, moduleName: "phase3_unboxed")
+        #expect(unbExpected.hasSuffix("|true|true|5|3"))
+
+        // Verify fuel limit is still respected when unboxed helper is called.
+        do {
+            let fuelVm = JSVM()
+            fuelVm.setFuelBudget(50)
+            var threwFuel = false
+            do {
+                let (_, lib) = try fuelVm.evaluateAOT(jsLexAndUnboxed, moduleName: "phase3_unboxed_fuel", ubsan: true)
+                _ = lib
+            } catch {
+                threwFuel = true
+            }
+            #expect(threwFuel, "expected fuel limit to trigger in AOT with untyped UnboxedNum")
+        }
+
+        // 2. Planned Shape Views (monomorphic, 2-way sibling subclasses, dictionary shape rejection,
+        //    frozen/proto-holder rejection, boxed-double writes, and VMCheckpoint rollback).
+        let jsShapeView = """
+        function Vec3(x, y, z, w) { this.x = x; this.y = y; this.z = z; this.w = w; }
+        function Vec3Ext(x, y, z, w, extra) { this.x = x; this.y = y; this.z = z; this.w = w; this.extra = extra; }
+        function sumAndScale(v, k) {
+            const s = v.x + v.y + v.z;
+            v.w = s * k;
+            return s;
+        }
+        function runShapeViews() {
+            const v1 = new Vec3(1.5, 2.5, 3.5, 0);
+            const v2 = new Vec3Ext(10, 20, 30, 0, 99);
+            let out = 0;
+            for (let i = 0; i < 40; i++) {
+                out += sumAndScale(v1, 2.0) + v1.w + sumAndScale(v2, 2.0) + v2.w;
+            }
+            // Dictionary-shaped object (many deletes) must reject shape view and still compute right result.
+            const dict = { x: 1, y: 2, z: 3, w: 0 };
+            for (let d = 0; d < 24; d++) dict["tmp" + d] = d;
+            for (let d = 0; d < 24; d++) delete dict["tmp" + d];
+            const dictRes = sumAndScale(dict, 2);
+
+            // Frozen object must not be mutated through shape view.
+            const frz = Object.freeze({ x: 4, y: 5, z: 6, w: 7 });
+            const frzRes = sumAndScale(frz, 10);
+
+            // Prototype holder must not be mutated through shape view without invalidating prototype PICs.
+            const holder = { x: 1, y: 2, z: 3, w: 0 };
+            const child = Object.create(holder);
+            const beforeH = child.w;
+            const holderRes = sumAndScale(holder, 3);
+            const afterH = child.w;
+
+            return [out, dictRes, dict.w, frzRes, frz.w, beforeH, holderRes, afterH].join("|");
+        }
+        runShapeViews();
+        """
+        let modSv = try JSCompiler.compile(jsShapeView, moduleName: "phase3_sv.js")
+        let cSv = try AOTEmitter.emitCModule(modSv)
+        #expect(cSv.contains("ch_aot_shape_view_check"), "expected PlannedShapeView to emit ch_aot_shape_view_check")
+        let svExpected = try runAcrossModes(jsShapeView, moduleName: "phase3_sv")
+        #expect(svExpected == "8100|6|12|15|7|0|6|18")
+
+        // Checkpoint rollback with populated shapeViewCache.
+        do {
+            let cpVm = JSVM()
+            let (v1, lib) = try cpVm.evaluateAOT(jsShapeView, moduleName: "phase3_sv_cp", ubsan: true)
+            try withExtendedLifetime(lib) {
+                let r1 = cpVm.readString(v1)
+                let cp = try cpVm.checkpoint()
+                let r2 = cpVm.readString(try cpVm.evaluate("runShapeViews();"))
+                try cpVm.rollback(to: cp)
+                let r3 = cpVm.readString(try cpVm.evaluate("runShapeViews();"))
+                #expect(r1 == svExpected && r2 == svExpected && r3 == svExpected)
+            }
+        }
+
+        // 3. CallSpecOpt (non-escaping object-literal argument sinking), atomic multi-mutation FastLeaf,
+        //    if-else int/string cascades, trivial getters, and Array.prototype.join fast path.
+        let jsRest = """
+        function scoreCfg(cfg) {
+            return (cfg.a || 0) * 10 + (cfg.b || 0) + (cfg.c === undefined ? 100 : cfg.c);
+        }
+        function callSunk(x, y) {
+            return scoreCfg({ a: x, b: y }) + scoreCfg({ a: x, b: y, c: 5 });
+        }
+
+        function Color3(r, g, b) { this.r = r; this.g = g; this.b = b; }
+        Color3.prototype.clampAndTag = function(lim, tag) {
+            const nr = this.r > lim ? lim : this.r;
+            const ng = this.g > lim ? lim : this.g;
+            this.r = nr;
+            this.g = ng;
+            this.b = tag;
+            return nr + ng;
+        };
+
+        function intSwitch(k) {
+            if (k === 1) return 10;
+            else if (k === 2) return 20;
+            else if (k === 3) return 30;
+            else if (k === 4) return 40;
+            else return -1;
+        }
+        function looseIntSwitch(k) {
+            if (k == 1) return "one";
+            else if (k == 2) return "two";
+            else if (k == 3) return "three";
+            else if (k == 4) return "four";
+            else return "other";
+        }
+        function strSwitch(s) {
+            if (s === "alpha") return 1;
+            else if (s === "beta") return 2;
+            else if (s === "gamma") return 3;
+            else if (s === "delta") return 4;
+            else return 0;
+        }
+
+        function makeExportBox() {
+            let live = 10;
+            const ns = {};
+            Object.defineProperty(ns, "val", { get() { return live; }, enumerable: true, configurable: true });
+            return { ns, bump(d) { live += d; } };
+        }
+
+        function runPhase3Rest() {
+            // CallSpecOpt with pristine vs polluted Object.prototype.
+            let sunkSum = 0;
+            for (let i = 0; i < 40; i++) sunkSum += callSunk(i, i + 1);
+            Object.prototype.c = 777;
+            const polluted = callSunk(2, 3);
+            delete Object.prototype.c;
+            const restored = callSunk(2, 3);
+
+            // Atomic multi-mutation write-log FastLeaf: old-to-nursery write barrier + bailout atomicity.
+            const oldColors = [];
+            for (let i = 0; i < 30; i++) oldColors.push(new Color3(i + 0.5, i + 2.5, "init"));
+            let leafSum = 0;
+            for (let r = 0; r < 20; r++) {
+                for (let i = 0; i < oldColors.length; i++) {
+                    leafSum += oldColors[i].clampAndTag(10, "t_" + r + "_" + i);
+                }
+            }
+            // Frozen target must not be partially mutated on bailout.
+            const frzC = Object.freeze(new Color3(50, 60, "orig"));
+            const frzRet = frzC.clampAndTag(10, "changed");
+
+            // if / else if int & string switches (including loose == with string, -0, NaN, valueOf).
+            const swRes = [
+                intSwitch(1), intSwitch(4), intSwitch(9), intSwitch("1"), intSwitch(NaN),
+                looseIntSwitch(1), looseIntSwitch("2"), looseIntSwitch({ valueOf() { return 3; } }), looseIntSwitch(-0),
+                strSwitch("alpha"), strSwitch("delta"), strSwitch("gam" + "ma"), strSwitch("z"), strSwitch(1),
+            ].join(",");
+
+            // Trivial export getter with live upvalue cell mutation.
+            const box = makeExportBox();
+            let gSum = 0;
+            for (let i = 0; i < 50; i++) {
+                gSum += box.ns.val;
+                if (i === 25) box.bump(5);
+            }
+
+            // Array.prototype.join fast path (default ",", "", custom sep, holes, null/undefined, non-ASCII).
+            const j1 = ["a", "b", "c", 1, 2].join();
+            const j2 = ["x", null, undefined, "y"].join("-");
+            const j3 = ["h", "e", "l", "l", "o"].join("");
+            const sparse = ["p", , "q"];
+            const j4 = sparse.join("|");
+            const j5 = ["zażółć", "gęślą"].join(" ");
+
+            return [
+                sunkSum, polluted, restored,
+                leafSum, oldColors[29].b, frzC.r, frzC.b, frzRet,
+                swRes, gSum, j1, j2, j3, j4, j5,
+            ].join("|");
+        }
+        runPhase3Rest();
+        """
+        let modRest = try JSCompiler.compile(jsRest, moduleName: "phase3_rest.js")
+        let cRest = try AOTEmitter.emitCModule(modRest)
+        #expect(cRest.contains("_sunkarg_"), "expected CallSpecOpt to emit sunk-arg helper")
+        #expect(cRest.contains("ch_aot_leaf_stage_set_prop"), "expected atomic write-log FastLeaf")
+        #expect(cRest.contains("ch_aot_array_join_fast"), "expected Array.prototype.join AOT fast path")
+        #expect(cRest.contains("switch ("), "expected if/else if cascade switch lowering")
+        let restExpected = try runAcrossModes(jsRest, moduleName: "phase3_rest")
+        #expect(restExpected.contains("|t_19_29|50|orig|20|"))
+        #expect(restExpected.contains("|a,b,c,1,2|x---y|hello|p||q|zażółć gęślą"))
+    }
 }

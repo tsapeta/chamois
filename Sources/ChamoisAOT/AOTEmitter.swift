@@ -193,6 +193,12 @@ public enum AOTEmitter {
         }
         let activeInlineLeaves = (!options.sizeMode && inlineLeaves.count <= 8) ? inlineLeaves : []
         let activeSunkLoops = (!options.sizeMode && sunkObjLoops.count <= 4) ? sunkObjLoops : []
+        let plannedLayouts = options.sizeMode
+            ? PlannedModuleLayouts.empty
+            : PlannedModuleLayouts.analyzeModule(module, globalCandidates: calleeHints.globalCandidates)
+        let sunkArgCallees = options.sizeMode
+            ? [:]
+            : CallSpecOpt.analyzeCallees(module: module, compiled: compiled)
         let unboxedSpecs = UnboxedNumOpt.analyzeModule(
             module,
             compiled: compiled,
@@ -255,6 +261,7 @@ public enum AOTEmitter {
         var usedCtorLeafIds: Set<Int> = []
         var usedInitLeafIds: Set<Int> = []
         var usedForwardingWrapperIds: Set<Int> = []
+        var usedSunkArgCalleeIds: Set<Int> = []
         var funcsOut = ""
         funcsOut.reserveCapacity(max(nf * 2048, 8192))
         for id in 0..<nf where compiled[id] {
@@ -276,11 +283,14 @@ public enum AOTEmitter {
                 ctorLeavesById: ctorLeavesById,
                 forwardingWrappers: forwardingWrappers,
                 calleeHints: calleeHints,
+                plannedLayouts: plannedLayouts,
+                sunkArgCallees: sunkArgCallees,
                 sunkLoops: activeSunkLoops,
                 usedInlineLeafIds: &usedInlineLeafIds,
                 usedCtorLeafIds: &usedCtorLeafIds,
                 usedInitLeafIds: &usedInitLeafIds,
                 usedForwardingWrapperIds: &usedForwardingWrapperIds,
+                usedSunkArgCalleeIds: &usedSunkArgCalleeIds,
                 into: &funcsOut
             )
         }
@@ -365,7 +375,7 @@ public enum AOTEmitter {
         let activeInlineIds = Set(activeInlineLeaves.map { $0.fnId })
         for id in usedInlineLeafIds.sorted() {
             if let inl = inlineLeavesById[id], !inl.hasNestedCalls {
-                FastLeaf.emitInlineLeafHelper(inl, baseLeavesById: baseLeavesById, ctorLeavesById: ctorLeavesById, strings: module.strings, prefix: prefix, into: &out)
+                FastLeaf.emitInlineLeafHelper(inl, baseLeavesById: baseLeavesById, ctorLeavesById: ctorLeavesById, plannedLayouts: plannedLayouts, strings: module.strings, prefix: prefix, into: &out)
                 if activeInlineIds.contains(id) {
                     FastLeaf.emitSunkInlineLeafHelper(inl, strings: module.strings, prefix: prefix, into: &out)
                 }
@@ -373,7 +383,12 @@ public enum AOTEmitter {
         }
         for id in usedInlineLeafIds.sorted() {
             if let inl = inlineLeavesById[id], inl.hasNestedCalls {
-                FastLeaf.emitInlineLeafHelper(inl, baseLeavesById: baseLeavesById, ctorLeavesById: ctorLeavesById, strings: module.strings, prefix: prefix, into: &out)
+                FastLeaf.emitInlineLeafHelper(inl, baseLeavesById: baseLeavesById, ctorLeavesById: ctorLeavesById, plannedLayouts: plannedLayouts, strings: module.strings, prefix: prefix, into: &out)
+            }
+        }
+        for id in usedSunkArgCalleeIds.sorted() {
+            if let spec = sunkArgCallees[id] {
+                CallSpecOpt.emitCalleeHelper(spec, prefix: prefix, into: &out)
             }
         }
         for sl in activeSunkLoops {
@@ -897,11 +912,14 @@ public enum AOTEmitter {
         ctorLeavesById: [Int: InlineCtorLeafSpec],
         forwardingWrappers: [Int: ForwardingCtorWrapperSpec],
         calleeHints: StaticCalleeHints,
+        plannedLayouts: PlannedModuleLayouts,
+        sunkArgCallees: [Int: SunkArgCalleeSpec],
         sunkLoops: [SunkObjLoopSpec],
         usedInlineLeafIds: inout Set<Int>,
         usedCtorLeafIds: inout Set<Int>,
         usedInitLeafIds: inout Set<Int>,
         usedForwardingWrapperIds: inout Set<Int>,
+        usedSunkArgCalleeIds: inout Set<Int>,
         into out: inout String
     ) {
         let nregs = Int(fn.numRegs)
@@ -1130,10 +1148,12 @@ public enum AOTEmitter {
 
         var hasPropCache = false
         var knownObjCandidates: [Int] = []
+        var shapeViewGroupCount = 0
 
         // Helper lambdas for safepoint spill/reload (full or liveness-filtered)
         func emitSpill(_ indent: String = "        ") {
             for kr in knownObjCandidates { out += "\(indent)_koOff_\(kr) = 0u;\n" }
+            for sg in 0..<shapeViewGroupCount { out += "\(indent)_svOff_\(sg) = 0u;\n" }
             out += Self.spillCode(scalarRegs: scalarRegs, clearPropCache: hasPropCache, indent: indent)
         }
 
@@ -1143,6 +1163,7 @@ public enum AOTEmitter {
 
         func emitSpillMask(_ mask: RegSet, _ indent: String = "        ") {
             for kr in knownObjCandidates { out += "\(indent)_koOff_\(kr) = 0u;\n" }
+            for sg in 0..<shapeViewGroupCount { out += "\(indent)_svOff_\(sg) = 0u;\n" }
             out += Self.spillCode(mask: mask, scalarRegs: scalarRegs, clearPropCache: hasPropCache, indent: indent)
         }
 
@@ -1210,8 +1231,13 @@ public enum AOTEmitter {
                 }
             }
         }
+        // Snapshot real bytecode jump/catch targets before `detectFusedLiterals` adds synthetic
+        // straight-line exit labels after object/array literals (so `regCalleeHint` and
+        // `CallSpecOpt` stay intact across `f({ a, b })` and `f([1, 2])`).
+        let preFusedLabelPcs = labelPcs
         // Detect fused object & array literal construction sequences (1 nursery bump, final shape/length directly)
         let fusedLiterals = detectFusedLiterals(insts: decodedInsts, module: module, closureBase: Int(fn.closureBase), labelPcs: &labelPcs)
+        let fusedOnlyExitPcs = labelPcs.subtracting(preFusedLabelPcs)
         // Detect allocating / global-accessing hot loops for zero-clobber LICM + unboxed int64 fast loop versioning
         let allocLoops = useFullScalarRegs
             ? AllocLoopOpt.detectLoops(
@@ -1298,6 +1324,29 @@ public enum AOTEmitter {
             : [:]
         // Detect integer `switch` chains (`LOAD_INT; STRICT_EQ; JMP_TRUE`) for O(1) C switch jump tables
         let intSwitchChains = detectIntSwitchChains(insts: decodedInsts, labelPcs: labelPcs)
+        // Detect `if / else if` integer & string comparison cascades (`LOAD_INT/STR; EQ/STRICT_EQ; JMP_FALSE`)
+        let intIfElseChains: [Int: IntIfElseChain]
+        let strIfElseChains: [Int: StrIfElseChain]
+        if let lv = liveness, !useCompactOps, catchPcs.isEmpty {
+            intIfElseChains = detectIntIfElseChains(
+                insts: decodedInsts,
+                pcToInstIdx: pcToInstIdx,
+                liveness: lv,
+                blockedPcs: Set(intSwitchChains.keys).union(stringSwitchChains.keys),
+                labelPcs: &labelPcs
+            )
+            strIfElseChains = detectStrIfElseChains(
+                insts: decodedInsts,
+                strings: module.strings,
+                pcToInstIdx: pcToInstIdx,
+                liveness: lv,
+                blockedPcs: Set(intSwitchChains.keys).union(stringSwitchChains.keys).union(intIfElseChains.keys),
+                labelPcs: &labelPcs
+            )
+        } else {
+            intIfElseChains = [:]
+            strIfElseChains = [:]
+        }
 
         // Detect fused array iterator steps (`__ch_iter_step(iter, next)` + `.done` + branch + `.value`)
         // for zero-allocation, zero-spill AOT `for..of` loops (mirrors Dispatch.c `ch_fuse_iter_step`).
@@ -1340,7 +1389,7 @@ public enum AOTEmitter {
         var getPropClosureHintAtPc: Set<Int> = []
         var callMethodClosureHintAtPc: Set<Int> = []
         for ins in decodedInsts {
-            if labelPcs.contains(ins.pc) {
+            if labelPcs.contains(ins.pc) && !fusedOnlyExitPcs.contains(ins.pc) {
                 regCalleeHint = invariantCalleeHints
                 regGlobalName.removeAll()
                 regPropName.removeAll()
@@ -1608,10 +1657,39 @@ public enum AOTEmitter {
             out += "    (void)_sunkPlanCache;\n"
         }
 
-        // Bitmask-gated pure own-property load/store CSE (100% sound via runtime `_propValidMask`):
+        // Detect non-escaping object-literal argument callsites (`f({ a, b })` -> zero allocation).
+        let sunkArgSites: [Int: SunkArgCallSite]
+        if let lv = liveness, !useCompactOps, !sunkArgCallees.isEmpty, catchPcs.isEmpty {
+            let blockedSunk = Set(specializedLoops.keys)
+                .union(allocLoops.keys).union(arrayLoops.keys)
+                .union(objLoops.keys).union(ptrLoops.keys).union(gridStencils.keys)
+                .union(sunkCallSites.keys).union(fusedIterSteps.keys)
+                .union(intSwitchChains.keys).union(stringSwitchChains.keys)
+                .union(intIfElseChains.keys).union(strIfElseChains.keys)
+                .union(fusedApplyAtPc.keys)
+            sunkArgSites = CallSpecOpt.detectCallSites(
+                insts: decodedInsts,
+                module: module,
+                callees: sunkArgCallees,
+                callCandidatesAtPc: callCandidatesAtPc,
+                liveness: lv,
+                jumpTargets: preFusedLabelPcs,
+                labelPcs: &labelPcs,
+                blockedPcs: blockedSunk
+            )
+            for site in sunkArgSites.values {
+                for cid in site.candidateCalleeIds { usedSunkArgCalleeIds.insert(cid) }
+            }
+        } else {
+            sunkArgSites = [:]
+        }
+
+        // Bitmask-gated pure own-property & repeated global-path CSE (100% sound via `_propValidMask`):
         // only populated on `_hit == 1` fast data-property PIC hits (never getters/setters/Proxies),
         // cleared at every GC safepoint / slow path / mutating op / backward jump target.
         var propSlotByKey: [UInt64: Int] = [:]
+        var propSlotByPath: [[UInt32]: Int] = [:]
+        var propPathAtPc: [Int: (slot: Int, parentSlot: Int?)] = [:]
         var propMaskByObjReg = [UInt32](repeating: 0, count: nregs)
         var propMaskByAtom: [UInt32: UInt32] = [:]
         var propSlotCount = 0
@@ -1620,14 +1698,98 @@ public enum AOTEmitter {
             var getCounts: [UInt64: Int] = [:]
             var setKeys: Set<UInt64> = []
             var orderedKeys: [UInt64] = []
+            // Also detect repeated chained global paths (e.g. `Flog.RayTracer.Vector.prototype`)
+            // across different temporary registers within the same CSE-valid segment (between
+            // control-flow labels and property/global writes).
+            var scanRegPath: [Int: [UInt32]] = [:]
+            var pathAtPc: [Int: [UInt32]] = [:]
+            var pathCounts: [[UInt32]: Int] = [:]
+            var segPathCounts: [[UInt32]: Int] = [:]
+            var maxSegPathCounts: [[UInt32]: Int] = [:]
+            var orderedPaths: [[UInt32]] = []
             for ins in decodedInsts {
+                if labelPcs.contains(ins.pc) {
+                    scanRegPath.removeAll(keepingCapacity: true)
+                    segPathCounts.removeAll(keepingCapacity: true)
+                }
                 if ins.op == UInt32(CH_OP_GET_PROP.rawValue) {
                     let key = (UInt64(ins.b) << 32) | UInt64(ins.extAtom)
                     if getCounts[key] == nil { orderedKeys.append(key) }
                     getCounts[key, default: 0] += 1
+                    if let parent = scanRegPath[ins.b], parent.count < 4 {
+                        let p = parent + [ins.extAtom]
+                        scanRegPath[ins.a] = p
+                        pathAtPc[ins.pc] = p
+                        if pathCounts[p] == nil { orderedPaths.append(p) }
+                        pathCounts[p, default: 0] += 1
+                        let sc = (segPathCounts[p] ?? 0) + 1
+                        segPathCounts[p] = sc
+                        if sc > (maxSegPathCounts[p] ?? 0) { maxSegPathCounts[p] = sc }
+                    } else {
+                        scanRegPath.removeValue(forKey: ins.a)
+                    }
                 } else if ins.op == UInt32(CH_OP_SET_PROP.rawValue) {
                     let key = (UInt64(ins.a) << 32) | UInt64(ins.extAtom)
                     setKeys.insert(key)
+                    scanRegPath.removeAll(keepingCapacity: true)
+                    segPathCounts.removeAll(keepingCapacity: true)
+                } else if ins.op == UInt32(CH_OP_GET_GLOBAL.rawValue) {
+                    let p = [ins.extAtom]
+                    scanRegPath[ins.a] = p
+                    pathAtPc[ins.pc] = p
+                    if pathCounts[p] == nil { orderedPaths.append(p) }
+                    pathCounts[p, default: 0] += 1
+                    let sc = (segPathCounts[p] ?? 0) + 1
+                    segPathCounts[p] = sc
+                    if sc > (maxSegPathCounts[p] ?? 0) { maxSegPathCounts[p] = sc }
+                } else if ins.op == UInt32(CH_OP_MOVE.rawValue) {
+                    if let p = scanRegPath[ins.b] { scanRegPath[ins.a] = p } else { scanRegPath.removeValue(forKey: ins.a) }
+                } else {
+                    switch ins.op {
+                    case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_JMP.rawValue),
+                         UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue),
+                         UInt32(CH_OP_RET.rawValue):
+                        break
+                    case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue),
+                         UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_LOAD_STR.rawValue),
+                         UInt32(CH_OP_LOAD_THIS.rawValue), UInt32(CH_OP_NEW_OBJECT.rawValue),
+                         UInt32(CH_OP_NEW_ARRAY.rawValue), UInt32(CH_OP_NEW_OBJ_BUF.rawValue),
+                         UInt32(CH_OP_NEW_ARR_BUF.rawValue), UInt32(CH_OP_ADD.rawValue),
+                         UInt32(CH_OP_SUB.rawValue), UInt32(CH_OP_MUL.rawValue),
+                         UInt32(CH_OP_DIV.rawValue), UInt32(CH_OP_MOD.rawValue),
+                         UInt32(CH_OP_NEG.rawValue), UInt32(CH_OP_NOT.rawValue),
+                         UInt32(CH_OP_BIT_NOT.rawValue), UInt32(CH_OP_BIT_AND.rawValue),
+                         UInt32(CH_OP_BIT_OR.rawValue), UInt32(CH_OP_BIT_XOR.rawValue),
+                         UInt32(CH_OP_SHL.rawValue), UInt32(CH_OP_SHR.rawValue),
+                         UInt32(CH_OP_USHR.rawValue), UInt32(CH_OP_INC_REG.rawValue),
+                         UInt32(CH_OP_DEC_REG.rawValue), UInt32(CH_OP_LT.rawValue),
+                         UInt32(CH_OP_LE.rawValue), UInt32(CH_OP_GT.rawValue),
+                         UInt32(CH_OP_GE.rawValue), UInt32(CH_OP_EQ.rawValue),
+                         UInt32(CH_OP_NEQ.rawValue), UInt32(CH_OP_STRICT_EQ.rawValue),
+                         UInt32(CH_OP_STRICT_NEQ.rawValue), UInt32(CH_OP_TYPEOF.rawValue),
+                         UInt32(CH_OP_GET_ELEM.rawValue), UInt32(CH_OP_GET_LENGTH.rawValue),
+                         UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue):
+                        scanRegPath.removeValue(forKey: ins.a)
+                    case UInt32(CH_OP_CONSTRUCT.rawValue):
+                        scanRegPath.removeValue(forKey: ins.a)
+                    case UInt32(CH_OP_CALL_METHOD.rawValue), UInt32(CH_OP_CALL.rawValue):
+                        // Only pure FastLeaf calls preserve `_propValidMask`; conservatively
+                        // keep segment counts across method calls that match a non-mutating leaf.
+                        let hasPureLeaf: Bool
+                        if ins.op == UInt32(CH_OP_CALL_METHOD.rawValue),
+                           let mAtom = ins.extAtom < module.atoms.count ? module.atoms[Int(ins.extAtom)] : nil,
+                           let cands = calleeHints.propCandidates[mAtom],
+                           cands.contains(where: { if let l = inlineLeavesById[$0] { return !l.mutatesExisting }; return false }) {
+                            hasPureLeaf = true
+                        } else {
+                            hasPureLeaf = false
+                        }
+                        scanRegPath.removeValue(forKey: ins.a)
+                        if !hasPureLeaf { segPathCounts.removeAll(keepingCapacity: true) }
+                    default:
+                        scanRegPath.removeAll(keepingCapacity: true)
+                        segPathCounts.removeAll(keepingCapacity: true)
+                    }
                 }
             }
             for key in orderedKeys {
@@ -1644,6 +1806,38 @@ public enum AOTEmitter {
                     propMaskByAtom[atom, default: 0] |= bit
                 }
             }
+            // Only allocate path slots for multi-segment global chains that repeat within the
+            // same CSE-valid segment (`depth >= 2`, `maxSegPathCounts >= 2`), together with
+            // their ancestor prefixes so each step verifies parent purity via `_propValidMask`.
+            var wantedPaths = Set<[UInt32]>()
+            for p in orderedPaths where p.count >= 2 && (maxSegPathCounts[p] ?? 0) >= 2 {
+                for len in 1...p.count {
+                    wantedPaths.insert(Array(p.prefix(len)))
+                }
+            }
+            if !wantedPaths.isEmpty {
+                let sortedWanted = orderedPaths.filter { wantedPaths.contains($0) }.sorted {
+                    if $0.count != $1.count { return $0.count < $1.count }
+                    return (pathCounts[$0] ?? 0) > (pathCounts[$1] ?? 0)
+                }
+                for p in sortedWanted {
+                    guard propSlotCount < 14 else { break }
+                    if p.count >= 2 && propSlotByPath[Array(p.dropLast())] == nil { continue }
+                    let slot = propSlotCount
+                    propSlotCount += 1
+                    propSlotByPath[p] = slot
+                    let bit: UInt32 = 1 << UInt32(slot)
+                    for atom in p {
+                        propMaskByAtom[atom, default: 0] |= bit
+                    }
+                }
+                for (ppc, p) in pathAtPc {
+                    if let slot = propSlotByPath[p] {
+                        let parentSlot = p.count >= 2 ? propSlotByPath[Array(p.dropLast())] : nil
+                        propPathAtPc[ppc] = (slot: slot, parentSlot: parentSlot)
+                    }
+                }
+            }
         }
         hasPropCache = propSlotCount > 0
         if hasPropCache {
@@ -1655,6 +1849,65 @@ public enum AOTEmitter {
         }
         var mayBeCached: Set<Int> = []
         var lastCallWasPureFast = false
+
+        // Planned multi-field shape-view spans (module-wide layout inference + runtime PIC verifier):
+        // collapses repeated own-inline reads & writes on one object register to ONE shape check.
+        var svSpansByStartPc: [Int: [PlannedShapeViewSpan]] = [:]
+        var svAccessAtPc: [Int: (groupId: Int, slot: Int)] = [:]
+        if !useCompactOps && !plannedLayouts.layouts.isEmpty && !decodedInsts.isEmpty {
+            var svBlocked = Set<Int>()
+            for k in gridStencils.keys { svBlocked.insert(k) }
+            for k in specializedLoops.keys { svBlocked.insert(k) }
+            for k in allocLoops.keys { svBlocked.insert(k) }
+            for k in arrayLoops.keys { svBlocked.insert(k) }
+            for k in objLoops.keys { svBlocked.insert(k) }
+            for k in ptrLoops.keys { svBlocked.insert(k) }
+            for k in sunkCallSites.keys { svBlocked.insert(k) }
+            for (_, fl) in fusedLiterals {
+                let range: Range<Int> = switch fl {
+                case .object(let s, let e, _, _, _): s..<e
+                case .doubleArray(let s, let e, _, _, _): s..<e
+                case .svArray(let s, let e, _, _, _): s..<e
+                case .closure(let s, let e, _, _, _, _): s..<e
+                }
+                for p in range { svBlocked.insert(p) }
+            }
+            for (_, site) in sunkArgSites {
+                for p in site.startPc..<site.endPc { svBlocked.insert(p) }
+            }
+            for (_, sw) in intSwitchChains {
+                for p in sw.startPc..<sw.endPc { svBlocked.insert(p) }
+            }
+            for (_, sw) in stringSwitchChains {
+                for p in sw.startPc..<sw.endPc { svBlocked.insert(p) }
+            }
+            for k in intIfElseChains.keys { svBlocked.insert(k) }
+            for k in strIfElseChains.keys { svBlocked.insert(k) }
+            for (_, fis) in fusedIterSteps {
+                for p in fis.callPc..<fis.endPc { svBlocked.insert(p) }
+            }
+            for (_, fa) in fusedApplyAtPc {
+                let sPc = decodedInsts[fa.startInstIdx].pc
+                let ePc = decodedInsts[fa.callInstIdx].pc + decodedInsts[fa.callInstIdx].len
+                for p in sPc..<ePc { svBlocked.insert(p) }
+            }
+            let svResult = PlannedShapeViewPlanner.detectSpans(
+                insts: decodedInsts,
+                module: module,
+                layouts: plannedLayouts,
+                labelPcs: labelPcs,
+                blockedPcs: svBlocked,
+                propCacheKeys: hasPropCache ? Set(propSlotByKey.keys) : [],
+                getPropClosureHintAtPc: getPropClosureHintAtPc,
+                liveness: liveness
+            )
+            svSpansByStartPc = svResult.spansByStartPc
+            svAccessAtPc = svResult.accessAtPc
+            shapeViewGroupCount = svResult.groupCount
+            for sg in 0..<shapeViewGroupCount {
+                out += "    uint32_t _svOff_\(sg) = 0u; uint8_t _svFl_\(sg) = 0u; (void)_svOff_\(sg); (void)_svFl_\(sg);\n"
+            }
+        }
 
         // Intra-block repeated-object GET_PROP deduplication: for consecutive non-mutating
         // property reads on the same object register within one basic block, validate
@@ -1694,8 +1947,9 @@ public enum AOTEmitter {
                     let atomName: String? = Int(ins.extAtom) < module.atoms.count ? module.atoms[Int(ins.extAtom)] : nil
                     let isPlainMega = atomName != "prototype" && !getPropClosureHintAtPc.contains(ipc)
                     let pKey = (UInt64(ins.b) << 32) | UInt64(ins.extAtom)
-                    let isCachedProp = hasPropCache && propSlotByKey[pKey] != nil
-                    if isPlainMega && !isCachedProp {
+                    let isCachedProp = hasPropCache && (propSlotByKey[pKey] != nil || propPathAtPc[ipc] != nil)
+                    let isShapeView = svAccessAtPc[ipc] != nil
+                    if isPlainMega && !isCachedProp && !isShapeView {
                         if spanReads[ins.b] != nil {
                             spanReads[ins.b]!.append(ipc)
                         } else if ins.a != ins.b {
@@ -1787,9 +2041,11 @@ public enum AOTEmitter {
             out += "    uint32_t _tcoDepth = 0u; (void)_tcoDepth;\n"
         }
 
-        // Per-basic-block constant tag and string tracking for zero-call equality/add folding.
+        // Per-basic-block constant tag, primitive SmallValue, and string tracking.
         enum ConstTagKind { case nullish, bool }
+        enum KnownPrimSV { case constLit(String); case boolReg }
         var knownConstTag: [Int: ConstTagKind] = [:]
+        var knownPrimSV: [Int: KnownPrimSV] = [:]
         var knownStrings: Set<Int> = []
 
         if hasSelfTCO {
@@ -1801,6 +2057,7 @@ public enum AOTEmitter {
         while pc < fn.code.count {
             if labelPcs.contains(pc) {
                 knownConstTag.removeAll(keepingCapacity: true)
+                knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
                 out += "L_pc_\(pc):\n"
                 if hasPropCache && backJumpTargetPcs.contains(pc) {
@@ -1810,50 +2067,66 @@ public enum AOTEmitter {
             }
             if let gridStencil = gridStencils[pc] {
                 knownConstTag.removeAll(keepingCapacity: true)
+                knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
                 if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
                 GridStencilOpt.emitFastStencil(gridStencil, into: &out)
             }
             if let loop = specializedLoops[pc] {
                 knownConstTag.removeAll(keepingCapacity: true)
+                knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
                 if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
                 LoopOpt.emitSpecializedLoop(loop, curFnId: fnId, prefix: prefix, fnConsts: fn.consts, into: &out)
             } else if let aloop = allocLoops[pc] {
                 knownConstTag.removeAll(keepingCapacity: true)
+                knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
                 if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
                 AllocLoopOpt.emitFastLoop(aloop, curFnId: fnId, nregs: nregs, prefix: prefix, into: &out)
             } else if let arrLoop = arrayLoops[pc] {
                 knownConstTag.removeAll(keepingCapacity: true)
+                knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
                 if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
                 ArrayLoopOpt.emitFastLoop(arrLoop, consts: fn.consts, into: &out)
             } else if let objLoop = objLoops[pc] {
                 knownConstTag.removeAll(keepingCapacity: true)
+                knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
                 if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
                 ObjLoopOpt.emitFastLoop(objLoop, consts: fn.consts, into: &out)
             } else if let ptrLoop = ptrLoops[pc] {
                 knownConstTag.removeAll(keepingCapacity: true)
+                knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
                 if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
                 PtrLoopOpt.emitFastLoop(ptrLoop, consts: fn.consts, into: &out)
             }
+            if let saSite = sunkArgSites[pc] {
+                knownConstTag.removeAll(keepingCapacity: true)
+                knownPrimSV.removeAll(keepingCapacity: true)
+                knownStrings.removeAll(keepingCapacity: true)
+                if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
+                CallSpecOpt.emitCallSite(saSite, callees: sunkArgCallees, curFnId: fnId, prefix: prefix, into: &out)
+            }
             if let fused = fusedLiterals[pc] {
                 knownConstTag.removeAll(keepingCapacity: true)
+                knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
                 if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
                 emitFusedLiteral(fused, curFnId: fnId, into: &out)
             }
             if let scs = sunkCallSites[pc] {
                 knownConstTag.removeAll(keepingCapacity: true)
+                knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
                 if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
                 emitSunkCallSite(scs, curFnId: fnId, nregs: nregs, scalarRegs: scalarRegs, prefix: prefix, inlineLeaves: inlineLeaves, sunkLoops: sunkLoops, into: &out)
             }
             if let sw = intSwitchChains[pc] {
                 knownConstTag.removeAll(keepingCapacity: true)
+                knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
                 if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
                 emitIntSwitchChain(sw, into: &out)
@@ -1862,11 +2135,39 @@ public enum AOTEmitter {
             }
             if let ssw = stringSwitchChains[pc] {
                 knownConstTag.removeAll(keepingCapacity: true)
+                knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
                 if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
                 emitStringSwitchChain(ssw, into: &out)
                 pc = ssw.endPc
                 continue
+            }
+            if let ieSw = intIfElseChains[pc] {
+                knownConstTag.removeAll(keepingCapacity: true)
+                knownPrimSV.removeAll(keepingCapacity: true)
+                knownStrings.removeAll(keepingCapacity: true)
+                if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
+                emitIntIfElseChain(ieSw, into: &out)
+            }
+            if let seSw = strIfElseChains[pc] {
+                knownConstTag.removeAll(keepingCapacity: true)
+                knownPrimSV.removeAll(keepingCapacity: true)
+                knownStrings.removeAll(keepingCapacity: true)
+                if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
+                emitStrIfElseChain(seSw, into: &out)
+            }
+            if let svSpans = svSpansByStartPc[pc] {
+                for sp in svSpans {
+                    let entriesStr = sp.verifyEntries.map { entry -> String in
+                        let packed = (entry.icIdx << 16) | (entry.isWrite ? UInt32(0x8000) : UInt32(0)) | UInt32(entry.slot & 0x7fff)
+                        return "\(packed)u"
+                    }.joined(separator: ", ")
+                    let badFlags = sp.hasWrites
+                        ? "(CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_PROTO_HOLDER)"
+                        : "CH_FLAG_ARGUMENTS"
+                    out += "    { static const uint32_t _svS[] = { \(entriesStr) };\n"
+                    out += "      ch_aot_shape_view_check(vm, fm, cage, ics, vm->picEpoch, (_curFnId << 8) | \(sp.groupId)u, r\(sp.objReg), \(badFlags), _svS, \(sp.verifyEntries.count)u, &_svOff_\(sp.groupId), &_svFl_\(sp.groupId)); }\n"
+                }
             }
             if let fis = fusedIterSteps[pc] {
                 knownConstTag.removeAll(keepingCapacity: true)
@@ -2493,6 +2794,7 @@ public enum AOTEmitter {
                 }
                 let propKey = (UInt64(b) << 32) | UInt64(atomId)
                 let propSlot = hasPropCache ? propSlotByKey[propKey] : nil
+                let pathEntry = (hasPropCache && propSlot == nil) ? propPathAtPc[propPc] : nil
                 let dstClearMask: UInt32 = (hasPropCache && a < propMaskByObjReg.count) ? propMaskByObjReg[a] : 0
                 if let slot = propSlot, mayBeCached.contains(slot) {
                     let bit: UInt32 = 1 << UInt32(slot)
@@ -2527,6 +2829,81 @@ public enum AOTEmitter {
                     if dstClearMask != 0 {
                         for k in 0..<propSlotCount where (dstClearMask & (1 << UInt32(k))) != 0 { mayBeCached.remove(k) }
                     }
+                } else if let pe = pathEntry, let parentSlot = pe.parentSlot {
+                    let bit: UInt32 = 1 << UInt32(pe.slot)
+                    let pBit: UInt32 = 1 << UInt32(parentSlot)
+                    if mayBeCached.contains(pe.slot) {
+                        out += "    if (__builtin_expect((_propValidMask & \(bit)u) != 0u, 1)) {\n"
+                        out += "        r\(a) = _pcv_\(pe.slot);\n"
+                        if dstClearMask != 0 {
+                            out += "        _propValidMask &= ~\(dstClearMask)u;\n"
+                        }
+                        out += "    } else {\n"
+                        out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                        out += "        uint32_t _accFn = 0;\n"
+                        out += "        int _hit = \(siteGetPropFn)(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
+                        out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
+                        emitSpillMask(spillMask, "            ")
+                        out += "            uint64_t _slowOut = _out;\n"
+                        out += "            int32_t _st = ch_aot_get_prop_slow(vm, fp, _hit, r\(b), \(atomId)u, &ics[\(icIdx)], _accFn, &_slowOut);\n"
+                        emitReloadMask(reloadEndMask, "            ")
+                        emitCheckStatus("_st", indent: "            ")
+                        out += "            _out = _slowOut;\n"
+                        out += "        }\n"
+                        out += "        r\(a) = _out;\n"
+                        if dstClearMask != 0 {
+                            out += "        _propValidMask &= ~\(dstClearMask)u;\n"
+                        }
+                        out += "        if (__builtin_expect(_hit == 1 && (_propValidMask & \(pBit)u) != 0u, 1)) { _pcv_\(pe.slot) = _out; _propValidMask |= \(bit)u; }\n"
+                        out += "    }\n"
+                    } else {
+                        out += "    {\n"
+                        out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                        out += "        uint32_t _accFn = 0;\n"
+                        out += "        int _hit = \(siteGetPropFn)(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
+                        out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
+                        emitSpillMask(spillMask, "            ")
+                        out += "            uint64_t _slowOut = _out;\n"
+                        out += "            int32_t _st = ch_aot_get_prop_slow(vm, fp, _hit, r\(b), \(atomId)u, &ics[\(icIdx)], _accFn, &_slowOut);\n"
+                        emitReloadMask(reloadEndMask, "            ")
+                        emitCheckStatus("_st", indent: "            ")
+                        out += "            _out = _slowOut;\n"
+                        out += "        }\n"
+                        out += "        r\(a) = _out;\n"
+                        if dstClearMask != 0 {
+                            out += "        _propValidMask &= ~\(dstClearMask)u;\n"
+                        }
+                        out += "        if (__builtin_expect(_hit == 1 && (_propValidMask & \(pBit)u) != 0u, 1)) { _pcv_\(pe.slot) = _out; _propValidMask |= \(bit)u; }\n"
+                        out += "    }\n"
+                        mayBeCached.insert(pe.slot)
+                    }
+                    if dstClearMask != 0 {
+                        for k in 0..<propSlotCount where (dstClearMask & (1 << UInt32(k))) != 0 { mayBeCached.remove(k) }
+                    }
+                } else if let svAcc = svAccessAtPc[propPc] {
+                    out += "    {\n"
+                    out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                    out += "        if (__builtin_expect(_svOff_\(svAcc.groupId) != 0u, 1)) {\n"
+                    out += "            uint32_t _sv; memcpy(&_sv, cage + _svOff_\(svAcc.groupId) + sizeof(ChObjectCell) + \(svAcc.slot * 4)u, 4);\n"
+                    out += "            _out = ch_aot_unpack_sv(cage, _sv);\n"
+                    out += "        } else {\n"
+                    out += "            uint32_t _accFn = 0;\n"
+                    out += "            int _hit = \(siteGetPropFn)(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
+                    out += "            if (__builtin_expect(_hit != 1, 0)) {\n"
+                    emitSpillMask(spillMask, "                ")
+                    out += "                uint64_t _slowOut = _out;\n"
+                    out += "                int32_t _st = ch_aot_get_prop_slow(vm, fp, _hit, r\(b), \(atomId)u, &ics[\(icIdx)], _accFn, &_slowOut);\n"
+                    emitReloadMask(reloadEndMask, "                ")
+                    emitCheckStatus("_st", indent: "                ")
+                    out += "                _out = _slowOut;\n"
+                    out += "            }\n"
+                    out += "        }\n"
+                    out += "        r\(a) = _out;\n"
+                    if dstClearMask != 0 {
+                        out += "        _propValidMask &= ~\(dstClearMask)u;\n"
+                        for k in 0..<propSlotCount where (dstClearMask & (1 << UInt32(k))) != 0 { mayBeCached.remove(k) }
+                    }
+                    out += "    }\n"
                 } else {
                     out += "    {\n"
                     out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
@@ -2560,38 +2937,85 @@ public enum AOTEmitter {
                 }
 
             case UInt32(CH_OP_SET_PROP.rawValue):
+                let setPc = pc
                 pc += 1
                 let ext = fn.code[pc]
                 let atomId = ext & 0xffff
                 let icIdx = ext >> 16
                 let rawAtom: UInt32 = atomId | (c != 0 ? 0x8000_0000 : 0)
-                out += "    {\n"
-                out += "        uint32_t _accFn = 0;\n"
-                out += "        int _hit = \(setPropFn)(vm, vm->picEpoch, r\(a), r\(b), &ics[\(icIdx)], &_accFn);\n"
-                out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
-                emitSpillMask(spillMask, "            ")
-                out += "            int32_t _st = ch_aot_set_prop_slow(vm, fp, _hit, r\(a), \(rawAtom)u, r\(b), &ics[\(icIdx)], _accFn);\n"
-                emitReloadMask(reloadEndMask, "            ")
-                emitCheckStatus("_st", indent: "            ")
-                out += "        }\n"
-                if hasPropCache {
-                    let atomMask = propMaskByAtom[atomId] ?? 0
-                    let setSlot = propSlotByKey[(UInt64(a) << 32) | UInt64(atomId)]
-                    if atomMask != 0 || setSlot != nil {
-                        out += "        else {\n"
-                        if atomMask != 0 {
-                            out += "            _propValidMask &= ~\(atomMask)u;\n"
-                            for k in 0..<propSlotCount where (atomMask & (1 << UInt32(k))) != 0 { mayBeCached.remove(k) }
-                        }
-                        if let slot = setSlot {
-                            let bit: UInt32 = 1 << UInt32(slot)
-                            out += "            _pcv_\(slot) = r\(b); _propValidMask |= \(bit)u;\n"
-                            mayBeCached.insert(slot)
-                        }
-                        out += "        }\n"
-                    }
+                let primSvExpr: String? = switch knownPrimSV[b] {
+                case .constLit(let lit): lit
+                case .boolReg: "(r\(b) == CH_ETAG_TRUE ? CH_SV_TRUE : CH_SV_FALSE)"
+                case nil: nil
                 }
-                out += "    }\n"
+                if let svAcc = svAccessAtPc[setPc] {
+                    out += "    {\n"
+                    if let pSv = primSvExpr {
+                        out += "        if (__builtin_expect(_svOff_\(svAcc.groupId) != 0u, 1)) {\n"
+                        out += "            uint32_t _psv = \(pSv);\n"
+                        out += "            memcpy(cage + _svOff_\(svAcc.groupId) + sizeof(ChObjectCell) + \(svAcc.slot * 4)u, &_psv, 4);\n"
+                        if hasPropCache, let atomMask = propMaskByAtom[atomId], atomMask != 0 {
+                            out += "            _propValidMask &= ~\(atomMask)u;\n"
+                        }
+                        out += "        } else {\n"
+                    } else {
+                        out += "        if (__builtin_expect(_svOff_\(svAcc.groupId) != 0u && ch_aot_store_slot_owned(vm, cage, _svOff_\(svAcc.groupId), cage[_svOff_\(svAcc.groupId) + 1u], _svOff_\(svAcc.groupId) + (uint32_t)sizeof(ChObjectCell) + \(svAcc.slot * 4)u, r\(b)), 1)) {\n"
+                        if hasPropCache, let atomMask = propMaskByAtom[atomId], atomMask != 0 {
+                            out += "            _propValidMask &= ~\(atomMask)u;\n"
+                        }
+                        out += "        } else {\n"
+                    }
+                    out += "            uint32_t _accFn = 0;\n"
+                    if !useCompactOps, let pSv = primSvExpr {
+                        out += "            int _hit = ch_aot_set_prop_prim(vm, vm->picEpoch, r\(a), \(pSv), r\(b), &ics[\(icIdx)], &_accFn);\n"
+                    } else {
+                        out += "            int _hit = \(setPropFn)(vm, vm->picEpoch, r\(a), r\(b), &ics[\(icIdx)], &_accFn);\n"
+                    }
+                    out += "            if (__builtin_expect(_hit != 1, 0)) {\n"
+                    emitSpillMask(spillMask, "                ")
+                    out += "                int32_t _st = ch_aot_set_prop_slow(vm, fp, _hit, r\(a), \(rawAtom)u, r\(b), &ics[\(icIdx)], _accFn);\n"
+                    emitReloadMask(reloadEndMask, "                ")
+                    emitCheckStatus("_st", indent: "                ")
+                    out += "            }\n"
+                    if hasPropCache, let atomMask = propMaskByAtom[atomId], atomMask != 0 {
+                        out += "            else { _propValidMask &= ~\(atomMask)u; }\n"
+                        for k in 0..<propSlotCount where (atomMask & (1 << UInt32(k))) != 0 { mayBeCached.remove(k) }
+                    }
+                    out += "        }\n"
+                    out += "    }\n"
+                } else {
+                    out += "    {\n"
+                    out += "        uint32_t _accFn = 0;\n"
+                    if !useCompactOps, let pSv = primSvExpr {
+                        out += "        int _hit = ch_aot_set_prop_prim(vm, vm->picEpoch, r\(a), \(pSv), r\(b), &ics[\(icIdx)], &_accFn);\n"
+                    } else {
+                        out += "        int _hit = \(setPropFn)(vm, vm->picEpoch, r\(a), r\(b), &ics[\(icIdx)], &_accFn);\n"
+                    }
+                    out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
+                    emitSpillMask(spillMask, "            ")
+                    out += "            int32_t _st = ch_aot_set_prop_slow(vm, fp, _hit, r\(a), \(rawAtom)u, r\(b), &ics[\(icIdx)], _accFn);\n"
+                    emitReloadMask(reloadEndMask, "            ")
+                    emitCheckStatus("_st", indent: "            ")
+                    out += "        }\n"
+                    if hasPropCache {
+                        let atomMask = propMaskByAtom[atomId] ?? 0
+                        let setSlot = propSlotByKey[(UInt64(a) << 32) | UInt64(atomId)]
+                        if atomMask != 0 || setSlot != nil {
+                            out += "        else {\n"
+                            if atomMask != 0 {
+                                out += "            _propValidMask &= ~\(atomMask)u;\n"
+                                for k in 0..<propSlotCount where (atomMask & (1 << UInt32(k))) != 0 { mayBeCached.remove(k) }
+                            }
+                            if let slot = setSlot {
+                                let bit: UInt32 = 1 << UInt32(slot)
+                                out += "            _pcv_\(slot) = r\(b); _propValidMask |= \(bit)u;\n"
+                                mayBeCached.insert(slot)
+                            }
+                            out += "        }\n"
+                        }
+                    }
+                    out += "    }\n"
+                }
 
             case UInt32(CH_OP_GET_ELEM.rawValue):
                 let siteGetElemFn = (!useCompactOps && kn.contains(c)) ? "ch_aot_get_elem_idx" : getElemFn
@@ -2771,22 +3195,63 @@ public enum AOTEmitter {
                 out += "    }\n"
 
             case UInt32(CH_OP_GET_GLOBAL.rawValue):
+                let gPc = pc
                 pc += 1
                 let ext = fn.code[pc]
                 let atomId = ext & 0xffff
                 let icIdx = ext >> 16
-                out += "    {\n"
-                out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        if (__builtin_expect(!\(getGlobalFn)(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(icIdx)], &_out), 0)) {\n"
-                emitSpillMask(spillMask, "            ")
-                out += "            uint64_t _slowOut = CH_ETAG_UNDEFINED;\n"
-                out += "            int32_t _st = ch_slow_get_global(vm, \(atomId)u, &ics[\(icIdx)], &_slowOut);\n"
-                emitReloadMask(reloadEndMask, "            ")
-                emitCheckStatus("_st", indent: "            ")
-                out += "            _out = _slowOut;\n"
-                out += "        }\n"
-                out += "        r\(a) = _out;\n"
-                out += "    }\n"
+                let gSlot = hasPropCache ? propPathAtPc[gPc]?.slot : nil
+                if let slot = gSlot, mayBeCached.contains(slot) {
+                    let bit: UInt32 = 1 << UInt32(slot)
+                    out += "    if (__builtin_expect((_propValidMask & \(bit)u) != 0u, 1)) {\n"
+                    out += "        r\(a) = _pcv_\(slot);\n"
+                    out += "    } else {\n"
+                    out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                    out += "        int _ghit = \(getGlobalFn)(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(icIdx)], &_out);\n"
+                    out += "        if (__builtin_expect(!_ghit, 0)) {\n"
+                    emitSpillMask(spillMask, "            ")
+                    out += "            uint64_t _slowOut = CH_ETAG_UNDEFINED;\n"
+                    out += "            int32_t _st = ch_slow_get_global(vm, \(atomId)u, &ics[\(icIdx)], &_slowOut);\n"
+                    emitReloadMask(reloadEndMask, "            ")
+                    emitCheckStatus("_st", indent: "            ")
+                    out += "            _out = _slowOut;\n"
+                    out += "        } else {\n"
+                    out += "            _pcv_\(slot) = _out; _propValidMask |= \(bit)u;\n"
+                    out += "        }\n"
+                    out += "        r\(a) = _out;\n"
+                    out += "    }\n"
+                } else if let slot = gSlot {
+                    let bit: UInt32 = 1 << UInt32(slot)
+                    out += "    {\n"
+                    out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                    out += "        int _ghit = \(getGlobalFn)(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(icIdx)], &_out);\n"
+                    out += "        if (__builtin_expect(!_ghit, 0)) {\n"
+                    emitSpillMask(spillMask, "            ")
+                    out += "            uint64_t _slowOut = CH_ETAG_UNDEFINED;\n"
+                    out += "            int32_t _st = ch_slow_get_global(vm, \(atomId)u, &ics[\(icIdx)], &_slowOut);\n"
+                    emitReloadMask(reloadEndMask, "            ")
+                    emitCheckStatus("_st", indent: "            ")
+                    out += "            _out = _slowOut;\n"
+                    out += "        } else {\n"
+                    out += "            _pcv_\(slot) = _out; _propValidMask |= \(bit)u;\n"
+                    out += "        }\n"
+                    out += "        r\(a) = _out;\n"
+                    out += "    }\n"
+                    mayBeCached.insert(slot)
+                } else {
+                    out += "    {\n"
+                    out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                    out += "        if (__builtin_expect(!\(getGlobalFn)(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(icIdx)], &_out), 0)) {\n"
+                    emitSpillMask(spillMask, "            ")
+                    out += "            uint64_t _slowOut = CH_ETAG_UNDEFINED;\n"
+                    out += "            int32_t _st = ch_slow_get_global(vm, \(atomId)u, &ics[\(icIdx)], &_slowOut);\n"
+                    emitReloadMask(reloadEndMask, "            ")
+                    emitCheckStatus("_st", indent: "            ")
+                    out += "            _out = _slowOut;\n"
+                    out += "        }\n"
+                    out += "        r\(a) = _out;\n"
+                    out += "    }\n"
+                }
 
             case UInt32(CH_OP_SET_GLOBAL.rawValue):
                 pc += 1
@@ -2802,12 +3267,12 @@ public enum AOTEmitter {
 
             case UInt32(CH_OP_CALL.rawValue):
                 let dstIsDead = (liveness != nil && pcToInstIdx[pc] != nil) ? !liveness!.liveOut[pcToInstIdx[pc]!].contains(a) : false
-                let tcoInfo: SelfTcoInfo? = selfTailCallPcs[pc].map { SelfTcoInfo(numParams: paramCount, nregs: nregs, usesThis: fnUsesThis, isRegEntry: isRegEntry, isProperTailCall: $0, knownObjCandidates: knownObjCandidates) }
+                let tcoInfo: SelfTcoInfo? = selfTailCallPcs[pc].map { SelfTcoInfo(numParams: paramCount, nregs: nregs, usesThis: fnUsesThis, isRegEntry: isRegEntry, isProperTailCall: $0, knownObjCandidates: knownObjCandidates, shapeViewGroupCount: shapeViewGroupCount) }
                 lastCallWasPureFast = emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, hasExplicitThis: false, nregs: nregs, scalarRegs: scalarRegs, useCompactOps: useCompactOps, hasPropCache: hasPropCache, dstIsDead: dstIsDead, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, curFnId: fnId, callPc: pc, module: module, prefix: prefix, regEntryMask: regEntryMask, reg6EntryMask: reg6EntryMask, liveMaskSafe: liveMaskSafe, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[pc] ?? [], globalHint: callGlobalNameAtPc[pc], selfTco: tcoInfo, usedInlineLeafIds: &usedInlineLeafIds, into: &out)
 
             case UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue):
                 let dstIsDead = (liveness != nil && pcToInstIdx[pc] != nil) ? !liveness!.liveOut[pcToInstIdx[pc]!].contains(a) : false
-                let tcoInfo: SelfTcoInfo? = selfTailCallPcs[pc].map { SelfTcoInfo(numParams: paramCount, nregs: nregs, usesThis: fnUsesThis, isRegEntry: isRegEntry, isProperTailCall: $0, knownObjCandidates: knownObjCandidates) }
+                let tcoInfo: SelfTcoInfo? = selfTailCallPcs[pc].map { SelfTcoInfo(numParams: paramCount, nregs: nregs, usesThis: fnUsesThis, isRegEntry: isRegEntry, isProperTailCall: $0, knownObjCandidates: knownObjCandidates, shapeViewGroupCount: shapeViewGroupCount) }
                 lastCallWasPureFast = emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, hasExplicitThis: true, nregs: nregs, scalarRegs: scalarRegs, useCompactOps: useCompactOps, hasPropCache: hasPropCache, dstIsDead: dstIsDead, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, curFnId: fnId, callPc: pc, module: module, prefix: prefix, regEntryMask: regEntryMask, reg6EntryMask: reg6EntryMask, liveMaskSafe: liveMaskSafe, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[pc] ?? [], propNameHint: callPropNameAtPc[pc], selfTco: tcoInfo, usedInlineLeafIds: &usedInlineLeafIds, into: &out)
 
             case UInt32(CH_OP_CALL_METHOD.rawValue):
@@ -2817,7 +3282,7 @@ public enum AOTEmitter {
                 let ext = fn.code[pc]
                 let atomId = ext & 0xffff
                 let icIdx = ext >> 16
-                let tcoInfo: SelfTcoInfo? = selfTailCallPcs[callPc].map { SelfTcoInfo(numParams: paramCount, nregs: nregs, usesThis: fnUsesThis, isRegEntry: isRegEntry, isProperTailCall: $0, knownObjCandidates: knownObjCandidates) }
+                let tcoInfo: SelfTcoInfo? = selfTailCallPcs[callPc].map { SelfTcoInfo(numParams: paramCount, nregs: nregs, usesThis: fnUsesThis, isRegEntry: isRegEntry, isProperTailCall: $0, knownObjCandidates: knownObjCandidates, shapeViewGroupCount: shapeViewGroupCount) }
                 lastCallWasPureFast = emitCall(dst: a, calleeReg: b, argc: c, methodAtom: atomId, icIdx: icIdx, hasExplicitThis: false, nregs: nregs, scalarRegs: scalarRegs, useCompactOps: useCompactOps, hasPropCache: hasPropCache, isClosureReceiverHint: callMethodClosureHintAtPc.contains(callPc), dstIsDead: dstIsDead, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, curFnId: fnId, callPc: callPc, module: module, prefix: prefix, regEntryMask: regEntryMask, reg6EntryMask: reg6EntryMask, liveMaskSafe: liveMaskSafe, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[callPc] ?? [], selfTco: tcoInfo, usedInlineLeafIds: &usedInlineLeafIds, into: &out)
 
             case UInt32(CH_OP_CONSTRUCT.rawValue):
@@ -3003,8 +3468,10 @@ public enum AOTEmitter {
             }
             if let lv = liveness, let idx = instIdx {
                 let prevTagB = knownConstTag[b]
+                let prevPrimB = knownPrimSV[b]
                 for r in 0..<nregs where lv.defs[idx].contains(r) {
                     knownConstTag.removeValue(forKey: r)
+                    knownPrimSV.removeValue(forKey: r)
                 }
                 if hasPropCache {
                     switch op {
@@ -3014,6 +3481,8 @@ public enum AOTEmitter {
                          UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_LOAD_IMM.rawValue),
                          UInt32(CH_OP_LOAD_THIS.rawValue), UInt32(CH_OP_MOVE.rawValue),
                          UInt32(CH_OP_LOAD_STR.rawValue),
+                         UInt32(CH_OP_NEW_OBJECT.rawValue), UInt32(CH_OP_NEW_ARRAY.rawValue),
+                         UInt32(CH_OP_NEW_OBJ_BUF.rawValue), UInt32(CH_OP_NEW_ARR_BUF.rawValue),
                          UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue),
                          UInt32(CH_OP_MUL.rawValue), UInt32(CH_OP_DIV.rawValue),
                          UInt32(CH_OP_MOD.rawValue), UInt32(CH_OP_NEG.rawValue),
@@ -3040,7 +3509,9 @@ public enum AOTEmitter {
                             out += "    _propValidMask &= ~\(clearMask)u;\n"
                             for k in 0..<propSlotCount where (clearMask & (1 << UInt32(k))) != 0 { mayBeCached.remove(k) }
                         }
-                    case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue), UInt32(CH_OP_CALL_METHOD.rawValue):
+                    case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CALL_THIS.rawValue),
+                         UInt32(CH_OP_TAIL_CALL.rawValue), UInt32(CH_OP_CALL_METHOD.rawValue),
+                         UInt32(CH_OP_CONSTRUCT.rawValue):
                         var clearMask: UInt32 = 0
                         for r in 0..<nregs where lv.defs[idx].contains(r) {
                             clearMask |= propMaskByObjReg[r]
@@ -3065,14 +3536,24 @@ public enum AOTEmitter {
                     knownStrings.insert(a)
                 case UInt32(CH_OP_ADD.rawValue):
                     if prevStrAdd { knownStrings.insert(a) }
+                case UInt32(CH_OP_LOAD_INT.rawValue):
+                    let smi = (UInt32(bitPattern: Int32(sbx)) &<< 3) | UInt32(CH_STAG_SMI)
+                    knownPrimSV[a] = .constLit("\(smi)u")
                 case UInt32(CH_OP_LOAD_IMM.rawValue):
                     if b == 0 || b == 1 {
                         knownConstTag[a] = .nullish
+                        knownPrimSV[a] = .constLit(b == 1 ? "CH_SV_NULL" : "CH_SV_UNDEFINED")
                     } else if b == 2 || b == 3 {
                         knownConstTag[a] = .bool
+                        knownPrimSV[a] = .constLit(b == 3 ? "CH_SV_TRUE" : "CH_SV_FALSE")
+                    } else if b == 4 {
+                        knownPrimSV[a] = .constLit("CH_SV_EMPTY")
+                    } else {
+                        knownPrimSV[a] = .constLit("CH_SV_UNDEFINED")
                     }
                 case UInt32(CH_OP_MOVE.rawValue):
                     if let t = prevTagB { knownConstTag[a] = t }
+                    if let p = prevPrimB { knownPrimSV[a] = p }
                     if prevStrB { knownStrings.insert(a) }
                 case UInt32(CH_OP_LT.rawValue), UInt32(CH_OP_LE.rawValue),
                      UInt32(CH_OP_GT.rawValue), UInt32(CH_OP_GE.rawValue),
@@ -3080,11 +3561,13 @@ public enum AOTEmitter {
                      UInt32(CH_OP_STRICT_EQ.rawValue), UInt32(CH_OP_STRICT_NEQ.rawValue),
                      UInt32(CH_OP_NOT.rawValue), UInt32(CH_OP_INSTANCEOF.rawValue):
                     knownConstTag[a] = .bool
+                    knownPrimSV[a] = .boolReg
                 default:
                     break
                 }
             } else {
                 knownConstTag.removeAll(keepingCapacity: true)
+                knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
             }
             pc += 1
@@ -3605,6 +4088,7 @@ public enum AOTEmitter {
         let isRegEntry: Bool
         let isProperTailCall: Bool
         let knownObjCandidates: [Int]
+        let shapeViewGroupCount: Int
     }
 
     @discardableResult
@@ -3717,6 +4201,9 @@ public enum AOTEmitter {
             for kr in tco.knownObjCandidates {
                 out += "            _koOff_\(kr) = 0u;\n"
             }
+            for sg in 0..<tco.shapeViewGroupCount {
+                out += "            _svOff_\(sg) = 0u;\n"
+            }
             out += "            goto L_tco_entry;\n"
             out += "        }\n"
         }
@@ -3729,7 +4216,7 @@ public enum AOTEmitter {
                 matchingUnboxed.append(spec)
             }
         }
-        if unboxedSpecs.count <= 16 {
+        if let mod = module, mod.functions.count <= 32, unboxedSpecs.count <= 16 {
             for id in unboxedSpecs.keys.sorted() {
                 if let spec = unboxedSpecs[id], spec.numParams == argc,
                    !matchingUnboxed.contains(where: { $0.fnId == id }) {
@@ -3772,6 +4259,7 @@ public enum AOTEmitter {
         }
         let emitArrayPushFast = (argc == 1 && methodName == "push")
         let emitArrayPopFast = (argc == 0 && methodName == "pop")
+        let emitArrayJoinFast = (argc <= 1 && methodName == "join")
         let emitArrayIndexOfFast = (argc == 1 && methodName == "indexOf")
         let emitArrayIncludesFast = (argc == 1 && methodName == "includes")
         let emitRegExpTestFast = (argc == 1 && methodName == "test")
@@ -3796,16 +4284,23 @@ public enum AOTEmitter {
             case "ceil":  return ("CH_NATIVE_FAST_MATH_CEIL", "ceil")
             case "trunc": return ("CH_NATIVE_FAST_MATH_TRUNC", "trunc")
             case "round": return ("CH_NATIVE_FAST_MATH_ROUND", "ch_js_math_round")
+            case "sin":   return ("CH_NATIVE_FAST_MATH_SIN", "sin")
+            case "cos":   return ("CH_NATIVE_FAST_MATH_COS", "cos")
+            case "log":   return ("CH_NATIVE_FAST_MATH_LOG", "log")
+            case "exp":   return ("CH_NATIVE_FAST_MATH_EXP", "exp")
+            case "clz32": return ("CH_NATIVE_FAST_MATH_CLZ32", "ch_js_math_clz32")
             default:      return nil
             }
         }()
         let emitMath2Fast: (kind: String, cFn: String)? = {
             guard argc == 2, let name = methodName else { return nil }
             switch name {
-            case "min": return ("CH_NATIVE_FAST_MATH_MIN", "ch_js_math_min2")
-            case "max": return ("CH_NATIVE_FAST_MATH_MAX", "ch_js_math_max2")
-            case "pow": return ("CH_NATIVE_FAST_MATH_POW", "ch_js_math_pow")
-            default:    return nil
+            case "min":   return ("CH_NATIVE_FAST_MATH_MIN", "ch_js_math_min2")
+            case "max":   return ("CH_NATIVE_FAST_MATH_MAX", "ch_js_math_max2")
+            case "pow":   return ("CH_NATIVE_FAST_MATH_POW", "ch_js_math_pow")
+            case "atan2": return ("CH_NATIVE_FAST_MATH_ATAN2", "atan2")
+            case "imul":  return ("CH_NATIVE_FAST_MATH_IMUL", "ch_js_math_imul")
+            default:      return nil
             }
         }()
         let emitCollFast: String? = {
@@ -3819,7 +4314,7 @@ public enum AOTEmitter {
             }
         }()
         if !matchingUnboxed.isEmpty {
-            var argNumChecks = ["!vm->hasFuelLimit", "ch_is_closure(_callee)"]
+            var argNumChecks = ["!vm->hasFuelLimit", "vm->debugFlags == 0", "ch_is_closure(_callee)"]
             for i in 0..<argc where !knownNums.contains(argBase + i) {
                 argNumChecks.append("ch_is_number(r\(argBase + i))")
             }
@@ -3868,7 +4363,7 @@ public enum AOTEmitter {
                     argStr += i < argc ? ", r\(argBase + i)" : ", CH_ETAG_UNDEFINED"
                 }
                 argStr += ", &_inlRet"
-                let clearPc = (hasPropCache && (spec.allocates || spec.mutatesExisting)) ? "_propValidMask = 0u; " : ""
+                let clearPc = (hasPropCache && spec.mutatesExisting) ? "_propValidMask = 0u; " : ""
                 let kw = li == 0 ? "if" : "else if"
                 out += "                \(kw) (_localId == \(spec.fnId)u) {\n"
                 out += "                    if (__builtin_expect(\(prefix)_inl_\(spec.fnId)(\(argStr)), 1)) { \(clearPc)r\(dst) = _inlRet; goto L_call_done_\(callPc); }\n"
@@ -3994,6 +4489,19 @@ public enum AOTEmitter {
             out += "            goto L_call_done_\(callPc);\n"
             out += "        }\n"
         }
+        if emitArrayJoinFast {
+            out += "        if (__builtin_expect(!vm->hasFuelLimit && vm->gcStress == 0 && ch_is_native_fast_kind(cage, _callee, CH_NATIVE_FAST_ARRAY_JOIN), 1)) {\n"
+            out += "            uint64_t _joinRet = CH_ETAG_UNDEFINED;\n"
+            if argc == 1 {
+                out += "            uint64_t _joinArg = r\(argBase);\n"
+                out += "            if (__builtin_expect(ch_aot_array_join_fast(vm, _thisVal, &_joinArg, 1u, &_joinRet), 1)) {\n"
+            } else {
+                out += "            if (__builtin_expect(ch_aot_array_join_fast(vm, _thisVal, NULL, 0u, &_joinRet), 1)) {\n"
+            }
+            out += "                r\(dst) = _joinRet; goto L_call_done_\(callPc);\n"
+            out += "            }\n"
+            out += "        }\n"
+        }
         if emitArrayIndexOfFast {
             out += "        if (__builtin_expect(ch_is_native_fast_kind(cage, _callee, CH_NATIVE_FAST_ARRAY_INDEX_OF), 1)) {\n"
             out += "            uint64_t _ioRet = CH_ETAG_UNDEFINED;\n"
@@ -4050,7 +4558,7 @@ public enum AOTEmitter {
             out += "        }\n"
         }
 
-        let hasFastCallPath = !matchingUnboxed.isEmpty || !matchingLeaves.isEmpty || emitArrayPushFast || emitArrayPopFast || emitArrayIndexOfFast || emitArrayIncludesFast || emitRegExpTestFast || emitRegExpExecFast || emitStrReplaceFast || emitStrCharCodeAtFast || emitArrayIsArrayFast || emitRequireObjFast || emitToPropKeyFast || emitGetIterFast || emitIterCloseFast || emitObjRestFast || emitToNumericFast || emitToStrFast || emitRegExpLitFast || emitMath1Fast != nil || emitMath2Fast != nil || emitCollFast != nil
+        let hasFastCallPath = !matchingUnboxed.isEmpty || !matchingLeaves.isEmpty || emitArrayPushFast || emitArrayPopFast || emitArrayJoinFast || emitArrayIndexOfFast || emitArrayIncludesFast || emitRegExpTestFast || emitRegExpExecFast || emitStrReplaceFast || emitStrCharCodeAtFast || emitArrayIsArrayFast || emitRequireObjFast || emitToPropKeyFast || emitGetIterFast || emitIterCloseFast || emitObjRestFast || emitToNumericFast || emitToStrFast || emitRegExpLitFast || emitMath1Fast != nil || emitMath2Fast != nil || emitCollFast != nil
         let argExpr = argc > 0 ? "&fregs[\(argBase)]" : "NULL"
         let hasRegDirect = arityFilteredDirect.contains { $0 < regEntryMask.count && regEntryMask[$0] }
         let useRegCallFast = !(useCompactOps || (hasFastCallPath && arityFilteredDirect.isEmpty)) && argc <= 4 && hasRegDirect
@@ -4359,8 +4867,8 @@ public enum AOTEmitter {
         }
         out += "    }\n"
         return !matchingUnboxed.isEmpty
-            || matchingLeaves.contains(where: { !$0.allocates && !$0.mutatesExisting })
-            || emitArrayIndexOfFast || emitArrayIncludesFast
+            || matchingLeaves.contains(where: { !$0.mutatesExisting })
+            || emitArrayJoinFast || emitArrayIndexOfFast || emitArrayIncludesFast
             || emitStrCharCodeAtFast || emitArrayIsArrayFast || emitRequireObjFast || emitToNumericFast
             || emitMath1Fast != nil || emitMath2Fast != nil
     }
@@ -4980,6 +5488,252 @@ public enum AOTEmitter {
         out += "            }\n"
         out += "        }\n"
         out += "    }\n"
+    }
+
+    // MARK: - `if / else if` Integer & String Cascade Switch Lowering
+
+    struct IntIfElseChain {
+        let startPc: Int
+        let elsePc: Int
+        let discReg: Int
+        let allStrictEq: Bool
+        let cases: [(val: Int, bodyPc: Int)]
+    }
+
+    private static func detectIntIfElseChains(
+        insts: [DecodedInst],
+        pcToInstIdx: [Int: Int],
+        liveness: LivenessInfo,
+        blockedPcs: Set<Int>,
+        labelPcs: inout Set<Int>
+    ) -> [Int: IntIfElseChain] {
+        var result: [Int: IntIfElseChain] = [:]
+        var coveredStarts = Set<Int>()
+        for i in 0..<insts.count {
+            let startPc = insts[i].pc
+            if blockedPcs.contains(startPc) || coveredStarts.contains(startPc) { continue }
+
+            func parseBranch(_ idx: Int) -> (disc: Int, tmp: Int, cond: Int, val: Int, isStrict: Bool, bodyPc: Int, nextPc: Int)? {
+                guard idx + 2 < insts.count else { return nil }
+                let i0 = insts[idx], i1 = insts[idx + 1], i2 = insts[idx + 2]
+                guard i0.op == UInt32(CH_OP_LOAD_INT.rawValue),
+                      (i1.op == UInt32(CH_OP_STRICT_EQ.rawValue) || i1.op == UInt32(CH_OP_EQ.rawValue)),
+                      i2.op == UInt32(CH_OP_JMP_FALSE.rawValue),
+                      i2.a == i1.a,
+                      i2.sbx > 0,
+                      !labelPcs.contains(i1.pc),
+                      !labelPcs.contains(i2.pc) else {
+                    return nil
+                }
+                let tmp = i0.a
+                let disc: Int
+                if i1.b == tmp && i1.c != tmp {
+                    disc = i1.c
+                } else if i1.c == tmp && i1.b != tmp {
+                    disc = i1.b
+                } else {
+                    return nil
+                }
+                guard i1.a != disc && i1.a != tmp else { return nil }
+                let bodyPc = i2.pc + i2.len
+                let nextPc = i2.pc + 1 + i2.sbx
+                guard nextPc > bodyPc else { return nil }
+                return (disc, tmp, i1.a, i0.sbx, i1.op == UInt32(CH_OP_STRICT_EQ.rawValue), bodyPc, nextPc)
+            }
+
+            guard let first = parseBranch(i) else { continue }
+            var cases: [(val: Int, bodyPc: Int)] = [(first.val, first.bodyPc)]
+            var usedTmpCond: [(tmp: Int, cond: Int)] = [(first.tmp, first.cond)]
+            var seenVals = Set<Int>([first.val])
+            var visitedTests = Set<Int>([startPc])
+            var allStrict = first.isStrict
+            var curNextPc = first.nextPc
+            while let nextIdx = pcToInstIdx[curNextPc],
+                  !blockedPcs.contains(curNextPc),
+                  !visitedTests.contains(curNextPc),
+                  let br = parseBranch(nextIdx),
+                  br.disc == first.disc,
+                  !seenVals.contains(br.val) {
+                visitedTests.insert(curNextPc)
+                seenVals.insert(br.val)
+                if !br.isStrict { allStrict = false }
+                cases.append((br.val, br.bodyPc))
+                usedTmpCond.append((br.tmp, br.cond))
+                curNextPc = br.nextPc
+            }
+            guard cases.count >= 3, let elseIdx = pcToInstIdx[curNextPc] else { continue }
+
+            // Verify tmp/cond registers are dead at every case body entry and at elsePc.
+            var deadOk = true
+            for k in 0..<cases.count {
+                guard let bIdx = pcToInstIdx[cases[k].bodyPc] else { deadOk = false; break }
+                let (t, c) = usedTmpCond[k]
+                if liveness.liveIn[bIdx].contains(t) || liveness.liveIn[bIdx].contains(c) {
+                    deadOk = false
+                    break
+                }
+            }
+            if deadOk {
+                for (t, c) in usedTmpCond {
+                    if liveness.liveIn[elseIdx].contains(t) || liveness.liveIn[elseIdx].contains(c) {
+                        deadOk = false
+                        break
+                    }
+                }
+            }
+            guard deadOk else { continue }
+
+            for c in cases { labelPcs.insert(c.bodyPc) }
+            labelPcs.insert(curNextPc)
+            coveredStarts.formUnion(visitedTests)
+            result[startPc] = IntIfElseChain(
+                startPc: startPc,
+                elsePc: curNextPc,
+                discReg: first.disc,
+                allStrictEq: allStrict,
+                cases: cases
+            )
+        }
+        return result
+    }
+
+    private static func emitIntIfElseChain(_ sw: IntIfElseChain, into out: inout String) {
+        out += "    /* Integer if/else-if switch (\(sw.cases.count) cases) @pc \(sw.startPc) -> else \(sw.elsePc) */\n"
+        out += "    if (__builtin_expect(ch_is_number(r\(sw.discReg)), 1)) {\n"
+        out += "        double _swd = ch_u64_to_f64(r\(sw.discReg));\n"
+        out += "        int64_t _swi = (_swd >= -2147483648.0 && _swd <= 2147483647.0) ? (int64_t)_swd : INT64_MIN;\n"
+        out += "        if (__builtin_expect((double)_swi == _swd, 1)) {\n"
+        out += "            switch (_swi) {\n"
+        for c in sw.cases {
+            out += "                case \(c.val): goto L_pc_\(c.bodyPc);\n"
+        }
+        out += "                default: goto L_pc_\(sw.elsePc);\n"
+        out += "            }\n"
+        out += "        }\n"
+        out += "        goto L_pc_\(sw.elsePc);\n"
+        out += "    }\n"
+        if sw.allStrictEq {
+            out += "    goto L_pc_\(sw.elsePc);\n"
+        }
+    }
+
+    struct StrIfElseChain {
+        let startPc: Int
+        let elsePc: Int
+        let discReg: Int
+        let cases: [StringSwitchCase]
+    }
+
+    private static func detectStrIfElseChains(
+        insts: [DecodedInst],
+        strings: [String],
+        pcToInstIdx: [Int: Int],
+        liveness: LivenessInfo,
+        blockedPcs: Set<Int>,
+        labelPcs: inout Set<Int>
+    ) -> [Int: StrIfElseChain] {
+        var result: [Int: StrIfElseChain] = [:]
+        var coveredStarts = Set<Int>()
+        for i in 0..<insts.count {
+            let startPc = insts[i].pc
+            if blockedPcs.contains(startPc) || coveredStarts.contains(startPc) { continue }
+
+            func parseBranch(_ idx: Int) -> (disc: Int, tmp: Int, cond: Int, bytes: [UInt8], bodyPc: Int, nextPc: Int)? {
+                guard idx + 2 < insts.count else { return nil }
+                let i0 = insts[idx], i1 = insts[idx + 1], i2 = insts[idx + 2]
+                guard i0.op == UInt32(CH_OP_LOAD_STR.rawValue),
+                      i1.op == UInt32(CH_OP_STRICT_EQ.rawValue),
+                      i2.op == UInt32(CH_OP_JMP_FALSE.rawValue),
+                      i0.bx < strings.count,
+                      i2.a == i1.a,
+                      i2.sbx > 0,
+                      !labelPcs.contains(i1.pc),
+                      !labelPcs.contains(i2.pc) else {
+                    return nil
+                }
+                let tmp = i0.a
+                let disc: Int
+                if i1.b == tmp && i1.c != tmp {
+                    disc = i1.c
+                } else if i1.c == tmp && i1.b != tmp {
+                    disc = i1.b
+                } else {
+                    return nil
+                }
+                guard i1.a != disc && i1.a != tmp else { return nil }
+                let bytes = Array(strings[i0.bx].utf8)
+                guard !containsLoneSurrogateSentinel(bytes) else { return nil }
+                let bodyPc = i2.pc + i2.len
+                let nextPc = i2.pc + 1 + i2.sbx
+                guard nextPc > bodyPc else { return nil }
+                return (disc, tmp, i1.a, bytes, bodyPc, nextPc)
+            }
+
+            guard let first = parseBranch(i) else { continue }
+            var cases: [StringSwitchCase] = [
+                StringSwitchCase(bytes: first.bytes, hash: fnv1a32Bytes(first.bytes), targetPc: first.bodyPc)
+            ]
+            var usedTmpCond: [(tmp: Int, cond: Int)] = [(first.tmp, first.cond)]
+            var seenBytes = Set<[UInt8]>([first.bytes])
+            var visitedTests = Set<Int>([startPc])
+            var curNextPc = first.nextPc
+            while let nextIdx = pcToInstIdx[curNextPc],
+                  !blockedPcs.contains(curNextPc),
+                  !visitedTests.contains(curNextPc),
+                  let br = parseBranch(nextIdx),
+                  br.disc == first.disc,
+                  !seenBytes.contains(br.bytes) {
+                visitedTests.insert(curNextPc)
+                seenBytes.insert(br.bytes)
+                cases.append(StringSwitchCase(bytes: br.bytes, hash: fnv1a32Bytes(br.bytes), targetPc: br.bodyPc))
+                usedTmpCond.append((br.tmp, br.cond))
+                curNextPc = br.nextPc
+            }
+            guard cases.count >= 4, let elseIdx = pcToInstIdx[curNextPc] else { continue }
+
+            var deadOk = true
+            for k in 0..<cases.count {
+                guard let bIdx = pcToInstIdx[cases[k].targetPc] else { deadOk = false; break }
+                let (t, c) = usedTmpCond[k]
+                if liveness.liveIn[bIdx].contains(t) || liveness.liveIn[bIdx].contains(c) {
+                    deadOk = false
+                    break
+                }
+            }
+            if deadOk {
+                for (t, c) in usedTmpCond {
+                    if liveness.liveIn[elseIdx].contains(t) || liveness.liveIn[elseIdx].contains(c) {
+                        deadOk = false
+                        break
+                    }
+                }
+            }
+            guard deadOk else { continue }
+
+            for c in cases { labelPcs.insert(c.targetPc) }
+            labelPcs.insert(curNextPc)
+            coveredStarts.formUnion(visitedTests)
+            result[startPc] = StrIfElseChain(
+                startPc: startPc,
+                elsePc: curNextPc,
+                discReg: first.disc,
+                cases: cases
+            )
+        }
+        return result
+    }
+
+    private static func emitStrIfElseChain(_ sw: StrIfElseChain, into out: inout String) {
+        let tmp = StringSwitchChain(
+            startPc: sw.startPc,
+            endPc: sw.elsePc,
+            discReg: sw.discReg,
+            tmpReg: 0,
+            condReg: 0,
+            cases: sw.cases
+        )
+        emitStringSwitchChain(tmp, into: &out)
+        out += "    goto L_pc_\(sw.elsePc);\n"
     }
 
     // MARK: - Fused Array Iterator Step Detection (for..of / destructuring)

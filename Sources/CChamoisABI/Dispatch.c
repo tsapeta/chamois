@@ -4290,6 +4290,16 @@ static __attribute__((noinline)) int ch_interp_array_join_ascii(
     return 1;
 }
 
+CH_PRESERVE_MOST int chamois_array_join_ascii(
+    ChVmState *vm,
+    uint64_t thisVal,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out
+) {
+    return ch_interp_array_join_ascii(vm, thisVal, args, argc, out);
+}
+
 /* Atomic multi-argument Array.prototype.push(a0, a1, ...) on a pristine dense Array.
  * Verifies exact nursery space before any mutation so bailout leaves the heap untouched. */
 static __attribute__((noinline)) int ch_interp_array_push_multi(
@@ -18350,6 +18360,104 @@ static int32_t chamois_aot_new_arguments_c(ChVmState *vm, ChCallFrame *fp, uint3
         }
     }
     return vm->ops.newArguments(vm, fp, restStart, outVal);
+}
+
+/* Inline execution of trivial ESM/CJS module-export getters (`() => upval`, `() => cell`,
+ * `() => global`) directly from AOT property reads with zero Swift bounce and zero ChCallFrame. */
+CH_PRESERVE_MOST int chamois_try_inline_getter(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint64_t getterVal,
+    uint64_t *outVal
+) {
+    if (__builtin_expect(vm->hasFuelLimit != 0u || (vm->debugFlags & 3u) != 0u || !ch_is_closure(getterVal), 0)) {
+        return 0;
+    }
+    const uint32_t clOff = ch_as_ptr(getterVal);
+    if (__builtin_expect(clOff == 0u, 0)) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + clOff, sizeof(hdr));
+    if (__builtin_expect((hdr.flags & CH_FLAG_CLASS_CTOR) != 0u ||
+                         (hdr.extra & CH_UNMAT_FN_BIT) != 0u ||
+                         hdr.extra >= vm->numFuncs, 0)) {
+        return 0;
+    }
+    const ChFuncMeta *gfm = &vm->funcs[hdr.extra];
+    if (__builtin_expect(gfm->pad1 != (uint16_t)vm->padFast ||
+                         gfm->code == NULL ||
+                         (gfm->pad0 & CH_FUNC_FLAG_COLD) != 0u ||
+                         gfm->codeLen < 2u || gfm->codeLen > 6u, 0)) {
+        return 0;
+    }
+    const uint32_t *code = gfm->code;
+    const uint32_t w0 = code[0];
+    const uint32_t op0 = w0 & 0xffu;
+    if (op0 == CH_OP_GET_UPVAL) {
+        const uint32_t uvIdx = (w0 >> 16) & 0xffu;
+        if (uvIdx >= hdr.aux) return 0;
+        const uint32_t dst0 = (w0 >> 8) & 0xffu;
+        const uint32_t w1 = code[1];
+        const uint32_t op1 = w1 & 0xffu;
+        if (op1 == CH_OP_RET && ((w1 >> 8) & 0xffu) == dst0) {
+            uint32_t sv;
+            memcpy(&sv, cage + clOff + sizeof(ChClosureCell) + (size_t)uvIdx * 4u, 4);
+            *outVal = ch_aot_unpack_sv(cage, sv);
+            return 1;
+        }
+        if (gfm->codeLen >= 3u && op1 == CH_OP_LOAD_CELL && ((w1 >> 16) & 0xffu) == dst0) {
+            const uint32_t w2 = code[2];
+            if ((w2 & 0xffu) == CH_OP_RET && ((w2 >> 8) & 0xffu) == ((w1 >> 8) & 0xffu)) {
+                uint32_t uvSv;
+                memcpy(&uvSv, cage + clOff + sizeof(ChClosureCell) + (size_t)uvIdx * 4u, 4);
+                if (__builtin_expect((uvSv & CH_STAG_MASK) == CH_STAG_CELL, 1)) {
+                    const uint32_t cellOff = uvSv & ~7u;
+                    if (cellOff != 0u) {
+                        uint32_t slotSv;
+                        memcpy(&slotSv, cage + cellOff + offsetof(ChUpvalCell, slot), 4);
+                        if (__builtin_expect(slotSv != CH_SV_EMPTY, 1)) {
+                            *outVal = ch_aot_unpack_sv(cage, slotSv);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+    if (op0 == CH_XOP_UPVAL_LOAD_CELL && gfm->codeLen >= 3u) {
+        const uint32_t uvIdx = (w0 >> 16) & 0xffu;
+        if (uvIdx >= hdr.aux) return 0;
+        const uint32_t w1 = code[1];
+        const uint32_t w2 = code[2];
+        if ((w2 & 0xffu) == CH_OP_RET && ((w2 >> 8) & 0xffu) == ((w1 >> 8) & 0xffu)) {
+            uint32_t uvSv;
+            memcpy(&uvSv, cage + clOff + sizeof(ChClosureCell) + (size_t)uvIdx * 4u, 4);
+            if (__builtin_expect((uvSv & CH_STAG_MASK) == CH_STAG_CELL, 1)) {
+                const uint32_t cellOff = uvSv & ~7u;
+                if (cellOff != 0u) {
+                    uint32_t slotSv;
+                    memcpy(&slotSv, cage + cellOff + offsetof(ChUpvalCell, slot), 4);
+                    if (__builtin_expect(slotSv != CH_SV_EMPTY, 1)) {
+                        *outVal = ch_aot_unpack_sv(cage, slotSv);
+                        return 1;
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+    if (op0 == CH_OP_GET_GLOBAL && gfm->codeLen >= 3u && gfm->ics != NULL) {
+        const uint32_t dst0 = (w0 >> 8) & 0xffu;
+        const uint32_t w2 = code[2];
+        if ((w2 & 0xffu) == CH_OP_RET && ((w2 >> 8) & 0xffu) == dst0) {
+            const uint32_t gic = code[1] >> 16;
+            if (gic < gfm->numIcs) {
+                return ch_pic_get_global_fast(cage, epoch, vm->globalObj, vm->globalLexEnv, &gfm->ics[gic], outVal);
+            }
+        }
+    }
+    return 0;
 }
 
 void chamois_init_aot_helpers(ChVmState *vm) {

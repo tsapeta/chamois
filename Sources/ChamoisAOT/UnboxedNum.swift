@@ -11,10 +11,11 @@ enum UnboxedNumCallTarget: Equatable {
 /// Supported pure IEEE-754 `Math.*` builtins for unboxed C `double` emission.
 enum UnboxedMathOp: Equatable {
     case sqrt, abs, floor, ceil, trunc, round, min2, max2
+    case pow2, sin, cos, log, exp, atan2, imul2, clz32
 
     var arity: Int {
         switch self {
-        case .min2, .max2: return 2
+        case .min2, .max2, .pow2, .atan2, .imul2: return 2
         default: return 1
         }
     }
@@ -29,6 +30,14 @@ enum UnboxedMathOp: Equatable {
         case .round: return "CH_NATIVE_FAST_MATH_ROUND"
         case .min2: return "CH_NATIVE_FAST_MATH_MIN"
         case .max2: return "CH_NATIVE_FAST_MATH_MAX"
+        case .pow2: return "CH_NATIVE_FAST_MATH_POW"
+        case .sin: return "CH_NATIVE_FAST_MATH_SIN"
+        case .cos: return "CH_NATIVE_FAST_MATH_COS"
+        case .log: return "CH_NATIVE_FAST_MATH_LOG"
+        case .exp: return "CH_NATIVE_FAST_MATH_EXP"
+        case .atan2: return "CH_NATIVE_FAST_MATH_ATAN2"
+        case .imul2: return "CH_NATIVE_FAST_MATH_IMUL"
+        case .clz32: return "CH_NATIVE_FAST_MATH_CLZ32"
         }
     }
 
@@ -42,6 +51,14 @@ enum UnboxedMathOp: Equatable {
         case ("round", 1): return .round
         case ("min", 2): return .min2
         case ("max", 2): return .max2
+        case ("pow", 2): return .pow2
+        case ("sin", 1): return .sin
+        case ("cos", 1): return .cos
+        case ("log", 1): return .log
+        case ("exp", 1): return .exp
+        case ("atan2", 2): return .atan2
+        case ("imul", 2): return .imul2
+        case ("clz32", 1): return .clz32
         default: return nil
         }
     }
@@ -56,6 +73,14 @@ enum UnboxedMathOp: Equatable {
         case .round: return "ch_js_math_round(\(args[0]))"
         case .min2: return "ch_js_math_min2(\(args[0]), \(args[1]))"
         case .max2: return "ch_js_math_max2(\(args[0]), \(args[1]))"
+        case .pow2: return "ch_js_math_pow(\(args[0]), \(args[1]))"
+        case .sin: return "sin(\(args[0]))"
+        case .cos: return "cos(\(args[0]))"
+        case .log: return "log(\(args[0]))"
+        case .exp: return "exp(\(args[0]))"
+        case .atan2: return "atan2(\(args[0]), \(args[1]))"
+        case .imul2: return "ch_js_math_imul(\(args[0]), \(args[1]))"
+        case .clz32: return "ch_js_math_clz32(\(args[0]))"
         }
     }
 }
@@ -128,7 +153,8 @@ enum UnboxedNumOpt {
                   fn.numUpvalues == 0 && !fn.hasNonSimpleParams else { continue }
             let np = Int(fn.numParams)
             guard np <= 8 && fn.numRegs <= 32 else { continue }
-            // Require explicit TypeScript `: number` hints so untyped JS bundles incur zero overhead.
+            let insts = decodeInstructions(fn.code)
+            guard !insts.isEmpty && insts.count <= 240 else { continue }
             let hasNumericHints: Bool
             if np > 0 {
                 hasNumericHints = fn.paramTypeHints.count >= np &&
@@ -136,9 +162,34 @@ enum UnboxedNumOpt {
             } else {
                 hasNumericHints = fn.returnTypeHint == .number
             }
-            guard hasNumericHints else { continue }
-            let insts = decodeInstructions(fn.code)
-            guard !insts.isEmpty && insts.count <= 160 else { continue }
+            if !hasNumericHints {
+                // Also specialize untyped JS numeric compute functions (loops, recursion, or
+                // multi-op arithmetic/bitwise/Math kernels) behind runtime number-tag guards.
+                guard np >= 1 else { continue }
+                var arithOps = 0
+                var hasLoopOrCall = false
+                for ins in insts {
+                    switch ins.op {
+                    case UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue),
+                         UInt32(CH_OP_MUL.rawValue), UInt32(CH_OP_DIV.rawValue),
+                         UInt32(CH_OP_MOD.rawValue), UInt32(CH_OP_BIT_AND.rawValue),
+                         UInt32(CH_OP_BIT_OR.rawValue), UInt32(CH_OP_BIT_XOR.rawValue),
+                         UInt32(CH_OP_SHL.rawValue), UInt32(CH_OP_SHR.rawValue),
+                         UInt32(CH_OP_USHR.rawValue), UInt32(CH_OP_NEG.rawValue),
+                         UInt32(CH_OP_BIT_NOT.rawValue), UInt32(CH_OP_INC_REG.rawValue),
+                         UInt32(CH_OP_DEC_REG.rawValue):
+                        arithOps += 1
+                    case UInt32(CH_OP_JMP.rawValue), UInt32(CH_OP_JMP_FALSE.rawValue),
+                         UInt32(CH_OP_JMP_TRUE.rawValue):
+                        if ins.sbx < 0 { hasLoopOrCall = true }
+                    case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CALL_METHOD.rawValue):
+                        hasLoopOrCall = true
+                    default:
+                        break
+                    }
+                }
+                guard arithOps >= 2 || hasLoopOrCall else { continue }
+            }
             candidateIds.insert(id)
             decodedById[id] = insts
         }
@@ -671,11 +722,11 @@ enum UnboxedNumOpt {
 
     /// Emit direct unboxed entry guard at the top of `prefix_fn_<fnId>`.
     static func emitEntryGuard(_ spec: UnboxedNumSpec, prefix: String, into out: inout String) {
-        var condParts = ["!vm->hasFuelLimit"]
+        var condParts = ["!vm->hasFuelLimit", "vm->debugFlags == 0"]
         for i in 0..<spec.numParams {
             condParts.append("ch_is_number(r\(i))")
         }
-        out += "    /* TypeScript unboxed numeric entry guard (100% sound via runtime tag & PIC checks) */\n"
+        out += "    /* Unboxed numeric entry guard (100% sound via runtime tag, debug & PIC checks) */\n"
         out += "    if (__builtin_expect(\(condParts.joined(separator: " && ")), 1)) {\n"
         let hasGuards = !spec.transitiveGlobalChecks.isEmpty || !spec.transitiveMathChecks.isEmpty
         if hasGuards {

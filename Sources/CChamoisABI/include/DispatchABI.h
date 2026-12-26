@@ -663,6 +663,13 @@ typedef struct {
 #define CH_NATIVE_FAST_WEAKSET_HAS           166u
 #define CH_NATIVE_FAST_WEAKSET_ADD           167u
 #define CH_NATIVE_FAST_WEAKSET_DELETE        168u
+#define CH_NATIVE_FAST_MATH_SIN              169u
+#define CH_NATIVE_FAST_MATH_COS              170u
+#define CH_NATIVE_FAST_MATH_LOG              171u
+#define CH_NATIVE_FAST_MATH_EXP              172u
+#define CH_NATIVE_FAST_MATH_ATAN2            173u
+#define CH_NATIVE_FAST_MATH_IMUL             174u
+#define CH_NATIVE_FAST_MATH_CLZ32            175u
 
 #define CH_FREEZE_CACHE_SIZE                 256u
 #define CH_FREEZE_CACHE_MASK                 255u
@@ -1232,7 +1239,7 @@ typedef struct {
 /* Returned only by chamois_jsi_call_fast: the call was not started; take the Swift call path. */
 #define CH_DISPATCH_FALLBACK    (-1)
 
-#define CH_AOT_ABI_VERSION      5u
+#define CH_AOT_ABI_VERSION      6u
 #define CH_AOT_MAX_DEPTH        256u
 #define CH_MAX_TRY_DEPTH        32u
 
@@ -1428,6 +1435,21 @@ typedef struct {
 
 #define CH_CTOR_PLAN_CACHE_SIZE 64u
 #define CH_CTOR_PLAN_MAX_PROPS  6u
+
+#define CH_SHAPE_VIEW_CACHE_SIZE 512u
+#define CH_SHAPE_VIEW_CACHE_MASK 511u
+#define CH_SHAPE_VIEW_INDEX(key) ((((key) * 2654435761u) >> 23) & CH_SHAPE_VIEW_CACHE_MASK)
+#define CH_SHAPE_VIEW_WRITE_BIT  0x8000u
+#define CH_SHAPE_VIEW_SLOT_MASK  0x7fffu
+/* Direct-mapped runtime verification cache for AOT/JIT planned multi-field shape views.
+ * Stores up to two verified shared shapeIds (never CH_SHAPE_IS_DICT) per (globalFnId, groupIdx)
+ * for the current vm->picEpoch; lazily allocated on first miss and zeroed on checkpoint restore. */
+typedef struct {
+    uint32_t siteKey;   /* ((globalFnId & 0xFFFFFFu) << 8) | (groupIdx & 0xFFu) */
+    uint32_t epoch;     /* vm->picEpoch when verified */
+    uint32_t shapeId;   /* primary verified shapeId */
+    uint32_t shapeId2;  /* secondary verified shapeId (sibling subclass sharing prefix slots) */
+} ChShapeViewEntry;
 /* Direct-mapped constructor leaf allocation plan: caches resolved final shape, inline slot indices,
  * and property sources for CH_LEAF_CTOR_SET_PROPS (and single-prop setter ctors) across calls.
  * Validated by (fnId, protoOff, epoch == vm->picEpoch, cap). Nursery protoOff sets
@@ -2068,6 +2090,11 @@ struct ChVmState {
     ChCtorInitCacheEntry ctorInitCache[CH_CTOR_INIT_CACHE_SIZE];
     /* Direct-mapped cache for resolved zero-frame constructor leaf plans (zeroed on init and checkpoint restore). */
     ChCtorPlanEntry ctorPlanCache[CH_CTOR_PLAN_CACHE_SIZE];
+    /* Lazily allocated 512-entry planned multi-field shape-view verification cache (NULL until first hit). */
+    ChShapeViewEntry *shapeViewCache;
+    /* Bounded nursery-method settling latch (0 until startup nursery prototypes/methods have been settled). */
+    uint32_t nurserySettled;
+    uint32_t shapeViewPad;
 };
 
 static inline ChTryHandler *ch_frame_try_stack(const ChVmState *vm, const ChCallFrame *fp) {
@@ -2469,11 +2496,19 @@ struct ChAotHelpers {
         uint32_t protoOff, uint32_t wFnId, const ChFuncMeta *wfm,
         uint32_t initIc, uint32_t applyIc,
         uint32_t *outInitClOff, uint32_t *outInitFnId);
+    int (CH_PRESERVE_MOST *verifyShapeView)(
+        ChVmState *vm, const ChFuncMeta *fm, const ChPic4 *ics, uint32_t epoch,
+        uint32_t siteKey, uint32_t shapeId, uint32_t inlineCap,
+        const uint32_t *icSlotsPacked, uint32_t count);
+    int (CH_PRESERVE_MOST *arrayJoin)(
+        ChVmState *vm, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outVal);
 };
 #endif
 
 #if !defined(CH_AOT_MODULE)
 uint32_t chamois_ecma_number_to_ascii(double d, uint8_t *out);
+CH_PRESERVE_MOST int chamois_array_join_ascii(ChVmState *vm, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out);
+CH_PRESERVE_MOST int chamois_try_inline_getter(const ChVmState *vm, const uint8_t *cage, uint32_t epoch, uint64_t getterVal, uint64_t *outVal);
 #endif
 
 /* -------------------------------------------------------------------------
@@ -2977,6 +3012,22 @@ static inline double ch_js_math_pow(double base, double exp) {
     if (isnan(base)) return NAN;
     if (fabs(base) == 1.0 && isinf(exp)) return NAN;
     return pow(base, exp);
+}
+
+static inline double ch_js_math_imul(double a, double b) {
+    return (double)(int32_t)((uint32_t)ch_f64_to_i32(a) * (uint32_t)ch_f64_to_i32(b));
+}
+
+static inline double ch_js_math_clz32(double x) {
+    uint32_t u = ch_f64_to_u32(x);
+    if (u == 0u) return 32.0;
+#if defined(_MSC_VER)
+    unsigned long idx;
+    _BitScanReverse(&idx, u);
+    return (double)(31u - (uint32_t)idx);
+#else
+    return (double)__builtin_clz(u);
+#endif
 }
 
 /* Fast inline SmallValue -> double helper (29-bit SMI in 2 cycles, boxed double fallback). */
@@ -7215,6 +7266,9 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_prop_cold(
     }
     if (ch_is_object(objVal) && ch_as_ptr(objVal) != 0u) {
         int hit = ch_pic_get_prop_poly(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
+        if (__builtin_expect(hit == 3, 0) && chamois_try_inline_getter(vm, cage, epoch, *outVal, outVal)) {
+            return 1;
+        }
         if (hit != 0) return hit;
     }
     return ch_get_prim_method_fast(vm, cage, epoch, objVal, ic, outVal);
@@ -7881,6 +7935,97 @@ CH_AOT_INLINE int ch_aot_set_prop(
         }
     } else if (ch_is_closure(objVal)) {
         goto cold_set;
+    }
+    return 0;
+}
+
+/* Zero-barrier SET_PROP fast path for statically known non-heap SmallValues (bool, null,
+ * undefined, exact constant SMI). Skips old-slot double check, packing, and write barrier. */
+CH_AOT_INLINE int ch_aot_set_prop_prim(
+    ChVmState *vm,
+    uint32_t epoch,
+    uint64_t objVal,
+    uint32_t sv,
+    uint64_t rawVal,
+    const ChPic4 *ic,
+    uint32_t *outAccFnId
+) {
+    if (__builtin_expect(ch_is_object(objVal), 1)) {
+        uint32_t off = ch_as_ptr(objVal);
+        if (__builtin_expect(off != 0u, 1)) {
+            uint8_t *cage = vm->cageBase;
+            ChCellHeader hdr;
+            memcpy(&hdr, cage + off, sizeof(hdr));
+            if (__builtin_expect(hdr.kind == CH_CELL_OBJECT && !(hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_PROTO_HOLDER)), 1)) {
+                uint32_t sh = hdr.extra;
+                const ChPicEntry *e = &ic->entries[0];
+                uint32_t ke, slot, aux;
+                if (__builtin_expect(e->shapeId != sh, 0)) {
+                    if (e->shapeId == CH_PIC_MEGA_SENTINEL) {
+                        if (__builtin_expect((e->kindEpoch >> 8) == epoch && vm->megaSetCache != NULL && off != vm->arrayProto, 1)) {
+                            const uint32_t gAtom = e->slot;
+                            const ChMegaSetEntry *me = &vm->megaSetCache[CH_MEGA_SET_INDEX(sh, gAtom)];
+                            if (__builtin_expect(me->shapeId == sh && me->atomId == gAtom, 1)) {
+                                ke = me->kindEpoch;
+                                if (__builtin_expect(ke == ((epoch << 8) | CH_PIC_OWN_INLINE) ||
+                                                     ke == ((epoch << 8) | CH_PIC_ADD_INLINE_PROTO), 1)) {
+                                    slot = me->slot;
+                                    aux = me->aux;
+                                    goto apply_prim_entry;
+                                }
+                            }
+                        }
+                        goto cold_set_prim;
+                    }
+                    const ChPicEntry *end = &ic->entries[4];
+                    ++e;
+#pragma clang loop unroll(disable)
+                    while (e != end) {
+                        if (e->shapeId == sh) goto found_prim;
+                        if ((e->kindEpoch & 0xffu) == CH_PIC_EMPTY) return 0;
+                        ++e;
+                    }
+                    return 0;
+                }
+            found_prim:;
+                ke = e->kindEpoch;
+                slot = e->slot;
+                aux = e->aux;
+            apply_prim_entry:;
+                if (__builtin_expect(ke == ((epoch << 8) | CH_PIC_OWN_INLINE), 1)) {
+                    memcpy(cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, &sv, 4);
+                    return 1;
+                }
+                if (!(hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_PROTO_HOLDER)) &&
+                    off != vm->globalObj && off != vm->arrayProto) {
+                    uint32_t addSlot = UINT32_MAX, newSh = 0;
+                    if (ke == ((epoch << 8) | CH_PIC_ADD_INLINE_PROTO)) {
+                        uint32_t objProto;
+                        memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+                        if (__builtin_expect(objProto == aux, 1)) {
+                            addSlot = CH_PIC_ADD_PROTO_SLOT(slot);
+                            newSh = CH_PIC_ADD_PROTO_SHAPE(slot);
+                        }
+                    } else if (ke == ((epoch << 8) | CH_PIC_ADD_INLINE)) {
+                        addSlot = slot;
+                        newSh = aux;
+                    }
+                    if (addSlot < hdr.aux) {
+                        memcpy(cage + off + sizeof(ChObjectCell) + (size_t)addSlot * 4u, &sv, 4);
+                        memcpy(cage + off + offsetof(ChCellHeader, extra), &newSh, 4);
+                        return 1;
+                    }
+                }
+            }
+        cold_set_prim: {
+                uint32_t ca = 0u;
+                int r = ch_aot_set_prop_cold(vm, epoch, objVal, rawVal, ic, &ca);
+                *outAccFnId = ca;
+                return r;
+            }
+        }
+    } else if (ch_is_closure(objVal)) {
+        goto cold_set_prim;
     }
     return 0;
 }
@@ -9673,6 +9818,131 @@ apply_leaf_set:;
     return 1;
 }
 
+typedef struct {
+    uint32_t objOff;
+    uint32_t slotByteOff;
+    uint32_t sv;
+    uint32_t boxOff;
+    uint64_t f64Val;
+    uint8_t isBoxInPlace;
+    uint8_t needWB;
+    uint8_t pad[6];
+} ChLeafWrite;
+
+/* Stage an own-inline SET_PROP into a stack write-log without mutating the heap or remBuf.
+ * Used by atomic multi-mutation FastLeaf helpers (<= 3 writes): if any later instruction in
+ * the leaf bails out, zero heap mutations occurred; on RET, ch_aot_leaf_commit_writes applies
+ * every staged entry infallibly in program order. */
+CH_AOT_INLINE int ch_aot_leaf_stage_set_prop(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint64_t objVal,
+    uint64_t val,
+    const ChPic4 *ic,
+    ChLeafWrite *wl,
+    uint32_t *ioCount,
+    uint32_t *ioWbCount
+) {
+    if (__builtin_expect(!ch_is_object(objVal), 0)) return 0;
+    const uint32_t off = ch_as_ptr(objVal);
+    if (__builtin_expect(off == 0u, 0)) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if (__builtin_expect(hdr.kind != CH_CELL_OBJECT ||
+            (hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_PROTO_HOLDER)) != 0u, 0)) {
+        return 0;
+    }
+    const uint32_t sh = hdr.extra;
+    const uint32_t ownKE = (epoch << 8) | CH_PIC_OWN_INLINE;
+    const ChPicEntry *e = &ic->entries[0];
+    uint32_t dstSlot;
+    if (__builtin_expect(e->shapeId == sh && e->kindEpoch == ownKE, 1)) {
+        dstSlot = e->slot;
+    } else {
+        const ChPicEntry *end = &ic->entries[4];
+        ++e;
+#pragma clang loop unroll(disable)
+        while (e != end) {
+            if (e->shapeId == sh) {
+                if (__builtin_expect(e->kindEpoch == ownKE, 1)) {
+                    dstSlot = e->slot;
+                    goto staged_slot;
+                }
+                return 0;
+            }
+            if ((e->kindEpoch & 0xffu) == CH_PIC_EMPTY) return 0;
+            ++e;
+        }
+        return 0;
+    }
+staged_slot:;
+    const uint32_t slotByteOff = off + (uint32_t)sizeof(ChObjectCell) + dstSlot * 4u;
+    const uint32_t cnt = *ioCount;
+    if (__builtin_expect(cnt >= 3u, 0)) return 0;
+    uint32_t sv;
+    if (__builtin_expect(ch_aot_leaf_pack_sv_noalloc(val, &sv), 1)) {
+        const uint8_t needWB = ((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN &&
+                                ch_sv_is_barrier_ptr(vm->barrierLimit, sv)) ? 1u : 0u;
+        if (__builtin_expect(needWB != 0u, 0)) {
+            if (__builtin_expect(vm->remBuf == NULL || vm->remCount + *ioWbCount >= vm->remCap, 0)) return 0;
+            (*ioWbCount)++;
+        }
+        wl[cnt].objOff = off;
+        wl[cnt].slotByteOff = slotByteOff;
+        wl[cnt].sv = sv;
+        wl[cnt].boxOff = 0u;
+        wl[cnt].f64Val = 0u;
+        wl[cnt].isBoxInPlace = 0u;
+        wl[cnt].needWB = needWB;
+        *ioCount = cnt + 1u;
+        return 1;
+    }
+    if (val < CH_FIRST_TAG_BITS) {
+        for (uint32_t j = 0u; j < cnt; j++) {
+            if (__builtin_expect(wl[j].slotByteOff == slotByteOff, 0)) return 0;
+        }
+        uint32_t oldSv;
+        memcpy(&oldSv, cage + slotByteOff, 4);
+        if (__builtin_expect((oldSv & CH_STAG_MASK) == CH_STAG_BOXED_DOUBLE, 1)) {
+            const uint32_t curBoxOff = oldSv & ~7u;
+            ChCellHeader bh;
+            memcpy(&bh, cage + curBoxOff, sizeof(bh));
+            if (__builtin_expect((bh.flags & CH_FLAG_BOXED_OWNED) != 0u, 1)) {
+                wl[cnt].objOff = off;
+                wl[cnt].slotByteOff = slotByteOff;
+                wl[cnt].sv = 0u;
+                wl[cnt].boxOff = curBoxOff;
+                wl[cnt].f64Val = val;
+                wl[cnt].isBoxInPlace = 1u;
+                wl[cnt].needWB = 0u;
+                *ioCount = cnt + 1u;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+CH_AOT_INLINE void ch_aot_leaf_commit_writes(ChVmState *vm, const ChLeafWrite *wl, uint32_t count) {
+    uint8_t *cage = vm->cageBase;
+    for (uint32_t i = 0u; i < count; i++) {
+        if (__builtin_expect(wl[i].isBoxInPlace != 0u, 0)) {
+            memcpy(cage + wl[i].boxOff + 8u, &wl[i].f64Val, 8u);
+        } else {
+            memcpy(cage + wl[i].slotByteOff, &wl[i].sv, 4u);
+            if (__builtin_expect(wl[i].needWB != 0u, 0)) {
+                const uint32_t off = wl[i].objOff;
+                const uint8_t curFl = cage[off + 1u];
+                if ((curFl & CH_FLAG_REMEMBERED) == 0u) {
+                    cage[off + 1u] = (uint8_t)(curFl | CH_FLAG_REMEMBERED);
+                    vm->remBuf[vm->remCount++] = off;
+                }
+            }
+        }
+    }
+}
+
 CH_AOT_INLINE int ch_aot_leaf_set_prop_fresh(
     ChVmState *vm,
     uint8_t *cage,
@@ -10534,6 +10804,12 @@ extern CH_PRESERVE_MOST int ch_aot_regexp_exec_fast(
     ChVmState *vm, uint64_t thisVal, uint64_t arg0, int discardResult, uint64_t *outVal);
 extern CH_PRESERVE_MOST int ch_aot_str_replace_fast(
     ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t arg1, int discardResult, uint64_t *outVal);
+extern CH_PRESERVE_MOST int ch_aot_verify_shape_view_cold(
+    ChVmState *vm, const ChFuncMeta *fm, const ChPic4 *ics, uint32_t epoch,
+    uint32_t siteKey, uint32_t shapeId, uint32_t inlineCap,
+    const uint32_t *icSlotsPacked, uint32_t count);
+extern CH_PRESERVE_MOST int ch_aot_array_join_fast(
+    ChVmState *vm, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outVal);
 #else
 static inline int ch_aot_array_index_of_fast(
     ChVmState *vm, uint64_t thisVal, uint64_t search, uint64_t *outVal
@@ -10560,7 +10836,69 @@ static inline int ch_aot_str_replace_fast(
 ) {
     return vm->aotHelpers->strReplace(vm, thisVal, arg0, arg1, discardResult, outVal);
 }
+static inline int ch_aot_verify_shape_view_cold(
+    ChVmState *vm, const ChFuncMeta *fm, const ChPic4 *ics, uint32_t epoch,
+    uint32_t siteKey, uint32_t shapeId, uint32_t inlineCap,
+    const uint32_t *icSlotsPacked, uint32_t count
+) {
+    return vm->aotHelpers->verifyShapeView(vm, fm, ics, epoch, siteKey, shapeId, inlineCap, icSlotsPacked, count);
+}
+static inline int ch_aot_array_join_fast(
+    ChVmState *vm, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outVal
+) {
+    return vm->aotHelpers->arrayJoin(vm, thisVal, args, argc, outVal);
+}
 #endif /* !defined(CH_AOT_MODULE) */
+
+/* Hot inline guard for a planned multi-field shape view. Verifies `objVal` is a CH_CELL_OBJECT
+ * with acceptable flags and checks vm->shapeViewCache; on cache miss, calls the outlined pure-C
+ * verifier against the group's warmed PICs / megamorphic caches (zero Swift calls).
+ * On hit, writes `*outOff` and `*outFlags` and returns 1. */
+CH_AOT_INLINE int ch_aot_shape_view_check(
+    ChVmState *vm,
+    const ChFuncMeta *fm,
+    const uint8_t *cage,
+    const ChPic4 *ics,
+    uint32_t epoch,
+    uint32_t siteKey,
+    uint64_t objVal,
+    uint8_t badFlags,
+    const uint32_t *icSlotsPacked,
+    uint32_t count,
+    uint32_t *outOff,
+    uint8_t *outFlags
+) {
+    if (__builtin_expect(ch_is_object(objVal), 1)) {
+        uint32_t off = ch_as_ptr(objVal);
+        if (__builtin_expect(off != 0u, 1)) {
+            ChCellHeader hdr;
+            memcpy(&hdr, cage + off, sizeof(hdr));
+            if (__builtin_expect(hdr.kind == CH_CELL_OBJECT && (hdr.flags & badFlags) == 0u, 1)) {
+                uint32_t sh = hdr.extra;
+                if (__builtin_expect(sh != 0u, 1)) {
+                    const ChShapeViewEntry *svc = vm->shapeViewCache;
+                    if (__builtin_expect(svc != NULL, 1)) {
+                        const ChShapeViewEntry *e = &svc[CH_SHAPE_VIEW_INDEX(siteKey)];
+                        if (__builtin_expect(e->siteKey == siteKey && e->epoch == epoch &&
+                                             (e->shapeId == sh || e->shapeId2 == sh), 1)) {
+                            *outOff = off;
+                            *outFlags = hdr.flags;
+                            return 1;
+                        }
+                    }
+                    if (ch_aot_verify_shape_view_cold(vm, fm, ics, epoch, siteKey, sh, hdr.aux, icSlotsPacked, count)) {
+                        *outOff = off;
+                        *outFlags = hdr.flags;
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    *outOff = 0u;
+    *outFlags = 0u;
+    return 0;
+}
 #endif /* !defined(__swift__) */
 static inline int ch_aot_regexp_literal_fast(
     ChVmState *vm, uint64_t patVal, uint64_t flgVal, uint64_t *outVal

@@ -1057,6 +1057,10 @@ extension JSVM {
         if let buf = freezeCacheBuf {
             memset(buf, 0, Int(CH_FREEZE_CACHE_SIZE) * MemoryLayout<ChFreezeCacheEntry>.stride)
         }
+        if let buf = statePtr.pointee.shapeViewCache {
+            memset(buf, 0, Int(CH_SHAPE_VIEW_CACHE_SIZE) * MemoryLayout<ChShapeViewEntry>.stride)
+        }
+        statePtr.pointee.nurserySettled = 0
 
         let zeroTuple: (UnsafeMutableRawPointer, Int) -> Void = { ptr, size in
             _ = memset(ptr, 0, size)

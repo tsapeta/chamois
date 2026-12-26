@@ -259,9 +259,10 @@ public enum ClangAOTDriver {
         ]
         #if os(macOS) && arch(arm64)
         // Prevent Apple Clang's arm64 MachineOutliner from pulling hot instruction sequences
-        // out-of-line across large multi-megabyte AOT dylibs in -O3 speed mode.
+        // out-of-line across large multi-megabyte AOT dylibs in -O3 speed mode, and align
+        // function entries to 32-byte Apple Silicon fetch windows for deterministic codegen.
         if effectiveOpt == "-O3" {
-            args.append("-mno-outline")
+            args.append(contentsOf: ["-mno-outline", "-falign-functions=32"])
         }
         #endif
         #if !os(Windows)
@@ -543,10 +544,10 @@ public enum ClangAOTDriver {
         if effectiveOpt == "-O3" {
             switch target {
             case .macOSArm64, .iOSArm64, .iOSSimulatorArm64:
-                args.append("-mno-outline")
+                args.append(contentsOf: ["-mno-outline", "-falign-functions=32"])
             case .host:
                 #if os(macOS) && arch(arm64)
-                args.append("-mno-outline")
+                args.append(contentsOf: ["-mno-outline", "-falign-functions=32"])
                 #endif
             case .macOSX86_64:
                 break

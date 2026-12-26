@@ -58,8 +58,11 @@ struct InlineLeafSpec {
     let allocates: Bool
     /// True if this leaf performs a single terminal `SET_PROP` / `SET_GLOBAL` / `SET_ELEM` /
     /// `Array.prototype.push` / `Array.prototype.pop` on an existing object (`this` or arg)
-    /// after which all remaining reachable instructions are strictly infallible (`NOP`/`LOAD_*`/`MOVE`/`JMP`/`RET`).
+    /// after which all remaining reachable instructions are strictly infallible (`NOP`/`LOAD_*`/`MOVE`/`JMP`/`RET`),
+    /// OR stages 1..3 own-inline `SET_PROP` writes in a stack write-log committed atomically at `RET`.
     let mutatesExisting: Bool
+    /// True when existing-object `SET_PROP`s use the atomic stack write-log (`ch_aot_leaf_stage_set_prop` + commit at `RET`).
+    let usesWriteLog: Bool
     /// Sunk 2-property object returns eligible for allocation-free return unpacking.
     let sunkReturns: [SunkObjReturn]
     /// Parameter indices (`0..<numParams`) that may be read on paths reaching a truthy sunk return.
@@ -563,18 +566,66 @@ enum FastLeaf {
             case "ceil":       return .math1(fastKind: "CH_NATIVE_FAST_MATH_CEIL", cFn: "ceil")
             case "trunc":      return .math1(fastKind: "CH_NATIVE_FAST_MATH_TRUNC", cFn: "trunc")
             case "round":      return .math1(fastKind: "CH_NATIVE_FAST_MATH_ROUND", cFn: "ch_js_math_round")
+            case "sin":        return .math1(fastKind: "CH_NATIVE_FAST_MATH_SIN", cFn: "sin")
+            case "cos":        return .math1(fastKind: "CH_NATIVE_FAST_MATH_COS", cFn: "cos")
+            case "log":        return .math1(fastKind: "CH_NATIVE_FAST_MATH_LOG", cFn: "log")
+            case "exp":        return .math1(fastKind: "CH_NATIVE_FAST_MATH_EXP", cFn: "exp")
+            case "clz32":      return .math1(fastKind: "CH_NATIVE_FAST_MATH_CLZ32", cFn: "ch_js_math_clz32")
             case "charCodeAt": return .strCharCodeAt1
             default:           return nil
             }
         } else if argc == 2 {
             switch methodName {
-            case "min": return .math2(fastKind: "CH_NATIVE_FAST_MATH_MIN", cFn: "ch_js_math_min2")
-            case "max": return .math2(fastKind: "CH_NATIVE_FAST_MATH_MAX", cFn: "ch_js_math_max2")
-            case "pow": return .math2(fastKind: "CH_NATIVE_FAST_MATH_POW", cFn: "ch_js_math_pow")
-            default:    return nil
+            case "min":   return .math2(fastKind: "CH_NATIVE_FAST_MATH_MIN", cFn: "ch_js_math_min2")
+            case "max":   return .math2(fastKind: "CH_NATIVE_FAST_MATH_MAX", cFn: "ch_js_math_max2")
+            case "pow":   return .math2(fastKind: "CH_NATIVE_FAST_MATH_POW", cFn: "ch_js_math_pow")
+            case "atan2": return .math2(fastKind: "CH_NATIVE_FAST_MATH_ATAN2", cFn: "atan2")
+            case "imul":  return .math2(fastKind: "CH_NATIVE_FAST_MATH_IMUL", cFn: "ch_js_math_imul")
+            default:      return nil
             }
         }
         return nil
+    }
+
+    /// Verify that a forward-only leaf with 1..3 existing-object `SET_PROP`s can stage them in a
+    /// stack write-log committed atomically at `RET`: no `GET_PROP` reachable after any staged
+    /// `SET_PROP` may read any atom staged before it, and no non-pure `CALL_METHOD` may follow.
+    private static func canUseAtomicWriteLog(
+        insts: [DecodedInst],
+        pcToIdx: [Int: Int],
+        existingSetPropIndices: Set<Int>,
+        pureNativeCallPcs: Set<Int>
+    ) -> Bool {
+        guard !existingSetPropIndices.isEmpty && existingSetPropIndices.count <= 3 else { return false }
+        let n = insts.count
+        var writtenIn = Array(repeating: Set<UInt32>(), count: n)
+        for i in 0..<n {
+            let ins = insts[i]
+            var cur = writtenIn[i]
+            if ins.op == UInt32(CH_OP_GET_PROP.rawValue) {
+                if cur.contains(ins.extAtom) { return false }
+            } else if ins.op == UInt32(CH_OP_CALL_METHOD.rawValue) {
+                if !pureNativeCallPcs.contains(ins.pc) && !cur.isEmpty { return false }
+            } else if ins.op == UInt32(CH_OP_SET_PROP.rawValue) && existingSetPropIndices.contains(i) {
+                cur.insert(ins.extAtom)
+            }
+            switch ins.op {
+            case UInt32(CH_OP_RET.rawValue):
+                break
+            case UInt32(CH_OP_JMP.rawValue):
+                if let t = pcToIdx[ins.pc + ins.len + ins.sbx], t > i {
+                    writtenIn[t].formUnion(cur)
+                }
+            case UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue):
+                if i + 1 < n { writtenIn[i + 1].formUnion(cur) }
+                if let t = pcToIdx[ins.pc + ins.len + ins.sbx], t > i {
+                    writtenIn[t].formUnion(cur)
+                }
+            default:
+                if i + 1 < n { writtenIn[i + 1].formUnion(cur) }
+            }
+        }
+        return true
     }
 
     /// Return true iff every `RET` in a forward-only constructor returns a proven primitive
@@ -746,6 +797,8 @@ enum FastLeaf {
 
         var allocates = false
         var mutatesExisting = false
+        var otherMutatesExisting = false
+        var existingSetPropIndices: [Int] = []
         var freshObjRegs: Set<Int> = []
         var knownStrings: Set<Int> = []
         var bailoutIndices: Set<Int> = []
@@ -798,9 +851,10 @@ enum FastLeaf {
                     guard !mutatesExisting else { return nil }
                     allocates = true
                 } else {
-                    // Allow a single terminal `SET_PROP` on an existing object (`this` / param)
-                    // when no prior allocation or cold bailout happened and the remainder to `RET` is strictly infallible.
-                    guard !allocates, bailoutIndices.isEmpty, tailIsStrictlyInfallible(from: idx + 1) else { return nil }
+                    // Allow either terminal SET_PROP(s) or up to 3 atomic write-log SET_PROP(s)
+                    // on existing objects when no prior allocation, other mutation, or cold bailout occurred.
+                    guard !allocates, !otherMutatesExisting, bailoutIndices.isEmpty else { return nil }
+                    existingSetPropIndices.append(idx)
                     mutatesExisting = true
                 }
             case UInt32(CH_OP_SET_GLOBAL.rawValue):
@@ -808,11 +862,13 @@ enum FastLeaf {
                 // when no prior allocation or cold bailout happened and the remainder to `RET` is strictly infallible.
                 guard !allocates, !mutatesExisting, bailoutIndices.isEmpty, tailIsStrictlyInfallible(from: idx + 1) else { return nil }
                 mutatesExisting = true
+                otherMutatesExisting = true
             case UInt32(CH_OP_SET_ELEM.rawValue):
                 // Allow a single terminal `SET_ELEM` (e.g. `function s(n, k, v) { n[k] = v; }`)
                 // when no prior allocation or mutation or cold bailout happened and the remainder to `RET` is strictly infallible.
                 guard !allocates, !mutatesExisting, bailoutIndices.isEmpty, tailIsStrictlyInfallible(from: idx + 1) else { return nil }
                 mutatesExisting = true
+                otherMutatesExisting = true
             case UInt32(CH_OP_GET_GLOBAL.rawValue):
                 freshObjRegs.remove(ins.a)
                 knownStrings.remove(ins.a)
@@ -845,11 +901,13 @@ enum FastLeaf {
                     if mName == "push" && ins.c == 1 && !allocates && !mutatesExisting && bailoutIndices.isEmpty && tailIsStrictlyInfallible(from: idx + 1) {
                         inlineNativeCalls[ins.pc] = .arrayPush1
                         mutatesExisting = true
+                        otherMutatesExisting = true
                         break
                     }
                     if mName == "pop" && ins.c == 0 && !allocates && !mutatesExisting && bailoutIndices.isEmpty && tailIsStrictlyInfallible(from: idx + 1) {
                         inlineNativeCalls[ins.pc] = .arrayPop0
                         mutatesExisting = true
+                        otherMutatesExisting = true
                         break
                     }
                 }
@@ -916,6 +974,22 @@ enum FastLeaf {
                 freshObjRegs.removeAll()
                 knownStrings.removeAll()
                 regCalleeHint.removeAll()
+            }
+        }
+        var usesWriteLog = false
+        if !existingSetPropIndices.isEmpty {
+            let allTerminal = existingSetPropIndices.allSatisfy { tailIsStrictlyInfallible(from: $0 + 1) }
+            if !allTerminal {
+                guard !allocates && !otherMutatesExisting && bailoutIndices.isEmpty &&
+                      canUseAtomicWriteLog(
+                          insts: insts,
+                          pcToIdx: pcToIdx,
+                          existingSetPropIndices: Set(existingSetPropIndices),
+                          pureNativeCallPcs: Set(inlineNativeCalls.keys)
+                      ) else {
+                    return nil
+                }
+                usesWriteLog = true
             }
         }
         let hasColdBailout = !bailoutIndices.isEmpty
@@ -1079,6 +1153,7 @@ enum FastLeaf {
             insts: insts,
             allocates: allocates,
             mutatesExisting: mutatesExisting,
+            usesWriteLog: usesWriteLog,
             sunkReturns: hasColdBailout ? [] : sunkReturns,
             sunkUsedParams: sunkUsedParams,
             supportsSunkFastPath: !mutatesExisting && !hasColdBailout && allAllocsCovered,
@@ -1147,6 +1222,8 @@ enum FastLeaf {
 
         var allocates = false
         var mutatesExisting = false
+        var otherMutatesExisting = false
+        var existingSetPropIndices: [Int] = []
         var freshObjRegs: Set<Int> = []
         var regCalleeHint: [Int: [Int]] = [:]
         var nestedCallCandidates: [Int: [Int]] = [:]
@@ -1231,7 +1308,7 @@ enum FastLeaf {
                     matching.append(cid)
                 }
                 guard !matching.isEmpty && matching.count <= 3 else { return nil }
-                if anyMutating { mutatesExisting = true }
+                if anyMutating { mutatesExisting = true; otherMutatesExisting = true }
                 nestedCallCandidates[ins.pc] = matching
             case UInt32(CH_OP_CONSTRUCT.rawValue):
                 guard !mutatesExisting, inlineConstructs.count < 1, ins.c <= 6,
@@ -1259,17 +1336,35 @@ enum FastLeaf {
                     guard !mutatesExisting else { return nil }
                     allocates = true
                 } else {
-                    guard !allocates, !mutatesExisting, tailIsStrictlyInfallible(from: idx + 1) else { return nil }
+                    guard !allocates, !otherMutatesExisting else { return nil }
+                    existingSetPropIndices.append(idx)
                     mutatesExisting = true
                 }
             case UInt32(CH_OP_SET_GLOBAL.rawValue), UInt32(CH_OP_SET_ELEM.rawValue):
                 guard !allocates, !mutatesExisting, tailIsStrictlyInfallible(from: idx + 1) else { return nil }
                 mutatesExisting = true
+                otherMutatesExisting = true
             default:
                 return nil
             }
         }
         guard !nestedCallCandidates.isEmpty else { return nil }
+        var usesWriteLog = false
+        if !existingSetPropIndices.isEmpty {
+            let allTerminal = existingSetPropIndices.allSatisfy { tailIsStrictlyInfallible(from: $0 + 1) }
+            if !allTerminal {
+                guard !allocates && !otherMutatesExisting &&
+                      canUseAtomicWriteLog(
+                          insts: insts,
+                          pcToIdx: pcToIdx,
+                          existingSetPropIndices: Set(existingSetPropIndices),
+                          pureNativeCallPcs: Set(inlineNativeCalls.keys)
+                      ) else {
+                    return nil
+                }
+                usesWriteLog = true
+            }
+        }
         return InlineLeafSpec(
             fnId: fnId,
             numParams: Int(fn.numParams),
@@ -1277,6 +1372,7 @@ enum FastLeaf {
             insts: insts,
             allocates: allocates,
             mutatesExisting: mutatesExisting,
+            usesWriteLog: usesWriteLog,
             sunkReturns: [],
             sunkUsedParams: [],
             supportsSunkFastPath: false,
@@ -1509,6 +1605,7 @@ enum FastLeaf {
         _ spec: InlineLeafSpec,
         baseLeavesById: [Int: InlineLeafSpec] = [:],
         ctorLeavesById: [Int: InlineCtorLeafSpec] = [:],
+        plannedLayouts: PlannedModuleLayouts = .empty,
         strings: [String],
         prefix: String,
         into out: inout String
@@ -1604,11 +1701,11 @@ enum FastLeaf {
         }
         let hasSetElem = spec.insts.contains { $0.op == UInt32(CH_OP_SET_ELEM.rawValue) }
         let inlineLimit = (!spec.allocates && !spec.hasNestedCalls && spec.inlineConstructs.isEmpty) ? 44 : 26
-        let forceAlwaysInline = !hasSetElem && !spec.hasNestedCalls && (
+        let forceAlwaysInline = !hasSetElem && !spec.hasNestedCalls && !spec.usesWriteLog && (
             (spec.inlineConstructs.isEmpty && liveInstCount <= inlineLimit) ||
             (spec.inlineConstructs.count == 1 && liveInstCount <= 12)
         )
-        let inlineAttr = forceAlwaysInline ? "static __attribute__((always_inline)) inline" : "static inline"
+        let inlineAttr = forceAlwaysInline ? "static __attribute__((always_inline)) inline" : "static CH_NOINLINE CH_PRESERVE_MOST"
         out += "\(inlineAttr) int \(prefix)_inl_\(spec.fnId)(\(params)) {\n"
         out += "    const ChPic4 *ics = fm->ics;\n"
         out += "    const double *consts = fm->consts;\n"
@@ -1622,6 +1719,9 @@ enum FastLeaf {
         }
         if spec.allocates {
             out += "    uint32_t _savedNursery = vm->nurseryPtr;\n"
+        }
+        if spec.usesWriteLog {
+            out += "    ChLeafWrite _wl[3]; uint32_t _wlCount = 0u, _wlWbCount = 0u;\n"
         }
         out += "    (void)vm; (void)cage; (void)ics; (void)consts; (void)_ep; (void)clOff; (void)thisVal;\n"
         for r in 0..<spec.numRegs {
@@ -2052,6 +2152,9 @@ enum FastLeaf {
                     out += "    if (__builtin_expect(!ch_aot_leaf_set_prop_fresh_obj(vm, vm->cageBase, _ep, r\(a), r\(b), &ics[\(ins.extIC)]), 0)) \(bail)\n"
                     knownObjRegs.remove(a)
                     validPropKeys.removeAll()
+                } else if spec.usesWriteLog {
+                    out += "    if (__builtin_expect(!ch_aot_leaf_stage_set_prop(vm, cage, _ep, r\(a), r\(b), &ics[\(ins.extIC)], _wl, &_wlCount, &_wlWbCount), 0)) \(bail)\n"
+                    validPropKeys.removeAll()
                 } else {
                     out += "    if (__builtin_expect(!ch_aot_leaf_set_prop(vm, _ep, r\(a), r\(b), &ics[\(ins.extIC)]), 0)) \(bail)\n"
                     knownObjRegs.removeAll()
@@ -2220,19 +2323,25 @@ enum FastLeaf {
                     out += "    \(bail)\n"
                 }
             case UInt32(CH_OP_RET.rawValue):
+                if spec.usesWriteLog {
+                    out += "    if (_wlCount != 0u) ch_aot_leaf_commit_writes(vm, _wl, _wlCount);\n"
+                }
                 out += "    *outRet = r\(a); return 1;\n"
             default:
                 out += "    \(bail)\n"
             }
             idx += 1
         }
+        if spec.usesWriteLog {
+            out += "    if (_wlCount != 0u) ch_aot_leaf_commit_writes(vm, _wl, _wlCount);\n"
+        }
         out += "    *outRet = CH_ETAG_UNDEFINED; return 1;\n"
         out += "}\n\n"
     }
 
     static func emitForwardingWrapperDecl(_ spec: ForwardingCtorWrapperSpec, prefix: String, into out: inout String) {
-        out += "static CH_NOINLINE CH_UNUSED uint64_t \(prefix)_inlwrap3_\(spec.fnId)(ChVmState * __restrict vm, uint64_t baseAndArgc, uint64_t ctorVal, uint64_t a0, uint64_t a1, uint64_t a2);\n"
-        out += "static CH_NOINLINE CH_UNUSED uint64_t \(prefix)_inlwrapN_\(spec.fnId)(ChVmState * __restrict vm, uint32_t baseFn, uint64_t ctorVal, const uint64_t * __restrict wArgs, uint32_t argcFlags);\n"
+        out += "static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST uint64_t \(prefix)_inlwrap3_\(spec.fnId)(ChVmState * __restrict vm, uint64_t baseAndArgc, uint64_t ctorVal, uint64_t a0, uint64_t a1, uint64_t a2);\n"
+        out += "static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST uint64_t \(prefix)_inlwrapN_\(spec.fnId)(ChVmState * __restrict vm, uint32_t baseFn, uint64_t ctorVal, const uint64_t * __restrict wArgs, uint32_t argcFlags);\n"
     }
 
     /// Count leading distinct `this.<prop> = <expr>` writes executed unconditionally before any
@@ -2518,7 +2627,7 @@ enum FastLeaf {
             }
         }
 
-        out += "static CH_NOINLINE CH_UNUSED uint64_t \(prefix)_inlwrap3_\(spec.fnId)(ChVmState * __restrict vm, uint64_t baseAndArgc, uint64_t ctorVal, uint64_t a0, uint64_t a1, uint64_t a2) {\n"
+        out += "static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST uint64_t \(prefix)_inlwrap3_\(spec.fnId)(ChVmState * __restrict vm, uint64_t baseAndArgc, uint64_t ctorVal, uint64_t a0, uint64_t a1, uint64_t a2) {\n"
         out += "    uint32_t baseFn = (uint32_t)(baseAndArgc >> 32);\n"
         out += "    uint32_t argc = (uint32_t)(baseAndArgc & 0xffffu);\n"
         out += "    uint32_t isNested = (uint32_t)((baseAndArgc >> 16) & 1u);\n"
@@ -2526,7 +2635,7 @@ enum FastLeaf {
         emitBody(usePtrArgs: false)
         out += "}\n\n"
 
-        out += "static CH_NOINLINE CH_UNUSED uint64_t \(prefix)_inlwrapN_\(spec.fnId)(ChVmState * __restrict vm, uint32_t baseFn, uint64_t ctorVal, const uint64_t * __restrict wArgs, uint32_t argcFlags) {\n"
+        out += "static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST uint64_t \(prefix)_inlwrapN_\(spec.fnId)(ChVmState * __restrict vm, uint32_t baseFn, uint64_t ctorVal, const uint64_t * __restrict wArgs, uint32_t argcFlags) {\n"
         out += "    uint32_t argc = argcFlags & 0xffffu;\n"
         out += "    uint32_t isNested = (argcFlags >> 16) & 1u;\n"
         out += "    (void)wArgs; (void)argc; (void)isNested;\n"

@@ -594,7 +594,10 @@ extension JSVM {
             "trunc": CH_NATIVE_FAST_MATH_TRUNC, "abs": CH_NATIVE_FAST_MATH_ABS,
             "sqrt": CH_NATIVE_FAST_MATH_SQRT, "round": CH_NATIVE_FAST_MATH_ROUND,
             "min": CH_NATIVE_FAST_MATH_MIN, "max": CH_NATIVE_FAST_MATH_MAX,
-            "pow": CH_NATIVE_FAST_MATH_POW,
+            "pow": CH_NATIVE_FAST_MATH_POW, "sin": CH_NATIVE_FAST_MATH_SIN,
+            "cos": CH_NATIVE_FAST_MATH_COS, "log": CH_NATIVE_FAST_MATH_LOG,
+            "exp": CH_NATIVE_FAST_MATH_EXP, "atan2": CH_NATIVE_FAST_MATH_ATAN2,
+            "imul": CH_NATIVE_FAST_MATH_IMUL, "clz32": CH_NATIVE_FAST_MATH_CLZ32,
         ]
         func addMathFn(_ name: String, length: Int, _ fn: @escaping NativeFunction) throws {
             let f = try registerNativeFunction(fn, name: name, length: length)
@@ -3681,6 +3684,8 @@ extension JSVM {
             if !lexNames.isEmpty {
                 if vm.globalLexEnv.isNull {
                     vm.globalLexEnv = try vm.allocObjectCell(inlineCap: 64, proto: .null, oldGen: true)
+                    vm.statePtr.pointee.globalLexEnv = vm.globalLexEnv.raw
+                    vm.cStateDirty = true
                 }
                 for name in lexNames {
                     let atom = vm.internAtom(name)
@@ -3751,6 +3756,8 @@ extension JSVM {
             defer { vm.popTempRoots(to: valIdx) }
             if vm.globalLexEnv.isNull {
                 vm.globalLexEnv = try vm.allocObjectCell(inlineCap: 64, proto: .null, oldGen: true)
+                vm.statePtr.pointee.globalLexEnv = vm.globalLexEnv.raw
+                vm.cStateDirty = true
             }
             let atom = vm.internAtom(name)
             vm.globalLexAtoms.insert(atom)

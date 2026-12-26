@@ -2154,6 +2154,10 @@ public final class JSVM: GCRootVisitor {
         if let buf = megaGetCacheBuf { free(buf) }
         statePtr.pointee.megaSetCache = nil
         if let buf = megaSetCacheBuf { free(buf) }
+        if let buf = statePtr.pointee.shapeViewCache {
+            statePtr.pointee.shapeViewCache = nil
+            free(buf)
+        }
         fastGetterBuf.deallocate()
         fastSetterBuf.deallocate()
         if funcMetaMmapBytes > 0 {
