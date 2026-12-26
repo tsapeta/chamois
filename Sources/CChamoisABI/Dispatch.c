@@ -207,6 +207,12 @@ static inline __attribute__((always_inline)) int ch_interp_array_index(double kd
 #define CH_PIC_PROTO_LEAF_PROP_LEN   35u
 #define CH_PIC_PROTO_LEAF_PROP_ELEM  36u
 #define CH_PIC_PROTO_LEAF_FN         37u
+#define CH_PIC_PROTO_LEAF_SET_ARG0   38u
+#define CH_PIC_PROTO_LEAF_INC_PROP   39u
+#define CH_PIC_PROTO_LEAF_BITOP_GLOB 40u
+#define CH_PIC_PROTO_LEAF_MASK_OR_EQ 41u
+#define CH_PIC_PROTO_LEAF_SET_GLOB   42u
+#define CH_PIC_PROTO_LEAF_STRAIGHT   43u
 
 /* Interpreter-only SmallValue unpack: all 8 tags stay inline so hot preserve_none handlers never
  * emit out-of-line ch_unpack_sv calls, and CH_STAG_BOXED_DOUBLE reads canonical bits directly
@@ -827,7 +833,7 @@ static inline __attribute__((always_inline)) int ch_tc_pack_sv_owned_inline(
         const uint32_t next = off + 16u;
         if (__builtin_expect(next <= vm->nurseryEnd, 1)) {
             vm->nurseryPtr = next;
-            ChCellHeader hdr = { CH_CELL_BOXED_DOUBLE, CH_FLAG_BOXED_OWNED, 0, 0 };
+            ChCellHeader hdr = { CH_CELL_BOXED_DOUBLE, (uint8_t)(CH_FLAG_BOXED_OWNED | vm->allocFlags), 0, 0 };
             memcpy(cage + off, &hdr, sizeof(hdr));
             memcpy(cage + off + 8u, &v, sizeof(v));
             *outSv = off | CH_STAG_BOXED_DOUBLE;
@@ -2489,6 +2495,7 @@ static int ch_interp_coll_iter_next(ChVmState *vm, uint64_t iterVal, uint32_t is
  * Makes the iterator update without the { value, done } object, returning 1 when done, 0 with
  * *outVal set for a value, or -1 (with nothing changed) for every case that the canonical path must run. */
 static __attribute__((noinline)) int ch_interp_array_iter_step(ChVmState *vm, uint64_t helper, uint64_t iterVal, uint64_t next, uint64_t *outVal) {
+    CH_MARK_DIRECT_UNSTAMPED(vm);
     if (vm->hasFuelLimit != 0 || !ch_is_object(helper) || !ch_is_object(next) || !ch_is_object(iterVal)) {
         return -1;
     }
@@ -6639,6 +6646,7 @@ static __attribute__((always_inline)) inline int ch_interp_regexp_test_exec_core
 static __attribute__((noinline)) int ch_interp_regexp_test_exec_ex(
     ChVmState *vm, int isExec, int discardResult, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out
 ) {
+    CH_MARK_DIRECT_UNSTAMPED(vm);
     return ch_interp_regexp_test_exec_core(vm, isExec, discardResult, thisVal, args, argc, out);
 }
 
@@ -7168,6 +7176,7 @@ static __attribute__((noinline)) int ch_interp_str_split_regexp(
 static __attribute__((noinline)) int ch_interp_str_replace_fast_ex(
     ChVmState *vm, int discardResult, uint64_t thisVal, uint64_t arg0, uint64_t arg1, uint64_t *out
 ) {
+    CH_MARK_DIRECT_UNSTAMPED(vm);
     if (vm->gcStress != 0 || !ch_is_string(thisVal) || !ch_is_string(arg1)) {
         return 0;
     }
@@ -7969,7 +7978,7 @@ CH_HOT_INLINE int ch_interp_async_promise_fast(ChVmState *vm, uint64_t *out) {
     const uint32_t off = vm->nurseryPtr;
     if (__builtin_expect(off + pSz > vm->nurseryEnd || off + pSz < off, 0)) return 0;
     vm->nurseryPtr = off + pSz;
-    ChObjectCell oc = { { CH_CELL_OBJECT, 0u, 4u, vm->promiseShapeId }, 0u, vm->promiseProto };
+    ChObjectCell oc = { { CH_CELL_OBJECT, vm->allocFlags, 4u, vm->promiseShapeId }, 0u, vm->promiseProto };
     memcpy(vm->cageBase + off, &oc, sizeof(oc));
     const uint32_t slots[4] = { CH_STAG_SMI, CH_SV_UNDEFINED, CH_SV_UNDEFINED, CH_SV_UNDEFINED };
     memcpy(vm->cageBase + off + sizeof(ChObjectCell), slots, sizeof(slots));
@@ -8040,7 +8049,14 @@ CH_HOT_INLINE int ch_interp_await_then_step_fast(ChVmState *vm, uint64_t awaited
     return 0;
 }
 
+static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out);
 static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
+    const uint32_t savedNP = vm->nurseryPtr;
+    const int ok = ch_interp_call_builtin_body(vm, kind, thisVal, args, argc, out);
+    if (__builtin_expect(vm->nurseryPtr != savedNP, 0)) CH_MARK_DIRECT_UNSTAMPED(vm);
+    return ok;
+}
+static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
     const uint8_t *cage = vm->cageBase;
     switch (kind) {
     case CH_NATIVE_FAST_FN_APPLY:
@@ -9133,6 +9149,7 @@ static int32_t ch_interp_iter_new_result(ChVmState *vm, uint32_t cap, int holes,
  * the spec's HasProperty and Get. The array, callback, thisArg, current element, and result stay
  * in a ChRootBlock across the calls. */
 static __attribute__((noinline)) int32_t ch_interp_array_iter(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
+    CH_MARK_DIRECT_UNSTAMPED(vm);
     if (argc < 1u || vm->hasFuelLimit != 0 || vm->hostCallDepth >= vm->hostCallDepthMax ||
         (vm->hostCallDepth >= 16u && ch_interp_native_stack_low()) || !ch_is_object(thisVal)) {
         return CH_DISPATCH_FALLBACK;
@@ -9297,6 +9314,7 @@ static __attribute__((noinline)) int32_t ch_interp_gen_next(
     uint32_t argc,
     uint64_t *out
 ) {
+    CH_MARK_DIRECT_UNSTAMPED(vm);
     if (fp == NULL || vm->genShapeId == 0 || vm->iterResultShape == 0 ||
         vm->hasFuelLimit != 0 || vm->hostCallDepth >= vm->hostCallDepthMax ||
         (vm->hostCallDepth >= 16u && ch_interp_native_stack_low()) ||
@@ -9482,6 +9500,7 @@ static __attribute__((noinline)) int32_t ch_interp_coll_for_each(
     uint32_t argc,
     uint64_t *out
 ) {
+    CH_MARK_DIRECT_UNSTAMPED(vm);
     if (argc < 1u || vm->hasFuelLimit != 0 || vm->hostCallDepth >= vm->hostCallDepthMax ||
         (vm->hostCallDepth >= 16u && ch_interp_native_stack_low())) {
         return CH_DISPATCH_FALLBACK;
@@ -9687,6 +9706,7 @@ static __attribute__((noinline)) int32_t ch_interp_async_gen_next(
     uint32_t argc,
     uint64_t *out
 ) {
+    CH_MARK_DIRECT_UNSTAMPED(vm);
     if (fp == NULL || vm->gcStress != 0 || vm->hasFuelLimit != 0 ||
         vm->asyncGenShapeId == 0u || vm->iterResultShape == 0u ||
         vm->promiseShapeId == 0u || vm->promiseProto == 0u || vm->objectProto == 0u ||
@@ -10014,6 +10034,7 @@ static inline __attribute__((always_inline)) int ch_pic_get_prop_own4(const uint
 static __attribute__((noinline)) int ch_interp_new_rest_array(
     ChVmState *vm, const ChCallFrame *fp, uint32_t restStart, uint64_t *outVal
 ) {
+    CH_MARK_DIRECT_UNSTAMPED(vm);
     if (vm->gcStress != 0 || vm->arrayProto == 0u || restStart == 0xFFFFu) return 0;
     const uint32_t argc = fp->argc;
     const uint32_t count = argc > restStart ? (argc - restStart) : 0u;
@@ -10074,6 +10095,7 @@ static __attribute__((noinline)) int ch_interp_new_rest_array(
 }
 
 static __attribute__((noinline)) int ch_interp_new_arguments(ChVmState *vm, const ChCallFrame *fp, uint64_t *outVal) {
+    CH_MARK_DIRECT_UNSTAMPED(vm);
     const uint32_t argc = fp->argc;
     if (argc > CH_ARGS_FAST_MAX || vm->gcStress != 0 || fp->fnId >= vm->numFuncs) return 0;
     const ChFuncMeta *fm = &vm->funcs[fp->fnId];
@@ -10296,11 +10318,11 @@ static inline __attribute__((always_inline)) int ch_interp_set_prop_fast(ChVmSta
                 }
             }
         }
-        if (ptrNeedsBarrier || vm->gcStress != 0) return 0;
         const uint32_t dOff = vm->nurseryPtr;
+        if ((ptrNeedsBarrier && dOff < vm->barrierLimit) || vm->gcStress != 0) return 0;
         if (__builtin_expect(dOff + 16u > vm->nurseryEnd, 0)) return 0;
         vm->nurseryPtr = dOff + 16u;
-        ChCellHeader dh = { CH_CELL_BOXED_DOUBLE, CH_FLAG_BOXED_OWNED, 0, 0 };
+        ChCellHeader dh = { CH_CELL_BOXED_DOUBLE, (uint8_t)(CH_FLAG_BOXED_OWNED | vm->allocFlags), 0, 0 };
         memcpy(cage + dOff, &dh, sizeof(dh));
         memcpy(cage + dOff + 8u, &val, 8u);
         sv = dOff | CH_STAG_BOXED_DOUBLE;
@@ -10862,6 +10884,14 @@ enum {
     CH_XOP_POSTINC,
     CH_XOP_GET_PROP_NULLISH_JMP,
     CH_XOP_NEW_OBJECT_PROPS,
+    /* 3-way string concat (`ADD t1, a, b; LOAD_STR rC, s; ADD dst, t1, rC`) when t1 is dead:
+     * invokes ch_concat_str3_fast directly to avoid allocating a dead intermediate string. */
+    CH_XOP_ADD_STR3,
+    /* Fused property read(s) + numeric arithmetic (`a.x op b.x`, `a.x * s`). */
+    CH_XOP_GET_PROP2_ADD,
+    CH_XOP_GET_PROP2_SUB,
+    CH_XOP_GET_PROP2_MUL,
+    CH_XOP_GET_PROP_MUL,
     /* Word 0 of a function that has not run yet (see chamois_interp_fuse_on_entry). */
     CH_XOP_FUSE_ENTRY,
     CH_XOP_COUNT
@@ -10873,13 +10903,20 @@ enum {
  *   21: return arg0 ===/!== arg1
  *   22: arg0.p = arg1; return undefined
  *   23: return typeof arg0
- *   24: return new G(arg0, arg1) (when G is a 2-prop CH_LEAF_CTOR_SET_PROPS) */
+ *   24: return new G(arg0, arg1) (when G is a 2-prop CH_LEAF_CTOR_SET_PROPS)
+ *   25: pure straight-line numeric / property / 1-arg Math expression leaf (zero-frame)
+ * Constructor-only kinds (>= 32, never dispatched by normal CALL / CALL_METHOD leaf paths):
+ *   33: forwarding `function() { [return] this.<init>.apply(this, arguments); }` wrapper
+ *   34: void initializer safe for direct 1-frame dispatch from CH_LEAF_CTOR_APPLY_INIT */
 #define CH_LEAF_THIS_MASK_OR_EQ     19u
 #define CH_LEAF_ARG0_STRICT_EQ_IMM  20u
 #define CH_LEAF_ARGS_STRICT_EQ      21u
 #define CH_LEAF_ARG0_SET_PROP_ARG1  22u
 #define CH_LEAF_ARG0_TYPEOF         23u
 #define CH_LEAF_NEW_GLOBAL_CTOR_2   24u
+#define CH_LEAF_STRAIGHT_EXPR       25u
+#define CH_LEAF_CTOR_APPLY_INIT     33u
+#define CH_LEAF_CTOR_INIT_VOID      34u
 
 /* Pure static straight-line lookahead checking whether `regs[dst]` is guaranteed
  * to be overwritten before any read (safe to cache once at quicken time; caller
@@ -10905,6 +10942,25 @@ static inline int ch_interp_reg_dead_soon_static(
         case CH_OP_NEW_OBJECT:
         case CH_OP_NEW_ARRAY:
         case CH_OP_NEW_CLOSURE:
+        case CH_OP_NEW_OBJ_BUF:
+        case CH_OP_NEW_ARR_BUF:
+            if (na == dst) return 1;
+            p += 1u;
+            break;
+        case CH_OP_SET_PROP:
+            if (na == dst || nb == dst) return 0;
+            p += 2u;
+            break;
+        case CH_OP_ADD:
+        case CH_OP_SUB:
+        case CH_OP_MUL:
+        case CH_OP_DIV:
+            if (nb == dst || nc == dst) return 0;
+            if (na == dst) return 1;
+            p += 1u;
+            break;
+        case CH_OP_NEG:
+            if (nb == dst) return 0;
             if (na == dst) return 1;
             p += 1u;
             break;
@@ -11733,7 +11789,7 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_construct_frame(ChVmStat
     } else if (__builtin_expect(vm->gcStress == 0 && objOff + objSize <= vm->nurseryEnd, 1)) {
         /* Nursery bump allocation: no GC, so nothing moves before the frame roots the object. */
         vm->nurseryPtr = objOff + objSize;
-        ChObjectCell oc = { { CH_CELL_OBJECT, 0, (uint16_t)cap, 0 }, 0, cl.env };
+        ChObjectCell oc = { { CH_CELL_OBJECT, vm->allocFlags, (uint16_t)cap, 0 }, 0, cl.env };
         memcpy(cage + objOff, &oc, sizeof(oc));
         ch_fill_undefined_slots(cage + objOff + sizeof(ChObjectCell), cap);
     } else {
@@ -11816,7 +11872,7 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_reflect_construct_frame(
     } else if (__builtin_expect(vm->gcStress == 0 && objOff + objSize <= vm->nurseryEnd, 1)) {
         /* Nursery bump allocation: no GC, so nothing moves before the frame roots the object. */
         vm->nurseryPtr = objOff + objSize;
-        ChObjectCell oc = { { CH_CELL_OBJECT, 0, (uint16_t)objCap, 0 }, 0, nt.env };
+        ChObjectCell oc = { { CH_CELL_OBJECT, vm->allocFlags, (uint16_t)objCap, 0 }, 0, nt.env };
         memcpy(cage + objOff, &oc, sizeof(oc));
         ch_fill_undefined_slots(cage + objOff + sizeof(ChObjectCell), objCap);
     } else {
@@ -12031,6 +12087,122 @@ static __attribute__((noinline)) uint32_t ch_interp_array_run(uint8_t *cage, uin
         done = 1;
     }
     return ((uint32_t)(ip - ip0) << 1) | done;
+}
+
+/* Cold helper: resolves a CH_LEAF_CTOR_SET_PROPS (or single-prop setter ctor) into a cached
+ * ChCtorPlanEntry keyed by (fnId, protoOff, picEpoch, cap) so steady-state construction skips
+ * bytecode decoding and per-property PIC probing. Returns NULL if any IC is cold or mismatched. */
+static CH_NOINLINE CH_COLD const ChCtorPlanEntry *ch_interp_build_ctor_plan(
+    ChVmState *vm,
+    const uint8_t *cage,
+    const ChFuncMeta *cfm,
+    uint32_t fnId,
+    uint32_t protoOff,
+    uint32_t cap
+) {
+    if (cfm == NULL || cfm->code == NULL || cfm->ics == NULL) return NULL;
+    const uint32_t *const code = cfm->code;
+    const uint32_t len = cfm->codeLen;
+    const ChPic4 *const cics = cfm->ics;
+    const uint32_t epoch = vm->picEpoch;
+    const uint32_t addProtoKE = (epoch << 8) | CH_PIC_ADD_INLINE_PROTO;
+    const uint32_t ownKE = (epoch << 8) | CH_PIC_OWN_INLINE;
+
+    ChCtorPlanEntry tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.fnId = fnId;
+    tmp.protoOff = protoOff;
+    tmp.epoch = epoch;
+    tmp.cap = (uint16_t)cap;
+
+    uint32_t pc = 1u;
+    uint32_t falsyParamMask = 0u;
+    uint32_t count = 1u;
+    if (cfm->leafKind == CH_LEAF_CTOR_SET_PROPS) {
+        count = (uint32_t)cfm->leafAux;
+        if (count == 0u || count > CH_CTOR_PLAN_MAX_PROPS) return NULL;
+        while (pc + 2u <= len &&
+               OP_OF(code[pc]) == CH_OP_JMP_TRUE && A_OF(code[pc]) < 8u && SBX_OF(code[pc]) == 1 &&
+               OP_OF(code[pc + 1u]) == CH_OP_LOAD_INT && A_OF(code[pc + 1u]) == A_OF(code[pc]) &&
+               SBX_OF(code[pc + 1u]) == 0) {
+            falsyParamMask |= (1u << A_OF(code[pc]));
+            pc += 2u;
+        }
+    } else if (cfm->leafKind != CH_LEAF_THIS_SET_PROP_ARG0 && cfm->leafKind != CH_LEAF_THIS_SET_PROP_IMM) {
+        return NULL;
+    }
+
+    uint32_t shape = 0u;
+    uint8_t contiguous = 1u;
+    for (uint32_t idx = 0u; idx < count; idx++) {
+        if (pc >= len) return NULL;
+        const uint32_t wi = code[pc];
+        const uint32_t opi = OP_OF(wi);
+        uint32_t icIdx = 0u;
+        uint8_t sKind = 0u;
+        int16_t sVal = 0;
+        if (opi == CH_OP_SET_PROP) {
+            if (pc + 2u > len) return NULL;
+            const uint8_t pIdx = B_OF(wi);
+            sKind = (pIdx < 8u && (falsyParamMask & (1u << pIdx)) != 0u) ? 1u : 0u;
+            sVal = (int16_t)pIdx;
+            icIdx = code[pc + 1u] >> 16;
+            pc += 2u;
+        } else if (opi == CH_OP_LOAD_INT || opi == CH_XOP_KI_SET_PROP) {
+            if (pc + 3u > len) return NULL;
+            sKind = 2u;
+            sVal = SBX_OF(wi);
+            icIdx = code[pc + 2u] >> 16;
+            pc += 3u;
+        } else if (opi == CH_OP_LOAD_IMM || opi == CH_XOP_IMM_SET_PROP) {
+            if (pc + 3u > len) return NULL;
+            sKind = 3u;
+            sVal = (int16_t)B_OF(wi);
+            icIdx = code[pc + 2u] >> 16;
+            pc += 3u;
+        } else if (opi == CH_OP_JMP_FALSE && pc + 6u <= len) {
+            const uint8_t pIdx = A_OF(wi);
+            sKind = 1u;
+            sVal = (int16_t)pIdx;
+            icIdx = code[pc + 5u] >> 16;
+            pc += 6u;
+        } else {
+            return NULL;
+        }
+        if (icIdx >= cfm->numIcs) return NULL;
+        const ChPicEntry *e0 = &cics[icIdx].entries[0];
+        if (e0->shapeId != shape) {
+            e0 = ch_interp_set_scan(&cics[icIdx], shape);
+            if (e0 == NULL) return NULL;
+        }
+        const uint32_t ke = e0->kindEpoch;
+        uint32_t slot, newShape;
+        if (ke == addProtoKE) {
+            if (protoOff != e0->aux) return NULL;
+            slot = CH_PIC_ADD_PROTO_SLOT(e0->slot);
+            newShape = CH_PIC_ADD_PROTO_SHAPE(e0->slot);
+        } else if (ke == ownKE) {
+            slot = e0->slot;
+            newShape = shape;
+        } else {
+            return NULL;
+        }
+        if (slot >= cap || slot > 255u || CH_SHAPE_IS_DICT(newShape)) return NULL;
+        if (slot != idx) contiguous = 0u;
+        tmp.slots[idx] = (uint8_t)slot;
+        tmp.srcKind[idx] = sKind;
+        tmp.srcVal[idx] = sVal;
+        shape = newShape;
+    }
+    if (protoOff != 0u && (cage[protoOff + offsetof(ChCellHeader, flags)] & CH_FLAG_OLD_GEN) == 0u) {
+        vm->hasNurseryMethodInPIC = 1u;
+    }
+    tmp.finalShape = shape;
+    tmp.count = (uint8_t)count;
+    tmp.contiguous = contiguous;
+    const uint32_t cidx = ((protoOff >> 3) ^ fnId) & (CH_CTOR_PLAN_CACHE_SIZE - 1u);
+    vm->ctorPlanCache[cidx] = tmp;
+    return &vm->ctorPlanCache[cidx];
 }
 
 #if CH_HAVE_TAIL_DISPATCH
@@ -12264,6 +12436,11 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
         [CH_XOP_POSTINC] = &&L_move,
         [CH_XOP_GET_PROP_NULLISH_JMP] = &&L_get_prop,
         [CH_XOP_NEW_OBJECT_PROPS] = &&L_new_object,
+        [CH_XOP_ADD_STR3] = &&L_add,
+        [CH_XOP_GET_PROP2_ADD] = &&L_get_prop,
+        [CH_XOP_GET_PROP2_SUB] = &&L_get_prop,
+        [CH_XOP_GET_PROP2_MUL] = &&L_get_prop,
+        [CH_XOP_GET_PROP_MUL] = &&L_get_prop,
         [CH_XOP_UNDEF_PROLOGUE] = &&L_x_undef_prologue,
         [CH_XOP_FUSE_ENTRY] = &&L_x_fuse_entry,
     };
@@ -16361,7 +16538,47 @@ static void ch_interp_classify_leaf_impl(ChFuncMeta *fm) {
         }
     }
 
-    if (op0 != CH_OP_LOAD_THIS || B_OF(w0) > 1u) return;
+    /* 18b. Forwarding constructor wrapper: `function() { [return] this.<init>.apply(this, arguments); }`
+     * Note: `LOAD_ARGUMENTS` is emitted before `LOAD_THIS`, so this runs before the `LOAD_THIS` check. */
+    if (numParams == 0u && len >= 6u && len <= 20u && fm->numRegs <= 16u && fm->numUpvalues == 0u) {
+        uint8_t rTag[16];
+        memset(rTag, 0, sizeof(rTag));
+        int sawArgs = 0, sawGetProp = 0, sawCall = 0;
+        uint32_t initIc = 0u, applyIc = 0u;
+        for (uint32_t p = 0u; p < len; ) {
+            const uint32_t cw = code[p];
+            const uint32_t cop = OP_OF(cw);
+            const uint8_t ca = A_OF(cw), cb = B_OF(cw), cc = C_OF(cw);
+            if (cop == CH_OP_LOAD_ARGUMENTS && (cw >> 16) == 0xFFFFu && !sawArgs && ca < 16u) {
+                rTag[ca] = 1u; sawArgs = 1; p += 1u;
+            } else if (cop == CH_OP_LOAD_THIS && cb <= 1u && ca < 16u) {
+                rTag[ca] = 2u; p += 1u;
+            } else if (cop == CH_OP_MOVE && ca < 16u && cb < 16u) {
+                rTag[ca] = rTag[cb]; p += 1u;
+            } else if (cop == CH_OP_GET_PROP && !sawGetProp && p + 1u < len && ca < 16u && cb < 16u && rTag[cb] == 2u) {
+                initIc = code[p + 1u] >> 16;
+                rTag[ca] = 3u; sawGetProp = 1; p += 2u;
+            } else if (cop == CH_OP_CALL_METHOD && sawArgs && sawGetProp && !sawCall && p + 1u < len &&
+                       cc == 2u && ca < 16u && (uint32_t)cb + 2u < 16u &&
+                       rTag[cb] == 3u && rTag[cb + 1u] == 2u && rTag[cb + 2u] == 1u) {
+                applyIc = code[p + 1u] >> 16;
+                rTag[ca] = 4u; sawCall = 1; p += 2u;
+            } else if (cop == CH_OP_LOAD_IMM && sawCall && cb == 0u && ca < 16u) {
+                rTag[ca] = 5u; p += 1u;
+            } else if (cop == CH_OP_RET && sawCall && p + 1u == len && ca < 16u && (rTag[ca] == 4u || rTag[ca] == 5u)) {
+                if (initIc < numIcs && applyIc < numIcs && initIc < 16u && applyIc < 16u) {
+                    fm->leafKind = CH_LEAF_CTOR_APPLY_INIT;
+                    fm->leafAux = (uint8_t)((applyIc << 4) | initIc);
+                    return;
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+    }
+
+    if (op0 == CH_OP_LOAD_THIS && B_OF(w0) <= 1u) {
     const uint8_t rT = A_OF(w0);
 
     /* Patterns starting with LOAD_THIS rT; GET_PROP r1, rT, ext0 */
@@ -16488,11 +16705,18 @@ static void ch_interp_classify_leaf_impl(ChFuncMeta *fm) {
         fm->leafKind = CH_LEAF_THIS_SET_PROP_GLOBAL;
         return;
     }
-    /* 19. Plain constructor: LOAD_THIS rT + 1..6 `this.p = arg / int / imm` + LOAD_IMM undef; RET */
+    /* 19. Plain constructor: LOAD_THIS rT + optional `if (!p) p = 0` guards + 1..6 `this.p = arg / (arg?arg:0) / int / imm` + LOAD_IMM undef; RET */
     {
         uint32_t pc = 1u;
         uint32_t count = 0u;
-        while (pc < len && count < 6u) {
+        while (pc + 2u <= len &&
+               OP_OF(code[pc]) == CH_OP_JMP_TRUE && A_OF(code[pc]) < numParams && A_OF(code[pc]) < 8u &&
+               A_OF(code[pc]) != rT && SBX_OF(code[pc]) == 1 &&
+               OP_OF(code[pc + 1u]) == CH_OP_LOAD_INT && A_OF(code[pc + 1u]) == A_OF(code[pc]) &&
+               SBX_OF(code[pc + 1u]) == 0) {
+            pc += 2u;
+        }
+        while (pc < len && count < CH_CTOR_PLAN_MAX_PROPS) {
             const uint32_t wi = code[pc];
             const uint32_t opi = OP_OF(wi);
             if (opi == CH_OP_SET_PROP && pc + 2u <= len &&
@@ -16511,6 +16735,21 @@ static void ch_interp_classify_leaf_impl(ChFuncMeta *fm) {
                 count++;
                 continue;
             }
+            /* Ternary falsy-default-zero: `this.p = (arg ? arg : 0)` */
+            if (opi == CH_OP_JMP_FALSE && pc + 6u <= len &&
+                A_OF(wi) < numParams && A_OF(wi) != rT && SBX_OF(wi) == 2 &&
+                OP_OF(code[pc + 1u]) == CH_OP_MOVE && B_OF(code[pc + 1u]) == A_OF(wi) &&
+                A_OF(code[pc + 1u]) != rT && A_OF(code[pc + 1u]) >= numParams &&
+                OP_OF(code[pc + 2u]) == CH_OP_JMP && SBX_OF(code[pc + 2u]) == 1 &&
+                OP_OF(code[pc + 3u]) == CH_OP_LOAD_INT && A_OF(code[pc + 3u]) == A_OF(code[pc + 1u]) &&
+                SBX_OF(code[pc + 3u]) == 0 &&
+                OP_OF(code[pc + 4u]) == CH_OP_SET_PROP && A_OF(code[pc + 4u]) == rT &&
+                B_OF(code[pc + 4u]) == A_OF(code[pc + 1u]) && C_OF(code[pc + 4u]) == 0u &&
+                (code[pc + 5u] >> 16) < numIcs) {
+                pc += 6u;
+                count++;
+                continue;
+            }
             break;
         }
         if (count >= 1u && pc + 2u <= len &&
@@ -16521,11 +16760,137 @@ static void ch_interp_classify_leaf_impl(ChFuncMeta *fm) {
             return;
         }
     }
+    } /* end if (op0 == CH_OP_LOAD_THIS && B_OF(w0) <= 1u) */
+
+    /* 20. Pure straight-line numeric / property / 1-arg Math expression leaf (zero-frame). */
+    if (len <= 48u && fm->numRegs <= 16u && numParams <= 8u && fm->numUpvalues == 0u) {
+        uint16_t defMask = (uint16_t)((1u << numParams) - 1u);
+        int ok = 1;
+        uint32_t pc = 0u;
+        while (pc < len) {
+            const uint32_t cw = code[pc];
+            const uint32_t cop = OP_OF(cw);
+            const uint8_t ca = A_OF(cw), cb = B_OF(cw), cc = C_OF(cw);
+            if (ca >= 16u) { ok = 0; break; }
+            switch (cop) {
+                case CH_OP_LOAD_THIS:
+                    if (cb > 1u) { ok = 0; break; }
+                    defMask |= (uint16_t)(1u << ca);
+                    pc += 1u;
+                    break;
+                case CH_OP_LOAD_INT:
+                case CH_OP_LOAD_CONST:
+                    defMask |= (uint16_t)(1u << ca);
+                    pc += 1u;
+                    break;
+                case CH_OP_LOAD_IMM:
+                    if (cb > 3u) { ok = 0; break; }
+                    defMask |= (uint16_t)(1u << ca);
+                    pc += 1u;
+                    break;
+                case CH_OP_MOVE:
+                case CH_OP_NEG:
+                    if (cb >= 16u || (defMask & (1u << cb)) == 0u) { ok = 0; break; }
+                    defMask |= (uint16_t)(1u << ca);
+                    pc += 1u;
+                    break;
+                case CH_OP_GET_PROP:
+                    if (pc + 1u >= len || cb >= 16u || (defMask & (1u << cb)) == 0u ||
+                        (code[pc + 1u] >> 16) >= numIcs) { ok = 0; break; }
+                    defMask |= (uint16_t)(1u << ca);
+                    pc += 2u;
+                    break;
+                case CH_OP_GET_GLOBAL:
+                    if (pc + 1u >= len || (code[pc + 1u] >> 16) >= numIcs) { ok = 0; break; }
+                    defMask |= (uint16_t)(1u << ca);
+                    pc += 2u;
+                    break;
+                case CH_OP_ADD:
+                case CH_OP_SUB:
+                case CH_OP_MUL:
+                case CH_OP_DIV:
+                case CH_OP_BIT_AND:
+                case CH_OP_BIT_OR:
+                case CH_OP_BIT_XOR:
+                case CH_OP_SHL:
+                case CH_OP_SHR:
+                case CH_OP_USHR:
+                    if (cb >= 16u || cc >= 16u ||
+                        (defMask & (1u << cb)) == 0u || (defMask & (1u << cc)) == 0u) { ok = 0; break; }
+                    defMask |= (uint16_t)(1u << ca);
+                    pc += 1u;
+                    break;
+                case CH_OP_CALL_METHOD:
+                    if (pc + 1u >= len || cc != 1u || (uint32_t)cb + 1u >= 16u ||
+                        (defMask & (1u << cb)) == 0u || (defMask & (1u << (cb + 1u))) == 0u ||
+                        (code[pc + 1u] >> 16) >= numIcs) { ok = 0; break; }
+                    defMask |= (uint16_t)(1u << ca);
+                    pc += 2u;
+                    break;
+                case CH_OP_RET:
+                    if (pc + 1u != len || (defMask & (1u << ca)) == 0u) { ok = 0; break; }
+                    fm->leafKind = CH_LEAF_STRAIGHT_EXPR;
+                    fm->leafAux = (uint8_t)numParams;
+                    return;
+                default:
+                    ok = 0;
+                    break;
+            }
+            if (!ok) break;
+        }
+    }
+
+    /* 21. Void initializer safe for direct 1-frame dispatch from CH_LEAF_CTOR_APPLY_INIT
+     * (no new.target, no try/throw, no direct eval/call, single trailing `LOAD_IMM undef; RET`). */
+    if (len >= 4u && len <= 64u && fm->numUpvalues == 0u &&
+        OP_OF(code[len - 2u]) == CH_OP_LOAD_IMM && B_OF(code[len - 2u]) == 0u &&
+        OP_OF(code[len - 1u]) == CH_OP_RET && A_OF(code[len - 1u]) == A_OF(code[len - 2u])) {
+        int ok = 1;
+        uint32_t pc = 0u;
+        while (pc < len - 2u) {
+            const uint32_t cw = code[pc];
+            const uint32_t cop = OP_OF(cw);
+            switch (cop) {
+                case CH_OP_LOAD_THIS:
+                case CH_OP_LOAD_INT:
+                case CH_OP_LOAD_CONST:
+                case CH_OP_LOAD_IMM:
+                case CH_OP_LOAD_STR:
+                case CH_OP_MOVE:
+                case CH_OP_NEW_OBJECT:
+                case CH_OP_NEW_ARRAY:
+                case CH_OP_NEW_OBJ_BUF:
+                case CH_OP_NEW_ARR_BUF:
+                case CH_OP_ADD:
+                case CH_OP_SUB:
+                case CH_OP_MUL:
+                case CH_OP_DIV:
+                case CH_OP_NEG:
+                case CH_OP_CONSTRUCT:
+                    pc += 1u;
+                    break;
+                case CH_OP_GET_GLOBAL:
+                case CH_OP_GET_PROP:
+                case CH_OP_SET_PROP:
+                    pc += 2u;
+                    break;
+                default:
+                    ok = 0;
+                    break;
+            }
+            if (!ok) break;
+        }
+        if (ok && pc == len - 2u) {
+            fm->leafKind = CH_LEAF_CTOR_INIT_VOID;
+            fm->leafAux = 0u;
+            return;
+        }
+    }
 }
 
 void chamois_interp_classify_leaf(ChFuncMeta *fm) {
     ch_interp_classify_leaf_impl(fm);
-    if (fm != NULL && fm->leafKind == CH_LEAF_NONE) {
+    if (fm != NULL && (fm->leafKind == CH_LEAF_NONE || fm->leafKind == CH_LEAF_CTOR_APPLY_INIT)) {
         ch_interp_fuse_lazy_args(fm);
     }
 }
@@ -17084,7 +17449,36 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
             fused = CH_XOP_GET_PROP_NULLISH_JMP;
             fusedEnd = pc2 + 3u;
         } else if (op1 == CH_OP_GET_PROP && op2 == CH_OP_GET_PROP) {
-            fused = CH_XOP_GET_PROP2;
+            const uint32_t pc3 = pc2 + len2;
+            const uint8_t r1 = A_OF(w1), r2 = A_OF(w2);
+            if (pc3 < codeLen && r1 != r2 && r1 != B_OF(w2)) {
+                const uint32_t w3 = code[pc3];
+                const uint32_t op3 = OP_OF(w3);
+                if (op3 == CH_OP_ADD && ((B_OF(w3) == r1 && C_OF(w3) == r2) || (B_OF(w3) == r2 && C_OF(w3) == r1))) {
+                    fused = CH_XOP_GET_PROP2_ADD;
+                    fusedEnd = pc3 + 1u;
+                } else if (op3 == CH_OP_SUB && B_OF(w3) == r1 && C_OF(w3) == r2) {
+                    fused = CH_XOP_GET_PROP2_SUB;
+                    fusedEnd = pc3 + 1u;
+                } else if (op3 == CH_OP_MUL && ((B_OF(w3) == r1 && C_OF(w3) == r2) || (B_OF(w3) == r2 && C_OF(w3) == r1))) {
+                    fused = CH_XOP_GET_PROP2_MUL;
+                    fusedEnd = pc3 + 1u;
+                } else {
+                    fused = CH_XOP_GET_PROP2;
+                }
+            } else {
+                fused = CH_XOP_GET_PROP2;
+            }
+        } else if (op1 == CH_OP_GET_PROP && op2 == CH_OP_MUL && (B_OF(w2) == A_OF(w1) || C_OF(w2) == A_OF(w1))) {
+            fused = CH_XOP_GET_PROP_MUL;
+        } else if (op1 == CH_OP_ADD && op2 == CH_OP_LOAD_STR && A_OF(w2) != A_OF(w1) && pc2 + 1u < codeLen) {
+            const uint32_t w3 = code[pc2 + 1u];
+            if (OP_OF(w3) == CH_OP_ADD && B_OF(w3) == A_OF(w1) && C_OF(w3) == A_OF(w2) &&
+                (A_OF(w3) == A_OF(w1) ||
+                 ch_interp_reg_dead_soon_static(code, code + pc2 + 2u, code + codeLen, A_OF(w1)))) {
+                fused = CH_XOP_ADD_STR3;
+                fusedEnd = pc2 + 2u;
+            }
         } else if (op1 == CH_OP_NEW_CLOSURE &&
                    ((op2 == CH_OP_SET_CL_UPVAL && A_OF(w2) == A_OF(w1)) ||
                     (op2 == CH_OP_GET_UPVAL && A_OF(w2) != A_OF(w1) && pc2 + 1u < codeLen &&
@@ -17251,6 +17645,10 @@ void chamois_interp_unfuse_copy(const uint32_t *src, uint32_t *dst, uint32_t cod
             } else {
                 switch (op) {
                     case CH_XOP_GET_PROP2:
+                    case CH_XOP_GET_PROP2_ADD:
+                    case CH_XOP_GET_PROP2_SUB:
+                    case CH_XOP_GET_PROP2_MUL:
+                    case CH_XOP_GET_PROP_MUL:
                     case CH_XOP_GET_PROP_MEGA:
                     case CH_XOP_GET_PROP_PRIM:
                     case CH_XOP_GET_PROP_PROTO:
@@ -17284,7 +17682,9 @@ void chamois_interp_unfuse_copy(const uint32_t *src, uint32_t *dst, uint32_t cod
                     case CH_XOP_SET_ELEM_BYVAL:
                     case CH_XOP_SET_ELEM_MOVE:
                         canonOp = CH_OP_SET_ELEM; break;
-                    case CH_XOP_ADD_MOVE: canonOp = CH_OP_ADD; break;
+                    case CH_XOP_ADD_MOVE:
+                    case CH_XOP_ADD_STR3:
+                        canonOp = CH_OP_ADD; break;
                     case CH_XOP_SUB_MOVE: canonOp = CH_OP_SUB; break;
                     case CH_XOP_MUL_MOVE:
                     case CH_XOP_MUL_ADD:

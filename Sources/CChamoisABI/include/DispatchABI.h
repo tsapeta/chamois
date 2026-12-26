@@ -1426,6 +1426,25 @@ typedef struct {
     uint32_t padFast;
 } ChCtorInitCacheEntry;
 
+#define CH_CTOR_PLAN_CACHE_SIZE 64u
+#define CH_CTOR_PLAN_MAX_PROPS  6u
+/* Direct-mapped constructor leaf allocation plan: caches resolved final shape, inline slot indices,
+ * and property sources for CH_LEAF_CTOR_SET_PROPS (and single-prop setter ctors) across calls.
+ * Validated by (fnId, protoOff, epoch == vm->picEpoch, cap). Nursery protoOff sets
+ * vm->hasNurseryMethodInPIC so minor GC bumps vm->picEpoch. */
+typedef struct {
+    uint32_t fnId;
+    uint32_t protoOff;
+    uint32_t epoch;
+    uint32_t finalShape;
+    uint16_t cap;
+    uint8_t count;
+    uint8_t contiguous; /* 1 when slots[k] == k for all k < count */
+    uint8_t slots[CH_CTOR_PLAN_MAX_PROPS];
+    uint8_t srcKind[CH_CTOR_PLAN_MAX_PROPS]; /* 0=arg, 1=falsy-zero-arg, 2=int16, 3=imm */
+    int16_t srcVal[CH_CTOR_PLAN_MAX_PROPS];
+} ChCtorPlanEntry;
+
 #define CH_ARGS_MAP_CACHE_SIZE 64u
 #define CH_ARGS_MAP_CACHE_INDEX(fromShape, idx) ((((fromShape) * 7u) + (idx)) & (CH_ARGS_MAP_CACHE_SIZE - 1u))
 
@@ -2047,6 +2066,8 @@ struct ChVmState {
     uint32_t remCap;
     /* Direct-mapped cache for forwarding constructor wrappers (zeroed on init and checkpoint restore). */
     ChCtorInitCacheEntry ctorInitCache[CH_CTOR_INIT_CACHE_SIZE];
+    /* Direct-mapped cache for resolved zero-frame constructor leaf plans (zeroed on init and checkpoint restore). */
+    ChCtorPlanEntry ctorPlanCache[CH_CTOR_PLAN_CACHE_SIZE];
 };
 
 static inline ChTryHandler *ch_frame_try_stack(const ChVmState *vm, const ChCallFrame *fp) {
@@ -8277,7 +8298,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_method_mega_cold(
                             ChCellHeader ch;
                             memcpy(&ch, cage + clOff, sizeof(ch));
                             if ((ch.flags & CH_FLAG_CLASS_CTOR) == 0u && (ch.extra & CH_UNMAT_FN_BIT) == 0u) {
-                                if (clOff >= vm->nurseryStart) {
+                                if ((ch.flags & CH_FLAG_OLD_GEN) == 0u) {
                                     ((ChVmState *)vm)->hasNurseryMethodInPIC = 1u;
                                 }
                                 e->slot = clOff;
@@ -8707,15 +8728,19 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_lookup_ctor_init_wrappe
         const ChMegaGetEntry *me = &vm->megaGetCache[CH_MEGA_GET_INDEX(0u ^ protoOff, gAtom)];
         uint32_t mek = me->kindEpoch & 0xffu;
         if (__builtin_expect(me->shapeId == 0u && me->atomId == gAtom && me->aux == protoOff &&
-                             (me->kindEpoch >> 8) == epoch && me->holderShape == po.header.extra, 1)) {
-            if (__builtin_expect(mek == CH_PIC_PROTO_INLINE && me->slot < po.header.aux, 1)) {
-                memcpy(&initSv, cage + protoOff + sizeof(ChObjectCell) + (size_t)me->slot * 4u, 4);
-            } else if (mek == CH_PIC_PROTO_OVERFLOW && (me->slot >> 16) == 0u && po.overflow != 0u) {
-                uint32_t sIdx = me->slot & 0xffffu;
-                ChSmallValueArrayCell ovf;
-                memcpy(&ovf, cage + po.overflow, sizeof(ovf));
-                if (ovf.header.kind == CH_CELL_SV_ARRAY && sIdx < ovf.len) {
-                    memcpy(&initSv, cage + po.overflow + sizeof(ChSmallValueArrayCell) + (size_t)sIdx * 4u, 4);
+                             (me->kindEpoch >> 8) == epoch, 1)) {
+            if (mek == CH_PIC_PROTO_METHOD && me->slot != 0u) {
+                initSv = me->slot | CH_STAG_CLOSURE;
+            } else if (me->holderShape == po.header.extra) {
+                if (__builtin_expect(mek == CH_PIC_PROTO_INLINE && me->slot < po.header.aux, 1)) {
+                    memcpy(&initSv, cage + protoOff + sizeof(ChObjectCell) + (size_t)me->slot * 4u, 4);
+                } else if (mek == CH_PIC_PROTO_OVERFLOW && (me->slot >> 16) == 0u && po.overflow != 0u) {
+                    uint32_t sIdx = me->slot & 0xffffu;
+                    ChSmallValueArrayCell ovf;
+                    memcpy(&ovf, cage + po.overflow, sizeof(ovf));
+                    if (ovf.header.kind == CH_CELL_SV_ARRAY && sIdx < ovf.len) {
+                        memcpy(&initSv, cage + po.overflow + sizeof(ChSmallValueArrayCell) + (size_t)sIdx * 4u, 4);
+                    }
                 }
             }
         }
@@ -8725,7 +8750,10 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_lookup_ctor_init_wrappe
             uint32_t ek = e->kindEpoch & 0xffu;
             if (ek == CH_PIC_EMPTY || e->shapeId == CH_PIC_MEGA_SENTINEL) break;
             if (e->shapeId != 0u || e->aux != protoOff || (e->kindEpoch >> 8) != epoch) continue;
-            if (ek == CH_PIC_PROTO_INLINE && e->slot < po.header.aux) {
+            if (ek == CH_PIC_PROTO_METHOD && e->slot != 0u) {
+                initSv = e->slot | CH_STAG_CLOSURE;
+                break;
+            } else if (ek == CH_PIC_PROTO_INLINE && e->slot < po.header.aux) {
                 memcpy(&initSv, cage + protoOff + sizeof(ChObjectCell) + (size_t)e->slot * 4u, 4);
                 break;
             } else if (ek == CH_PIC_PROTO_OVERFLOW && (e->slot >> 16) == 0u && po.overflow != 0u) {
@@ -8758,7 +8786,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_lookup_ctor_init_wrappe
                          ifm->pad1 != (uint16_t)vm->padFast, 0)) {
         return 0;
     }
-    if (initClOff >= vm->nurseryStart || protoOff >= vm->nurseryStart) {
+    if ((icl.header.flags & CH_FLAG_OLD_GEN) == 0u || (po.header.flags & CH_FLAG_OLD_GEN) == 0u) {
         ((ChVmState *)vm)->hasNurseryMethodInPIC = 1u;
     }
     uint32_t cidx = ((protoOff >> 3) ^ wFnId) & (CH_CTOR_INIT_CACHE_SIZE - 1u);

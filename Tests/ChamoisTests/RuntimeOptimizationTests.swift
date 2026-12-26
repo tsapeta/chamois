@@ -1393,7 +1393,7 @@ struct RuntimeOptimizationTests {
         let fork = try cp.fork()
         #expect(fork.heap.countUnstampedOldGenCells() == 0)
 
-        // 3. Opt-in JIT on growable heap must stamp all direct-window cells safely before any GC/checkpoint.
+        // 3. Opt-in JIT on growable heap must stamp all direct-window cells with zero sweeps before any GC/checkpoint.
         let jitVm = JSVM(nurseryBytes: 2 * 1024 * 1024, oldSemiSpaceBytes: 6 * 1024 * 1024, maxOldSemiSpaceBytes: 128 * 1024 * 1024)
         jitVm.jitEnabled = true
         let jitGot = jitVm.readString(try jitVm.evaluate(js)) ?? ""
@@ -2103,5 +2103,454 @@ struct RuntimeOptimizationTests {
         """
         let res = try runAcrossModes(js, moduleName: "allsmi_regexp_w4")
         #expect(res == "40800|true,abc,true,false,true,false,true,false|true:2:false:0:false:true:3:3|0:0:0:0|hello,plain,hi,ok|XXa/Xba/Xab/Xbaba/16/10/162/9/216/12/30/10/X foobar bar_foo X! X/24/pre[]mid[]post/# abc # def # ghi #/true/true/false/true|40:patched-exec:patched-replace")
+    }
+
+    @Test("Track 1 interpreter ctorPlanCache, fused GET_PROP2/ADD_STR3 ops, straight-expr leaves, and checkpoint rollback")
+    func testInterpreterCtorPlansFusedOpsAndLeaves() throws {
+        let js = """
+        // 1. ChCtorPlanEntry + CH_LEAF_CTOR_APPLY_INIT + CH_LEAF_CTOR_INIT_VOID + Function.prototype.apply override.
+        function makeClass(proto) {
+            function C() { this.initialize.apply(this, arguments); }
+            C.prototype = proto;
+            return C;
+        }
+        const Vec = makeClass({
+            initialize(x, y, z) { this.x = x; this.y = y; this.z = z; },
+            dot(o) { return this.x * o.x + this.y * o.y + this.z * o.z; },
+            normSq() { return this.x * this.x + this.y * this.y + this.z * this.z; },
+        });
+        function VoidCtor(a, b) { this.a = a; this.b = b; }
+        VoidCtor.prototype.diff = function(o) { return this.a - o.a; };
+        VoidCtor.prototype.sum = function(o) { return this.a + o.a; };
+        VoidCtor.prototype.prod = function(o) { return this.a * o.b; };
+
+        let vAcc = 0, vcAcc = 0;
+        for (let i = 0; i < 300; i++) {
+            const v1 = new Vec(i, i + 1, i + 2);
+            const v2 = new Vec(1, 2, 3);
+            vAcc += v1.dot(v2) + v2.normSq();
+            const c1 = new VoidCtor(i + 0.5, 2);
+            const c2 = new VoidCtor(1.5, 3);
+            vcAcc += c1.diff(c2) + c1.sum(c2) + c1.prod(c2);
+        }
+
+        // 2. CH_XOP_ADD_STR3: string+num+string vs num+num+string (must add numbers first!).
+        function addStr3a(a, b) { return "p=" + a + ":q=" + b; }
+        function addStr3b(a, b) { return a + b + "!"; }
+        let s3 = "";
+        for (let i = 0; i < 150; i++) {
+            s3 = addStr3a(i, i + 0.5) + "|" + addStr3b(i, 10) + "|" + addStr3b("x", 10);
+        }
+
+        // 3. CH_XOP_GET_PROP2_{ADD,SUB,MUL} and GET_PROP_MUL edge cases (-0, NaN, getters).
+        let gTicks = 0;
+        const withGetter = { get a() { gTicks++; return 7; }, b: 6 };
+        const withNegZero = { a: -0.0, b: -0.0 };
+        const withNan = { a: NaN, b: 2 };
+        function pAdd(o) { return o.a + o.b; }
+        function pSub(o) { return o.a - o.b; }
+        function pMul(o) { return o.a * o.b; }
+        for (let i = 0; i < 120; i++) {
+            pAdd({ a: i, b: 1 });
+            pSub({ a: i, b: 1 });
+            pMul({ a: i, b: 2 });
+        }
+        const edgeProps = [
+            pAdd(withGetter), pSub(withGetter), pMul(withGetter), gTicks,
+            Object.is(pAdd(withNegZero), -0), Object.is(pMul({ a: -0.0, b: 2 }), -0),
+            Number.isNaN(pMul(withNan)),
+        ].join(",");
+
+        // 4. Override Function.prototype.apply mid-run and ensure ctorPlanCache / CH_LEAF_CTOR_APPLY_INIT bails out!
+        const origApply = Function.prototype.apply;
+        let applyHooked = 0;
+        Function.prototype.apply = function(thisArg, argArr) {
+            applyHooked++;
+            return origApply.call(this, thisArg, argArr);
+        };
+        const afterHook = new Vec(10, 20, 30);
+        Function.prototype.apply = origApply;
+
+        [vAcc, vcAcc, s3, edgeProps, applyHooked, afterHook.x + afterHook.y + afterHook.z].join("|");
+        """
+        let expected = try runAcrossModes(js, moduleName: "track1_interp_ctor_fused")
+        #expect(expected == "275700|225000|p=149:q=149.5|159!|x10!|13,1,42,3,true,true,true|1|60")
+
+        // Verify VMCheckpoint rollback & fork clear ctorPlanCache cleanly.
+        let vm = JSVM()
+        _ = try vm.evaluate("""
+            function P(x) { this.x = x; }
+            function makeP(n) { let s = 0; for (let i = 0; i < n; i++) s += new P(i).x; return s; }
+            makeP(200);
+        """)
+        let cp = try vm.checkpoint()
+        let v1 = try vm.evaluate("P.prototype.extra = 5; makeP(50) + new P(1).extra;")
+        #expect(v1.asNumber == 1230.0)
+        try vm.rollback(to: cp)
+        let v2 = try vm.evaluate("new P(1).extra === undefined;")
+        #expect(v2.asBool == true)
+        let forked = try cp.fork()
+        let v3 = try forked.evaluate("makeP(50);")
+        #expect(v3.asNumber == 1225.0)
+    }
+
+    @Test("JIT Wave 2.1 diagonal wavefront 2D grid stencil and Wave 2.2 Tier A int loop soundness")
+    func testJitGridStencilAndTierAIntLoopSoundness() throws {
+        let js = """
+        // 1. 2D Gauss-Seidel relaxation stencil (matches NavierStokes lin_solve pattern).
+        function linSolve(width, height, x, x0, a, c) {
+            const invC = 1 / c;
+            const rowSize = width + 2;
+            for (let k = 0; k < 5; k++) {
+                for (let j = 1; j <= height; j++) {
+                    const lastRow = (j - 1) * rowSize;
+                    let currentRow = j * rowSize;
+                    const nextRow = (j + 1) * rowSize;
+                    let lastX = x[currentRow];
+                    currentRow++;
+                    for (let i = 1; i <= width; i++) {
+                        lastX = x[currentRow] = (x0[currentRow] + a * (lastX + x[currentRow + 1] + x[lastRow + i] + x[nextRow + i])) * invC;
+                        currentRow++;
+                    }
+                }
+            }
+            let sum = 0;
+            for (let i = 0; i < x.length; i++) sum += x[i];
+            return sum;
+        }
+        function makeGrid(w, h, seed) {
+            const arr = new Array((w + 2) * (h + 2));
+            for (let i = 0; i < arr.length; i++) arr[i] = ((i * 17 + seed) % 13) * 0.25;
+            return arr;
+        }
+        // Multiple-of-8 (16x16), non-multiple-of-8 (11x9), a == 1.0 and a == 0.25.
+        let r16a1 = 0, r11a025 = 0;
+        for (let iter = 0; iter < 12; iter++) {
+            r16a1 = linSolve(16, 16, makeGrid(16, 16, 1), makeGrid(16, 16, 3), 1.0, 4.0);
+            r11a025 = linSolve(11, 9, makeGrid(11, 9, 2), makeGrid(11, 9, 5), 0.25, 2.0);
+        }
+        // Edge cases: aliasing x === x0, NaN & -0.0, short array, frozen array.
+        const aliasArr = makeGrid(8, 8, 7);
+        const rAlias = linSolve(8, 8, aliasArr, aliasArr, 1.0, 4.0);
+        const nanX = makeGrid(8, 8, 1);
+        const nanX0 = makeGrid(8, 8, 2);
+        nanX0[25] = NaN;
+        const rNan = Number.isNaN(linSolve(8, 8, nanX, nanX0, 1.0, 4.0));
+        const frozenX = Object.freeze(makeGrid(8, 8, 1));
+        const rFrozen = linSolve(8, 8, frozenX, makeGrid(8, 8, 2), 1.0, 4.0);
+
+        // 2. Tier A int64_t loop: BCE, widening, -0.0 observability, MADD, duplicate GET_ELEM (d26), 11th GP reg.
+        function am3Like(a, i, x, w, j, c, n) {
+            const xl = x & 0x3fff, xh = x >> 14;
+            while (--n >= 0) {
+                const l = a[i] & 0x3fff;
+                const h = a[i++] >> 14;
+                const m = xh * l + h * xl;
+                const lo = xl * l + ((m & 0x3fff) << 14) + w[j] + c;
+                c = (lo >> 28) + (m >> 14) + xh * h;
+                w[j++] = lo & 0xfffffff;
+            }
+            return c;
+        }
+        function negZeroMulCheck(a, n) {
+            let last = 0;
+            for (let i = 0; i < n; i++) {
+                last = a[i] * -1;
+            }
+            return Object.is(last, -0);
+        }
+        const bigA = [], bigW = [];
+        for (let i = 0; i < 64; i++) { bigA.push((i * 1234567) & 0xfffffff); bigW.push((i * 7654321) & 0xfffffff); }
+        let carrySum = 0;
+        for (let r = 0; r < 120; r++) {
+            carrySum += am3Like(bigA, 0, 0x1234567, bigW, 0, 0, 64);
+        }
+        // Mid-loop non-numeric bailout inside am3Like must still preserve exact JS semantics.
+        const mixedA = [1, 2, "3", 4], mixedW = [0, 0, 0, 0];
+        const mixedCarry = am3Like(mixedA, 0, 5, mixedW, 0, 0, 4);
+        let nzOk = true;
+        for (let r = 0; r < 80; r++) {
+            if (!negZeroMulCheck([1, 2, 3, 0], 4)) nzOk = false;
+        }
+
+        [
+            r16a1.toFixed(6), r11a025.toFixed(6), rAlias.toFixed(6),
+            rNan, rFrozen.toFixed(6),
+            carrySum, bigW[0], bigW[63], mixedCarry, mixedW.join(","), nzOk,
+        ].join("|");
+        """
+        let expected = try runAcrossModes(js, moduleName: "jit_stencil_tier_a")
+
+        // Verify with low JIT threshold, small nursery, and fuel limit.
+        let jitVm = JSVM(nurseryBytes: 16_384, oldSemiSpaceBytes: 8 * 1024 * 1024)
+        jitVm.jitEnabled = true
+        jitVm.jitThreshold = 2
+        let gotJit = jitVm.readString(try jitVm.evaluate(js)) ?? ""
+        #expect(gotJit == expected)
+
+        let fuelVm = JSVM()
+        fuelVm.jitEnabled = true
+        fuelVm.jitThreshold = 2
+        fuelVm.setFuelBudget(50_000_000)
+        let gotFuel = fuelVm.readString(try fuelVm.evaluate(js)) ?? ""
+        #expect(gotFuel == expected)
+    }
+
+    @Test("JIT Wave 3.1-3.5C epoch-guarded CALL_METHOD, this-prop CSE, split slabs, and fast paths under GC stress")
+    func testJitEpochGuardsThisCseAndFastPaths() throws {
+        let js = """
+        // 1. Epoch-guarded 1-hop CALL_METHOD: proto overwrite, Object.setPrototypeOf, sibling subclasses,
+        //    multi-hop inheritance, and >4 proto mutations (forcing permanent fallback to shape guards).
+        function Base() {}
+        Base.prototype.kind = function() { return "base:" + this.v; };
+        function SubA(v) { this.v = v; }
+        SubA.prototype = Object.create(Base.prototype);
+        SubA.prototype.run = function(x) { return this.v + x; };
+        function SubB(v) { this.v = v; }
+        SubB.prototype = Object.create(Base.prototype);
+        SubB.prototype.run = function(x) { return this.v * x; };
+
+        function callRun(o, x) { return o.run(x); }
+        function callKind(o) { return o.kind(); }
+        let s1 = 0;
+        const a1 = new SubA(10), b1 = new SubB(10);
+        for (let i = 0; i < 300; i++) {
+            s1 += callRun(a1, 3) + callRun(b1, 3);
+        }
+        // Overwrite prototype method >5 times to exercise epoch refresh + fallback to shape-chain guard.
+        let mutResults = [];
+        for (let m = 1; m <= 6; m++) {
+            SubA.prototype.run = function(x) { return this.v + x + m * 100; };
+            let acc = 0;
+            for (let i = 0; i < 80; i++) acc += callRun(a1, 2);
+            mutResults.push(acc);
+        }
+        // Object.setPrototypeOf changes receiver's prototype without changing shape!
+        const sw = new SubA(5);
+        SubA.prototype.run = function(x) { return this.v + x; };
+        const beforeSetProto = callRun(sw, 4);
+        Object.setPrototypeOf(sw, SubB.prototype);
+        const afterSetProto = callRun(sw, 4);
+        const multiHop = callKind(a1) + "/" + callKind(b1);
+
+        // 2. Intra-BB `this.<atom>` CSE edge cases: getters, setters, aliasing non-this SET_PROP,
+        //    SET_ELEM on this, SET_GLOBAL with sloppy this===globalThis, frozen/non-writable writes.
+        function CseObj(x, y, z) { this.x = x; this.y = y; this.z = z; }
+        CseObj.prototype.readTwice = function() {
+            const a = this.x;
+            const b = this.y;
+            const c = this.z;
+            const d = this.x;
+            return a + b + c + d;
+        };
+        CseObj.prototype.writeThenRead = function(v) {
+            this.x = v;
+            return this.x + this.y;
+        };
+        CseObj.prototype.aliasWrite = function(other) {
+            const a = this.x;
+            other.x = a + 50;
+            return a + this.x;
+        };
+        CseObj.prototype.elemWrite = function() {
+            const a = this.x;
+            this["x"] = a + 7;
+            return a + this.x;
+        };
+
+        let cseSum = 0;
+        const co = new CseObj(1, 2, 3);
+        for (let i = 0; i < 300; i++) {
+            cseSum += co.readTwice() + co.writeThenRead(i % 5);
+        }
+        // Getter on `this.y` mutates `this.x`, followed by benign data read `this.z`, then second read of `this.x`!
+        let getterRan = 0;
+        const trapObj = {
+            x: 10,
+            z: 3,
+            get y() { getterRan++; this.x = 999; return 1; },
+        };
+        Object.setPrototypeOf(trapObj, CseObj.prototype);
+        const getterCse = trapObj.readTwice(); // must be 10 + 1 + 3 + 999 = 1013!
+
+        // Setter with side effect followed by `this.x`.
+        const setTrap = { _x: 0, y: 5, get x() { return this._x; }, set x(v) { this._x = v * 10; } };
+        Object.setPrototypeOf(setTrap, CseObj.prototype);
+        const setterCse = setTrap.writeThenRead(4); // must be 40 + 5 = 45!
+
+        // Frozen object sloppy write followed by read must still return original value.
+        const frozenCo = Object.freeze(new CseObj(7, 8, 9));
+        const frozenCse = frozenCo.writeThenRead(123); // must be 7 + 8 = 15!
+
+        // Aliasing non-this write (`other === this`) and SET_ELEM write.
+        const alObj = new CseObj(10, 0, 0);
+        const aliasCse = alObj.aliasWrite(alObj); // 10 + 60 = 70
+        const elemCse = alObj.elemWrite();        // 60 + 67 = 127
+
+        // Sloppy `this === globalThis` with SET_GLOBAL between two `this.gCse` reads + double sloppy LOAD_THIS.
+        var gCse = 1;
+        function sloppyGlobalTest() {
+            const a = this.gCse;
+            gCse = a + 10;
+            const b = this.gCse;
+            const sameThis = (this === globalThis);
+            return a + ":" + b + ":" + sameThis;
+        }
+        let sloppyRes = "";
+        for (let i = 0; i < 120; i++) {
+            gCse = i;
+            sloppyRes = sloppyGlobalTest.call(null);
+        }
+
+        // 3. `== null` / `!= null` peephole, CH_SV_NULL unpack, shared unpackTail, isTailRet + throw across split slabs.
+        function eqNullChecks(v) { return (v == null ? "T" : "F") + (v != null ? "T" : "F"); }
+        const nullVals = [null, undefined, false, true, 0, -0, "", NaN, {}];
+        let nullRes = "";
+        for (let r = 0; r < 60; r++) {
+            nullRes = nullVals.map(eqNullChecks).join(",");
+        }
+        const bag = { n: null, s: "hi", f: function() { return 42; }, d: 3.141592653589793, b: true, u: undefined };
+        function readBag(o) { return [o.n === null, o.s, o.f(), o.d, o.b, o.u === undefined].join(":"); }
+        let bagRes = "";
+        for (let r = 0; r < 120; r++) bagRes = readBag(bag);
+
+        function tailThrowInner(x) { if (x < 0) throw new RangeError("neg"); return x * 2; }
+        function tailCaller(x) { return tailThrowInner(x); }
+        let tailOk = 0, tailCaught = 0;
+        for (let i = 0; i < 150; i++) {
+            try {
+                tailOk += tailCaller(i === 140 ? -1 : 3);
+            } catch (e) {
+                if (e instanceof RangeError) tailCaught++;
+            }
+        }
+
+        // 4. `new Array()` / `new Array(n)`, Function.prototype.call, SET_ELEM hole fill + polluted Array.prototype setter,
+        //    inline UTF-8 string equality, and Math.max/min/pow + charCodeAt/charAt.
+        let arrLens = [];
+        for (let r = 0; r < 60; r++) {
+            const a0 = new Array();
+            const a4 = new Array(4);
+            const a17 = new Array(17);
+            const aBig = new Array(1025);
+            if (r === 59) arrLens = [a0.length, a4.length, 0 in a4, a17.length, aBig.length];
+        }
+        let negArrErr = 0, floatArrErr = 0;
+        try { new Array(-1); } catch (e) { if (e instanceof RangeError) negArrErr++; }
+        try { new Array(1.5); } catch (e) { if (e instanceof RangeError) floatArrErr++; }
+        const negZeroArr = new Array(-0.0).length;
+
+        function strictThis(a) { "use strict"; return typeof this + ":" + a; }
+        let fnCallRes = "";
+        for (let r = 0; r < 100; r++) {
+            fnCallRes = strictThis.call(null, r) + "|" + strictThis.call(42, r) + "|" + strictThis.call({ k: 1 }, r);
+        }
+
+        // SET_ELEM hole fill on pristine vs polluted Array.prototype[1] setter.
+        function writeHole(arr, idx, v) { arr[idx] = v; }
+        const holeArr = new Array(4);
+        for (let r = 0; r < 100; r++) writeHole(holeArr, 1, r);
+        let protoSetterHits = 0;
+        Object.defineProperty(Array.prototype, "1", {
+            configurable: true,
+            set(v) { protoSetterHits += v; },
+        });
+        const holeArr2 = new Array(4);
+        writeHole(holeArr2, 1, 77);
+        delete Array.prototype[1];
+
+        // UTF-8 string equality (short, >= 8B, non-ASCII) + Math/String inline helpers.
+        function eqStr(a, b) { return a === b; }
+        let eqRes = [];
+        const sLong1 = "abcdefghijklmnop" + "qrst";
+        const sLong2 = "abcdefghijklmno" + "pqrst";
+        const sLong3 = "abcdefghijklmnop" + "qrsX";
+        const sUtf1 = "zażółć gęślą" + " jaźń";
+        const sUtf2 = "zażółć " + "gęślą jaźń";
+        for (let r = 0; r < 100; r++) {
+            if (r === 99) {
+                eqRes = [
+                    eqStr("abc", "a" + "bc"), eqStr("abc", "abX"),
+                    eqStr(sLong1, sLong2), eqStr(sLong1, sLong3),
+                    eqStr(sUtf1, sUtf2),
+                    Math.max(3, 9), Math.min(3, 9), Math.pow(2, 10),
+                    "hello".charCodeAt(1), "hello".charAt(4),
+                ];
+            }
+        }
+
+        [
+            s1, mutResults.join(","), beforeSetProto, afterSetProto, multiHop,
+            cseSum, getterRan, getterCse, setterCse, frozenCse, aliasCse, elemCse, sloppyRes,
+            nullRes, bagRes, tailOk + ":" + tailCaught,
+            arrLens.join(","), negArrErr, floatArrErr, negZeroArr, fnCallRes,
+            holeArr[1], protoSetterHits, eqRes.join(","),
+        ].join("|");
+        """
+        let expected = try runAcrossModes(js, moduleName: "jit_wave3_epoch_cse_fastpaths")
+
+        // Verify JIT with 4 KiB nursery (triggers frequent minor GCs & nursery proto/closure promotion),
+        // gcStress = true, explicit major GC, and VMCheckpoint rollback/fork.
+        let smallVm = JSVM(nurseryBytes: 4096, oldSemiSpaceBytes: 8 * 1024 * 1024)
+        smallVm.jitEnabled = true
+        smallVm.jitThreshold = 2
+        #expect(smallVm.readString(try smallVm.evaluate(js)) == expected)
+        #expect(smallVm.heap.minorGCs > 0)
+
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 8 * 1024 * 1024)
+        stressVm.jitEnabled = true
+        stressVm.jitThreshold = 2
+        stressVm.heap.gcStress = true
+        #expect(stressVm.readString(try stressVm.evaluate(js)) == expected)
+
+        // Explicit major GC between JIT calls with epoch-guarded 1-hop CALL_METHOD must stay exact.
+        let majorVm = JSVM()
+        majorVm.jitEnabled = true
+        majorVm.jitThreshold = 2
+        _ = try majorVm.evaluate("""
+            function Box(v) { this.v = v; }
+            Box.prototype.get = function(k) { return this.v + k; };
+            function sumBoxes(b) { let s = 0; for (let i = 0; i < 200; i++) s += b.get(i); return s; }
+            const gBox = new Box(10);
+            sumBoxes(gBox);
+        """)
+        try majorVm.collectMajorGC()
+        let afterMajor = try majorVm.evaluate("sumBoxes(gBox);")
+        #expect(afterMajor.asNumber == 21_900.0)
+        let jitCp = try majorVm.checkpoint()
+        _ = try majorVm.evaluate("Box.prototype.get = function(k) { return 9999; };")
+        #expect((try majorVm.evaluate("sumBoxes(gBox);")).asNumber == 1_999_800.0)
+        try majorVm.rollback(to: jitCp)
+        #expect((try majorVm.evaluate("sumBoxes(gBox);")).asNumber == 21_900.0)
+
+        // Verify pure JIT + interpreter inline allocs stamp vm->allocFlags with zero ch_gc_stamp_old_gen sweeps!
+        let directJs = """
+        function Node(k, a, b) { this.key = k; this.a = a; this.b = b; }
+        function buildPure(n) {
+            let head = null;
+            for (let i = 0; i < n; i++) {
+                const arr = [0, 1, 2, 3];
+                const obj = { x: i + 0.5, tag: "n-" + i + "-k", list: arr };
+                head = new Node(i + 0.25, obj, head);
+            }
+            let sum = 0, count = 0;
+            for (let cur = head; cur !== null; cur = cur.b) {
+                if ((count & 255) === 0) sum += cur.key + cur.a.x;
+                count++;
+            }
+            return sum.toFixed(2) + "|" + count;
+        }
+        buildPure(50000);
+        """
+        for useJit in [false, true] {
+            let dvm = JSVM(nurseryBytes: 2 * 1024 * 1024, oldSemiSpaceBytes: 6 * 1024 * 1024, maxOldSemiSpaceBytes: 128 * 1024 * 1024)
+            dvm.jitEnabled = useJit
+            let out = dvm.readString(try dvm.evaluate(directJs)) ?? ""
+            #expect(out.hasSuffix("|50000"))
+            #expect(dvm.heap.directWindowCount > 0)
+            _ = try dvm.checkpoint()
+            #expect(dvm.heap.directStampSweeps == 0, "expected zero stamp sweeps for jit=\(useJit)")
+            #expect(dvm.heap.countUnstampedOldGenCells() == 0)
+        }
     }
 }

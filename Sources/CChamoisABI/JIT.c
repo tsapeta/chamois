@@ -65,18 +65,26 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
  * Executable Code Arena & VM-Scoped JIT State
  * ------------------------------------------------------------------------- */
 
-#define CH_JIT_CHUNK_SIZE        (4u * 1024u * 1024u)
+#define CH_JIT_CHUNK_SIZE        (16u * 1024u * 1024u)
 #define CH_JIT_DEFAULT_THRESHOLD 128u
 #define CH_JIT_MAX_CODE_LEN      16384u
 #define CH_JIT_HOT_DONE          0xFFFFu
 #define CH_JIT_FAST_ENTRY_WORDS  32u
 #define CH_JIT_FAST_ENTRY_BYTES  (CH_JIT_FAST_ENTRY_WORDS * 4u) /* 128 bytes */
 
+#define CH_JIT_SLAB_SIZE         (1024u * 1024u)
+#define CH_JIT_SLAB_HALF         (512u * 1024u)
+#define CH_JIT_SLAB_MAX_HALF     (CH_JIT_SLAB_HALF - 64u)
+
 typedef struct ChJitChunk {
     struct ChJitChunk *next;
     uint8_t *base;
     size_t size;
     size_t used;
+    size_t slabBase;
+    size_t hotUsed;
+    size_t coldUsed;
+    int isSplit;
 } ChJitChunk;
 
 typedef struct ChJitDataBlock {
@@ -88,10 +96,42 @@ typedef struct {
     ChJitChunk *chunks;
     ChJitDataBlock *dataBlocks;
     uint16_t *hotness;
+    uint32_t *compiledEpoch;
+    uint8_t  *recompiled;
+    uint16_t *missCount;
+    uint8_t  *noArgs;
     uint32_t hotnessCap;
     uint32_t compiledCount;
     uint32_t compileDepth;
 } ChJitState;
+
+static int ch_jit_ensure_meta(ChJitState *st, uint32_t fnId) {
+    if (fnId < st->hotnessCap) return 1;
+    uint32_t newCap = st->hotnessCap ? st->hotnessCap * 2u : 256u;
+    while (newCap <= fnId) newCap *= 2u;
+    uint16_t *nh = (uint16_t *)realloc(st->hotness, (size_t)newCap * sizeof(uint16_t));
+    if (!nh) return 0;
+    memset(nh + st->hotnessCap, 0, (size_t)(newCap - st->hotnessCap) * sizeof(uint16_t));
+    st->hotness = nh;
+    uint32_t *ne = (uint32_t *)realloc(st->compiledEpoch, (size_t)newCap * sizeof(uint32_t));
+    if (!ne) return 0;
+    memset(ne + st->hotnessCap, 0, (size_t)(newCap - st->hotnessCap) * sizeof(uint32_t));
+    st->compiledEpoch = ne;
+    uint8_t *nr = (uint8_t *)realloc(st->recompiled, (size_t)newCap * sizeof(uint8_t));
+    if (!nr) return 0;
+    memset(nr + st->hotnessCap, 0, (size_t)(newCap - st->hotnessCap) * sizeof(uint8_t));
+    st->recompiled = nr;
+    uint16_t *nm = (uint16_t *)realloc(st->missCount, (size_t)newCap * sizeof(uint16_t));
+    if (!nm) return 0;
+    memset(nm + st->hotnessCap, 0, (size_t)(newCap - st->hotnessCap) * sizeof(uint16_t));
+    st->missCount = nm;
+    uint8_t *nna = (uint8_t *)realloc(st->noArgs, (size_t)newCap * sizeof(uint8_t));
+    if (!nna) return 0;
+    memset(nna + st->hotnessCap, 0, (size_t)(newCap - st->hotnessCap) * sizeof(uint8_t));
+    st->noArgs = nna;
+    st->hotnessCap = newCap;
+    return 1;
+}
 
 static void ch_jit_free_chunks(ChJitState *st) {
     ChJitChunk *c = st->chunks;
@@ -123,27 +163,99 @@ static void *ch_jit_alloc_data(ChJitState *st, size_t bytes) {
     return p;
 }
 
-static uint8_t *ch_jit_commit_code(ChJitState *st, const uint32_t *words, size_t wordCount) {
-    size_t byteLen = wordCount * 4u;
-    size_t alignedLen = (byteLen + 15u) & ~(size_t)15u;
-    if (alignedLen == 0u) return NULL;
+typedef struct {
+    uint32_t srcIdx;
+    uint64_t targetAddr;
+} JitAbsBl;
+
+#if defined(__APPLE__)
+static int ch_jit_reserve_split(
+    ChJitState *st, size_t hotAligned, size_t coldMaxAligned,
+    ChJitChunk **outChunk, uint8_t **outMainDst, uint8_t **outColdDst
+) {
+    if (hotAligned > CH_JIT_SLAB_MAX_HALF || coldMaxAligned > CH_JIT_SLAB_MAX_HALF) return 0;
+    ChJitChunk *c = st->chunks;
+    while (c != NULL && !c->isSplit) c = c->next;
+    if (c != NULL) {
+        if (c->hotUsed + hotAligned > CH_JIT_SLAB_MAX_HALF ||
+            c->coldUsed + coldMaxAligned > CH_JIT_SLAB_MAX_HALF) {
+            if (c->slabBase + 2u * CH_JIT_SLAB_SIZE <= c->size) {
+                c->slabBase += CH_JIT_SLAB_SIZE;
+                c->hotUsed = 0;
+                c->coldUsed = 0;
+            } else {
+                c = NULL;
+            }
+        }
+    }
+    if (c == NULL) {
+        size_t allocSz = CH_JIT_CHUNK_SIZE;
+        void *mem = mmap(NULL, allocSz, PROT_READ | PROT_WRITE | PROT_EXEC,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+        if (mem == MAP_FAILED) return 0;
+        c = (ChJitChunk *)calloc(1, sizeof(ChJitChunk));
+        if (!c) { munmap(mem, allocSz); return 0; }
+        c->base = (uint8_t *)mem;
+        c->size = allocSz;
+        c->isSplit = 1;
+        c->next = st->chunks;
+        st->chunks = c;
+    }
+    *outChunk = c;
+    *outMainDst = c->base + c->slabBase + c->hotUsed;
+    *outColdDst = c->base + c->slabBase + CH_JIT_SLAB_HALF + c->coldUsed;
+    return 1;
+}
+#endif
+
+static uint8_t *ch_jit_commit_code(
+    ChJitState *st, uint32_t *words, size_t wordCount,
+    const JitAbsBl *absBls, uint32_t absBlCount
+) {
+    size_t maxWords = wordCount + (size_t)absBlCount * 5u;
+    size_t maxBytes = maxWords * 4u;
+    size_t maxAligned = (maxBytes + 15u) & ~(size_t)15u;
+    if (wordCount == 0u) return NULL;
 
 #if defined(__APPLE__)
     ChJitChunk *c = st->chunks;
-    if (c == NULL || c->used + alignedLen > c->size) {
-        size_t allocSz = alignedLen > CH_JIT_CHUNK_SIZE ? ((alignedLen + 16383u) & ~(size_t)16383u) : CH_JIT_CHUNK_SIZE;
+    while (c != NULL && c->isSplit) c = c->next;
+    if (c == NULL || c->used + maxAligned > c->size) {
+        size_t allocSz = maxAligned > CH_JIT_CHUNK_SIZE ? ((maxAligned + 16383u) & ~(size_t)16383u) : CH_JIT_CHUNK_SIZE;
         void *mem = mmap(NULL, allocSz, PROT_READ | PROT_WRITE | PROT_EXEC,
                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
         if (mem == MAP_FAILED) return NULL;
-        c = (ChJitChunk *)malloc(sizeof(ChJitChunk));
+        c = (ChJitChunk *)calloc(1, sizeof(ChJitChunk));
         if (!c) { munmap(mem, allocSz); return NULL; }
         c->base = (uint8_t *)mem;
         c->size = allocSz;
         c->used = 0;
+        c->isSplit = 0;
         c->next = st->chunks;
         st->chunks = c;
     }
     uint8_t *dst = c->base + c->used;
+    size_t finalWords = wordCount;
+    for (uint32_t i = 0; i < absBlCount; i++) {
+        uint32_t sw = absBls[i].srcIdx;
+        intptr_t diffBytes = (intptr_t)absBls[i].targetAddr - (intptr_t)(dst + (size_t)sw * 4u);
+        intptr_t disp = diffBytes >> 2;
+        if ((diffBytes & 3) == 0 && disp >= -(1 << 25) && disp < (1 << 25)) {
+            words[sw] = 0x94000000u | ((uint32_t)disp & 0x03FFFFFFu);
+        } else {
+            uint32_t vOff = (uint32_t)finalWords;
+            uint64_t addr = absBls[i].targetAddr;
+            words[finalWords++] = 0xD2800000u | (0u << 21) | ((uint32_t)(addr & 0xFFFFu) << 5) | 16u;
+            words[finalWords++] = 0xF2800000u | (1u << 21) | ((uint32_t)((addr >> 16) & 0xFFFFu) << 5) | 16u;
+            words[finalWords++] = 0xF2800000u | (2u << 21) | ((uint32_t)((addr >> 32) & 0xFFFFu) << 5) | 16u;
+            words[finalWords++] = 0xF2800000u | (3u << 21) | ((uint32_t)((addr >> 48) & 0xFFFFu) << 5) | 16u;
+            words[finalWords++] = 0xD61F0000u | (16u << 5); /* br x16 */
+            int32_t vDisp = (int32_t)vOff - (int32_t)sw;
+            words[sw] = 0x94000000u | ((uint32_t)vDisp & 0x03FFFFFFu);
+        }
+    }
+    size_t byteLen = finalWords * 4u;
+    size_t alignedLen = (byteLen + 15u) & ~(size_t)15u;
     pthread_jit_write_protect_np(0);
     memcpy(dst, words, byteLen);
     pthread_jit_write_protect_np(1);
@@ -152,10 +264,31 @@ static uint8_t *ch_jit_commit_code(ChJitState *st, const uint32_t *words, size_t
     return dst;
 #else
     size_t pageSz = 4096u;
-    size_t allocSz = (alignedLen + pageSz - 1u) & ~(pageSz - 1u);
+    size_t allocSz = (maxAligned + pageSz - 1u) & ~(pageSz - 1u);
     void *mem = mmap(NULL, allocSz, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) return NULL;
+    uint8_t *dst = (uint8_t *)mem;
+    size_t finalWords = wordCount;
+    for (uint32_t i = 0; i < absBlCount; i++) {
+        uint32_t sw = absBls[i].srcIdx;
+        intptr_t diffBytes = (intptr_t)absBls[i].targetAddr - (intptr_t)(dst + (size_t)sw * 4u);
+        intptr_t disp = diffBytes >> 2;
+        if ((diffBytes & 3) == 0 && disp >= -(1 << 25) && disp < (1 << 25)) {
+            words[sw] = 0x94000000u | ((uint32_t)disp & 0x03FFFFFFu);
+        } else {
+            uint32_t vOff = (uint32_t)finalWords;
+            uint64_t addr = absBls[i].targetAddr;
+            words[finalWords++] = 0xD2800000u | (0u << 21) | ((uint32_t)(addr & 0xFFFFu) << 5) | 16u;
+            words[finalWords++] = 0xF2800000u | (1u << 21) | ((uint32_t)((addr >> 16) & 0xFFFFu) << 5) | 16u;
+            words[finalWords++] = 0xF2800000u | (2u << 21) | ((uint32_t)((addr >> 32) & 0xFFFFu) << 5) | 16u;
+            words[finalWords++] = 0xF2800000u | (3u << 21) | ((uint32_t)((addr >> 48) & 0xFFFFu) << 5) | 16u;
+            words[finalWords++] = 0xD61F0000u | (16u << 5); /* br x16 */
+            int32_t vDisp = (int32_t)vOff - (int32_t)sw;
+            words[sw] = 0x94000000u | ((uint32_t)vDisp & 0x03FFFFFFu);
+        }
+    }
+    size_t byteLen = finalWords * 4u;
     memcpy(mem, words, byteLen);
     if (mprotect(mem, allocSz, PROT_READ | PROT_EXEC) != 0) {
         munmap(mem, allocSz);
@@ -178,10 +311,15 @@ static uint8_t *ch_jit_commit_code(ChJitState *st, const uint32_t *words, size_t
  * ------------------------------------------------------------------------- */
 
 typedef struct {
+    /* Offset 0: unified 12-entry SmallValue unpack LUT pinned in R_HELPERS (x26)!
+     *   [0..7]: ptrTagLut indexed by (sv & 7) for OBJECT(0), STRING(1), CLOSURE(4), CELL(5)
+     *   [8..11]: immLut indexed by ((sv >> 3) - 1) + 8 for UNDEF(15), NULL(23), FALSE(31), TRUE(39) */
+    uint64_t unpackLut[12];
     int32_t (*dispatchInterpreted)(ChVmState *vm, ChCallFrame *fp, uint64_t *outRet);
     int32_t (*fuelTick)(ChVmState *vm);
     int32_t (*loadStr)(ChVmState *vm, ChCallFrame *fp, uint32_t strIdx, uint64_t *outVal);
     int32_t (*opAdd)(ChVmState *vm, uint64_t lhs, uint64_t rhs, uint64_t *outVal);
+    int32_t (*concat3)(ChVmState *vm, uint64_t a, uint64_t b, uint64_t c, uint64_t *outVal);
     int32_t (*opBinary)(ChVmState *vm, uint32_t op, uint64_t lhs, uint64_t rhs, uint64_t *outVal);
     int32_t (*opUnaryNum)(ChVmState *vm, uint32_t op, uint64_t val, uint64_t *outVal);
     int32_t (*opCompare)(ChVmState *vm, uint32_t op, uint64_t lhs, uint64_t rhs, uint64_t *outVal);
@@ -218,6 +356,8 @@ typedef struct {
     int32_t (*regexpTest)(ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t *outVal);
     int32_t (*regexpExec)(ChVmState *vm, ChCallFrame *fp, uint64_t thisVal, uint64_t arg0, uint32_t dstIsDead, uint64_t *outVal);
     int32_t (*strReplace)(ChVmState *vm, ChCallFrame *fp, uint64_t thisVal, uint64_t arg0, uint64_t arg1, uint32_t dstIsDead, uint64_t *outVal);
+    uint64_t (*mathPow)(double a, double b);
+    void (*recompileFn)(ChVmState *vm, uint32_t fnId, uint32_t isEpochMiss);
 } ChJitHelpers;
 
 static int32_t jit_h_dispatch_interp(ChVmState *vm, ChCallFrame *fp, uint64_t *outRet) {
@@ -256,6 +396,20 @@ static int32_t jit_h_op_add(ChVmState *vm, uint64_t lhs, uint64_t rhs, uint64_t 
         }
     }
     return ch_slow_add(vm, lhs, rhs, outVal);
+}
+
+// @ref LLP 0002#jit-helper-arguments -- root c across first fallback add which can trigger GC
+static int32_t jit_h_concat3(ChVmState *vm, uint64_t a, uint64_t b, uint64_t c, uint64_t *outVal) {
+    if (ch_concat_str3_fast(vm, a, b, c, outVal)) {
+        return CH_DISPATCH_OK;
+    }
+    uint64_t mid = CH_ETAG_UNDEFINED;
+    ChRootBlock rb = { vm->cRootChain, &c, 1u, 0u };
+    vm->cRootChain = &rb;
+    int32_t st = jit_h_op_add(vm, a, b, &mid);
+    vm->cRootChain = rb.prev;
+    if (st != CH_DISPATCH_OK) return st;
+    return jit_h_op_add(vm, mid, c, outVal);
 }
 
 static int32_t jit_h_op_binary(ChVmState *vm, uint32_t op, uint64_t lhs, uint64_t rhs, uint64_t *outVal) {
@@ -439,6 +593,61 @@ static int32_t jit_h_switch_str(
     }
 }
 
+int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId);
+
+/* Bounded recompile for warmed functions: low nibble of jst->recompiled[fnId] counts
+ * polymorphism upgrades (max 2), high nibble counts picEpoch refreshes (max 4, after which
+ * the function compiles with epoch-independent immutable shape-chain guards permanently). */
+static void jit_h_recompile(ChVmState *vm, uint32_t fnId, uint32_t isEpochMiss) {
+    if (!vm || !vm->jitEnabled || !vm->jitState || fnId >= vm->numFuncs) return;
+    if ((vm->debugFlags & CH_DEBUG_FLAG_DEBUGGER) != 0u) return;
+    ChJitState *jst = (ChJitState *)vm->jitState;
+    if (jst->compileDepth != 0u) return;
+    if (!ch_jit_ensure_meta(jst, fnId)) return;
+    if (jst->compiledEpoch[fnId] == 0u) return;
+    uint8_t rc = jst->recompiled[fnId];
+    uint8_t polyCnt = (uint8_t)(rc & 0x0Fu);
+    uint8_t epCnt = (uint8_t)(rc >> 4);
+    if (isEpochMiss) {
+        if (epCnt >= 4u || jst->compiledEpoch[fnId] == vm->picEpoch) return;
+        epCnt++;
+    } else {
+        if (polyCnt >= 2u) return;
+        polyCnt++;
+    }
+    ChFuncMeta *cfm = &vm->funcs[fnId];
+    if ((cfm->pad0 & CH_FUNC_FLAG_JIT) == 0u || cfm->aotFn == NULL) return;
+    jst->recompiled[fnId] = (uint8_t)((epCnt << 4) | polyCnt);
+    uint8_t *oldCode = NULL;
+    memcpy(&oldCode, &cfm->aotFn, sizeof(oldCode));
+    ChAotFn oldFn = cfm->aotFn;
+    uint8_t oldPad0 = cfm->pad0;
+    cfm->aotFn = NULL;
+    cfm->pad0 &= (uint8_t)~CH_FUNC_FLAG_JIT;
+    if (!chamois_jit_compile_fn(vm, fnId)) {
+        cfm->aotFn = oldFn;
+        cfm->pad0 = oldPad0;
+        return;
+    }
+    uint8_t *newCode = NULL;
+    memcpy(&newCode, &cfm->aotFn, sizeof(newCode));
+#if defined(__APPLE__)
+    if (oldCode != NULL && newCode != NULL && oldCode != newCode) {
+        intptr_t diff = (intptr_t)newCode - (intptr_t)oldCode;
+        intptr_t disp = diff >> 2;
+        if ((diff & 3) == 0 && disp >= -(1 << 25) && disp < (1 << 25)) {
+            uint32_t bInsn = 0x14000000u | ((uint32_t)disp & 0x03FFFFFFu);
+            pthread_jit_write_protect_np(0);
+            memcpy(oldCode, &bInsn, 4);
+            memcpy(oldCode + CH_JIT_FAST_ENTRY_BYTES, &bInsn, 4);
+            pthread_jit_write_protect_np(1);
+            sys_icache_invalidate(oldCode, 4);
+            sys_icache_invalidate(oldCode + CH_JIT_FAST_ENTRY_BYTES, 4);
+        }
+    }
+#endif
+}
+
 static int32_t jit_h_get_prop(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint32_t atomId, ChPic4 *ic, uint64_t *outVal) {
     uint32_t accFn = 0;
     int hit = ch_aot_get_prop_mega(vm, &vm->funcs[fp->fnId], vm->cageBase, vm->picEpoch, obj, atomId, ic, outVal, &accFn);
@@ -460,6 +669,7 @@ static int32_t jit_h_get_elem(ChVmState *vm, uint64_t obj, uint64_t key, uint64_
 
 static int32_t jit_h_set_elem(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint64_t key, uint64_t val) {
     if (ch_aot_set_elem(vm, obj, key, val)) return CH_DISPATCH_OK;
+    if (ch_set_elem_append_fast(vm, obj, key, val)) return CH_DISPATCH_OK;
     return vm->aotSetElemSlow
         ? vm->aotSetElemSlow(vm, fp, obj, key, val)
         : ch_slow_set_elem(vm, obj, key, val);
@@ -586,6 +796,31 @@ static int32_t jit_h_call(
                         return CH_DISPATCH_OK;
                     }
                     break;
+                case CH_NATIVE_FAST_TO_PROP_KEY: {
+                    const uint64_t v = rawArgc >= 1u ? args[0] : CH_ETAG_UNDEFINED;
+                    if (ch_is_string(v)) {
+                        *outRet = v;
+                        return CH_DISPATCH_OK;
+                    }
+                    if (ch_is_number(v)) {
+                        const double d = ch_u64_to_f64(v);
+                        if (d >= 0.0 && d <= 4294967294.0 && trunc(d) == d) {
+                            *outRet = (d == 0.0) ? 0u : v;
+                            return CH_DISPATCH_OK;
+                        }
+                    } else if (ch_is_cell(v)) {
+                        const uint32_t symOff = ch_as_ptr(v);
+                        if (symOff != 0u) {
+                            ChCellHeader sh;
+                            memcpy(&sh, vm->cageBase + symOff, sizeof(sh));
+                            if (sh.kind == CH_CELL_SYMBOL) {
+                                *outRet = v;
+                                return CH_DISPATCH_OK;
+                            }
+                        }
+                    }
+                    break;
+                }
                 case CH_NATIVE_FAST_TO_NUMERIC:
                     if (rawArgc >= 1u) {
                         double n = 0.0;
@@ -776,11 +1011,21 @@ static int32_t jit_h_str_replace(
     return ch_aot_str_replace_fast(vm, thisVal, arg0, arg1, discard, outVal);
 }
 
+static uint64_t jit_h_math_pow(double a, double b) {
+    return ch_f64_to_u64(ch_js_math_pow(a, b));
+}
+
 static const ChJitHelpers g_jit_helpers = {
+    .unpackLut           = {
+        CH_PTAG_OBJECT, CH_PTAG_STRING, 0u, 0u,
+        CH_PTAG_CLOSURE, CH_PTAG_CELL, 0u, 0u,
+        CH_ETAG_UNDEFINED, CH_ETAG_NULL, CH_ETAG_FALSE, CH_ETAG_TRUE
+    },
     .dispatchInterpreted = jit_h_dispatch_interp,
     .fuelTick            = jit_h_fuel_tick,
     .loadStr             = jit_h_load_str,
     .opAdd               = jit_h_op_add,
+    .concat3             = jit_h_concat3,
     .opBinary            = jit_h_op_binary,
     .opUnaryNum          = jit_h_op_unary_num,
     .opCompare           = jit_h_op_compare,
@@ -817,6 +1062,8 @@ static const ChJitHelpers g_jit_helpers = {
     .regexpTest          = jit_h_regexp_test,
     .regexpExec          = jit_h_regexp_exec,
     .strReplace          = jit_h_str_replace,
+    .mathPow             = jit_h_math_pow,
+    .recompileFn         = jit_h_recompile,
 };
 
 /* -------------------------------------------------------------------------
@@ -902,6 +1149,9 @@ enum {
     TGT_MAIN      = 2, /* targetId = word index in mainBuf */
     TGT_RET_EPIL  = 3, /* fastEntry epilogue (w0 = status, x1 = retVal) */
     TGT_UNWIND    = 4, /* exception throw/catch unwind stub in coldBuf */
+    TGT_UNPACK_TAIL = 5, /* shared hot SmallValue unpack tail in mainBuf */
+    TGT_RECOMP_STUB = 6, /* shared polymorphism recompile stub in coldBuf */
+    TGT_EPOCH_RECOMP = 7, /* shared 1-shot picEpoch refresh stub in coldBuf */
 };
 
 typedef struct {
@@ -929,11 +1179,11 @@ enum {
 };
 
 /* 26 caller-saved registers for promoted int64_t scalars in Tier A loops:
- * first 10 in GP regs (x2..x8, x11..x13), next 16 raw 64-bit ints in FP regs (d2..d7, d16..d25). */
+ * first 11 in GP regs (x2..x8, x11..x13, x17), next 15 raw 64-bit ints in FP regs (d2..d7, d16..d24). */
 static const uint8_t kJitIntPromoRegs[JIT_MAX_INT_PROMO] = {
-    2, 3, 4, 5, 6, 7, 8, 11, 12, 13,
+    2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 17,
     0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
-    0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59
+    0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58
 };
 
 /* 21 caller-saved FP registers used for promoted double scalars in Tier B loops (ZERO callee saves!) */
@@ -987,7 +1237,15 @@ typedef struct {
     int8_t   regToArr[256]; /* -1 or 0..3 */
     uint32_t numUpvals;
     JitHoistUpval upvals[JIT_MAX_HOIST_UPVALS];
+    uint32_t numToPropKeyIcs;
+    uint32_t toPropKeyIcs[4];
 } JitLoopInfo;
+
+typedef struct {
+    uint32_t atomId;
+    uint8_t  jsReg;
+    uint8_t  valid;
+} JitThisPropCse;
 
 typedef struct {
     JitBuf mainB;
@@ -997,29 +1255,44 @@ typedef struct {
     uint32_t fixCap;
     uint32_t *pcOff;
     uint32_t retEpilColdIdx;
+    uint32_t retEpilMainIdx;
+    uint32_t unpackTailMainIdx;
+    uint32_t recompStubColdIdx;
+    uint32_t epochRecompStubColdIdx;
     uint32_t unwindColdIdx;
+    int32_t *missQuotaPtr;
+    uint32_t *epochRecompFlagPtr;
+    int usesUnpackTail;
     uint32_t codeLen;
     uint32_t numRegs;
     uint32_t frameBytes;
     uint32_t scratch0Off;
     uint32_t arrStackOff; /* stack offset for arr2/arr3 (32 bytes) when hasDoubleLoop */
+    uint32_t stencilFpOff;    /* stack offset for saved d8..d15 (64 bytes) when hasGridStencil */
+    uint32_t stencilStateOff; /* stack offset for stencil state (48 bytes) when hasGridStencil */
     uint32_t inlineBaseOff; /* stack offset for inlined leaf slice(s) (160 or 320 bytes) */
     uint32_t curFnId;
     int usesConsts;
     int hasIntLoop;
     int hasDoubleLoop;
+    int hasGridStencil;
     int hasLoopOpt;
     int hasBbObjCache;
+    int thisOnlyCache;
+    int x21KnownZero;
     int hasInlineLeaf;
     int hasNestedInlineLeaf;
     int hasTry;
     int fail;
-    /* Per-basic-block known-number bitset (256 regs) */
+    /* Per-basic-block known-number and known-nullish (null/undefined) bitsets (256 regs) */
     uint64_t knownNum[4];
+    uint64_t regNullish[4];
     /* Intra-BB object/shape/this cache in x21 (ChObjectCell* or 0=invalidated) and w24 (shapeId) */
     uint64_t bbObjMask[4];
     uint64_t bbRegIsThis[4];
     int bbObjIsThis;
+    /* Intra-BB `this.<atom>` CSE gated on `x21 != 0` (invalidated automatically when any helper/GC/getter runs) */
+    JitThisPropCse thisCse[4];
     /* Per-basic-block GET_GLOBAL IC provenance for static method inlining (e.g. Strength.stronger) */
     int32_t regGlobalIc[256];
     /* Compile-time speculative SmallValue provenance (GET_GLOBAL + GET_PROP chains, always runtime-guarded!) */
@@ -1036,6 +1309,9 @@ typedef struct {
     uint8_t virtArgsReg;
     uint32_t virtArgsDefPc;
     uint64_t virtArgsMask[4];
+    /* Direct PC-relative BL call fixups (patched at commit with automatic veneer fallback) */
+    JitAbsBl absBls[64];
+    uint32_t absBlCount;
 } JitCtx;
 
 static inline int va_has(const JitCtx *c, uint32_t r) {
@@ -1051,18 +1327,79 @@ static inline void reg_global_clear_all(JitCtx *c) {
 static inline void reg_peek_clear_all(JitCtx *c) {
     memset(c->regPeekValid, 0, sizeof(c->regPeekValid));
 }
+static inline void this_cse_clear_all(JitCtx *c) {
+    for (uint32_t i = 0; i < 4u; i++) c->thisCse[i].valid = 0u;
+}
+static inline int this_cse_any_valid(const JitCtx *c) {
+    for (uint32_t i = 0; i < 4u; i++) {
+        if (c->thisCse[i].valid) return 1;
+    }
+    return 0;
+}
+static inline void this_cse_kill_reg(JitCtx *c, uint32_t r) {
+    for (uint32_t i = 0; i < 4u; i++) {
+        if (c->thisCse[i].valid && c->thisCse[i].jsReg == r) c->thisCse[i].valid = 0u;
+    }
+}
+static inline void this_cse_kill_atom(JitCtx *c, uint32_t atomId) {
+    for (uint32_t i = 0; i < 4u; i++) {
+        if (c->thisCse[i].valid && c->thisCse[i].atomId == atomId) c->thisCse[i].valid = 0u;
+    }
+}
+static inline int this_cse_find(const JitCtx *c, uint32_t atomId) {
+    for (uint32_t i = 0; i < 4u; i++) {
+        if (c->thisCse[i].valid && c->thisCse[i].atomId == atomId) return (int)c->thisCse[i].jsReg;
+    }
+    return -1;
+}
+static inline void this_cse_set(JitCtx *c, uint32_t atomId, uint32_t jsReg) {
+    for (uint32_t i = 0; i < 4u; i++) {
+        if (c->thisCse[i].valid && c->thisCse[i].atomId == atomId) {
+            c->thisCse[i].jsReg = (uint8_t)jsReg;
+            return;
+        }
+    }
+    for (uint32_t i = 0; i < 4u; i++) {
+        if (!c->thisCse[i].valid) {
+            c->thisCse[i].atomId = atomId;
+            c->thisCse[i].jsReg = (uint8_t)jsReg;
+            c->thisCse[i].valid = 1u;
+            return;
+        }
+    }
+    c->thisCse[0] = c->thisCse[1];
+    c->thisCse[1] = c->thisCse[2];
+    c->thisCse[2] = c->thisCse[3];
+    c->thisCse[3].atomId = atomId;
+    c->thisCse[3].jsReg = (uint8_t)jsReg;
+    c->thisCse[3].valid = 1u;
+}
 static inline void bb_obj_clear(JitCtx *c) {
     c->bbObjMask[0] = c->bbObjMask[1] = c->bbObjMask[2] = c->bbObjMask[3] = 0;
-    c->bbObjIsThis = 0;
+    if (!c->thisOnlyCache) c->bbObjIsThis = 0;
+    this_cse_clear_all(c);
 }
 static inline void bb_clear_all(JitCtx *c) {
     bb_obj_clear(c);
     c->bbRegIsThis[0] = c->bbRegIsThis[1] = c->bbRegIsThis[2] = c->bbRegIsThis[3] = 0;
 }
+static inline void nullish_clear_all(JitCtx *c) {
+    c->regNullish[0] = c->regNullish[1] = c->regNullish[2] = c->regNullish[3] = 0;
+}
+static inline void nullish_set(JitCtx *c, uint32_t r) {
+    c->regNullish[r >> 6] |= (UINT64_C(1) << (r & 63u));
+}
+static inline void nullish_clr(JitCtx *c, uint32_t r) {
+    c->regNullish[r >> 6] &= ~(UINT64_C(1) << (r & 63u));
+}
+static inline int nullish_get(const JitCtx *c, uint32_t r) {
+    return (int)((c->regNullish[r >> 6] >> (r & 63u)) & 1u);
+}
 static inline void bb_kill_reg(JitCtx *c, uint32_t r) {
     uint64_t bit = UINT64_C(1) << (r & 63u);
     c->bbObjMask[r >> 6] &= ~bit;
     c->bbRegIsThis[r >> 6] &= ~bit;
+    this_cse_kill_reg(c, r);
 }
 static inline int bb_is_this(const JitCtx *c, uint32_t r) {
     return (int)((c->bbRegIsThis[r >> 6] >> (r & 63u)) & 1u);
@@ -1087,6 +1424,7 @@ static inline void bb_move_reg(JitCtx *c, uint32_t dst, uint32_t src) {
     else c->bbObjMask[dst >> 6] &= ~dBit;
     if (((c->bbRegIsThis[src >> 6] >> (src & 63u)) & 1u) != 0u) c->bbRegIsThis[dst >> 6] |= dBit;
     else c->bbRegIsThis[dst >> 6] &= ~dBit;
+    if (dst != src) this_cse_kill_reg(c, dst);
 }
 
 static inline void kn_clear_all(JitCtx *c) {
@@ -1155,6 +1493,13 @@ static void e_imm32(JitBuf *b, uint32_t rd, uint32_t v) {
 static inline void e_mov64(JitBuf *b, uint32_t rd, uint32_t rm) {
     jb_emit(b, 0xAA0003E0u | ((rm & 31u) << 16) | (rd & 31u));
 }
+static inline void bb_invalidate_x21(JitCtx *c, JitBuf *b) {
+    bb_obj_clear(c);
+    if (c->thisOnlyCache) {
+        e_mov64(b, 21, R_ZR);
+        c->x21KnownZero = 1;
+    }
+}
 static inline void e_mov32(JitBuf *b, uint32_t rd, uint32_t rm) {
     jb_emit(b, 0x2A0003E0u | ((rm & 31u) << 16) | (rd & 31u));
 }
@@ -1203,6 +1548,9 @@ static inline void e_cmp32(JitBuf *b, uint32_t rn, uint32_t rm) {
 static inline void e_cmp32_imm(JitBuf *b, uint32_t rn, uint32_t imm12) {
     jb_emit(b, 0x7100001Fu | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5));
 }
+static inline void e_cmp64_imm(JitBuf *b, uint32_t rn, uint32_t imm12) {
+    jb_emit(b, 0xF100001Fu | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5));
+}
 static inline void e_lsr64(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t sh) {
     jb_emit(b, 0xD340FC00u | ((sh & 63u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
 }
@@ -1247,6 +1595,15 @@ static inline void e_eor64_asr63(JitBuf *b, uint32_t rd, uint32_t rn) {
 }
 static inline void e_orr64_reg(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
     jb_emit(b, 0xAA000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
+}
+static inline void e_orr64_lsl32(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
+    jb_emit(b, 0xAA008000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
+}
+static inline void e_and64_reg(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
+    jb_emit(b, 0x8A000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
+}
+static inline void e_tst32_reg(JitBuf *b, uint32_t rn, uint32_t rm) {
+    jb_emit(b, 0x6A00001Fu | ((rm & 31u) << 16) | ((rn & 31u) << 5));
 }
 static inline void e_and32_reg(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
     jb_emit(b, 0x0A000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
@@ -1393,6 +1750,8 @@ static inline void e_ldr8_idx(JitBuf *b, uint32_t rt, uint32_t rn, uint32_t rm) 
 static inline void e_str8_idx(JitBuf *b, uint32_t rt, uint32_t rn, uint32_t rm)  { jb_emit(b, 0x38206800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rt & 31u)); }
 static inline void e_ldrd_idx(JitBuf *b, uint32_t dt, uint32_t rn, uint32_t rm)  { jb_emit(b, 0xFC607800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (dt & 31u)); }
 static inline void e_strd_idx(JitBuf *b, uint32_t dt, uint32_t rn, uint32_t rm)  { jb_emit(b, 0xFC207800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (dt & 31u)); }
+static inline void e_ldrd_reg(JitBuf *b, uint32_t dt, uint32_t rn, uint32_t rm)  { jb_emit(b, 0xFC606800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (dt & 31u)); }
+static inline void e_strd_reg(JitBuf *b, uint32_t dt, uint32_t rn, uint32_t rm)  { jb_emit(b, 0xFC206800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (dt & 31u)); }
 
 static inline void e_stp_pre(JitBuf *b, uint32_t rt1, uint32_t rt2, uint32_t rn, int32_t off) {
     jb_emit(b, 0xA9800000u | ((((uint32_t)(off >> 3)) & 0x7Fu) << 15) | ((rt2 & 31u) << 10) | ((rn & 31u) << 5) | (rt1 & 31u));
@@ -1499,18 +1858,20 @@ static inline void e_cmp32_val(JitBuf *b, uint32_t rn, uint32_t imm, uint32_t tm
     else { e_imm32(b, tmp, imm); e_cmp32(b, rn, tmp); }
 }
 
-/* Inline SmallValue unpack: input w0 (sv), output x0 (JSValue). Clobbers x1, x9, d0.
- * Keeps ONLY the 3 hottest cases (OBJECT, SMI, BOXED_DOUBLE) in mainB for tight icache;
- * IMMEDIATE / STRING / CLOSURE / CELL stay 100% inline (zero C call!) in coldB! */
+/* Inline SmallValue unpack: input w0 (sv), output x0 (JSValue). Clobbers x9, x16, d0.
+ * Zero-load OBJECT(0) and SMI(3) inline in mainB; IMMEDIATE / STRING / CLOSURE / CELL /
+ * BOXED_DOUBLE share one compact hot tail stub at the end of mainB (-60% GET_PROP bloat!). */
 static void e_unpack_sv_inline(JitCtx *jc, JitBuf *b) {
+    jc->usesUnpackTail = 1;
+    uint8_t st = (b == &jc->coldB) ? 1u : 0u;
     e_and32_7(b, 9, 0);
-    /* CH_STAG_OBJECT (0) */
+    /* 1. CH_STAG_OBJECT (0): 0 memory loads, 1-cycle latency */
     uint32_t brNotObj = e_cbnz32_raw(b, 9, 0);
     e_mov32(b, 0, 0);
     e_movk64(b, 0, 0xFFFEu, 3);
     uint32_t brDoneObj = e_b_raw(b, 0);
 
-    /* CH_STAG_SMI (3) */
+    /* 2. CH_STAG_SMI (3): 0 memory loads */
     patch_b19_local(b, brNotObj, b->len);
     e_cmp32_imm(b, 9, CH_STAG_SMI);
     uint32_t brNotSmi = e_bcond_raw(b, A64_NE, 0);
@@ -1519,81 +1880,39 @@ static void e_unpack_sv_inline(JitCtx *jc, JitBuf *b) {
     e_fmov_x_d(b, 0, 0);
     uint32_t brDoneSmi = e_b_raw(b, 0);
 
-    /* CH_STAG_BOXED_DOUBLE (2) */
+    /* 3. CH_SV_NULL (23): 0 memory loads, avoids bl on null pointers (Splay/Richards/DeltaBlue)! */
     patch_b19_local(b, brNotSmi, b->len);
-    e_cmp32_imm(b, 9, CH_STAG_BOXED_DOUBLE);
-    uint32_t coldStart = jc->coldB.len;
-    uint32_t brNotBox = e_bcond_raw(b, A64_NE, 0);
-    jc_add_fixup(jc, 0, brNotBox, FIX_BC19, TGT_COLD, coldStart);
-    e_and32_not7(b, 9, 0);
-    e_add64_uxtw(b, 9, R_CAGE, 9, 0);
-    e_ldr64(b, 0, 9, (uint32_t)offsetof(ChBoxedDoubleCell, value));
+    e_cmp32_imm(b, 0, CH_SV_NULL);
+    uint32_t brNotNull = e_bcond_raw(b, A64_NE, 0);
+    e_imm64(b, 0, CH_ETAG_NULL);
+    uint32_t brDoneNull = e_b_raw(b, 0);
 
-    /* Cold inline handler in coldB: IMMEDIATE, STRING, CLOSURE, CELL -> fallback unpackSv */
-    JitBuf *cb = &jc->coldB;
-    e_cmp32_imm(cb, 9, CH_STAG_IMMEDIATE);
-    uint32_t brNotImm = e_bcond_raw(cb, A64_NE, 0);
-    e_cmp32_imm(cb, 0, CH_SV_NULL);
-    uint32_t brNotNull = e_bcond_raw(cb, A64_NE, 0);
-    e_imm64(cb, 0, CH_ETAG_NULL);
-    uint32_t brDoneNull = e_b_raw(cb, 0);
-    patch_b19_local(cb, brNotNull, cb->len);
-    e_cmp32_imm(cb, 0, CH_SV_UNDEFINED);
-    uint32_t brNotUnd = e_bcond_raw(cb, A64_NE, 0);
-    e_mov64(cb, 0, R_UNDEF);
-    uint32_t brDoneUnd = e_b_raw(cb, 0);
-    patch_b19_local(cb, brNotUnd, cb->len);
-    e_cmp32_imm(cb, 0, CH_SV_FALSE);
-    uint32_t brNotF = e_bcond_raw(cb, A64_NE, 0);
-    e_imm64(cb, 0, CH_ETAG_FALSE);
-    uint32_t brDoneF = e_b_raw(cb, 0);
-    patch_b19_local(cb, brNotF, cb->len);
-    e_cmp32_imm(cb, 0, CH_SV_TRUE);
-    uint32_t brNotT = e_bcond_raw(cb, A64_NE, 0);
-    e_imm64(cb, 0, CH_ETAG_TRUE);
-    uint32_t brDoneT = e_b_raw(cb, 0);
-
-    patch_b19_local(cb, brNotImm, cb->len);
-    e_cmp32_imm(cb, 9, CH_STAG_STRING);
-    uint32_t brNotStr = e_bcond_raw(cb, A64_NE, 0);
-    e_and32_not7(cb, 0, 0);
-    e_movk64(cb, 0, 0xFFFCu, 3);
-    uint32_t brDoneStr = e_b_raw(cb, 0);
-
-    patch_b19_local(cb, brNotStr, cb->len);
-    e_cmp32_imm(cb, 9, CH_STAG_CLOSURE);
-    uint32_t brNotCl = e_bcond_raw(cb, A64_NE, 0);
-    e_and32_not7(cb, 0, 0);
-    e_movk64(cb, 0, 0xFFFDu, 3);
-    uint32_t brDoneCl = e_b_raw(cb, 0);
-
-    patch_b19_local(cb, brNotCl, cb->len);
-    e_cmp32_imm(cb, 9, CH_STAG_CELL);
-    uint32_t brNotCell = e_bcond_raw(cb, A64_NE, 0);
-    e_and32_not7(cb, 0, 0);
-    e_movk64(cb, 0, 0xFFFFu, 3);
-    uint32_t brDoneCell = e_b_raw(cb, 0);
-
-    patch_b19_local(cb, brNotT, cb->len);
-    patch_b19_local(cb, brNotCell, cb->len);
-    e_mov32(cb, 1, 0);
-    e_mov64(cb, 0, R_CAGE);
-    e_call_helper(cb, (uint32_t)offsetof(ChJitHelpers, unpackSv));
-
-    uint32_t coldDone = cb->len;
-    patch_b26_local(cb, brDoneNull, coldDone);
-    patch_b26_local(cb, brDoneUnd, coldDone);
-    patch_b26_local(cb, brDoneF, coldDone);
-    patch_b26_local(cb, brDoneT, coldDone);
-    patch_b26_local(cb, brDoneStr, coldDone);
-    patch_b26_local(cb, brDoneCl, coldDone);
-    patch_b26_local(cb, brDoneCell, coldDone);
-    uint32_t brBack = e_b_raw(cb, 0);
+    /* 4. Remaining IMMEDIATE / STRING / CLOSURE / CELL / BOXED_DOUBLE via shared hot mainB tail stub */
+    patch_b19_local(b, brNotNull, b->len);
+    uint32_t blTail = e_bl_raw(b, 0);
+    jc_add_fixup(jc, st, blTail, FIX_B26, TGT_UNPACK_TAIL, 0);
 
     uint32_t doneIdx = b->len;
     patch_b26_local(b, brDoneObj, doneIdx);
     patch_b26_local(b, brDoneSmi, doneIdx);
-    jc_add_fixup(jc, 1, brBack, FIX_B26, TGT_MAIN, doneIdx);
+    patch_b26_local(b, brDoneNull, doneIdx);
+}
+
+/* Cold-path miss counter: decrements per-function quota in coldB (ZERO hot-path instructions!).
+ * When quota hits 0 (at most once per function), calls shared recompStubCold to upgrade the
+ * function with warmed polymorphic shapes, new picEpoch, and newly-JIT'd callees.
+ * Clobbers ONLY x9, x13 on the non-triggering path; recompStubCold preserves x0,x1,x10,x11,x12,x14! */
+static void jit_emit_cold_miss_tick(JitCtx *jc, JitBuf *b) {
+    if (jc->missQuotaPtr == NULL) return;
+    uint8_t st = (b == &jc->coldB) ? 1u : 0u;
+    e_imm64(b, 9, (uint64_t)(uintptr_t)jc->missQuotaPtr);
+    e_ldr32(b, 13, 9, 0);
+    jb_emit(b, 0x71000400u | (13u << 5) | 13u); /* subs w13, w13, #1 */
+    e_str32(b, 13, 9, 0);
+    uint32_t brSkip = e_bcond_raw(b, A64_NE, 0);
+    uint32_t blIdx = e_bl_raw(b, 0);
+    jc_add_fixup(jc, st, blIdx, FIX_B26, TGT_RECOMP_STUB, 0);
+    patch_b19_local(b, brSkip, b->len);
 }
 
 /* Inline SmallValue pack: input x1 (JSValue), output w2 (SmallValue).
@@ -1619,36 +1938,59 @@ static void e_pack_sv_inline(
     uint32_t brDoneSmi = e_b_raw(b, 0);
 
     uint32_t brDoneBox = 0;
+    uint32_t brColdBoxBack = 0;
     if (allowBoxDouble) {
-        uint32_t boxBlk = b->len;
-        patch_b19_local(b, brNonInt, boxBlk);
-        patch_b19_local(b, brRange, boxBlk);
-        if (containerFlagsReg != 0xFFu) {
-            /* If container is old-gen and not yet remembered, bail so WB runs without wasted alloc */
-            e_tst32_0x08(b, containerFlagsReg);
-            uint32_t brCNurs = e_bcond_raw(b, A64_EQ, 0);
-            e_tst32_0x04(b, containerFlagsReg);
-            uint32_t brNeedWb = e_bcond_raw(b, A64_EQ, 0);
-            jc_add_fixup(jc, st, brNeedWb, FIX_BC19, TGT_COLD, coldFailIdx);
-            patch_b19_local(b, brCNurs, b->len);
+        JitBuf *bb = (st == 0u) ? &jc->coldB : b;
+        uint8_t bSt = (st == 0u) ? 1u : st;
+        uint32_t boxBlk = bb->len;
+        if (st == 0u) {
+            jc_add_fixup(jc, 0, brNonInt, FIX_BC19, TGT_COLD, boxBlk);
+            jc_add_fixup(jc, 0, brRange, FIX_BC19, TGT_COLD, boxBlk);
+        } else {
+            patch_b19_local(b, brNonInt, boxBlk);
+            patch_b19_local(b, brRange, boxBlk);
         }
-        e_ldr32(b, 9, R_VM, (uint32_t)offsetof(ChVmState, gcStress));
-        uint32_t brStress = e_cbnz32_raw(b, 9, 0);
-        jc_add_fixup(jc, st, brStress, FIX_BC19, TGT_COLD, coldFailIdx);
-        e_ldr32(b, 2, R_VM, (uint32_t)offsetof(ChVmState, nurseryPtr));
-        e_add32_imm(b, 9, 2, (uint32_t)sizeof(ChBoxedDoubleCell));
-        e_ldr32(b, 11, R_VM, (uint32_t)offsetof(ChVmState, nurseryEnd));
-        e_cmp32(b, 9, 11);
-        uint32_t brOom = e_bcond_raw(b, A64_HI, 0);
-        jc_add_fixup(jc, st, brOom, FIX_BC19, TGT_COLD, coldFailIdx);
-        e_str32(b, 9, R_VM, (uint32_t)offsetof(ChVmState, nurseryPtr));
-        e_add64_uxtw(b, 9, R_CAGE, 2, 0);
+        if (containerFlagsReg != 0xFFu) {
+            /* If container is old-gen and not yet remembered, ensure remBuf has room before allocating */
+            e_tst32_0x08(bb, containerFlagsReg);
+            uint32_t brCNurs = e_bcond_raw(bb, A64_EQ, 0);
+            e_tst32_0x04(bb, containerFlagsReg);
+            uint32_t brCRem = e_bcond_raw(bb, A64_NE, 0);
+            e_ldr32(bb, 9, R_VM, (uint32_t)offsetof(ChVmState, remCount));
+            e_ldr32(bb, 11, R_VM, (uint32_t)offsetof(ChVmState, remCap));
+            e_cmp32(bb, 9, 11);
+            jc_add_fixup(jc, bSt, e_bcond_raw(bb, A64_HS, 0), FIX_BC19, TGT_COLD, coldFailIdx);
+            e_ldr64(bb, 11, R_VM, (uint32_t)offsetof(ChVmState, remBuf));
+            jc_add_fixup(jc, bSt, e_cbz64_raw(bb, 11, 0), FIX_BC19, TGT_COLD, coldFailIdx);
+            patch_b19_local(bb, brCNurs, bb->len);
+            patch_b19_local(bb, brCRem, bb->len);
+        }
+        e_ldr32(bb, 9, R_VM, (uint32_t)offsetof(ChVmState, gcStress));
+        uint32_t brStress = e_cbnz32_raw(bb, 9, 0);
+        jc_add_fixup(jc, bSt, brStress, FIX_BC19, TGT_COLD, coldFailIdx);
+        e_ldr32(bb, 2, R_VM, (uint32_t)offsetof(ChVmState, nurseryPtr));
+        e_add32_imm(bb, 9, 2, (uint32_t)sizeof(ChBoxedDoubleCell));
+        e_ldr32(bb, 11, R_VM, (uint32_t)offsetof(ChVmState, nurseryEnd));
+        e_cmp32(bb, 9, 11);
+        uint32_t brOom = e_bcond_raw(bb, A64_HI, 0);
+        jc_add_fixup(jc, bSt, brOom, FIX_BC19, TGT_COLD, coldFailIdx);
+        e_str32(bb, 9, R_VM, (uint32_t)offsetof(ChVmState, nurseryPtr));
+        e_add64_uxtw(bb, 9, R_CAGE, 2, 0);
         uint64_t hdrWord = (uint64_t)CH_CELL_BOXED_DOUBLE | ((uint64_t)boxFlags << 8);
-        e_imm64(b, 11, hdrWord);
-        e_str64(b, 11, 9, 0);
-        e_str64(b, 1, 9, (uint32_t)offsetof(ChBoxedDoubleCell, value));
-        e_orr32_2(b, 2, 2);
-        brDoneBox = e_b_raw(b, 0);
+        e_imm64(bb, 11, hdrWord);
+        e_str64(bb, 11, 9, 0);
+        e_ldr8(bb, 11, R_VM, (uint32_t)offsetof(ChVmState, allocFlags));
+        if (boxFlags != 0u) {
+            uint32_t flBit = (uint32_t)boxFlags;
+            e_imm32(bb, 2, flBit);
+            e_orr32_reg(bb, 11, 11, 2);
+            e_sub64_reg(bb, 2, 9, R_CAGE);
+        }
+        e_str8(bb, 11, 9, 1);
+        e_str64(bb, 1, 9, (uint32_t)offsetof(ChBoxedDoubleCell, value));
+        e_orr32_2(bb, 2, 2);
+        if (st == 0u) brColdBoxBack = e_b_raw(bb, 0);
+        else brDoneBox = e_b_raw(b, 0);
     } else {
         jc_add_fixup(jc, st, brNonInt, FIX_BC19, TGT_COLD, coldFailIdx);
         jc_add_fixup(jc, st, brRange, FIX_BC19, TGT_COLD, coldFailIdx);
@@ -1659,16 +2001,23 @@ static void e_pack_sv_inline(
     e_cmp32_val(b, 9, 0xFFFEu, 11);
     uint32_t brNotObj = e_bcond_raw(b, A64_NE, 0);
     e_mov32(b, 2, 1);
+    uint32_t brDoneObjM = e_b_raw(b, 0);
 
-    /* Cold tag packing (STRING, CLOSURE, CELL, UNDEF, NULL, FALSE, TRUE): split to coldB when emitting in mainB! */
+    patch_b19_local(b, brNotObj, b->len);
+    e_imm64(b, 11, CH_ETAG_NULL);
+    e_cmp64(b, 1, 11);
+    uint32_t brNotNullFast = e_bcond_raw(b, A64_NE, 0);
+    e_movz32(b, 2, CH_SV_NULL, 0);
+
+    /* Cold tag packing (STRING, CLOSURE, CELL, UNDEF, FALSE, TRUE): split to coldB when emitting in mainB! */
     JitBuf *pb = (st == 0u) ? &jc->coldB : b;
     uint8_t pSt = (st == 0u) ? 1u : st;
-    uint32_t brDoneObj = 0;
+    uint32_t brDoneNullM = 0;
     if (st == 0u) {
-        jc_add_fixup(jc, 0, brNotObj, FIX_BC19, TGT_COLD, pb->len);
+        jc_add_fixup(jc, 0, brNotNullFast, FIX_BC19, TGT_COLD, pb->len);
     } else {
-        brDoneObj = e_b_raw(b, 0);
-        patch_b19_local(b, brNotObj, b->len);
+        brDoneNullM = e_b_raw(b, 0);
+        patch_b19_local(b, brNotNullFast, b->len);
     }
 
     e_cmp32_val(pb, 9, 0xFFFCu, 11);
@@ -1729,11 +2078,15 @@ static void e_pack_sv_inline(
 
     uint32_t doneIdx = b->len;
     patch_b26_local(b, brDoneSmi, doneIdx);
-    if (allowBoxDouble) patch_b26_local(b, brDoneBox, doneIdx);
+    patch_b26_local(b, brDoneObjM, doneIdx);
+    if (allowBoxDouble) {
+        if (st == 0u) jc_add_fixup(jc, 1, brColdBoxBack, FIX_B26, TGT_MAIN, doneIdx);
+        else patch_b26_local(b, brDoneBox, doneIdx);
+    }
     if (st == 0u) {
         jc_add_fixup(jc, 1, coldPackBack, FIX_B26, TGT_MAIN, doneIdx);
     } else {
-        patch_b26_local(b, brDoneObj, doneIdx);
+        patch_b26_local(b, brDoneNullM, doneIdx);
         patch_b26_local(b, brDoneStr, doneIdx);
         patch_b26_local(b, brDoneCl, doneIdx);
         patch_b26_local(b, brDoneCell, doneIdx);
@@ -1749,25 +2102,34 @@ static inline void e_pack_sv_noalloc(JitCtx *jc, JitBuf *b, uint32_t coldFailIdx
 
 /* Exact generational write-barrier guard for storing `sv` (in w2) into a container at
  * `ptrReg` (`R_CAGE + containerOff`) whose header.flags is in `flagsReg`.
+ * When `knownObjPtr` is 1, w2 is already known to be a CH_STAG_OBJECT offset (low 3 bits 0),
+ * skipping dead SMI/IMMEDIATE/HOST_CAP tag checks in mainB.
  * Records `containerOff` into `vm->remBuf` inline in coldB (setting CH_FLAG_REMEMBERED) and
  * jumps to `coldFailIdx` ONLY when `vm->remBuf` is full or NULL! Clobbers x9, x11. */
-static void e_emit_wb_guard(JitCtx *jc, JitBuf *b, uint32_t ptrReg, uint32_t flagsReg, uint32_t coldFailIdx) {
+static void e_emit_wb_guard_ex(JitCtx *jc, JitBuf *b, uint32_t ptrReg, uint32_t flagsReg, uint32_t coldFailIdx, int knownObjPtr) {
     uint8_t st = (b == &jc->coldB) ? 1u : 0u;
     e_tst32_0x08(b, flagsReg); /* CH_FLAG_OLD_GEN */
     uint32_t brNurs = e_bcond_raw(b, A64_EQ, 0);
     e_tst32_0x04(b, flagsReg); /* CH_FLAG_REMEMBERED */
     uint32_t brRem = e_bcond_raw(b, A64_NE, 0);
-    e_and32_7(b, 9, 2);
-    e_cmp32_imm(b, 9, CH_STAG_SMI);
-    uint32_t brSmi = e_bcond_raw(b, A64_EQ, 0);
-    e_cmp32_imm(b, 9, CH_STAG_IMMEDIATE);
-    uint32_t brImm = e_bcond_raw(b, A64_EQ, 0);
-    e_cmp32_imm(b, 9, CH_STAG_HOST_CAP);
-    uint32_t brHost = e_bcond_raw(b, A64_EQ, 0);
-    e_and32_not7(b, 9, 2); /* heap offset */
-    uint32_t brNull = e_cbz32_raw(b, 9, 0);
+    uint32_t brSmi = 0, brImm = 0, brHost = 0, brNull = 0;
+    uint32_t offReg = 9u;
+    if (knownObjPtr) {
+        offReg = 2u;
+        brNull = e_cbz32_raw(b, 2, 0);
+    } else {
+        e_and32_7(b, 9, 2);
+        e_cmp32_imm(b, 9, CH_STAG_SMI);
+        brSmi = e_bcond_raw(b, A64_EQ, 0);
+        e_cmp32_imm(b, 9, CH_STAG_IMMEDIATE);
+        brImm = e_bcond_raw(b, A64_EQ, 0);
+        e_cmp32_imm(b, 9, CH_STAG_HOST_CAP);
+        brHost = e_bcond_raw(b, A64_EQ, 0);
+        e_and32_not7(b, 9, 2); /* heap offset */
+        brNull = e_cbz32_raw(b, 9, 0);
+    }
     e_ldr32(b, 11, R_VM, (uint32_t)offsetof(ChVmState, barrierLimit));
-    e_cmp32(b, 9, 11);
+    e_cmp32(b, offReg, 11);
     if (st == 0u) {
         JitBuf *cb = &jc->coldB;
         uint32_t wbCold = cb->len;
@@ -1792,9 +2154,11 @@ static void e_emit_wb_guard(JitCtx *jc, JitBuf *b, uint32_t ptrReg, uint32_t fla
         jc_add_fixup(jc, 1, brWbDone, FIX_B26, TGT_MAIN, okIdx);
         patch_b19_local(b, brNurs, okIdx);
         patch_b19_local(b, brRem, okIdx);
-        patch_b19_local(b, brSmi, okIdx);
-        patch_b19_local(b, brImm, okIdx);
-        patch_b19_local(b, brHost, okIdx);
+        if (!knownObjPtr) {
+            patch_b19_local(b, brSmi, okIdx);
+            patch_b19_local(b, brImm, okIdx);
+            patch_b19_local(b, brHost, okIdx);
+        }
         patch_b19_local(b, brNull, okIdx);
     } else {
         uint32_t brNoWb = e_bcond_raw(b, A64_HS, 0);
@@ -1815,11 +2179,17 @@ static void e_emit_wb_guard(JitCtx *jc, JitBuf *b, uint32_t ptrReg, uint32_t fla
         patch_b19_local(b, brNoWb, okIdx);
         patch_b19_local(b, brNurs, okIdx);
         patch_b19_local(b, brRem, okIdx);
-        patch_b19_local(b, brSmi, okIdx);
-        patch_b19_local(b, brImm, okIdx);
-        patch_b19_local(b, brHost, okIdx);
+        if (!knownObjPtr) {
+            patch_b19_local(b, brSmi, okIdx);
+            patch_b19_local(b, brImm, okIdx);
+            patch_b19_local(b, brHost, okIdx);
+        }
         patch_b19_local(b, brNull, okIdx);
     }
+}
+
+static inline void e_emit_wb_guard(JitCtx *jc, JitBuf *b, uint32_t ptrReg, uint32_t flagsReg, uint32_t coldFailIdx) {
+    e_emit_wb_guard_ex(jc, b, ptrReg, flagsReg, coldFailIdx, 0);
 }
 
 static void e_check_status_cold(JitCtx *jc, JitBuf *b, uint32_t stream) {
@@ -1836,7 +2206,7 @@ static void e_check_status_cold(JitCtx *jc, JitBuf *b, uint32_t stream) {
 
 /* Direct JIT-to-JIT (fastEntry +128) / AOT call in mainB.
  * Input: x0 = callee, x1 = thisVal. On any miss branches to `coldCallIdx`. */
-static void e_emit_direct_call(JitCtx *jc, JitBuf *b, uint32_t dst, uint32_t argBase, uint32_t argc, uint32_t coldCallIdx) {
+static void e_emit_direct_call(JitCtx *jc, JitBuf *b, uint32_t dst, uint32_t argBase, uint32_t argc, uint32_t coldCallIdx, int isTailRet) {
     uint8_t st = (b == &jc->coldB) ? 1u : 0u;
     /* 1. Check ch_is_closure(x0) */
     e_lsr64(b, 9, 0, 48);
@@ -1859,10 +2229,11 @@ static void e_emit_direct_call(JitCtx *jc, JitBuf *b, uint32_t dst, uint32_t arg
     uint32_t br3 = e_bcond_raw(b, A64_HS, 0);
     jc_add_fixup(jc, st, br3, FIX_BC19, TGT_COLD, coldCallIdx);
 
-    /* 4. cfm = vm->funcs + fnId * sizeof(ChFuncMeta) */
+    /* 4. cfm = vm->funcs + fnId * sizeof(ChFuncMeta) (sizeof == 96 == 3 * 32) */
+    _Static_assert(sizeof(ChFuncMeta) == 96u, "e_emit_direct_call shift-add assumes sizeof(ChFuncMeta)==96");
     e_ldr64(b, 11, R_VM, (uint32_t)offsetof(ChVmState, funcs));
-    e_imm32(b, 12, (uint32_t)sizeof(ChFuncMeta));
-    e_madd64(b, 11, 3, 12, 11);
+    e_add64_lsl1(b, 12, 3, 3); /* fnId * 3 */
+    jb_emit(b, 0x8B000000u | (5u << 10) | (12u << 16) | (11u << 5) | 11u); /* add x11, x11, x12, lsl #5 */
 
     /* 5. Check cfm->pad1 == (uint16_t)vm->padFast and cfm->aotFn != NULL */
     e_ldr16(b, 9, 11, (uint32_t)offsetof(ChFuncMeta, pad1));
@@ -1882,8 +2253,7 @@ static void e_emit_direct_call(JitCtx *jc, JitBuf *b, uint32_t dst, uint32_t arg
     jc_add_fixup(jc, st, br6, FIX_BC19, TGT_COLD, coldCallIdx);
 
     /* 7. nxt = fp + 1; check nxt < vm->frameEnd */
-    e_imm32(b, 12, (uint32_t)sizeof(ChCallFrame));
-    e_add64_reg(b, 12, R_FP, 12);
+    e_add64_imm(b, 12, R_FP, (uint32_t)sizeof(ChCallFrame));
     e_ldr64(b, 9, R_VM, (uint32_t)offsetof(ChVmState, frameEnd));
     e_cmp64(b, 12, 9);
     uint32_t br7 = e_bcond_raw(b, A64_HS, 0);
@@ -1914,19 +2284,33 @@ static void e_emit_direct_call(JitCtx *jc, JitBuf *b, uint32_t dst, uint32_t arg
         }
     }
 
-    /* Fill remaining newRegs[argc .. cRegs-1] with R_UNDEF */
+    /* Fill remaining newRegs[argc .. cRegs-1] with R_UNDEF (2x stp unrolled) */
     e_imm32(b, 9, argc);
+    e_add32_imm(b, 10, 9, 1);
+    e_cmp32(b, 10, 4);
+    uint32_t brPairSkip = e_bcond_raw(b, A64_HS, 0);
+    e_add64_uxtw(b, 10, 13, 9, 3);
+    e_sub32_imm(b, 15, 4, 1); /* limit for pair start */
+    uint32_t pairLoop = b->len;
+    e_stp_off(b, R_UNDEF, R_UNDEF, 10, 0);
+    e_add64_imm(b, 10, 10, 16);
+    e_add32_imm(b, 9, 9, 2);
+    e_cmp32(b, 9, 15);
+    e_bcond_raw(b, A64_LO, (int32_t)pairLoop - (int32_t)b->len);
+    patch_b19_local(b, brPairSkip, b->len);
     e_cmp32(b, 9, 4);
-    uint32_t brFillSkip = e_bcond_raw(b, A64_HS, 0);
-    uint32_t fillLoop = b->len;
+    uint32_t brTailSkip = e_bcond_raw(b, A64_HS, 0);
     e_str64_idx(b, R_UNDEF, 13, 9);
-    e_add32_imm(b, 9, 9, 1);
-    e_cmp32(b, 9, 4);
-    e_bcond_raw(b, A64_LO, (int32_t)fillLoop - (int32_t)b->len);
-    patch_b19_local(b, brFillSkip, b->len);
+    patch_b19_local(b, brTailSkip, b->len);
 
-    /* Populate nxt frame */
-    e_str64(b, 13, 12, (uint32_t)offsetof(ChCallFrame, regs));
+    /* Populate nxt frame with 4 paired 128-bit stp stores (exact 64B ChCallFrame layout) */
+    _Static_assert(offsetof(ChCallFrame, savedIp) == 0u && offsetof(ChCallFrame, savedIcs) == 8u &&
+                   offsetof(ChCallFrame, regs) == 16u && offsetof(ChCallFrame, argPtr) == 24u &&
+                   offsetof(ChCallFrame, fnId) == 32u && offsetof(ChCallFrame, closure) == 36u &&
+                   offsetof(ChCallFrame, thisVal) == 40u && offsetof(ChCallFrame, newTarget) == 48u &&
+                   offsetof(ChCallFrame, argc) == 56u && offsetof(ChCallFrame, dstReg) == 58u &&
+                   offsetof(ChCallFrame, tryDepth) == 59u && offsetof(ChCallFrame, pad) == 60u,
+                   "JIT 4-stp ChCallFrame init requires exact ChCallFrame layout");
     uint32_t argByteOff = argBase * 8u;
     if (argByteOff <= 0xFFFu) {
         e_add64_imm(b, 9, R_REGS, argByteOff);
@@ -1934,16 +2318,12 @@ static void e_emit_direct_call(JitCtx *jc, JitBuf *b, uint32_t dst, uint32_t arg
         e_imm32(b, 9, argByteOff);
         e_add64_reg(b, 9, R_REGS, 9);
     }
-    e_str64(b, 9, 12, (uint32_t)offsetof(ChCallFrame, argPtr));
-    e_str32(b, 3, 12, (uint32_t)offsetof(ChCallFrame, fnId));
-    e_str32(b, 2, 12, (uint32_t)offsetof(ChCallFrame, closure));
-    e_str64(b, 1, 12, (uint32_t)offsetof(ChCallFrame, thisVal));
-    e_str64(b, R_UNDEF, 12, (uint32_t)offsetof(ChCallFrame, newTarget));
-    e_imm32(b, 9, argc);
-    e_str16(b, 9, 12, (uint32_t)offsetof(ChCallFrame, argc));
-    e_str8(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, tryDepth));
-    e_str32(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, pad));
-    e_str64(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, savedIp)); /* no interpreter ip (JSVM.framePc) */
+    e_stp_off(b, R_ZR, R_ZR, 12, 0);         /* savedIp = NULL, savedIcs = NULL */
+    e_stp_off(b, 13, 9, 12, 16);             /* regs = newRegs, argPtr */
+    e_orr64_lsl32(b, 9, 3, 2);               /* fnId | (closure << 32) */
+    e_stp_off(b, 9, 1, 12, 32);              /* fnId/closure, thisVal */
+    e_movz64(b, 9, argc, 0);                 /* argc | dstReg=0 | tryDepth=0 | pad=0 */
+    e_stp_off(b, R_UNDEF, 9, 12, 48);        /* newTarget = UNDEF, argc/flags/pad */
 
     /* vm->fp = nxt; vm->aotDepth++ */
     e_str64(b, 12, R_VM, (uint32_t)offsetof(ChVmState, fp));
@@ -1977,8 +2357,13 @@ static void e_emit_direct_call(JitCtx *jc, JitBuf *b, uint32_t dst, uint32_t arg
     e_str32(b, 14, R_VM, (uint32_t)offsetof(ChVmState, aotDepth));
     e_str64(b, R_FP, R_VM, (uint32_t)offsetof(ChVmState, fp));
 
-    e_check_status_cold(jc, b, st);
-    e_store_reg(b, 1, dst);
+    if (isTailRet) {
+        uint32_t brTail = e_b_raw(b, 0);
+        jc_add_fixup(jc, st, brTail, FIX_B26, TGT_RET_EPIL, 0);
+    } else {
+        e_check_status_cold(jc, b, st);
+        e_store_reg(b, 1, dst);
+    }
 }
 
 /* -------------------------------------------------------------------------
@@ -2118,10 +2503,118 @@ static inline int jit_cmp_jmp_dead(
            jit_reg_is_dead_at(canon, codeLen, hasTry, tgtPc, cmpDstReg);
 }
 
+static int jit_peek_global_sv(const ChVmState *vm, const ChPic4 *ic, uint32_t *outSv);
+
+/* Match compound-assignment `emitRequireObjectCoercible`:
+ *   p+0: LOAD_IMM nullReg, 1
+ *   p+1: EQ cmpReg, objReg, nullReg
+ *   p+2: JMP_FALSE cmpReg -> p+7
+ *   p+3..4: GET_GLOBAL reqBase, "__ch_require_obj"
+ *   p+5: MOVE reqBase+1, objReg
+ *   p+6: CALL callDst, reqBase, 1
+ * Returns 1 when all scratch regs are dead at p+7 and no jumps enter p+1..p+6. */
+static int jit_match_require_obj(
+    const uint32_t *canon, uint32_t codeLen, int hasTry, const uint8_t *isTarget,
+    uint32_t p, uint32_t maxPc, uint32_t *outObjReg
+) {
+    if (p + 6u > maxPc || p + 7u > codeLen) return 0;
+    const uint32_t w0 = canon[p];
+    const uint32_t w1 = canon[p + 1u];
+    const uint32_t w2 = canon[p + 2u];
+    const uint32_t w3 = canon[p + 3u];
+    const uint32_t w5 = canon[p + 5u];
+    const uint32_t w6 = canon[p + 6u];
+    if ((w0 & 0xFFu) != CH_OP_LOAD_IMM || ((w0 >> 16) & 0xFFu) != 1u) return 0;
+    const uint32_t nullReg = (w0 >> 8) & 0xFFu;
+    if ((w1 & 0xFFu) != CH_OP_EQ || ((w1 >> 24) & 0xFFu) != nullReg) return 0;
+    const uint32_t cmpReg = (w1 >> 8) & 0xFFu;
+    const uint32_t objReg = (w1 >> 16) & 0xFFu;
+    if ((w2 & 0xFFu) != CH_OP_JMP_FALSE || ((w2 >> 8) & 0xFFu) != cmpReg) return 0;
+    const int32_t sbx = (int32_t)(int16_t)(w2 >> 16);
+    if ((uint32_t)((int32_t)(p + 2u) + 1 + sbx) != p + 7u) return 0;
+    if ((w3 & 0xFFu) != CH_OP_GET_GLOBAL) return 0;
+    const uint32_t reqBase = (w3 >> 8) & 0xFFu;
+    if ((w5 & 0xFFu) != CH_OP_MOVE || ((w5 >> 8) & 0xFFu) != reqBase + 1u || ((w5 >> 16) & 0xFFu) != objReg) return 0;
+    if ((w6 & 0xFFu) != CH_OP_CALL || ((w6 >> 16) & 0xFFu) != reqBase || ((w6 >> 24) & 0xFFu) != 1u) return 0;
+    const uint32_t callDst = (w6 >> 8) & 0xFFu;
+    for (uint32_t k = 1u; k <= 6u; k++) {
+        if (isTarget[p + k]) return 0;
+    }
+    if (nullReg == objReg || cmpReg == objReg || reqBase == objReg ||
+        reqBase + 1u == objReg || callDst == objReg) return 0;
+    if (!jit_reg_is_dead_at(canon, codeLen, hasTry, p + 7u, nullReg) ||
+        !jit_reg_is_dead_at(canon, codeLen, hasTry, p + 7u, cmpReg) ||
+        !jit_reg_is_dead_at(canon, codeLen, hasTry, p + 7u, reqBase) ||
+        !jit_reg_is_dead_at(canon, codeLen, hasTry, p + 7u, reqBase + 1u) ||
+        !jit_reg_is_dead_at(canon, codeLen, hasTry, p + 7u, callDst)) {
+        return 0;
+    }
+    if (outObjReg) *outObjReg = objReg;
+    return 1;
+}
+
+/* Match compound-assignment `emitToPropKey`:
+ *   p+0..1: GET_GLOBAL base, ext(ic)  (where fm->ics[ic] currently points to CH_NATIVE_FAST_TO_PROP_KEY)
+ *   p+2:    MOVE base+1, rawReg
+ *   p+3:    CALL keyReg, base, 1
+ * Returns 1 when base and base+1 are dead after p+3 and no jumps enter p+2..p+3. */
+static int jit_match_to_prop_key(
+    const ChVmState *vm, const ChFuncMeta *fm,
+    const uint32_t *canon, uint32_t codeLen, int hasTry, const uint8_t *isTarget,
+    uint32_t p, uint32_t maxPc,
+    uint32_t *outDstReg, uint32_t *outSrcReg, uint32_t *outIc
+) {
+    if (p + 3u > maxPc || p + 4u > codeLen || fm->ics == NULL) return 0;
+    const uint32_t w0 = canon[p];
+    const uint32_t w2 = canon[p + 2u];
+    const uint32_t w3 = canon[p + 3u];
+    if ((w0 & 0xFFu) != CH_OP_GET_GLOBAL) return 0;
+    const uint32_t base = (w0 >> 8) & 0xFFu;
+    const uint32_t ic = canon[p + 1u] >> 16;
+    if (ic >= fm->numIcs) return 0;
+    if ((w2 & 0xFFu) != CH_OP_MOVE || ((w2 >> 8) & 0xFFu) != base + 1u) return 0;
+    const uint32_t rawReg = (w2 >> 16) & 0xFFu;
+    if ((w3 & 0xFFu) != CH_OP_CALL || ((w3 >> 16) & 0xFFu) != base || ((w3 >> 24) & 0xFFu) != 1u) return 0;
+    const uint32_t keyReg = (w3 >> 8) & 0xFFu;
+    if (isTarget[p + 2u] || isTarget[p + 3u]) return 0;
+    if (base != keyReg && !jit_reg_is_dead_at(canon, codeLen, hasTry, p + 4u, base)) return 0;
+    if (base + 1u != keyReg && !jit_reg_is_dead_at(canon, codeLen, hasTry, p + 4u, base + 1u)) return 0;
+    uint32_t gsv = 0u;
+    if (!jit_peek_global_sv(vm, &fm->ics[ic], &gsv)) return 0;
+    if ((gsv & CH_STAG_MASK) != CH_STAG_OBJECT || gsv == 0u) return 0;
+    ChCellHeader nh;
+    memcpy(&nh, vm->cageBase + gsv, sizeof(nh));
+    if (nh.kind != CH_CELL_NATIVE_FN || (nh.flags & CH_FLAG_JSI_HOST_FN) != 0u ||
+        nh.aux != CH_NATIVE_FAST_TO_PROP_KEY) {
+        return 0;
+    }
+    if (outDstReg) *outDstReg = keyReg;
+    if (outSrcReg) *outSrcReg = rawReg;
+    if (outIc) *outIc = ic;
+    return 1;
+}
+
+static int jit_is_only_target_from(const uint32_t *canon, uint32_t codeLen, uint32_t tgtPc, uint32_t onlyFromPc) {
+    for (uint32_t scan = 0; scan < codeLen; ) {
+        uint32_t sw = canon[scan];
+        uint32_t sop = sw & 0xFFu;
+        if (sop == CH_OP_JMP || sop == CH_OP_JMP_FALSE || sop == CH_OP_JMP_TRUE || sop == CH_OP_ENTER_TRY) {
+            int32_t ssbx = (int32_t)(int16_t)(sw >> 16);
+            uint32_t t = (uint32_t)((int32_t)scan + 1 + ssbx);
+            if (t == tgtPc && scan != onlyFromPc) return 0;
+        } else if (sop == CH_OP_SWITCH_INT || sop == CH_OP_SWITCH_STR) {
+            return 0;
+        }
+        scan += jit_insn_words(sw);
+    }
+    return 1;
+}
+
 /* Detect clean, disjoint innermost numeric / array loops eligible for:
  *   - Tier A (isIntLoop = 1): exact int64_t scalar regs (up to 10 GP regs) + up to 2 hoisted arrays
  *   - Tier B (isIntLoop = 0): unboxed double regs (d8..d15) + up to 4 hoisted arrays */
 static uint32_t jit_find_promo_loops(
+    const ChVmState *vm,
     const uint32_t *canon, uint32_t codeLen, int hasTry, const ChFuncMeta *fm,
     const uint8_t *isTarget,
     JitLoopInfo outLoops[JIT_MAX_LOOPS]
@@ -2134,7 +2627,7 @@ static uint32_t jit_find_promo_loops(
             int32_t sbx = (int32_t)(int16_t)(w >> 16);
             if (sbx < 0) {
                 uint32_t hdrPc = (uint32_t)((int32_t)backPc + 1 + sbx);
-                if (hdrPc < backPc && (backPc - hdrPc) <= 160u) {
+                if (hdrPc < backPc && (backPc - hdrPc) <= 200u) {
                     int ok = 1;
                     for (uint32_t k = 0; k < count; k++) {
                         if (!(backPc < outLoops[k].hdrPc || hdrPc > outLoops[k].backPc)) { ok = 0; break; }
@@ -2176,6 +2669,10 @@ static uint32_t jit_find_promo_loops(
                     uint8_t upvalIdxList[JIT_MAX_HOIST_UPVALS];
                     uint8_t upvalIsCellList[JIT_MAX_HOIST_UPVALS];
                     uint32_t numUpvalHoist = 0;
+                    uint8_t reqObjRegs[8];
+                    uint32_t numReqObj = 0;
+                    uint32_t toPropKeyIcs[4];
+                    uint32_t numToPropKeyIcs = 0;
 
                     if (ok) {
                         uint32_t p = hdrPc;
@@ -2186,6 +2683,35 @@ static uint32_t jit_find_promo_loops(
                             uint32_t lb = (lw >> 16) & 0xFFu;
                             uint32_t lc = (lw >> 24) & 0xFFu;
                             uint32_t lbx = lw >> 16;
+
+                            /* Compound assignment RequireObjectCoercible guard on hoisted array */
+                            uint32_t reqObjR = 0u;
+                            if (lop == CH_OP_LOAD_IMM &&
+                                jit_match_require_obj(canon, codeLen, hasTry, isTarget, p, backPc, &reqObjR)) {
+                                if (numReqObj < 8u) reqObjRegs[numReqObj++] = (uint8_t)reqObjR;
+                                else { ok = 0; break; }
+                                p += 7u;
+                                continue;
+                            }
+
+                            /* Compound assignment ToPropertyKey call (preheader-guarded native fast helper) */
+                            uint32_t tpkDst = 0u, tpkSrc = 0u, tpkIc = 0u;
+                            if (lop == CH_OP_GET_GLOBAL &&
+                                jit_match_to_prop_key(vm, fm, canon, codeLen, hasTry, isTarget, p, backPc,
+                                                      &tpkDst, &tpkSrc, &tpkIc)) {
+                                int seen = 0;
+                                for (uint32_t ti = 0; ti < numToPropKeyIcs; ti++) {
+                                    if (toPropKeyIcs[ti] == tpkIc) { seen = 1; break; }
+                                }
+                                if (!seen) {
+                                    if (numToPropKeyIcs < 4u) toPropKeyIcs[numToPropKeyIcs++] = tpkIc;
+                                    else { ok = 0; break; }
+                                }
+                                useScore[tpkSrc] += 2;
+                                written[tpkDst] = 1; useScore[tpkDst] += 2;
+                                p += 4u;
+                                continue;
+                            }
 
                             /* Fused GET_UPVAL + LOAD_CELL (+ optional CMP + JMP) */
                             if (lop == CH_OP_GET_UPVAL && p + 1u <= backPc && !isTarget[p + 1u] &&
@@ -2295,8 +2821,9 @@ static uint32_t jit_find_promo_loops(
                                 }
                             }
 
-                            /* Fused LOAD_INT + ALU (skip temp imm reg!) */
-                            if (lop == CH_OP_LOAD_INT && p + 1u <= backPc && !isTarget[p + 1u]) {
+                            /* Fused LOAD_INT / LOAD_CONST + ALU (skip temp imm reg!) */
+                            if ((lop == CH_OP_LOAD_INT || lop == CH_OP_LOAD_CONST) &&
+                                p + 1u <= backPc && !isTarget[p + 1u]) {
                                 uint32_t w2 = canon[p + 1u];
                                 uint32_t op2 = w2 & 0xFFu;
                                 uint32_t a2 = (w2 >> 8) & 0xFFu;
@@ -2307,6 +2834,19 @@ static uint32_t jit_find_promo_loops(
                                      op2 == CH_OP_BIT_AND || op2 == CH_OP_BIT_OR || op2 == CH_OP_BIT_XOR ||
                                      op2 == CH_OP_SHL || op2 == CH_OP_SHR || op2 == CH_OP_USHR) &&
                                     (a2 == la || jit_reg_is_dead_at(canon, codeLen, hasTry, p + 2u, la))) {
+                                    if (lop == CH_OP_LOAD_CONST) {
+                                        if (fm->consts == NULL) {
+                                            hasNonIntConst = 1;
+                                        } else {
+                                            double cd = fm->consts[lbx];
+                                            uint64_t cb = 0; memcpy(&cb, &cd, 8);
+                                            if (cb == UINT64_C(0x8000000000000000) ||
+                                                !(cd >= -4503599627370495.0 && cd <= 4503599627370495.0) ||
+                                                (double)(int64_t)cd != cd) {
+                                                hasNonIntConst = 1;
+                                            }
+                                        }
+                                    }
                                     if (op2 >= CH_OP_BIT_AND && op2 <= CH_OP_USHR) hasBitwise = 1;
                                     useScore[b2] += 2;
                                     written[a2] = 1; useScore[a2] += 2;
@@ -2442,11 +2982,20 @@ static uint32_t jit_find_promo_loops(
                                 info.numArrs++;
                             }
                         }
+                        /* Every skipped RequireObjectCoercible target MUST be a preheader-guarded array */
+                        for (uint32_t ri = 0; ri < numReqObj; ri++) {
+                            if (info.regToArr[reqObjRegs[ri]] < 0) { ok = 0; break; }
+                        }
+                        if (!ok) { backPc += jit_insn_words(w); continue; }
+                        info.numToPropKeyIcs = numToPropKeyIcs;
+                        for (uint32_t ti = 0; ti < numToPropKeyIcs; ti++) {
+                            info.toPropKeyIcs[ti] = toPropKeyIcs[ti];
+                        }
                         /* Classify Tier A (exact int64_t) vs Tier B (Dual-Domain double + GP int64):
-                         * Use Tier A when no DIV/non-int const, <= 2 arrays, and loop uses bitwise,
+                         * Use Tier A when no DIV/non-int const/compound-key, <= 2 arrays, and loop uses bitwise,
                          * GET_LENGTH, or pure scalar math (m-loop, j7-u8-16m, Crypto am3/am4). */
-                        int wantInt = (!hasDiv && !hasNonIntConst && info.numArrs <= 2u &&
-                                       (hasBitwise || usesGetLength || !hasElemOp)) ? 1 : 0;
+                        int wantInt = (!hasDiv && !hasNonIntConst && numToPropKeyIcs == 0u && numReqObj == 0u &&
+                                       info.numArrs <= 2u && (hasBitwise || usesGetLength || !hasElemOp)) ? 1 : 0;
                         info.isIntLoop = (uint8_t)wantInt;
                         if (wantInt) {
                             uint32_t poolSize = JIT_MAX_INT_PROMO;
@@ -2461,20 +3010,28 @@ static uint32_t jit_find_promo_loops(
                             info.numUpvals = maxUpv;
                             uint32_t maxPromo = poolSize - maxUpv;
                             if (maxPromo > JIT_MAX_PROMO_REGS) maxPromo = JIT_MAX_PROMO_REGS;
+                            uint8_t isLiveIn[256];
+                            for (uint32_t r = 0; r < 256u; r++) {
+                                isLiveIn[r] = (!nonNumReg[r] && useScore[r] > 0u &&
+                                               !jit_reg_is_dead_at(canon, codeLen, hasTry, hdrPc, r)) ? 1u : 0u;
+                            }
                             for (uint32_t slot = 0; slot < maxPromo; slot++) {
                                 uint32_t bestR = 256u;
                                 uint16_t bestS = 0;
                                 for (uint32_t r = 0; r < 256u; r++) {
                                     if (nonNumReg[r] || info.regToD[r] >= 0) continue;
-                                    if (useScore[r] > bestS) {
-                                        bestS = useScore[r];
+                                    uint16_t sc = useScore[r];
+                                    if (sc > 0u && isLiveIn[r]) sc += 24u; /* prioritize loop-carried / invariant vars into GP regs */
+                                    else if (sc > 0u && !written[r]) sc += 1u;
+                                    if (sc > bestS) {
+                                        bestS = sc;
                                         bestR = r;
                                     }
                                 }
                                 if (bestR >= 256u) break;
                                 info.regToD[bestR] = (int8_t)kJitIntPromoRegs[slot];
                                 info.promoRegs[slot] = (uint8_t)bestR;
-                                info.promoLiveIn[slot] = (uint8_t)!jit_reg_is_dead_at(canon, codeLen, hasTry, hdrPc, bestR);
+                                info.promoLiveIn[slot] = isLiveIn[bestR];
                                 info.promoDirty[slot] = written[bestR];
                                 info.numPromo++;
                             }
@@ -2503,6 +3060,19 @@ static uint32_t jit_find_promo_loops(
                                     uint32_t qb = (qw >> 16) & 0xFFu;
                                     uint32_t qc = (qw >> 24) & 0xFFu;
                                     uint32_t qbx = qw >> 16;
+                                    if (qop == CH_OP_LOAD_IMM &&
+                                        jit_match_require_obj(canon, codeLen, hasTry, isTarget, q, backPc, NULL)) {
+                                        q += 7u;
+                                        continue;
+                                    }
+                                    uint32_t tpkDst = 0u, tpkSrc = 0u;
+                                    if (qop == CH_OP_GET_GLOBAL &&
+                                        jit_match_to_prop_key(vm, fm, canon, codeLen, hasTry, isTarget, q, backPc,
+                                                              &tpkDst, &tpkSrc, NULL)) {
+                                        if (!isIntCand[tpkSrc] && isIntCand[tpkDst]) { isIntCand[tpkDst] = 0; changed = 1; }
+                                        q += 4u;
+                                        continue;
+                                    }
                                     if (qop == CH_OP_DIV || qop == CH_OP_GET_ELEM) {
                                         if (isIntCand[qa]) { isIntCand[qa] = 0; changed = 1; }
                                     } else if (qop == CH_OP_LOAD_CONST) {
@@ -2532,6 +3102,20 @@ static uint32_t jit_find_promo_loops(
                                     uint32_t qa = (qw >> 8) & 0xFFu;
                                     uint32_t qb = (qw >> 16) & 0xFFu;
                                     uint32_t qc = (qw >> 24) & 0xFFu;
+                                    if (qop == CH_OP_LOAD_IMM &&
+                                        jit_match_require_obj(canon, codeLen, hasTry, isTarget, q, backPc, NULL)) {
+                                        q += 7u;
+                                        continue;
+                                    }
+                                    uint32_t tpkDst = 0u, tpkSrc = 0u;
+                                    if (qop == CH_OP_GET_GLOBAL &&
+                                        jit_match_to_prop_key(vm, fm, canon, codeLen, hasTry, isTarget, q, backPc,
+                                                              &tpkDst, &tpkSrc, NULL)) {
+                                        intUse[tpkSrc] += 10;
+                                        intUse[tpkDst] += 10;
+                                        q += 4u;
+                                        continue;
+                                    }
                                     switch (qop) {
                                         case CH_OP_GET_ELEM:
                                             intUse[qc] += 10;
@@ -2575,6 +3159,21 @@ static uint32_t jit_find_promo_loops(
                                         uint32_t qa = (qw >> 8) & 0xFFu;
                                         uint32_t qb = (qw >> 16) & 0xFFu;
                                         uint32_t qc = (qw >> 24) & 0xFFu;
+                                        if (qop == CH_OP_LOAD_IMM &&
+                                            jit_match_require_obj(canon, codeLen, hasTry, isTarget, qp, backPc, NULL)) {
+                                            qp += 7u;
+                                            continue;
+                                        }
+                                        uint32_t tpkDst = 0u, tpkSrc = 0u;
+                                        if (qop == CH_OP_GET_GLOBAL &&
+                                            jit_match_to_prop_key(vm, fm, canon, codeLen, hasTry, isTarget, qp, backPc,
+                                                                  &tpkDst, &tpkSrc, NULL)) {
+                                            if (isIntCand[tpkDst] && isIntCand[tpkSrc] && intUse[tpkDst] > fltUse[tpkDst] && intUse[tpkSrc] < intUse[tpkDst]) {
+                                                intUse[tpkSrc] += 4;
+                                            }
+                                            qp += 4u;
+                                            continue;
+                                        }
                                         if (qop == CH_OP_MOVE) {
                                             if (isIntCand[qa] && isIntCand[qb] && intUse[qa] > fltUse[qa] && intUse[qb] < intUse[qa]) {
                                                 intUse[qb] += 4;
@@ -3018,8 +3617,21 @@ static void jit_int_store(JitBuf *b, const JitLoopInfo *L, uint32_t r, uint32_t 
     }
 }
 
-/* Unpack a SmallValue in w9 (SMI inline via sbfx; BOXED_DOUBLE in coldB) into x0; bail on anything else. */
-static void jit_int_unpack_sv_w9_to_x0(JitCtx *jc, JitBuf *b, uint32_t bailColdIdx) {
+static inline uint32_t jit_int_dst_gp(const JitLoopInfo *L, uint32_t r) {
+    int8_t hw = L->regToD[r];
+    if (hw >= 0 && (((uint8_t)hw & JIT_INT_FP_TAG) == 0u)) return (uint32_t)hw;
+    return 0u;
+}
+
+static inline void jit_int_store_opt(JitBuf *b, const JitLoopInfo *L, uint32_t r, uint32_t srcX) {
+    int8_t hw = L->regToD[r];
+    if (hw >= 0 && (((uint8_t)hw & JIT_INT_FP_TAG) == 0u) && (uint32_t)hw == srcX) return;
+    jit_int_store(b, L, r, srcX);
+}
+
+/* Unpack a SmallValue in w9 (SMI inline via sbfx; BOXED_DOUBLE in coldB) into dstX; bail on anything else.
+ * When requireI32 != 0, boxed doubles outside [-2^31, 2^31-1] bail cleanly to preserve tight int32 range. */
+static void jit_int_unpack_sv_w9_to_reg(JitCtx *jc, JitBuf *b, uint32_t dstX, uint32_t bailColdIdx, int requireI32) {
     JitBuf *cb = &jc->coldB;
     uint32_t coldBoxIdx = cb->len;
     e_cmp32_imm(cb, 10, CH_STAG_BOXED_DOUBLE);
@@ -3029,14 +3641,25 @@ static void jit_int_unpack_sv_w9_to_x0(JitCtx *jc, JitBuf *b, uint32_t bailColdI
     e_add64_uxtw(cb, 9, R_CAGE, 9, 0);
     e_ldr64(cb, 0, 9, (uint32_t)offsetof(ChBoxedDoubleCell, value));
     jit_int_unbox_reg_stream(jc, cb, 1u, 0u, 0u, bailColdIdx);
+    if (requireI32) {
+        e_sxtw(cb, 9, 0);
+        e_cmp64(cb, 9, 0);
+        uint32_t brBig = e_bcond_raw(cb, A64_NE, 0);
+        jc_add_fixup(jc, 1, brBig, FIX_BC19, TGT_COLD, bailColdIdx);
+    }
+    if (dstX != 0u) e_mov64(cb, dstX, 0);
     uint32_t brBoxBack = e_b_raw(cb, 0);
 
     e_and32_7(b, 10, 9);
     e_cmp32_imm(b, 10, CH_STAG_SMI);
     uint32_t brNotSmi = e_bcond_raw(b, A64_NE, 0);
     jc_add_fixup(jc, 0, brNotSmi, FIX_BC19, TGT_COLD, coldBoxIdx);
-    e_sbfx64_smi(b, 0, 9);
+    e_sbfx64_smi(b, dstX, 9);
     jc_add_fixup(jc, 1, brBoxBack, FIX_B26, TGT_MAIN, b->len);
+}
+
+static inline void jit_int_unpack_sv_w9_to_x0(JitCtx *jc, JitBuf *b, uint32_t bailColdIdx) {
+    jit_int_unpack_sv_w9_to_reg(jc, b, 0u, bailColdIdx, 0);
 }
 
 /* Unpack SmallValue in w9 (SMI or BOXED_DOUBLE exact int52) into dstX in preheader; fail -> failBr. */
@@ -3146,7 +3769,12 @@ static void jit_emit_int_loop(
     const uint32_t span = L->backPc - L->hdrPc + 1u;
     uint32_t *specPcOff = (uint32_t *)malloc((size_t)span * 4u);
     uint32_t *bailStubCold = (uint32_t *)malloc((size_t)span * 4u);
-    if (!specPcOff || !bailStubCold) { free(specPcOff); free(bailStubCold); return; }
+    uint8_t *bceSkip = (uint8_t *)calloc((size_t)span, 1u);
+    uint8_t *nzDead = (uint8_t *)calloc((size_t)span, 1u);
+    if (!specPcOff || !bailStubCold || !bceSkip || !nzDead) {
+        free(specPcOff); free(bailStubCold); free(bceSkip); free(nzDead);
+        return;
+    }
     for (uint32_t i = 0; i < span; i++) { specPcOff[i] = 0xFFFFFFFFu; bailStubCold[i] = 0xFFFFFFFFu; }
 
     typedef struct { uint32_t srcIdx; uint32_t dstPc; uint8_t kind; } SpecBr;
@@ -3226,6 +3854,418 @@ static void jit_emit_int_loop(
             if (!isLoopWritten[r]) { invMin[r] = pMin[r]; invMax[r] = pMax[r]; }
         }
     }
+    /* Preheader jit_int_unbox_preheader enforces int32 [-2^31, 2^31-1] on every live-in promoted reg */
+    for (uint32_t i = 0; i < L->numPromo; i++) {
+        uint32_t r = L->promoRegs[i];
+        if (!isLoopWritten[r] && L->promoLiveIn[i]) {
+            if (invMin[r] < -2147483648LL) invMin[r] = -2147483648LL;
+            if (invMax[r] > 2147483647LL) invMax[r] = 2147483647LL;
+        }
+    }
+
+    /* --- Tier A Single-Block Analysis: Countdown/Count-Up BCE, Fixed-Point Intervals, -0.0 Deadness --- */
+    typedef struct {
+        uint8_t ai;
+        uint8_t baseGp;
+        int8_t  stride;
+        int32_t minOff;
+        int32_t maxOff;
+    } IntBceCheck;
+    IntBceCheck bceChecks[16];
+    uint32_t bceCheckCount = 0;
+    uint8_t ivSafe52[256];
+    memset(ivSafe52, 0, sizeof(ivSafe52));
+    int bceActive = 0;
+    int bceMode = 0; /* 1 = countdownGE (--n >= 0), 2 = countdownGT (--n > 0), 3 = countup (iv < lim / <= lim) */
+    uint32_t bceIvReg = 0, bceIvGp = 0, bceCmpOp = 0;
+    int bceLimKind = 0; /* 1 = GP reg, 2 = int64 imm */
+    uint32_t bceLimGp = 0;
+    int64_t bceLimImm = 0;
+    uint32_t hdrFuseEnd = 0, hdrFuseExit = 0;
+
+    int64_t hdrMin[256], hdrMax[256];
+    for (uint32_t r = 0; r < 256u; r++) {
+        if (isLoopWritten[r]) { hdrMin[r] = -JIT_INT52_LIM; hdrMax[r] = JIT_INT52_LIM - 1; }
+        else { hdrMin[r] = invMin[r]; hdrMax[r] = invMax[r]; }
+    }
+
+    {
+        uint32_t hp = L->hdrPc;
+        uint32_t afterHdr = 0, exitTgt = 0;
+        int hdrMatched = 0;
+        int mode = 0;
+        uint32_t cntReg = 256u, cmpOp = 0, cmpR = 256u;
+        int limKind = 0;
+        uint32_t limGp = 0;
+        int64_t limImm = 0;
+
+        /* Countdown Pattern: DEC_REG n; [MOVE tmp, n;] LOAD_INT k, 0; GE/GT cmp, n/tmp, k; JMP_FALSE cmp -> exit */
+        if ((canon[hp] & 0xFFu) == CH_OP_DEC_REG && hp + 3u <= L->backPc) {
+            uint32_t nReg = (canon[hp] >> 8) & 0xFFu;
+            uint32_t cur = hp + 1u;
+            uint32_t testedReg = nReg;
+            if (!isTarget[cur] && (canon[cur] & 0xFFu) == CH_OP_MOVE &&
+                ((canon[cur] >> 16) & 0xFFu) == nReg) {
+                testedReg = (canon[cur] >> 8) & 0xFFu;
+                cur++;
+            }
+            if (cur + 2u <= L->backPc && !isTarget[cur] && !isTarget[cur + 1u] && !isTarget[cur + 2u] &&
+                (canon[cur] & 0xFFu) == CH_OP_LOAD_INT &&
+                (int32_t)(int16_t)(canon[cur] >> 16) == 0) {
+                uint32_t zReg = (canon[cur] >> 8) & 0xFFu;
+                uint32_t wCmp = canon[cur + 1u];
+                uint32_t cOp = wCmp & 0xFFu;
+                uint32_t cA = (wCmp >> 8) & 0xFFu;
+                uint32_t cB = (wCmp >> 16) & 0xFFu;
+                uint32_t cC = (wCmp >> 24) & 0xFFu;
+                uint32_t wJf = canon[cur + 2u];
+                if ((cOp == CH_OP_GE || cOp == CH_OP_GT) && cB == testedReg && cC == zReg &&
+                    (wJf & 0xFFu) == CH_OP_JMP_FALSE && ((wJf >> 8) & 0xFFu) == cA &&
+                    jit_cmp_jmp_dead(canon, jc->codeLen, jc->hasTry, cur + 2u, cA) &&
+                    (cA == zReg || jit_reg_is_dead_at(canon, jc->codeLen, jc->hasTry, cur + 2u, zReg))) {
+                    int32_t jSbx = (int32_t)(int16_t)(wJf >> 16);
+                    exitTgt = (uint32_t)((int32_t)(cur + 2u) + 1 + jSbx);
+                    cntReg = nReg;
+                    mode = (cOp == CH_OP_GE) ? 1 : 2;
+                    cmpOp = cOp;
+                    afterHdr = cur + 3u;
+                    hdrMatched = 1;
+                    if (testedReg == nReg || jit_reg_is_dead_at(canon, jc->codeLen, jc->hasTry, cur + 3u, testedReg)) {
+                        hdrFuseEnd = cur + 3u;
+                        hdrFuseExit = exitTgt;
+                    }
+                }
+            }
+        }
+        /* Count-up Pattern A: LOAD_INT/LOAD_CONST + LT/LE + JMP_FALSE */
+        if (!hdrMatched && ((canon[hp] & 0xFFu) == CH_OP_LOAD_INT || (canon[hp] & 0xFFu) == CH_OP_LOAD_CONST) &&
+            hp + 2u <= L->backPc && !isTarget[hp + 1u] && !isTarget[hp + 2u]) {
+            uint32_t dst = (canon[hp] >> 8) & 0xFFu;
+            uint32_t w2 = canon[hp + 1u];
+            uint32_t op2 = w2 & 0xFFu;
+            uint32_t a2 = (w2 >> 8) & 0xFFu;
+            uint32_t b2 = (w2 >> 16) & 0xFFu;
+            uint32_t c2 = (w2 >> 24) & 0xFFu;
+            uint32_t w3 = canon[hp + 2u];
+            int64_t iv = ((canon[hp] & 0xFFu) == CH_OP_LOAD_INT)
+                ? (int64_t)(int16_t)(canon[hp] >> 16)
+                : (int64_t)fm->consts[canon[hp] >> 16];
+            if (iv >= -2147483648LL && iv <= 2147483647LL &&
+                (op2 == CH_OP_LT || op2 == CH_OP_LE) && c2 == dst && b2 != dst &&
+                (w3 & 0xFFu) == CH_OP_JMP_FALSE && ((w3 >> 8) & 0xFFu) == a2 &&
+                jit_cmp_jmp_dead(canon, jc->codeLen, jc->hasTry, hp + 2u, a2) &&
+                (a2 == dst || jit_reg_is_dead_at(canon, jc->codeLen, jc->hasTry, hp + 2u, dst))) {
+                int32_t jSbx = (int32_t)(int16_t)(w3 >> 16);
+                exitTgt = (uint32_t)((int32_t)(hp + 2u) + 1 + jSbx);
+                cntReg = b2; mode = 3; cmpOp = op2; limKind = 2; limImm = iv;
+                afterHdr = hp + 3u; hdrMatched = 1;
+            }
+        }
+        /* Count-up Pattern B: LT/LE + JMP_FALSE */
+        if (!hdrMatched && ((canon[hp] & 0xFFu) == CH_OP_LT || (canon[hp] & 0xFFu) == CH_OP_LE) &&
+            hp + 1u <= L->backPc && !isTarget[hp + 1u]) {
+            uint32_t w1 = canon[hp];
+            uint32_t a1 = (w1 >> 8) & 0xFFu;
+            uint32_t b1 = (w1 >> 16) & 0xFFu;
+            uint32_t c1 = (w1 >> 24) & 0xFFu;
+            uint32_t w2 = canon[hp + 1u];
+            uint32_t rGp = jit_int_dst_gp(L, c1);
+            if ((w2 & 0xFFu) == CH_OP_JMP_FALSE && ((w2 >> 8) & 0xFFu) == a1 && rGp != 0u &&
+                jit_cmp_jmp_dead(canon, jc->codeLen, jc->hasTry, hp + 1u, a1)) {
+                int32_t jSbx = (int32_t)(int16_t)(w2 >> 16);
+                exitTgt = (uint32_t)((int32_t)(hp + 1u) + 1 + jSbx);
+                cntReg = b1; cmpR = c1; mode = 3; cmpOp = w1 & 0xFFu; limKind = 1; limGp = rGp;
+                afterHdr = hp + 2u; hdrMatched = 1;
+            }
+        }
+
+        int singleBlock = 0;
+        if (hdrMatched && exitTgt > L->backPc && cntReg < 256u &&
+            jit_int_dst_gp(L, cntReg) != 0u && (canon[L->backPc] & 0xFFu) == CH_OP_JMP) {
+            singleBlock = 1;
+            uint8_t bodyWritten[256], ivDisqual[256];
+            int32_t ivDelta[256];
+            memset(bodyWritten, 0, sizeof(bodyWritten));
+            memset(ivDisqual, 0, sizeof(ivDisqual));
+            memset(ivDelta, 0, sizeof(ivDelta));
+
+            uint32_t q = afterHdr;
+            while (q < L->backPc) {
+                if (isTarget[q]) { singleBlock = 0; break; }
+                uint32_t qw = canon[q];
+                uint32_t qop = qw & 0xFFu;
+                uint32_t qa = (qw >> 8) & 0xFFu;
+                if (qop == CH_OP_JMP || qop == CH_OP_JMP_FALSE || qop == CH_OP_JMP_TRUE) {
+                    singleBlock = 0; break;
+                }
+                if (qop == CH_OP_INC_REG) { bodyWritten[qa] = 1; ivDelta[qa] += 1; }
+                else if (qop == CH_OP_DEC_REG) { bodyWritten[qa] = 1; ivDelta[qa] -= 1; }
+                else if (qop != CH_OP_SET_ELEM && qop != CH_OP_NOP) {
+                    bodyWritten[qa] = 1; ivDisqual[qa] = 1;
+                }
+                q += jit_insn_words(qw);
+            }
+
+            if (singleBlock) {
+                /* 1. Linear IV BCE check */
+                int cntLive = 0, limOk = (mode != 3 || limKind == 2 || cmpR >= 256u);
+                for (uint32_t i = 0; i < L->numPromo; i++) {
+                    if (L->promoRegs[i] == cntReg && L->promoLiveIn[i]) cntLive = 1;
+                    if (mode == 3 && cmpR < 256u && L->promoRegs[i] == cmpR && L->promoLiveIn[i] && !bodyWritten[cmpR]) limOk = 1;
+                }
+                int cntStepOk = (mode == 3)
+                    ? (!ivDisqual[cntReg] && ivDelta[cntReg] == 1)
+                    : (!bodyWritten[cntReg]);
+                if (cntLive && limOk && cntStepOk) {
+                    uint8_t symKind[256], symBaseGp[256], symBaseReg[256];
+                    int8_t  symStride[256];
+                    int32_t symOff[256];
+                    memset(symKind, 0, sizeof(symKind));
+                    for (uint32_t i = 0; i < L->numPromo; i++) {
+                        uint32_t r = L->promoRegs[i];
+                        uint32_t gp = jit_int_dst_gp(L, r);
+                        if (L->promoLiveIn[i] && gp != 0u) {
+                            if (!bodyWritten[r] && !(mode != 3 && r == cntReg)) {
+                                symKind[r] = 1; symBaseGp[r] = (uint8_t)gp;
+                                symBaseReg[r] = (uint8_t)r; symStride[r] = 0; symOff[r] = 0;
+                            } else if (!ivDisqual[r] && ivDelta[r] >= -4 && ivDelta[r] <= 4 && ivDelta[r] != 0) {
+                                symKind[r] = 1; symBaseGp[r] = (uint8_t)gp;
+                                symBaseReg[r] = (uint8_t)r; symStride[r] = (int8_t)ivDelta[r]; symOff[r] = 0;
+                            }
+                        }
+                    }
+                    uint8_t ivUsedInBce[256];
+                    memset(ivUsedInBce, 0, sizeof(ivUsedInBce));
+                    int bceOk = 1;
+                    q = afterHdr;
+                    while (q < L->backPc) {
+                        uint32_t qw = canon[q];
+                        uint32_t qop = qw & 0xFFu;
+                        uint32_t qa = (qw >> 8) & 0xFFu;
+                        uint32_t qb = (qw >> 16) & 0xFFu;
+                        uint32_t qc = (qw >> 24) & 0xFFu;
+                        if (qop == CH_OP_INC_REG) {
+                            if (symKind[qa] == 1u) symOff[qa] += 1;
+                        } else if (qop == CH_OP_DEC_REG) {
+                            if (symKind[qa] == 1u) symOff[qa] -= 1;
+                        } else if (qop == CH_OP_MOVE) {
+                            symKind[qa] = symKind[qb]; symBaseGp[qa] = symBaseGp[qb];
+                            symBaseReg[qa] = symBaseReg[qb]; symStride[qa] = symStride[qb]; symOff[qa] = symOff[qb];
+                        } else if (qop == CH_OP_GET_ELEM || qop == CH_OP_SET_ELEM) {
+                            uint32_t arrR = (qop == CH_OP_GET_ELEM) ? qb : qa;
+                            uint32_t keyR = (qop == CH_OP_GET_ELEM) ? qc : qb;
+                            int8_t ai = L->regToArr[arrR];
+                            if (ai >= 0 && symKind[keyR] == 1u) {
+                                int found = -1;
+                                for (uint32_t k = 0; k < bceCheckCount; k++) {
+                                    if (bceChecks[k].ai == (uint8_t)ai &&
+                                        bceChecks[k].baseGp == symBaseGp[keyR] &&
+                                        bceChecks[k].stride == symStride[keyR]) {
+                                        found = (int)k; break;
+                                    }
+                                }
+                                if (found >= 0) {
+                                    if (symOff[keyR] < bceChecks[found].minOff) bceChecks[found].minOff = symOff[keyR];
+                                    if (symOff[keyR] > bceChecks[found].maxOff) bceChecks[found].maxOff = symOff[keyR];
+                                    bceSkip[q - L->hdrPc] = 1u;
+                                    ivUsedInBce[symBaseReg[keyR]] = 1u;
+                                } else if (bceCheckCount < 16u) {
+                                    bceChecks[bceCheckCount++] = (IntBceCheck){
+                                        (uint8_t)ai, symBaseGp[keyR], symStride[keyR], symOff[keyR], symOff[keyR]
+                                    };
+                                    bceSkip[q - L->hdrPc] = 1u;
+                                    ivUsedInBce[symBaseReg[keyR]] = 1u;
+                                } else {
+                                    bceOk = 0;
+                                }
+                            }
+                            if (qop == CH_OP_GET_ELEM) symKind[qa] = 0u;
+                        } else if (qop != CH_OP_NOP) {
+                            symKind[qa] = 0u;
+                        }
+                        q += jit_insn_words(qw);
+                    }
+                    if (bceOk && bceCheckCount > 0u) {
+                        bceActive = 1; bceMode = mode; bceIvReg = cntReg;
+                        bceIvGp = jit_int_dst_gp(L, cntReg); bceCmpOp = cmpOp;
+                        bceLimKind = limKind; bceLimGp = limGp; bceLimImm = limImm;
+                        ivSafe52[cntReg] = 1u;
+                        for (uint32_t r = 0; r < 256u; r++) {
+                            if (ivUsedInBce[r] && !ivDisqual[r] && ivDelta[r] >= -4 && ivDelta[r] <= 4 && ivDelta[r] != 0) {
+                                ivSafe52[r] = 1u;
+                            }
+                        }
+                    } else {
+                        memset(bceSkip, 0, (size_t)span);
+                        bceCheckCount = 0;
+                    }
+                }
+
+                /* 2. Single-block fixed-point loop-carried interval widening (all live-ins start in int32) */
+                const int64_t INT44_LIM = ((int64_t)1 << 43);
+                for (uint32_t i = 0; i < L->numPromo; i++) {
+                    uint32_t r = L->promoRegs[i];
+                    if (isLoopWritten[r]) {
+                        if (L->promoLiveIn[i]) { hdrMin[r] = -2147483648LL; hdrMax[r] = 2147483647LL; }
+                        else { hdrMin[r] = 0; hdrMax[r] = 0; }
+                    }
+                }
+                for (int pass = 0; pass < 4; pass++) {
+                    int64_t sMin[256], sMax[256];
+                    memcpy(sMin, hdrMin, sizeof(sMin));
+                    memcpy(sMax, hdrMax, sizeof(sMax));
+                    for (uint32_t q2 = L->hdrPc; q2 < L->backPc; ) {
+                        uint32_t qw = canon[q2];
+                        uint32_t qop = qw & 0xFFu;
+                        uint32_t qa = (qw >> 8) & 0xFFu;
+                        uint32_t qb = (qw >> 16) & 0xFFu;
+                        uint32_t qc = (qw >> 24) & 0xFFu;
+                        uint32_t qbx = qw >> 16;
+                        int32_t qsbx = (int32_t)(int16_t)(qw >> 16);
+                        int64_t nLo, nHi; int noNZ = 0;
+                        switch (qop) {
+                            case CH_OP_LOAD_INT: sMin[qa] = sMax[qa] = (int64_t)qsbx; break;
+                            case CH_OP_LOAD_CONST: sMin[qa] = sMax[qa] = (int64_t)fm->consts[qbx]; break;
+                            case CH_OP_MOVE: sMin[qa] = sMin[qb]; sMax[qa] = sMax[qb]; break;
+                            case CH_OP_ADD:
+                                jit_int_range_add_safe(sMin[qb], sMax[qb], sMin[qc], sMax[qc], &nLo, &nHi);
+                                sMin[qa] = nLo; sMax[qa] = nHi; break;
+                            case CH_OP_SUB:
+                                jit_int_range_sub_safe(sMin[qb], sMax[qb], sMin[qc], sMax[qc], &nLo, &nHi);
+                                sMin[qa] = nLo; sMax[qa] = nHi; break;
+                            case CH_OP_MUL:
+                                jit_int_range_mul_safe(sMin[qb], sMax[qb], sMin[qc], sMax[qc], &nLo, &nHi, &noNZ);
+                                sMin[qa] = nLo; sMax[qa] = nHi; break;
+                            case CH_OP_INC_REG:
+                                jit_int_range_add_safe(sMin[qa], sMax[qa], 1, 1, &nLo, &nHi);
+                                sMin[qa] = nLo; sMax[qa] = nHi; break;
+                            case CH_OP_DEC_REG:
+                                jit_int_range_sub_safe(sMin[qa], sMax[qa], 1, 1, &nLo, &nHi);
+                                sMin[qa] = nLo; sMax[qa] = nHi; break;
+                            case CH_OP_BIT_AND: case CH_OP_BIT_OR: case CH_OP_BIT_XOR:
+                            case CH_OP_SHL: case CH_OP_SHR: case CH_OP_USHR:
+                                if (sMin[qc] == sMax[qc] && sMin[qc] >= 0 && sMin[qc] <= 0x7FFFFFFFLL) {
+                                    jit_int_range_bit_imm(qop, sMin[qb], sMax[qb], (uint32_t)sMin[qc], &sMin[qa], &sMax[qa]);
+                                } else {
+                                    sMin[qa] = (qop == CH_OP_USHR) ? 0 : -2147483648LL;
+                                    sMax[qa] = (qop == CH_OP_USHR) ? 4294967295LL : 2147483647LL;
+                                }
+                                break;
+                            case CH_OP_BIT_NOT: sMin[qa] = -2147483648LL; sMax[qa] = 2147483647LL; break;
+                            case CH_OP_GET_LENGTH: sMin[qa] = 0; sMax[qa] = 2147483647LL; break;
+                            case CH_OP_GET_ELEM: sMin[qa] = -2147483648LL; sMax[qa] = 2147483647LL; break;
+                            case CH_OP_NEG: case CH_OP_GET_UPVAL: case CH_OP_LOAD_CELL:
+                                sMin[qa] = -JIT_INT52_LIM; sMax[qa] = JIT_INT52_LIM - 1; break;
+                            default: break;
+                        }
+                        q2 += jit_insn_words(qw);
+                    }
+                    int widened = 0;
+                    for (uint32_t r = 0; r < 256u; r++) {
+                        if (!isLoopWritten[r]) continue;
+                        if (sMin[r] < hdrMin[r] || sMax[r] > hdrMax[r]) {
+                            if (sMin[r] >= -INT44_LIM && sMax[r] <= INT44_LIM - 1 && hdrMax[r] < INT44_LIM - 1) {
+                                hdrMin[r] = -INT44_LIM; hdrMax[r] = INT44_LIM - 1;
+                            } else {
+                                hdrMin[r] = -JIT_INT52_LIM; hdrMax[r] = JIT_INT52_LIM - 1;
+                            }
+                            widened = 1;
+                        }
+                    }
+                    if (!widened) break;
+                }
+
+                /* 3. Sound Backward -0.0 Observability Analysis (forward canBeNZ + 2-pass backward obs) */
+                uint32_t insPcs[256];
+                uint32_t insCnt = 0;
+                uint8_t canBeNZ[256];
+                uint8_t addLhsNoNZ[256], addRhsNoNZ[256];
+                memset(canBeNZ, 0, sizeof(canBeNZ));
+                memset(addLhsNoNZ, 0, sizeof(addLhsNoNZ));
+                memset(addRhsNoNZ, 0, sizeof(addRhsNoNZ));
+                for (uint32_t q2 = L->hdrPc; q2 < L->backPc && insCnt < 256u; ) {
+                    insPcs[insCnt++] = q2;
+                    q2 += jit_insn_words(canon[q2]);
+                }
+                /* Forward: determine which ADD operands can NEVER be -0.0 (only MUL/NEG can create -0.0;
+                 * preheader int32 unbox rejects -0.0, and bitwise/GET_ELEM/LOAD_INT/INC/DEC never create -0.0) */
+                for (int pass = 0; pass < 2; pass++) {
+                    for (uint32_t idx = 0; idx < insCnt; idx++) {
+                        uint32_t qw = canon[insPcs[idx]];
+                        uint32_t qop = qw & 0xFFu;
+                        uint32_t qa = (qw >> 8) & 0xFFu;
+                        uint32_t qb = (qw >> 16) & 0xFFu;
+                        uint32_t qc = (qw >> 24) & 0xFFu;
+                        if (qop == CH_OP_ADD) {
+                            addLhsNoNZ[idx] = !canBeNZ[qb];
+                            addRhsNoNZ[idx] = !canBeNZ[qc];
+                            canBeNZ[qa] = (canBeNZ[qb] && canBeNZ[qc]) ? 1u : 0u;
+                        } else if (qop == CH_OP_SUB) {
+                            canBeNZ[qa] = canBeNZ[qb];
+                        } else if (qop == CH_OP_MUL || qop == CH_OP_NEG) {
+                            canBeNZ[qa] = 1u;
+                        } else if (qop == CH_OP_MOVE) {
+                            canBeNZ[qa] = canBeNZ[qb];
+                        } else if (qop != CH_OP_JMP && qop != CH_OP_JMP_FALSE && qop != CH_OP_JMP_TRUE &&
+                                   qop != CH_OP_SET_ELEM && qop != CH_OP_NOP) {
+                            canBeNZ[qa] = 0u;
+                        }
+                    }
+                }
+                uint8_t obs[256];
+                memset(obs, 0, sizeof(obs));
+                for (uint32_t r = 0; r < 256u; r++) {
+                    if (!jit_reg_is_dead_at(canon, jc->codeLen, jc->hasTry, exitTgt, r)) obs[r] = 1u;
+                }
+                for (int pass = 0; pass < 2; pass++) {
+                    for (uint32_t r = 0; r < 256u; r++) {
+                        if (!jit_reg_is_dead_at(canon, jc->codeLen, jc->hasTry, exitTgt, r)) obs[r] = 1u;
+                    }
+                    for (int idx = (int)insCnt - 1; idx >= 0; idx--) {
+                        uint32_t qpc = insPcs[idx];
+                        uint32_t qw = canon[qpc];
+                        uint32_t qop = qw & 0xFFu;
+                        uint32_t qa = (qw >> 8) & 0xFFu;
+                        uint32_t qb = (qw >> 16) & 0xFFu;
+                        uint32_t qc = (qw >> 24) & 0xFFu;
+                        if (qop == CH_OP_SET_ELEM) {
+                            obs[qc] = 1u;
+                        } else if (qop == CH_OP_MUL) {
+                            uint8_t dstObs = obs[qa];
+                            nzDead[qpc - L->hdrPc] = !dstObs;
+                            obs[qa] = 0u;
+                            if (dstObs) { obs[qb] = 1u; obs[qc] = 1u; }
+                        } else if (qop == CH_OP_ADD) {
+                            uint8_t dstObs = obs[qa];
+                            obs[qa] = 0u;
+                            if (dstObs) {
+                                /* (-0.0) + x == -0.0 ONLY if x can also be -0.0! */
+                                if (!addRhsNoNZ[idx]) obs[qb] = 1u;
+                                if (!addLhsNoNZ[idx]) obs[qc] = 1u;
+                            }
+                        } else if (qop == CH_OP_SUB) {
+                            uint8_t dstObs = obs[qa];
+                            obs[qa] = 0u;
+                            if (dstObs) obs[qb] = 1u;
+                        } else if (qop == CH_OP_MOVE) {
+                            uint8_t dstObs = obs[qa];
+                            obs[qa] = 0u;
+                            if (dstObs) obs[qb] = 1u;
+                        } else if (qop == CH_OP_NEG) {
+                            uint8_t dstObs = obs[qa];
+                            obs[qa] = 0u;
+                            if (dstObs) obs[qb] = 1u;
+                        } else if (qop == CH_OP_INC_REG || qop == CH_OP_DEC_REG) {
+                            obs[qa] = 0u;
+                        } else if (qop != CH_OP_JMP && qop != CH_OP_JMP_FALSE && qop != CH_OP_JMP_TRUE && qop != CH_OP_NOP) {
+                            /* BIT_*, CMP, LOAD_INT, LOAD_CONST, GET_ELEM, GET_LENGTH, GET_UPVAL, LOAD_CELL */
+                            obs[qa] = 0u;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /* Preheader: check !vm->hasFuelLimit ONCE (zero per-iteration fuel check!) */
     e_ldr32(b, 9, R_VM, (uint32_t)offsetof(ChVmState, hasFuelLimit));
@@ -3238,9 +4278,11 @@ static void jit_emit_int_loop(
         preFailBr[preFailCount++] = e_bcond_raw(b, A64_EQ, 0);
     }
     if (L->numArrs >= 2u) {
-        jit_loop_guard_arr(b, L->arrRegs[1], L->arrWritten[1], R_ARR1, 15, 17, 0xFFu, preFailBr, &preFailCount);
-        e_cmp32_imm(b, 17, JIT_AKIND_FLOAT64);
+        jit_loop_guard_arr(b, L->arrRegs[1], L->arrWritten[1], R_ARR1, 15, 1, 0xFFu, preFailBr, &preFailCount);
+        e_cmp32_imm(b, 1, JIT_AKIND_FLOAT64);
         preFailBr[preFailCount++] = e_bcond_raw(b, A64_EQ, 0);
+        e_lsl32(b, 1, 1, 4);
+        e_orr32_reg(b, 16, 16, 1);
     }
     /* Hoist invariant upvals (no STORE_CELL/CALL inside loop -> 100% loop-invariant!) */
     for (uint32_t u = 0; u < L->numUpvals; u++) {
@@ -3275,6 +4317,43 @@ static void jit_emit_int_loop(
         }
     }
 
+    /* Emit Preheader Linear BCE checks for Tier A single-block counted loops */
+    if (bceActive) {
+        if (bceMode == 1) {
+            e_sub64_imm(b, 9, bceIvGp, 1); /* --n >= 0: tMax = n - 1 */
+        } else if (bceMode == 2) {
+            e_sub64_imm(b, 9, bceIvGp, 2); /* --n > 0: tMax = n - 2 */
+        } else {
+            if (bceLimKind == 1) e_sub64_reg(b, 9, bceLimGp, bceIvGp);
+            else { e_imm64(b, 10, (uint64_t)bceLimImm); e_sub64_reg(b, 9, 10, bceIvGp); }
+            if (bceCmpOp == CH_OP_LT) e_sub64_imm(b, 9, 9, 1);
+        }
+        e_cmp64(b, 9, R_ZR);
+        uint32_t brZeroTrips = e_bcond_raw(b, A64_LT, 0);
+        e_imm64(b, 10, UINT64_C(0x7FFFFFFF));
+        e_cmp64(b, 9, 10);
+        preFailBr[preFailCount++] = e_bcond_raw(b, A64_GE, 0);
+        for (uint32_t k = 0; k < bceCheckCount; k++) {
+            const IntBceCheck *bc = &bceChecks[k];
+            uint32_t rLen = (bc->ai == 0) ? 14u : 15u;
+            if (bc->minOff == 0) e_mov64(b, 0, bc->baseGp);
+            else if (bc->minOff > 0 && bc->minOff <= 4095) e_add64_imm(b, 0, bc->baseGp, (uint32_t)bc->minOff);
+            else { e_imm64(b, 10, (uint64_t)(int64_t)bc->minOff); e_add64_reg(b, 0, bc->baseGp, 10); }
+            if (bc->maxOff == 0) e_mov64(b, 1, bc->baseGp);
+            else if (bc->maxOff > 0 && bc->maxOff <= 4095) e_add64_imm(b, 1, bc->baseGp, (uint32_t)bc->maxOff);
+            else { e_imm64(b, 10, (uint64_t)(int64_t)bc->maxOff); e_add64_reg(b, 1, bc->baseGp, 10); }
+            if (bc->stride == 1) e_add64_reg(b, 1, 1, 9);
+            else if (bc->stride == -1) e_sub64_reg(b, 0, 0, 9);
+            else if (bc->stride > 1) { e_imm64(b, 10, (uint64_t)(int64_t)bc->stride); e_mul64(b, 10, 9, 10); e_add64_reg(b, 1, 1, 10); }
+            else if (bc->stride < -1) { e_imm64(b, 10, (uint64_t)(int64_t)bc->stride); e_mul64(b, 10, 9, 10); e_add64_reg(b, 0, 0, 10); }
+            e_cmp64(b, 0, R_ZR);
+            preFailBr[preFailCount++] = e_bcond_raw(b, A64_LT, 0);
+            e_cmp64(b, 1, rLen);
+            preFailBr[preFailCount++] = e_bcond_raw(b, A64_GE, 0);
+        }
+        patch_b19_local(b, brZeroTrips, b->len);
+    }
+
     #define GET_IBAIL(pcVal) ({ \
         uint32_t _idx = (pcVal) - L->hdrPc; \
         if (bailStubCold[_idx] == 0xFFFFFFFFu) { \
@@ -3306,25 +4385,27 @@ static void jit_emit_int_loop(
 
     /* Per-basic-block interval tracking + redundant GET_ELEM / known-in-bounds non-hole cache */
     int64_t rMin[256], rMax[256];
-    for (uint32_t r = 0; r < 256u; r++) { rMin[r] = invMin[r]; rMax[r] = invMax[r]; }
+    for (uint32_t r = 0; r < 256u; r++) { rMin[r] = hdrMin[r]; rMax[r] = hdrMax[r]; }
     int32_t lastElemArr = -1, lastElemIdx = -1, lastElemAlias = -1, lastElemVal = -1;
+    int lastElemInD26 = 0;
     int32_t validArr = -1, validIdx = -1, validAlias = -1;
 
     #define RESET_BB_STATE() do { \
         for (uint32_t _r = 0; _r < 256u; _r++) { \
-            if (isLoopWritten[_r]) { rMin[_r] = -JIT_INT52_LIM; rMax[_r] = JIT_INT52_LIM - 1; } \
-            else { rMin[_r] = invMin[_r]; rMax[_r] = invMax[_r]; } \
+            rMin[_r] = hdrMin[_r]; rMax[_r] = hdrMax[_r]; \
         } \
-        lastElemArr = -1; lastElemIdx = -1; lastElemAlias = -1; lastElemVal = -1; \
+        lastElemArr = -1; lastElemIdx = -1; lastElemAlias = -1; lastElemVal = -1; lastElemInD26 = 0; \
         validArr = -1; validIdx = -1; validAlias = -1; \
     } while (0)
 
     #define ON_REG_WRITE(regW) do { \
         int32_t _rw = (int32_t)(regW); \
-        if (_rw == lastElemVal) { lastElemArr = -1; lastElemIdx = -1; lastElemAlias = -1; lastElemVal = -1; } \
-        else if (_rw == lastElemIdx) { \
+        if (_rw == lastElemVal) { \
+            lastElemVal = -1; \
+            if (!lastElemInD26) { lastElemArr = -1; lastElemIdx = -1; lastElemAlias = -1; } \
+        } else if (_rw == lastElemIdx) { \
             if (lastElemAlias >= 0) { lastElemIdx = lastElemAlias; lastElemAlias = -1; } \
-            else { lastElemArr = -1; lastElemIdx = -1; lastElemVal = -1; } \
+            else { lastElemArr = -1; lastElemIdx = -1; lastElemVal = -1; lastElemInD26 = 0; } \
         } else if (_rw == lastElemAlias) { lastElemAlias = -1; } \
         if (_rw == validIdx) { \
             if (validAlias >= 0) { validIdx = validAlias; validAlias = -1; } \
@@ -3336,6 +4417,17 @@ static void jit_emit_int_loop(
     while (p <= L->backPc) {
         if (isTarget[p]) RESET_BB_STATE();
         specPcOff[p - L->hdrPc] = b->len;
+        /* Fused countdown loop header: `--n >= 0` / `--n > 0` -> sub + cmp + b.lt/le (ZERO temp MOVE!) */
+        if (p == L->hdrPc && bceActive && (bceMode == 1 || bceMode == 2) && hdrFuseEnd > L->hdrPc) {
+            e_sub64_imm(b, bceIvGp, bceIvGp, 1);
+            ON_REG_WRITE(bceIvReg);
+            rMin[bceIvReg] = -2147483648LL;
+            e_cmp64(b, bceIvGp, R_ZR);
+            uint32_t exitCond = (bceMode == 1) ? A64_LT : A64_LE;
+            EMIT_IEXIT(exitCond, hdrFuseExit);
+            p = hdrFuseEnd;
+            continue;
+        }
         uint32_t w = canon[p];
         uint32_t op = w & 0xFFu;
         uint32_t a = (w >> 8) & 0xFFu;
@@ -3564,28 +4656,58 @@ static void jit_emit_int_loop(
                         rMin[a2] = nLo; rMax[a2] = nHi;
                     } else {
                         uint32_t uimm = (uint32_t)(int32_t)immVal;
+                        uint32_t dstX = jit_int_dst_gp(L, a2);
+                        /* Fused 4-word `((x & k1) << k2)` when k1 is low-bit mask and result stays non-neg int32 */
+                        if (op2 == CH_OP_BIT_AND && jit_mask_bits(uimm) > 0u &&
+                            p + 3u <= L->backPc && !isTarget[p + 2u] && !isTarget[p + 3u] &&
+                            (canon[p + 2u] & 0xFFu) == CH_OP_LOAD_INT &&
+                            (canon[p + 3u] & 0xFFu) == CH_OP_SHL) {
+                            uint32_t w3 = canon[p + 2u];
+                            uint32_t w4 = canon[p + 3u];
+                            uint32_t kReg2 = (w3 >> 8) & 0xFFu;
+                            uint32_t sh2 = ((uint32_t)(int32_t)(int16_t)(w3 >> 16)) & 31u;
+                            uint32_t dst4 = (w4 >> 8) & 0xFFu;
+                            uint32_t b4 = (w4 >> 16) & 0xFFu;
+                            uint32_t c4 = (w4 >> 24) & 0xFFu;
+                            if (b4 == a2 && c4 == kReg2 && kReg2 != a2 &&
+                                (a2 == dst4 || jit_reg_is_dead_at(canon, jc->codeLen, jc->hasTry, p + 4u, a2)) &&
+                                (kReg2 == dst4 || jit_reg_is_dead_at(canon, jc->codeLen, jc->hasTry, p + 4u, kReg2))) {
+                                uint32_t dstX4 = jit_int_dst_gp(L, dst4);
+                                e_and32_mask_bits(b, dstX4, xL, jit_mask_bits(uimm));
+                                if (sh2) e_lsl32(b, dstX4, dstX4, sh2);
+                                int64_t lo1, hi1, lo2, hi2;
+                                jit_int_range_bit_imm(CH_OP_BIT_AND, rMin[b2], rMax[b2], uimm, &lo1, &hi1);
+                                jit_int_range_bit_imm(CH_OP_SHL, lo1, hi1, sh2, &lo2, &hi2);
+                                if (lo2 < 0) e_sxtw(b, dstX4, dstX4);
+                                jit_int_store_opt(b, L, dst4, dstX4);
+                                ON_REG_WRITE(dst4);
+                                rMin[dst4] = lo2; rMax[dst4] = hi2;
+                                p += 4u;
+                                continue;
+                            }
+                        }
                         if (op2 == CH_OP_SHL) {
                             uint32_t sh = uimm & 31u;
-                            if (sh) e_lsl32(b, 0, xL, sh); else e_mov32(b, 0, xL);
-                            e_sxtw(b, 0, 0);
+                            if (sh) e_lsl32(b, dstX, xL, sh); else if (dstX != xL) e_mov32(b, dstX, xL);
+                            e_sxtw(b, dstX, dstX);
                         } else if (op2 == CH_OP_SHR) {
                             uint32_t sh = uimm & 31u;
-                            if (sh) e_asr32(b, 0, xL, sh); else e_mov32(b, 0, xL);
-                            e_sxtw(b, 0, 0);
+                            if (sh) e_asr32(b, dstX, xL, sh); else if (dstX != xL) e_mov32(b, dstX, xL);
+                            e_sxtw(b, dstX, dstX);
                         } else if (op2 == CH_OP_USHR) {
                             uint32_t sh = uimm & 31u;
-                            if (sh) e_lsr32(b, 0, xL, sh); else e_mov32(b, 0, xL);
+                            if (sh) e_lsr32(b, dstX, xL, sh); else if (dstX != xL) e_mov32(b, dstX, xL);
                         } else if (op2 == CH_OP_BIT_AND && jit_mask_bits(uimm) > 0u) {
                             /* Single ARM64 logical immediate AND (auto zero/sign-extends to 64-bit!) */
-                            e_and32_mask_bits(b, 0, xL, jit_mask_bits(uimm));
+                            e_and32_mask_bits(b, dstX, xL, jit_mask_bits(uimm));
                         } else {
                             e_imm32(b, 9, uimm);
-                            if (op2 == CH_OP_BIT_AND) e_and32_reg(b, 0, xL, 9);
-                            else if (op2 == CH_OP_BIT_OR) e_orr32_reg(b, 0, xL, 9);
-                            else e_eor32_reg(b, 0, xL, 9);
-                            e_sxtw(b, 0, 0);
+                            if (op2 == CH_OP_BIT_AND) e_and32_reg(b, dstX, xL, 9);
+                            else if (op2 == CH_OP_BIT_OR) e_orr32_reg(b, dstX, xL, 9);
+                            else e_eor32_reg(b, dstX, xL, 9);
+                            e_sxtw(b, dstX, dstX);
                         }
-                        jit_int_store(b, L, a2, 0);
+                        jit_int_store_opt(b, L, a2, dstX);
                         ON_REG_WRITE(a2);
                         jit_int_range_bit_imm(op2, rMin[b2], rMax[b2], uimm, &rMin[a2], &rMax[a2]);
                     }
@@ -3649,14 +4771,15 @@ static void jit_emit_int_loop(
             case CH_OP_ADD: case CH_OP_SUB: {
                 uint32_t xL = jit_int_load(jc, b, L, rb, 0, bailIdx);
                 uint32_t xR = jit_int_load(jc, b, L, rc, 1, bailIdx);
-                if (op == CH_OP_ADD) e_add64_reg(b, 0, xL, xR);
-                else e_sub64_reg(b, 0, xL, xR);
                 int64_t nLo, nHi;
                 int safe = (op == CH_OP_ADD)
                     ? jit_int_range_add_safe(rMin[rb], rMax[rb], rMin[rc], rMax[rc], &nLo, &nHi)
                     : jit_int_range_sub_safe(rMin[rb], rMax[rb], rMin[rc], rMax[rc], &nLo, &nHi);
+                uint32_t dstX = safe ? jit_int_dst_gp(L, a) : 0u;
+                if (op == CH_OP_ADD) e_add64_reg(b, dstX, xL, xR);
+                else e_sub64_reg(b, dstX, xL, xR);
                 if (!safe) jit_int_check_52(jc, b, 0, bailIdx);
-                jit_int_store(b, L, a, 0);
+                jit_int_store_opt(b, L, a, dstX);
                 ON_REG_WRITE(a);
                 rMin[a] = nLo; rMax[a] = nHi;
                 break;
@@ -3666,8 +4789,33 @@ static void jit_emit_int_loop(
                 uint32_t xR = jit_int_load(jc, b, L, rc, 1, bailIdx);
                 int64_t nLo, nHi; int noNZ = 0;
                 int safe = jit_int_range_mul_safe(rMin[rb], rMax[rb], rMin[rc], rMax[rc], &nLo, &nHi, &noNZ);
+                int skipNZ = noNZ || nzDead[p - L->hdrPc];
+                /* Fused MUL + ADD -> single ARM64 MADD when both are proven safe & -0.0-dead! */
+                if (safe && skipNZ && p + 1u <= L->backPc && !isTarget[p + 1u] &&
+                    (canon[p + 1u] & 0xFFu) == CH_OP_ADD) {
+                    uint32_t w2 = canon[p + 1u];
+                    uint32_t a2 = (w2 >> 8) & 0xFFu;
+                    uint32_t b2 = (w2 >> 16) & 0xFFu;
+                    uint32_t c2 = (w2 >> 24) & 0xFFu;
+                    if (((b2 == a && c2 != a) || (c2 == a && b2 != a)) &&
+                        (a == a2 || jit_reg_is_dead_at(canon, jc->codeLen, jc->hasTry, p + 2u, a))) {
+                        uint32_t accR = (b2 == a) ? c2 : b2;
+                        int64_t mLo, mHi;
+                        if (jit_int_range_add_safe(nLo, nHi, rMin[accR], rMax[accR], &mLo, &mHi)) {
+                            uint32_t xAcc = jit_int_load(jc, b, L, accR, 9, bailIdx);
+                            uint32_t dstX2 = jit_int_dst_gp(L, a2);
+                            e_madd64(b, dstX2, xL, xR, xAcc);
+                            jit_int_store_opt(b, L, a2, dstX2);
+                            ON_REG_WRITE(a2);
+                            rMin[a2] = mLo; rMax[a2] = mHi;
+                            p += 1u; /* loop bottom adds 1 more -> advances by 2 */
+                            break;
+                        }
+                    }
+                }
+                uint32_t dstX = (safe && skipNZ) ? jit_int_dst_gp(L, a) : 0u;
                 if (safe) {
-                    e_mul64(b, 0, xL, xR);
+                    e_mul64(b, dstX, xL, xR);
                 } else {
                     e_smulh(b, 9, xL, xR);
                     e_mul64(b, 0, xL, xR);
@@ -3677,7 +4825,7 @@ static void jit_emit_int_loop(
                     jc_add_fixup(jc, 0, brOv, FIX_BC19, TGT_COLD, bailIdx);
                     jit_int_check_52(jc, b, 0, bailIdx);
                 }
-                if (!noNZ) {
+                if (!skipNZ) {
                     /* Exact IEEE-754 -0.0 guard: if result == 0 and (xL | xR) < 0 -> bail */
                     uint32_t brNz = e_cbnz64_raw(b, 0, 0);
                     e_orr64_reg(b, 9, xL, xR);
@@ -3686,7 +4834,7 @@ static void jit_emit_int_loop(
                     jc_add_fixup(jc, 0, brNegZ, FIX_BC19, TGT_COLD, bailIdx);
                     patch_b19_local(b, brNz, b->len);
                 }
-                jit_int_store(b, L, a, 0);
+                jit_int_store_opt(b, L, a, dstX);
                 ON_REG_WRITE(a);
                 rMin[a] = nLo; rMax[a] = nHi;
                 break;
@@ -3705,14 +4853,19 @@ static void jit_emit_int_loop(
             case CH_OP_INC_REG:
             case CH_OP_DEC_REG: {
                 uint32_t xS = jit_int_load(jc, b, L, a, 1, bailIdx);
-                if (op == CH_OP_INC_REG) e_add64_imm(b, 0, xS, 1);
-                else e_sub64_imm(b, 0, xS, 1);
                 int64_t nLo, nHi;
-                int safe = (op == CH_OP_INC_REG)
+                int safe = ivSafe52[a] || ((op == CH_OP_INC_REG)
                     ? jit_int_range_add_safe(rMin[a], rMax[a], 1, 1, &nLo, &nHi)
-                    : jit_int_range_sub_safe(rMin[a], rMax[a], 1, 1, &nLo, &nHi);
+                    : jit_int_range_sub_safe(rMin[a], rMax[a], 1, 1, &nLo, &nHi));
+                if (ivSafe52[a]) {
+                    nLo = (op == CH_OP_INC_REG) ? rMin[a] : -2147483648LL;
+                    nHi = (op == CH_OP_INC_REG) ? 2147483647LL : rMax[a];
+                }
+                uint32_t dstX = safe ? jit_int_dst_gp(L, a) : 0u;
+                if (op == CH_OP_INC_REG) e_add64_imm(b, dstX, xS, 1);
+                else e_sub64_imm(b, dstX, xS, 1);
                 if (!safe) jit_int_check_52(jc, b, 0, bailIdx);
-                jit_int_store(b, L, a, 0);
+                jit_int_store_opt(b, L, a, dstX);
                 ON_REG_WRITE(a);
                 rMin[a] = nLo; rMax[a] = nHi;
                 break;
@@ -3769,61 +4922,109 @@ static void jit_emit_int_loop(
                 }
                 /* Sound intra-BB redundant load hit (e.g. a[i] followed by a[i++] before any SET_ELEM)! */
                 if ((int32_t)rb == lastElemArr &&
-                    ((int32_t)rc == lastElemIdx || (int32_t)rc == lastElemAlias) &&
-                    lastElemVal >= 0 && L->regToD[lastElemVal] >= 0) {
-                    uint32_t xCached = jit_int_load(jc, b, L, (uint32_t)lastElemVal, 0, bailIdx);
-                    jit_int_store(b, L, a, xCached);
-                    ON_REG_WRITE(a);
-                    rMin[a] = rMin[lastElemVal]; rMax[a] = rMax[lastElemVal];
-                    break;
+                    ((int32_t)rc == lastElemIdx || (int32_t)rc == lastElemAlias)) {
+                    if (lastElemVal >= 0 && L->regToD[lastElemVal] >= 0) {
+                        uint32_t xCached = jit_int_load(jc, b, L, (uint32_t)lastElemVal, 0, bailIdx);
+                        jit_int_store(b, L, a, xCached);
+                        ON_REG_WRITE(a);
+                        rMin[a] = rMin[lastElemVal]; rMax[a] = rMax[lastElemVal];
+                        break;
+                    } else if (lastElemInD26) {
+                        uint32_t dstC = jit_int_dst_gp(L, a);
+                        e_fmov_x_d(b, dstC, 26);
+                        jit_int_store_opt(b, L, a, dstC);
+                        ON_REG_WRITE(a);
+                        rMin[a] = -2147483648LL; rMax[a] = 2147483647LL;
+                        break;
+                    }
                 }
                 uint32_t rPtr = (ai == 0) ? R_ARR0 : R_ARR1;
                 uint32_t rLen = (ai == 0) ? 14u : 15u;
-                uint32_t rKind = (ai == 0) ? 16u : 17u;
+                uint32_t rKind = 16u;
                 uint32_t xKey = jit_int_load(jc, b, L, rc, 1, bailIdx);
-                /* Single unsigned compare handles both < 0 and >= len! */
-                e_cmp64(b, xKey, rLen);
-                uint32_t brOob = e_bcond_raw(b, A64_HS, 0);
-                jc_add_fixup(jc, 0, brOob, FIX_BC19, TGT_COLD, bailIdx);
-
-                /* Compact hot kinds inline (PACKED_SV SMI + UINT8); INT32 / PACKED_DOUBLE live in coldB */
+                if (!bceSkip[p - L->hdrPc]) {
+                    /* Single unsigned compare handles both < 0 and >= len! */
+                    e_cmp64(b, xKey, rLen);
+                    uint32_t brOob = e_bcond_raw(b, A64_HS, 0);
+                    jc_add_fixup(jc, 0, brOob, FIX_BC19, TGT_COLD, bailIdx);
+                }
+                if (L->numArrs >= 2u) {
+                    if (ai == 0) e_and32_mask_bits(b, 10, 16, 4);
+                    else e_lsr32(b, 10, 16, 4);
+                    rKind = 10u;
+                }
+                uint32_t dstX = (a != rc) ? jit_int_dst_gp(L, a) : 0u;
+                /* Straight-line PACKED_SV fast path (UINT8 stays inline for 1-array read-only loops) */
+                int svStraight = (L->numArrs >= 2u || L->arrWritten[ai]);
                 JitBuf *cb = &jc->coldB;
                 uint32_t coldOtherIdx = cb->len;
+                uint32_t brColdDone0 = 0, brColdDone1 = 0;
+                if (svStraight) {
+                    e_cmp32_imm(cb, rKind, JIT_AKIND_UINT8);
+                    uint32_t brNotU8c = e_bcond_raw(cb, A64_NE, 0);
+                    e_ldr8_idx(cb, dstX, rPtr, xKey);
+                    brColdDone0 = e_b_raw(cb, 0);
+                    patch_b19_local(cb, brNotU8c, cb->len);
+                }
                 e_cmp32_imm(cb, rKind, JIT_AKIND_INT32);
                 uint32_t brNotI32 = e_bcond_raw(cb, A64_NE, 0);
-                e_ldrsw_idx(cb, 0, rPtr, xKey);
-                uint32_t brColdDone1 = e_b_raw(cb, 0);
+                e_ldrsw_idx(cb, dstX, rPtr, xKey);
+                brColdDone1 = e_b_raw(cb, 0);
                 patch_b19_local(cb, brNotI32, cb->len);
                 e_ldr64_idx(cb, 0, rPtr, xKey);
                 jit_int_unbox_reg_stream(jc, cb, 1u, 0u, 0u, bailIdx);
+                e_sxtw(cb, 9, 0);
+                e_cmp64(cb, 9, 0);
+                jc_add_fixup(jc, 1, e_bcond_raw(cb, A64_NE, 0), FIX_BC19, TGT_COLD, bailIdx);
+                if (dstX != 0u) e_mov64(cb, dstX, 0);
+                if (svStraight) patch_b26_local(cb, brColdDone0, cb->len);
                 patch_b26_local(cb, brColdDone1, cb->len);
                 uint32_t brColdGeBack = e_b_raw(cb, 0);
 
-                e_cmp32_imm(b, rKind, JIT_AKIND_PACKED_SV);
-                uint32_t brNotSv = e_bcond_raw(b, A64_NE, 0);
-                e_ldr32_idx(b, 9, rPtr, xKey);
-                jit_int_unpack_sv_w9_to_x0(jc, b, bailIdx);
-                uint32_t brDone0 = e_b_raw(b, 0);
-
-                patch_b19_local(b, brNotSv, b->len);
-                e_cmp32_imm(b, rKind, JIT_AKIND_UINT8);
-                uint32_t brNotU8 = e_bcond_raw(b, A64_NE, 0);
-                jc_add_fixup(jc, 0, brNotU8, FIX_BC19, TGT_COLD, coldOtherIdx);
-                e_ldr8_idx(b, 0, rPtr, xKey);
-
-                uint32_t doneGe = b->len;
-                patch_b26_local(b, brDone0, doneGe);
-                jc_add_fixup(jc, 1, brColdGeBack, FIX_B26, TGT_MAIN, doneGe);
-                jit_int_store(b, L, a, 0);
+                if (svStraight) {
+                    e_cmp32_imm(b, rKind, JIT_AKIND_PACKED_SV);
+                    jc_add_fixup(jc, 0, e_bcond_raw(b, A64_NE, 0), FIX_BC19, TGT_COLD, coldOtherIdx);
+                    e_ldr32_idx(b, 9, rPtr, xKey);
+                    jit_int_unpack_sv_w9_to_reg(jc, b, dstX, bailIdx, 1);
+                } else {
+                    e_cmp32_imm(b, rKind, JIT_AKIND_PACKED_SV);
+                    uint32_t brNotSv = e_bcond_raw(b, A64_NE, 0);
+                    e_ldr32_idx(b, 9, rPtr, xKey);
+                    jit_int_unpack_sv_w9_to_reg(jc, b, dstX, bailIdx, 1);
+                    uint32_t brDone0 = e_b_raw(b, 0);
+                    patch_b19_local(b, brNotSv, b->len);
+                    e_cmp32_imm(b, rKind, JIT_AKIND_UINT8);
+                    jc_add_fixup(jc, 0, e_bcond_raw(b, A64_NE, 0), FIX_BC19, TGT_COLD, coldOtherIdx);
+                    e_ldr8_idx(b, dstX, rPtr, xKey);
+                    patch_b26_local(b, brDone0, b->len);
+                }
+                jc_add_fixup(jc, 1, brColdGeBack, FIX_B26, TGT_MAIN, b->len);
+                jit_int_store_opt(b, L, a, dstX);
                 ON_REG_WRITE(a);
-                rMin[a] = -JIT_INT52_LIM; rMax[a] = JIT_INT52_LIM - 1;
-                if (L->regToD[a] >= 0 && a != rc) {
+                rMin[a] = -2147483648LL; rMax[a] = 2147483647LL;
+                if (a != rc) {
+                    /* If another GET_ELEM of the same array appears soon in this BB before any SET_ELEM,
+                     * stash the loaded value in free scratch d26 so temp-reg reuse cannot evict the cache! */
+                    int hasNearDup = 0;
+                    uint32_t scanEnd = (p + 14u <= L->backPc) ? (p + 14u) : L->backPc;
+                    for (uint32_t sp = p + 1u; sp <= scanEnd; ) {
+                        if (isTarget[sp]) break;
+                        uint32_t sw = canon[sp];
+                        uint32_t sop = sw & 0xFFu;
+                        if (sop == CH_OP_SET_ELEM || sop == CH_OP_JMP || sop == CH_OP_JMP_FALSE || sop == CH_OP_JMP_TRUE) break;
+                        if (sop == CH_OP_GET_ELEM && ((sw >> 16) & 0xFFu) == rb) { hasNearDup = 1; break; }
+                        sp += jit_insn_words(sw);
+                    }
                     lastElemArr = (int32_t)rb;
                     lastElemIdx = (int32_t)rc;
                     lastElemAlias = -1;
-                    lastElemVal = (int32_t)a;
-                }
-                if (a != rc) {
+                    lastElemVal = (L->regToD[a] >= 0) ? (int32_t)a : -1;
+                    if (hasNearDup) {
+                        e_fmov_d_x(b, 26, dstX);
+                        lastElemInD26 = 1;
+                    } else {
+                        lastElemInD26 = 0;
+                    }
                     validArr = (int32_t)rb;
                     validIdx = (int32_t)rc;
                     validAlias = -1;
@@ -3839,15 +5040,20 @@ static void jit_emit_int_loop(
                 }
                 uint32_t rPtr = (ai == 0) ? R_ARR0 : R_ARR1;
                 uint32_t rLen = (ai == 0) ? 14u : 15u;
-                uint32_t rKind = (ai == 0) ? 16u : 17u;
+                uint32_t rKind = 16u;
                 uint32_t xKey = jit_int_load(jc, b, L, rb, 1, bailIdx);
                 uint32_t xVal = jit_int_load(jc, b, L, rc, 0, bailIdx);
                 int knownNonHole = ((int32_t)a == validArr &&
                                     ((int32_t)rb == validIdx || (int32_t)rb == validAlias));
-                if (!knownNonHole) {
+                if (!knownNonHole && !bceSkip[p - L->hdrPc]) {
                     e_cmp64(b, xKey, rLen);
                     uint32_t brOob = e_bcond_raw(b, A64_HS, 0);
                     jc_add_fixup(jc, 0, brOob, FIX_BC19, TGT_COLD, bailIdx);
+                }
+                if (L->numArrs >= 2u) {
+                    if (ai == 0) e_and32_mask_bits(b, 10, 16, 4);
+                    else e_lsr32(b, 10, 16, 4);
+                    rKind = 10u;
                 }
 
                 /* Ultra-tight PACKED_SV inline path; PACKED_DOUBLE / UINT8 / INT32 live in coldB */
@@ -3889,7 +5095,7 @@ static void jit_emit_int_loop(
                 e_str32_idx(b, 9, rPtr, xKey);
 
                 jc_add_fixup(jc, 1, brSeColdBack, FIX_B26, TGT_MAIN, b->len);
-                lastElemArr = -1; lastElemIdx = -1; lastElemAlias = -1; lastElemVal = -1;
+                lastElemArr = -1; lastElemIdx = -1; lastElemAlias = -1; lastElemVal = -1; lastElemInD26 = 0;
                 validArr = -1; validIdx = -1; validAlias = -1;
                 break;
             }
@@ -4004,6 +5210,8 @@ static void jit_emit_int_loop(
 
     free(specPcOff);
     free(bailStubCold);
+    free(bceSkip);
+    free(nzDead);
     #undef GET_IBAIL
     #undef EMIT_IEXIT
     #undef RESET_BB_STATE
@@ -4124,6 +5332,7 @@ static void jit_tb_add_imm64(JitBuf *b, uint32_t dstX, uint32_t srcX, int64_t of
 
 static void jit_emit_promoted_loop(
     JitCtx *jc, JitBuf *b,
+    const ChVmState *vm,
     const JitLoopInfo *L, const ChFuncMeta *fm,
     const uint32_t *canon, const uint8_t *isTarget,
     uint32_t *outGenericFixups, uint32_t *outGenericFixCount
@@ -4282,11 +5491,27 @@ static void jit_emit_promoted_loop(
             memset(ivDelta, 0, sizeof(ivDelta));
 
             uint32_t q = afterHdr;
+            uint32_t skipTargetPc = 0xFFFFFFFFu;
             while (q < L->backPc) {
-                if (isTarget[q]) { singleBlock = 0; break; }
+                if (isTarget[q] && q != skipTargetPc) { singleBlock = 0; break; }
                 uint32_t qw = canon[q];
                 uint32_t qop = qw & 0xFFu;
                 uint32_t qa = (qw >> 8) & 0xFFu;
+                if (qop == CH_OP_LOAD_IMM &&
+                    jit_match_require_obj(canon, jc->codeLen, jc->hasTry, isTarget, q, L->backPc, NULL) &&
+                    jit_is_only_target_from(canon, jc->codeLen, q + 7u, q + 2u)) {
+                    skipTargetPc = q + 7u;
+                    q += 7u;
+                    continue;
+                }
+                uint32_t tpkDst = 0u, tpkSrc = 0u;
+                if (qop == CH_OP_GET_GLOBAL &&
+                    jit_match_to_prop_key(vm, fm, canon, jc->codeLen, jc->hasTry, isTarget, q, L->backPc,
+                                          &tpkDst, &tpkSrc, NULL)) {
+                    bodyWritten[tpkDst] = 1; ivDisqual[tpkDst] = 1;
+                    q += 4u;
+                    continue;
+                }
                 if (qop == CH_OP_JMP || qop == CH_OP_JMP_FALSE || qop == CH_OP_JMP_TRUE) {
                     singleBlock = 0; break;
                 }
@@ -4337,6 +5562,21 @@ static void jit_emit_promoted_loop(
                     uint32_t qa = (qw >> 8) & 0xFFu;
                     uint32_t qb = (qw >> 16) & 0xFFu;
                     uint32_t qc = (qw >> 24) & 0xFFu;
+                    if (qop == CH_OP_LOAD_IMM &&
+                        jit_match_require_obj(canon, jc->codeLen, jc->hasTry, isTarget, q, L->backPc, NULL)) {
+                        q += 7u;
+                        continue;
+                    }
+                    uint32_t tpkDst = 0u, tpkSrc = 0u;
+                    if (qop == CH_OP_GET_GLOBAL &&
+                        jit_match_to_prop_key(vm, fm, canon, jc->codeLen, jc->hasTry, isTarget, q, L->backPc,
+                                              &tpkDst, &tpkSrc, NULL)) {
+                        symKind[tpkDst] = symKind[tpkSrc]; symBaseGp[tpkDst] = symBaseGp[tpkSrc];
+                        symBaseReg[tpkDst] = symBaseReg[tpkSrc]; symStride[tpkDst] = symStride[tpkSrc];
+                        symOff[tpkDst] = symOff[tpkSrc];
+                        q += 4u;
+                        continue;
+                    }
                     /* Fused LOAD_INT + ADD/SUB on affine key */
                     if (qop == CH_OP_LOAD_INT && q + 1u < L->backPc) {
                         uint32_t nw = canon[q + 1u];
@@ -4427,6 +5667,54 @@ static void jit_emit_promoted_loop(
     /* Preheader: check !vm->hasFuelLimit ONCE */
     e_ldr32(b, 9, R_VM, (uint32_t)offsetof(ChVmState, hasFuelLimit));
     preFailBr[preFailCount++] = e_cbnz32_raw(b, 9, 0);
+
+    /* Guard any preheader __ch_to_prop_key global ICs (must still resolve to CH_NATIVE_FAST_TO_PROP_KEY) */
+    for (uint32_t ti = 0; ti < L->numToPropKeyIcs; ti++) {
+        uint32_t icIdx = L->toPropKeyIcs[ti];
+        e_imm64(b, 10, (uint64_t)(uintptr_t)&fm->ics[icIdx].entries[0]);
+        e_ldr32(b, 9, 10, (uint32_t)offsetof(ChPicEntry, kindEpoch));
+        e_ldr32(b, 11, R_VM, (uint32_t)offsetof(ChVmState, picEpoch));
+        e_lsr32(b, 0, 9, 8);
+        e_cmp32(b, 0, 11);
+        preFailBr[preFailCount++] = e_bcond_raw(b, A64_NE, 0);
+        e_and32_ff(b, 9, 9);
+        /* Support CH_PIC_OWN_INLINE (1) and CH_PIC_OWN_OVERFLOW (2) on vm->globalObj */
+        e_ldr32(b, 11, R_VM, (uint32_t)offsetof(ChVmState, globalObj));
+        preFailBr[preFailCount++] = e_cbz32_raw(b, 11, 0);
+        e_add64_uxtw(b, 11, R_CAGE, 11, 0);
+        e_ldr32(b, 0, 11, (uint32_t)offsetof(ChCellHeader, extra));
+        e_ldr32(b, 1, 10, (uint32_t)offsetof(ChPicEntry, shapeId));
+        e_cmp32(b, 0, 1);
+        preFailBr[preFailCount++] = e_bcond_raw(b, A64_NE, 0);
+        e_ldr32(b, 1, 10, (uint32_t)offsetof(ChPicEntry, slot));
+        e_cmp32_imm(b, 9, CH_PIC_OWN_INLINE);
+        uint32_t brNotInl = e_bcond_raw(b, A64_NE, 0);
+        e_add64_imm(b, 11, 11, (uint32_t)sizeof(ChObjectCell));
+        e_ldr32_idx(b, 9, 11, 1);
+        uint32_t brGotSv = e_b_raw(b, 0);
+        patch_b19_local(b, brNotInl, b->len);
+        e_cmp32_imm(b, 9, CH_PIC_OWN_OVERFLOW);
+        preFailBr[preFailCount++] = e_bcond_raw(b, A64_NE, 0);
+        e_ldr32(b, 11, 11, (uint32_t)offsetof(ChObjectCell, overflow));
+        preFailBr[preFailCount++] = e_cbz32_raw(b, 11, 0);
+        e_add64_uxtw(b, 11, R_CAGE, 11, 0);
+        e_add64_imm(b, 11, 11, (uint32_t)sizeof(ChSmallValueArrayCell));
+        e_ldr32_idx(b, 9, 11, 1);
+        patch_b26_local(b, brGotSv, b->len);
+        e_and32_7(b, 0, 9);
+        preFailBr[preFailCount++] = e_cbnz32_raw(b, 0, 0); /* CH_STAG_OBJECT == 0 */
+        preFailBr[preFailCount++] = e_cbz32_raw(b, 9, 0);
+        e_add64_uxtw(b, 11, R_CAGE, 9, 0);
+        e_ldr8(b, 0, 11, (uint32_t)offsetof(ChCellHeader, kind));
+        e_cmp32_imm(b, 0, CH_CELL_NATIVE_FN);
+        preFailBr[preFailCount++] = e_bcond_raw(b, A64_NE, 0);
+        e_ldr8(b, 0, 11, (uint32_t)offsetof(ChCellHeader, flags));
+        e_tst32_0x80(b, 0); /* CH_FLAG_JSI_HOST_FN */
+        preFailBr[preFailCount++] = e_bcond_raw(b, A64_NE, 0);
+        e_ldr16(b, 0, 11, (uint32_t)offsetof(ChCellHeader, aux));
+        e_cmp32_imm(b, 0, CH_NATIVE_FAST_TO_PROP_KEY);
+        preFailBr[preFailCount++] = e_bcond_raw(b, A64_NE, 0);
+    }
 
     /* Guard all up-to-4 arrays FIRST (packs all 4 kinds into w16, freeing w12/w13/w6 for GP ints!) */
     if (L->numArrs >= 1u) {
@@ -4579,6 +5867,53 @@ static void jit_emit_promoted_loop(
         uint32_t rc = (w >> 24) & 0xFFu;
         uint32_t bx = w >> 16;
         int32_t sbx = (int32_t)(int16_t)(w >> 16);
+
+        /* Skipped RequireObjectCoercible (objReg is already a preheader-guarded array!) */
+        if (op == CH_OP_LOAD_IMM &&
+            jit_match_require_obj(canon, jc->codeLen, jc->hasTry, isTarget, p, L->backPc, NULL)) {
+            p += 7u;
+            continue;
+        }
+
+        /* Preheader-guarded __ch_to_prop_key(srcReg) -> dstReg for non-negative int32 keys */
+        {
+            uint32_t tpkDst = 0u, tpkSrc = 0u;
+            if (op == CH_OP_GET_GLOBAL &&
+                jit_match_to_prop_key(vm, fm, canon, jc->codeLen, jc->hasTry, isTarget, p, L->backPc,
+                                      &tpkDst, &tpkSrc, NULL)) {
+                uint32_t bailIdx = GET_BAIL(p);
+                if (jit_tb_is_int_hw(L->regToD[tpkSrc])) {
+                    uint32_t xS = jit_tb_gp(L->regToD[tpkSrc]);
+                    e_imm64(b, 9, UINT64_C(0x7FFFFFFF));
+                    e_cmp64(b, xS, 9);
+                    uint32_t brRng = e_bcond_raw(b, A64_HS, 0);
+                    jc_add_fixup(jc, 0, brRng, FIX_BC19, TGT_COLD, bailIdx);
+                    if (jit_tb_is_int_hw(L->regToD[tpkDst])) {
+                        uint32_t xD = jit_tb_gp(L->regToD[tpkDst]);
+                        if (xD != xS) e_mov64(b, xD, xS);
+                    } else {
+                        uint32_t dstD = jit_tb_dst_d(L, tpkDst);
+                        e_scvtf_d_x(b, dstD, xS);
+                        jit_loop_store_d(jc, b, L, tpkDst, dstD, bailIdx);
+                    }
+                } else {
+                    uint32_t dS = jit_loop_load_d(jc, b, L, tpkSrc, 0, bailIdx);
+                    e_fjcvtzs(b, 9, dS);
+                    uint32_t brNonInt = e_bcond_raw(b, A64_NE, 0);
+                    jc_add_fixup(jc, 0, brNonInt, FIX_BC19, TGT_COLD, bailIdx);
+                    e_cmp32_imm(b, 9, 0);
+                    uint32_t brNeg = e_bcond_raw(b, A64_LT, 0);
+                    jc_add_fixup(jc, 0, brNeg, FIX_BC19, TGT_COLD, bailIdx);
+                    if (jit_tb_is_int_hw(L->regToD[tpkDst])) {
+                        e_mov32(b, jit_tb_gp(L->regToD[tpkDst]), 9);
+                    } else {
+                        jit_loop_store_d(jc, b, L, tpkDst, dS, bailIdx);
+                    }
+                }
+                p += 4u;
+                continue;
+            }
+        }
 
         /* Fused GET_UPVAL + LOAD_CELL (+ optional CMP + JMP_FALSE/TRUE) */
         if (op == CH_OP_GET_UPVAL && p + 1u <= L->backPc && !isTarget[p + 1u] &&
@@ -5444,6 +6779,952 @@ static void jit_emit_promoted_loop(
 }
 
 /* -------------------------------------------------------------------------
+ * 2D Diagonal Wavefront Grid Stencil Emitter (8-row + 4-row strip-mining)
+ * Mirrors AOT GridStencilOpt soundness guards (LLP 0004) while traversing
+ * diagonal wavefronts (row k at col t-k) so all 8 rows in a strip have ZERO
+ * inter-row data dependencies and evaluate in exact bit-for-bit IEEE-754 order.
+ * ------------------------------------------------------------------------- */
+
+#define JIT_MAX_STENCILS 4u
+
+enum {
+    JST_SRC_REG = 0,
+    JST_SRC_UPVAL = 1,
+    JST_SRC_UPVAL_CELL = 2,
+    JST_SRC_LOCAL_CELL = 3,
+    JST_SRC_GLOBAL_IC = 4,
+};
+
+enum {
+    JST_VAL_ACC     = 0,  /* active per-row accumulator d0..d7 */
+    JST_VAL_LEFT    = 1,  /* left[k] in d16..d23 */
+    JST_VAL_UP      = 2,  /* up[0] = d28, up[k>0] = old left[k-1] */
+    JST_VAL_RIGHT   = 3,  /* right[0] = d27, right[k>0] = s[k] */
+    JST_VAL_DOWN    = 4,  /* down[k<W-1] = s[k+1], down[W-1] = d29 */
+    JST_VAL_IN1     = 5,  /* disjoint input array x0 at (0,0) */
+    JST_VAL_SCALAR0 = 8,  /* scalar[0..3] in d15, d24, d25, d26 */
+};
+
+typedef struct {
+    uint8_t kind;
+    uint32_t idx;
+} JitStencilSrc;
+
+typedef struct {
+    uint8_t op;  /* CH_OP_ADD / SUB / MUL / DIV */
+    uint8_t lhs; /* JST_VAL_* */
+    uint8_t rhs; /* JST_VAL_* */
+} JitStencilOp;
+
+typedef struct {
+    uint32_t loopTopPc;
+    uint32_t exitPc;
+    uint8_t  rowReg;
+    JitStencilSrc height;
+    JitStencilSrc width;
+    JitStencilSrc pitch;
+    uint8_t  outputArrReg;
+    uint8_t  inArrReg;
+    uint8_t  hasInArr;
+    uint8_t  numScalars;
+    uint8_t  scalarRegs[4];
+    int8_t   factorScalarIdx; /* -1 or index in scalarRegs of 1.0-specializable MUL */
+    int8_t   factorMulOpIdx;  /* -1 or op index of that MUL */
+    uint8_t  numOps;
+    JitStencilOp ops[16];
+} JitGridStencil;
+
+typedef struct {
+    uint8_t  indexReg;
+    JitStencilSrc limit;
+    uint32_t bodyStartPc;
+    uint32_t exitPc;
+    uint32_t backJmpPc;
+} JitStencilHeader;
+
+static int jit_stencil_src_eq(JitStencilSrc a, JitStencilSrc b) {
+    return a.kind == b.kind && a.idx == b.idx;
+}
+
+static int jit_stencil_match_header(
+    const uint32_t *canon, uint32_t codeLen, uint32_t topPc, JitStencilHeader *out
+) {
+    if (topPc + 2u >= codeLen) return 0;
+    uint32_t cur = topPc;
+    int hasLoaded = 0;
+    uint32_t loadedReg = 0u;
+    JitStencilSrc loadedSrc = {0, 0};
+
+    uint32_t w0 = canon[cur];
+    uint32_t op0 = w0 & 0xFFu;
+    if (op0 == CH_OP_GET_UPVAL && cur + 1u < codeLen &&
+        (canon[cur + 1u] & 0xFFu) == CH_OP_LOAD_CELL &&
+        ((canon[cur + 1u] >> 16) & 0xFFu) == ((w0 >> 8) & 0xFFu)) {
+        loadedReg = (canon[cur + 1u] >> 8) & 0xFFu;
+        loadedSrc = (JitStencilSrc){ JST_SRC_UPVAL_CELL, (w0 >> 16) & 0xFFu };
+        hasLoaded = 1;
+        cur += 2u;
+    } else if (op0 == CH_OP_GET_UPVAL) {
+        loadedReg = (w0 >> 8) & 0xFFu;
+        loadedSrc = (JitStencilSrc){ JST_SRC_UPVAL, (w0 >> 16) & 0xFFu };
+        hasLoaded = 1;
+        cur += 1u;
+    } else if (op0 == CH_OP_LOAD_CELL) {
+        loadedReg = (w0 >> 8) & 0xFFu;
+        loadedSrc = (JitStencilSrc){ JST_SRC_LOCAL_CELL, (w0 >> 16) & 0xFFu };
+        hasLoaded = 1;
+        cur += 1u;
+    } else if (op0 == CH_OP_GET_GLOBAL && cur + 1u < codeLen) {
+        loadedReg = (w0 >> 8) & 0xFFu;
+        loadedSrc = (JitStencilSrc){ JST_SRC_GLOBAL_IC, canon[cur + 1u] >> 16 };
+        hasLoaded = 1;
+        cur += 2u;
+    }
+
+    if (cur + 2u >= codeLen) return 0;
+    uint32_t wLe = canon[cur];
+    uint32_t wJf = canon[cur + 1u];
+    if ((wLe & 0xFFu) != CH_OP_LE || (wJf & 0xFFu) != CH_OP_JMP_FALSE) return 0;
+    uint32_t leA = (wLe >> 8) & 0xFFu;
+    uint32_t leB = (wLe >> 16) & 0xFFu;
+    uint32_t leC = (wLe >> 24) & 0xFFu;
+    if (((wJf >> 8) & 0xFFu) != leA || leA == leB) return 0;
+    int32_t jSbx = (int32_t)(int16_t)(wJf >> 16);
+    int64_t exitSigned = (int64_t)(cur + 1u) + 1 + (int64_t)jSbx;
+    if (exitSigned <= (int64_t)(cur + 2u) || exitSigned > (int64_t)codeLen) return 0;
+    uint32_t exitPc = (uint32_t)exitSigned;
+    /* Find the instruction whose next pc == exitPc */
+    uint32_t scan = cur + 2u;
+    uint32_t lastPc = scan;
+    while (scan < exitPc) {
+        lastPc = scan;
+        scan += jit_insn_words(canon[scan]);
+    }
+    if (scan != exitPc) return 0;
+    uint32_t wBack = canon[lastPc];
+    if ((wBack & 0xFFu) != CH_OP_JMP) return 0;
+    int32_t bSbx = (int32_t)(int16_t)(wBack >> 16);
+    if ((uint32_t)((int32_t)lastPc + 1 + bSbx) != topPc) return 0;
+
+    JitStencilSrc lim;
+    if (hasLoaded) {
+        if (loadedReg != leC || loadedReg == leB) return 0;
+        lim = loadedSrc;
+    } else {
+        lim = (JitStencilSrc){ JST_SRC_REG, leC };
+    }
+    out->indexReg = (uint8_t)leB;
+    out->limit = lim;
+    out->bodyStartPc = cur + 2u;
+    out->exitPc = exitPc;
+    out->backJmpPc = lastPc;
+    return 1;
+}
+
+static uint32_t jit_find_grid_stencils(
+    const uint32_t *canon, uint32_t codeLen, int hasTry,
+    JitGridStencil outStencils[JIT_MAX_STENCILS]
+) {
+    if (hasTry || codeLen == 0u || codeLen > CH_JIT_MAX_CODE_LEN) return 0u;
+    uint32_t count = 0u;
+
+    for (uint32_t backPc = 0u; backPc < codeLen && count < JIT_MAX_STENCILS; ) {
+        uint32_t bw = canon[backPc];
+        if ((bw & 0xFFu) == CH_OP_JMP) {
+            int32_t bsbx = (int32_t)(int16_t)(bw >> 16);
+            if (bsbx < 0) {
+                uint32_t topPc = (uint32_t)((int32_t)backPc + 1 + bsbx);
+                JitStencilHeader rows;
+                if (topPc < backPc && (backPc - topPc) <= 140u &&
+                    jit_stencil_match_header(canon, codeLen, topPc, &rows) &&
+                    rows.backJmpPc == backPc) {
+                    /* Avoid overlapping already-detected stencils */
+                    int overlap = 0;
+                    for (uint32_t k = 0; k < count; k++) {
+                        if (!(rows.exitPc <= outStencils[k].loopTopPc || topPc >= outStencils[k].exitPc)) {
+                            overlap = 1; break;
+                        }
+                    }
+                    /* Require single-entry outer loop */
+                    if (!overlap) {
+                        for (uint32_t s = 0; s < codeLen; ) {
+                            uint32_t sw = canon[s];
+                            uint32_t sop = sw & 0xFFu;
+                            if (s < topPc || s >= rows.exitPc) {
+                                if (sop == CH_OP_JMP || sop == CH_OP_JMP_FALSE || sop == CH_OP_JMP_TRUE || sop == CH_OP_ENTER_TRY) {
+                                    int32_t ssbx = (int32_t)(int16_t)(sw >> 16);
+                                    uint32_t t = (uint32_t)((int32_t)s + 1 + ssbx);
+                                    if (t > topPc && t < rows.exitPc) { overlap = 1; break; }
+                                } else if (sop == CH_OP_SWITCH_INT || sop == CH_OP_SWITCH_STR) {
+                                    overlap = 1; break;
+                                }
+                            }
+                            s += jit_insn_words(sw);
+                        }
+                    }
+                    if (!overlap) {
+                        /* Locate inner column loop header */
+                        uint32_t innerTopPc = 0xFFFFFFFFu;
+                        for (uint32_t s = rows.bodyStartPc; s < rows.exitPc; ) {
+                            if ((canon[s] & 0xFFu) == CH_OP_LE) {
+                                uint32_t cand = s;
+                                if (s >= rows.bodyStartPc + 2u &&
+                                    (canon[s - 2u] & 0xFFu) == CH_OP_GET_UPVAL &&
+                                    (canon[s - 1u] & 0xFFu) == CH_OP_LOAD_CELL &&
+                                    ((canon[s - 1u] >> 16) & 0xFFu) == ((canon[s - 2u] >> 8) & 0xFFu)) {
+                                    cand = s - 2u;
+                                } else if (s >= rows.bodyStartPc + 2u &&
+                                           (canon[s - 2u] & 0xFFu) == CH_OP_GET_GLOBAL) {
+                                    cand = s - 2u;
+                                } else if (s >= rows.bodyStartPc + 1u &&
+                                           ((canon[s - 1u] & 0xFFu) == CH_OP_GET_UPVAL ||
+                                            (canon[s - 1u] & 0xFFu) == CH_OP_LOAD_CELL)) {
+                                    cand = s - 1u;
+                                }
+                                innerTopPc = cand;
+                                break;
+                            }
+                            s += jit_insn_words(canon[s]);
+                        }
+                        JitStencilHeader cols;
+                        if (innerTopPc != 0xFFFFFFFFu &&
+                            jit_stencil_match_header(canon, codeLen, innerTopPc, &cols) &&
+                            cols.exitPc < rows.exitPc) {
+                            uint8_t rowReg = rows.indexReg;
+                            /* Check outer row increment immediately after cols.exitPc */
+                            int rowIncOk = 0;
+                            if (cols.exitPc + 1u == rows.backJmpPc &&
+                                (canon[cols.exitPc] & 0xFFu) == CH_OP_INC_REG &&
+                                ((canon[cols.exitPc] >> 8) & 0xFFu) == rowReg) {
+                                rowIncOk = 1;
+                            } else if (cols.exitPc + 2u == rows.backJmpPc &&
+                                       (canon[cols.exitPc] & 0xFFu) == CH_OP_LOAD_INT &&
+                                       (int32_t)(int16_t)(canon[cols.exitPc] >> 16) == 1 &&
+                                       (canon[cols.exitPc + 1u] & 0xFFu) == CH_OP_ADD &&
+                                       ((canon[cols.exitPc + 1u] >> 8) & 0xFFu) == rowReg &&
+                                       ((canon[cols.exitPc + 1u] >> 16) & 0xFFu) == rowReg &&
+                                       ((canon[cols.exitPc + 1u] >> 24) & 0xFFu) == ((canon[cols.exitPc] >> 8) & 0xFFu)) {
+                                rowIncOk = 1;
+                            }
+                            /* Collect modified regs in [topPc, rows.exitPc) and verify rowReg not modified before cols.exitPc */
+                            uint8_t changed[256];
+                            uint8_t rowModifiedEarly = 0;
+                            memset(changed, 0, sizeof(changed));
+                            for (uint32_t s = topPc; s < rows.exitPc; ) {
+                                uint32_t sw = canon[s];
+                                uint32_t sop = sw & 0xFFu;
+                                uint32_t sa = (sw >> 8) & 0xFFu;
+                                if (sop != CH_OP_NOP && sop != CH_OP_JMP && sop != CH_OP_JMP_FALSE &&
+                                    sop != CH_OP_JMP_TRUE && sop != CH_OP_SET_ELEM) {
+                                    changed[sa] = 1;
+                                    if (s < cols.exitPc && sa == rowReg) rowModifiedEarly = 1;
+                                }
+                                s += jit_insn_words(sw);
+                            }
+                            int liveOk = rowIncOk && !rowModifiedEarly;
+                            if (liveOk) {
+                                if ((rows.limit.kind == JST_SRC_REG || rows.limit.kind == JST_SRC_LOCAL_CELL) &&
+                                    changed[rows.limit.idx]) liveOk = 0;
+                                if ((cols.limit.kind == JST_SRC_REG || cols.limit.kind == JST_SRC_LOCAL_CELL) &&
+                                    changed[cols.limit.idx]) liveOk = 0;
+                                for (uint32_t r = 0; r < 256u && liveOk; r++) {
+                                    if (changed[r] && r != rowReg) {
+                                        if (!jit_reg_is_dead_at(canon, codeLen, 0, topPc, r) ||
+                                            !jit_reg_is_dead_at(canon, codeLen, 0, rows.exitPc, r)) {
+                                            liveOk = 0;
+                                        }
+                                    }
+                                }
+                            }
+                            if (liveOk) {
+                                /* Symbolically interpret row prologue [rows.bodyStartPc, innerTopPc) */
+                                enum { SV_UNK = 0, SV_ROW, SV_PITCH, SV_CUR, SV_ONE, SV_COL, SV_NEXTCOL, SV_LEFT, SV_SCALAR, SV_OP, SV_LEAF };
+                                uint8_t svKind[256];
+                                int8_t  svDr[256], svDc[256];
+                                uint8_t svVal[256]; /* scalar reg, leaf JST_VAL_*, or opIdx */
+                                JitStencilSrc svPitch[256];
+                                memset(svKind, 0, sizeof(svKind));
+                                svKind[rowReg] = SV_ROW; svDr[rowReg] = 0;
+
+                                int hasPitch = 0;
+                                JitStencilSrc pitchSrc = {0, 0};
+                                int hasOutArr = 0;
+                                uint8_t outArrReg = 0;
+                                int symOk = 1;
+
+                                for (uint32_t pi = rows.bodyStartPc; pi < innerTopPc && symOk; ) {
+                                    uint32_t pw = canon[pi];
+                                    uint32_t pop = pw & 0xFFu;
+                                    uint32_t pa = (pw >> 8) & 0xFFu;
+                                    uint32_t pb = (pw >> 16) & 0xFFu;
+                                    uint32_t pc2 = (pw >> 24) & 0xFFu;
+                                    int32_t psbx = (int32_t)(int16_t)(pw >> 16);
+                                    if (pop == CH_OP_GET_UPVAL && pi + 1u < innerTopPc &&
+                                        (canon[pi + 1u] & 0xFFu) == CH_OP_LOAD_CELL &&
+                                        ((canon[pi + 1u] >> 16) & 0xFFu) == pa) {
+                                        uint32_t dst = (canon[pi + 1u] >> 8) & 0xFFu;
+                                        svKind[pa] = SV_UNK;
+                                        svKind[dst] = SV_PITCH;
+                                        svPitch[dst] = (JitStencilSrc){ JST_SRC_UPVAL_CELL, pb };
+                                        pi += 2u;
+                                        continue;
+                                    }
+                                    switch (pop) {
+                                        case CH_OP_LOAD_IMM:
+                                            if (pb == 0u || pb == 4u) svKind[pa] = SV_UNK;
+                                            else symOk = 0;
+                                            break;
+                                        case CH_OP_LOAD_INT:
+                                            if (psbx == 1) svKind[pa] = SV_ONE;
+                                            else symOk = 0;
+                                            break;
+                                        case CH_OP_GET_UPVAL:
+                                            svKind[pa] = SV_PITCH;
+                                            svPitch[pa] = (JitStencilSrc){ JST_SRC_UPVAL, pb };
+                                            break;
+                                        case CH_OP_LOAD_CELL:
+                                            if (!changed[pb]) {
+                                                svKind[pa] = SV_PITCH;
+                                                svPitch[pa] = (JitStencilSrc){ JST_SRC_LOCAL_CELL, pb };
+                                            } else symOk = 0;
+                                            break;
+                                        case CH_OP_GET_GLOBAL:
+                                            svKind[pa] = SV_PITCH;
+                                            svPitch[pa] = (JitStencilSrc){ JST_SRC_GLOBAL_IC, canon[pi + 1u] >> 16 };
+                                            break;
+                                        case CH_OP_MOVE:
+                                            svKind[pa] = svKind[pb]; svDr[pa] = svDr[pb];
+                                            svDc[pa] = svDc[pb]; svPitch[pa] = svPitch[pb];
+                                            break;
+                                        case CH_OP_INC_REG:
+                                            if (svKind[pa] == SV_ROW) svDr[pa] += 1;
+                                            else if (svKind[pa] == SV_CUR) svDc[pa] += 1;
+                                            else symOk = 0;
+                                            break;
+                                        case CH_OP_DEC_REG:
+                                            if (svKind[pa] == SV_ROW) svDr[pa] -= 1;
+                                            else if (svKind[pa] == SV_CUR) svDc[pa] -= 1;
+                                            else symOk = 0;
+                                            break;
+                                        case CH_OP_ADD:
+                                            if (svKind[pb] == SV_ROW && svKind[pc2] == SV_ONE) {
+                                                svKind[pa] = SV_ROW; svDr[pa] = (int8_t)(svDr[pb] + 1);
+                                            } else if (svKind[pb] == SV_CUR && svKind[pc2] == SV_ONE) {
+                                                svKind[pa] = SV_CUR; svDr[pa] = svDr[pb]; svDc[pa] = (int8_t)(svDc[pb] + 1);
+                                            } else symOk = 0;
+                                            break;
+                                        case CH_OP_SUB:
+                                            if (svKind[pb] == SV_ROW && svKind[pc2] == SV_ONE) {
+                                                svKind[pa] = SV_ROW; svDr[pa] = (int8_t)(svDr[pb] - 1);
+                                            } else symOk = 0;
+                                            break;
+                                        case CH_OP_MUL: {
+                                            int8_t dr = 0;
+                                            JitStencilSrc ps = {0, 0};
+                                            if (svKind[pb] == SV_ROW && svDr[pb] >= -1 && svDr[pb] <= 1) {
+                                                dr = svDr[pb];
+                                                if (svKind[pc2] == SV_PITCH) ps = svPitch[pc2];
+                                                else if (svKind[pc2] == SV_UNK && !changed[pc2]) ps = (JitStencilSrc){ JST_SRC_REG, pc2 };
+                                                else { symOk = 0; break; }
+                                            } else if (svKind[pc2] == SV_ROW && svDr[pc2] >= -1 && svDr[pc2] <= 1) {
+                                                dr = svDr[pc2];
+                                                if (svKind[pb] == SV_PITCH) ps = svPitch[pb];
+                                                else if (svKind[pb] == SV_UNK && !changed[pb]) ps = (JitStencilSrc){ JST_SRC_REG, pb };
+                                                else { symOk = 0; break; }
+                                            } else { symOk = 0; break; }
+                                            if (hasPitch && !jit_stencil_src_eq(pitchSrc, ps)) { symOk = 0; break; }
+                                            hasPitch = 1; pitchSrc = ps;
+                                            svKind[pa] = SV_CUR; svDr[pa] = dr; svDc[pa] = 0;
+                                            break;
+                                        }
+                                        case CH_OP_GET_ELEM:
+                                            if (svKind[pc2] == SV_CUR && svDr[pc2] == 0 && svDc[pc2] == 0 &&
+                                                !changed[pb] && !hasOutArr) {
+                                                hasOutArr = 1; outArrReg = (uint8_t)pb;
+                                                svKind[pa] = SV_LEFT;
+                                            } else symOk = 0;
+                                            break;
+                                        default:
+                                            symOk = 0;
+                                            break;
+                                    }
+                                    pi += jit_insn_words(pw);
+                                }
+
+                                if (symOk && hasPitch && hasOutArr && svKind[cols.indexReg] == SV_ONE) {
+                                    svKind[cols.indexReg] = SV_COL;
+                                    for (uint32_t s = innerTopPc; s < cols.bodyStartPc; ) {
+                                        uint32_t sw = canon[s];
+                                        uint32_t sop = sw & 0xFFu;
+                                        if (sop != CH_OP_NOP && sop != CH_OP_JMP && sop != CH_OP_JMP_FALSE && sop != CH_OP_JMP_TRUE) {
+                                            svKind[(sw >> 8) & 0xFFu] = SV_UNK;
+                                        }
+                                        s += jit_insn_words(sw);
+                                    }
+                                    uint8_t initKind[256];
+                                    int8_t  initDr[256], initDc[256];
+                                    memcpy(initKind, svKind, sizeof(initKind));
+                                    memcpy(initDr, svDr, sizeof(initDr));
+                                    memcpy(initDc, svDc, sizeof(initDc));
+
+                                    uint8_t inputs[256], defs[256];
+                                    memset(inputs, 0, sizeof(inputs));
+                                    memset(defs, 0, sizeof(defs));
+
+                                    JitGridStencil st;
+                                    memset(&st, 0, sizeof(st));
+                                    st.loopTopPc = topPc;
+                                    st.exitPc = rows.exitPc;
+                                    st.rowReg = rowReg;
+                                    st.height = rows.limit;
+                                    st.width = cols.limit;
+                                    st.pitch = pitchSrc;
+                                    st.outputArrReg = outArrReg;
+                                    st.factorScalarIdx = -1;
+                                    st.factorMulOpIdx = -1;
+
+                                    int finalOpIdx = -1;
+                                    int activeTempOp = -1; /* enforces maxLiveTemps <= 1 */
+                                    for (uint32_t ci = cols.bodyStartPc; ci < cols.backJmpPc && symOk; ) {
+                                        uint32_t cw = canon[ci];
+                                        uint32_t cop = cw & 0xFFu;
+                                        uint32_t ca = (cw >> 8) & 0xFFu;
+                                        uint32_t cb = (cw >> 16) & 0xFFu;
+                                        uint32_t cc = (cw >> 24) & 0xFFu;
+                                        /* Track read-before-def inputs */
+                                        for (uint32_t r = 0; r < 256u; r++) {
+                                            if (!defs[r] && jit_insn_reads_reg(cw, r)) inputs[r] = 1;
+                                        }
+                                        if (cop != CH_OP_NOP && cop != CH_OP_SET_ELEM) defs[ca] = 1;
+
+                                        switch (cop) {
+                                            case CH_OP_NOP: break;
+                                            case CH_OP_MOVE:
+                                                if (svKind[cb] == SV_UNK && !changed[cb]) {
+                                                    svKind[ca] = SV_SCALAR; svVal[ca] = (uint8_t)cb;
+                                                } else {
+                                                    svKind[ca] = svKind[cb]; svDr[ca] = svDr[cb];
+                                                    svDc[ca] = svDc[cb]; svVal[ca] = svVal[cb];
+                                                }
+                                                break;
+                                            case CH_OP_LOAD_INT:
+                                                if ((int32_t)(int16_t)(cw >> 16) == 1) svKind[ca] = SV_ONE;
+                                                else symOk = 0;
+                                                break;
+                                            case CH_OP_INC_REG:
+                                                if (svKind[ca] == SV_CUR) svDc[ca] += 1;
+                                                else if (svKind[ca] == SV_COL) svKind[ca] = SV_NEXTCOL;
+                                                else symOk = 0;
+                                                break;
+                                            case CH_OP_GET_ELEM:
+                                                if (changed[cb] || finalOpIdx >= 0) { symOk = 0; break; }
+                                                if (cb == outArrReg && svKind[cc] == SV_CUR && svDr[cc] == -1 && svDc[cc] == 1) {
+                                                    svKind[ca] = SV_LEAF; svVal[ca] = JST_VAL_UP;
+                                                } else if (cb == outArrReg && svKind[cc] == SV_CUR && svDr[cc] == 0 && svDc[cc] == 2) {
+                                                    svKind[ca] = SV_LEAF; svVal[ca] = JST_VAL_RIGHT;
+                                                } else if (cb == outArrReg && svKind[cc] == SV_CUR && svDr[cc] == 1 && svDc[cc] == 1) {
+                                                    svKind[ca] = SV_LEAF; svVal[ca] = JST_VAL_DOWN;
+                                                } else if (cb != outArrReg && svKind[cc] == SV_CUR && svDr[cc] == 0 && svDc[cc] == 1) {
+                                                    if (!st.hasInArr) {
+                                                        st.hasInArr = 1; st.inArrReg = (uint8_t)cb;
+                                                    } else if (st.inArrReg != (uint8_t)cb) {
+                                                        symOk = 0; break;
+                                                    }
+                                                    svKind[ca] = SV_LEAF; svVal[ca] = JST_VAL_IN1;
+                                                } else {
+                                                    symOk = 0;
+                                                }
+                                                break;
+                                            case CH_OP_ADD: case CH_OP_SUB: case CH_OP_MUL: case CH_OP_DIV: {
+                                                if (cop == CH_OP_ADD && svKind[cc] == SV_ONE) {
+                                                    if (svKind[cb] == SV_CUR) {
+                                                        svKind[ca] = SV_CUR; svDr[ca] = svDr[cb]; svDc[ca] = (int8_t)(svDc[cb] + 1);
+                                                        break;
+                                                    } else if (svKind[cb] == SV_COL) {
+                                                        svKind[ca] = SV_NEXTCOL;
+                                                        break;
+                                                    }
+                                                }
+                                                if (st.numOps >= 16u || finalOpIdx >= 0) { symOk = 0; break; }
+                                                uint8_t opSides[2] = { (uint8_t)cb, (uint8_t)cc };
+                                                uint8_t enc[2] = { 0, 0 };
+                                                int8_t scSide[2] = { -1, -1 };
+                                                int usesActiveTemp = 0;
+                                                for (int si = 0; si < 2 && symOk; si++) {
+                                                    uint8_t r = opSides[si];
+                                                    if (svKind[r] == SV_LEFT) {
+                                                        enc[si] = JST_VAL_LEFT;
+                                                    } else if (svKind[r] == SV_LEAF) {
+                                                        enc[si] = svVal[r];
+                                                    } else if (svKind[r] == SV_OP) {
+                                                        if ((int)svVal[r] != activeTempOp) { symOk = 0; break; }
+                                                        enc[si] = JST_VAL_ACC;
+                                                        usesActiveTemp = 1;
+                                                    } else if (svKind[r] == SV_SCALAR || (svKind[r] == SV_UNK && !changed[r])) {
+                                                        uint8_t sr = (svKind[r] == SV_SCALAR) ? svVal[r] : r;
+                                                        if (sr == outArrReg || (st.hasInArr && sr == st.inArrReg)) { symOk = 0; break; }
+                                                        int idx = -1;
+                                                        for (uint8_t k = 0; k < st.numScalars; k++) {
+                                                            if (st.scalarRegs[k] == sr) { idx = (int)k; break; }
+                                                        }
+                                                        if (idx < 0) {
+                                                            if (st.numScalars >= 4u) { symOk = 0; break; }
+                                                            idx = (int)st.numScalars;
+                                                            st.scalarRegs[st.numScalars++] = sr;
+                                                        }
+                                                        enc[si] = (uint8_t)(JST_VAL_SCALAR0 + (uint8_t)idx);
+                                                        scSide[si] = (int8_t)idx;
+                                                    } else {
+                                                        symOk = 0;
+                                                    }
+                                                }
+                                                if (!symOk) break;
+                                                if (activeTempOp >= 0 && !usesActiveTemp) {
+                                                    /* Would require >1 live accumulator per row */
+                                                    symOk = 0; break;
+                                                }
+                                                uint8_t opIdx = st.numOps++;
+                                                st.ops[opIdx] = (JitStencilOp){ (uint8_t)cop, enc[0], enc[1] };
+                                                if (cop == CH_OP_MUL && st.factorScalarIdx < 0) {
+                                                    if (scSide[0] >= 0 && enc[1] == JST_VAL_ACC) {
+                                                        st.factorScalarIdx = scSide[0];
+                                                        st.factorMulOpIdx = (int8_t)opIdx;
+                                                    } else if (scSide[1] >= 0 && enc[0] == JST_VAL_ACC) {
+                                                        st.factorScalarIdx = scSide[1];
+                                                        st.factorMulOpIdx = (int8_t)opIdx;
+                                                    }
+                                                }
+                                                activeTempOp = (int)opIdx;
+                                                svKind[ca] = SV_OP; svVal[ca] = opIdx;
+                                                break;
+                                            }
+                                            case CH_OP_SET_ELEM:
+                                                if (ca == outArrReg && svKind[cb] == SV_CUR && svDr[cb] == 0 && svDc[cb] == 1 &&
+                                                    finalOpIdx < 0 && svKind[cc] == SV_OP && (int)svVal[cc] == (int)st.numOps - 1) {
+                                                    finalOpIdx = (int)svVal[cc];
+                                                } else {
+                                                    symOk = 0;
+                                                }
+                                                break;
+                                            default:
+                                                symOk = 0;
+                                                break;
+                                        }
+                                        ci += jit_insn_words(cw);
+                                    }
+
+                                    if (symOk && finalOpIdx >= 0 && inputs[cols.indexReg]) {
+                                        int hasLeftCarry = 0;
+                                        for (uint32_t r = 0; r < 256u && symOk; r++) {
+                                            if (!inputs[r] || !changed[r]) continue;
+                                            if (initKind[r] == SV_CUR) {
+                                                if (svKind[r] != SV_CUR || svDr[r] != initDr[r] || svDc[r] != initDc[r] + 1) symOk = 0;
+                                            } else if (initKind[r] == SV_LEFT) {
+                                                if (svKind[r] != SV_OP || (int)svVal[r] != finalOpIdx) symOk = 0;
+                                                else hasLeftCarry = 1;
+                                            } else if (initKind[r] == SV_COL && r == cols.indexReg) {
+                                                if (svKind[r] != SV_NEXTCOL) symOk = 0;
+                                            } else {
+                                                symOk = 0;
+                                            }
+                                        }
+                                        if (symOk && hasLeftCarry) {
+                                            if (st.factorMulOpIdx == (int8_t)(st.numOps - 1u)) {
+                                                st.factorScalarIdx = -1;
+                                                st.factorMulOpIdx = -1;
+                                            }
+                                            outStencils[count++] = st;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        backPc += jit_insn_words(bw);
+    }
+    return count;
+}
+
+/* Load a JitStencilSrc dimension as exact integer in [1, 2147483647] into `dstW`.
+ * Scratches x0, x9, x10, x11, d0. Jumps to failBr on any non-integer/out-of-range/miss. */
+static void jit_stencil_load_dim(
+    JitBuf *b, const ChFuncMeta *fm, JitStencilSrc src,
+    uint32_t dstW, uint32_t *failBr, uint32_t *failCount
+) {
+    if (src.kind == JST_SRC_REG) {
+        e_load_reg(b, 0, src.idx);
+    } else if (src.kind == JST_SRC_UPVAL || src.kind == JST_SRC_UPVAL_CELL) {
+        e_ldr32(b, 9, R_FP, (uint32_t)offsetof(ChCallFrame, closure));
+        failBr[(*failCount)++] = e_cbz32_raw(b, 9, 0);
+        e_add64_uxtw(b, 9, R_CAGE, 9, 0);
+        e_ldr32(b, 9, 9, (uint32_t)sizeof(ChClosureCell) + src.idx * 4u);
+        if (src.kind == JST_SRC_UPVAL_CELL) {
+            e_and32_7(b, 10, 9);
+            e_cmp32_imm(b, 10, CH_STAG_CELL);
+            failBr[(*failCount)++] = e_bcond_raw(b, A64_NE, 0);
+            e_and32_not7(b, 9, 9);
+            e_add64_uxtw(b, 9, R_CAGE, 9, 0);
+            e_ldr32(b, 9, 9, (uint32_t)offsetof(ChUpvalCell, slot));
+            e_cmp32_imm(b, 9, CH_SV_EMPTY);
+            failBr[(*failCount)++] = e_bcond_raw(b, A64_EQ, 0);
+        }
+        jit_int_unpack_preheader_w9(b, dstW, failBr, failCount);
+        e_cmp32_imm(b, dstW, 1);
+        failBr[(*failCount)++] = e_bcond_raw(b, A64_LT, 0);
+        return;
+    } else if (src.kind == JST_SRC_LOCAL_CELL) {
+        e_load_reg(b, 9, src.idx);
+        e_lsr64(b, 10, 9, 48);
+        e_cmp32_val(b, 10, 0xFFFFu, 11);
+        failBr[(*failCount)++] = e_bcond_raw(b, A64_NE, 0);
+        e_mov32(b, 9, 9);
+        failBr[(*failCount)++] = e_cbz32_raw(b, 9, 0);
+        e_add64_uxtw(b, 9, R_CAGE, 9, 0);
+        e_ldr32(b, 9, 9, (uint32_t)offsetof(ChUpvalCell, slot));
+        e_cmp32_imm(b, 9, CH_SV_EMPTY);
+        failBr[(*failCount)++] = e_bcond_raw(b, A64_EQ, 0);
+        jit_int_unpack_preheader_w9(b, dstW, failBr, failCount);
+        e_cmp32_imm(b, dstW, 1);
+        failBr[(*failCount)++] = e_bcond_raw(b, A64_LT, 0);
+        return;
+    } else {
+        /* JST_SRC_GLOBAL_IC */
+        if (fm->ics == NULL || src.idx >= fm->numIcs) {
+            failBr[(*failCount)++] = e_bcond_raw(b, A64_EQ, 0); /* unreachable guard */
+            return;
+        }
+        e_imm64(b, 10, (uint64_t)(uintptr_t)&fm->ics[src.idx].entries[0]);
+        e_ldr32(b, 9, 10, (uint32_t)offsetof(ChPicEntry, kindEpoch));
+        e_ldr32(b, 11, R_VM, (uint32_t)offsetof(ChVmState, picEpoch));
+        e_lsr32(b, 0, 9, 8);
+        e_cmp32(b, 0, 11);
+        failBr[(*failCount)++] = e_bcond_raw(b, A64_NE, 0);
+        e_and32_ff(b, 9, 9);
+        e_ldr32(b, 11, R_VM, (uint32_t)offsetof(ChVmState, globalObj));
+        failBr[(*failCount)++] = e_cbz32_raw(b, 11, 0);
+        e_add64_uxtw(b, 11, R_CAGE, 11, 0);
+        e_ldr32(b, 0, 11, (uint32_t)offsetof(ChCellHeader, extra));
+        e_ldr32(b, 1, 10, (uint32_t)offsetof(ChPicEntry, shapeId));
+        e_cmp32(b, 0, 1);
+        failBr[(*failCount)++] = e_bcond_raw(b, A64_NE, 0);
+        e_ldr32(b, 1, 10, (uint32_t)offsetof(ChPicEntry, slot));
+        e_cmp32_imm(b, 9, CH_PIC_OWN_INLINE);
+        uint32_t brNotInl = e_bcond_raw(b, A64_NE, 0);
+        e_add64_imm(b, 11, 11, (uint32_t)sizeof(ChObjectCell));
+        e_ldr32_idx(b, 9, 11, 1);
+        uint32_t brGotSv = e_b_raw(b, 0);
+        patch_b19_local(b, brNotInl, b->len);
+        e_cmp32_imm(b, 9, CH_PIC_OWN_OVERFLOW);
+        failBr[(*failCount)++] = e_bcond_raw(b, A64_NE, 0);
+        e_ldr32(b, 11, 11, (uint32_t)offsetof(ChObjectCell, overflow));
+        failBr[(*failCount)++] = e_cbz32_raw(b, 11, 0);
+        e_add64_uxtw(b, 11, R_CAGE, 11, 0);
+        e_add64_imm(b, 11, 11, (uint32_t)sizeof(ChSmallValueArrayCell));
+        e_ldr32_idx(b, 9, 11, 1);
+        patch_b26_local(b, brGotSv, b->len);
+        jit_int_unpack_preheader_w9(b, dstW, failBr, failCount);
+        e_cmp32_imm(b, dstW, 1);
+        failBr[(*failCount)++] = e_bcond_raw(b, A64_LT, 0);
+        return;
+    }
+    e_cmp64(b, 0, R_TAGBASE);
+    failBr[(*failCount)++] = e_bcond_raw(b, A64_HS, 0);
+    e_fmov_d_x(b, 0, 0);
+    e_fjcvtzs(b, dstW, 0);
+    failBr[(*failCount)++] = e_bcond_raw(b, A64_NE, 0);
+    e_cmp32_imm(b, dstW, 1);
+    failBr[(*failCount)++] = e_bcond_raw(b, A64_LT, 0);
+}
+
+static uint32_t jit_stencil_resolve_fp(
+    JitBuf *b, uint8_t enc, uint32_t k, uint32_t W, uint32_t inScratchD
+) {
+    static const uint8_t kScalarD[4] = { 15u, 24u, 25u, 26u };
+    if (enc == JST_VAL_ACC)   return k;
+    if (enc == JST_VAL_LEFT)  return 16u + k;
+    if (enc == JST_VAL_UP)    return (k == 0u) ? 28u : (16u + k - 1u);
+    if (enc == JST_VAL_RIGHT) return (k == 0u) ? 27u : (8u + k - 1u);
+    if (enc == JST_VAL_DOWN)  return (k == W - 1u) ? 29u : (8u + k);
+    if (enc == JST_VAL_IN1) {
+        e_ldrd_reg(b, inScratchD, 2u + k, 14u);
+        return inScratchD;
+    }
+    return kScalarD[enc - JST_VAL_SCALAR0];
+}
+
+/* Emit one diagonal wavefront step for active rows [loRow..hiRow] inside a W-row strip (W=8 or W=4). */
+static void jit_stencil_emit_step(
+    JitBuf *b, const JitGridStencil *S, uint32_t W, uint32_t loRow, uint32_t hiRow, int skipFactorMul
+) {
+    /* 1. Load right/up/down boundary & shared diagonal values for active rows */
+    if (loRow == 0u) {
+        e_ldrd_reg(b, 27u, 2u, 13u);  /* right[0] = [pX[0], colOff8] */
+        e_ldrd_reg(b, 28u, 10u, 12u); /* up[0]    = [pX_m1, colOff] */
+    }
+    uint32_t kStart = (loRow == 0u) ? 1u : loRow;
+    uint32_t kEnd = (hiRow + 1u < W) ? (hiRow + 1u) : (W - 1u);
+    for (uint32_t k = kStart; k <= kEnd; k++) {
+        e_ldrd_reg(b, 8u + k - 1u, 2u + k, 13u); /* s[k] = [pX[k], colOff8] = right[k] == down[k-1] */
+    }
+    if (hiRow == W - 1u) {
+        e_ldrd_reg(b, 29u, 11u, 12u); /* down[W-1] = [pX_end, colOff] */
+    }
+
+    /* 2. Evaluate stencil arithmetic ops across active rows in exact IEEE-754 order */
+    for (uint32_t oi = 0u; oi < S->numOps; oi++) {
+        if (skipFactorMul && (int)oi == (int)S->factorMulOpIdx) continue;
+        const JitStencilOp op = S->ops[oi];
+        const int isFinal = (oi + 1u == S->numOps);
+        /* Reverse row order on final op prevents WAR hazard if final op reads UP (left[k-1]) */
+        uint32_t nAct = hiRow - loRow + 1u;
+        for (uint32_t idx = 0u; idx < nAct; idx++) {
+            uint32_t k = isFinal ? (hiRow - idx) : (loRow + idx);
+            uint32_t dstD = isFinal ? (16u + k) : k;
+            uint32_t scL = 30u + (k & 1u);
+            uint32_t scR = (op.lhs == JST_VAL_IN1 && op.rhs == JST_VAL_IN1) ? (30u + ((k ^ 1u) & 1u)) : scL;
+            uint32_t dL = jit_stencil_resolve_fp(b, op.lhs, k, W, scL);
+            uint32_t dR = jit_stencil_resolve_fp(b, op.rhs, k, W, scR);
+            if (op.op == CH_OP_ADD)      e_fadd(b, dstD, dL, dR);
+            else if (op.op == CH_OP_SUB) e_fsub(b, dstD, dL, dR);
+            else if (op.op == CH_OP_MUL) e_fmul(b, dstD, dL, dR);
+            else                         e_fdiv(b, dstD, dL, dR);
+        }
+    }
+
+    /* 3. Store updated cells x[row + k, t - k] */
+    for (uint32_t k = loRow; k <= hiRow; k++) {
+        e_strd_reg(b, 16u + k, 2u + k, 12u);
+    }
+}
+
+/* Emit while (rows >= W && width >= W) strip loop for W = 8 or W = 4.
+ * State on stack: [sp+64]=row, [sp+72]=rows, [sp+80]=width, [sp+88]=pitch, [sp+96]=baseX, [sp+104]=baseX0. */
+static void jit_stencil_emit_strip_loop(
+    JitBuf *b, const JitGridStencil *S, uint32_t W, int skipFactorMul
+) {
+    e_ldr64(b, 0, R_SP, 72u); /* rows */
+    e_cmp64_imm(b, 0, W);
+    uint32_t brSkip1 = e_bcond_raw(b, A64_LO, 0);
+    e_ldr64(b, 1, R_SP, 80u); /* width */
+    e_cmp64_imm(b, 1, W);
+    uint32_t brSkip2 = e_bcond_raw(b, A64_LO, 0);
+
+    uint32_t stripTop = b->len;
+    e_ldr64(b, 0, R_SP, 64u);  /* row */
+    e_ldr64(b, 1, R_SP, 88u);  /* pitch */
+    e_lsl64_3(b, 17, 1);       /* x17 = strideB = pitch * 8 */
+    e_ldr64(b, 16, R_SP, 96u); /* baseX */
+    e_madd64(b, 2, 0, 17, 16); /* x2 = pX[0] = baseX + row * strideB */
+    e_sub64_reg(b, 10, 2, 17); /* x10 = pX_m1 = pX[0] - strideB */
+    for (uint32_t k = 1u; k < W; k++) {
+        e_add64_reg(b, 2u + k, 2u + k - 1u, 17);
+        e_sub64_imm(b, 2u + k, 2u + k, 8u); /* pX[k] = pX[k-1] + strideB - 8 */
+    }
+    e_add64_reg(b, 11, 2u + W - 1u, 17); /* x11 = pX_end = pX[W-1] + strideB */
+
+    /* Load initial left[k] = x[row + k, 0] = *(pX[k] + k*8) */
+    for (uint32_t k = 0u; k < W; k++) {
+        e_ldrd(b, 16u + k, 2u + k, k * 8u);
+    }
+
+    /* Setup colOff = 8 (t=1), colOff8 = 16, colOffX0 = 8 + (baseX0 - baseX), endOff = width * 8 */
+    e_movz64(b, 12, 8u, 0);
+    e_movz64(b, 13, 16u, 0);
+    if (S->hasInArr) {
+        e_ldr64(b, 14, R_SP, 104u); /* baseX0 */
+        e_sub64_reg(b, 14, 14, 16); /* baseX0 - baseX */
+        e_add64_imm(b, 14, 14, 8u);
+    }
+    e_ldr64(b, 15, R_SP, 80u); /* width */
+    e_lsl64_3(b, 15, 15);      /* endOff = width * 8 */
+
+    /* Prologue triangle: s = 1 .. W-1 (rows 0 .. s-1 active) */
+    for (uint32_t s = 1u; s < W; s++) {
+        jit_stencil_emit_step(b, S, W, 0u, s - 1u, skipFactorMul);
+        e_add64_imm(b, 12, 12, 8u);
+        e_add64_imm(b, 13, 13, 8u);
+        if (S->hasInArr) e_add64_imm(b, 14, 14, 8u);
+    }
+
+    /* Main diagonal wavefront loop: t = W .. width (all rows 0 .. W-1 active) */
+    uint32_t colLoopTop = b->len;
+    jit_stencil_emit_step(b, S, W, 0u, W - 1u, skipFactorMul);
+    e_add64_imm(b, 12, 12, 8u);
+    e_add64_imm(b, 13, 13, 8u);
+    if (S->hasInArr) e_add64_imm(b, 14, 14, 8u);
+    e_cmp64(b, 12, 15);
+    uint32_t brColBack = e_bcond_raw(b, A64_LE, 0);
+    patch_b19_local(b, brColBack, colLoopTop);
+
+    /* Epilogue triangle: s = 1 .. W-1 (rows s .. W-1 active) */
+    for (uint32_t s = 1u; s < W; s++) {
+        jit_stencil_emit_step(b, S, W, s, W - 1u, skipFactorMul);
+        if (s + 1u < W) {
+            e_add64_imm(b, 12, 12, 8u);
+            e_add64_imm(b, 13, 13, 8u);
+            if (S->hasInArr) e_add64_imm(b, 14, 14, 8u);
+        }
+    }
+
+    /* Advance row += W, rows -= W */
+    e_ldr64(b, 0, R_SP, 64u);
+    e_add64_imm(b, 0, 0, W);
+    e_str64(b, 0, R_SP, 64u);
+    e_ldr64(b, 1, R_SP, 72u);
+    e_sub64_imm(b, 1, 1, W);
+    e_str64(b, 1, R_SP, 72u);
+    e_cmp64_imm(b, 1, W);
+    uint32_t brStripBack = e_bcond_raw(b, A64_HS, 0);
+    patch_b19_local(b, brStripBack, stripTop);
+
+    patch_b19_local(b, brSkip1, b->len);
+    patch_b19_local(b, brSkip2, b->len);
+}
+
+static void jit_emit_grid_stencil(
+    JitCtx *jc, JitBuf *b, const ChFuncMeta *fm, const JitGridStencil *S
+) {
+    uint32_t failBr[128];
+    uint32_t failCount = 0u;
+
+    /* 1. Check !vm->hasFuelLimit && !(vm->debugFlags & CH_DEBUG_FLAG_DEBUGGER) */
+    e_ldr32(b, 9, R_VM, (uint32_t)offsetof(ChVmState, hasFuelLimit));
+    failBr[failCount++] = e_cbnz32_raw(b, 9, 0);
+    e_ldr32(b, 10, R_VM, (uint32_t)offsetof(ChVmState, debugFlags));
+    e_tst32_0x02(b, 10); /* CH_DEBUG_FLAG_DEBUGGER */
+    failBr[failCount++] = e_bcond_raw(b, A64_NE, 0);
+
+    /* 2. Load & validate row (x2), height (x3), width (x4), pitch (x5) as exact integers >= 1 */
+    jit_stencil_load_dim(b, fm, (JitStencilSrc){ JST_SRC_REG, S->rowReg }, 2u, failBr, &failCount);
+    jit_stencil_load_dim(b, fm, S->height, 3u, failBr, &failCount);
+    jit_stencil_load_dim(b, fm, S->width,  4u, failBr, &failCount);
+    jit_stencil_load_dim(b, fm, S->pitch,  5u, failBr, &failCount);
+
+    /* Require pitch >= width + 2, width >= 4, row <= height, rows >= 4 */
+    e_add64_imm(b, 9, 4, 2u);
+    e_cmp64(b, 5, 9);
+    failBr[failCount++] = e_bcond_raw(b, A64_LO, 0);
+    e_cmp64_imm(b, 4, 4u);
+    failBr[failCount++] = e_bcond_raw(b, A64_LO, 0);
+    e_cmp64(b, 2, 3);
+    failBr[failCount++] = e_bcond_raw(b, A64_HI, 0);
+    e_sub64_reg(b, 3, 3, 2);
+    e_add64_imm(b, 3, 3, 1u); /* x3 = rows = height - row + 1 */
+    e_cmp64_imm(b, 3, 4u);
+    failBr[failCount++] = e_bcond_raw(b, A64_LO, 0);
+
+    /* Compute maxIdx = (row + tileRows) * pitch + width (where tileRows = rows & ~3u) in x6 */
+    e_imm64(b, 9, ~UINT64_C(3));
+    e_and64_reg(b, 9, 3, 9);   /* x9 = tileRows */
+    e_add64_reg(b, 6, 2, 9);   /* x6 = row + tileRows */
+    e_madd64(b, 6, 6, 5, 4);   /* x6 = (row + tileRows) * pitch + width */
+
+    /* 3. Validate all scalar regs are numbers */
+    for (uint8_t si = 0u; si < S->numScalars; si++) {
+        e_load_reg(b, 0, S->scalarRegs[si]);
+        e_cmp64(b, 0, R_TAGBASE);
+        failBr[failCount++] = e_bcond_raw(b, A64_HS, 0);
+    }
+
+    /* 4. Validate output array x (baseX -> x7, storOff -> x8) and optional disjoint input array x0 (baseX0 -> x12) */
+    for (int ai = 0; ai < (S->hasInArr ? 2 : 1); ai++) {
+        uint8_t aReg = (ai == 0) ? S->outputArrReg : S->inArrReg;
+        e_load_reg(b, 0, aReg);
+        e_lsr64(b, 9, 0, 48);
+        e_cmp32_val(b, 9, 0xFFFEu, 10);
+        failBr[failCount++] = e_bcond_raw(b, A64_NE, 0);
+        e_mov32(b, 9, 0);
+        failBr[failCount++] = e_cbz32_raw(b, 9, 0);
+        e_add64_uxtw(b, 9, R_CAGE, 9, 0);
+        e_ldr8(b, 10, 9, (uint32_t)offsetof(ChCellHeader, kind));
+        e_cmp32_imm(b, 10, CH_CELL_ARRAY);
+        failBr[failCount++] = e_bcond_raw(b, A64_NE, 0);
+        e_ldr16(b, 10, 9, (uint32_t)offsetof(ChCellHeader, aux));
+        e_cmp32_imm(b, 10, CH_ELEM_PACKED_DOUBLE);
+        failBr[failCount++] = e_bcond_raw(b, A64_NE, 0);
+        e_ldr8(b, 10, 9, (uint32_t)offsetof(ChCellHeader, flags));
+        e_imm32(b, 11, (ai == 0) ? (CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_FROZEN) : CH_FLAG_ARRAY_HAS_PROPS);
+        e_tst32_reg(b, 10, 11);
+        failBr[failCount++] = e_bcond_raw(b, A64_NE, 0);
+        e_ldr32(b, 10, 9, (uint32_t)offsetof(ChArrayCell, storage));
+        failBr[failCount++] = e_cbz32_raw(b, 10, 0);
+        if (ai == 1) {
+            /* Disjoint storage check: x0.storage != x.storage */
+            e_cmp32(b, 10, 8);
+            failBr[failCount++] = e_bcond_raw(b, A64_EQ, 0);
+        } else {
+            e_mov32(b, 8, 10);
+        }
+        e_ldr32(b, 11, 9, (uint32_t)offsetof(ChCellHeader, extra)); /* array.length */
+        e_add64_uxtw(b, 10, R_CAGE, 10, 0);
+        e_ldr32(b, 0, 10, (uint32_t)offsetof(ChDoubleArrayCell, len));
+        e_cmp32(b, 0, 11);
+        e_csel64(b, 0, 11, 0, A64_HI); /* x0 = min(stor.len, array.length) */
+        e_cmp64(b, 6, 0);
+        failBr[failCount++] = e_bcond_raw(b, A64_HS, 0);
+        e_add64_imm(b, (ai == 0) ? 7u : 12u, 10, (uint32_t)sizeof(ChDoubleArrayCell));
+    }
+
+    /* 5. All guards passed! Allocate 112B local stack frame, save d8..d15 + state, load scalars */
+    e_sub64_imm(b, R_SP, R_SP, 112u);
+    e_stpd_off(b, 8, 9, R_SP, 0);
+    e_stpd_off(b, 10, 11, R_SP, 16);
+    e_stpd_off(b, 12, 13, R_SP, 32);
+    e_stpd_off(b, 14, 15, R_SP, 48);
+    e_str64(b, 2, R_SP, 64u);  /* row */
+    e_str64(b, 3, R_SP, 72u);  /* rows */
+    e_str64(b, 4, R_SP, 80u);  /* width */
+    e_str64(b, 5, R_SP, 88u);  /* pitch */
+    e_str64(b, 7, R_SP, 96u);  /* baseX */
+    if (S->hasInArr) e_str64(b, 12, R_SP, 104u); /* baseX0 */
+
+    static const uint8_t kScalarD[4] = { 15u, 24u, 25u, 26u };
+    for (uint8_t si = 0u; si < S->numScalars; si++) {
+        e_load_reg(b, 0, S->scalarRegs[si]);
+        e_fmov_d_x(b, kScalarD[si], 0);
+    }
+
+    /* 6. Run 8-row wavefront (specialized for factor == 1.0 when applicable) then 4-row tail */
+    if (S->factorScalarIdx >= 0 && S->factorMulOpIdx >= 0) {
+        e_fmov_d_1(b, 0);
+        e_fcmp(b, kScalarD[S->factorScalarIdx], 0);
+        uint32_t brNotOne = e_bcond_raw(b, A64_NE, 0);
+        jit_stencil_emit_strip_loop(b, S, 8u, 1);
+        jit_stencil_emit_strip_loop(b, S, 4u, 1);
+        uint32_t brDoneF = e_b_raw(b, 0);
+        patch_b19_local(b, brNotOne, b->len);
+        jit_stencil_emit_strip_loop(b, S, 8u, 0);
+        jit_stencil_emit_strip_loop(b, S, 4u, 0);
+        patch_b26_local(b, brDoneF, b->len);
+    } else {
+        jit_stencil_emit_strip_loop(b, S, 8u, 0);
+        jit_stencil_emit_strip_loop(b, S, 4u, 0);
+    }
+
+    /* 7. Write back updated row, restore d8..d15, release 112B frame, jump to exitPc if rows == 0 */
+    e_ldr64(b, 0, R_SP, 64u); /* final row */
+    e_ldr64(b, 1, R_SP, 72u); /* remaining rows */
+    e_ldpd_off(b, 8, 9, R_SP, 0);
+    e_ldpd_off(b, 10, 11, R_SP, 16);
+    e_ldpd_off(b, 12, 13, R_SP, 32);
+    e_ldpd_off(b, 14, 15, R_SP, 48);
+    e_add64_imm(b, R_SP, R_SP, 112u);
+
+    e_ucvtf_d_w(b, 0, 0);
+    e_strd(b, 0, R_REGS, (uint32_t)S->rowReg * 8u);
+    uint32_t brExit = e_cbz64_raw(b, 1, 0);
+    jc_add_fixup(jc, 0, brExit, FIX_BC19, TGT_PC, S->exitPc);
+
+    uint32_t fallThrough = b->len;
+    for (uint32_t i = 0u; i < failCount; i++) {
+        patch_b19_local(b, failBr[i], fallThrough);
+    }
+}
+
+/* -------------------------------------------------------------------------
  * Dynamic GC-Safe Polymorphic 4-Entry PICs + Inline Mega-Cache Emitters
  * ------------------------------------------------------------------------- */
 
@@ -5510,89 +7791,163 @@ static void jit_emit_get_prop_pic(
         return;
     }
 
-    /* Optional cold fast path for CH_CELL_CLOSURE (0xFFFD): .prototype and CH_PIC_FN_OWN_INLINE
-     * (e.g. Vector.prototype, Strength.stronger, Strength.REQUIRED). Zero mainB bloat! */
-    uint32_t clProtoCold = 0, clOwnCold = 0;
-    uint32_t clProtoBack = 0, clOwnToUnpack = 0;
-    int hasClProto = 0, hasClOwn = 0;
-    uint32_t clOwnShape = 0, clOwnSlot = 0;
-    {
-        const ChPic4 *pic = &fm->ics[icIdx];
-        if (pic->entries[0].shapeId != CH_PIC_MEGA_SENTINEL) {
-            for (uint32_t k = 0; k < 4u; k++) {
-                const ChPicEntry e = pic->entries[k];
-                uint32_t ek = e.kindEpoch & 0xFFu;
-                if (ek == CH_PIC_EMPTY) break;
-                if ((e.kindEpoch >> 8) != vm->picEpoch) continue;
-                if (ek == CH_PIC_CLOSURE_PROTOTYPE && !hasClProto) {
-                    hasClProto = 1;
-                } else if (ek == CH_PIC_FN_OWN_INLINE && e.shapeId != 0u && e.slot < 256u && !hasClOwn) {
-                    hasClOwn = 1; clOwnShape = e.shapeId; clOwnSlot = e.slot;
-                }
-            }
-        }
-    }
-    if (hasClProto || hasClOwn) {
+    /* Dynamic cold fast paths for non-object receivers (0xFFFD closure, 0xFFFC string).
+     * Skip emitting on already-warmed plain-object OWN_INLINE sites to avoid dead coldB bloat! */
+    const uint32_t e0kPre = fm->ics[icIdx].entries[0].kindEpoch & 0xFFu;
+    const uint32_t e0shPre = fm->ics[icIdx].entries[0].shapeId;
+    int emitNonObjCold = (e0shPre == 0u || e0shPre == CH_PIC_MEGA_SENTINEL ||
+                          (e0kPre != CH_PIC_OWN_INLINE && e0kPre != CH_PIC_OWN_OVERFLOW &&
+                           e0kPre != CH_PIC_PROTO_INLINE && e0kPre != CH_PIC_PROTO_DEEP_INLINE &&
+                           e0kPre != CH_PIC_PROTO_OVERFLOW && e0kPre != CH_PIC_PROTO_ABSENT)) ? 1 : 0;
+    uint32_t clRecvCold = coldIdx, clProtoBack = 0, clOwnToUnpack = 0, strOwnToUnpack = 0;
+    int hasClCold = 0, hasStrCold = 0;
+    if (emitNonObjCold) {
         JitBuf *cb = &jc->coldB;
-        uint32_t clEntry = cb->len;
-        if (jc->hasBbObjCache && populateBbObj) e_mov64(cb, 21, R_ZR);
-        e_cmp32_val(cb, 9, 0xFFFDu, 10);
+        /* String receiver (0xFFFC): CH_PIC_STRING_PROTO_INLINE (e.g. s.charCodeAt before CALL_THIS) */
+        uint32_t strRecvCold = cb->len;
+        hasStrCold = 1;
+        e_cmp32_val(cb, 9, 0xFFFCu, 10);
         e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr32(cb, 12, R_VM, (uint32_t)offsetof(ChVmState, picEpoch));
+        e_imm64(cb, 14, (uint64_t)(uintptr_t)&fm->ics[icIdx]);
+        e_ldr32(cb, 13, 14, (uint32_t)offsetof(ChPicEntry, kindEpoch));
+        e_lsr32(cb, 9, 13, 8);
+        e_cmp32(cb, 9, 12);
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_and32_ff(cb, 13, 13);
+        e_cmp32_imm(cb, 13, CH_PIC_STRING_PROTO_INLINE);
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr32(cb, 9, R_VM, (uint32_t)offsetof(ChVmState, stringProto));
+        e_cbz32_raw(cb, 9, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr32(cb, 11, 14, (uint32_t)offsetof(ChPicEntry, aux));
+        e_cmp32(cb, 9, 11);
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_add64_uxtw(cb, 10, R_CAGE, 9, 0);
+        e_ldr32(cb, 11, 10, (uint32_t)offsetof(ChCellHeader, extra));
+        e_ldr32(cb, 12, 14, (uint32_t)offsetof(ChPicEntry, shapeId));
+        e_cmp32(cb, 11, 12);
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr32(cb, 15, 14, (uint32_t)offsetof(ChPicEntry, slot));
+        e_ldr16(cb, 11, 10, (uint32_t)offsetof(ChCellHeader, aux));
+        e_cmp32(cb, 15, 11);
+        uint32_t brSOvf = e_bcond_raw(cb, A64_HS, 0);
+        e_add64_imm(cb, 10, 10, (uint32_t)sizeof(ChObjectCell));
+        e_ldr32_idx(cb, 0, 10, 15);
+        uint32_t brSChk = e_b_raw(cb, 0);
+        patch_b19_local(cb, brSOvf, cb->len);
+        e_sub64_reg(cb, 15, 15, 11);
+        e_ldr32(cb, 11, 10, (uint32_t)offsetof(ChObjectCell, overflow));
+        e_cbz32_raw(cb, 11, (int32_t)coldIdx - (int32_t)cb->len);
+        e_add64_uxtw(cb, 10, R_CAGE, 11, 0);
+        e_ldr32(cb, 11, 10, (uint32_t)offsetof(ChSmallValueArrayCell, len));
+        e_cmp32(cb, 15, 11);
+        e_bcond_raw(cb, A64_HS, (int32_t)coldIdx - (int32_t)cb->len);
+        e_add64_imm(cb, 10, 10, (uint32_t)sizeof(ChSmallValueArrayCell));
+        e_ldr32_idx(cb, 0, 10, 15);
+        patch_b26_local(cb, brSChk, cb->len);
+        e_cmp32_imm(cb, 0, CH_SV_EMPTY);
+        e_bcond_raw(cb, A64_EQ, (int32_t)coldIdx - (int32_t)cb->len);
+        /* Reject accessors (CH_STAG_OBJECT == 0 with CH_CELL_ACCESSOR) */
+        e_and32_7(cb, 9, 0);
+        uint32_t brSNotObj = e_cbnz32_raw(cb, 9, 0);
+        uint32_t brSNullObj = e_cbz32_raw(cb, 0, 0);
+        e_add64_uxtw(cb, 9, R_CAGE, 0, 0);
+        e_ldr8(cb, 9, 9, (uint32_t)offsetof(ChCellHeader, kind));
+        e_cmp32_imm(cb, 9, CH_CELL_ACCESSOR);
+        e_bcond_raw(cb, A64_EQ, (int32_t)coldIdx - (int32_t)cb->len);
+        patch_b19_local(cb, brSNotObj, cb->len);
+        patch_b19_local(cb, brSNullObj, cb->len);
+        strOwnToUnpack = e_b_raw(cb, 0);
+
+        clRecvCold = cb->len;
+        hasClCold = 1;
+        if (jc->hasBbObjCache && populateBbObj && !jc->thisOnlyCache) e_mov64(cb, 21, R_ZR);
+        e_cmp32_val(cb, 9, 0xFFFDu, 10);
+        e_bcond_raw(cb, A64_NE, (int32_t)strRecvCold - (int32_t)cb->len);
         e_mov32(cb, 9, 0);
         e_cbz32_raw(cb, 9, (int32_t)coldIdx - (int32_t)cb->len);
         e_add64_uxtw(cb, 10, R_CAGE, 9, 0); /* x10 = ChClosureCell* */
-        if (hasClProto) {
-            clProtoCold = clEntry;
-            e_ldr8(cb, 9, 10, (uint32_t)offsetof(ChCellHeader, flags));
-            e_tst32_0x80(cb, 9); /* CH_FLAG_NON_CTOR */
-            e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
-            e_ldr32(cb, 9, 10, (uint32_t)offsetof(ChClosureCell, env));
-            e_cbz32_raw(cb, 9, (int32_t)coldIdx - (int32_t)cb->len);
-            e_add64_uxtw(cb, 11, R_CAGE, 9, 0);
-            e_ldr8(cb, 11, 11, (uint32_t)offsetof(ChCellHeader, kind));
-            e_cmp32_imm(cb, 11, CH_CELL_CLOSURE);
-            e_bcond_raw(cb, A64_EQ, (int32_t)coldIdx - (int32_t)cb->len);
-            e_mov32(cb, 0, 9);
-            e_movk64(cb, 0, 0xFFFEu, 3);
-            e_store_reg(cb, 0, dst);
-            clProtoBack = e_b_raw(cb, 0);
-        } else {
-            clOwnCold = clEntry;
-            e_ldr32(cb, 9, 10, (uint32_t)offsetof(ChClosureCell, pad));
-            e_cbz32_raw(cb, 9, (int32_t)coldIdx - (int32_t)cb->len);
-            e_add64_uxtw(cb, 10, R_CAGE, 9, 0); /* x10 = ownProps ChObjectCell* */
-            e_ldr8(cb, 9, 10, (uint32_t)offsetof(ChCellHeader, kind));
-            e_cmp32_imm(cb, 9, CH_CELL_OBJECT);
-            e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
-            e_ldr32(cb, 11, 10, (uint32_t)offsetof(ChCellHeader, extra));
-            e_cmp32_val(cb, 11, clOwnShape, 9);
-            e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
-            /* CH_PIC_FN_OWN_INLINE slot can be inline (< header.aux) or in overflow (slot - header.aux)! */
-            e_ldr16(cb, 11, 10, (uint32_t)offsetof(ChCellHeader, aux));
-            e_imm32(cb, 9, clOwnSlot);
-            e_cmp32(cb, 9, 11);
-            uint32_t brOvf = e_bcond_raw(cb, A64_HS, 0);
-            e_ldr32(cb, 0, 10, (uint32_t)sizeof(ChObjectCell) + clOwnSlot * 4u);
-            uint32_t brCheckEmpty = e_b_raw(cb, 0);
-            patch_b19_local(cb, brOvf, cb->len);
-            e_sub64_reg(cb, 9, 9, 11); /* w9 = oi = slot - aux */
-            e_ldr32(cb, 11, 10, (uint32_t)offsetof(ChObjectCell, overflow));
-            e_cbz32_raw(cb, 11, (int32_t)coldIdx - (int32_t)cb->len);
-            e_add64_uxtw(cb, 10, R_CAGE, 11, 0);
-            e_ldr32(cb, 11, 10, (uint32_t)offsetof(ChSmallValueArrayCell, len));
-            e_cmp32(cb, 9, 11);
-            e_bcond_raw(cb, A64_HS, (int32_t)coldIdx - (int32_t)cb->len);
-            e_add64_imm(cb, 10, 10, (uint32_t)sizeof(ChSmallValueArrayCell));
-            e_ldr32_idx(cb, 0, 10, 9);
-            patch_b26_local(cb, brCheckEmpty, cb->len);
-            e_cmp32_imm(cb, 0, CH_SV_EMPTY);
-            e_bcond_raw(cb, A64_EQ, (int32_t)coldIdx - (int32_t)cb->len);
-            clOwnToUnpack = e_b_raw(cb, 0);
-        }
+        e_ldr32(cb, 12, R_VM, (uint32_t)offsetof(ChVmState, picEpoch));
+        e_imm64(cb, 14, (uint64_t)(uintptr_t)&fm->ics[icIdx]);
+        e_add64_imm(cb, 17, 14, 64);
+        /* Pre-load cl.pad ownProps shape into w11 (0 if no ownProps) */
+        e_movz32(cb, 11, 0, 0);
+        e_ldr32(cb, 15, 10, (uint32_t)offsetof(ChClosureCell, pad));
+        uint32_t brNoPadPre = e_cbz32_raw(cb, 15, 0);
+        e_add64_uxtw(cb, 15, R_CAGE, 15, 0);
+        e_ldr8(cb, 9, 15, (uint32_t)offsetof(ChCellHeader, kind));
+        e_cmp32_imm(cb, 9, CH_CELL_OBJECT);
+        uint32_t brPadNotObj = e_bcond_raw(cb, A64_NE, 0);
+        e_ldr32(cb, 11, 15, (uint32_t)offsetof(ChCellHeader, extra));
+        patch_b19_local(cb, brNoPadPre, cb->len);
+        patch_b19_local(cb, brPadNotObj, cb->len);
+
+        uint32_t clScan = cb->len;
+        e_ldr32(cb, 13, 14, (uint32_t)offsetof(ChPicEntry, kindEpoch));
+        e_and32_ff(cb, 9, 13);
+        e_cbz32_raw(cb, 9, (int32_t)coldIdx - (int32_t)cb->len);
+        e_lsr32(cb, 16, 13, 8);
+        e_cmp32(cb, 16, 12);
+        uint32_t brClNext1 = e_bcond_raw(cb, A64_NE, 0);
+        e_cmp32_imm(cb, 9, CH_PIC_CLOSURE_PROTOTYPE);
+        uint32_t brClNotProto = e_bcond_raw(cb, A64_NE, 0);
+        e_ldr8(cb, 9, 10, (uint32_t)offsetof(ChCellHeader, flags));
+        e_tst32_0x80(cb, 9); /* CH_FLAG_NON_CTOR */
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr32(cb, 9, 10, (uint32_t)offsetof(ChClosureCell, env));
+        e_cbz32_raw(cb, 9, (int32_t)coldIdx - (int32_t)cb->len);
+        e_add64_uxtw(cb, 16, R_CAGE, 9, 0);
+        e_ldr8(cb, 16, 16, (uint32_t)offsetof(ChCellHeader, kind));
+        e_cmp32_imm(cb, 16, CH_CELL_CLOSURE);
+        e_bcond_raw(cb, A64_EQ, (int32_t)coldIdx - (int32_t)cb->len);
+        e_mov32(cb, 0, 9);
+        e_movk64(cb, 0, 0xFFFEu, 3);
+        e_store_reg(cb, 0, dst);
+        clProtoBack = e_b_raw(cb, 0);
+
+        patch_b19_local(cb, brClNotProto, cb->len);
+        e_cmp32_imm(cb, 9, CH_PIC_FN_OWN_INLINE);
+        uint32_t brClNext2 = e_bcond_raw(cb, A64_NE, 0);
+        uint32_t brClNext3 = e_cbz32_raw(cb, 11, 0);
+        e_ldr32(cb, 9, 14, (uint32_t)offsetof(ChPicEntry, shapeId));
+        e_cmp32(cb, 9, 11);
+        uint32_t brClNext4 = e_bcond_raw(cb, A64_NE, 0);
+        /* Hit CH_PIC_FN_OWN_INLINE: x15 = ownProps ChObjectCell* */
+        e_ldr32(cb, 9, 14, (uint32_t)offsetof(ChPicEntry, slot));
+        e_ldr16(cb, 11, 15, (uint32_t)offsetof(ChCellHeader, aux));
+        e_cmp32(cb, 9, 11);
+        uint32_t brClOvf = e_bcond_raw(cb, A64_HS, 0);
+        e_add64_imm(cb, 15, 15, (uint32_t)sizeof(ChObjectCell));
+        e_ldr32_idx(cb, 0, 15, 9);
+        uint32_t brClCheckEmpty = e_b_raw(cb, 0);
+        patch_b19_local(cb, brClOvf, cb->len);
+        e_sub64_reg(cb, 9, 9, 11);
+        e_ldr32(cb, 11, 15, (uint32_t)offsetof(ChObjectCell, overflow));
+        e_cbz32_raw(cb, 11, (int32_t)coldIdx - (int32_t)cb->len);
+        e_add64_uxtw(cb, 15, R_CAGE, 11, 0);
+        e_ldr32(cb, 11, 15, (uint32_t)offsetof(ChSmallValueArrayCell, len));
+        e_cmp32(cb, 9, 11);
+        e_bcond_raw(cb, A64_HS, (int32_t)coldIdx - (int32_t)cb->len);
+        e_add64_imm(cb, 15, 15, (uint32_t)sizeof(ChSmallValueArrayCell));
+        e_ldr32_idx(cb, 0, 15, 9);
+        patch_b26_local(cb, brClCheckEmpty, cb->len);
+        e_cmp32_imm(cb, 0, CH_SV_EMPTY);
+        e_bcond_raw(cb, A64_EQ, (int32_t)coldIdx - (int32_t)cb->len);
+        clOwnToUnpack = e_b_raw(cb, 0);
+
+        uint32_t clAdvance = cb->len;
+        patch_b19_local(cb, brClNext1, clAdvance);
+        patch_b19_local(cb, brClNext2, clAdvance);
+        patch_b19_local(cb, brClNext3, clAdvance);
+        patch_b19_local(cb, brClNext4, clAdvance);
+        e_add64_imm(cb, 14, 14, 16);
+        e_cmp64(cb, 14, 17);
+        e_bcond_raw(cb, A64_LO, (int32_t)clScan - (int32_t)cb->len);
+        e_b_raw(cb, (int32_t)coldIdx - (int32_t)cb->len);
     }
 
     /* Guard obj is non-null CH_CELL_OBJECT (or reuse intra-BB cached x21/w24 in 3 insns!) */
-    uint32_t notObjTarget = hasClProto ? clProtoCold : (hasClOwn ? clOwnCold : coldIdx);
+    uint32_t notObjTarget = clRecvCold;
     if (useBbObj) {
         JitBuf *cb = &jc->coldB;
         uint32_t bbReloadCold = cb->len;
@@ -5658,7 +8013,7 @@ static void jit_emit_get_prop_pic(
         }
     }
 
-    int splitDyn = (bakedCnt > 0u) ? 1 : 0;
+    int splitDyn = (bakedCnt > 0u || e0shPre == 0u) ? 1 : 0;
     JitBuf *db = splitDyn ? &jc->coldB : b;
     uint8_t dStr = splitDyn ? 1u : 0u;
     uint32_t dynGetCold = db->len;
@@ -5679,8 +8034,12 @@ static void jit_emit_get_prop_pic(
             patch_b19_local(b, brMiss, b->len);
         }
         jc_add_fixup(jc, 0, e_b_raw(b, 0), FIX_B26, TGT_COLD, dynGetCold);
+    } else if (splitDyn) {
+        /* Unwarmed cold GET_PROP (CH_PIC_EMPTY): branch to coldB dynamic IC so mainB stays compact! */
+        jc_add_fixup(jc, 0, e_b_raw(b, 0), FIX_B26, TGT_COLD, dynGetCold);
     }
 
+    if (splitDyn) jit_emit_cold_miss_tick(jc, db);
     e_ldr32(db, 12, R_VM, (uint32_t)offsetof(ChVmState, picEpoch)); /* w12 = picEpoch */
 
     /* Dynamic scan of fm->ics[icIdx].entries[0..3] (survives major GC & late polymorphism!) */
@@ -5977,7 +8336,8 @@ static void jit_emit_get_prop_pic(
 
     /* Unpack SV and store (hot in mainB) */
     uint32_t unpackBlk = b->len;
-    if (hasClOwn && !hasClProto) jc_add_fixup(jc, 1, clOwnToUnpack, FIX_B26, TGT_MAIN, unpackBlk);
+    if (hasClCold) jc_add_fixup(jc, 1, clOwnToUnpack, FIX_B26, TGT_MAIN, unpackBlk);
+    if (hasStrCold) jc_add_fixup(jc, 1, strOwnToUnpack, FIX_B26, TGT_MAIN, unpackBlk);
     for (uint32_t k = 0; k < bakedHitCnt; k++) patch_b26_local(b, bakedHits[k], unpackBlk);
     if (splitDyn) {
         jc_add_fixup(jc, 1, dynHitToUnpack, FIX_B26, TGT_MAIN, unpackBlk);
@@ -5999,7 +8359,7 @@ static void jit_emit_get_prop_pic(
     if (splitDyn) jc_add_fixup(jc, 1, brDoneAbs, FIX_B26, TGT_MAIN, b->len);
     else patch_b26_local(b, brDoneAbs, b->len);
     jc_add_fixup(jc, 1, brBack, FIX_B26, TGT_MAIN, b->len);
-    if (hasClProto) jc_add_fixup(jc, 1, clProtoBack, FIX_B26, TGT_MAIN, b->len);
+    if (hasClCold) jc_add_fixup(jc, 1, clProtoBack, FIX_B26, TGT_MAIN, b->len);
 }
 
 static void jit_emit_set_prop_pic(
@@ -6125,7 +8485,7 @@ static void jit_emit_set_prop_pic(
         }
     }
 
-    int splitDyn = (bakedOwnCnt > 0u || hasBakedAdd) ? 1 : 0;
+    int splitDyn = (bakedOwnCnt > 0u || hasBakedAdd || fm->ics[icIdx].entries[0].shapeId == 0u) ? 1 : 0;
     JitBuf *db = splitDyn ? &jc->coldB : b;
     uint8_t dStr = splitDyn ? 1u : 0u;
     uint32_t brToDyn[12];
@@ -6136,7 +8496,7 @@ static void jit_emit_set_prop_pic(
     uint32_t bakedAddBr = 0;
 
     if (bakedOwnCnt == 1u && !hasBakedAdd) {
-        /* Monomorphic OWN_INLINE: falls straight through to ownStoreBlk with ZERO taken branches! */
+        /* Monomorphic OWN_INLINE: falls straight through to ownStoreMainBlk with ZERO taken branches! */
         e_cmp32_val(b, 11, bakedOwnShapes[0], 9);
         brToDyn[brToDynCnt] = e_bcond_raw(b, A64_NE, 0);
         brToDynKind[brToDynCnt++] = FIX_BC19;
@@ -6153,13 +8513,15 @@ static void jit_emit_set_prop_pic(
             brToDyn[brToDynCnt] = e_b_raw(b, 0);
             brToDynKind[brToDynCnt++] = FIX_B26;
         }
+    } else if (!hasBakedAdd && splitDyn) {
+        /* Unwarmed cold SET_PROP (CH_PIC_EMPTY): branch to coldB dynamic IC so mainB stays compact! */
+        brToDyn[brToDynCnt] = e_b_raw(b, 0);
+        brToDynKind[brToDynCnt++] = FIX_B26;
     }
     if (hasBakedAdd) {
         if (bakedOwnCnt == 0u) {
             /* Monomorphic ADD_INLINE(_PROTO): falls straight through to addStoreBlk with ZERO taken branches! */
             e_cmp32_val(b, 11, bAddShape, 9);
-            brToDyn[brToDynCnt] = e_bcond_raw(b, A64_NE, 0); brToDynKind[brToDynCnt++] = FIX_BC19;
-            e_tst32_0x08(b, 12); /* CH_FLAG_OLD_GEN */
             brToDyn[brToDynCnt] = e_bcond_raw(b, A64_NE, 0); brToDynKind[brToDynCnt++] = FIX_BC19;
             e_tst32_0x10(b, 12); /* CH_FLAG_NON_EXTENSIBLE */
             brToDyn[brToDynCnt] = e_bcond_raw(b, A64_NE, 0); brToDynKind[brToDynCnt++] = FIX_BC19;
@@ -6178,8 +8540,6 @@ static void jit_emit_set_prop_pic(
         } else {
             uint32_t mBrs[8]; uint32_t mCnt = 0;
             e_cmp32_val(b, 11, bAddShape, 9);
-            mBrs[mCnt++] = e_bcond_raw(b, A64_NE, 0);
-            e_tst32_0x08(b, 12);
             mBrs[mCnt++] = e_bcond_raw(b, A64_NE, 0);
             e_tst32_0x10(b, 12);
             mBrs[mCnt++] = e_bcond_raw(b, A64_NE, 0);
@@ -6205,29 +8565,138 @@ static void jit_emit_set_prop_pic(
     /* Emit hot store blocks directly in mainB when warmed! */
     uint32_t ownStoreMainBlk = 0, addStoreMainBlk = 0;
     uint32_t brDoneInPlaceM = 0, brDoneOwnM = 0;
+    uint32_t brColdBoxStoreM = 0, brColdTagStoreM = 0;
     if (bakedOwnCnt > 0u) {
+        /* Fast-track SMI and null BEFORE old-slot BOXED_DOUBLE load AND BEFORE write barrier!
+         * Non-SMI doubles (in-place CH_FLAG_BOXED_OWNED update or nursery box) and rare tags
+         * live entirely in coldB so mainB stays ~26 words instead of ~95! */
+        JitBuf *cb = &jc->coldB;
+        uint32_t nonSmiOwnCold = cb->len;
+        e_add64_imm(cb, 9, 10, (uint32_t)sizeof(ChObjectCell));
+        e_ldr32_idx(cb, 9, 9, 15);
+        e_and32_7(cb, 11, 9);
+        e_cmp32_imm(cb, 11, CH_STAG_BOXED_DOUBLE);
+        uint32_t brCNotOldBox = e_bcond_raw(cb, A64_NE, 0);
+        e_and32_not7(cb, 9, 9);
+        e_add64_uxtw(cb, 9, R_CAGE, 9, 0);
+        e_ldr8(cb, 11, 9, (uint32_t)offsetof(ChCellHeader, flags));
+        e_tst32_0x40(cb, 11);
+        uint32_t brCNotOwned = e_bcond_raw(cb, A64_EQ, 0);
+        e_str64(cb, 1, 9, (uint32_t)offsetof(ChBoxedDoubleCell, value));
+        brDoneInPlaceM = e_b_raw(cb, 0);
+        uint32_t cBoxNew = cb->len;
+        patch_b19_local(cb, brCNotOldBox, cBoxNew);
+        patch_b19_local(cb, brCNotOwned, cBoxNew);
+        e_tst32_0x08(cb, 12);
+        uint32_t brCNurs = e_bcond_raw(cb, A64_EQ, 0);
+        e_tst32_0x04(cb, 12);
+        uint32_t brCRem = e_bcond_raw(cb, A64_NE, 0);
+        e_ldr32(cb, 9, R_VM, (uint32_t)offsetof(ChVmState, remCount));
+        e_ldr32(cb, 11, R_VM, (uint32_t)offsetof(ChVmState, remCap));
+        e_cmp32(cb, 9, 11);
+        e_bcond_raw(cb, A64_HS, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr64(cb, 11, R_VM, (uint32_t)offsetof(ChVmState, remBuf));
+        e_cbz64_raw(cb, 11, (int32_t)coldIdx - (int32_t)cb->len);
+        patch_b19_local(cb, brCNurs, cb->len);
+        patch_b19_local(cb, brCRem, cb->len);
+        e_ldr32(cb, 9, R_VM, (uint32_t)offsetof(ChVmState, gcStress));
+        e_cbnz32_raw(cb, 9, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr32(cb, 2, R_VM, (uint32_t)offsetof(ChVmState, nurseryPtr));
+        e_add32_imm(cb, 9, 2, (uint32_t)sizeof(ChBoxedDoubleCell));
+        e_ldr32(cb, 11, R_VM, (uint32_t)offsetof(ChVmState, nurseryEnd));
+        e_cmp32(cb, 9, 11);
+        e_bcond_raw(cb, A64_HI, (int32_t)coldIdx - (int32_t)cb->len);
+        e_str32(cb, 9, R_VM, (uint32_t)offsetof(ChVmState, nurseryPtr));
+        e_add64_uxtw(cb, 9, R_CAGE, 2, 0);
+        e_imm64(cb, 11, (uint64_t)CH_CELL_BOXED_DOUBLE | ((uint64_t)CH_FLAG_BOXED_OWNED << 8));
+        e_str64(cb, 11, 9, 0);
+        e_ldr8(cb, 11, R_VM, (uint32_t)offsetof(ChVmState, allocFlags));
+        e_imm32(cb, 2, (uint32_t)CH_FLAG_BOXED_OWNED);
+        e_orr32_reg(cb, 11, 11, 2);
+        e_sub64_reg(cb, 2, 9, R_CAGE);
+        e_str8(cb, 11, 9, 1);
+        e_str64(cb, 1, 9, (uint32_t)offsetof(ChBoxedDoubleCell, value));
+        e_orr32_2(cb, 2, 2);
+        e_emit_wb_guard(jc, cb, 10, 12, coldIdx);
+        brColdBoxStoreM = e_b_raw(cb, 0);
+
+        /* Cold tag pack + WB in coldB for STRING / CLOSURE / CELL / UNDEF / FALSE / TRUE */
+        uint32_t coldTagOwn = cb->len;
+        e_cmp32_val(cb, 9, 0xFFFCu, 11);
+        uint32_t brTNotStr = e_bcond_raw(cb, A64_NE, 0);
+        e_orr32_1(cb, 2, 1);
+        uint32_t brTPtr = e_b_raw(cb, 0);
+        patch_b19_local(cb, brTNotStr, cb->len);
+        e_cmp32_val(cb, 9, 0xFFFDu, 11);
+        uint32_t brTNotCl = e_bcond_raw(cb, A64_NE, 0);
+        e_orr32_4(cb, 2, 1);
+        uint32_t brTPtr2 = e_b_raw(cb, 0);
+        patch_b19_local(cb, brTNotCl, cb->len);
+        e_cmp32_val(cb, 9, 0xFFFFu, 11);
+        uint32_t brTNotCell = e_bcond_raw(cb, A64_NE, 0);
+        e_add32_imm(cb, 2, 1, CH_STAG_CELL);
+        uint32_t brTPtr3 = e_b_raw(cb, 0);
+        patch_b19_local(cb, brTNotCell, cb->len);
+        e_cmp64(cb, 1, R_UNDEF);
+        uint32_t brTNotUnd = e_bcond_raw(cb, A64_NE, 0);
+        e_movz32(cb, 2, CH_SV_UNDEFINED, 0);
+        uint32_t brTImm1 = e_b_raw(cb, 0);
+        patch_b19_local(cb, brTNotUnd, cb->len);
+        e_imm64(cb, 11, CH_ETAG_FALSE);
+        e_cmp64(cb, 1, 11);
+        uint32_t brTNotF = e_bcond_raw(cb, A64_NE, 0);
+        e_movz32(cb, 2, CH_SV_FALSE, 0);
+        uint32_t brTImm2 = e_b_raw(cb, 0);
+        patch_b19_local(cb, brTNotF, cb->len);
+        e_imm64(cb, 11, CH_ETAG_TRUE);
+        e_cmp64(cb, 1, 11);
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_movz32(cb, 2, CH_SV_TRUE, 0);
+        uint32_t brTImm3 = e_b_raw(cb, 0);
+        uint32_t cPtrWb = cb->len;
+        patch_b26_local(cb, brTPtr, cPtrWb);
+        patch_b26_local(cb, brTPtr2, cPtrWb);
+        patch_b26_local(cb, brTPtr3, cPtrWb);
+        e_emit_wb_guard(jc, cb, 10, 12, coldIdx);
+        uint32_t cTagDone = cb->len;
+        patch_b26_local(cb, brTImm1, cTagDone);
+        patch_b26_local(cb, brTImm2, cTagDone);
+        patch_b26_local(cb, brTImm3, cTagDone);
+        brColdTagStoreM = e_b_raw(cb, 0);
+
         ownStoreMainBlk = b->len;
         for (uint32_t k = 0; k < bakedOwnBrCnt; k++) patch_b26_local(b, bakedOwnBrs[k], ownStoreMainBlk);
         e_cmp64(b, 1, R_TAGBASE);
         uint32_t brNotNumOwn = e_bcond_raw(b, A64_HS, 0);
-        e_add64_imm(b, 9, 10, (uint32_t)sizeof(ChObjectCell));
-        e_ldr32_idx(b, 9, 9, 15);
-        e_and32_7(b, 11, 9);
-        e_cmp32_imm(b, 11, CH_STAG_BOXED_DOUBLE);
-        uint32_t brNotOldBox = e_bcond_raw(b, A64_NE, 0);
-        e_and32_not7(b, 9, 9);
-        e_add64_uxtw(b, 9, R_CAGE, 9, 0);
-        e_ldr8(b, 11, 9, (uint32_t)offsetof(ChCellHeader, flags));
-        e_tst32_0x40(b, 11);
-        uint32_t brNotOwned = e_bcond_raw(b, A64_EQ, 0);
-        e_str64(b, 1, 9, (uint32_t)offsetof(ChBoxedDoubleCell, value));
-        brDoneInPlaceM = e_b_raw(b, 0);
-        uint32_t packOwnBlk = b->len;
-        patch_b19_local(b, brNotNumOwn, packOwnBlk);
-        patch_b19_local(b, brNotOldBox, packOwnBlk);
-        patch_b19_local(b, brNotOwned, packOwnBlk);
-        e_pack_sv_inline(jc, b, coldIdx, 1, (uint8_t)CH_FLAG_BOXED_OWNED, 12);
-        e_emit_wb_guard(jc, b, 10, 12, coldIdx);
+        e_fmov_d_x(b, 0, 1);
+        e_fjcvtzs(b, 9, 0);
+        jc_add_fixup(jc, 0, e_bcond_raw(b, A64_NE, 0), FIX_BC19, TGT_COLD, nonSmiOwnCold);
+        e_lsl32(b, 2, 9, 3);
+        e_asr32(b, 11, 2, 3);
+        e_cmp32(b, 9, 11);
+        jc_add_fixup(jc, 0, e_bcond_raw(b, A64_NE, 0), FIX_BC19, TGT_COLD, nonSmiOwnCold);
+        e_orr32_3(b, 2, 2);
+        uint32_t brSmiDirectStore = e_b_raw(b, 0);
+
+        patch_b19_local(b, brNotNumOwn, b->len);
+        e_lsr64(b, 9, 1, 48);
+        e_cmp32_val(b, 9, 0xFFFEu, 11);
+        uint32_t brNotObjOwn = e_bcond_raw(b, A64_NE, 0);
+        e_mov32(b, 2, 1);
+        e_emit_wb_guard_ex(jc, b, 10, 12, coldIdx, 1);
+        uint32_t brObjDirectStore = e_b_raw(b, 0);
+
+        patch_b19_local(b, brNotObjOwn, b->len);
+        e_imm64(b, 11, CH_ETAG_NULL);
+        e_cmp64(b, 1, 11);
+        jc_add_fixup(jc, 0, e_bcond_raw(b, A64_NE, 0), FIX_BC19, TGT_COLD, coldTagOwn);
+        e_movz32(b, 2, CH_SV_NULL, 0);
+
+        uint32_t ownStoreSlot = b->len;
+        patch_b26_local(b, brSmiDirectStore, ownStoreSlot);
+        patch_b26_local(b, brObjDirectStore, ownStoreSlot);
+        jc_add_fixup(jc, 1, brColdBoxStoreM, FIX_B26, TGT_MAIN, ownStoreSlot);
+        jc_add_fixup(jc, 1, brColdTagStoreM, FIX_B26, TGT_MAIN, ownStoreSlot);
         e_add64_imm(b, 10, 10, (uint32_t)sizeof(ChObjectCell));
         e_str32_idx(b, 2, 10, 15);
         if (hasBakedAdd) brDoneOwnM = e_b_raw(b, 0);
@@ -6238,11 +8707,13 @@ static void jit_emit_set_prop_pic(
         e_ldr16(b, 9, 10, (uint32_t)offsetof(ChCellHeader, aux));
         e_cmp32(b, 9, 15);
         jc_add_fixup(jc, 0, e_bcond_raw(b, A64_LS, 0), FIX_BC19, TGT_COLD, coldIdx);
-        e_pack_sv_inline(jc, b, coldIdx, 1, (uint8_t)CH_FLAG_BOXED_OWNED, 0xFFu);
+        e_pack_sv_inline(jc, b, coldIdx, 1, (uint8_t)CH_FLAG_BOXED_OWNED, 12);
+        e_emit_wb_guard(jc, b, 10, 12, coldIdx);
         e_add64_imm(b, 9, 10, (uint32_t)sizeof(ChObjectCell));
         e_str32_idx(b, 2, 9, 15);
         e_str32(b, 16, 10, (uint32_t)offsetof(ChCellHeader, extra));
-        if (populateBbObj) e_mov32(b, 24, 16);
+        if (populateBbObj || (jc->thisOnlyCache && useBbObj)) e_mov32(b, 24, 16);
+        else if (jc->thisOnlyCache) e_mov64(b, 21, R_ZR);
     }
 
     /* Patch mainB -> dynSetCold AFTER hot store blocks (which may append cold tag packing to coldB!) */
@@ -6252,6 +8723,7 @@ static void jit_emit_set_prop_pic(
     }
 
     /* Dynamic scan of entries[0..3] (in coldB when warmed, in mainB when unwarmed!) */
+    if (splitDyn) jit_emit_cold_miss_tick(jc, db);
     e_ldr32(db, 15, R_VM, (uint32_t)offsetof(ChVmState, picEpoch));
     e_imm64(db, 14, (uint64_t)(uintptr_t)&fm->ics[icIdx]);
     e_add64_imm(db, 17, 14, 64);
@@ -6336,9 +8808,6 @@ static void jit_emit_set_prop_pic(
 
     /* CH_PIC_ADD_INLINE (4) & CH_PIC_ADD_INLINE_PROTO (19) */
     patch_b19_local(db, brNotOvf, db->len);
-    e_tst32_0x08(db, 12); /* CH_FLAG_OLD_GEN */
-    uint32_t brOld = e_bcond_raw(db, A64_NE, 0);
-    jc_add_fixup(jc, dStr, brOld, FIX_BC19, TGT_COLD, coldIdx);
     e_tst32_0x10(db, 12); /* CH_FLAG_NON_EXTENSIBLE */
     uint32_t brNonExt = e_bcond_raw(db, A64_NE, 0);
     jc_add_fixup(jc, dStr, brNonExt, FIX_BC19, TGT_COLD, coldIdx);
@@ -6373,17 +8842,19 @@ static void jit_emit_set_prop_pic(
         e_cmp32(db, 9, 15);
         uint32_t brCap = e_bcond_raw(db, A64_LS, 0);
         jc_add_fixup(jc, dStr, brCap, FIX_BC19, TGT_COLD, coldIdx);
-        e_pack_sv_inline(jc, db, coldIdx, 1, (uint8_t)CH_FLAG_BOXED_OWNED, 0xFFu);
+        e_pack_sv_inline(jc, db, coldIdx, 1, (uint8_t)CH_FLAG_BOXED_OWNED, 12);
+        e_emit_wb_guard(jc, db, 10, 12, coldIdx);
         e_add64_imm(db, 9, 10, (uint32_t)sizeof(ChObjectCell));
         e_str32_idx(db, 2, 9, 15);
         e_str32(db, 16, 10, (uint32_t)offsetof(ChCellHeader, extra));
-        if (populateBbObj) e_mov32(db, 24, 16);
+        if (populateBbObj || (jc->thisOnlyCache && useBbObj)) e_mov32(db, 24, 16);
+        else if (jc->thisOnlyCache) e_mov64(db, 21, R_ZR);
         if (splitDyn) brDoneAddD = e_b_raw(db, 0);
     }
 
     uint32_t doneSp = b->len;
     if (bakedOwnCnt > 0u) {
-        patch_b26_local(b, brDoneInPlaceM, doneSp);
+        jc_add_fixup(jc, 1, brDoneInPlaceM, FIX_B26, TGT_MAIN, doneSp);
         if (hasBakedAdd) patch_b26_local(b, brDoneOwnM, doneSp);
     }
     if (splitDyn) {
@@ -6423,6 +8894,11 @@ typedef struct {
     uint16_t slotIdx;
     uint32_t protoShapes[4];
     uint32_t calleeFnId;
+    uint32_t bakedProtoOff;
+    uint32_t bakedClOff;
+    uint32_t bakedEpoch;
+    uint8_t  useEpochFastGuard;
+    uint8_t  hasNurseryBaked;
     uint8_t  isInlineLeaf;
     uint8_t  isDirectJit;
     uint8_t  isMutating;
@@ -6612,14 +9088,16 @@ typedef struct {
     uint32_t bakedEpoch;
 } JitCtorCand;
 
+#define JIT_MAX_METHOD_CANDS 6u
+
 static uint32_t jit_resolve_method_cands(
     ChVmState *vm, const ChFuncMeta *callerFm, uint32_t rootCallerFnId, uint32_t callerFnId,
     uint32_t icIdx, int32_t recvGlobalIc, int hasPeekRecv, uint32_t peekRecvSv, uint32_t argc,
-    JitMethodCand outCands[4], int allowEagerCompile, uint32_t inlDepth
+    JitMethodCand outCands[JIT_MAX_METHOD_CANDS], int allowEagerCompile, uint32_t inlDepth
 );
 
 static uint32_t jit_emit_cand_guard_and_jump(
-    JitBuf *b, const JitMethodCand *c, int checkRecvShape
+    JitBuf *b, const JitMethodCand *c, int checkRecvShape, int epochPreChecked, int protoPreLoaded
 );
 
 static int jit_resolve_ctor_cand(
@@ -7016,7 +9494,7 @@ static int jit_can_inline_leaf(
                            jit_peek_array_proto_fast(vm, cfm, ic, CH_NATIVE_FAST_ARRAY_POP, &dummySh, &dummySl)) {
                     hasExtMut = 1u;
                 } else if (inlDepth == 0u && nestedCallCount < 2u && rb + rc < JIT_INL_MAX_REGS) {
-                    JitMethodCand subC[4];
+                    JitMethodCand subC[JIT_MAX_METHOD_CANDS];
                     uint32_t subN = jit_resolve_method_cands(vm, cfm, rootCallerFnId, calleeFnId, ic,
                                                              cRegGlob[rb], cPeekValid[rb], cPeekSv[rb], rc, subC, 0, 1u);
                     if (subN == 0u || !subC[0].isInlineLeaf) return 0;
@@ -7242,23 +9720,62 @@ static int jit_resolve_ctor_cand(
     return 0;
 }
 
-/* Resolve warmed ChPic4 entries for a CALL_METHOD site into immutable shape+proto+fnId candidates. */
+/* Resolve warmed ChPic4 (or megamorphic megaGetCache) entries for a CALL_METHOD site
+ * into immutable shape+proto+fnId candidates. */
 static uint32_t jit_resolve_method_cands(
     ChVmState *vm, const ChFuncMeta *callerFm, uint32_t rootCallerFnId, uint32_t callerFnId,
     uint32_t icIdx, int32_t recvGlobalIc, int hasPeekRecv, uint32_t peekRecvSv, uint32_t argc,
-    JitMethodCand outCands[4], int allowEagerCompile, uint32_t inlDepth
+    JitMethodCand outCands[JIT_MAX_METHOD_CANDS], int allowEagerCompile, uint32_t inlDepth
 ) {
     if (!vm || !vm->cageBase || !callerFm || !callerFm->ics || icIdx >= callerFm->numIcs) return 0u;
     const ChPic4 *pic = &callerFm->ics[icIdx];
-    if (pic->entries[0].shapeId == 0u || pic->entries[0].shapeId == CH_PIC_MEGA_SENTINEL) return 0u;
+    if (pic->entries[0].shapeId == 0u) return 0u;
 
     const uint8_t *cage = vm->cageBase;
     ChJitState *jst = (ChJitState *)vm->jitState;
     uint32_t cCanonTmp[JIT_INL_MAX_WORDS];
     uint32_t cnt = 0;
 
-    for (uint32_t k = 0; k < 4u; k++) {
-        const ChPicEntry e = pic->entries[k];
+    ChPicEntry rawEntries[JIT_MAX_METHOD_CANDS];
+    uint32_t rawHolderShapes[JIT_MAX_METHOD_CANDS];
+    uint32_t rawCount = 0;
+    int isMegaSite = 0;
+    if (pic->entries[0].shapeId == CH_PIC_MEGA_SENTINEL) {
+        if (inlDepth != 0u || vm->megaGetCache == NULL ||
+            (pic->entries[0].kindEpoch >> 8) != vm->picEpoch) return 0u;
+        const uint32_t gAtom = pic->entries[0].slot;
+        isMegaSite = 1;
+        for (uint32_t mi = 0; mi < CH_MEGA_GET_SIZE && rawCount < JIT_MAX_METHOD_CANDS; mi++) {
+            const ChMegaGetEntry *me = &vm->megaGetCache[mi];
+            if (me->atomId != gAtom || (me->kindEpoch >> 8) != vm->picEpoch) continue;
+            if (me->shapeId == 0u || me->shapeId >= 0xFFFF0000u || CH_SHAPE_IS_DICT(me->shapeId)) continue;
+            uint32_t mek = me->kindEpoch & 0xFFu;
+            if (mek != CH_PIC_PROTO_INLINE && mek != CH_PIC_PROTO_DEEP_INLINE && mek != CH_PIC_PROTO_OVERFLOW) continue;
+            if (me->aux == 0u || (me->aux & 7u) != 0u || me->holderShape == 0u) continue;
+            int dup = 0;
+            for (uint32_t di = 0; di < rawCount; di++) {
+                if (rawEntries[di].shapeId == me->shapeId && rawEntries[di].aux == me->aux) { dup = 1; break; }
+            }
+            if (dup) continue;
+            rawEntries[rawCount].shapeId = me->shapeId;
+            rawEntries[rawCount].kindEpoch = me->kindEpoch;
+            rawEntries[rawCount].slot = me->slot;
+            rawEntries[rawCount].aux = me->aux;
+            rawHolderShapes[rawCount] = me->holderShape;
+            rawCount++;
+        }
+    } else {
+        for (uint32_t k = 0; k < 4u; k++) {
+            const ChPicEntry e = pic->entries[k];
+            if (e.shapeId == 0u || e.shapeId == CH_PIC_MEGA_SENTINEL) break;
+            rawEntries[rawCount] = e;
+            rawHolderShapes[rawCount] = 0u;
+            rawCount++;
+        }
+    }
+
+    for (uint32_t k = 0; k < rawCount; k++) {
+        const ChPicEntry e = rawEntries[k];
         if (e.shapeId == 0u || e.shapeId == CH_PIC_MEGA_SENTINEL) break;
         if ((e.kindEpoch >> 8) != vm->picEpoch) continue;
         uint32_t ek = e.kindEpoch & 0xFFu;
@@ -7269,6 +9786,9 @@ static uint32_t jit_resolve_method_cands(
         cand.picKind = (uint8_t)ek;
 
         uint32_t slotSv = 0;
+        uint32_t bakedP = 0;
+        int allProtoHolder = 0;
+        int anyNursery = 0;
         if (ek == CH_PIC_PROTO_INLINE || ek == CH_PIC_PROTO_DEEP_INLINE || ek == CH_PIC_PROTO_OVERFLOW) {
             uint32_t pOff = e.aux;
             if (pOff == 0u || (pOff & 7u) != 0u) continue;
@@ -7277,6 +9797,8 @@ static uint32_t jit_resolve_method_cands(
             if (extraHops > 2u || sIdx >= 256u) continue;
             cand.hops = (uint8_t)(1u + extraHops);
             cand.slotIdx = (uint16_t)sIdx;
+            bakedP = pOff;
+            allProtoHolder = 1;
             int chainOk = 1;
             uint32_t curOff = pOff;
             for (uint32_t h = 0; h < cand.hops; h++) {
@@ -7284,10 +9806,13 @@ static uint32_t jit_resolve_method_cands(
                 ChObjectCell po;
                 memcpy(&po, cage + curOff, sizeof(po));
                 if (po.header.kind != CH_CELL_OBJECT || po.header.extra == 0u || CH_SHAPE_IS_DICT(po.header.extra)) { chainOk = 0; break; }
+                if ((po.header.flags & CH_FLAG_PROTO_HOLDER) == 0u) allProtoHolder = 0;
+                if ((po.header.flags & CH_FLAG_OLD_GEN) == 0u) anyNursery = 1;
                 cand.protoShapes[h] = po.header.extra;
                 if (h + 1u < cand.hops) {
                     curOff = po.proto;
                 } else {
+                    if (isMegaSite && po.header.extra != rawHolderShapes[k]) { chainOk = 0; break; }
                     if (ek == CH_PIC_PROTO_OVERFLOW) {
                         if (po.overflow == 0u || (po.overflow & 7u) != 0u) { chainOk = 0; break; }
                         ChSmallValueArrayCell ovf;
@@ -7359,6 +9884,21 @@ static uint32_t jit_resolve_method_cands(
         uint32_t calleeFnId = cl.header.extra;
         if (calleeFnId >= vm->numFuncs) continue;
         cand.calleeFnId = calleeFnId;
+        /* Epoch-guarded CH_PIC_PROTO_METHOD-style fast guard (LLP 0003): every prototype on the
+         * chain carries CH_FLAG_PROTO_HOLDER (so any mutation or GC bumps picEpoch), letting the
+         * call site check picEpoch + recvShape + obj->proto with zero proto/closure pointer chasing.
+         * Restricted to direct 1-hop prototypes (hops == 1) so deep subclass hierarchies sharing
+         * inherited methods (hops >= 2) keep prototype-shape matching across sibling subclasses.
+         * Disabled on the 4th epoch refresh so proto-mutating loops stay on immutable shape guards. */
+        int allowEpochGuard = (jst == NULL || rootCallerFnId >= jst->hotnessCap || (jst->recompiled[rootCallerFnId] >> 4) < 4u) ? 1 : 0;
+        if (allowEpochGuard && cand.hops == 1u && allProtoHolder && (cl.header.flags & CH_FLAG_CLASS_CTOR) == 0u) {
+            if ((cl.header.flags & CH_FLAG_OLD_GEN) == 0u) anyNursery = 1;
+            cand.bakedProtoOff = bakedP;
+            cand.bakedClOff = clOff;
+            cand.bakedEpoch = vm->picEpoch;
+            cand.useEpochFastGuard = 1u;
+            cand.hasNurseryBaked = (uint8_t)anyNursery;
+        }
 
         uint8_t cMut = 0, cNest = 0;
         /* L1i inlining budget: keep nested-allocating leaves compact (<= 20 bytecode words, e.g. sc_cons)
@@ -7411,72 +9951,36 @@ static void jit_inl_unpack_sv(JitCtx *jc, JitBuf *b, uint32_t bailColdIdx) {
     uint32_t brDoneSmi = e_b_raw(b, 0);
 
     patch_b19_local(b, brNotSmi, b->len);
+    e_cmp32_imm(b, 9, CH_STAG_IMMEDIATE);
+    uint32_t brNotImm = e_bcond_raw(b, A64_NE, 0);
+    e_lsr32(b, 9, 0, 3);
+    e_sub32_imm(b, 9, 9, 1);
+    e_cmp32_imm(b, 9, 4);
+    jc_add_fixup(jc, 0, e_bcond_raw(b, A64_HS, 0), FIX_BC19, TGT_COLD, bailColdIdx);
+    e_add32_imm(b, 9, 9, 8);
+    e_ldr64_idx(b, 0, R_HELPERS, 9);
+    uint32_t brDoneImm = e_b_raw(b, 0);
+
+    patch_b19_local(b, brNotImm, b->len);
+    e_tst32_0x02(b, 9);
+    uint32_t brNotPtr = e_bcond_raw(b, A64_NE, 0);
+    e_and32_not7(b, 0, 0);
+    e_ldr64_idx(b, 9, R_HELPERS, 9);
+    e_orr64_reg(b, 0, 0, 9);
+    uint32_t brDonePtr = e_b_raw(b, 0);
+
+    patch_b19_local(b, brNotPtr, b->len);
     e_cmp32_imm(b, 9, CH_STAG_BOXED_DOUBLE);
-    uint32_t coldStart = jc->coldB.len;
-    uint32_t brNotBox = e_bcond_raw(b, A64_NE, 0);
-    jc_add_fixup(jc, 0, brNotBox, FIX_BC19, TGT_COLD, coldStart);
+    jc_add_fixup(jc, 0, e_bcond_raw(b, A64_NE, 0), FIX_BC19, TGT_COLD, bailColdIdx);
     e_and32_not7(b, 9, 0);
     e_add64_uxtw(b, 9, R_CAGE, 9, 0);
     e_ldr64(b, 0, 9, (uint32_t)offsetof(ChBoxedDoubleCell, value));
 
-    JitBuf *cb = &jc->coldB;
-    e_cmp32_imm(cb, 9, CH_STAG_IMMEDIATE);
-    uint32_t brNotImm = e_bcond_raw(cb, A64_NE, 0);
-    e_cmp32_imm(cb, 0, CH_SV_NULL);
-    uint32_t brNotNull = e_bcond_raw(cb, A64_NE, 0);
-    e_imm64(cb, 0, CH_ETAG_NULL);
-    uint32_t brDoneNull = e_b_raw(cb, 0);
-    patch_b19_local(cb, brNotNull, cb->len);
-    e_cmp32_imm(cb, 0, CH_SV_UNDEFINED);
-    uint32_t brNotUnd = e_bcond_raw(cb, A64_NE, 0);
-    e_mov64(cb, 0, R_UNDEF);
-    uint32_t brDoneUnd = e_b_raw(cb, 0);
-    patch_b19_local(cb, brNotUnd, cb->len);
-    e_cmp32_imm(cb, 0, CH_SV_FALSE);
-    uint32_t brNotF = e_bcond_raw(cb, A64_NE, 0);
-    e_imm64(cb, 0, CH_ETAG_FALSE);
-    uint32_t brDoneF = e_b_raw(cb, 0);
-    patch_b19_local(cb, brNotF, cb->len);
-    e_cmp32_imm(cb, 0, CH_SV_TRUE);
-    uint32_t brNotT = e_bcond_raw(cb, A64_NE, 0);
-    jc_add_fixup(jc, 1, brNotT, FIX_BC19, TGT_COLD, bailColdIdx);
-    e_imm64(cb, 0, CH_ETAG_TRUE);
-    uint32_t brDoneT = e_b_raw(cb, 0);
-
-    patch_b19_local(cb, brNotImm, cb->len);
-    e_cmp32_imm(cb, 9, CH_STAG_STRING);
-    uint32_t brNotStr = e_bcond_raw(cb, A64_NE, 0);
-    e_and32_not7(cb, 0, 0);
-    e_movk64(cb, 0, 0xFFFCu, 3);
-    uint32_t brDoneStr = e_b_raw(cb, 0);
-
-    patch_b19_local(cb, brNotStr, cb->len);
-    e_cmp32_imm(cb, 9, CH_STAG_CLOSURE);
-    uint32_t brNotCl = e_bcond_raw(cb, A64_NE, 0);
-    e_and32_not7(cb, 0, 0);
-    e_movk64(cb, 0, 0xFFFDu, 3);
-    uint32_t brDoneCl = e_b_raw(cb, 0);
-
-    patch_b19_local(cb, brNotCl, cb->len);
-    e_cmp32_imm(cb, 9, CH_STAG_CELL);
-    uint32_t brNotCell = e_bcond_raw(cb, A64_NE, 0);
-    jc_add_fixup(jc, 1, brNotCell, FIX_BC19, TGT_COLD, bailColdIdx);
-    e_and32_not7(cb, 0, 0);
-    e_movk64(cb, 0, 0xFFFFu, 3);
-
-    uint32_t coldDone = cb->len;
-    patch_b26_local(cb, brDoneNull, coldDone);
-    patch_b26_local(cb, brDoneUnd, coldDone);
-    patch_b26_local(cb, brDoneF, coldDone);
-    patch_b26_local(cb, brDoneT, coldDone);
-    patch_b26_local(cb, brDoneStr, coldDone);
-    patch_b26_local(cb, brDoneCl, coldDone);
-    uint32_t brBack = e_b_raw(cb, 0);
-
     uint32_t doneIdx = b->len;
     patch_b26_local(b, brDoneObj, doneIdx);
     patch_b26_local(b, brDoneSmi, doneIdx);
-    jc_add_fixup(jc, 1, brBack, FIX_B26, TGT_MAIN, doneIdx);
+    patch_b26_local(b, brDoneImm, doneIdx);
+    patch_b26_local(b, brDonePtr, doneIdx);
 }
 
 /* Emit an inlined forward-DAG leaf callee directly into mainB (ZERO ChCallFrame, ZERO GC!).
@@ -8339,6 +10843,9 @@ static void jit_emit_inlined_leaf(
                 uint64_t storHdr = (uint64_t)storKind | ((uint64_t)cap << 32);
                 e_imm64(b, 11, storHdr);
                 e_str64(b, 11, 10, arrSize);
+                e_ldr8(b, 11, R_VM, (uint32_t)offsetof(ChVmState, allocFlags));
+                e_str8(b, 11, 10, 1);
+                e_str8(b, 11, 10, arrSize + 1u);
                 e_str64(b, R_ZR, 10, arrSize + 8u); /* stor.len = 0, stor.pad = 0 (expando = 0!) */
                 if (rc == CH_ELEM_PACKED_SV) {
                     uint64_t empty2 = ((uint64_t)CH_SV_EMPTY << 32) | (uint64_t)CH_SV_EMPTY;
@@ -8505,6 +11012,8 @@ static void jit_emit_inlined_leaf(
                 uint64_t objHdr = (uint64_t)CH_CELL_OBJECT | ((uint64_t)cCap << 16);
                 e_imm64(b, 9, objHdr);
                 e_str64(b, 9, 14, 0);
+                e_ldr8(b, 9, R_VM, (uint32_t)offsetof(ChVmState, allocFlags));
+                e_str8(b, 9, 14, 1);
                 e_str32(b, R_ZR, 14, (uint32_t)offsetof(ChObjectCell, overflow));
                 e_str32(b, 5, 14, (uint32_t)offsetof(ChObjectCell, proto));
                 uint64_t undef2 = ((uint64_t)CH_SV_UNDEFINED << 32) | (uint64_t)CH_SV_UNDEFINED;
@@ -8864,7 +11373,7 @@ static void jit_emit_inlined_leaf(
                     INL_KILL(a);
                 } else if (inlDepth == 0u) {
                     /* 1-level nested leaf method call (depth 0 -> depth 1 using sliceOff + 160u)! */
-                    JitMethodCand subC[4];
+                    JitMethodCand subC[JIT_MAX_METHOD_CANDS];
                     uint32_t subN = jit_resolve_method_cands(
                         vm, cfm, jc->curFnId, calleeFnId, ic,
                         (rb < JIT_INL_MAX_REGS) ? cRegGlob[rb] : -1,
@@ -8916,9 +11425,31 @@ static void jit_emit_inlined_leaf(
                         jc_add_fixup(jc, 0, e_bcond_raw(b, A64_NE, 0), FIX_BC19, TGT_COLD, bailColdIdx);
                         e_ldr32(b, 11, 10, (uint32_t)offsetof(ChCellHeader, extra));
                     }
-                    uint32_t subHits[4];
+                    int subAllFast = (subN > 0u) ? 1 : 0;
                     for (uint32_t si = 0; si < subN; si++) {
-                        subHits[si] = jit_emit_cand_guard_and_jump(b, &subC[si], 1);
+                        if (!(subC[si].useEpochFastGuard && subC[si].bakedEpoch == vm->picEpoch)) {
+                            subAllFast = 0;
+                        }
+                    }
+                    if (subAllFast) {
+                        for (uint32_t si = 0; si < subN; si++) {
+                            if (subC[si].hasNurseryBaked) vm->hasNurseryMethodInPIC = 1u;
+                        }
+                        e_ldr32(b, 9, R_VM, (uint32_t)offsetof(ChVmState, picEpoch));
+                        e_cmp32_val(b, 9, vm->picEpoch, 13);
+                        if (jc->epochRecompFlagPtr != NULL) {
+                            uint32_t subEpCold = jc->coldB.len;
+                            jc_add_fixup(jc, 1, e_bl_raw(&jc->coldB, 0), FIX_B26, TGT_EPOCH_RECOMP, 0);
+                            e_b_raw(&jc->coldB, (int32_t)bailColdIdx - (int32_t)jc->coldB.len);
+                            jc_add_fixup(jc, 0, e_bcond_raw(b, A64_NE, 0), FIX_BC19, TGT_COLD, subEpCold);
+                        } else {
+                            jc_add_fixup(jc, 0, e_bcond_raw(b, A64_NE, 0), FIX_BC19, TGT_COLD, bailColdIdx);
+                        }
+                        e_ldr32(b, 12, 10, (uint32_t)offsetof(ChObjectCell, proto));
+                    }
+                    uint32_t subHits[JIT_MAX_METHOD_CANDS];
+                    for (uint32_t si = 0; si < subN; si++) {
+                        subHits[si] = jit_emit_cand_guard_and_jump(b, &subC[si], 1, subAllFast, subAllFast);
                     }
                     uint32_t brSubMiss = e_b_raw(b, 0);
                     jc_add_fixup(jc, 0, brSubMiss, FIX_B26, TGT_COLD, bailColdIdx);
@@ -8997,17 +11528,18 @@ static void jit_emit_inlined_leaf(
 /* Super-compact baked direct JIT-to-JIT call for warmed non-leaf callees!
  * Inputs: x1 = thisVal, w15 = calleeClOff. Preserves exact ChCallFrame & fuel semantics. */
 static void jit_emit_baked_direct_call(
-    JitCtx *jc, JitBuf *b, const ChFuncMeta *cfm, uint32_t calleeFnId,
-    uint32_t dst, uint32_t argBase, uint32_t argc, uint32_t coldIdx, int isSelfRecursive
+    JitCtx *jc, JitBuf *b, const ChVmState *vm, const ChFuncMeta *cfm, uint32_t calleeFnId,
+    uint32_t dst, uint32_t argBase, uint32_t argc, uint32_t coldIdx, int isSelfRecursive, int isTailRet
 ) {
+    const ChJitState *jst = vm ? (const ChJitState *)vm->jitState : NULL;
+
     /* 1. Depth + frame + register-stack bounds */
     e_ldr32(b, 14, R_VM, (uint32_t)offsetof(ChVmState, aotDepth));
     e_cmp32_imm(b, 14, CH_AOT_MAX_DEPTH);
     uint32_t brDep = e_bcond_raw(b, A64_HS, 0);
     jc_add_fixup(jc, 0, brDep, FIX_BC19, TGT_COLD, coldIdx);
 
-    e_imm32(b, 12, (uint32_t)sizeof(ChCallFrame));
-    e_add64_reg(b, 12, R_FP, 12); /* x12 = nxt */
+    e_add64_imm(b, 12, R_FP, (uint32_t)sizeof(ChCallFrame)); /* x12 = nxt */
     e_ldr64(b, 9, R_VM, (uint32_t)offsetof(ChVmState, frameEnd));
     e_cmp64(b, 12, 9);
     uint32_t brFr = e_bcond_raw(b, A64_HS, 0);
@@ -9049,22 +11581,22 @@ static void jit_emit_baked_direct_call(
         e_bcond_raw(b, A64_LO, (int32_t)fillLoop - (int32_t)b->len);
     }
 
-    /* 3. Populate nxt frame with baked fnId + argc */
-    e_str64(b, 13, 12, (uint32_t)offsetof(ChCallFrame, regs));
-    uint32_t argByteOff = argBase * 8u;
-    if (argByteOff <= 0xFFFu) e_add64_imm(b, 9, R_REGS, argByteOff);
-    else { e_imm32(b, 9, argByteOff); e_add64_reg(b, 9, R_REGS, 9); }
-    e_str64(b, 9, 12, (uint32_t)offsetof(ChCallFrame, argPtr));
+    /* 3. Populate nxt frame with 4 paired 128-bit stp stores */
+    int calleeNoArgs = (jst != NULL && calleeFnId < jst->hotnessCap && jst->noArgs[calleeFnId] != 0u) ? 1 : 0;
+    e_stp_off(b, R_ZR, R_ZR, 12, 0);        /* savedIp = NULL, savedIcs = NULL */
+    if (calleeNoArgs) {
+        e_stp_off(b, 13, R_ZR, 12, 16);     /* regs = newRegs, argPtr = NULL (callee never uses LOAD_ARGUMENTS) */
+    } else {
+        uint32_t argByteOff = argBase * 8u;
+        if (argByteOff <= 0xFFFu) e_add64_imm(b, 9, R_REGS, argByteOff);
+        else { e_imm32(b, 9, argByteOff); e_add64_reg(b, 9, R_REGS, 9); }
+        e_stp_off(b, 13, 9, 12, 16);        /* regs = newRegs, argPtr */
+    }
     e_imm32(b, 9, calleeFnId);
-    e_str32(b, 9, 12, (uint32_t)offsetof(ChCallFrame, fnId));
-    e_str32(b, 15, 12, (uint32_t)offsetof(ChCallFrame, closure));
-    e_str64(b, 1, 12, (uint32_t)offsetof(ChCallFrame, thisVal));
-    e_str64(b, R_UNDEF, 12, (uint32_t)offsetof(ChCallFrame, newTarget));
-    e_imm32(b, 9, argc);
-    e_str16(b, 9, 12, (uint32_t)offsetof(ChCallFrame, argc));
-    e_str8(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, tryDepth));
-    e_str32(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, pad));
-    e_str64(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, savedIp)); /* no interpreter ip (JSVM.framePc) */
+    e_orr64_lsl32(b, 9, 9, 15);             /* fnId | (closure << 32) */
+    e_stp_off(b, 9, 1, 12, 32);             /* fnId/closure, thisVal */
+    e_movz64(b, 9, argc, 0);                /* argc | dstReg=0 | tryDepth=0 | pad=0 */
+    e_stp_off(b, R_UNDEF, 9, 12, 48);       /* newTarget = UNDEF, argc/flags/pad */
 
     e_str64(b, 12, R_VM, (uint32_t)offsetof(ChVmState, fp));
     e_add32_imm(b, 14, 14, 1);
@@ -9074,6 +11606,10 @@ static void jit_emit_baked_direct_call(
     e_mov64(b, 1, 13);
     if (isSelfRecursive) {
         e_bl_raw(b, (int32_t)CH_JIT_FAST_ENTRY_WORDS - (int32_t)b->len);
+    } else if (b == &jc->mainB && jc->absBlCount < 64u) {
+        uint64_t fastEntryAddr = (uint64_t)((uintptr_t)cfm->aotFn + CH_JIT_FAST_ENTRY_BYTES);
+        uint32_t blIdx = e_bl_raw(b, 0);
+        jc->absBls[jc->absBlCount++] = (JitAbsBl){ blIdx, fastEntryAddr };
     } else {
         uintptr_t fastEntryAddr = (uintptr_t)cfm->aotFn + CH_JIT_FAST_ENTRY_BYTES;
         e_imm64(b, 16, (uint64_t)fastEntryAddr);
@@ -9085,16 +11621,44 @@ static void jit_emit_baked_direct_call(
     e_str32(b, 14, R_VM, (uint32_t)offsetof(ChVmState, aotDepth));
     e_str64(b, R_FP, R_VM, (uint32_t)offsetof(ChVmState, fp));
 
-    e_check_status_cold(jc, b, 0);
-    e_store_reg(b, 1, dst);
+    if (isTailRet) {
+        /* Tail return (!hasTry): both OK (w0==0, x1==ret) and non-OK return straight via TGT_RET_EPIL! */
+        uint32_t brTail = e_b_raw(b, 0);
+        jc_add_fixup(jc, 0, brTail, FIX_B26, TGT_RET_EPIL, 0);
+    } else {
+        e_check_status_cold(jc, b, 0);
+        e_store_reg(b, 1, dst);
+    }
 }
 
-/* Helper to emit proto-chain shape verification + closure fnId guard for one JitMethodCand.
- * On entry: x10 = receiver ChObjectCell* (or ownProps ChObjectCell* for FN_OWN_INLINE).
- * On match: sets w15 = calleeClOff and branches (B26) to *outHitBr; on mismatch falls through to next! */
+/* Helper to emit proto-chain verification + closure fnId guard for one JitMethodCand.
+ * When `c->useEpochFastGuard && epochPreChecked`, uses the hoisted picEpoch guard and checks
+ * only recvShapeId + obj->proto == bakedProtoOff, loading w15 = bakedClOff with zero pointer chasing!
+ * On entry: x10 = receiver ChObjectCell* (or ownProps ChObjectCell* for FN_OWN_INLINE), w11 = shapeId,
+ * and if `protoPreLoaded` is 1, w12 = receiver obj->proto.
+ * On match: sets w15 = calleeClOff and returns B26 branch to hit; on mismatch falls through to next! */
 static uint32_t jit_emit_cand_guard_and_jump(
-    JitBuf *b, const JitMethodCand *c, int checkRecvShape
+    JitBuf *b, const JitMethodCand *c, int checkRecvShape, int epochPreChecked, int protoPreLoaded
 ) {
+    if (c->useEpochFastGuard && epochPreChecked) {
+        uint32_t failBrs[4];
+        uint32_t failCnt = 0;
+        if (checkRecvShape) {
+            e_cmp32_val(b, 11, c->recvShapeId, 9);
+            failBrs[failCnt++] = e_bcond_raw(b, A64_NE, 0);
+        }
+        if (protoPreLoaded) {
+            e_cmp32_val(b, 12, c->bakedProtoOff, 13);
+        } else {
+            e_ldr32(b, 9, 10, (uint32_t)offsetof(ChObjectCell, proto));
+            e_cmp32_val(b, 9, c->bakedProtoOff, 13);
+        }
+        failBrs[failCnt++] = e_bcond_raw(b, A64_NE, 0);
+        e_imm32(b, 15, c->bakedClOff);
+        uint32_t brHit = e_b_raw(b, 0);
+        for (uint32_t f = 0; f < failCnt; f++) patch_b19_local(b, failBrs[f], b->len);
+        return brHit;
+    }
     uint32_t failBrs[24];
     uint32_t failCnt = 0;
     if (checkRecvShape) {
@@ -9176,7 +11740,7 @@ static uint32_t jit_emit_cand_guard_and_jump(
 static void jit_emit_call_method_pic(
     JitCtx *jc, JitBuf *b, uint32_t dst, uint32_t recvReg, uint32_t argc,
     uint32_t atomId, uint32_t icIdx, int32_t recvGlobalIc,
-    int hasPeekRecv, uint32_t peekRecvSv, int useBbObj, int dstIsDead,
+    int hasPeekRecv, uint32_t peekRecvSv, int useBbObj, int dstIsDead, int isTailRet,
     const ChFuncMeta *fm, ChVmState *vm
 ) {
     uint32_t coldIdx = jc->coldB.len;
@@ -9211,15 +11775,15 @@ static void jit_emit_call_method_pic(
         return;
     }
 
-    /* Resolve speculative inline-leaf & baked-direct-call candidates from live ChPic4 feedback */
-    JitMethodCand cands[4];
+    /* Resolve speculative inline-leaf & baked-direct-call candidates from live ChPic4 / megaGetCache feedback */
+    JitMethodCand cands[JIT_MAX_METHOD_CANDS];
     uint32_t candCnt = jit_resolve_method_cands(vm, fm, jc->curFnId, jc->curFnId, icIdx, recvGlobalIc, hasPeekRecv, peekRecvSv, argc, cands, 1, 0u);
 
     /* Separate closure-receiver (CH_PIC_FN_OWN_INLINE, e.g. Strength.stronger) vs object-receiver cands */
     int hasClCand = 0;
     JitMethodCand clCand;
     memset(&clCand, 0, sizeof(clCand));
-    JitMethodCand objCands[4];
+    JitMethodCand objCands[JIT_MAX_METHOD_CANDS];
     uint32_t objCandCnt = 0;
     for (uint32_t i = 0; i < candCnt; i++) {
         if (cands[i].picKind == CH_PIC_FN_OWN_INLINE) {
@@ -9229,14 +11793,17 @@ static void jit_emit_call_method_pic(
         }
     }
 
-    /* x1 = thisVal (preserved all the way into e_emit_direct_call!) */
-    uint32_t arrPushCold = 0, arrPushBack = 0;
-    uint32_t arrPopCold = 0, arrPopBack = 0;
-    uint32_t nativeMathCold = 0, nativeMathBack = 0;
-    uint32_t nativeMath2Cold = 0, nativeMath2Back = 0;
-    uint32_t strCharCodeCold = 0, strCharCodeBack = 0;
-    uint32_t strReplaceCold = 0, strReplaceBack = 0;
-    if (argc == 0u) {
+    /* x1 = thisVal (preserved all the way into e_emit_direct_call!)
+     * Only emit array/math/string/closure cold handlers when NOT a warmed plain-object method
+     * call (objCandCnt == 0), cutting coldB size by ~10x on OO workloads like Richards & DeltaBlue! */
+    int emitAltCold = (objCandCnt == 0u) ? 1 : 0;
+    uint32_t arrPushCold = coldIdx, arrPushBack = 0;
+    uint32_t arrPopCold = coldIdx, arrPopBack = 0;
+    uint32_t nativeMathCold = coldIdx, nativeMathBack = 0;
+    uint32_t nativeMath2Cold = coldIdx, nativeMath2Back = 0;
+    uint32_t strCharCodeCold = coldIdx, strCharCodeBack = 0;
+    uint32_t strReplaceCold = coldIdx, strReplaceBack = 0;
+    if (emitAltCold && argc == 0u) {
         /* Cold inline 0-arg Array.prototype.pop() fast path for CH_CELL_ARRAY (zero mainB bloat!) */
         JitBuf *cb = &jc->coldB;
         arrPopCold = cb->len;
@@ -9348,7 +11915,7 @@ static void jit_emit_call_method_pic(
         e_store_reg(cb, 0, dst);
         arrPopBack = e_b_raw(cb, 0);
     }
-    if (argc == 1u) {
+    if (emitAltCold && argc == 1u) {
         /* Cold inline Array.prototype.push(x) fast path for CH_CELL_ARRAY (zero mainB bloat!) */
         JitBuf *cb = &jc->coldB;
         arrPushCold = cb->len;
@@ -9599,7 +12166,14 @@ static void jit_emit_call_method_pic(
         e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
         e_ldr16(cb, 11, 9, (uint32_t)offsetof(ChCellHeader, aux));
         e_cmp32_imm(cb, 11, CH_NATIVE_FAST_STR_CHAR_CODE_AT);
+        uint32_t brNotCharCode = e_bcond_raw(cb, A64_NE, 0);
+        e_movz32(cb, 13, 0, 0); /* w13 = 0: charCodeAt */
+        uint32_t brHaveStrOp = e_b_raw(cb, 0);
+        patch_b19_local(cb, brNotCharCode, cb->len);
+        e_cmp32_imm(cb, 11, CH_NATIVE_FAST_STR_CHAR_AT);
         e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_movz32(cb, 13, 1, 0); /* w13 = 1: charAt */
+        patch_b26_local(cb, brHaveStrOp, cb->len);
 
         /* Verified ASCII string + exact int index < byteLen */
         e_add64_uxtw(cb, 10, R_CAGE, 10, 0); /* x10 = strPtr */
@@ -9627,12 +12201,22 @@ static void jit_emit_call_method_pic(
         e_cbz64_raw(cb, 10, (int32_t)coldIdx - (int32_t)cb->len);
         patch_b26_local(cb, brStrHavePtr, cb->len);
         e_ldr8_idx(cb, 0, 10, 11);
+        uint32_t brIsCharAt = e_cbnz32_raw(cb, 13, 0);
         e_ucvtf_d_w(cb, 0, 0);
         e_fmov_x_d(cb, 0, 0);
+        uint32_t brStrStoreRes = e_b_raw(cb, 0);
+        patch_b19_local(cb, brIsCharAt, cb->len);
+        e_cmp32_imm(cb, 0, 128u);
+        e_bcond_raw(cb, A64_HS, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr64(cb, 9, R_VM, (uint32_t)offsetof(ChVmState, asciiCharStrings));
+        e_cbz64_raw(cb, 9, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr64_idx(cb, 0, 9, 0);
+        e_cbz64_raw(cb, 0, (int32_t)coldIdx - (int32_t)cb->len);
+        patch_b26_local(cb, brStrStoreRes, cb->len);
         e_store_reg(cb, 0, dst);
         strCharCodeBack = e_b_raw(cb, 0);
-    } else if (argc == 2u) {
-        /* Cold inline 2-arg Math.min(a, b) / Math.max(a, b) (exact IEEE-754 signed-zero & NaN!) */
+    } else if (emitAltCold && argc == 2u) {
+        /* Cold inline 2-arg Math.min(a, b) / Math.max(a, b) / Math.pow(a, b) */
         JitBuf *cb = &jc->coldB;
         nativeMath2Cold = cb->len;
         e_and32_7(cb, 9, 0);
@@ -9654,6 +12238,11 @@ static void jit_emit_call_method_pic(
         e_bcond_raw(cb, A64_HS, (int32_t)coldIdx - (int32_t)cb->len);
         e_fmov_d_x(cb, 0, 11);
         e_fmov_d_x(cb, 1, 12);
+        e_cmp32_imm(cb, 10, CH_NATIVE_FAST_MATH_POW);
+        uint32_t brNotPow = e_bcond_raw(cb, A64_NE, 0);
+        e_call_helper(cb, (uint32_t)offsetof(ChJitHelpers, mathPow));
+        uint32_t brPowDone = e_b_raw(cb, 0);
+        patch_b19_local(cb, brNotPow, cb->len);
         /* Bail on NaN so canonical NaN is always returned cleanly */
         e_fcmp(cb, 0, 1);
         e_bcond_raw(cb, A64_VS, (int32_t)coldIdx - (int32_t)cb->len);
@@ -9667,6 +12256,7 @@ static void jit_emit_call_method_pic(
         e_fmax(cb, 0, 0, 1);
         patch_b26_local(cb, brM2Done, cb->len);
         e_fmov_x_d(cb, 0, 0);
+        patch_b26_local(cb, brPowDone, cb->len);
         e_store_reg(cb, 0, dst);
         nativeMath2Back = e_b_raw(cb, 0);
 
@@ -9729,6 +12319,124 @@ static void jit_emit_call_method_pic(
         strReplaceBack = e_b_raw(cb, 0);
     }
 
+    /* Cold dynamic closure-receiver fast path (0xFFFD): handles CH_PIC_FN_OWN_INLINE (e.g. this.weaker,
+     * Strength.stronger) AND CH_PIC_CLOSURE_PROTO_INLINE + Function.prototype.call(thisObj, ...)! */
+    uint32_t clMethodCold = coldIdx, clOwnCallBack = 0, clFnCallBack = 0;
+    if (emitAltCold) {
+        JitBuf *cb = &jc->coldB;
+        uint32_t nonClTgt = (argc == 1u) ? strCharCodeCold : (argc == 2u ? strReplaceCold : coldIdx);
+        clMethodCold = cb->len;
+        e_cmp32_val(cb, 9, 0xFFFDu, 10);
+        e_bcond_raw(cb, A64_NE, (int32_t)nonClTgt - (int32_t)cb->len);
+        e_mov32(cb, 10, 1);
+        e_cbz32_raw(cb, 10, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr32(cb, 12, R_VM, (uint32_t)offsetof(ChVmState, picEpoch));
+        e_imm64(cb, 14, (uint64_t)(uintptr_t)&fm->ics[icIdx]);
+        e_ldr32(cb, 13, 14, (uint32_t)offsetof(ChPicEntry, kindEpoch));
+        e_lsr32(cb, 9, 13, 8);
+        e_cmp32(cb, 9, 12);
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_and32_ff(cb, 13, 13);
+
+        /* Case 1: CH_PIC_FN_OWN_INLINE (static methods on functions, e.g. Strength.stronger / this.weaker) */
+        e_cmp32_imm(cb, 13, CH_PIC_FN_OWN_INLINE);
+        uint32_t brNotFnOwn = e_bcond_raw(cb, A64_NE, 0);
+        e_add64_uxtw(cb, 10, R_CAGE, 10, 0);
+        e_ldr32(cb, 9, 10, (uint32_t)offsetof(ChClosureCell, pad));
+        e_cbz32_raw(cb, 9, (int32_t)coldIdx - (int32_t)cb->len);
+        e_add64_uxtw(cb, 10, R_CAGE, 9, 0);
+        e_ldr8(cb, 9, 10, (uint32_t)offsetof(ChCellHeader, kind));
+        e_cmp32_imm(cb, 9, CH_CELL_OBJECT);
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr32(cb, 11, 10, (uint32_t)offsetof(ChCellHeader, extra));
+        e_ldr32(cb, 9, 14, (uint32_t)offsetof(ChPicEntry, shapeId));
+        e_cmp32(cb, 11, 9);
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr32(cb, 9, 14, (uint32_t)offsetof(ChPicEntry, slot));
+        e_ldr16(cb, 11, 10, (uint32_t)offsetof(ChCellHeader, aux));
+        e_cmp32(cb, 9, 11);
+        uint32_t brFOvf = e_bcond_raw(cb, A64_HS, 0);
+        e_add64_imm(cb, 10, 10, (uint32_t)sizeof(ChObjectCell));
+        e_ldr32_idx(cb, 0, 10, 9);
+        uint32_t brFHaveSv = e_b_raw(cb, 0);
+        patch_b19_local(cb, brFOvf, cb->len);
+        e_sub64_reg(cb, 9, 9, 11);
+        e_ldr32(cb, 11, 10, (uint32_t)offsetof(ChObjectCell, overflow));
+        e_cbz32_raw(cb, 11, (int32_t)coldIdx - (int32_t)cb->len);
+        e_add64_uxtw(cb, 10, R_CAGE, 11, 0);
+        e_ldr32(cb, 11, 10, (uint32_t)offsetof(ChSmallValueArrayCell, len));
+        e_cmp32(cb, 9, 11);
+        e_bcond_raw(cb, A64_HS, (int32_t)coldIdx - (int32_t)cb->len);
+        e_add64_imm(cb, 10, 10, (uint32_t)sizeof(ChSmallValueArrayCell));
+        e_ldr32_idx(cb, 0, 10, 9);
+        patch_b26_local(cb, brFHaveSv, cb->len);
+        e_and32_7(cb, 9, 0);
+        e_cmp32_imm(cb, 9, CH_STAG_CLOSURE);
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_and32_not7(cb, 0, 0);
+        e_movk64(cb, 0, 0xFFFDu, 3);
+        e_emit_direct_call(jc, cb, dst, recvReg + 1u, argc, coldIdx, isTailRet);
+        clOwnCallBack = e_b_raw(cb, 0);
+
+        patch_b19_local(cb, brNotFnOwn, cb->len);
+        if (argc >= 1u) {
+            /* Case 2: CH_PIC_CLOSURE_PROTO_INLINE + CH_NATIVE_FAST_FN_CALL (fn.call(objThis, args...)) */
+            e_cmp32_imm(cb, 13, CH_PIC_CLOSURE_PROTO_INLINE);
+            e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+            e_ldr32(cb, 9, R_VM, (uint32_t)offsetof(ChVmState, functionProto));
+            e_cbz32_raw(cb, 9, (int32_t)coldIdx - (int32_t)cb->len);
+            e_ldr32(cb, 11, 14, (uint32_t)offsetof(ChPicEntry, aux));
+            e_cmp32(cb, 9, 11);
+            e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+            e_add64_uxtw(cb, 9, R_CAGE, 9, 0);
+            e_ldr32(cb, 11, 9, (uint32_t)offsetof(ChCellHeader, extra));
+            e_ldr32(cb, 12, 14, (uint32_t)offsetof(ChPicEntry, shapeId));
+            e_cmp32(cb, 11, 12);
+            e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+            e_ldr32(cb, 15, 14, (uint32_t)offsetof(ChPicEntry, slot));
+            e_ldr16(cb, 11, 9, (uint32_t)offsetof(ChCellHeader, aux));
+            e_cmp32(cb, 15, 11);
+            uint32_t brFpOvf = e_bcond_raw(cb, A64_HS, 0);
+            e_add64_imm(cb, 9, 9, (uint32_t)sizeof(ChObjectCell));
+            e_ldr32_idx(cb, 0, 9, 15);
+            uint32_t brFpHave = e_b_raw(cb, 0);
+            patch_b19_local(cb, brFpOvf, cb->len);
+            e_sub64_reg(cb, 15, 15, 11);
+            e_ldr32(cb, 11, 9, (uint32_t)offsetof(ChObjectCell, overflow));
+            e_cbz32_raw(cb, 11, (int32_t)coldIdx - (int32_t)cb->len);
+            e_add64_uxtw(cb, 9, R_CAGE, 11, 0);
+            e_ldr32(cb, 11, 9, (uint32_t)offsetof(ChSmallValueArrayCell, len));
+            e_cmp32(cb, 15, 11);
+            e_bcond_raw(cb, A64_HS, (int32_t)coldIdx - (int32_t)cb->len);
+            e_add64_imm(cb, 9, 9, (uint32_t)sizeof(ChSmallValueArrayCell));
+            e_ldr32_idx(cb, 0, 9, 15);
+            patch_b26_local(cb, brFpHave, cb->len);
+            e_and32_7(cb, 9, 0);
+            e_cbnz32_raw(cb, 9, (int32_t)coldIdx - (int32_t)cb->len);
+            e_cbz32_raw(cb, 0, (int32_t)coldIdx - (int32_t)cb->len);
+            e_add64_uxtw(cb, 9, R_CAGE, 0, 0);
+            e_ldr8(cb, 11, 9, (uint32_t)offsetof(ChCellHeader, kind));
+            e_cmp32_imm(cb, 11, CH_CELL_NATIVE_FN);
+            e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+            e_ldr8(cb, 11, 9, (uint32_t)offsetof(ChCellHeader, flags));
+            e_tst32_0x80(cb, 11); /* CH_FLAG_JSI_HOST_FN */
+            e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+            e_ldr16(cb, 11, 9, (uint32_t)offsetof(ChCellHeader, aux));
+            e_cmp32_imm(cb, 11, CH_NATIVE_FAST_FN_CALL);
+            e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+            /* Guard thisArg is an object (0xFFFE) so sloppy/strict this-binding is 100% exact! */
+            e_mov64(cb, 0, 1); /* x0 = target closure */
+            e_load_reg(cb, 1, recvReg + 1u); /* x1 = thisArg */
+            e_lsr64(cb, 9, 1, 48);
+            e_cmp32_val(cb, 9, 0xFFFEu, 10);
+            e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+            e_emit_direct_call(jc, cb, dst, recvReg + 2u, argc - 1u, coldIdx, isTailRet);
+            clFnCallBack = e_b_raw(cb, 0);
+        } else {
+            e_b_raw(cb, (int32_t)coldIdx - (int32_t)cb->len);
+        }
+    }
+
     uint32_t doneAllBrs[64];
     uint32_t doneAllCnt = 0;
 
@@ -9755,7 +12463,7 @@ static void jit_emit_call_method_pic(
             e_ldr32(b, 9, R_VM, (uint32_t)offsetof(ChVmState, hasFuelLimit));
             uint32_t brFuel = e_cbnz32_raw(b, 9, 0);
             jc_add_fixup(jc, 0, brFuel, FIX_BC19, TGT_COLD, coldIdx);
-            uint32_t brClHit = jit_emit_cand_guard_and_jump(b, &clCand, 1);
+            uint32_t brClHit = jit_emit_cand_guard_and_jump(b, &clCand, 1, 0, 0);
             uint32_t brClMiss = e_b_raw(b, 0);
             jc_add_fixup(jc, 0, brClMiss, FIX_B26, TGT_COLD, coldIdx);
             patch_b26_local(b, brClHit, b->len);
@@ -9764,13 +12472,13 @@ static void jit_emit_call_method_pic(
                                   dst, recvReg, argc, 0u, 1, coldIdx,
                                   jc->inlineBaseOff, 0, 0u, 0, 0u, 0u, 0, 0u, 0, doneAllBrs, &doneAllCnt);
         } else if (clCand.isDirectJit) {
-            uint32_t brClHit = jit_emit_cand_guard_and_jump(b, &clCand, 1);
+            uint32_t brClHit = jit_emit_cand_guard_and_jump(b, &clCand, 1, 0, 0);
             uint32_t brClMiss = e_b_raw(b, 0);
             jc_add_fixup(jc, 0, brClMiss, FIX_B26, TGT_COLD, coldIdx);
             patch_b26_local(b, brClHit, b->len);
-            jit_emit_baked_direct_call(jc, b, &vm->funcs[clCand.calleeFnId], clCand.calleeFnId,
-                                       dst, recvReg + 1u, argc, coldIdx, 0);
-            if (doneAllCnt < 64u) doneAllBrs[doneAllCnt++] = e_b_raw(b, 0);
+            jit_emit_baked_direct_call(jc, b, vm, &vm->funcs[clCand.calleeFnId], clCand.calleeFnId,
+                                       dst, recvReg + 1u, argc, coldIdx, 0, isTailRet);
+            if (!isTailRet && doneAllCnt < 64u) doneAllBrs[doneAllCnt++] = e_b_raw(b, 0);
         }
         patch_b19_local(b, brNotClRecv, b->len);
     }
@@ -9778,7 +12486,7 @@ static void jit_emit_call_method_pic(
     if (useBbObj && !hasClCand) {
         JitBuf *cb = &jc->coldB;
         uint32_t bbReloadCold = cb->len;
-        uint32_t notObjTgt = (argc == 1u) ? strCharCodeCold : (argc == 2u ? strReplaceCold : coldIdx);
+        uint32_t notObjTgt = clMethodCold;
         uint32_t notCellTgt = (argc == 1u) ? arrPushCold : (argc == 0u ? arrPopCold : coldIdx);
         e_lsr64(cb, 9, 1, 48);
         e_cmp32_val(cb, 9, 0xFFFEu, 10);
@@ -9803,8 +12511,7 @@ static void jit_emit_call_method_pic(
         e_lsr64(b, 9, 1, 48);
         e_cmp32_val(b, 9, 0xFFFEu, 10);
         uint32_t br1 = e_bcond_raw(b, A64_NE, 0);
-        jc_add_fixup(jc, 0, br1, FIX_BC19, TGT_COLD,
-                     argc == 1u ? strCharCodeCold : (argc == 2u ? strReplaceCold : coldIdx));
+        jc_add_fixup(jc, 0, br1, FIX_BC19, TGT_COLD, clMethodCold);
         e_mov32(b, 9, 1);
         uint32_t brNull = e_cbz32_raw(b, 9, 0);
         jc_add_fixup(jc, 0, brNull, FIX_BC19, TGT_COLD, coldIdx);
@@ -9817,16 +12524,16 @@ static void jit_emit_call_method_pic(
         e_ldr32(b, 11, 10, (uint32_t)offsetof(ChCellHeader, extra)); /* w11 = shapeId */
     }
 
-    /* Speculative monomorphic & up to 4-way polymorphic inlined leaf / baked direct call dispatch! */
+    /* Speculative monomorphic & up to 6-way polymorphic/megamorphic inlined leaf / baked direct call dispatch! */
     int splitCallDyn = 0;
     if (objCandCnt > 0u) {
-        /* Group up to 4 shape entries into up to 4 distinct calleeFnIds (at most 2 inlined leaves!) */
-        uint32_t uniqFn[4];
-        uint8_t  uniqIsInl[4];
-        uint32_t uniqShape[4]; /* non-zero iff ALL grouped entries share this exact shapeId */
+        /* Group up to 6 shape entries into up to 6 distinct calleeFnIds (up to 4 small inlined leaves!) */
+        uint32_t uniqFn[JIT_MAX_METHOD_CANDS];
+        uint8_t  uniqIsInl[JIT_MAX_METHOD_CANDS];
+        uint32_t uniqShape[JIT_MAX_METHOD_CANDS]; /* non-zero iff ALL grouped entries share this exact shapeId */
         uint32_t uniqCnt = 0;
         uint32_t inlGroupCnt = 0;
-        int8_t   candGroup[4];
+        int8_t   candGroup[JIT_MAX_METHOD_CANDS];
         int anyInl = 0;
         for (uint32_t i = 0; i < objCandCnt; i++) {
             candGroup[i] = -1;
@@ -9839,10 +12546,11 @@ static void jit_emit_call_method_pic(
                     break;
                 }
             }
-            if (candGroup[i] < 0 && uniqCnt < 4u) {
-                if (wantInl && inlGroupCnt >= 2u) {
-                    /* Cap inlined bodies at 2 per call site; use baked direct call if JIT-compiled */
-                    const ChFuncMeta *cfm = &vm->funcs[objCands[i].calleeFnId];
+            if (candGroup[i] < 0 && uniqCnt < JIT_MAX_METHOD_CANDS) {
+                const ChFuncMeta *cfm = &vm->funcs[objCands[i].calleeFnId];
+                uint32_t maxInlGroups = (cfm->codeLen <= 48u) ? 4u : 2u;
+                if (wantInl && inlGroupCnt >= maxInlGroups) {
+                    /* Beyond inline budget; use baked direct call if JIT-compiled */
                     if ((cfm->pad0 & CH_FUNC_FLAG_JIT) != 0u && cfm->aotFn != NULL &&
                         cfm->pad1 == (uint16_t)vm->padFast &&
                         (cfm->closureFlags & CH_FLAG_CLASS_CTOR) == 0u &&
@@ -9874,21 +12582,65 @@ static void jit_emit_call_method_pic(
                 brFuelMiss = e_cbnz32_raw(b, 9, 0);
             }
 
-            uint32_t hitBrs[4];
-            uint32_t hitGrp[4];
-            uint32_t hitCnt = 0;
+            /* Hoist picEpoch check + obj->proto load once when every active candidate at this
+             * call site qualifies for the 1-hop epoch fast guard (mixed 1-hop + multi-hop sites
+             * stay cleanly on epoch-independent prototype-shape guards). */
+            int allFastEpoch = 1;
+            uint32_t activeCands = 0, singleCandIdx = 0;
             for (uint32_t i = 0; i < objCandCnt; i++) {
                 if (candGroup[i] < 0) continue;
-                hitBrs[hitCnt] = jit_emit_cand_guard_and_jump(b, &objCands[i], 1);
-                hitGrp[hitCnt] = (uint32_t)candGroup[i];
-                hitCnt++;
+                activeCands++;
+                singleCandIdx = i;
+                if (!(objCands[i].useEpochFastGuard && objCands[i].bakedEpoch == vm->picEpoch)) {
+                    allFastEpoch = 0;
+                }
             }
-            uint32_t brSpecMiss = e_b_raw(b, 0);
+            if (activeCands == 0u) allFastEpoch = 0;
+            int anyFastEpoch = allFastEpoch;
+            uint32_t brEpochMiss = 0;
+            if (anyFastEpoch) {
+                for (uint32_t i = 0; i < objCandCnt; i++) {
+                    if (candGroup[i] >= 0 && objCands[i].hasNurseryBaked) vm->hasNurseryMethodInPIC = 1u;
+                }
+                e_ldr32(b, 9, R_VM, (uint32_t)offsetof(ChVmState, picEpoch));
+                e_cmp32_val(b, 9, vm->picEpoch, 13);
+                brEpochMiss = e_bcond_raw(b, A64_NE, 0);
+            }
+
+            int monoFastFallthrough = (activeCands == 1u && uniqCnt == 1u && allFastEpoch) ? 1 : 0;
+            uint32_t brMonoShapeMiss = 0, brMonoProtoMiss = 0;
+            uint32_t hitBrs[JIT_MAX_METHOD_CANDS];
+            uint32_t hitGrp[JIT_MAX_METHOD_CANDS];
+            uint32_t hitCnt = 0;
+            uint32_t brSpecMiss = 0;
+            if (monoFastFallthrough) {
+                /* Zero-taken-branch monomorphic epoch-guarded fast path: falls straight through to callee! */
+                const JitMethodCand *mc = &objCands[singleCandIdx];
+                e_cmp32_val(b, 11, mc->recvShapeId, 9);
+                brMonoShapeMiss = e_bcond_raw(b, A64_NE, 0);
+                e_ldr32(b, 9, 10, (uint32_t)offsetof(ChObjectCell, proto));
+                e_cmp32_val(b, 9, mc->bakedProtoOff, 13);
+                brMonoProtoMiss = e_bcond_raw(b, A64_NE, 0);
+                e_imm32(b, 15, mc->bakedClOff);
+            } else {
+                if (allFastEpoch) {
+                    e_ldr32(b, 12, 10, (uint32_t)offsetof(ChObjectCell, proto));
+                }
+                for (uint32_t i = 0; i < objCandCnt; i++) {
+                    if (candGroup[i] < 0) continue;
+                    hitBrs[hitCnt] = jit_emit_cand_guard_and_jump(b, &objCands[i], 1, anyFastEpoch, allFastEpoch);
+                    hitGrp[hitCnt] = (uint32_t)candGroup[i];
+                    hitCnt++;
+                }
+                brSpecMiss = e_b_raw(b, 0);
+            }
 
             for (uint32_t g = 0; g < uniqCnt; g++) {
                 uint32_t bodyStart = b->len;
-                for (uint32_t h = 0; h < hitCnt; h++) {
-                    if (hitGrp[h] == g) patch_b26_local(b, hitBrs[h], bodyStart);
+                if (!monoFastFallthrough) {
+                    for (uint32_t h = 0; h < hitCnt; h++) {
+                        if (hitGrp[h] == g) patch_b26_local(b, hitBrs[h], bodyStart);
+                    }
                 }
                 if (uniqIsInl[g]) {
                     e_mov64(b, 14, 10); /* x14 = thisObjPtr */
@@ -9897,10 +12649,10 @@ static void jit_emit_call_method_pic(
                                           bailTrampCold, jc->inlineBaseOff, 0, 0u, 0, 0u, 0u, 0, 0u, 0,
                                           doneAllBrs, &doneAllCnt);
                 } else {
-                    jit_emit_baked_direct_call(jc, b, &vm->funcs[uniqFn[g]], uniqFn[g],
+                    jit_emit_baked_direct_call(jc, b, vm, &vm->funcs[uniqFn[g]], uniqFn[g],
                                                dst, recvReg + 1u, argc, coldIdx,
-                                               (uniqFn[g] == jc->curFnId) ? 1 : 0);
-                    if (g + 1u < uniqCnt && doneAllCnt < 64u) doneAllBrs[doneAllCnt++] = e_b_raw(b, 0);
+                                               (uniqFn[g] == jc->curFnId) ? 1 : 0, isTailRet);
+                    if (!isTailRet && g + 1u < uniqCnt && doneAllCnt < 64u) doneAllBrs[doneAllCnt++] = e_b_raw(b, 0);
                 }
             }
 
@@ -9910,16 +12662,41 @@ static void jit_emit_call_method_pic(
             e_load_reg(&jc->coldB, 1, recvReg);
             e_add64_uxtw(&jc->coldB, 10, R_CAGE, 1, 0);
             e_ldr32(&jc->coldB, 11, 10, (uint32_t)offsetof(ChCellHeader, extra));
+            uint32_t brSkipEpochStub = 0;
+            uint32_t epochMissCold = 0;
+            if (anyFastEpoch && jc->epochRecompFlagPtr != NULL) {
+                brSkipEpochStub = e_b_raw(&jc->coldB, 0);
+                epochMissCold = jc->coldB.len;
+                jc_add_fixup(jc, 1, e_bl_raw(&jc->coldB, 0), FIX_B26, TGT_EPOCH_RECOMP, 0);
+            }
             uint32_t dynDirectCold = jc->coldB.len;
+            if (anyFastEpoch && jc->epochRecompFlagPtr != NULL) {
+                patch_b26_local(&jc->coldB, brSkipEpochStub, dynDirectCold);
+                jc_add_fixup(jc, 0, brEpochMiss, FIX_BC19, TGT_COLD, epochMissCold);
+            } else if (anyFastEpoch) {
+                jc_add_fixup(jc, 0, brEpochMiss, FIX_BC19, TGT_COLD, dynDirectCold);
+            }
             if (anyInl) jc_add_fixup(jc, 0, brFuelMiss, FIX_BC19, TGT_COLD, dynDirectCold);
-            jc_add_fixup(jc, 0, brSpecMiss, FIX_B26, TGT_COLD, dynDirectCold);
+            if (monoFastFallthrough) {
+                jc_add_fixup(jc, 0, brMonoShapeMiss, FIX_BC19, TGT_COLD, dynDirectCold);
+                jc_add_fixup(jc, 0, brMonoProtoMiss, FIX_BC19, TGT_COLD, dynDirectCold);
+            } else {
+                jc_add_fixup(jc, 0, brSpecMiss, FIX_B26, TGT_COLD, dynDirectCold);
+            }
             splitCallDyn = 1;
         }
+    }
+
+    if (!splitCallDyn && fm->ics[icIdx].entries[0].shapeId == 0u) {
+        /* Unwarmed cold CALL_METHOD (CH_PIC_EMPTY): split dynamic IC + direct call to coldB! */
+        jc_add_fixup(jc, 0, e_b_raw(b, 0), FIX_B26, TGT_COLD, jc->coldB.len);
+        splitCallDyn = 1;
     }
 
     JitBuf *db = splitCallDyn ? &jc->coldB : b;
     uint8_t dStr = splitCallDyn ? 1u : 0u;
 
+    if (splitCallDyn) jit_emit_cold_miss_tick(jc, db);
     e_ldr32(db, 12, R_VM, (uint32_t)offsetof(ChVmState, picEpoch));
 
     e_imm64(db, 14, (uint64_t)(uintptr_t)&fm->ics[icIdx]);
@@ -10157,22 +12934,27 @@ static void jit_emit_call_method_pic(
                  argc == 1u ? nativeMathCold : (argc == 2u ? nativeMath2Cold : coldIdx));
     e_and32_not7(db, 0, 0);
     e_movk64(db, 0, 0xFFFDu, 3);
-    e_emit_direct_call(jc, db, dst, recvReg + 1u, argc, coldIdx);
-    uint32_t brDynCallBack = splitCallDyn ? e_b_raw(db, 0) : 0u;
+    if (!splitCallDyn && objCandCnt == 0u) jit_emit_cold_miss_tick(jc, db);
+    e_emit_direct_call(jc, db, dst, recvReg + 1u, argc, coldIdx, isTailRet);
+    uint32_t brDynCallBack = (splitCallDyn && !isTailRet) ? e_b_raw(db, 0) : 0u;
 
     uint32_t doneAllOff = b->len;
     for (uint32_t i = 0; i < doneAllCnt; i++) patch_b26_local(b, doneAllBrs[i], doneAllOff);
-    if (splitCallDyn) jc_add_fixup(jc, 1, brDynCallBack, FIX_B26, TGT_MAIN, doneAllOff);
+    if (splitCallDyn && !isTailRet) jc_add_fixup(jc, 1, brDynCallBack, FIX_B26, TGT_MAIN, doneAllOff);
     jc_add_fixup(jc, 1, brBack, FIX_B26, TGT_MAIN, doneAllOff);
-    if (argc == 1u) {
-        jc_add_fixup(jc, 1, arrPushBack, FIX_B26, TGT_MAIN, doneAllOff);
-        jc_add_fixup(jc, 1, nativeMathBack, FIX_B26, TGT_MAIN, doneAllOff);
-        jc_add_fixup(jc, 1, strCharCodeBack, FIX_B26, TGT_MAIN, doneAllOff);
-    } else if (argc == 2u) {
-        jc_add_fixup(jc, 1, nativeMath2Back, FIX_B26, TGT_MAIN, doneAllOff);
-        jc_add_fixup(jc, 1, strReplaceBack, FIX_B26, TGT_MAIN, doneAllOff);
-    } else if (argc == 0u) {
-        jc_add_fixup(jc, 1, arrPopBack, FIX_B26, TGT_MAIN, doneAllOff);
+    if (emitAltCold) {
+        jc_add_fixup(jc, 1, clOwnCallBack, FIX_B26, TGT_MAIN, doneAllOff);
+        if (argc >= 1u) jc_add_fixup(jc, 1, clFnCallBack, FIX_B26, TGT_MAIN, doneAllOff);
+        if (argc == 1u) {
+            jc_add_fixup(jc, 1, arrPushBack, FIX_B26, TGT_MAIN, doneAllOff);
+            jc_add_fixup(jc, 1, nativeMathBack, FIX_B26, TGT_MAIN, doneAllOff);
+            jc_add_fixup(jc, 1, strCharCodeBack, FIX_B26, TGT_MAIN, doneAllOff);
+        } else if (argc == 2u) {
+            jc_add_fixup(jc, 1, nativeMath2Back, FIX_B26, TGT_MAIN, doneAllOff);
+            jc_add_fixup(jc, 1, strReplaceBack, FIX_B26, TGT_MAIN, doneAllOff);
+        } else if (argc == 0u) {
+            jc_add_fixup(jc, 1, arrPopBack, FIX_B26, TGT_MAIN, doneAllOff);
+        }
     }
 }
 
@@ -10505,11 +13287,14 @@ static void e_emit_eq_test(
     patch_b19_local(b, brLNon, nonNumBlk);
     patch_b19_local(b, brRNon, nonNumBlk);
 
+    /* Helper: emit inline ARM64 UTF-8 string equality in coldB (handles inline & external strings,
+     * zero mainB bloat!). Branches back to eqMainWord (equal) or neMainWord (not equal) in mainB. */
     if (isStrict) {
         /* Exact bitwise match -> ALWAYS equal (since >= R_TAGBASE cannot be NaN) */
         e_cmp64(b, 0, 1);
         uint32_t brNotSame = e_bcond_raw(b, A64_NE, 0);
-        outEq[(*outEqCnt)++] = e_b_raw(b, 0);
+        uint32_t eqMainWord = e_b_raw(b, 0);
+        outEq[(*outEqCnt)++] = eqMainWord;
 
         patch_b19_local(b, brNotSame, b->len);
         /* Different 16-bit tags -> ALWAYS not strictly equal */
@@ -10520,20 +13305,95 @@ static void e_emit_eq_test(
         outNe[(*outNeCnt)++] = e_b_raw(b, 0);
 
         patch_b19_local(b, brSameTag, b->len);
-        /* Both strings (0xFFFC) or both cells/BigInts (0xFFFF) -> cold (value comparison) */
+        uint32_t strEqCold = jc->coldB.len;
+        /* Both strings (0xFFFC) -> inline coldB UTF-8 byte comparison; BigInts (0xFFFF) -> coldIdx */
         e_cmp32_val(b, 9, 0xFFFCu, 11);
         uint32_t brStr = e_bcond_raw(b, A64_EQ, 0);
-        jc_add_fixup(jc, 0, brStr, FIX_BC19, TGT_COLD, coldIdx);
+        jc_add_fixup(jc, 0, brStr, FIX_BC19, TGT_COLD, strEqCold);
         e_cmp32_val(b, 9, 0xFFFFu, 11);
         uint32_t brCell = e_bcond_raw(b, A64_EQ, 0);
         jc_add_fixup(jc, 0, brCell, FIX_BC19, TGT_COLD, coldIdx);
-        outNe[(*outNeCnt)++] = e_b_raw(b, 0);
+        uint32_t neMainWord = e_b_raw(b, 0);
+        outNe[(*outNeCnt)++] = neMainWord;
+
+        JitBuf *cb = &jc->coldB;
+        e_mov32(cb, 9, 0);
+        e_mov32(cb, 10, 1);
+        e_cbz32_raw(cb, 9, (int32_t)coldIdx - (int32_t)cb->len);
+        e_cbz32_raw(cb, 10, (int32_t)coldIdx - (int32_t)cb->len);
+        e_add64_uxtw(cb, 9, R_CAGE, 9, 0);
+        e_add64_uxtw(cb, 10, R_CAGE, 10, 0);
+        e_ldr32(cb, 11, 9, (uint32_t)offsetof(ChCellHeader, extra));
+        e_ldr32(cb, 12, 10, (uint32_t)offsetof(ChCellHeader, extra));
+        e_cmp32(cb, 11, 12);
+        jc_add_fixup(jc, 1, e_bcond_raw(cb, A64_NE, 0), FIX_BC19, TGT_MAIN, neMainWord);
+        jc_add_fixup(jc, 1, e_cbz32_raw(cb, 11, 0), FIX_BC19, TGT_MAIN, eqMainWord);
+        /* Quick cached FNV-1a hash rejection when both strings have hash != 0 */
+        e_ldr32(cb, 13, 9, (uint32_t)offsetof(ChStringInlineCell, hash));
+        uint32_t brNoH1 = e_cbz32_raw(cb, 13, 0);
+        e_ldr32(cb, 14, 10, (uint32_t)offsetof(ChStringInlineCell, hash));
+        uint32_t brNoH2 = e_cbz32_raw(cb, 14, 0);
+        e_cmp32(cb, 13, 14);
+        jc_add_fixup(jc, 1, e_bcond_raw(cb, A64_NE, 0), FIX_BC19, TGT_MAIN, neMainWord);
+        patch_b19_local(cb, brNoH1, cb->len);
+        patch_b19_local(cb, brNoH2, cb->len);
+        /* Resolve byte pointers for inline (kind==2) or external (kind==3) strings */
+        e_ldr8(cb, 13, 9, (uint32_t)offsetof(ChCellHeader, kind));
+        e_cmp32_imm(cb, 13, CH_CELL_STRING_INLINE);
+        uint32_t brAExt = e_bcond_raw(cb, A64_NE, 0);
+        e_add64_imm(cb, 9, 9, (uint32_t)sizeof(ChStringInlineCell));
+        uint32_t brADone = e_b_raw(cb, 0);
+        patch_b19_local(cb, brAExt, cb->len);
+        e_cmp32_imm(cb, 13, CH_CELL_STRING_EXT);
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr64(cb, 9, 9, (uint32_t)offsetof(ChStringExternalCell, ptr));
+        e_cbz64_raw(cb, 9, (int32_t)coldIdx - (int32_t)cb->len);
+        patch_b26_local(cb, brADone, cb->len);
+
+        e_ldr8(cb, 14, 10, (uint32_t)offsetof(ChCellHeader, kind));
+        e_cmp32_imm(cb, 14, CH_CELL_STRING_INLINE);
+        uint32_t brBExt = e_bcond_raw(cb, A64_NE, 0);
+        e_add64_imm(cb, 10, 10, (uint32_t)sizeof(ChStringInlineCell));
+        uint32_t brBDone = e_b_raw(cb, 0);
+        patch_b19_local(cb, brBExt, cb->len);
+        e_cmp32_imm(cb, 14, CH_CELL_STRING_EXT);
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr64(cb, 10, 10, (uint32_t)offsetof(ChStringExternalCell, ptr));
+        e_cbz64_raw(cb, 10, (int32_t)coldIdx - (int32_t)cb->len);
+        patch_b26_local(cb, brBDone, cb->len);
+
+        /* Compare 8 bytes at a time, then 1 byte at a time */
+        e_cmp32_imm(cb, 11, 8);
+        uint32_t brSmall = e_bcond_raw(cb, A64_LO, 0);
+        uint32_t loop8 = cb->len;
+        e_ldr64(cb, 13, 9, 0);
+        e_ldr64(cb, 14, 10, 0);
+        e_cmp64(cb, 13, 14);
+        jc_add_fixup(jc, 1, e_bcond_raw(cb, A64_NE, 0), FIX_BC19, TGT_MAIN, neMainWord);
+        e_add64_imm(cb, 9, 9, 8);
+        e_add64_imm(cb, 10, 10, 8);
+        e_sub32_imm(cb, 11, 11, 8);
+        e_cmp32_imm(cb, 11, 8);
+        e_bcond_raw(cb, A64_HS, (int32_t)loop8 - (int32_t)cb->len);
+        patch_b19_local(cb, brSmall, cb->len);
+        jc_add_fixup(jc, 1, e_cbz32_raw(cb, 11, 0), FIX_BC19, TGT_MAIN, eqMainWord);
+        uint32_t loop1 = cb->len;
+        e_ldr8(cb, 13, 9, 0);
+        e_ldr8(cb, 14, 10, 0);
+        e_cmp32(cb, 13, 14);
+        jc_add_fixup(jc, 1, e_bcond_raw(cb, A64_NE, 0), FIX_BC19, TGT_MAIN, neMainWord);
+        e_add64_imm(cb, 9, 9, 1);
+        e_add64_imm(cb, 10, 10, 1);
+        e_sub32_imm(cb, 11, 11, 1);
+        e_cbnz32_raw(cb, 11, (int32_t)loop1 - (int32_t)cb->len);
+        jc_add_fixup(jc, 1, e_b_raw(cb, 0), FIX_B26, TGT_MAIN, eqMainWord);
     } else {
         /* Loose equality (== / !=):
          * 1. Check x0 == x1 -> equal! */
         e_cmp64(b, 0, 1);
         uint32_t brNotSame = e_bcond_raw(b, A64_NE, 0);
-        outEq[(*outEqCnt)++] = e_b_raw(b, 0);
+        uint32_t eqMainWord = e_b_raw(b, 0);
+        outEq[(*outEqCnt)++] = eqMainWord;
 
         patch_b19_local(b, brNotSame, b->len);
         /* 2. Fast null / undefined checks (x == null, x != null, x == undefined) */
@@ -10563,19 +13423,90 @@ static void e_emit_eq_test(
         outNe[(*outNeCnt)++] = e_b_raw(b, 0);
 
         patch_b19_local(b, brLNotNU2, b->len);
-        /* 3. Fast distinct objects (0xFFFE) / closures (0xFFFD) -> NOT equal! */
+        /* 3. Fast distinct objects (0xFFFE) / closures (0xFFFD) / strings (0xFFFC)! */
         e_lsr64(b, 9, 0, 48);
         e_lsr64(b, 10, 1, 48);
         e_cmp32(b, 9, 10);
         uint32_t brDiffTag = e_bcond_raw(b, A64_NE, 0);
         jc_add_fixup(jc, 0, brDiffTag, FIX_BC19, TGT_COLD, coldIdx);
+        uint32_t strEqCold = jc->coldB.len;
+        e_cmp32_val(b, 9, 0xFFFCu, 11);
+        jc_add_fixup(jc, 0, e_bcond_raw(b, A64_EQ, 0), FIX_BC19, TGT_COLD, strEqCold);
         e_cmp32_val(b, 9, 0xFFFDu, 11);
         uint32_t brBothCl = e_bcond_raw(b, A64_EQ, 0);
         e_cmp32_val(b, 9, 0xFFFEu, 11);
         uint32_t brNotObj = e_bcond_raw(b, A64_NE, 0);
         jc_add_fixup(jc, 0, brNotObj, FIX_BC19, TGT_COLD, coldIdx);
         patch_b19_local(b, brBothCl, b->len);
-        outNe[(*outNeCnt)++] = e_b_raw(b, 0);
+        uint32_t neMainWord = e_b_raw(b, 0);
+        outNe[(*outNeCnt)++] = neMainWord;
+
+        JitBuf *cb = &jc->coldB;
+        e_mov32(cb, 9, 0);
+        e_mov32(cb, 10, 1);
+        e_cbz32_raw(cb, 9, (int32_t)coldIdx - (int32_t)cb->len);
+        e_cbz32_raw(cb, 10, (int32_t)coldIdx - (int32_t)cb->len);
+        e_add64_uxtw(cb, 9, R_CAGE, 9, 0);
+        e_add64_uxtw(cb, 10, R_CAGE, 10, 0);
+        e_ldr32(cb, 11, 9, (uint32_t)offsetof(ChCellHeader, extra));
+        e_ldr32(cb, 12, 10, (uint32_t)offsetof(ChCellHeader, extra));
+        e_cmp32(cb, 11, 12);
+        jc_add_fixup(jc, 1, e_bcond_raw(cb, A64_NE, 0), FIX_BC19, TGT_MAIN, neMainWord);
+        jc_add_fixup(jc, 1, e_cbz32_raw(cb, 11, 0), FIX_BC19, TGT_MAIN, eqMainWord);
+        e_ldr32(cb, 13, 9, (uint32_t)offsetof(ChStringInlineCell, hash));
+        uint32_t brNoH1 = e_cbz32_raw(cb, 13, 0);
+        e_ldr32(cb, 14, 10, (uint32_t)offsetof(ChStringInlineCell, hash));
+        uint32_t brNoH2 = e_cbz32_raw(cb, 14, 0);
+        e_cmp32(cb, 13, 14);
+        jc_add_fixup(jc, 1, e_bcond_raw(cb, A64_NE, 0), FIX_BC19, TGT_MAIN, neMainWord);
+        patch_b19_local(cb, brNoH1, cb->len);
+        patch_b19_local(cb, brNoH2, cb->len);
+        e_ldr8(cb, 13, 9, (uint32_t)offsetof(ChCellHeader, kind));
+        e_cmp32_imm(cb, 13, CH_CELL_STRING_INLINE);
+        uint32_t brAExt = e_bcond_raw(cb, A64_NE, 0);
+        e_add64_imm(cb, 9, 9, (uint32_t)sizeof(ChStringInlineCell));
+        uint32_t brADone = e_b_raw(cb, 0);
+        patch_b19_local(cb, brAExt, cb->len);
+        e_cmp32_imm(cb, 13, CH_CELL_STRING_EXT);
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr64(cb, 9, 9, (uint32_t)offsetof(ChStringExternalCell, ptr));
+        e_cbz64_raw(cb, 9, (int32_t)coldIdx - (int32_t)cb->len);
+        patch_b26_local(cb, brADone, cb->len);
+        e_ldr8(cb, 14, 10, (uint32_t)offsetof(ChCellHeader, kind));
+        e_cmp32_imm(cb, 14, CH_CELL_STRING_INLINE);
+        uint32_t brBExt = e_bcond_raw(cb, A64_NE, 0);
+        e_add64_imm(cb, 10, 10, (uint32_t)sizeof(ChStringInlineCell));
+        uint32_t brBDone = e_b_raw(cb, 0);
+        patch_b19_local(cb, brBExt, cb->len);
+        e_cmp32_imm(cb, 14, CH_CELL_STRING_EXT);
+        e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+        e_ldr64(cb, 10, 10, (uint32_t)offsetof(ChStringExternalCell, ptr));
+        e_cbz64_raw(cb, 10, (int32_t)coldIdx - (int32_t)cb->len);
+        patch_b26_local(cb, brBDone, cb->len);
+        e_cmp32_imm(cb, 11, 8);
+        uint32_t brSmall = e_bcond_raw(cb, A64_LO, 0);
+        uint32_t loop8 = cb->len;
+        e_ldr64(cb, 13, 9, 0);
+        e_ldr64(cb, 14, 10, 0);
+        e_cmp64(cb, 13, 14);
+        jc_add_fixup(jc, 1, e_bcond_raw(cb, A64_NE, 0), FIX_BC19, TGT_MAIN, neMainWord);
+        e_add64_imm(cb, 9, 9, 8);
+        e_add64_imm(cb, 10, 10, 8);
+        e_sub32_imm(cb, 11, 11, 8);
+        e_cmp32_imm(cb, 11, 8);
+        e_bcond_raw(cb, A64_HS, (int32_t)loop8 - (int32_t)cb->len);
+        patch_b19_local(cb, brSmall, cb->len);
+        jc_add_fixup(jc, 1, e_cbz32_raw(cb, 11, 0), FIX_BC19, TGT_MAIN, eqMainWord);
+        uint32_t loop1 = cb->len;
+        e_ldr8(cb, 13, 9, 0);
+        e_ldr8(cb, 14, 10, 0);
+        e_cmp32(cb, 13, 14);
+        jc_add_fixup(jc, 1, e_bcond_raw(cb, A64_NE, 0), FIX_BC19, TGT_MAIN, neMainWord);
+        e_add64_imm(cb, 9, 9, 1);
+        e_add64_imm(cb, 10, 10, 1);
+        e_sub32_imm(cb, 11, 11, 1);
+        e_cbnz32_raw(cb, 11, (int32_t)loop1 - (int32_t)cb->len);
+        jc_add_fixup(jc, 1, e_b_raw(cb, 0), FIX_B26, TGT_MAIN, eqMainWord);
     }
 }
 
@@ -10694,6 +13625,18 @@ static int jit_reg_reused_as_obj_in_bb(
     return 0;
 }
 
+static void e_emit_epilogue(const JitCtx *jc, JitBuf *b) {
+    if (jc->hasLoopOpt || jc->hasBbObjCache) {
+        e_ldp_off(b, 21, 24, R_SP, 48);
+    }
+    if (jc->usesConsts) {
+        e_ldr64(b, 25, R_SP, 32);
+    }
+    e_ldp_off(b, 20, 22, R_SP, 16);
+    e_ldp_post(b, 29, 30, R_SP, (int32_t)jc->frameBytes);
+    e_ret(b);
+}
+
 int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
     if (!vm || !vm->jitState || fnId >= vm->numFuncs) return 0;
     ChJitState *jst = (ChJitState *)vm->jitState;
@@ -10764,6 +13707,8 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
         }
     }
     int hasBbObjReuse = 0;
+    int hasNonThisObjReuse = 0;
+    uint32_t thisObjUses = 0;
     {
         uint64_t scanThis[4] = {0, 0, 0, 0};
         for (uint32_t p = 0; p < codeLen; ) {
@@ -10781,15 +13726,22 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 else scanThis[ra >> 6] &= ~bit;
             } else if (op == CH_OP_GET_PROP && ra != rbb) {
                 int isT = (int)((scanThis[rbb >> 6] >> (rbb & 63u)) & 1u);
+                if (isT) thisObjUses++;
                 if (jit_reg_reused_as_obj_in_bb(canon, codeLen, isTarget, nxt, rbb, isT)) {
-                    hasBbObjReuse = 1; break;
+                    hasBbObjReuse = 1;
+                    if (!isT) hasNonThisObjReuse = 1;
                 }
                 scanThis[ra >> 6] &= ~(UINT64_C(1) << (ra & 63u));
             } else if (op == CH_OP_SET_PROP) {
                 int isT = (int)((scanThis[ra >> 6] >> (ra & 63u)) & 1u);
+                if (isT) thisObjUses++;
                 if (jit_reg_reused_as_obj_in_bb(canon, codeLen, isTarget, nxt, ra, isT)) {
-                    hasBbObjReuse = 1; break;
+                    hasBbObjReuse = 1;
+                    if (!isT) hasNonThisObjReuse = 1;
                 }
+            } else if (op == CH_OP_CALL_METHOD) {
+                if (((scanThis[rbb >> 6] >> (rbb & 63u)) & 1u) != 0u) thisObjUses++;
+                scanThis[ra >> 6] &= ~(UINT64_C(1) << (ra & 63u));
             } else if (op != CH_OP_NOP && op != CH_OP_JMP && op != CH_OP_JMP_FALSE && op != CH_OP_JMP_TRUE &&
                        op != CH_OP_SET_ELEM && op != CH_OP_SET_GLOBAL &&
                        op != CH_OP_STORE_CELL && op != CH_OP_SET_CL_UPVAL && op != CH_OP_ARRAY_PUSH &&
@@ -10802,7 +13754,10 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
     }
 
     JitLoopInfo loops[JIT_MAX_LOOPS];
-    uint32_t numLoops = jit_find_promo_loops(canon, codeLen, hasTry, fm, isTarget, loops);
+    uint32_t numLoops = jit_find_promo_loops(vm, canon, codeLen, hasTry, fm, isTarget, loops);
+
+    JitGridStencil stencils[JIT_MAX_STENCILS];
+    uint32_t numStencils = jit_find_grid_stencils(canon, codeLen, hasTry, stencils);
 
     int hasIntLoop = 0, hasDoubleLoop = 0;
     for (uint32_t li = 0; li < numLoops; li++) {
@@ -10823,12 +13778,14 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
     jc.hasIntLoop = hasIntLoop;
     jc.hasDoubleLoop = hasDoubleLoop;
     jc.hasLoopOpt = (numLoops > 0u) ? 1 : 0;
-    jc.hasBbObjCache = hasBbObjReuse;
+    jc.thisOnlyCache = (numLoops == 0u && thisObjUses >= 2u && !hasNonThisObjReuse) ? 1 : 0;
+    jc.hasBbObjCache = (hasBbObjReuse || jc.thisOnlyCache) ? 1 : 0;
     jc.hasTry = hasTry;
     jc.lazyArgsDefPc = 0xFFFFFFFFu;
     jc.lazyArgsMovePc = 0xFFFFFFFFu;
     jc.lazyArgsCallPc = 0xFFFFFFFFu;
 
+    int fnUsesArgs = ((fm->closureFlags & CH_FLAG_CLASS_CTOR) != 0u) ? 1 : 0;
     /* Pre-scan for inlineable leaf CALL_METHOD / CALL / CONSTRUCT sites so fastEntry frame size includes inline slices */
     {
         int32_t scanGlob[256];
@@ -10844,6 +13801,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
             }
             uint32_t w = canon[p];
             uint32_t op = w & 0xFFu;
+            if (op == CH_OP_LOAD_ARGUMENTS) fnUsesArgs = 1;
             uint32_t ra = (w >> 8) & 0xFFu;
             uint32_t rbb = (w >> 16) & 0xFFu;
             uint32_t rcc = (w >> 24) & 0xFFu;
@@ -10872,7 +13830,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 scanPeekSv[ra] = scanPeekSv[rbb];
             } else if (op == CH_OP_CALL_METHOD && p + 1u < codeLen) {
                 uint32_t ic = canon[p + 1u] >> 16;
-                JitMethodCand tmpC[4];
+                JitMethodCand tmpC[JIT_MAX_METHOD_CANDS];
                 uint32_t n = jit_resolve_method_cands(vm, fm, fnId, fnId, ic, scanGlob[rbb],
                                                       scanPeekValid[rbb], scanPeekSv[rbb], rcc, tmpC, 0, 0u);
                 for (uint32_t ci = 0; ci < n; ci++) {
@@ -11139,17 +14097,74 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
         genericPcOff[i] = 0xFFFFFFFFu;
     }
 
-    /* --- Cold Shared Epilogue (fastEntry return: w0=status, x1=retVal) --- */
-    jc.retEpilColdIdx = jc.coldB.len;
-    if (jc.hasLoopOpt || jc.hasBbObjCache) {
-        e_ldp_off(&jc.coldB, 21, 24, R_SP, 48);
+    /* Shared hot epilogue will be emitted at the end of mainB (jc.retEpilMainIdx) so returns
+     * never touch a cold cache line or page! */
+
+    /* Split recompile stubs in coldB (ZERO hot-path instructions!):
+     *   - Polymorphism stub (low nibble < 2): 256 misses (0->1), 2048 misses (1->2), never re-armed.
+     *   - 1-shot picEpoch refresh stub (high nibble < 4): triggers immediately on first picEpoch
+     *     mismatch after nursery promotion or major GC, falling back permanently to immutable
+     *     shape-chain guards on the 4th epoch refresh. */
+    if (ch_jit_ensure_meta(jst, fnId)) {
+        uint8_t rc = jst->recompiled[fnId];
+        uint8_t polyCnt = (uint8_t)(rc & 0x0Fu);
+        uint8_t epCnt = (uint8_t)(rc >> 4);
+        if (polyCnt < 2u) {
+            jc.missQuotaPtr = (int32_t *)ch_jit_alloc_data(jst, sizeof(int32_t));
+            if (jc.missQuotaPtr != NULL) {
+                *jc.missQuotaPtr = (polyCnt == 0u) ? 256 : 2048;
+                jc.recompStubColdIdx = jc.coldB.len;
+                JitBuf *rcb = &jc.coldB;
+                e_stp_pre(rcb, 29, 30, R_SP, -64);
+                e_stp_off(rcb, 0, 1, R_SP, 16);
+                e_stp_off(rcb, 10, 11, R_SP, 32);
+                e_stp_off(rcb, 12, 14, R_SP, 48);
+                e_mov64(rcb, 0, R_VM);
+                e_imm32(rcb, 1, fnId);
+                e_movz32(rcb, 2, 0, 0); /* isEpochMiss = 0 */
+                e_ldr64(rcb, 16, R_HELPERS, (uint32_t)offsetof(ChJitHelpers, recompileFn));
+                e_blr(rcb, 16);
+                e_ldp_off(rcb, 12, 14, R_SP, 48);
+                e_ldp_off(rcb, 10, 11, R_SP, 32);
+                e_ldp_off(rcb, 0, 1, R_SP, 16);
+                e_ldp_post(rcb, 29, 30, R_SP, 64);
+                e_ret(rcb);
+            }
+        }
+        if (epCnt < 4u) {
+            jc.epochRecompFlagPtr = (uint32_t *)ch_jit_alloc_data(jst, sizeof(uint32_t));
+            if (jc.epochRecompFlagPtr != NULL) {
+                /* Wait 1024 epoch-mismatch executions before recompiling so every ChPic4 /
+                 * megaGetCache / CONSTRUCT site in this function re-warms to the new picEpoch! */
+                *jc.epochRecompFlagPtr = 1024u;
+                jc.epochRecompStubColdIdx = jc.coldB.len;
+                JitBuf *rcb = &jc.coldB;
+                e_imm64(rcb, 9, (uint64_t)(uintptr_t)jc.epochRecompFlagPtr);
+                e_ldr32(rcb, 13, 9, 0);
+                uint32_t brAlreadyFired = e_cbz32_raw(rcb, 13, 0);
+                e_sub32_imm(rcb, 13, 13, 1);
+                e_str32(rcb, 13, 9, 0);
+                uint32_t brWaitWarm = e_cbnz32_raw(rcb, 13, 0);
+                e_stp_pre(rcb, 29, 30, R_SP, -64);
+                e_stp_off(rcb, 0, 1, R_SP, 16);
+                e_stp_off(rcb, 10, 11, R_SP, 32);
+                e_stp_off(rcb, 12, 14, R_SP, 48);
+                e_mov64(rcb, 0, R_VM);
+                e_imm32(rcb, 1, fnId);
+                e_movz32(rcb, 2, 1, 0); /* isEpochMiss = 1 */
+                e_ldr64(rcb, 16, R_HELPERS, (uint32_t)offsetof(ChJitHelpers, recompileFn));
+                e_blr(rcb, 16);
+                e_ldp_off(rcb, 12, 14, R_SP, 48);
+                e_ldp_off(rcb, 10, 11, R_SP, 32);
+                e_ldp_off(rcb, 0, 1, R_SP, 16);
+                e_ldp_post(rcb, 29, 30, R_SP, 64);
+                uint32_t epRet = rcb->len;
+                patch_b19_local(rcb, brAlreadyFired, epRet);
+                patch_b19_local(rcb, brWaitWarm, epRet);
+                e_ret(rcb);
+            }
+        }
     }
-    if (jc.usesConsts) {
-        e_ldr64(&jc.coldB, 25, R_SP, 32);
-    }
-    e_ldp_off(&jc.coldB, 20, 22, R_SP, 16);
-    e_ldp_post(&jc.coldB, 29, 30, R_SP, (int32_t)jc.frameBytes);
-    e_ret(&jc.coldB);
 
     /* Unwind stub for try/catch */
     uint32_t *catchTable = NULL;
@@ -11200,7 +14215,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
     /* --- Entry 0: Public ChAotFn Wrapper (0 .. CH_JIT_FAST_ENTRY_WORDS-1) --- */
     JitBuf *b = &jc.mainB;
     e_stp_pre(b, 29, 30, R_SP, -112);
-    e_mov64(b, 29, R_SP);
+    e_add64_imm(b, 29, R_SP, 0);
     e_stp_off(b, 19, 20, R_SP, 16);
     e_stp_off(b, 21, 22, R_SP, 32);
     e_stp_off(b, 23, 24, R_SP, 48);
@@ -11238,7 +14253,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
 
     /* --- Entry 1: fastEntry (x0 = fp, x1 = regs; returns w0 = status, x1 = retVal) --- */
     e_stp_pre(b, 29, 30, R_SP, -(int32_t)jc.frameBytes);
-    e_mov64(b, 29, R_SP);
+    e_add64_imm(b, 29, R_SP, 0);
     e_stp_off(b, 20, 22, R_SP, 16);
     if (jc.usesConsts) {
         e_str64(b, 25, R_SP, 32);
@@ -11252,21 +14267,38 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
         e_imm64(b, R_CONSTS, (uint64_t)(uintptr_t)fm->consts);
     }
 
-    /* Profiler/debugger check -> delegate cleanly to interpreter */
-    e_ldr32(b, 9, R_VM, (uint32_t)offsetof(ChVmState, debugFlags));
-    e_tst32_0x03(b, 9);
-    uint32_t dbgCold = jc.coldB.len;
-    uint32_t brDbg = e_bcond_raw(b, A64_NE, 0);
-    jc_add_fixup(&jc, 0, brDbg, FIX_BC19, TGT_COLD, dbgCold);
-    e_mov64(&jc.coldB, 0, R_VM);
-    e_mov64(&jc.coldB, 1, R_FP);
-    e_add64_imm(&jc.coldB, 2, R_SP, jc.scratch0Off);
-    e_call_helper(&jc.coldB, (uint32_t)offsetof(ChJitHelpers, dispatchInterpreted));
-    e_ldr64(&jc.coldB, 1, R_SP, jc.scratch0Off);
-    uint32_t brDbgRet = e_b_raw(&jc.coldB, 0);
-    jc_add_fixup(&jc, 1, brDbgRet, FIX_B26, TGT_RET_EPIL, 0);
-
-    jit_emit_backedge_fuel(&jc, b);
+    /* Combined 64-bit check of hasFuelLimit (low 32) | (debugFlags & 3) (bits 32..33) in 3 instructions!
+     * Masking with 0x00000003FFFFFFFF ignores CH_DEBUG_FLAG_JIT (bit 2 of debugFlags == bit 34 of x9)! */
+    _Static_assert(offsetof(ChVmState, debugFlags) == offsetof(ChVmState, hasFuelLimit) + 4u &&
+                   (offsetof(ChVmState, hasFuelLimit) & 7u) == 0u,
+                   "JIT combined fuel/debug entry check requires adjacent 8-byte-aligned fields");
+    e_ldr64(b, 9, R_VM, (uint32_t)offsetof(ChVmState, hasFuelLimit));
+    jb_emit(b, 0xF240853Fu); /* tst x9, #0x00000003FFFFFFFF */
+    uint32_t dbgFuelCold = jc.coldB.len;
+    uint32_t brDbgFuel = e_bcond_raw(b, A64_NE, 0);
+    jc_add_fixup(&jc, 0, brDbgFuel, FIX_BC19, TGT_COLD, dbgFuelCold);
+    {
+        JitBuf *dcb = &jc.coldB;
+        e_ldr32(dcb, 10, R_VM, (uint32_t)offsetof(ChVmState, debugFlags));
+        e_tst32_0x03(dcb, 10);
+        uint32_t brNotDbg = e_bcond_raw(dcb, A64_EQ, 0);
+        e_mov64(dcb, 0, R_VM);
+        e_mov64(dcb, 1, R_FP);
+        e_add64_imm(dcb, 2, R_SP, jc.scratch0Off);
+        e_call_helper(dcb, (uint32_t)offsetof(ChJitHelpers, dispatchInterpreted));
+        e_ldr64(dcb, 1, R_SP, jc.scratch0Off);
+        jc_add_fixup(&jc, 1, e_b_raw(dcb, 0), FIX_B26, TGT_RET_EPIL, 0);
+        patch_b19_local(dcb, brNotDbg, dcb->len);
+        e_ldr32(dcb, 10, R_VM, (uint32_t)offsetof(ChVmState, hasFuelLimit));
+        uint32_t brNoFuel = e_cbz32_raw(dcb, 10, 0);
+        e_mov64(dcb, 0, R_VM);
+        e_call_helper(dcb, (uint32_t)offsetof(ChJitHelpers, fuelTick));
+        uint32_t brFuelOk = e_cbz32_raw(dcb, 0, 0);
+        jc_add_fixup(&jc, 1, e_b_raw(dcb, 0), FIX_B26, TGT_RET_EPIL, 0);
+        patch_b19_local(dcb, brNoFuel, dcb->len);
+        patch_b19_local(dcb, brFuelOk, dcb->len);
+        jc_add_fixup(&jc, 1, e_b_raw(dcb, 0), FIX_B26, TGT_MAIN, b->len);
+    }
 
     /* Track cold->generic bailout fixups from promoted loops */
     uint32_t genericFixups[512]; /* pairs: (coldWordIdx, targetPc) */
@@ -11277,16 +14309,54 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
         jc.mainB.zeroX21OnHelper = 1u;
         jc.coldB.zeroX21OnHelper = 1u;
     }
+    if (jc.thisOnlyCache) {
+        /* Pre-populate x21 = thisObjPtr and w24 = thisShape inline in mainB prologue so the
+         * first `this.*` access NEVER bounces 512 KiB into coldB bbReloadCold! */
+        e_ldr64(b, 0, R_FP, (uint32_t)offsetof(ChCallFrame, thisVal));
+        e_lsr64(b, 9, 0, 48);
+        e_cmp32_val(b, 9, 0xFFFEu, 10);
+        uint32_t brT1 = e_bcond_raw(b, A64_NE, 0);
+        e_mov32(b, 9, 0);
+        uint32_t brT2 = e_cbz32_raw(b, 9, 0);
+        e_add64_uxtw(b, 21, R_CAGE, 9, 0);
+        e_ldr8(b, 9, 21, (uint32_t)offsetof(ChCellHeader, kind));
+        e_cmp32_imm(b, 9, CH_CELL_OBJECT);
+        uint32_t brT3 = e_bcond_raw(b, A64_NE, 0);
+        e_ldr32(b, 24, 21, (uint32_t)offsetof(ChCellHeader, extra));
+        uint32_t brTOk = e_b_raw(b, 0);
+        uint32_t tFail = b->len;
+        patch_b19_local(b, brT1, tFail);
+        patch_b19_local(b, brT2, tFail);
+        patch_b19_local(b, brT3, tFail);
+        e_mov64(b, 21, R_ZR);
+        patch_b26_local(b, brTOk, b->len);
+        jc.bbObjIsThis = 1;
+        jc.x21KnownZero = 0;
+    }
     kn_clear_all(&jc);
+    nullish_clear_all(&jc);
     reg_global_clear_all(&jc);
     reg_peek_clear_all(&jc);
     bb_clear_all(&jc);
     uint32_t pc = 0;
     while (pc < codeLen && !jc.fail && !jc.mainB.oom && !jc.coldB.oom) {
         if (isTarget[pc]) {
-            kn_clear_all(&jc); reg_global_clear_all(&jc); reg_peek_clear_all(&jc); bb_clear_all(&jc);
+            kn_clear_all(&jc); nullish_clear_all(&jc); reg_global_clear_all(&jc); reg_peek_clear_all(&jc); bb_clear_all(&jc);
+            jc.x21KnownZero = 0;
         }
         jc.pcOff[pc] = b->len;
+
+        /* If this PC is the outer header of a 2D diagonal-wavefront grid stencil, emit it FIRST! */
+        for (uint32_t si = 0; si < numStencils; si++) {
+            if (stencils[si].loopTopPc == pc) {
+                jit_emit_grid_stencil(&jc, b, fm, &stencils[si]);
+                kn_clear_all(&jc);
+                reg_global_clear_all(&jc);
+                reg_peek_clear_all(&jc);
+                bb_clear_all(&jc);
+                break;
+            }
+        }
 
         /* If this PC is the header of a promoted numeric loop, emit preheader + spec body FIRST! */
         for (uint32_t li = 0; li < numLoops; li++) {
@@ -11296,7 +14366,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 if (loops[li].isIntLoop) {
                     jit_emit_int_loop(&jc, b, &loops[li], fm, canon, isTarget, genericFixups, &genericFixCount);
                 } else {
-                    jit_emit_promoted_loop(&jc, b, &loops[li], fm, canon, isTarget, genericFixups, &genericFixCount);
+                    jit_emit_promoted_loop(&jc, b, vm, &loops[li], fm, canon, isTarget, genericFixups, &genericFixCount);
                 }
                 if (jc.hasBbObjCache) {
                     jc.mainB.zeroX21OnHelper = 1u;
@@ -11639,6 +14709,37 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                     uint32_t brJmp = e_bcond_raw(b, cond, 0);
                     jc_add_fixup(&jc, 0, brJmp, FIX_BC19, TGT_PC, targetPc);
                 }
+            } else if ((op == CH_OP_EQ || op == CH_OP_NEQ) && (nullish_get(&jc, rb) || nullish_get(&jc, rc))) {
+                /* Ultra-compact exact `x == null` / `x != null` (5 insns, 0 coldB, 0 helper!):
+                 * By ES262 IsLooselyEqual, x == null/undefined iff x === undefined || x === null. */
+                uint32_t valReg = nullish_get(&jc, rc) ? 0u : 1u;
+                int eqMeansTake = (op == CH_OP_EQ) ? (jmpOp == CH_OP_JMP_TRUE) : (jmpOp == CH_OP_JMP_FALSE);
+                e_cmp64(b, valReg, R_UNDEF);
+                uint32_t brN1 = e_bcond_raw(b, A64_EQ, 0);
+                e_imm64(b, 9, CH_ETAG_NULL);
+                e_cmp64(b, valReg, 9);
+                uint32_t brN2 = e_bcond_raw(b, A64_EQ, 0);
+                if (eqMeansTake) {
+                    /* Fall through on non-nullish, take branch on nullish */
+                    uint32_t brSkip = e_b_raw(b, 0);
+                    uint32_t takeBlk = b->len;
+                    patch_b19_local(b, brN1, takeBlk);
+                    patch_b19_local(b, brN2, takeBlk);
+                    if (jSbx < 0) jit_emit_backedge_fuel(&jc, b);
+                    uint32_t brTake = e_b_raw(b, 0);
+                    if (jSbx < 0 && genericPcOff[targetPc] != 0xFFFFFFFFu) patch_b26_local(b, brTake, genericPcOff[targetPc]);
+                    else jc_add_fixup(&jc, 0, brTake, FIX_B26, TGT_PC, targetPc);
+                    patch_b26_local(b, brSkip, b->len);
+                } else {
+                    /* Take branch on non-nullish (common loop continuation: while (x != null)!), fall through on nullish */
+                    if (jSbx < 0) jit_emit_backedge_fuel(&jc, b);
+                    uint32_t brTake = e_b_raw(b, 0);
+                    if (jSbx < 0 && genericPcOff[targetPc] != 0xFFFFFFFFu) patch_b26_local(b, brTake, genericPcOff[targetPc]);
+                    else jc_add_fixup(&jc, 0, brTake, FIX_B26, TGT_PC, targetPc);
+                    uint32_t fallBlk = b->len;
+                    patch_b19_local(b, brN1, fallBlk);
+                    patch_b19_local(b, brN2, fallBlk);
+                }
             } else if (op == CH_OP_STRICT_EQ || op == CH_OP_STRICT_NEQ || op == CH_OP_EQ || op == CH_OP_NEQ) {
                 int isStrict = (op == CH_OP_STRICT_EQ || op == CH_OP_STRICT_NEQ);
                 int eqMeansTake = (op == CH_OP_EQ || op == CH_OP_STRICT_EQ)
@@ -11747,6 +14848,65 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
             continue;
         }
 
+        /* Peephole 4: 3-way string concat `ADD t1, rA, rB; LOAD_STR rS, sIdx; ADD dst, t1, rS`
+         * Eliminates the short-lived intermediate string so high-survival graphs activate direct
+         * old-space allocation windows (LLP 0002). Falls back cleanly if rA & rB are both numbers. */
+        if (op == CH_OP_ADD && fm->strPool != NULL &&
+            pc + 2u < codeLen && !isTarget[pc + 1u] && !isTarget[pc + 2u] &&
+            (canon[pc + 1u] & 0xFFu) == CH_OP_LOAD_STR &&
+            (canon[pc + 2u] & 0xFFu) == CH_OP_ADD) {
+            const uint32_t wStr = canon[pc + 1u];
+            const uint32_t wAdd2 = canon[pc + 2u];
+            const uint32_t rS = (wStr >> 8) & 0xFFu;
+            const uint32_t sIdx = wStr >> 16;
+            const uint32_t dst2 = (wAdd2 >> 8) & 0xFFu;
+            const uint32_t b2 = (wAdd2 >> 16) & 0xFFu;
+            const uint32_t c2 = (wAdd2 >> 24) & 0xFFu;
+            if (sIdx < fm->numStrings && rS != a && b2 == a && c2 == rS &&
+                (a == dst2 || jit_reg_is_dead_at(canon, codeLen, hasTry, pc + 3u, a)) &&
+                (rS == dst2 || jit_reg_is_dead_at(canon, codeLen, hasTry, pc + 3u, rS))) {
+                uint32_t coldLoadStr = jc.coldB.len;
+                e_mov64(&jc.coldB, 0, R_VM);
+                e_mov64(&jc.coldB, 1, R_FP);
+                e_imm32(&jc.coldB, 2, sIdx);
+                e_add64_imm(&jc.coldB, 3, R_SP, jc.scratch0Off);
+                e_call_helper(&jc.coldB, (uint32_t)offsetof(ChJitHelpers, loadStr));
+                e_check_status_cold(&jc, &jc.coldB, 1);
+                e_ldr64(&jc.coldB, 3, R_SP, jc.scratch0Off);
+                uint32_t brGotStr = e_b_raw(&jc.coldB, 0);
+
+                e_imm64(b, 9, (uint64_t)(uintptr_t)(fm->strPool + sIdx));
+                e_ldr64(b, 3, 9, 0);
+                uint32_t brNeedStr = e_cbz64_raw(b, 3, 0);
+                jc_add_fixup(&jc, 0, brNeedStr, FIX_BC19, TGT_COLD, coldLoadStr);
+                jc_add_fixup(&jc, 1, brGotStr, FIX_B26, TGT_MAIN, b->len);
+
+                e_mov64(b, 0, R_VM);
+                e_load_reg(b, 1, rb);
+                e_load_reg(b, 2, rc);
+                e_add64_imm(b, 4, R_SP, jc.scratch0Off);
+                e_call_helper(b, (uint32_t)offsetof(ChJitHelpers, concat3));
+                e_check_status_cold(&jc, b, 0);
+                e_ldr64(b, 0, R_SP, jc.scratch0Off);
+                e_store_reg(b, 0, dst2);
+                kn_clr(&jc, dst2);
+                jc.regGlobalIc[dst2] = -1;
+                jc.regPeekValid[dst2] = 0u;
+                bb_obj_clear(&jc);
+                pc += 3u;
+                continue;
+            }
+        }
+
+        if (op != CH_OP_NOP && op != CH_OP_JMP && op != CH_OP_JMP_FALSE && op != CH_OP_JMP_TRUE &&
+            op != CH_OP_SET_PROP && op != CH_OP_SET_ELEM && op != CH_OP_SET_GLOBAL &&
+            op != CH_OP_STORE_CELL && op != CH_OP_SET_CL_UPVAL && op != CH_OP_ARRAY_PUSH &&
+            op != CH_OP_RET && op != CH_OP_THROW && op != CH_OP_ENTER_TRY && op != CH_OP_LEAVE_TRY &&
+            op != CH_OP_SET_PROTO && op != CH_OP_SWITCH_INT && op != CH_OP_SWITCH_STR &&
+            op != CH_OP_MOVE && op != CH_OP_LOAD_IMM) {
+            nullish_clr(&jc, a);
+        }
+
         switch (op) {
             case CH_OP_NOP: break;
 
@@ -11781,6 +14941,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                     e_store_reg(b, 0, a);
                 }
                 kn_clr(&jc, a);
+                if (rb <= 1u) nullish_set(&jc, a); else nullish_clr(&jc, a);
                 break;
 
             case CH_OP_LOAD_STR: {
@@ -11815,6 +14976,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                     e_load_reg(b, 0, rb);
                     e_store_reg(b, 0, a);
                     if (kn_get(&jc, rb)) kn_set(&jc, a); else kn_clr(&jc, a);
+                    if (nullish_get(&jc, rb)) nullish_set(&jc, a); else nullish_clr(&jc, a);
                 }
                 break;
 
@@ -12020,6 +15182,26 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
 
             case CH_OP_LT: case CH_OP_LE: case CH_OP_GT: case CH_OP_GE:
             case CH_OP_EQ: case CH_OP_NEQ: case CH_OP_STRICT_EQ: case CH_OP_STRICT_NEQ: {
+                if ((op == CH_OP_EQ || op == CH_OP_NEQ) && (nullish_get(&jc, rb) || nullish_get(&jc, rc))) {
+                    uint32_t vReg = nullish_get(&jc, rc) ? rb : rc;
+                    int eqIsTrue = (op == CH_OP_EQ);
+                    e_load_reg(b, 0, vReg);
+                    e_cmp64(b, 0, R_UNDEF);
+                    uint32_t brN1 = e_bcond_raw(b, A64_EQ, 0);
+                    e_imm64(b, 9, CH_ETAG_NULL);
+                    e_cmp64(b, 0, 9);
+                    uint32_t brN2 = e_bcond_raw(b, A64_EQ, 0);
+                    e_imm64(b, 0, eqIsTrue ? CH_ETAG_FALSE : CH_ETAG_TRUE);
+                    uint32_t brDoneN = e_b_raw(b, 0);
+                    uint32_t isNBlk = b->len;
+                    patch_b19_local(b, brN1, isNBlk);
+                    patch_b19_local(b, brN2, isNBlk);
+                    e_imm64(b, 0, eqIsTrue ? CH_ETAG_TRUE : CH_ETAG_FALSE);
+                    patch_b26_local(b, brDoneN, b->len);
+                    e_store_reg(b, 0, a);
+                    kn_clr(&jc, a);
+                    break;
+                }
                 int knB = kn_get(&jc, rb), knC = kn_get(&jc, rc);
                 uint32_t coldIdx = jc.coldB.len;
                 uint32_t brBack = 0;
@@ -12159,6 +15341,8 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                     uint64_t hdrWord = (uint64_t)CH_CELL_OBJECT | ((uint64_t)cap << 16);
                     e_imm64(b, 11, hdrWord);
                     e_str64(b, 11, 10, 0);
+                    e_ldr8(b, 11, R_VM, (uint32_t)offsetof(ChVmState, allocFlags));
+                    e_str8(b, 11, 10, 1);
                     e_str32(b, R_ZR, 10, (uint32_t)offsetof(ChObjectCell, overflow));
                     e_ldr32(b, 11, R_VM, (uint32_t)offsetof(ChVmState, objectProto));
                     e_str32(b, 11, 10, (uint32_t)offsetof(ChObjectCell, proto));
@@ -12227,6 +15411,9 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                     uint64_t storHdr = (uint64_t)storKind | ((uint64_t)cap << 32);
                     e_imm64(b, 11, storHdr);
                     e_str64(b, 11, 10, arrSize);
+                    e_ldr8(b, 11, R_VM, (uint32_t)offsetof(ChVmState, allocFlags));
+                    e_str8(b, 11, 10, 1);
+                    e_str8(b, 11, 10, arrSize + 1u);
                     /* stor.len = 0, stor.pad = 0 (expando MUST be 0 per LLP 0002!) */
                     e_str64(b, R_ZR, 10, arrSize + 8u);
                     if (rc == CH_ELEM_PACKED_SV) {
@@ -12249,41 +15436,219 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
             }
 
             case CH_OP_NEW_OBJ_BUF: {
-                e_mov64(b, 0, R_VM);
-                e_mov64(b, 1, R_FP);
-                e_imm32(b, 2, bx);
-                e_add64_imm(b, 3, R_SP, jc.scratch0Off);
-                e_call_helper(b, (uint32_t)offsetof(ChJitHelpers, newObjBuf));
-                e_check_status_cold(&jc, b, 0);
-                e_ldr64(b, 0, R_SP, jc.scratch0Off);
-                e_store_reg(b, 0, a);
+                uint32_t coldIdx = jc.coldB.len;
+                e_mov64(&jc.coldB, 0, R_VM);
+                e_mov64(&jc.coldB, 1, R_FP);
+                e_imm32(&jc.coldB, 2, bx);
+                e_add64_imm(&jc.coldB, 3, R_SP, jc.scratch0Off);
+                e_call_helper(&jc.coldB, (uint32_t)offsetof(ChJitHelpers, newObjBuf));
+                e_check_status_cold(&jc, &jc.coldB, 1);
+                e_ldr64(&jc.coldB, 0, R_SP, jc.scratch0Off);
+                e_store_reg(&jc.coldB, 0, a);
+                uint32_t brBack = e_b_raw(&jc.coldB, 0);
+
+                const ChLitBufTable *ltbl = fm->litBuf;
+                int inlinedObjBuf = 0;
+                if (ltbl != NULL && bx < ltbl->objCount && ltbl->objCache != NULL &&
+                    ltbl->objCache[bx].shapeId != 0u) {
+                    const ChLitObjDesc desc = ltbl->objs[bx];
+                    const uint32_t cnt = desc.count;
+                    const uint32_t cap = desc.inlineCap;
+                    if (cnt <= 8u && cap <= 16u && cap >= cnt &&
+                        (uint64_t)desc.entryOffset + (uint64_t)cnt <= (uint64_t)ltbl->objEntryCount) {
+                        uint32_t svs[16];
+                        int allConstSv = 1;
+                        for (uint32_t i = 0; i < cnt; i++) {
+                            uint32_t pk = ltbl->objEntries[desc.entryOffset + i].packed;
+                            uint32_t k = pk & 7u;
+                            if (k == CH_LIT_SMI) svs[i] = pk;
+                            else if (k == CH_LIT_FALSE) svs[i] = CH_SV_FALSE;
+                            else if (k == CH_LIT_TRUE) svs[i] = CH_SV_TRUE;
+                            else if (k == CH_LIT_NULL) svs[i] = CH_SV_NULL;
+                            else if (k == CH_LIT_UNDEFINED) svs[i] = CH_SV_UNDEFINED;
+                            else { allConstSv = 0; break; }
+                        }
+                        if (allConstSv) {
+                            for (uint32_t i = cnt; i < cap; i++) svs[i] = CH_SV_UNDEFINED;
+                            inlinedObjBuf = 1;
+                            const uint32_t shId = ltbl->objCache[bx].shapeId;
+                            const uint32_t objSz = (uint32_t)(((sizeof(ChObjectCell) + (size_t)cap * 4u) + 7u) & ~7u);
+
+                            e_ldr32(b, 9, R_VM, (uint32_t)offsetof(ChVmState, gcStress));
+                            jc_add_fixup(&jc, 0, e_cbnz32_raw(b, 9, 0), FIX_BC19, TGT_COLD, coldIdx);
+                            e_ldr32(b, 0, R_VM, (uint32_t)offsetof(ChVmState, nurseryPtr));
+                            e_add32_imm(b, 9, 0, objSz);
+                            e_ldr32(b, 10, R_VM, (uint32_t)offsetof(ChVmState, nurseryEnd));
+                            e_cmp32(b, 9, 10);
+                            jc_add_fixup(&jc, 0, e_bcond_raw(b, A64_HI, 0), FIX_BC19, TGT_COLD, coldIdx);
+                            e_str32(b, 9, R_VM, (uint32_t)offsetof(ChVmState, nurseryPtr));
+
+                            e_add64_uxtw(b, 10, R_CAGE, 0, 0);
+                            uint64_t objHdr = (uint64_t)CH_CELL_OBJECT | ((uint64_t)cap << 16) | ((uint64_t)shId << 32);
+                            e_imm64(b, 9, objHdr);
+                            e_str64(b, 9, 10, 0);
+                            e_ldr8(b, 9, R_VM, (uint32_t)offsetof(ChVmState, allocFlags));
+                            e_str8(b, 9, 10, 1);
+                            e_str32(b, R_ZR, 10, (uint32_t)offsetof(ChObjectCell, overflow));
+                            e_ldr32(b, 9, R_VM, (uint32_t)offsetof(ChVmState, objectProto));
+                            e_str32(b, 9, 10, (uint32_t)offsetof(ChObjectCell, proto));
+                            uint32_t s = 0;
+                            for (; s + 1u < cap; s += 2u) {
+                                uint64_t pair = (uint64_t)svs[s] | ((uint64_t)svs[s + 1u] << 32);
+                                e_imm64(b, 9, pair);
+                                e_str64(b, 9, 10, (uint32_t)sizeof(ChObjectCell) + s * 4u);
+                            }
+                            if (s < cap) {
+                                e_imm32(b, 9, svs[s]);
+                                e_str32(b, 9, 10, (uint32_t)sizeof(ChObjectCell) + s * 4u);
+                            }
+                            e_movk64(b, 0, 0xFFFEu, 3);
+                            e_store_reg(b, 0, a);
+                        }
+                    }
+                }
+                if (!inlinedObjBuf) {
+                    jc_add_fixup(&jc, 0, e_b_raw(b, 0), FIX_B26, TGT_COLD, coldIdx);
+                }
+                jc_add_fixup(&jc, 1, brBack, FIX_B26, TGT_MAIN, b->len);
                 kn_clr(&jc, a);
                 bb_obj_clear(&jc);
                 break;
             }
 
             case CH_OP_NEW_ARR_BUF: {
-                e_mov64(b, 0, R_VM);
-                e_mov64(b, 1, R_FP);
-                e_imm32(b, 2, bx);
-                e_add64_imm(b, 3, R_SP, jc.scratch0Off);
-                e_call_helper(b, (uint32_t)offsetof(ChJitHelpers, newArrBuf));
-                e_check_status_cold(&jc, b, 0);
-                e_ldr64(b, 0, R_SP, jc.scratch0Off);
-                e_store_reg(b, 0, a);
+                uint32_t coldIdx = jc.coldB.len;
+                e_mov64(&jc.coldB, 0, R_VM);
+                e_mov64(&jc.coldB, 1, R_FP);
+                e_imm32(&jc.coldB, 2, bx);
+                e_add64_imm(&jc.coldB, 3, R_SP, jc.scratch0Off);
+                e_call_helper(&jc.coldB, (uint32_t)offsetof(ChJitHelpers, newArrBuf));
+                e_check_status_cold(&jc, &jc.coldB, 1);
+                e_ldr64(&jc.coldB, 0, R_SP, jc.scratch0Off);
+                e_store_reg(&jc.coldB, 0, a);
+                uint32_t brBack = e_b_raw(&jc.coldB, 0);
+
+                const ChLitBufTable *ltbl = fm->litBuf;
+                int inlinedArrBuf = 0;
+                if (ltbl != NULL && bx < ltbl->arrCount) {
+                    const ChLitArrDesc desc = ltbl->arrs[bx];
+                    const uint32_t cnt = desc.count;
+                    const uint32_t ek = desc.elemKind;
+                    if (cnt <= 16u &&
+                        ((ek == CH_ELEM_PACKED_SV && (desc.flags & CH_LIT_ARR_ALL_SMI) != 0u &&
+                          (uint64_t)desc.entryOffset + (uint64_t)cnt <= (uint64_t)ltbl->arrEntryCount) ||
+                         (ek == CH_ELEM_PACKED_DOUBLE &&
+                          (uint64_t)desc.entryOffset + (uint64_t)cnt <= (uint64_t)ltbl->doubleCount))) {
+                        inlinedArrBuf = 1;
+                        const uint32_t cap = cnt < 4u ? 4u : cnt;
+                        const uint32_t arrSz = (uint32_t)sizeof(ChArrayCell); /* 16 */
+                        const uint32_t stSz = (ek == CH_ELEM_PACKED_DOUBLE)
+                            ? (uint32_t)(sizeof(ChDoubleArrayCell) + (size_t)cap * 8u)
+                            : (uint32_t)((sizeof(ChSmallValueArrayCell) + (size_t)cap * 4u + 7u) & ~(size_t)7u);
+                        const uint32_t totalSz = arrSz + stSz;
+
+                        e_ldr32(b, 9, R_VM, (uint32_t)offsetof(ChVmState, gcStress));
+                        jc_add_fixup(&jc, 0, e_cbnz32_raw(b, 9, 0), FIX_BC19, TGT_COLD, coldIdx);
+                        e_ldr32(b, 0, R_VM, (uint32_t)offsetof(ChVmState, nurseryPtr)); /* arrOff */
+                        e_add32_imm(b, 9, 0, totalSz);
+                        e_ldr32(b, 10, R_VM, (uint32_t)offsetof(ChVmState, nurseryEnd));
+                        e_cmp32(b, 9, 10);
+                        jc_add_fixup(&jc, 0, e_bcond_raw(b, A64_HI, 0), FIX_BC19, TGT_COLD, coldIdx);
+                        e_str32(b, 9, R_VM, (uint32_t)offsetof(ChVmState, nurseryPtr));
+
+                        e_add64_uxtw(b, 10, R_CAGE, 0, 0); /* arrPtr */
+                        e_add32_imm(b, 12, 0, arrSz);      /* stOff */
+                        uint64_t arrHdr = (uint64_t)CH_CELL_ARRAY | ((uint64_t)ek << 16) | ((uint64_t)cnt << 32);
+                        e_imm64(b, 11, arrHdr);
+                        e_str64(b, 11, 10, 0);
+                        e_str32(b, 12, 10, (uint32_t)offsetof(ChArrayCell, storage));
+                        e_ldr32(b, 11, R_VM, (uint32_t)offsetof(ChVmState, arrayProto));
+                        e_str32(b, 11, 10, (uint32_t)offsetof(ChArrayCell, proto));
+
+                        uint32_t storKind = (ek == CH_ELEM_PACKED_DOUBLE) ? CH_CELL_DOUBLE_ARRAY : CH_CELL_SV_ARRAY;
+                        uint64_t storHdr = (uint64_t)storKind | ((uint64_t)cap << 32);
+                        e_imm64(b, 11, storHdr);
+                        e_str64(b, 11, 10, arrSz);
+                        e_ldr8(b, 11, R_VM, (uint32_t)offsetof(ChVmState, allocFlags));
+                        e_str8(b, 11, 10, 1);
+                        e_str8(b, 11, 10, arrSz + 1u);
+                        /* stor.len = cnt, stor.pad = 0 (expando MUST be 0 per LLP 0002!) */
+                        e_imm64(b, 11, (uint64_t)cnt);
+                        e_str64(b, 11, 10, arrSz + 8u);
+
+                        if (ek == CH_ELEM_PACKED_DOUBLE) {
+                            const double *dbls = ltbl->doubles + desc.entryOffset;
+                            for (uint32_t i = 0; i < cnt; i++) {
+                                uint64_t bits = 0; memcpy(&bits, &dbls[i], 8u);
+                                e_imm64(b, 11, bits);
+                                e_str64(b, 11, 10, arrSz + (uint32_t)sizeof(ChDoubleArrayCell) + i * 8u);
+                            }
+                        } else {
+                            const uint32_t *ents = ltbl->arrEntries + desc.entryOffset;
+                            uint32_t nWords = (cap + 1u) & ~1u;
+                            for (uint32_t i = 0; i < nWords; i += 2u) {
+                                uint32_t v0 = (i < cnt) ? ents[i] : CH_SV_EMPTY;
+                                uint32_t v1 = (i + 1u < cnt) ? ents[i + 1u] : CH_SV_EMPTY;
+                                uint64_t pair = (uint64_t)v0 | ((uint64_t)v1 << 32);
+                                e_imm64(b, 11, pair);
+                                e_str64(b, 11, 10, arrSz + (uint32_t)sizeof(ChSmallValueArrayCell) + i * 4u);
+                            }
+                        }
+                        e_mov32(b, 0, 0);
+                        e_movk64(b, 0, 0xFFFEu, 3);
+                        e_store_reg(b, 0, a);
+                    }
+                }
+                if (!inlinedArrBuf) {
+                    jc_add_fixup(&jc, 0, e_b_raw(b, 0), FIX_B26, TGT_COLD, coldIdx);
+                }
+                jc_add_fixup(&jc, 1, brBack, FIX_B26, TGT_MAIN, b->len);
                 kn_clr(&jc, a);
-                bb_obj_clear(&jc);
+                if (!inlinedArrBuf) bb_obj_clear(&jc);
                 break;
             }
 
             case CH_OP_GET_PROP: {
                 pc++;
                 uint32_t ext = canon[pc];
+                uint32_t atomId = ext & 0xFFFFu;
                 uint32_t ic = ext >> 16;
-                int useBb = bb_is_cached(&jc, rb);
-                int popBb = (jc.hasBbObjCache && a != rb &&
-                             jit_reg_reused_as_obj_in_bb(canon, codeLen, isTarget, pc + 1u, rb, bb_is_this(&jc, rb))) ? 1 : 0;
-                jit_emit_get_prop_pic(&jc, b, a, rb, ext & 0xFFFFu, ic, useBb, popBb, fm, vm);
+                int isT = jc.thisOnlyCache ? bb_is_this(&jc, rb) : 0;
+                int cseReg = (jc.thisOnlyCache && isT && !jc.x21KnownZero) ? this_cse_find(&jc, atomId) : -1;
+                int useBb = 0, popBb = 0;
+                if (cseReg >= 0) {
+                    /* Intra-BB `this.<atom>` CSE hit: gated on `x21 != 0` (any getter/setter/GC/helper
+                     * zeroes x21, and intervening ops do not re-populate x21 while thisCse is non-empty). */
+                    uint32_t cseMissCold = jc.coldB.len;
+                    e_mov64(&jc.coldB, 0, R_VM);
+                    e_mov64(&jc.coldB, 1, R_FP);
+                    e_load_reg(&jc.coldB, 2, rb);
+                    e_imm32(&jc.coldB, 3, atomId);
+                    e_imm64(&jc.coldB, 4, (uint64_t)(uintptr_t)(fm->ics ? &fm->ics[ic] : NULL));
+                    e_add64_imm(&jc.coldB, 5, R_SP, jc.scratch0Off);
+                    e_call_helper(&jc.coldB, (uint32_t)offsetof(ChJitHelpers, getProp));
+                    e_check_status_cold(&jc, &jc.coldB, 1);
+                    e_ldr64(&jc.coldB, 0, R_SP, jc.scratch0Off);
+                    e_store_reg(&jc.coldB, 0, a);
+                    uint32_t brCseBack = e_b_raw(&jc.coldB, 0);
+
+                    uint32_t brCseMiss = e_cbz64_raw(b, 21, 0);
+                    jc_add_fixup(&jc, 0, brCseMiss, FIX_BC19, TGT_COLD, cseMissCold);
+                    if ((uint32_t)cseReg != a) {
+                        e_load_reg(b, 0, (uint32_t)cseReg);
+                        e_store_reg(b, 0, a);
+                    }
+                    jc_add_fixup(&jc, 1, brCseBack, FIX_B26, TGT_MAIN, b->len);
+                } else {
+                    int hadCse = jc.thisOnlyCache ? this_cse_any_valid(&jc) : 0;
+                    useBb = jc.thisOnlyCache ? (isT && !jc.x21KnownZero) : bb_is_cached(&jc, rb);
+                    popBb = jc.thisOnlyCache
+                        ? (isT && !hadCse)
+                        : ((jc.hasBbObjCache && a != rb &&
+                            jit_reg_reused_as_obj_in_bb(canon, codeLen, isTarget, pc + 1u, rb, bb_is_this(&jc, rb))) ? 1 : 0);
+                    jit_emit_get_prop_pic(&jc, b, a, rb, atomId, ic, useBb, popBb, fm, vm);
+                    if (isT && popBb) jc.x21KnownZero = 0;
+                }
                 uint32_t psv = 0;
                 if (jc.regPeekValid[rb] && fm->ics != NULL && ic < fm->numIcs &&
                     jit_peek_prop_sv(vm, jc.regPeekSv[rb], &fm->ics[ic], &psv)) {
@@ -12292,7 +15657,23 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 } else {
                     jc.regPeekValid[a] = 0u;
                 }
-                if (a == rb) {
+                if (jc.thisOnlyCache) {
+                    bb_kill_reg(&jc, a);
+                    if (isT) {
+                        if (cseReg >= 0) {
+                            if ((uint32_t)cseReg == a) this_cse_set(&jc, atomId, a);
+                        } else if (fm->ics != NULL && ic < fm->numIcs) {
+                            uint32_t e0k = fm->ics[ic].entries[0].kindEpoch & 0xFFu;
+                            uint32_t e0sh = fm->ics[ic].entries[0].shapeId;
+                            if (e0sh != 0u && e0sh != CH_PIC_MEGA_SENTINEL &&
+                                (e0k == CH_PIC_OWN_INLINE || e0k == CH_PIC_OWN_OVERFLOW ||
+                                 e0k == CH_PIC_PROTO_INLINE || e0k == CH_PIC_PROTO_DEEP_INLINE ||
+                                 e0k == CH_PIC_PROTO_OVERFLOW || e0k == CH_PIC_PROTO_ABSENT)) {
+                                this_cse_set(&jc, atomId, a);
+                            }
+                        }
+                    }
+                } else if (a == rb) {
                     bb_kill_reg(&jc, a);
                 } else if (popBb) {
                     if (!useBb) bb_set_obj(&jc, rb);
@@ -12307,16 +15688,41 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
             case CH_OP_SET_PROP: {
                 pc++;
                 uint32_t ext = canon[pc];
-                uint32_t rawAtom = (ext & 0xFFFFu) | (rc != 0u ? 0x80000000u : 0u);
-                int useBb = bb_is_cached(&jc, a);
-                int popBb = (jc.hasBbObjCache &&
-                             jit_reg_reused_as_obj_in_bb(canon, codeLen, isTarget, pc + 1u, a, bb_is_this(&jc, a))) ? 1 : 0;
-                jit_emit_set_prop_pic(&jc, b, a, rb, rawAtom, ext >> 16, useBb, popBb, fm, vm);
-                if (popBb) {
-                    if (!useBb) bb_set_obj(&jc, a);
-                } else if (!useBb) {
-                    /* SET_PROP on a non-cached obj could alias & mutate shape of old bbObj */
-                    bb_obj_clear(&jc);
+                uint32_t atomId = ext & 0xFFFFu;
+                uint32_t ic = ext >> 16;
+                uint32_t rawAtom = atomId | (rc != 0u ? 0x80000000u : 0u);
+                int isT = jc.thisOnlyCache ? bb_is_this(&jc, a) : 0;
+                int hadCse = jc.thisOnlyCache ? this_cse_any_valid(&jc) : 0;
+                int useBb = jc.thisOnlyCache ? (isT && !jc.x21KnownZero) : bb_is_cached(&jc, a);
+                int popBb = jc.thisOnlyCache
+                    ? (isT && !hadCse)
+                    : ((jc.hasBbObjCache &&
+                        jit_reg_reused_as_obj_in_bb(canon, codeLen, isTarget, pc + 1u, a, bb_is_this(&jc, a))) ? 1 : 0);
+                jit_emit_set_prop_pic(&jc, b, a, rb, rawAtom, ic, useBb, popBb, fm, vm);
+                if (jc.thisOnlyCache) {
+                    if (isT) {
+                        if (popBb) jc.x21KnownZero = 0;
+                        this_cse_kill_atom(&jc, atomId);
+                        if (fm->ics != NULL && ic < fm->numIcs) {
+                            uint32_t e0k = fm->ics[ic].entries[0].kindEpoch & 0xFFu;
+                            uint32_t e0sh = fm->ics[ic].entries[0].shapeId;
+                            if (e0sh != 0u && e0sh != CH_PIC_MEGA_SENTINEL &&
+                                (e0k == CH_PIC_OWN_INLINE || e0k == CH_PIC_OWN_OVERFLOW ||
+                                 e0k == CH_PIC_ADD_INLINE || e0k == CH_PIC_ADD_INLINE_PROTO)) {
+                                this_cse_set(&jc, atomId, rb);
+                            }
+                        }
+                    } else {
+                        /* SET_PROP on a non-this object could alias `this` */
+                        this_cse_clear_all(&jc);
+                    }
+                } else {
+                    if (popBb) {
+                        if (!useBb) bb_set_obj(&jc, a);
+                    } else if (!useBb) {
+                        /* SET_PROP on a non-cached obj could alias & mutate shape of old bbObj */
+                        bb_obj_clear(&jc);
+                    }
                 }
                 break;
             }
@@ -12498,6 +15904,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
             }
 
             case CH_OP_SET_ELEM: {
+                this_cse_clear_all(&jc);
                 uint32_t coldIdx = jc.coldB.len;
                 e_mov64(&jc.coldB, 0, R_VM);
                 e_mov64(&jc.coldB, 1, R_FP);
@@ -12663,8 +16070,38 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 e_add64_imm(b, 15, 14, (uint32_t)sizeof(ChSmallValueArrayCell));
                 e_ldr32_idx(b, 9, 15, 13);
                 e_cmp32_imm(b, 9, CH_SV_EMPTY);
+                /* Cold pristine-prototype check for filling CH_SV_EMPTY holes (e.g. `new Array(n); a[i] = v`)! */
+                uint32_t holeFillCold = jc.coldB.len;
                 uint32_t brSvHole = e_bcond_raw(b, A64_EQ, 0);
-                jc_add_fixup(&jc, 0, brSvHole, FIX_BC19, TGT_COLD, coldIdx);
+                jc_add_fixup(&jc, 0, brSvHole, FIX_BC19, TGT_COLD, holeFillCold);
+                uint32_t svPackMain = b->len;
+                {
+                    JitBuf *cb = &jc.coldB;
+                    /* Preserves x10 (arrPtr), x12 (storFlags), x13 (idx), x14 (storPtr), x15 (slots), x1 (val)! */
+                    e_ldr32(cb, 9, 10, (uint32_t)offsetof(ChArrayCell, proto));
+                    e_ldr32(cb, 11, R_VM, (uint32_t)offsetof(ChVmState, arrayProto));
+                    e_cmp32(cb, 9, 11);
+                    e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+                    e_cbz32_raw(cb, 9, (int32_t)coldIdx - (int32_t)cb->len);
+                    e_ldr32(cb, 2, R_VM, (uint32_t)offsetof(ChVmState, objectProto));
+                    e_cbz32_raw(cb, 2, (int32_t)coldIdx - (int32_t)cb->len);
+                    e_add64_uxtw(cb, 9, R_CAGE, 9, 0);
+                    e_ldr32(cb, 11, 9, (uint32_t)offsetof(ChCellHeader, extra));
+                    e_ldr32(cb, 0, R_VM, (uint32_t)offsetof(ChVmState, safeArrayProtoShape));
+                    e_cmp32(cb, 11, 0);
+                    e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+                    e_ldr32(cb, 11, 9, (uint32_t)offsetof(ChObjectCell, proto));
+                    e_cmp32(cb, 11, 2);
+                    e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+                    e_add64_uxtw(cb, 9, R_CAGE, 2, 0);
+                    e_ldr32(cb, 11, 9, (uint32_t)offsetof(ChCellHeader, extra));
+                    e_ldr32(cb, 0, R_VM, (uint32_t)offsetof(ChVmState, safeObjectProtoShape));
+                    e_cmp32(cb, 11, 0);
+                    e_bcond_raw(cb, A64_NE, (int32_t)coldIdx - (int32_t)cb->len);
+                    e_ldr32(cb, 11, 9, (uint32_t)offsetof(ChObjectCell, proto));
+                    e_cbnz32_raw(cb, 11, (int32_t)coldIdx - (int32_t)cb->len);
+                    jc_add_fixup(&jc, 1, e_b_raw(cb, 0), FIX_B26, TGT_MAIN, svPackMain);
+                }
                 e_pack_sv_inline(&jc, b, coldIdx, 1, 0, 12);
                 e_emit_wb_guard(&jc, b, 14, 12, coldIdx);
                 e_str32_idx(b, 2, 15, 13);
@@ -12819,6 +16256,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
             }
 
             case CH_OP_ARRAY_PUSH: {
+                this_cse_clear_all(&jc);
                 /* Inline push when arr is CH_CELL_ARRAY, flags clean, len < cap, nursery/SMI */
                 uint32_t coldIdx = jc.coldB.len;
                 e_mov64(&jc.coldB, 0, R_VM);
@@ -12919,6 +16357,12 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                     uint64_t hdrWord = (uint64_t)CH_CELL_CLOSURE | ((uint64_t)clFlags << 8) | ((uint64_t)upv << 16) | ((uint64_t)gfn << 32);
                     e_imm64(b, 11, hdrWord);
                     e_str64(b, 11, 10, 0);
+                    e_ldr8(b, 11, R_VM, (uint32_t)offsetof(ChVmState, allocFlags));
+                    if (clFlags != 0u) {
+                        e_imm32(b, 9, (uint32_t)clFlags);
+                        e_orr32_reg(b, 11, 11, 9);
+                    }
+                    e_str8(b, 11, 10, 1);
                     e_str64(b, R_ZR, 10, 8); /* env = 0, pad = 0 */
                     if (upv > 0u) {
                         uint64_t undef2 = ((uint64_t)CH_SV_UNDEFINED << 32) | (uint64_t)CH_SV_UNDEFINED;
@@ -12996,6 +16440,8 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 e_add64_uxtw(b, 10, R_CAGE, 0, 0);
                 e_movz64(b, 11, CH_CELL_UPVAL_CELL, 0);
                 e_str64(b, 11, 10, 0);
+                e_ldr8(b, 11, R_VM, (uint32_t)offsetof(ChVmState, allocFlags));
+                e_str8(b, 11, 10, 1);
                 e_str32(b, 2, 10, (uint32_t)offsetof(ChUpvalCell, slot));
                 e_str32(b, R_ZR, 10, (uint32_t)offsetof(ChUpvalCell, pad));
                 e_mov32(b, 0, 0);
@@ -13071,137 +16517,141 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 uint32_t brBack = e_b_raw(&jc.coldB, 0);
 
                 /* Hybrid baked fast path for warmed immutable globalObj / globalLexEnv shapes
-                 * (0 IC memory loads, 0 picEpoch loads!), falling through to dynamic IC on shape change! */
+                 * (0 IC memory loads, 0 picEpoch loads!). Dynamic IC lives in coldB when warmed or empty! */
                 if (fm->ics != NULL && icIdx < fm->numIcs) {
-                    uint32_t brBakedHit = 0;
                     int hasBakedGlobal = 0;
-                    {
-                        const ChPicEntry ge = fm->ics[icIdx].entries[0];
-                        uint32_t gek = ge.kindEpoch & 0xFFu;
-                        if (ge.shapeId != 0u && (ge.kindEpoch >> 8) == vm->picEpoch &&
-                            (gek == CH_PIC_OWN_OVERFLOW || gek == CH_PIC_OWN_INLINE ||
-                             gek == CH_PIC_GLOBAL_LEX_INLINE || gek == CH_PIC_GLOBAL_LEX_OVERFLOW)) {
-                            uint32_t failB[4]; uint32_t failC = 0;
-                            uint32_t vmOff = (gek == CH_PIC_OWN_OVERFLOW || gek == CH_PIC_OWN_INLINE)
-                                ? (uint32_t)offsetof(ChVmState, globalObj)
-                                : (uint32_t)offsetof(ChVmState, globalLexEnv);
-                            e_ldr32(b, 10, R_VM, vmOff);
+                    const ChPicEntry ge = fm->ics[icIdx].entries[0];
+                    uint32_t gek = ge.kindEpoch & 0xFFu;
+                    int splitGlob = (ge.shapeId == 0u) ? 1 : 0;
+                    uint32_t failB[4]; uint32_t failC = 0;
+                    if (ge.shapeId != 0u && (ge.kindEpoch >> 8) == vm->picEpoch &&
+                        (gek == CH_PIC_OWN_OVERFLOW || gek == CH_PIC_OWN_INLINE ||
+                         gek == CH_PIC_GLOBAL_LEX_INLINE || gek == CH_PIC_GLOBAL_LEX_OVERFLOW)) {
+                        uint32_t vmOff = (gek == CH_PIC_OWN_OVERFLOW || gek == CH_PIC_OWN_INLINE)
+                            ? (uint32_t)offsetof(ChVmState, globalObj)
+                            : (uint32_t)offsetof(ChVmState, globalLexEnv);
+                        e_ldr32(b, 10, R_VM, vmOff);
+                        failB[failC++] = e_cbz32_raw(b, 10, 0);
+                        e_add64_uxtw(b, 10, R_CAGE, 10, 0);
+                        e_ldr32(b, 9, 10, (uint32_t)offsetof(ChCellHeader, extra));
+                        e_cmp32_val(b, 9, ge.shapeId, 11);
+                        failB[failC++] = e_bcond_raw(b, A64_NE, 0);
+                        if (gek == CH_PIC_OWN_OVERFLOW || gek == CH_PIC_GLOBAL_LEX_OVERFLOW) {
+                            e_ldr32(b, 10, 10, (uint32_t)offsetof(ChObjectCell, overflow));
                             failB[failC++] = e_cbz32_raw(b, 10, 0);
                             e_add64_uxtw(b, 10, R_CAGE, 10, 0);
-                            e_ldr32(b, 9, 10, (uint32_t)offsetof(ChCellHeader, extra));
-                            e_cmp32_val(b, 9, ge.shapeId, 11);
-                            failB[failC++] = e_bcond_raw(b, A64_NE, 0);
-                            if (gek == CH_PIC_OWN_OVERFLOW || gek == CH_PIC_GLOBAL_LEX_OVERFLOW) {
-                                e_ldr32(b, 10, 10, (uint32_t)offsetof(ChObjectCell, overflow));
-                                failB[failC++] = e_cbz32_raw(b, 10, 0);
-                                e_add64_uxtw(b, 10, R_CAGE, 10, 0);
-                                e_ldr32(b, 0, 10, (uint32_t)sizeof(ChSmallValueArrayCell) + ge.slot * 4u);
-                            } else {
-                                e_ldr32(b, 0, 10, (uint32_t)sizeof(ChObjectCell) + ge.slot * 4u);
-                            }
-                            if (gek == CH_PIC_GLOBAL_LEX_INLINE || gek == CH_PIC_GLOBAL_LEX_OVERFLOW) {
-                                e_cmp32_imm(b, 0, CH_SV_EMPTY);
-                                failB[failC++] = e_bcond_raw(b, A64_EQ, 0);
-                            }
-                            brBakedHit = e_b_raw(b, 0);
-                            hasBakedGlobal = 1;
-                            for (uint32_t f = 0; f < failC; f++) patch_b19_local(b, failB[f], b->len);
+                            e_ldr32(b, 0, 10, (uint32_t)sizeof(ChSmallValueArrayCell) + ge.slot * 4u);
+                        } else {
+                            e_ldr32(b, 0, 10, (uint32_t)sizeof(ChObjectCell) + ge.slot * 4u);
                         }
+                        if (gek == CH_PIC_GLOBAL_LEX_INLINE || gek == CH_PIC_GLOBAL_LEX_OVERFLOW) {
+                            e_cmp32_imm(b, 0, CH_SV_EMPTY);
+                            failB[failC++] = e_bcond_raw(b, A64_EQ, 0);
+                        }
+                        hasBakedGlobal = 1;
+                        splitGlob = 1;
                     }
 
-                    e_imm64(b, 11, (uint64_t)(uintptr_t)&fm->ics[icIdx]);
-                    e_ldr32(b, 13, 11, (uint32_t)offsetof(ChPicEntry, kindEpoch));
-                    e_ldr32(b, 9, R_VM, (uint32_t)offsetof(ChVmState, picEpoch));
-                    e_lsr32(b, 12, 13, 8);
-                    e_cmp32(b, 12, 9);
-                    uint32_t brEp = e_bcond_raw(b, A64_NE, 0);
-                    jc_add_fixup(&jc, 0, brEp, FIX_BC19, TGT_COLD, coldIdx);
-                    e_and32_ff(b, 13, 13);
-                    e_ldr32(b, 14, 11, (uint32_t)offsetof(ChPicEntry, shapeId));
-                    e_ldr32(b, 15, 11, (uint32_t)offsetof(ChPicEntry, slot));
+                    JitBuf *gb = splitGlob ? &jc.coldB : b;
+                    uint8_t gStr = splitGlob ? 1u : 0u;
+                    uint32_t dynGlobStart = gb->len;
+                    if (hasBakedGlobal) {
+                        for (uint32_t f = 0; f < failC; f++) jc_add_fixup(&jc, 0, failB[f], FIX_BC19, TGT_COLD, dynGlobStart);
+                    } else if (splitGlob) {
+                        jc_add_fixup(&jc, 0, e_b_raw(b, 0), FIX_B26, TGT_COLD, dynGlobStart);
+                    }
+
+                    e_imm64(gb, 11, (uint64_t)(uintptr_t)&fm->ics[icIdx]);
+                    e_ldr32(gb, 13, 11, (uint32_t)offsetof(ChPicEntry, kindEpoch));
+                    e_ldr32(gb, 9, R_VM, (uint32_t)offsetof(ChVmState, picEpoch));
+                    e_lsr32(gb, 12, 13, 8);
+                    e_cmp32(gb, 12, 9);
+                    jc_add_fixup(&jc, gStr, e_bcond_raw(gb, A64_NE, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_and32_ff(gb, 13, 13);
+                    e_ldr32(gb, 14, 11, (uint32_t)offsetof(ChPicEntry, shapeId));
+                    e_ldr32(gb, 15, 11, (uint32_t)offsetof(ChPicEntry, slot));
 
                     /* CH_PIC_OWN_OVERFLOW (2) - most common for user globals! */
-                    e_cmp32_imm(b, 13, CH_PIC_OWN_OVERFLOW);
-                    uint32_t brNotGO = e_bcond_raw(b, A64_NE, 0);
-                    e_ldr32(b, 10, R_VM, (uint32_t)offsetof(ChVmState, globalObj));
-                    uint32_t brGOZ = e_cbz32_raw(b, 10, 0);
-                    jc_add_fixup(&jc, 0, brGOZ, FIX_BC19, TGT_COLD, coldIdx);
-                    e_add64_uxtw(b, 10, R_CAGE, 10, 0);
-                    e_ldr32(b, 9, 10, (uint32_t)offsetof(ChCellHeader, extra));
-                    e_cmp32(b, 9, 14);
-                    uint32_t brGOSh = e_bcond_raw(b, A64_NE, 0);
-                    jc_add_fixup(&jc, 0, brGOSh, FIX_BC19, TGT_COLD, coldIdx);
-                    e_ldr32(b, 10, 10, (uint32_t)offsetof(ChObjectCell, overflow));
-                    uint32_t brGONo = e_cbz32_raw(b, 10, 0);
-                    jc_add_fixup(&jc, 0, brGONo, FIX_BC19, TGT_COLD, coldIdx);
-                    e_add64_uxtw(b, 10, R_CAGE, 10, 0);
-                    e_add64_imm(b, 10, 10, (uint32_t)sizeof(ChSmallValueArrayCell));
-                    e_ldr32_idx(b, 0, 10, 15);
-                    uint32_t brHitGO = e_b_raw(b, 0);
+                    e_cmp32_imm(gb, 13, CH_PIC_OWN_OVERFLOW);
+                    uint32_t brNotGO = e_bcond_raw(gb, A64_NE, 0);
+                    e_ldr32(gb, 10, R_VM, (uint32_t)offsetof(ChVmState, globalObj));
+                    jc_add_fixup(&jc, gStr, e_cbz32_raw(gb, 10, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_add64_uxtw(gb, 10, R_CAGE, 10, 0);
+                    e_ldr32(gb, 9, 10, (uint32_t)offsetof(ChCellHeader, extra));
+                    e_cmp32(gb, 9, 14);
+                    jc_add_fixup(&jc, gStr, e_bcond_raw(gb, A64_NE, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_ldr32(gb, 10, 10, (uint32_t)offsetof(ChObjectCell, overflow));
+                    jc_add_fixup(&jc, gStr, e_cbz32_raw(gb, 10, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_add64_uxtw(gb, 10, R_CAGE, 10, 0);
+                    e_add64_imm(gb, 10, 10, (uint32_t)sizeof(ChSmallValueArrayCell));
+                    e_ldr32_idx(gb, 0, 10, 15);
+                    uint32_t brHitGO = e_b_raw(gb, 0);
 
                     /* CH_PIC_OWN_INLINE (1) */
-                    patch_b19_local(b, brNotGO, b->len);
-                    e_cmp32_imm(b, 13, CH_PIC_OWN_INLINE);
-                    uint32_t brNotGI = e_bcond_raw(b, A64_NE, 0);
-                    e_ldr32(b, 10, R_VM, (uint32_t)offsetof(ChVmState, globalObj));
-                    uint32_t brGIZ = e_cbz32_raw(b, 10, 0);
-                    jc_add_fixup(&jc, 0, brGIZ, FIX_BC19, TGT_COLD, coldIdx);
-                    e_add64_uxtw(b, 10, R_CAGE, 10, 0);
-                    e_ldr32(b, 9, 10, (uint32_t)offsetof(ChCellHeader, extra));
-                    e_cmp32(b, 9, 14);
-                    uint32_t brGISh = e_bcond_raw(b, A64_NE, 0);
-                    jc_add_fixup(&jc, 0, brGISh, FIX_BC19, TGT_COLD, coldIdx);
-                    e_add64_imm(b, 10, 10, (uint32_t)sizeof(ChObjectCell));
-                    e_ldr32_idx(b, 0, 10, 15);
-                    uint32_t brHitGI = e_b_raw(b, 0);
+                    patch_b19_local(gb, brNotGO, gb->len);
+                    e_cmp32_imm(gb, 13, CH_PIC_OWN_INLINE);
+                    uint32_t brNotGI = e_bcond_raw(gb, A64_NE, 0);
+                    e_ldr32(gb, 10, R_VM, (uint32_t)offsetof(ChVmState, globalObj));
+                    jc_add_fixup(&jc, gStr, e_cbz32_raw(gb, 10, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_add64_uxtw(gb, 10, R_CAGE, 10, 0);
+                    e_ldr32(gb, 9, 10, (uint32_t)offsetof(ChCellHeader, extra));
+                    e_cmp32(gb, 9, 14);
+                    jc_add_fixup(&jc, gStr, e_bcond_raw(gb, A64_NE, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_add64_imm(gb, 10, 10, (uint32_t)sizeof(ChObjectCell));
+                    e_ldr32_idx(gb, 0, 10, 15);
+                    uint32_t brHitGI = e_b_raw(gb, 0);
 
                     /* CH_PIC_GLOBAL_LEX_INLINE (7) */
-                    patch_b19_local(b, brNotGI, b->len);
-                    e_cmp32_imm(b, 13, CH_PIC_GLOBAL_LEX_INLINE);
-                    uint32_t brNotLI = e_bcond_raw(b, A64_NE, 0);
-                    e_ldr32(b, 10, R_VM, (uint32_t)offsetof(ChVmState, globalLexEnv));
-                    uint32_t brLIZ = e_cbz32_raw(b, 10, 0);
-                    jc_add_fixup(&jc, 0, brLIZ, FIX_BC19, TGT_COLD, coldIdx);
-                    e_add64_uxtw(b, 10, R_CAGE, 10, 0);
-                    e_ldr32(b, 9, 10, (uint32_t)offsetof(ChCellHeader, extra));
-                    e_cmp32(b, 9, 14);
-                    uint32_t brLISh = e_bcond_raw(b, A64_NE, 0);
-                    jc_add_fixup(&jc, 0, brLISh, FIX_BC19, TGT_COLD, coldIdx);
-                    e_add64_imm(b, 10, 10, (uint32_t)sizeof(ChObjectCell));
-                    e_ldr32_idx(b, 0, 10, 15);
-                    e_cmp32_imm(b, 0, CH_SV_EMPTY);
-                    uint32_t brLITdz = e_bcond_raw(b, A64_EQ, 0);
-                    jc_add_fixup(&jc, 0, brLITdz, FIX_BC19, TGT_COLD, coldIdx);
-                    uint32_t brHitLI = e_b_raw(b, 0);
+                    patch_b19_local(gb, brNotGI, gb->len);
+                    e_cmp32_imm(gb, 13, CH_PIC_GLOBAL_LEX_INLINE);
+                    uint32_t brNotLI = e_bcond_raw(gb, A64_NE, 0);
+                    e_ldr32(gb, 10, R_VM, (uint32_t)offsetof(ChVmState, globalLexEnv));
+                    jc_add_fixup(&jc, gStr, e_cbz32_raw(gb, 10, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_add64_uxtw(gb, 10, R_CAGE, 10, 0);
+                    e_ldr32(gb, 9, 10, (uint32_t)offsetof(ChCellHeader, extra));
+                    e_cmp32(gb, 9, 14);
+                    jc_add_fixup(&jc, gStr, e_bcond_raw(gb, A64_NE, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_add64_imm(gb, 10, 10, (uint32_t)sizeof(ChObjectCell));
+                    e_ldr32_idx(gb, 0, 10, 15);
+                    e_cmp32_imm(gb, 0, CH_SV_EMPTY);
+                    jc_add_fixup(&jc, gStr, e_bcond_raw(gb, A64_EQ, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    uint32_t brHitLI = e_b_raw(gb, 0);
 
                     /* CH_PIC_GLOBAL_LEX_OVERFLOW (8) */
-                    patch_b19_local(b, brNotLI, b->len);
-                    e_cmp32_imm(b, 13, CH_PIC_GLOBAL_LEX_OVERFLOW);
-                    uint32_t brNotLO = e_bcond_raw(b, A64_NE, 0);
-                    jc_add_fixup(&jc, 0, brNotLO, FIX_BC19, TGT_COLD, coldIdx);
-                    e_ldr32(b, 10, R_VM, (uint32_t)offsetof(ChVmState, globalLexEnv));
-                    uint32_t brLOZ = e_cbz32_raw(b, 10, 0);
-                    jc_add_fixup(&jc, 0, brLOZ, FIX_BC19, TGT_COLD, coldIdx);
-                    e_add64_uxtw(b, 10, R_CAGE, 10, 0);
-                    e_ldr32(b, 9, 10, (uint32_t)offsetof(ChCellHeader, extra));
-                    e_cmp32(b, 9, 14);
-                    uint32_t brLOSh = e_bcond_raw(b, A64_NE, 0);
-                    jc_add_fixup(&jc, 0, brLOSh, FIX_BC19, TGT_COLD, coldIdx);
-                    e_ldr32(b, 10, 10, (uint32_t)offsetof(ChObjectCell, overflow));
-                    uint32_t brLONo = e_cbz32_raw(b, 10, 0);
-                    jc_add_fixup(&jc, 0, brLONo, FIX_BC19, TGT_COLD, coldIdx);
-                    e_add64_uxtw(b, 10, R_CAGE, 10, 0);
-                    e_add64_imm(b, 10, 10, (uint32_t)sizeof(ChSmallValueArrayCell));
-                    e_ldr32_idx(b, 0, 10, 15);
-                    e_cmp32_imm(b, 0, CH_SV_EMPTY);
-                    uint32_t brLOTdz = e_bcond_raw(b, A64_EQ, 0);
-                    jc_add_fixup(&jc, 0, brLOTdz, FIX_BC19, TGT_COLD, coldIdx);
+                    patch_b19_local(gb, brNotLI, gb->len);
+                    e_cmp32_imm(gb, 13, CH_PIC_GLOBAL_LEX_OVERFLOW);
+                    jc_add_fixup(&jc, gStr, e_bcond_raw(gb, A64_NE, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_ldr32(gb, 10, R_VM, (uint32_t)offsetof(ChVmState, globalLexEnv));
+                    jc_add_fixup(&jc, gStr, e_cbz32_raw(gb, 10, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_add64_uxtw(gb, 10, R_CAGE, 10, 0);
+                    e_ldr32(gb, 9, 10, (uint32_t)offsetof(ChCellHeader, extra));
+                    e_cmp32(gb, 9, 14);
+                    jc_add_fixup(&jc, gStr, e_bcond_raw(gb, A64_NE, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_ldr32(gb, 10, 10, (uint32_t)offsetof(ChObjectCell, overflow));
+                    jc_add_fixup(&jc, gStr, e_cbz32_raw(gb, 10, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_add64_uxtw(gb, 10, R_CAGE, 10, 0);
+                    e_add64_imm(gb, 10, 10, (uint32_t)sizeof(ChSmallValueArrayCell));
+                    e_ldr32_idx(gb, 0, 10, 15);
+                    e_cmp32_imm(gb, 0, CH_SV_EMPTY);
+                    jc_add_fixup(&jc, gStr, e_bcond_raw(gb, A64_EQ, 0), FIX_BC19, TGT_COLD, coldIdx);
+
+                    uint32_t brDynGlobToUnp = 0;
+                    if (splitGlob) {
+                        uint32_t gJoin = gb->len;
+                        patch_b26_local(gb, brHitGO, gJoin);
+                        patch_b26_local(gb, brHitGI, gJoin);
+                        patch_b26_local(gb, brHitLI, gJoin);
+                        brDynGlobToUnp = e_b_raw(gb, 0);
+                    }
 
                     uint32_t unpBlk = b->len;
-                    if (hasBakedGlobal) patch_b26_local(b, brBakedHit, unpBlk);
-                    patch_b26_local(b, brHitGO, unpBlk);
-                    patch_b26_local(b, brHitGI, unpBlk);
-                    patch_b26_local(b, brHitLI, unpBlk);
+                    if (splitGlob) {
+                        jc_add_fixup(&jc, 1, brDynGlobToUnp, FIX_B26, TGT_MAIN, unpBlk);
+                    } else {
+                        patch_b26_local(b, brHitGO, unpBlk);
+                        patch_b26_local(b, brHitGI, unpBlk);
+                        patch_b26_local(b, brHitLI, unpBlk);
+                    }
                     e_unpack_sv_inline(&jc, b);
                     e_store_reg(b, 0, a);
                 } else {
@@ -13224,6 +16674,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
             }
 
             case CH_OP_SET_GLOBAL: {
+                this_cse_clear_all(&jc);
                 pc++;
                 uint32_t ext = canon[pc];
                 uint32_t atomId = ext & 0xFFFFu;
@@ -13239,60 +16690,92 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 uint32_t brBack = e_b_raw(&jc.coldB, 0);
 
                 if (fm->ics != NULL && icIdx < fm->numIcs) {
+                    const ChPicEntry se = fm->ics[icIdx].entries[0];
+                    uint32_t sek = se.kindEpoch & 0xFFu;
+                    int hasBakedSetG = (se.shapeId != 0u && (se.kindEpoch >> 8) == vm->picEpoch &&
+                                        (sek == CH_PIC_OWN_OVERFLOW || sek == CH_PIC_OWN_INLINE)) ? 1 : 0;
+                    int splitSetG = (hasBakedSetG || se.shapeId == 0u) ? 1 : 0;
                     e_load_reg(b, 1, a);
-                    e_imm64(b, 14, (uint64_t)(uintptr_t)&fm->ics[icIdx]);
-                    e_ldr32(b, 13, 14, (uint32_t)offsetof(ChPicEntry, kindEpoch));
-                    e_ldr32(b, 9, R_VM, (uint32_t)offsetof(ChVmState, picEpoch));
-                    e_lsr32(b, 12, 13, 8);
-                    e_cmp32(b, 12, 9);
-                    uint32_t brEp = e_bcond_raw(b, A64_NE, 0);
-                    jc_add_fixup(&jc, 0, brEp, FIX_BC19, TGT_COLD, coldIdx);
-                    e_and32_ff(b, 13, 13);
-                    e_ldr32(b, 15, 14, (uint32_t)offsetof(ChPicEntry, slot));
-                    e_ldr32(b, 16, 14, (uint32_t)offsetof(ChPicEntry, shapeId));
+                    uint32_t sgFail[3]; uint32_t sgFailC = 0;
+                    if (hasBakedSetG) {
+                        e_ldr32(b, 10, R_VM, (uint32_t)offsetof(ChVmState, globalObj));
+                        sgFail[sgFailC++] = e_cbz32_raw(b, 10, 0);
+                        e_add64_uxtw(b, 10, R_CAGE, 10, 0);
+                        e_ldr32(b, 9, 10, (uint32_t)offsetof(ChCellHeader, extra));
+                        e_cmp32_val(b, 9, se.shapeId, 11);
+                        sgFail[sgFailC++] = e_bcond_raw(b, A64_NE, 0);
+                        if (sek == CH_PIC_OWN_OVERFLOW) {
+                            e_ldr32(b, 10, 10, (uint32_t)offsetof(ChObjectCell, overflow));
+                            sgFail[sgFailC++] = e_cbz32_raw(b, 10, 0);
+                            e_add64_uxtw(b, 10, R_CAGE, 10, 0);
+                        }
+                        e_ldr8(b, 12, 10, (uint32_t)offsetof(ChCellHeader, flags));
+                        e_pack_sv_inline(&jc, b, coldIdx, 1, (uint8_t)CH_FLAG_BOXED_OWNED, 12);
+                        e_emit_wb_guard(&jc, b, 10, 12, coldIdx);
+                        e_imm32(b, 15, se.slot);
+                        e_add64_imm(b, 10, 10, (sek == CH_PIC_OWN_OVERFLOW)
+                            ? (uint32_t)sizeof(ChSmallValueArrayCell) : (uint32_t)sizeof(ChObjectCell));
+                        e_str32_idx(b, 2, 10, 15);
+                    }
+                    JitBuf *sb = splitSetG ? &jc.coldB : b;
+                    uint8_t sStr = splitSetG ? 1u : 0u;
+                    uint32_t dynSetGStart = sb->len;
+                    if (hasBakedSetG) {
+                        for (uint32_t f = 0; f < sgFailC; f++) jc_add_fixup(&jc, 0, sgFail[f], FIX_BC19, TGT_COLD, dynSetGStart);
+                    } else if (splitSetG) {
+                        jc_add_fixup(&jc, 0, e_b_raw(b, 0), FIX_B26, TGT_COLD, dynSetGStart);
+                    }
+                    e_imm64(sb, 14, (uint64_t)(uintptr_t)&fm->ics[icIdx]);
+                    e_ldr32(sb, 13, 14, (uint32_t)offsetof(ChPicEntry, kindEpoch));
+                    e_ldr32(sb, 9, R_VM, (uint32_t)offsetof(ChVmState, picEpoch));
+                    e_lsr32(sb, 12, 13, 8);
+                    e_cmp32(sb, 12, 9);
+                    jc_add_fixup(&jc, sStr, e_bcond_raw(sb, A64_NE, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_and32_ff(sb, 13, 13);
+                    e_ldr32(sb, 15, 14, (uint32_t)offsetof(ChPicEntry, slot));
+                    e_ldr32(sb, 16, 14, (uint32_t)offsetof(ChPicEntry, shapeId));
 
                     /* CH_PIC_OWN_OVERFLOW (2) on globalObj */
-                    e_cmp32_imm(b, 13, CH_PIC_OWN_OVERFLOW);
-                    uint32_t brNotGO = e_bcond_raw(b, A64_NE, 0);
-                    e_ldr32(b, 10, R_VM, (uint32_t)offsetof(ChVmState, globalObj));
-                    uint32_t brGOZ = e_cbz32_raw(b, 10, 0);
-                    jc_add_fixup(&jc, 0, brGOZ, FIX_BC19, TGT_COLD, coldIdx);
-                    e_add64_uxtw(b, 10, R_CAGE, 10, 0);
-                    e_ldr32(b, 9, 10, (uint32_t)offsetof(ChCellHeader, extra));
-                    e_cmp32(b, 9, 16);
-                    uint32_t brGOSh = e_bcond_raw(b, A64_NE, 0);
-                    jc_add_fixup(&jc, 0, brGOSh, FIX_BC19, TGT_COLD, coldIdx);
-                    e_ldr32(b, 10, 10, (uint32_t)offsetof(ChObjectCell, overflow));
-                    uint32_t brGONo = e_cbz32_raw(b, 10, 0);
-                    jc_add_fixup(&jc, 0, brGONo, FIX_BC19, TGT_COLD, coldIdx);
-                    e_add64_uxtw(b, 10, R_CAGE, 10, 0);
-                    e_ldr8(b, 12, 10, (uint32_t)offsetof(ChCellHeader, flags));
-                    e_pack_sv_inline(&jc, b, coldIdx, 1, (uint8_t)CH_FLAG_BOXED_OWNED, 12);
-                    e_emit_wb_guard(&jc, b, 10, 12, coldIdx);
-                    e_add64_imm(b, 10, 10, (uint32_t)sizeof(ChSmallValueArrayCell));
-                    e_str32_idx(b, 2, 10, 15);
-                    uint32_t brDoneGO = e_b_raw(b, 0);
+                    e_cmp32_imm(sb, 13, CH_PIC_OWN_OVERFLOW);
+                    uint32_t brNotGO = e_bcond_raw(sb, A64_NE, 0);
+                    e_ldr32(sb, 10, R_VM, (uint32_t)offsetof(ChVmState, globalObj));
+                    jc_add_fixup(&jc, sStr, e_cbz32_raw(sb, 10, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_add64_uxtw(sb, 10, R_CAGE, 10, 0);
+                    e_ldr32(sb, 9, 10, (uint32_t)offsetof(ChCellHeader, extra));
+                    e_cmp32(sb, 9, 16);
+                    jc_add_fixup(&jc, sStr, e_bcond_raw(sb, A64_NE, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_ldr32(sb, 10, 10, (uint32_t)offsetof(ChObjectCell, overflow));
+                    jc_add_fixup(&jc, sStr, e_cbz32_raw(sb, 10, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_add64_uxtw(sb, 10, R_CAGE, 10, 0);
+                    e_ldr8(sb, 12, 10, (uint32_t)offsetof(ChCellHeader, flags));
+                    e_pack_sv_inline(&jc, sb, coldIdx, 1, (uint8_t)CH_FLAG_BOXED_OWNED, 12);
+                    e_emit_wb_guard(&jc, sb, 10, 12, coldIdx);
+                    e_add64_imm(sb, 10, 10, (uint32_t)sizeof(ChSmallValueArrayCell));
+                    e_str32_idx(sb, 2, 10, 15);
+                    uint32_t brDoneGO = e_b_raw(sb, 0);
 
                     /* CH_PIC_OWN_INLINE (1) on globalObj */
-                    patch_b19_local(b, brNotGO, b->len);
-                    e_cmp32_imm(b, 13, CH_PIC_OWN_INLINE);
-                    uint32_t brNotGI = e_bcond_raw(b, A64_NE, 0);
-                    jc_add_fixup(&jc, 0, brNotGI, FIX_BC19, TGT_COLD, coldIdx);
-                    e_ldr32(b, 10, R_VM, (uint32_t)offsetof(ChVmState, globalObj));
-                    uint32_t brGIZ = e_cbz32_raw(b, 10, 0);
-                    jc_add_fixup(&jc, 0, brGIZ, FIX_BC19, TGT_COLD, coldIdx);
-                    e_add64_uxtw(b, 10, R_CAGE, 10, 0);
-                    e_ldr32(b, 9, 10, (uint32_t)offsetof(ChCellHeader, extra));
-                    e_cmp32(b, 9, 16);
-                    uint32_t brGISh = e_bcond_raw(b, A64_NE, 0);
-                    jc_add_fixup(&jc, 0, brGISh, FIX_BC19, TGT_COLD, coldIdx);
-                    e_ldr8(b, 12, 10, (uint32_t)offsetof(ChCellHeader, flags));
-                    e_pack_sv_inline(&jc, b, coldIdx, 1, (uint8_t)CH_FLAG_BOXED_OWNED, 12);
-                    e_emit_wb_guard(&jc, b, 10, 12, coldIdx);
-                    e_add64_imm(b, 10, 10, (uint32_t)sizeof(ChObjectCell));
-                    e_str32_idx(b, 2, 10, 15);
+                    patch_b19_local(sb, brNotGO, sb->len);
+                    e_cmp32_imm(sb, 13, CH_PIC_OWN_INLINE);
+                    jc_add_fixup(&jc, sStr, e_bcond_raw(sb, A64_NE, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_ldr32(sb, 10, R_VM, (uint32_t)offsetof(ChVmState, globalObj));
+                    jc_add_fixup(&jc, sStr, e_cbz32_raw(sb, 10, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_add64_uxtw(sb, 10, R_CAGE, 10, 0);
+                    e_ldr32(sb, 9, 10, (uint32_t)offsetof(ChCellHeader, extra));
+                    e_cmp32(sb, 9, 16);
+                    jc_add_fixup(&jc, sStr, e_bcond_raw(sb, A64_NE, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_ldr8(sb, 12, 10, (uint32_t)offsetof(ChCellHeader, flags));
+                    e_pack_sv_inline(&jc, sb, coldIdx, 1, (uint8_t)CH_FLAG_BOXED_OWNED, 12);
+                    e_emit_wb_guard(&jc, sb, 10, 12, coldIdx);
+                    e_add64_imm(sb, 10, 10, (uint32_t)sizeof(ChObjectCell));
+                    e_str32_idx(sb, 2, 10, 15);
 
-                    patch_b26_local(b, brDoneGO, b->len);
+                    if (splitSetG) {
+                        patch_b26_local(sb, brDoneGO, sb->len);
+                        jc_add_fixup(&jc, 1, e_b_raw(sb, 0), FIX_B26, TGT_MAIN, b->len);
+                    } else {
+                        patch_b26_local(b, brDoneGO, b->len);
+                    }
                 } else {
                     uint32_t brCold = e_b_raw(b, 0);
                     jc_add_fixup(&jc, 0, brCold, FIX_B26, TGT_COLD, coldIdx);
@@ -13322,8 +16805,9 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 /* Speculative global-function leaf inlining, self-recursion BL, & baked direct JIT call! */
                 uint32_t callDoneBrs[32];
                 uint32_t callDoneCnt = 0;
-                int specMode = 0; /* 1=self-rec BL, 2=inlined leaf, 3=baked direct JIT */
+                int specMode = 0; /* 1=self-rec BL, 2=inlined leaf, 3=baked direct JIT, 4=inline native helper */
                 uint32_t specFnId = 0;
+                uint32_t specNativeAux = 0;
                 uint32_t gsv = 0;
                 int hasGsv = 0;
                 if (jc.regGlobalIc[rb] >= 0 && fm->ics != NULL && (uint32_t)jc.regGlobalIc[rb] < fm->numIcs) {
@@ -13331,7 +16815,21 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 } else if (jc.regPeekValid[rb]) {
                     gsv = jc.regPeekSv[rb]; hasGsv = 1;
                 }
-                if (hasGsv && (gsv & CH_STAG_MASK) == CH_STAG_CLOSURE && (gsv & ~7u) != 0u) {
+                if (hasGsv && (gsv & CH_STAG_MASK) == CH_STAG_OBJECT && gsv != 0u) {
+                    ChCellHeader nh;
+                    memcpy(&nh, vm->cageBase + gsv, sizeof(nh));
+                    if (nh.kind == CH_CELL_NATIVE_FN && (nh.flags & CH_FLAG_JSI_HOST_FN) == 0u) {
+                        if ((rc == 1u && (nh.aux == CH_NATIVE_FAST_TO_PROP_KEY ||
+                                          nh.aux == CH_NATIVE_FAST_TO_NUMERIC ||
+                                          nh.aux == CH_NATIVE_FAST_REQUIRE_OBJ)) ||
+                            (rc == 2u && (nh.aux == CH_NATIVE_FAST_MATH_MAX ||
+                                          nh.aux == CH_NATIVE_FAST_MATH_MIN))) {
+                            specMode = 4;
+                            specNativeAux = nh.aux;
+                        }
+                    }
+                }
+                if (specMode == 0 && hasGsv && (gsv & CH_STAG_MASK) == CH_STAG_CLOSURE && (gsv & ~7u) != 0u) {
                     ChClosureCell gcl;
                     memcpy(&gcl, vm->cageBase + (gsv & ~7u), sizeof(gcl));
                     if (gcl.header.kind == CH_CELL_CLOSURE && gcl.header.extra < vm->numFuncs) {
@@ -13369,7 +16867,70 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 }
 
                 e_load_reg(b, 0, rb);
-                if (specMode != 0) {
+                if (specMode == 4) {
+                    /* Ultra-fast inline compiler/Math native helper (e.g. __ch_to_prop_key, __ch_to_numeric, Math.max/min)! */
+                    e_lsr64(b, 9, 0, 48);
+                    e_cmp32_val(b, 9, 0xFFFEu, 10);
+                    jc_add_fixup(&jc, 0, e_bcond_raw(b, A64_NE, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_mov32(b, 9, 0);
+                    jc_add_fixup(&jc, 0, e_cbz32_raw(b, 9, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_add64_uxtw(b, 10, R_CAGE, 9, 0);
+                    e_ldr8(b, 9, 10, (uint32_t)offsetof(ChCellHeader, kind));
+                    e_cmp32_imm(b, 9, CH_CELL_NATIVE_FN);
+                    jc_add_fixup(&jc, 0, e_bcond_raw(b, A64_NE, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_ldr8(b, 9, 10, (uint32_t)offsetof(ChCellHeader, flags));
+                    e_tst32_0x80(b, 9);
+                    jc_add_fixup(&jc, 0, e_bcond_raw(b, A64_NE, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    e_ldr16(b, 9, 10, (uint32_t)offsetof(ChCellHeader, aux));
+                    e_cmp32_imm(b, 9, specNativeAux);
+                    jc_add_fixup(&jc, 0, e_bcond_raw(b, A64_NE, 0), FIX_BC19, TGT_COLD, coldIdx);
+                    if (specNativeAux == CH_NATIVE_FAST_TO_NUMERIC) {
+                        e_load_reg(b, 1, rb + 1u);
+                        e_cmp64(b, 1, R_TAGBASE);
+                        jc_add_fixup(&jc, 0, e_bcond_raw(b, A64_HS, 0), FIX_BC19, TGT_COLD, coldIdx);
+                        e_store_reg(b, 1, a);
+                    } else if (specNativeAux == CH_NATIVE_FAST_TO_PROP_KEY) {
+                        e_load_reg(b, 1, rb + 1u);
+                        e_cmp64(b, 1, R_TAGBASE);
+                        uint32_t brNotNum = e_bcond_raw(b, A64_HS, 0);
+                        e_fmov_d_x(b, 0, 1);
+                        e_fjcvtzs(b, 9, 0); /* Z=1 iff exact int32 (rejects -0.0, NaN, Inf, frac) */
+                        jc_add_fixup(&jc, 0, e_bcond_raw(b, A64_NE, 0), FIX_BC19, TGT_COLD, coldIdx);
+                        e_cmp32(b, 9, R_ZR);
+                        jc_add_fixup(&jc, 0, e_bcond_raw(b, A64_LT, 0), FIX_BC19, TGT_COLD, coldIdx);
+                        uint32_t brTpkOk = e_b_raw(b, 0);
+                        patch_b19_local(b, brNotNum, b->len);
+                        e_lsr64(b, 9, 1, 48);
+                        e_cmp32_val(b, 9, 0xFFFCu, 10);
+                        jc_add_fixup(&jc, 0, e_bcond_raw(b, A64_NE, 0), FIX_BC19, TGT_COLD, coldIdx);
+                        patch_b26_local(b, brTpkOk, b->len);
+                        e_store_reg(b, 1, a);
+                    } else if (specNativeAux == CH_NATIVE_FAST_REQUIRE_OBJ) {
+                        e_load_reg(b, 1, rb + 1u);
+                        e_cmp64(b, 1, R_UNDEF);
+                        jc_add_fixup(&jc, 0, e_bcond_raw(b, A64_EQ, 0), FIX_BC19, TGT_COLD, coldIdx);
+                        e_imm64(b, 9, CH_ETAG_NULL);
+                        e_cmp64(b, 1, 9);
+                        jc_add_fixup(&jc, 0, e_bcond_raw(b, A64_EQ, 0), FIX_BC19, TGT_COLD, coldIdx);
+                        e_store_reg(b, 1, a);
+                    } else {
+                        /* CH_NATIVE_FAST_MATH_MAX / MATH_MIN */
+                        e_load_reg(b, 1, rb + 1u);
+                        e_cmp64(b, 1, R_TAGBASE);
+                        jc_add_fixup(&jc, 0, e_bcond_raw(b, A64_HS, 0), FIX_BC19, TGT_COLD, coldIdx);
+                        e_load_reg(b, 2, rb + 2u);
+                        e_cmp64(b, 2, R_TAGBASE);
+                        jc_add_fixup(&jc, 0, e_bcond_raw(b, A64_HS, 0), FIX_BC19, TGT_COLD, coldIdx);
+                        e_fmov_d_x(b, 0, 1);
+                        e_fmov_d_x(b, 1, 2);
+                        e_fcmp(b, 0, 1);
+                        jc_add_fixup(&jc, 0, e_bcond_raw(b, A64_VS, 0), FIX_BC19, TGT_COLD, coldIdx);
+                        if (specNativeAux == CH_NATIVE_FAST_MATH_MAX) e_fmax(b, 0, 0, 1);
+                        else e_fmin(b, 0, 0, 1);
+                        e_fmov_x_d(b, 0, 0);
+                        e_store_reg(b, 0, a);
+                    }
+                } else if (specMode != 0) {
                     uint32_t missBrs[6]; uint32_t missCnt = 0;
                     e_lsr64(b, 9, 0, 48);
                     e_cmp32_val(b, 9, 0xFFFDu, 10);
@@ -13399,32 +16960,113 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                             jc_add_fixup(&jc, 0, missBrs[mi], FIX_BC19, TGT_COLD, dynCallCold);
                         }
                         e_mov64(&jc.coldB, 1, R_UNDEF);
-                        e_emit_direct_call(&jc, &jc.coldB, a, rb + 1u, rc, coldIdx);
+                        e_emit_direct_call(&jc, &jc.coldB, a, rb + 1u, rc, coldIdx, 0);
                         uint32_t brDynDone = e_b_raw(&jc.coldB, 0);
                         for (uint32_t di = 0; di < callDoneCnt; di++) patch_b26_local(b, callDoneBrs[di], b->len);
                         jc_add_fixup(&jc, 1, brDynDone, FIX_B26, TGT_MAIN, b->len);
                     } else {
+                        int isTailRet = (!hasTry && pc + 1u < codeLen && !isTarget[pc + 1u] &&
+                                         (canon[pc + 1u] & 0xFFu) == CH_OP_RET &&
+                                         ((canon[pc + 1u] >> 8) & 0xFFu) == a) ? 1 : 0;
                         e_mov64(b, 1, R_UNDEF);
-                        jit_emit_baked_direct_call(&jc, b, &vm->funcs[specFnId], specFnId,
-                                                   a, rb + 1u, rc, coldIdx, (specMode == 1) ? 1 : 0);
+                        jit_emit_baked_direct_call(&jc, b, vm, &vm->funcs[specFnId], specFnId,
+                                                   a, rb + 1u, rc, coldIdx, (specMode == 1) ? 1 : 0, isTailRet);
                         uint32_t dynCallCold = jc.coldB.len;
                         for (uint32_t mi = 0; mi < missCnt; mi++) {
                             jc_add_fixup(&jc, 0, missBrs[mi], FIX_BC19, TGT_COLD, dynCallCold);
                         }
                         e_mov64(&jc.coldB, 1, R_UNDEF);
-                        e_emit_direct_call(&jc, &jc.coldB, a, rb + 1u, rc, coldIdx);
-                        uint32_t brDynDone = e_b_raw(&jc.coldB, 0);
-                        jc_add_fixup(&jc, 1, brDynDone, FIX_B26, TGT_MAIN, b->len);
+                        e_emit_direct_call(&jc, &jc.coldB, a, rb + 1u, rc, coldIdx, isTailRet);
+                        if (!isTailRet) {
+                            uint32_t brDynDone = e_b_raw(&jc.coldB, 0);
+                            jc_add_fixup(&jc, 1, brDynDone, FIX_B26, TGT_MAIN, b->len);
+                        }
                     }
                 } else {
+                    uint32_t dynCallColdTgt = coldIdx;
+                    uint32_t brNatBack = 0;
+                    if (rc == 1u || rc == 2u) {
+                        /* Cold dynamic native helper check for unwarmed __ch_to_prop_key / __ch_to_numeric / Math.max/min */
+                        JitBuf *cbN = &jc.coldB;
+                        dynCallColdTgt = cbN->len;
+                        e_lsr64(cbN, 9, 0, 48);
+                        e_cmp32_val(cbN, 9, 0xFFFEu, 10);
+                        e_bcond_raw(cbN, A64_NE, (int32_t)coldIdx - (int32_t)cbN->len);
+                        e_mov32(cbN, 9, 0);
+                        e_cbz32_raw(cbN, 9, (int32_t)coldIdx - (int32_t)cbN->len);
+                        e_add64_uxtw(cbN, 10, R_CAGE, 9, 0);
+                        e_ldr8(cbN, 9, 10, (uint32_t)offsetof(ChCellHeader, kind));
+                        e_cmp32_imm(cbN, 9, CH_CELL_NATIVE_FN);
+                        e_bcond_raw(cbN, A64_NE, (int32_t)coldIdx - (int32_t)cbN->len);
+                        e_ldr8(cbN, 9, 10, (uint32_t)offsetof(ChCellHeader, flags));
+                        e_tst32_0x80(cbN, 9);
+                        e_bcond_raw(cbN, A64_NE, (int32_t)coldIdx - (int32_t)cbN->len);
+                        e_ldr16(cbN, 9, 10, (uint32_t)offsetof(ChCellHeader, aux));
+                        if (rc == 1u) {
+                            e_cmp32_imm(cbN, 9, CH_NATIVE_FAST_TO_PROP_KEY);
+                            uint32_t brNotTpk = e_bcond_raw(cbN, A64_NE, 0);
+                            e_load_reg(cbN, 1, rb + 1u);
+                            e_cmp64(cbN, 1, R_TAGBASE);
+                            uint32_t brTpkNotN = e_bcond_raw(cbN, A64_HS, 0);
+                            e_fmov_d_x(cbN, 0, 1);
+                            e_fjcvtzs(cbN, 11, 0);
+                            e_bcond_raw(cbN, A64_NE, (int32_t)coldIdx - (int32_t)cbN->len);
+                            e_cmp32(cbN, 11, R_ZR);
+                            e_bcond_raw(cbN, A64_LT, (int32_t)coldIdx - (int32_t)cbN->len);
+                            uint32_t brTpkSt = e_b_raw(cbN, 0);
+                            patch_b19_local(cbN, brTpkNotN, cbN->len);
+                            e_lsr64(cbN, 11, 1, 48);
+                            e_cmp32_val(cbN, 11, 0xFFFCu, 12);
+                            e_bcond_raw(cbN, A64_NE, (int32_t)coldIdx - (int32_t)cbN->len);
+                            patch_b26_local(cbN, brTpkSt, cbN->len);
+                            e_store_reg(cbN, 1, a);
+                            uint32_t brN1 = e_b_raw(cbN, 0);
+                            patch_b19_local(cbN, brNotTpk, cbN->len);
+                            e_cmp32_imm(cbN, 9, CH_NATIVE_FAST_TO_NUMERIC);
+                            e_bcond_raw(cbN, A64_NE, (int32_t)coldIdx - (int32_t)cbN->len);
+                            e_load_reg(cbN, 1, rb + 1u);
+                            e_cmp64(cbN, 1, R_TAGBASE);
+                            e_bcond_raw(cbN, A64_HS, (int32_t)coldIdx - (int32_t)cbN->len);
+                            e_store_reg(cbN, 1, a);
+                            patch_b26_local(cbN, brN1, cbN->len);
+                            brNatBack = e_b_raw(cbN, 0);
+                        } else {
+                            e_load_reg(cbN, 1, rb + 1u);
+                            e_cmp64(cbN, 1, R_TAGBASE);
+                            e_bcond_raw(cbN, A64_HS, (int32_t)coldIdx - (int32_t)cbN->len);
+                            e_load_reg(cbN, 2, rb + 2u);
+                            e_cmp64(cbN, 2, R_TAGBASE);
+                            e_bcond_raw(cbN, A64_HS, (int32_t)coldIdx - (int32_t)cbN->len);
+                            e_fmov_d_x(cbN, 0, 1);
+                            e_fmov_d_x(cbN, 1, 2);
+                            e_fcmp(cbN, 0, 1);
+                            e_bcond_raw(cbN, A64_VS, (int32_t)coldIdx - (int32_t)cbN->len);
+                            e_cmp32_imm(cbN, 9, CH_NATIVE_FAST_MATH_MAX);
+                            uint32_t brNotMx = e_bcond_raw(cbN, A64_NE, 0);
+                            e_fmax(cbN, 0, 0, 1);
+                            uint32_t brM2 = e_b_raw(cbN, 0);
+                            patch_b19_local(cbN, brNotMx, cbN->len);
+                            e_cmp32_imm(cbN, 9, CH_NATIVE_FAST_MATH_MIN);
+                            e_bcond_raw(cbN, A64_NE, (int32_t)coldIdx - (int32_t)cbN->len);
+                            e_fmin(cbN, 0, 0, 1);
+                            patch_b26_local(cbN, brM2, cbN->len);
+                            e_fmov_x_d(cbN, 0, 0);
+                            e_store_reg(cbN, 0, a);
+                            brNatBack = e_b_raw(cbN, 0);
+                        }
+                    }
+                    int isTailRet = (!hasTry && pc + 1u < codeLen && !isTarget[pc + 1u] &&
+                                     (canon[pc + 1u] & 0xFFu) == CH_OP_RET &&
+                                     ((canon[pc + 1u] >> 8) & 0xFFu) == a) ? 1 : 0;
                     e_mov64(b, 1, R_UNDEF);
-                    e_emit_direct_call(&jc, b, a, rb + 1u, rc, coldIdx);
+                    e_emit_direct_call(&jc, b, a, rb + 1u, rc, dynCallColdTgt, isTailRet);
+                    if (rc == 1u || rc == 2u) jc_add_fixup(&jc, 1, brNatBack, FIX_B26, TGT_MAIN, b->len);
                 }
                 jc_add_fixup(&jc, 1, brBack, FIX_B26, TGT_MAIN, b->len);
                 kn_clr(&jc, a);
                 reg_global_clear_all(&jc);
                 jc.regPeekValid[a] = 0u;
-                bb_obj_clear(&jc);
+                bb_invalidate_x21(&jc, b);
                 break;
             }
 
@@ -13448,13 +17090,124 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 e_store_reg(&jc.coldB, 0, a);
                 uint32_t brBack = e_b_raw(&jc.coldB, 0);
 
+                uint32_t callThisColdTgt = coldIdx;
+                uint32_t brCtNatBack = 0;
+                if (rc == 1u || rc == 2u) {
+                    /* Cold native fast path for CALL_THIS (e.g. s.charCodeAt(i--), s.charAt(i),
+                     * Math.max(a, b), Math.min(a, b), Math.pow(a, b)!). Zero mainB bloat! */
+                    JitBuf *cbN = &jc.coldB;
+                    callThisColdTgt = cbN->len;
+                    e_lsr64(cbN, 9, 0, 48);
+                    e_cmp32_val(cbN, 9, 0xFFFEu, 10);
+                    e_bcond_raw(cbN, A64_NE, (int32_t)coldIdx - (int32_t)cbN->len);
+                    e_mov32(cbN, 9, 0);
+                    e_cbz32_raw(cbN, 9, (int32_t)coldIdx - (int32_t)cbN->len);
+                    e_add64_uxtw(cbN, 10, R_CAGE, 9, 0);
+                    e_ldr8(cbN, 9, 10, (uint32_t)offsetof(ChCellHeader, kind));
+                    e_cmp32_imm(cbN, 9, CH_CELL_NATIVE_FN);
+                    e_bcond_raw(cbN, A64_NE, (int32_t)coldIdx - (int32_t)cbN->len);
+                    e_ldr8(cbN, 9, 10, (uint32_t)offsetof(ChCellHeader, flags));
+                    e_tst32_0x80(cbN, 9);
+                    e_bcond_raw(cbN, A64_NE, (int32_t)coldIdx - (int32_t)cbN->len);
+                    e_ldr16(cbN, 9, 10, (uint32_t)offsetof(ChCellHeader, aux));
+                    if (rc == 1u) {
+                        e_cmp32_imm(cbN, 9, CH_NATIVE_FAST_STR_CHAR_CODE_AT);
+                        uint32_t brNotCc = e_bcond_raw(cbN, A64_NE, 0);
+                        e_movz32(cbN, 13, 0, 0);
+                        uint32_t brCtStr = e_b_raw(cbN, 0);
+                        patch_b19_local(cbN, brNotCc, cbN->len);
+                        e_cmp32_imm(cbN, 9, CH_NATIVE_FAST_STR_CHAR_AT);
+                        e_bcond_raw(cbN, A64_NE, (int32_t)coldIdx - (int32_t)cbN->len);
+                        e_movz32(cbN, 13, 1, 0);
+                        patch_b26_local(cbN, brCtStr, cbN->len);
+                        /* x1 = thisVal (must be ASCII string), regs[rb+2] = exact int index < byteLen */
+                        e_lsr64(cbN, 9, 1, 48);
+                        e_cmp32_val(cbN, 9, 0xFFFCu, 10);
+                        e_bcond_raw(cbN, A64_NE, (int32_t)coldIdx - (int32_t)cbN->len);
+                        e_mov32(cbN, 10, 1);
+                        e_cbz32_raw(cbN, 10, (int32_t)coldIdx - (int32_t)cbN->len);
+                        e_add64_uxtw(cbN, 10, R_CAGE, 10, 0);
+                        e_ldr8(cbN, 9, 10, (uint32_t)offsetof(ChCellHeader, flags));
+                        e_tst32_0x80(cbN, 9);
+                        e_bcond_raw(cbN, A64_EQ, (int32_t)coldIdx - (int32_t)cbN->len);
+                        e_load_reg(cbN, 11, rb + 2u);
+                        e_cmp64(cbN, 11, R_TAGBASE);
+                        e_bcond_raw(cbN, A64_HS, (int32_t)coldIdx - (int32_t)cbN->len);
+                        e_fmov_d_x(cbN, 0, 11);
+                        e_fjcvtzs(cbN, 11, 0);
+                        e_bcond_raw(cbN, A64_NE, (int32_t)coldIdx - (int32_t)cbN->len);
+                        e_ldr32(cbN, 12, 10, (uint32_t)offsetof(ChCellHeader, extra));
+                        e_cmp32(cbN, 11, 12);
+                        e_bcond_raw(cbN, A64_HS, (int32_t)coldIdx - (int32_t)cbN->len);
+                        e_ldr8(cbN, 9, 10, (uint32_t)offsetof(ChCellHeader, kind));
+                        e_cmp32_imm(cbN, 9, CH_CELL_STRING_INLINE);
+                        uint32_t brNotInl = e_bcond_raw(cbN, A64_NE, 0);
+                        e_add64_imm(cbN, 10, 10, (uint32_t)sizeof(ChStringInlineCell));
+                        uint32_t brHaveP = e_b_raw(cbN, 0);
+                        patch_b19_local(cbN, brNotInl, cbN->len);
+                        e_cmp32_imm(cbN, 9, CH_CELL_STRING_EXT);
+                        e_bcond_raw(cbN, A64_NE, (int32_t)coldIdx - (int32_t)cbN->len);
+                        e_ldr64(cbN, 10, 10, (uint32_t)offsetof(ChStringExternalCell, ptr));
+                        e_cbz64_raw(cbN, 10, (int32_t)coldIdx - (int32_t)cbN->len);
+                        patch_b26_local(cbN, brHaveP, cbN->len);
+                        e_ldr8_idx(cbN, 0, 10, 11);
+                        uint32_t brCtCa = e_cbnz32_raw(cbN, 13, 0);
+                        e_ucvtf_d_w(cbN, 0, 0);
+                        e_fmov_x_d(cbN, 0, 0);
+                        uint32_t brCtDone = e_b_raw(cbN, 0);
+                        patch_b19_local(cbN, brCtCa, cbN->len);
+                        e_cmp32_imm(cbN, 0, 128u);
+                        e_bcond_raw(cbN, A64_HS, (int32_t)coldIdx - (int32_t)cbN->len);
+                        e_ldr64(cbN, 9, R_VM, (uint32_t)offsetof(ChVmState, asciiCharStrings));
+                        e_cbz64_raw(cbN, 9, (int32_t)coldIdx - (int32_t)cbN->len);
+                        e_ldr64_idx(cbN, 0, 9, 0);
+                        e_cbz64_raw(cbN, 0, (int32_t)coldIdx - (int32_t)cbN->len);
+                        patch_b26_local(cbN, brCtDone, cbN->len);
+                        e_store_reg(cbN, 0, a);
+                        brCtNatBack = e_b_raw(cbN, 0);
+                    } else {
+                        e_load_reg(cbN, 11, rb + 2u);
+                        e_cmp64(cbN, 11, R_TAGBASE);
+                        e_bcond_raw(cbN, A64_HS, (int32_t)coldIdx - (int32_t)cbN->len);
+                        e_load_reg(cbN, 12, rb + 3u);
+                        e_cmp64(cbN, 12, R_TAGBASE);
+                        e_bcond_raw(cbN, A64_HS, (int32_t)coldIdx - (int32_t)cbN->len);
+                        e_fmov_d_x(cbN, 0, 11);
+                        e_fmov_d_x(cbN, 1, 12);
+                        e_cmp32_imm(cbN, 9, CH_NATIVE_FAST_MATH_POW);
+                        uint32_t brCtNotPow = e_bcond_raw(cbN, A64_NE, 0);
+                        e_call_helper(cbN, (uint32_t)offsetof(ChJitHelpers, mathPow));
+                        uint32_t brCtPowDone = e_b_raw(cbN, 0);
+                        patch_b19_local(cbN, brCtNotPow, cbN->len);
+                        e_fcmp(cbN, 0, 1);
+                        e_bcond_raw(cbN, A64_VS, (int32_t)coldIdx - (int32_t)cbN->len);
+                        e_cmp32_imm(cbN, 9, CH_NATIVE_FAST_MATH_MAX);
+                        uint32_t brCtNotMx = e_bcond_raw(cbN, A64_NE, 0);
+                        e_fmax(cbN, 0, 0, 1);
+                        uint32_t brCtM2 = e_b_raw(cbN, 0);
+                        patch_b19_local(cbN, brCtNotMx, cbN->len);
+                        e_cmp32_imm(cbN, 9, CH_NATIVE_FAST_MATH_MIN);
+                        e_bcond_raw(cbN, A64_NE, (int32_t)coldIdx - (int32_t)cbN->len);
+                        e_fmin(cbN, 0, 0, 1);
+                        patch_b26_local(cbN, brCtM2, cbN->len);
+                        e_fmov_x_d(cbN, 0, 0);
+                        patch_b26_local(cbN, brCtPowDone, cbN->len);
+                        e_store_reg(cbN, 0, a);
+                        brCtNatBack = e_b_raw(cbN, 0);
+                    }
+                }
+
+                int isTailRetCt = (!hasTry && pc + 1u < codeLen && !isTarget[pc + 1u] &&
+                                   (canon[pc + 1u] & 0xFFu) == CH_OP_RET &&
+                                   ((canon[pc + 1u] >> 8) & 0xFFu) == a) ? 1 : 0;
                 e_load_reg(b, 0, rb);
                 e_load_reg(b, 1, rb + 1u);
-                e_emit_direct_call(&jc, b, a, rb + 2u, rc, coldIdx);
+                e_emit_direct_call(&jc, b, a, rb + 2u, rc, callThisColdTgt, isTailRetCt);
+                if (rc == 1u || rc == 2u) jc_add_fixup(&jc, 1, brCtNatBack, FIX_B26, TGT_MAIN, b->len);
                 jc_add_fixup(&jc, 1, brBack, FIX_B26, TGT_MAIN, b->len);
                 kn_clr(&jc, a);
                 reg_global_clear_all(&jc);
-                bb_obj_clear(&jc);
+                bb_invalidate_x21(&jc, b);
                 break;
             }
 
@@ -13462,18 +17215,21 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 uint32_t callPcHere = pc;
                 pc++;
                 uint32_t ext = canon[pc];
-                int useBb = bb_is_cached(&jc, rb);
+                int useBb = jc.thisOnlyCache ? (bb_is_this(&jc, rb) && !jc.x21KnownZero) : bb_is_cached(&jc, rb);
                 if (jc.lazyArgsActive && callPcHere == jc.lazyArgsCallPc) {
                     jit_emit_apply_arguments_fast(&jc, b, a, rb, ext & 0xFFFFu, ext >> 16, fm);
                 } else {
                     int dstIsDead = jit_reg_is_dead_at(canon, codeLen, hasTry, pc + 1u, a);
+                    int isTailRet = (!hasTry && pc + 1u < codeLen && !isTarget[pc + 1u] &&
+                                     (canon[pc + 1u] & 0xFFu) == CH_OP_RET &&
+                                     ((canon[pc + 1u] >> 8) & 0xFFu) == a) ? 1 : 0;
                     jit_emit_call_method_pic(&jc, b, a, rb, rc, ext & 0xFFFFu, ext >> 16,
-                                             jc.regGlobalIc[rb], jc.regPeekValid[rb], jc.regPeekSv[rb], useBb, dstIsDead, fm, vm);
+                                             jc.regGlobalIc[rb], jc.regPeekValid[rb], jc.regPeekSv[rb], useBb, dstIsDead, isTailRet, fm, vm);
                 }
                 kn_clr(&jc, a);
                 reg_global_clear_all(&jc);
                 jc.regPeekValid[a] = 0u;
-                bb_obj_clear(&jc);
+                bb_invalidate_x21(&jc, b);
                 bb_kill_reg(&jc, a);
                 break;
             }
@@ -13614,6 +17370,8 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                     uint64_t objHdr = (uint64_t)CH_CELL_OBJECT | ((uint64_t)cCap << 16);
                     e_imm64(b, 9, objHdr);
                     e_str64(b, 9, 14, 0);
+                    e_ldr8(b, 9, R_VM, (uint32_t)offsetof(ChVmState, allocFlags));
+                    e_str8(b, 9, 14, 1);
                     e_str32(b, R_ZR, 14, (uint32_t)offsetof(ChObjectCell, overflow));
                     e_str32(b, 5, 14, (uint32_t)offsetof(ChObjectCell, proto));
                     uint64_t undef2 = ((uint64_t)CH_SV_UNDEFINED << 32) | (uint64_t)CH_SV_UNDEFINED;
@@ -13644,6 +17402,9 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
 
                 JitBuf *cbC = splitCtorDyn ? &jc.coldB : b;
                 uint8_t cStr = splitCtorDyn ? 1u : 0u;
+                if (splitCtorDyn) {
+                    jit_emit_cold_miss_tick(&jc, cbC);
+                }
 
                 /* 1. Check !gcStress && !hasFuelLimit && aotDepth < CH_AOT_MAX_DEPTH */
                 e_ldr32(cbC, 9, R_VM, (uint32_t)offsetof(ChVmState, gcStress));
@@ -13657,12 +17418,129 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 uint32_t brDp = e_bcond_raw(cbC, A64_HS, 0);
                 jc_add_fixup(&jc, cStr, brDp, FIX_BC19, TGT_COLD, coldIdx);
 
+                /* Cold inline `new Array()` / `new Array(n)` (0 <= n <= 1024) matching ch_try_new_array_ctor_*_fast! */
+                uint32_t arrCtorCold = coldIdx;
+                uint32_t brArrCtorBack = 0;
+                if (rc <= 1u) {
+                    JitBuf *cbA = &jc.coldB;
+                    arrCtorCold = cbA->len;
+                    e_cmp32_val(cbA, 9, 0xFFFEu, 10);
+                    e_bcond_raw(cbA, A64_NE, (int32_t)coldIdx - (int32_t)cbA->len);
+                    e_mov32(cbA, 9, 0);
+                    e_cbz32_raw(cbA, 9, (int32_t)coldIdx - (int32_t)cbA->len);
+                    e_ldr32(cbA, 11, R_VM, (uint32_t)offsetof(ChVmState, arrayCtorNativeId));
+                    e_imm32(cbA, 12, UINT32_MAX);
+                    e_cmp32(cbA, 11, 12);
+                    e_bcond_raw(cbA, A64_EQ, (int32_t)coldIdx - (int32_t)cbA->len);
+                    e_ldr32(cbA, 5, R_VM, (uint32_t)offsetof(ChVmState, arrayProto));
+                    e_cbz32_raw(cbA, 5, (int32_t)coldIdx - (int32_t)cbA->len);
+                    e_add64_uxtw(cbA, 10, R_CAGE, 9, 0);
+                    e_ldr8(cbA, 9, 10, (uint32_t)offsetof(ChCellHeader, kind));
+                    e_cmp32_imm(cbA, 9, CH_CELL_NATIVE_FN);
+                    e_bcond_raw(cbA, A64_NE, (int32_t)coldIdx - (int32_t)cbA->len);
+                    e_ldr8(cbA, 9, 10, (uint32_t)offsetof(ChCellHeader, flags));
+                    e_tst32_0x80(cbA, 9);
+                    e_bcond_raw(cbA, A64_NE, (int32_t)coldIdx - (int32_t)cbA->len);
+                    e_ldr32(cbA, 9, 10, (uint32_t)offsetof(ChCellHeader, extra));
+                    e_cmp32(cbA, 9, 11);
+                    e_bcond_raw(cbA, A64_NE, (int32_t)coldIdx - (int32_t)cbA->len);
+                    if (rc == 0u) {
+                        const uint32_t arrSz = (uint32_t)sizeof(ChArrayCell); /* 16 */
+                        const uint32_t storSz = (uint32_t)(sizeof(ChSmallValueArrayCell) + 4u * 4u); /* 32 */
+                        const uint32_t totSz = arrSz + storSz; /* 48 */
+                        e_ldr32(cbA, 6, R_VM, (uint32_t)offsetof(ChVmState, nurseryPtr));
+                        e_add32_imm(cbA, 9, 6, totSz);
+                        e_ldr32(cbA, 10, R_VM, (uint32_t)offsetof(ChVmState, nurseryEnd));
+                        e_cmp32(cbA, 9, 10);
+                        e_bcond_raw(cbA, A64_HI, (int32_t)coldIdx - (int32_t)cbA->len);
+                        e_cmp32(cbA, 9, 6);
+                        e_bcond_raw(cbA, A64_LO, (int32_t)coldIdx - (int32_t)cbA->len);
+                        e_str32(cbA, 9, R_VM, (uint32_t)offsetof(ChVmState, nurseryPtr));
+                        e_add64_uxtw(cbA, 10, R_CAGE, 6, 0); /* arrPtr */
+                        e_add32_imm(cbA, 11, 6, arrSz);      /* storOff */
+                        uint64_t arrHdr = (uint64_t)CH_CELL_ARRAY | ((uint64_t)CH_ELEM_PACKED_SV << 16);
+                        e_imm64(cbA, 9, arrHdr);
+                        e_str64(cbA, 9, 10, 0);
+                        e_ldr8(cbA, 12, R_VM, (uint32_t)offsetof(ChVmState, allocFlags));
+                        e_str8(cbA, 12, 10, 1);
+                        e_str32(cbA, 11, 10, (uint32_t)offsetof(ChArrayCell, storage));
+                        e_str32(cbA, 5, 10, (uint32_t)offsetof(ChArrayCell, proto));
+                        e_add64_imm(cbA, 14, 10, arrSz); /* storPtr */
+                        uint64_t storHdr = (uint64_t)CH_CELL_SV_ARRAY | ((uint64_t)4u << 32);
+                        e_imm64(cbA, 9, storHdr);
+                        e_str64(cbA, 9, 14, 0);
+                        e_str8(cbA, 12, 14, 1);
+                        e_str64(cbA, R_ZR, 14, 8); /* len=0, pad=0 */
+                        uint64_t emp2 = ((uint64_t)CH_SV_EMPTY << 32) | (uint64_t)CH_SV_EMPTY;
+                        e_imm64(cbA, 9, emp2);
+                        e_stp_off(cbA, 9, 9, 14, (int32_t)sizeof(ChSmallValueArrayCell));
+                        e_mov32(cbA, 0, 6);
+                        e_movk64(cbA, 0, 0xFFFEu, 3);
+                        e_store_reg(cbA, 0, a);
+                        brArrCtorBack = e_b_raw(cbA, 0);
+                    } else {
+                        /* rc == 1u: new Array(n) for 0 <= n <= 1024 exact integer */
+                        e_load_reg(cbA, 1, rb + 1u);
+                        e_cmp64(cbA, 1, R_TAGBASE);
+                        e_bcond_raw(cbA, A64_HS, (int32_t)coldIdx - (int32_t)cbA->len);
+                        e_fmov_d_x(cbA, 0, 1);
+                        e_fjcvtzs(cbA, 11, 0); /* w11 = initLen (rejects -0.0, NaN, Inf, frac) */
+                        e_bcond_raw(cbA, A64_NE, (int32_t)coldIdx - (int32_t)cbA->len);
+                        e_cmp32_imm(cbA, 11, 1024);
+                        e_bcond_raw(cbA, A64_HI, (int32_t)coldIdx - (int32_t)cbA->len); /* catches negative too */
+                        e_movz32(cbA, 12, 4, 0);
+                        e_cmp32(cbA, 11, 12);
+                        uint32_t brCap4 = e_bcond_raw(cbA, A64_LO, 0);
+                        e_mov32(cbA, 12, 11); /* w12 = cap = max(4, initLen) */
+                        patch_b19_local(cbA, brCap4, cbA->len);
+                        /* evenCap = (cap + 1) & ~1; totalSz = 32 + evenCap * 4 */
+                        e_add32_imm(cbA, 13, 12, 1);
+                        e_lsr32(cbA, 13, 13, 1); /* w13 = qwordCount = evenCap / 2 (>= 2) */
+                        e_lsl32(cbA, 9, 13, 3);
+                        e_add32_imm(cbA, 9, 9, (uint32_t)(sizeof(ChArrayCell) + sizeof(ChSmallValueArrayCell)));
+                        e_ldr32(cbA, 6, R_VM, (uint32_t)offsetof(ChVmState, nurseryPtr));
+                        e_add64_reg(cbA, 9, 6, 9); /* x9 = next (64-bit, no wrap!) */
+                        e_ldr32(cbA, 10, R_VM, (uint32_t)offsetof(ChVmState, nurseryEnd));
+                        e_cmp64(cbA, 9, 10);
+                        e_bcond_raw(cbA, A64_HI, (int32_t)coldIdx - (int32_t)cbA->len);
+                        e_str32(cbA, 9, R_VM, (uint32_t)offsetof(ChVmState, nurseryPtr));
+                        e_add64_uxtw(cbA, 10, R_CAGE, 6, 0); /* arrPtr */
+                        e_add32_imm(cbA, 14, 6, (uint32_t)sizeof(ChArrayCell)); /* storOff */
+                        e_imm32(cbA, 9, (uint32_t)CH_CELL_ARRAY | ((uint32_t)CH_ELEM_PACKED_SV << 16));
+                        e_orr64_lsl32(cbA, 9, 9, 11); /* header with extra = initLen */
+                        e_str64(cbA, 9, 10, 0);
+                        e_ldr8(cbA, 15, R_VM, (uint32_t)offsetof(ChVmState, allocFlags));
+                        e_str8(cbA, 15, 10, 1);
+                        e_str32(cbA, 14, 10, (uint32_t)offsetof(ChArrayCell, storage));
+                        e_str32(cbA, 5, 10, (uint32_t)offsetof(ChArrayCell, proto));
+                        e_add64_imm(cbA, 14, 10, (uint32_t)sizeof(ChArrayCell)); /* storPtr */
+                        e_imm32(cbA, 9, (uint32_t)CH_CELL_SV_ARRAY);
+                        e_orr64_lsl32(cbA, 9, 9, 12); /* header with extra = cap */
+                        e_str64(cbA, 9, 14, 0);
+                        e_str8(cbA, 15, 14, 1);
+                        e_str64(cbA, 11, 14, 8); /* len = initLen, pad = 0 */
+                        uint64_t emp2 = ((uint64_t)CH_SV_EMPTY << 32) | (uint64_t)CH_SV_EMPTY;
+                        e_imm64(cbA, 15, emp2);
+                        e_add64_imm(cbA, 14, 14, (uint32_t)sizeof(ChSmallValueArrayCell));
+                        e_movz32(cbA, 9, 0, 0);
+                        uint32_t empLoop = cbA->len;
+                        e_str64_idx(cbA, 15, 14, 9);
+                        e_add32_imm(cbA, 9, 9, 1);
+                        e_cmp32(cbA, 9, 13);
+                        e_bcond_raw(cbA, A64_LO, (int32_t)empLoop - (int32_t)cbA->len);
+                        e_mov32(cbA, 0, 6);
+                        e_movk64(cbA, 0, 0xFFFEu, 3);
+                        e_store_reg(cbA, 0, a);
+                        brArrCtorBack = e_b_raw(cbA, 0);
+                    }
+                }
+
                 /* 2. Check ctor is a constructible closure with cached cl.env proto */
                 e_load_reg(cbC, 0, rb); /* x0 = ctor */
                 e_lsr64(cbC, 9, 0, 48);
                 e_cmp32_val(cbC, 9, 0xFFFDu, 10);
                 uint32_t brNc = e_bcond_raw(cbC, A64_NE, 0);
-                jc_add_fixup(&jc, cStr, brNc, FIX_BC19, TGT_COLD, coldIdx);
+                jc_add_fixup(&jc, cStr, brNc, FIX_BC19, TGT_COLD, arrCtorCold);
                 e_mov32(cbC, 2, 0); /* w2 = clOff */
                 uint32_t brClZ = e_cbz32_raw(cbC, 2, 0);
                 jc_add_fixup(&jc, cStr, brClZ, FIX_BC19, TGT_COLD, coldIdx);
@@ -13740,6 +17618,8 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 uint64_t objHdr = (uint64_t)CH_CELL_OBJECT | ((uint64_t)CH_CTOR_INLINE_DEFAULT << 16);
                 e_imm64(cbC, 9, objHdr);
                 e_str64(cbC, 9, 10, 0);
+                e_ldr8(cbC, 9, R_VM, (uint32_t)offsetof(ChVmState, allocFlags));
+                e_str8(cbC, 9, 10, 1);
                 e_str32(cbC, R_ZR, 10, (uint32_t)offsetof(ChObjectCell, overflow));
                 e_str32(cbC, 5, 10, (uint32_t)offsetof(ChObjectCell, proto));
                 uint64_t undef2 = ((uint64_t)CH_SV_UNDEFINED << 32) | (uint64_t)CH_SV_UNDEFINED;
@@ -13812,11 +17692,12 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 uint32_t ctorEndOff = b->len;
                 for (uint32_t di = 0; di < ctorDoneCnt; di++) patch_b26_local(b, ctorDoneBrs[di], ctorEndOff);
                 if (splitCtorDyn) jc_add_fixup(&jc, 1, brDynCtorBack, FIX_B26, TGT_MAIN, ctorEndOff);
+                if (rc <= 1u) jc_add_fixup(&jc, 1, brArrCtorBack, FIX_B26, TGT_MAIN, ctorEndOff);
                 jc_add_fixup(&jc, 1, brBack, FIX_B26, TGT_MAIN, ctorEndOff);
                 kn_clr(&jc, a);
                 reg_global_clear_all(&jc);
                 jc.regPeekValid[a] = 0u;
-                bb_obj_clear(&jc);
+                bb_invalidate_x21(&jc, b);
                 break;
             }
 
@@ -13831,11 +17712,9 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
             case CH_OP_RET:
                 e_load_reg(b, 1, a);
                 e_movz32(b, 0, CH_DISPATCH_OK, 0);
-                {
-                    uint32_t brDone = e_b_raw(b, 0);
-                    jc_add_fixup(&jc, 0, brDone, FIX_B26, TGT_RET_EPIL, 0);
-                }
+                e_emit_epilogue(&jc, b);
                 kn_clear_all(&jc);
+                nullish_clear_all(&jc);
                 bb_clear_all(&jc);
                 break;
 
@@ -13911,11 +17790,6 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                     uint32_t brBack = e_b_raw(&jc.coldB, 0);
 
                     e_ldr64(b, 0, R_FP, (uint32_t)offsetof(ChCallFrame, thisVal));
-                    uint32_t brSkipSloppy = 0;
-                    int canSkipSloppy = (jc.hasBbObjCache && jc.bbObjIsThis);
-                    if (canSkipSloppy) {
-                        brSkipSloppy = e_cbnz64_raw(b, 21, 0);
-                    }
                     e_lsr64(b, 9, 0, 48);
                     e_cmp32_val(b, 9, 0xFFFEu, 10);
                     uint32_t brObj = e_bcond_raw(b, A64_EQ, 0);
@@ -13923,7 +17797,6 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                     uint32_t brCold = e_bcond_raw(b, A64_NE, 0);
                     jc_add_fixup(&jc, 0, brCold, FIX_BC19, TGT_COLD, coldIdx);
                     patch_b19_local(b, brObj, b->len);
-                    if (canSkipSloppy) patch_b19_local(b, brSkipSloppy, b->len);
                     e_store_reg(b, 0, a);
                     jc_add_fixup(&jc, 1, brBack, FIX_B26, TGT_MAIN, b->len);
                     bb_kill_reg(&jc, a);
@@ -14098,14 +17971,54 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
         pc++;
     }
 
-    /* Fall-through return undefined */
+    /* Fall-through return undefined + hot shared epilogue + hot shared unpackTail at end of mainB */
     jc.pcOff[codeLen] = b->len;
     genericPcOff[codeLen] = b->len;
     e_mov64(b, 1, R_UNDEF);
     e_movz32(b, 0, CH_DISPATCH_OK, 0);
-    {
-        uint32_t brEnd = e_b_raw(b, 0);
-        jc_add_fixup(&jc, 0, brEnd, FIX_B26, TGT_RET_EPIL, 0);
+    jc.retEpilMainIdx = b->len;
+    e_emit_epilogue(&jc, b);
+
+    if (jc.usesUnpackTail) {
+        jc.unpackTailMainIdx = b->len;
+        /* Input: w0 = sv, w9 = sv & 7 (guaranteed != 0 and != 3), LR = return PC.
+         * Output: x0 = unpacked JSValue; clobbers x9, x16, d0; preserves x10..x15! */
+        e_cmp32_imm(b, 9, CH_STAG_IMMEDIATE);
+        uint32_t brNotImm = e_bcond_raw(b, A64_NE, 0);
+        e_lsr32(b, 9, 0, 3);
+        e_sub32_imm(b, 9, 9, 1);
+        e_cmp32_imm(b, 9, 4);
+        uint32_t brRare1 = e_bcond_raw(b, A64_HS, 0);
+        e_add32_imm(b, 9, 9, 8);
+        e_ldr64_idx(b, 0, R_HELPERS, 9);
+        e_ret(b);
+
+        patch_b19_local(b, brNotImm, b->len);
+        e_tst32_0x02(b, 9);
+        uint32_t brNotPtr = e_bcond_raw(b, A64_NE, 0);
+        e_and32_not7(b, 0, 0);
+        e_ldr64_idx(b, 9, R_HELPERS, 9);
+        e_orr64_reg(b, 0, 0, 9);
+        e_ret(b);
+
+        patch_b19_local(b, brNotPtr, b->len);
+        e_cmp32_imm(b, 9, CH_STAG_BOXED_DOUBLE);
+        uint32_t brRare2 = e_bcond_raw(b, A64_NE, 0);
+        e_and32_not7(b, 9, 0);
+        e_add64_uxtw(b, 9, R_CAGE, 9, 0);
+        e_ldr64(b, 0, 9, (uint32_t)offsetof(ChBoxedDoubleCell, value));
+        e_ret(b);
+
+        uint32_t rareUnp = b->len;
+        patch_b19_local(b, brRare1, rareUnp);
+        patch_b19_local(b, brRare2, rareUnp);
+        e_stp_pre(b, 29, 30, R_SP, -16);
+        e_mov32(b, 1, 0);
+        e_mov64(b, 0, R_CAGE);
+        e_ldr64(b, 16, R_HELPERS, (uint32_t)offsetof(ChJitHelpers, unpackSv));
+        e_blr(b, 16);
+        e_ldp_post(b, 29, 30, R_SP, 16);
+        e_ret(b);
     }
 
     /* Resolve promoted-loop bailout cold->genericPcOff fixups */
@@ -14119,15 +18032,127 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
         jc_add_fixup(&jc, 1, coldWordIdx, FIX_B26, TGT_MAIN, genericPcOff[targetPc]);
     }
 
-    /* Concatenate mainB + coldB and apply all fixups */
+    /* Commit hot mainB and cold coldB into paired hot/cold slabs (Apple) or contiguous buffer */
     int32_t compiledOk = 0;
     if (!jc.fail && !jc.mainB.oom && !jc.coldB.oom) {
         const uint32_t mainLen = jc.mainB.len;
-        const uint32_t totalWords = mainLen + jc.coldB.len;
-        uint32_t *finalWords = (uint32_t *)malloc((size_t)totalWords * 4u);
+        const uint32_t coldLen = jc.coldB.len;
+        int committedSplit = 0;
+#if defined(__APPLE__)
+        {
+            size_t hotAligned = (((size_t)mainLen * 4u) + 15u) & ~(size_t)15u;
+            size_t coldMaxWords = (size_t)coldLen + (size_t)jc.absBlCount * 5u;
+            size_t coldMaxAligned = ((coldMaxWords * 4u) + 15u) & ~(size_t)15u;
+            ChJitChunk *sChunk = NULL;
+            uint8_t *mainDst = NULL, *coldDst = NULL;
+            if (ch_jit_reserve_split(jst, hotAligned, coldMaxAligned, &sChunk, &mainDst, &coldDst)) {
+                uint32_t *mBuf = (uint32_t *)malloc((size_t)mainLen * 4u);
+                uint32_t *cBuf = (uint32_t *)malloc((coldMaxWords ? coldMaxWords : 1u) * 4u);
+                if (mBuf != NULL && cBuf != NULL) {
+                    memcpy(mBuf, jc.mainB.words, (size_t)mainLen * 4u);
+                    if (coldLen > 0u) memcpy(cBuf, jc.coldB.words, (size_t)coldLen * 4u);
+                    int32_t coldBaseWord = (int32_t)((coldDst - mainDst) >> 2);
+                    int patchOk = 1;
+                    for (uint32_t i = 0; i < jc.fixLen; i++) {
+                        JitFixup fx = jc.fixups[i];
+                        int32_t srcWord = (fx.srcStream == 0u) ? (int32_t)fx.srcIdx : (coldBaseWord + (int32_t)fx.srcIdx);
+                        int32_t dstWord = 0;
+                        if (fx.targetKind == TGT_PC) {
+                            if (fx.targetId > codeLen || jc.pcOff[fx.targetId] == 0xFFFFFFFFu) { patchOk = 0; break; }
+                            dstWord = (int32_t)jc.pcOff[fx.targetId];
+                        } else if (fx.targetKind == TGT_COLD) {
+                            dstWord = coldBaseWord + (int32_t)fx.targetId;
+                        } else if (fx.targetKind == TGT_MAIN) {
+                            dstWord = (int32_t)fx.targetId;
+                        } else if (fx.targetKind == TGT_RET_EPIL) {
+                            dstWord = (int32_t)jc.retEpilMainIdx;
+                        } else if (fx.targetKind == TGT_UNWIND) {
+                            dstWord = coldBaseWord + (int32_t)jc.unwindColdIdx;
+                        } else if (fx.targetKind == TGT_UNPACK_TAIL) {
+                            dstWord = (int32_t)jc.unpackTailMainIdx;
+                        } else if (fx.targetKind == TGT_RECOMP_STUB) {
+                            dstWord = coldBaseWord + (int32_t)jc.recompStubColdIdx;
+                        } else if (fx.targetKind == TGT_EPOCH_RECOMP) {
+                            dstWord = coldBaseWord + (int32_t)jc.epochRecompStubColdIdx;
+                        } else {
+                            patchOk = 0; break;
+                        }
+                        int32_t disp = dstWord - srcWord;
+                        uint32_t *slotPtr = (fx.srcStream == 0u) ? &mBuf[fx.srcIdx] : &cBuf[fx.srcIdx];
+                        if (fx.fixKind == FIX_B26) {
+                            if (disp < -(1 << 25) || disp >= (1 << 25)) { patchOk = 0; break; }
+                            *slotPtr = (*slotPtr & ~0x03FFFFFFu) | ((uint32_t)disp & 0x03FFFFFFu);
+                        } else {
+                            if (disp < -(1 << 18) || disp >= (1 << 18)) { patchOk = 0; break; }
+                            *slotPtr = (*slotPtr & ~((uint32_t)0x7FFFFu << 5)) | (((uint32_t)disp & 0x7FFFFu) << 5);
+                        }
+                    }
+                    if (patchOk) {
+                        size_t finalColdWords = coldLen;
+                        for (uint32_t i = 0; i < jc.absBlCount; i++) {
+                            uint32_t sw = jc.absBls[i].srcIdx;
+                            intptr_t diffBytes = (intptr_t)jc.absBls[i].targetAddr - (intptr_t)(mainDst + (size_t)sw * 4u);
+                            intptr_t disp = diffBytes >> 2;
+                            if ((diffBytes & 3) == 0 && disp >= -(1 << 25) && disp < (1 << 25)) {
+                                mBuf[sw] = 0x94000000u | ((uint32_t)disp & 0x03FFFFFFu);
+                            } else {
+                                uint32_t vOff = (uint32_t)finalColdWords;
+                                uint64_t addr = jc.absBls[i].targetAddr;
+                                cBuf[finalColdWords++] = 0xD2800000u | (0u << 21) | ((uint32_t)(addr & 0xFFFFu) << 5) | 16u;
+                                cBuf[finalColdWords++] = 0xF2800000u | (1u << 21) | ((uint32_t)((addr >> 16) & 0xFFFFu) << 5) | 16u;
+                                cBuf[finalColdWords++] = 0xF2800000u | (2u << 21) | ((uint32_t)((addr >> 32) & 0xFFFFu) << 5) | 16u;
+                                cBuf[finalColdWords++] = 0xF2800000u | (3u << 21) | ((uint32_t)((addr >> 48) & 0xFFFFu) << 5) | 16u;
+                                cBuf[finalColdWords++] = 0xD61F0000u | (16u << 5); /* br x16 */
+                                int32_t vDisp = (coldBaseWord + (int32_t)vOff) - (int32_t)sw;
+                                mBuf[sw] = 0x94000000u | ((uint32_t)vDisp & 0x03FFFFFFu);
+                            }
+                        }
+                        if (hasTry && catchTable != NULL) {
+                            for (uint32_t p = 0; p < codeLen; p++) {
+                                if (jc.pcOff[p] != 0xFFFFFFFFu) catchTable[p] = jc.pcOff[p] * 4u;
+                            }
+                            uint64_t fnAddr = (uint64_t)(uintptr_t)mainDst;
+                            cBuf[unwindTableImmFix + 0u] = 0xD2800000u | (0u << 21) | ((uint32_t)(fnAddr & 0xFFFFu) << 5) | 14u;
+                            cBuf[unwindTableImmFix + 1u] = 0xF2800000u | (1u << 21) | ((uint32_t)((fnAddr >> 16) & 0xFFFFu) << 5) | 14u;
+                            cBuf[unwindTableImmFix + 2u] = 0xF2800000u | (2u << 21) | ((uint32_t)((fnAddr >> 32) & 0xFFFFu) << 5) | 14u;
+                            cBuf[unwindTableImmFix + 3u] = 0xF2800000u | (3u << 21) | ((uint32_t)((fnAddr >> 48) & 0xFFFFu) << 5) | 14u;
+                        }
+                        size_t hotBytes = (size_t)mainLen * 4u;
+                        size_t coldBytes = finalColdWords * 4u;
+                        size_t coldAligned = (coldBytes + 15u) & ~(size_t)15u;
+                        pthread_jit_write_protect_np(0);
+                        memcpy(mainDst, mBuf, hotBytes);
+                        if (coldBytes > 0u) memcpy(coldDst, cBuf, coldBytes);
+                        pthread_jit_write_protect_np(1);
+                        sys_icache_invalidate(mainDst, hotBytes);
+                        if (coldBytes > 0u) sys_icache_invalidate(coldDst, coldBytes);
+                        sChunk->hotUsed += hotAligned;
+                        sChunk->coldUsed += coldAligned;
+
+                        ChAotFn compiledFn = NULL;
+                        memcpy(&compiledFn, &mainDst, sizeof(compiledFn));
+                        fm->aotFn = compiledFn;
+                        fm->pad0 |= (uint8_t)CH_FUNC_FLAG_JIT;
+                        if (ch_jit_ensure_meta(jst, fnId)) {
+                            jst->compiledEpoch[fnId] = vm->picEpoch;
+                            jst->noArgs[fnId] = fnUsesArgs ? 0u : 1u;
+                        }
+                        jst->compiledCount++;
+                        compiledOk = 1;
+                        committedSplit = 1;
+                    }
+                }
+                free(mBuf);
+                free(cBuf);
+            }
+        }
+#endif
+        if (!committedSplit) {
+        const uint32_t totalWords = mainLen + coldLen;
+        uint32_t *finalWords = (uint32_t *)malloc((size_t)(totalWords + jc.absBlCount * 5u) * 4u);
         if (finalWords != NULL) {
             memcpy(finalWords, jc.mainB.words, (size_t)mainLen * 4u);
-            memcpy(finalWords + mainLen, jc.coldB.words, (size_t)jc.coldB.len * 4u);
+            memcpy(finalWords + mainLen, jc.coldB.words, (size_t)coldLen * 4u);
 
             int patchOk = 1;
             for (uint32_t i = 0; i < jc.fixLen; i++) {
@@ -14142,9 +18167,15 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 } else if (fx.targetKind == TGT_MAIN) {
                     dstWord = fx.targetId;
                 } else if (fx.targetKind == TGT_RET_EPIL) {
-                    dstWord = mainLen + jc.retEpilColdIdx;
+                    dstWord = jc.retEpilMainIdx;
                 } else if (fx.targetKind == TGT_UNWIND) {
                     dstWord = mainLen + jc.unwindColdIdx;
+                } else if (fx.targetKind == TGT_UNPACK_TAIL) {
+                    dstWord = jc.unpackTailMainIdx;
+                } else if (fx.targetKind == TGT_RECOMP_STUB) {
+                    dstWord = mainLen + jc.recompStubColdIdx;
+                } else if (fx.targetKind == TGT_EPOCH_RECOMP) {
+                    dstWord = mainLen + jc.epochRecompStubColdIdx;
                 } else {
                     patchOk = 0; break;
                 }
@@ -14164,7 +18195,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                         if (jc.pcOff[p] != 0xFFFFFFFFu) catchTable[p] = jc.pcOff[p] * 4u;
                     }
                 }
-                uint8_t *codePtr = ch_jit_commit_code(jst, finalWords, totalWords);
+                uint8_t *codePtr = ch_jit_commit_code(jst, finalWords, totalWords, jc.absBls, jc.absBlCount);
                 if (codePtr != NULL) {
                     if (hasTry) {
                         uint64_t fnAddr = (uint64_t)(uintptr_t)codePtr;
@@ -14194,11 +18225,16 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                     memcpy(&compiledFn, &codePtr, sizeof(compiledFn));
                     fm->aotFn = compiledFn;
                     fm->pad0 |= (uint8_t)CH_FUNC_FLAG_JIT;
+                    if (ch_jit_ensure_meta(jst, fnId)) {
+                        jst->compiledEpoch[fnId] = vm->picEpoch;
+                        jst->noArgs[fnId] = fnUsesArgs ? 0u : 1u;
+                    }
                     jst->compiledCount++;
                     compiledOk = 1;
                 }
             }
             free(finalWords);
+        }
         }
     }
 
@@ -14229,6 +18265,10 @@ void chamois_jit_destroy(ChVmState *vm) {
     ChJitState *st = (ChJitState *)vm->jitState;
     ch_jit_free_chunks(st);
     free(st->hotness);
+    free(st->compiledEpoch);
+    free(st->recompiled);
+    free(st->missCount);
+    free(st->noArgs);
     free(st);
     vm->jitState = NULL;
 }
@@ -14249,13 +18289,24 @@ void chamois_jit_reset(ChVmState *vm) {
         if (st->hotness != NULL) {
             memset(st->hotness, 0, (size_t)st->hotnessCap * sizeof(uint16_t));
         }
+        if (st->compiledEpoch != NULL) {
+            memset(st->compiledEpoch, 0, (size_t)st->hotnessCap * sizeof(uint32_t));
+        }
+        if (st->recompiled != NULL) {
+            memset(st->recompiled, 0, (size_t)st->hotnessCap * sizeof(uint8_t));
+        }
+        if (st->missCount != NULL) {
+            memset(st->missCount, 0, (size_t)st->hotnessCap * sizeof(uint16_t));
+        }
+        if (st->noArgs != NULL) {
+            memset(st->noArgs, 0, (size_t)st->hotnessCap * sizeof(uint8_t));
+        }
         st->compiledCount = 0;
     }
 }
 
 void chamois_jit_record_event(ChVmState *vm, uint32_t fnId, uint32_t eventKind) {
     if (!vm || !vm->jitEnabled || !vm->jitState || fnId >= vm->numFuncs) return;
-    CH_MARK_DIRECT_UNSTAMPED(vm);
     /* JIT code does not report debugger events, so no function is compiled while a debugger is
      * on. A function that was compiled before stays compiled. */
     if ((vm->debugFlags & CH_DEBUG_FLAG_DEBUGGER) != 0u) return;
@@ -14267,15 +18318,7 @@ void chamois_jit_record_event(ChVmState *vm, uint32_t fnId, uint32_t eventKind) 
     if (fm->code == chamois_interp_prep_stub_ptr() || fm->code == chamois_interp_empty_code_ptr()) return;
     if (fm->numIcs > 0u && fm->ics == NULL) return;
 
-    if (fnId >= st->hotnessCap) {
-        uint32_t newCap = st->hotnessCap ? st->hotnessCap * 2u : 256u;
-        while (newCap <= fnId) newCap *= 2u;
-        uint16_t *nh = (uint16_t *)realloc(st->hotness, (size_t)newCap * sizeof(uint16_t));
-        if (!nh) return;
-        memset(nh + st->hotnessCap, 0, (size_t)(newCap - st->hotnessCap) * sizeof(uint16_t));
-        st->hotness = nh;
-        st->hotnessCap = newCap;
-    }
+    if (!ch_jit_ensure_meta(st, fnId)) return;
 
     uint16_t h = st->hotness[fnId];
     if (h == CH_JIT_HOT_DONE) return;

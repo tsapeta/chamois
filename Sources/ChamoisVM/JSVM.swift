@@ -1556,10 +1556,6 @@ public final class JSVM: GCRootVisitor {
             if newValue && chamois_jit_is_supported() != 0 {
                 chamois_jit_init(statePtr)
                 statePtr.pointee.jitEnabled = 1
-                if heap.directWindowActive {
-                    heap.directHasUnstamped = true
-                    statePtr.pointee.directHasUnstamped = 1
-                }
                 ch_vm_debug_flags_set(statePtr, UInt32(CH_DEBUG_FLAG_JIT))
             } else {
                 statePtr.pointee.jitEnabled = 0
@@ -2262,9 +2258,6 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.nurseryPtr = heap.nurseryPtr
         statePtr.pointee.nurseryEnd = heap.nurseryEnd
         statePtr.pointee.barrierLimit = heap.barrierLimit
-        if heap.directWindowActive && statePtr.pointee.jitEnabled != 0 {
-            heap.directHasUnstamped = true
-        }
         statePtr.pointee.allocFlags = heap.directWindowActive ? UInt8(CH_FLAG_OLD_GEN) : 0
         statePtr.pointee.directHasUnstamped = heap.directHasUnstamped ? 1 : 0
         statePtr.pointee.oldPtr = heap.oldPtr

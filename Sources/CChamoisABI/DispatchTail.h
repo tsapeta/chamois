@@ -143,10 +143,12 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_stack_overflow(CH_TC_P
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_backedge_slow(CH_TC_PARAMS);
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_ret_construct(CH_TC_PARAMS);
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_leaf_method(CH_TC_PARAMS);
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_straight_method(CH_TC_PARAMS);
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_leaf_call(CH_TC_PARAMS);
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_leaf_this(CH_TC_PARAMS);
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_construct_slow(CH_TC_PARAMS);
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_construct_leaf(CH_TC_PARAMS);
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_construct_apply_init(CH_TC_PARAMS);
 
 static CH_PRESERVE_NONE int32_t ch_tc_nop(CH_TC_PARAMS);
 static CH_PRESERVE_NONE int32_t ch_tc_load_const(CH_TC_PARAMS);
@@ -888,7 +890,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_new_object(CH_TC_PARAMS) {
     if (__builtin_expect(next > vm->nurseryEnd, 0)) CH_TC_TAIL(ch_tc_new_object_slow);
     vm->nurseryPtr = next;
     uint8_t *dst = cage + off;
-    ChObjectCell cell = { { CH_CELL_OBJECT, 0, (uint16_t)cap, 0 }, 0, vm->objectProto };
+    ChObjectCell cell = { { CH_CELL_OBJECT, vm->allocFlags, (uint16_t)cap, 0 }, 0, vm->objectProto };
     memcpy(dst, &cell, sizeof(cell));
     uint8_t *slots = dst + sizeof(ChObjectCell);
     const uint64_t undef2 = ((uint64_t)CH_SV_UNDEFINED << 32) | (uint64_t)CH_SV_UNDEFINED;
@@ -1124,6 +1126,8 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
         const uint32_t prevOp = OP_OF(ip[-2]);
         if ((fm->pad0 & CH_FUNC_FLAG_COLD) == 0u &&
             (prevOp == CH_OP_GET_PROP || prevOp == CH_XOP_GET_PROP2 ||
+             prevOp == CH_XOP_GET_PROP2_ADD || prevOp == CH_XOP_GET_PROP2_SUB ||
+             prevOp == CH_XOP_GET_PROP2_MUL || prevOp == CH_XOP_GET_PROP_MUL ||
              prevOp == CH_XOP_GET_PROP_NULLISH_JMP)) {
             const uint32_t epoch = vm->picEpoch;
             int hasProtoOrOverflow = 0;
@@ -1166,6 +1170,8 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
         if (ic != NULL && ch_interp_get_prim_method(vm, cage, vm->picEpoch, obj, ic, &out)) {
             const uint32_t prevOp = OP_OF(ip[-2]);
             if (prevOp == CH_OP_GET_PROP || prevOp == CH_XOP_GET_PROP2 ||
+                prevOp == CH_XOP_GET_PROP2_ADD || prevOp == CH_XOP_GET_PROP2_SUB ||
+                prevOp == CH_XOP_GET_PROP2_MUL || prevOp == CH_XOP_GET_PROP_MUL ||
                 prevOp == CH_XOP_GET_PROP_NULLISH_JMP) {
                 ch_interp_quicken(fm, ip - 2, CH_XOP_GET_PROP_PRIM);
             }
@@ -1186,6 +1192,8 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
                 }
                 const uint32_t prevOp = OP_OF(ip[-2]);
                 if (prevOp == CH_OP_GET_PROP || prevOp == CH_XOP_GET_PROP2 ||
+                    prevOp == CH_XOP_GET_PROP2_ADD || prevOp == CH_XOP_GET_PROP2_SUB ||
+                    prevOp == CH_XOP_GET_PROP2_MUL || prevOp == CH_XOP_GET_PROP_MUL ||
                     prevOp == CH_XOP_GET_PROP_PROTO ||
                     prevOp == CH_XOP_GET_PROP_NULLISH_JMP) {
                     ch_interp_quicken(fm, ip - 2, CH_XOP_GET_PROP_MEGA);
@@ -1229,6 +1237,8 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
                     ic2->entries[0].kindEpoch = (vm->picEpoch << 8) | CH_PIC_OWN_INLINE;
                 }
                 if (prevOp == CH_OP_GET_PROP || prevOp == CH_XOP_GET_PROP2 ||
+                    prevOp == CH_XOP_GET_PROP2_ADD || prevOp == CH_XOP_GET_PROP2_SUB ||
+                    prevOp == CH_XOP_GET_PROP2_MUL || prevOp == CH_XOP_GET_PROP_MUL ||
                     prevOp == CH_XOP_GET_PROP_PROTO ||
                     prevOp == CH_XOP_GET_PROP_NULLISH_JMP) {
                     ch_interp_quicken(fm, ip - 2, CH_XOP_GET_PROP_MEGA);
@@ -1651,7 +1661,7 @@ static inline __attribute__((always_inline)) int ch_tc_new_closure_inline(ChVmSt
     if (__builtin_expect(next > vm->nurseryEnd, 0)) return 0;
     vm->nurseryPtr = next;
     uint8_t *dst = cage + off;
-    ChClosureCell cl = { { CH_CELL_CLOSURE, cfm->closureFlags, nuv, fnId }, 0, 0 };
+    ChClosureCell cl = { { CH_CELL_CLOSURE, (uint8_t)(cfm->closureFlags | vm->allocFlags), nuv, fnId }, 0, 0 };
     memcpy(dst, &cl, sizeof(cl));
     uint32_t undefSv = CH_SV_UNDEFINED;
     for (uint32_t i = 0; i < nuv; i++) {
@@ -2705,10 +2715,89 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_upgrade_leaf_method(CH
                                 }
                             }
                         }
+                    } else if (lk == CH_LEAF_THIS_SET_PROP_ARG0) {
+                        if (cfm->ics != NULL) {
+                            const ChPic4 *lic = &cfm->ics[cfm->code[2] >> 16];
+                            for (int j = 0; j < 4; j++) {
+                                const uint32_t lke = lic->entries[j].kindEpoch;
+                                if ((lke & 0xffu) == CH_PIC_EMPTY) break;
+                                if (lic->entries[j].shapeId == shapeId && (lke & 0xffu) == CH_PIC_OWN_INLINE &&
+                                    lic->entries[j].slot < 0x10000u) {
+                                    newKind = CH_PIC_PROTO_LEAF_SET_ARG0;
+                                    newSlot = lic->entries[j].slot;
+                                    break;
+                                }
+                            }
+                        }
+                    } else if (lk == CH_LEAF_THIS_INC_PROP) {
+                        if (cfm->ics != NULL) {
+                            const ChPic4 *lic0 = &cfm->ics[cfm->code[2] >> 16];
+                            const ChPic4 *lic1 = &cfm->ics[cfm->code[5] >> 16];
+                            uint32_t s0 = UINT32_MAX, s1 = UINT32_MAX;
+                            for (int j = 0; j < 4; j++) {
+                                const uint32_t lke = lic0->entries[j].kindEpoch;
+                                if ((lke & 0xffu) == CH_PIC_EMPTY) break;
+                                if (lic0->entries[j].shapeId == shapeId && (lke & 0xffu) == CH_PIC_OWN_INLINE) {
+                                    s0 = lic0->entries[j].slot; break;
+                                }
+                            }
+                            for (int j = 0; j < 4; j++) {
+                                const uint32_t lke = lic1->entries[j].kindEpoch;
+                                if ((lke & 0xffu) == CH_PIC_EMPTY) break;
+                                if (lic1->entries[j].shapeId == shapeId && (lke & 0xffu) == CH_PIC_OWN_INLINE) {
+                                    s1 = lic1->entries[j].slot; break;
+                                }
+                            }
+                            if (s0 != UINT32_MAX && s0 == s1 && s0 < 0x10000u) {
+                                newKind = CH_PIC_PROTO_LEAF_INC_PROP;
+                                newSlot = s0;
+                            }
+                        }
                     } else if (cfm->aotFn == NULL && cfm->pad1 == (uint16_t)vm->padFast &&
                                cfm >= vm->funcs && (uint32_t)(cfm - vm->funcs) < vm->numFuncs) {
-                        newKind = CH_PIC_PROTO_LEAF_FN;
-                        newSlot = (uint32_t)(cfm - vm->funcs);
+                        const uint32_t cfnId = (uint32_t)(cfm - vm->funcs);
+                        if (lk == CH_LEAF_STRAIGHT_EXPR) {
+                            newKind = CH_PIC_PROTO_LEAF_STRAIGHT;
+                            newSlot = cfnId;
+                        } else if (cfnId < (1u << 20) && cfm->ics != NULL &&
+                                   (lk == CH_LEAF_THIS_BITOP_GLOBAL_SET ||
+                                    (lk == CH_LEAF_THIS_MASK_OR_EQ && cfm->leafAux == 1u) ||
+                                    lk == CH_LEAF_THIS_SET_PROP_GLOBAL)) {
+                            const uint32_t rIc = (lk == CH_LEAF_THIS_SET_PROP_GLOBAL)
+                                ? (cfm->code[4] >> 16) : (cfm->code[2] >> 16);
+                            const ChPic4 *lic0 = &cfm->ics[rIc];
+                            uint32_t s0 = UINT32_MAX;
+                            for (int j = 0; j < 4; j++) {
+                                const uint32_t lke = lic0->entries[j].kindEpoch;
+                                if ((lke & 0xffu) == CH_PIC_EMPTY) break;
+                                if (lic0->entries[j].shapeId == shapeId && (lke & 0xffu) == CH_PIC_OWN_INLINE) {
+                                    s0 = lic0->entries[j].slot; break;
+                                }
+                            }
+                            if (s0 < 4096u && lk == CH_LEAF_THIS_BITOP_GLOBAL_SET) {
+                                const ChPic4 *lic1 = &cfm->ics[cfm->code[7] >> 16];
+                                uint32_t s1 = UINT32_MAX;
+                                for (int j = 0; j < 4; j++) {
+                                    const uint32_t lke = lic1->entries[j].kindEpoch;
+                                    if ((lke & 0xffu) == CH_PIC_EMPTY) break;
+                                    if (lic1->entries[j].shapeId == shapeId && (lke & 0xffu) == CH_PIC_OWN_INLINE) {
+                                        s1 = lic1->entries[j].slot; break;
+                                    }
+                                }
+                                if (s1 != s0) s0 = UINT32_MAX;
+                            }
+                            if (s0 < 4096u) {
+                                newKind = (lk == CH_LEAF_THIS_BITOP_GLOBAL_SET) ? CH_PIC_PROTO_LEAF_BITOP_GLOB
+                                    : (lk == CH_LEAF_THIS_MASK_OR_EQ ? CH_PIC_PROTO_LEAF_MASK_OR_EQ : CH_PIC_PROTO_LEAF_SET_GLOB);
+                                newSlot = (s0 << 20) | cfnId;
+                            } else {
+                                newKind = CH_PIC_PROTO_LEAF_FN;
+                                newSlot = cfnId;
+                            }
+                        } else {
+                            newKind = CH_PIC_PROTO_LEAF_FN;
+                            newSlot = cfnId;
+                        }
                     }
                     if (newKind != 0u) {
                         me->slot = newSlot;
@@ -2725,6 +2814,253 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_upgrade_leaf_method(CH
     CH_TC_TAIL(ch_tc_call_leaf_method);
 }
 
+/* Pure zero-frame evaluator for CH_LEAF_STRAIGHT_EXPR prototype method calls (e.g. Vector.dot,
+ * Vector.magnitude, Color.distance, Color.brightness). Keeps up to 16 local values on the stack
+ * and caches two recently validated (objVal, off, shapeId) receivers across property reads.
+ * Tail-called from ch_tc_x_call_method_leaf / ch_tc_call_leaf_method with cfm packed in `fp`. */
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_straight_method(CH_TC_PARAMS) {
+    const ChFuncMeta *const cfm = (const ChFuncMeta *)((uintptr_t)fp & ~(uintptr_t)1u);
+    fp = vm->fp;
+    if (__builtin_expect(fp + 1 >= vm->frameEnd || cfm->ics == NULL, 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    const uint8_t dst = A_OF(w);
+    const uint8_t reg = B_OF(w);
+    const uint8_t argc = C_OF(w);
+    const uint64_t thisVal = regs[reg];
+    uint64_t lregs[16];
+    const uint32_t nParams = cfm->leafAux;
+    const uint64_t *const argSrc = &regs[(uint8_t)(reg + 1u)];
+    for (uint32_t i = 0u; i < nParams; i++) {
+        lregs[i] = (i < argc) ? argSrc[i] : CH_ETAG_UNDEFINED;
+    }
+    uint64_t lastObj0 = 0u, lastObj1 = 0u;
+    uint32_t lastOff0 = 0u, lastSh0 = 0u;
+    uint32_t lastOff1 = 0u, lastSh1 = 0u;
+    if (__builtin_expect(ch_is_object(thisVal), 1)) {
+        const uint32_t toff = ch_as_ptr(thisVal);
+        if (__builtin_expect(toff != 0u, 1)) {
+            ChCellHeader th;
+            memcpy(&th, cage + toff, sizeof(th));
+            if (__builtin_expect(th.kind == CH_CELL_OBJECT, 1)) {
+                lastObj0 = thisVal;
+                lastOff0 = toff;
+                lastSh0 = th.extra;
+            }
+        }
+    }
+    const uint32_t *const code = cfm->code;
+    const uint32_t len = cfm->codeLen;
+    const ChPic4 *const cics = cfm->ics;
+    const double *const consts = cfm->consts;
+    const uint32_t epoch = vm->picEpoch;
+    uint32_t pc = 0u;
+    while (pc < len) {
+        const uint32_t cw = code[pc];
+        const uint32_t cop = OP_OF(cw);
+        switch (cop) {
+            case CH_XOP_UNDEF_PROLOGUE: {
+                const uint32_t run = B_OF(cw);
+                for (uint32_t k = 0u; k < run && pc + k < len; k++) {
+                    lregs[A_OF(code[pc + k])] = CH_ETAG_UNDEFINED;
+                }
+                pc += run;
+                break;
+            }
+            case CH_XOP_THIS_GET_PROP:
+            case CH_OP_LOAD_THIS: {
+                uint64_t tv = thisVal;
+                if (B_OF(cw) == 0u && __builtin_expect(!ch_is_object(tv) && !ch_is_closure(tv), 0)) {
+                    if (tv == CH_ETAG_UNDEFINED || tv == CH_ETAG_NULL) {
+                        tv = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;
+                    } else {
+                        CH_TC_TAIL(ch_tc_call_method_slow);
+                    }
+                }
+                lregs[A_OF(cw)] = tv;
+                pc += 1u;
+                break;
+            }
+            case CH_XOP_KI_ADD: case CH_XOP_KI_SUB: case CH_XOP_KI_MUL:
+            case CH_XOP_KI_BIT_AND: case CH_XOP_KI_BIT_OR: case CH_XOP_KI_BIT_XOR:
+            case CH_XOP_KI_SHL: case CH_XOP_KI_SHR: case CH_XOP_KI_USHR:
+            case CH_XOP_KI_AND_SHL: case CH_XOP_KI_SHR_ADD:
+            case CH_OP_LOAD_INT:
+                lregs[A_OF(cw)] = ch_f64_to_u64_nonan((double)SBX_OF(cw));
+                pc += 1u;
+                break;
+            case CH_XOP_KC_ADD: case CH_XOP_KC_SUB: case CH_XOP_KC_MUL:
+            case CH_XOP_KC_BIT_AND: case CH_XOP_KC_BIT_OR: case CH_XOP_KC_BIT_XOR:
+            case CH_OP_LOAD_CONST:
+                lregs[A_OF(cw)] = ch_f64_to_u64(consts[BX_OF(cw)]);
+                pc += 1u;
+                break;
+            case CH_XOP_IMM_RET:
+            case CH_OP_LOAD_IMM:
+                lregs[A_OF(cw)] = ch_interp_imm_value(B_OF(cw));
+                pc += 1u;
+                break;
+            case CH_XOP_MOVE_RET:
+            case CH_XOP_MOVE2:
+            case CH_XOP_MOVE_CALL_METHOD:
+            case CH_OP_MOVE:
+                lregs[A_OF(cw)] = lregs[B_OF(cw)];
+                pc += 1u;
+                break;
+            case CH_XOP_GET_PROP2:
+            case CH_XOP_GET_PROP2_ADD:
+            case CH_XOP_GET_PROP2_SUB:
+            case CH_XOP_GET_PROP2_MUL:
+            case CH_XOP_GET_PROP_MUL:
+            case CH_XOP_GET_PROP_PROTO:
+            case CH_XOP_GET_PROP_MEGA:
+            case CH_OP_GET_PROP: {
+                const uint64_t obj = lregs[B_OF(cw)];
+                const ChPic4 *const pic = &cics[code[pc + 1u] >> 16];
+                uint32_t off, sh;
+                if (obj == lastObj0) {
+                    off = lastOff0; sh = lastSh0;
+                } else if (obj == lastObj1) {
+                    off = lastOff1; sh = lastSh1;
+                } else {
+                    if (__builtin_expect(!ch_is_object(obj), 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+                    off = ch_as_ptr(obj);
+                    if (__builtin_expect(off == 0u, 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+                    ChCellHeader h;
+                    memcpy(&h, cage + off, sizeof(h));
+                    if (__builtin_expect(h.kind != CH_CELL_OBJECT, 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+                    sh = h.extra;
+                    lastObj1 = obj; lastOff1 = off; lastSh1 = sh;
+                }
+                const ChPicEntry *const pe = &pic->entries[0];
+                if (__builtin_expect(pe->shapeId == sh && (pe->kindEpoch & 0xffu) == CH_PIC_OWN_INLINE, 1)) {
+                    uint32_t sv;
+                    memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)pe->slot * 4u, 4);
+                    lregs[A_OF(cw)] = ch_unpack_sv_hot(cage, sv);
+                } else if (__builtin_expect(!ch_pic_get_prop_own4(cage, obj, pic, &lregs[A_OF(cw)]), 0)) {
+                    CH_TC_TAIL(ch_tc_call_method_slow);
+                }
+                pc += 2u;
+                break;
+            }
+            case CH_OP_GET_GLOBAL:
+                if (__builtin_expect(!ch_tc_get_global_inline(cage, epoch, vm->globalObj, vm->globalLexEnv,
+                                                              &cics[code[pc + 1u] >> 16], &lregs[A_OF(cw)]), 0)) {
+                    CH_TC_TAIL(ch_tc_call_method_slow);
+                }
+                pc += 2u;
+                break;
+            case CH_XOP_ADD_MOVE:
+            case CH_OP_ADD: {
+                const uint64_t lb = lregs[B_OF(cw)], rb = lregs[C_OF(cw)];
+                if (__builtin_expect(!ch_is_number(lb) || !ch_is_number(rb), 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+                lregs[A_OF(cw)] = ch_box_arith_result(ch_u64_to_f64(lb) + ch_u64_to_f64(rb));
+                pc += 1u;
+                break;
+            }
+            case CH_XOP_SUB_MOVE:
+            case CH_OP_SUB: {
+                const uint64_t lb = lregs[B_OF(cw)], rb = lregs[C_OF(cw)];
+                if (__builtin_expect(!ch_is_number(lb) || !ch_is_number(rb), 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+                lregs[A_OF(cw)] = ch_box_arith_result(ch_u64_to_f64(lb) - ch_u64_to_f64(rb));
+                pc += 1u;
+                break;
+            }
+            case CH_XOP_MUL_MOVE:
+            case CH_XOP_MUL_ADD:
+            case CH_XOP_MUL_ADD_MUL:
+            case CH_XOP_MUL2_ADD:
+            case CH_OP_MUL: {
+                const uint64_t lb = lregs[B_OF(cw)], rb = lregs[C_OF(cw)];
+                if (__builtin_expect(!ch_is_number(lb) || !ch_is_number(rb), 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+                lregs[A_OF(cw)] = ch_box_arith_result(ch_u64_to_f64(lb) * ch_u64_to_f64(rb));
+                pc += 1u;
+                break;
+            }
+            case CH_OP_DIV: {
+                const uint64_t lb = lregs[B_OF(cw)], rb = lregs[C_OF(cw)];
+                if (__builtin_expect(!ch_is_number(lb) || !ch_is_number(rb), 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+                lregs[A_OF(cw)] = ch_box_arith_result(ch_u64_to_f64(lb) / ch_u64_to_f64(rb));
+                pc += 1u;
+                break;
+            }
+            case CH_OP_NEG: {
+                const uint64_t lb = lregs[B_OF(cw)];
+                if (__builtin_expect(!ch_is_number(lb), 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+                lregs[A_OF(cw)] = ch_f64_to_u64(-ch_u64_to_f64(lb));
+                pc += 1u;
+                break;
+            }
+            case CH_OP_BIT_AND:
+            case CH_OP_BIT_OR:
+            case CH_OP_BIT_XOR:
+            case CH_OP_SHL:
+            case CH_OP_SHR:
+            case CH_OP_USHR: {
+                const uint64_t lb = lregs[B_OF(cw)], rb = lregs[C_OF(cw)];
+                if (__builtin_expect(!ch_is_number(lb) || !ch_is_number(rb), 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+                const int32_t li = ch_interp_to_i32(ch_u64_to_f64(lb));
+                const int32_t ri = ch_interp_to_i32(ch_u64_to_f64(rb));
+                if (cop == CH_OP_USHR) {
+                    lregs[A_OF(cw)] = ch_f64_to_u64_nonan((double)((uint32_t)li >> ((uint32_t)ri & 31u)));
+                } else {
+                    int32_t rv;
+                    if (cop == CH_OP_BIT_AND) rv = li & ri;
+                    else if (cop == CH_OP_BIT_OR) rv = li | ri;
+                    else if (cop == CH_OP_BIT_XOR) rv = li ^ ri;
+                    else if (cop == CH_OP_SHL) rv = (int32_t)((uint32_t)li << ((uint32_t)ri & 31u));
+                    else rv = li >> ((uint32_t)ri & 31u);
+                    lregs[A_OF(cw)] = ch_f64_to_u64_nonan((double)rv);
+                }
+                pc += 1u;
+                break;
+            }
+            case CH_XOP_CALL_METHOD_BUILTIN:
+            case CH_OP_CALL_METHOD: {
+                const uint8_t cb = B_OF(cw);
+                uint32_t fnOff;
+                if (__builtin_expect(!ch_interp_get_builtin_method_off(vm, cage, epoch, lregs[cb],
+                                                                       &cics[code[pc + 1u] >> 16], &fnOff), 0)) {
+                    CH_TC_TAIL(ch_tc_call_method_slow);
+                }
+                ChCellHeader nh;
+                memcpy(&nh, cage + fnOff, sizeof(nh));
+                const uint64_t a0 = lregs[cb + 1u];
+                if (__builtin_expect(nh.kind != CH_CELL_NATIVE_FN ||
+                        (nh.flags & CH_FLAG_JSI_HOST_FN) != 0u ||
+                        nh.aux < CH_NATIVE_FAST_MATH_FLOOR || nh.aux > CH_NATIVE_FAST_MATH_SQRT ||
+                        !ch_is_number(a0), 0)) {
+                    CH_TC_TAIL(ch_tc_call_method_slow);
+                }
+                const double x = ch_u64_to_f64(a0);
+                double r;
+                if (nh.aux == CH_NATIVE_FAST_MATH_SQRT) {
+                    if (__builtin_expect(!(x >= 0.0), 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+                    r = sqrt(x);
+                } else if (nh.aux == CH_NATIVE_FAST_MATH_ABS) {
+                    r = fabs(x);
+                } else if (nh.aux == CH_NATIVE_FAST_MATH_FLOOR) {
+                    r = floor(x);
+                } else if (nh.aux == CH_NATIVE_FAST_MATH_CEIL) {
+                    r = ceil(x);
+                } else {
+                    r = trunc(x);
+                }
+                lregs[A_OF(cw)] = ch_f64_to_u64(r);
+                pc += 2u;
+                break;
+            }
+            case CH_OP_RET:
+                regs[dst] = lregs[A_OF(cw)];
+                ip++;
+                CH_TC_DISPATCH();
+            default:
+                CH_TC_TAIL(ch_tc_call_method_slow);
+        }
+    }
+    CH_TC_TAIL(ch_tc_call_method_slow);
+}
+
 /* Tail-called with cfm packed in the `fp` parameter slot (caller's fp is always vm->fp).
  * Bit 0 of `fp` is set when invoked from CH_XOP_CALL_METHOD_LEAF / ch_tc_upgrade_leaf_method. */
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_leaf_method(CH_TC_PARAMS) {
@@ -2734,6 +3070,9 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_leaf_method(CH_TC_PARAMS)
             ics != NULL && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0u &&
             (OP_OF(ip[-1]) == CH_OP_CALL_METHOD || OP_OF(ip[-1]) == CH_XOP_CALL_METHOD_LEAF), 0)) {
         CH_TC_TAIL(ch_tc_upgrade_leaf_method);
+    }
+    if (__builtin_expect(cfm->leafKind == CH_LEAF_STRAIGHT_EXPR, 0)) {
+        CH_TC_TAIL(ch_tc_call_straight_method);
     }
     fp = vm->fp;
     if (__builtin_expect(fp + 1 >= vm->frameEnd, 0)) CH_TC_TAIL(ch_tc_stack_overflow);
@@ -2757,7 +3096,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_leaf_call(CH_TC_PARAMS) {
     const uint8_t reg = B_OF(w);
     const uint8_t argc = C_OF(w);
     if (__builtin_expect(cfm->leafKind == CH_LEAF_NEW_GLOBAL_CTOR_2, 0)) {
-        if (__builtin_expect(vm->gcStress == 0u && cfm->ics != NULL, 1)) {
+        if (__builtin_expect(vm->gcStress == 0u && (vm->allocFlags == 0u || vm->barrierLimit <= 8u) && cfm->ics != NULL, 1)) {
             uint64_t gVal;
             const uint32_t epoch = vm->picEpoch;
             if (__builtin_expect(ch_tc_get_global_inline(cage, epoch, vm->globalObj, vm->globalLexEnv, &cfm->ics[cfm->code[1] >> 16], &gVal) && ch_is_closure(gVal), 1)) {
@@ -2820,7 +3159,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_leaf_call(CH_TC_PARAMS) {
                                         if (__builtin_expect(ch_tc_pack_sv_owned_inline(vm, cage, v0, &sv0) &&
                                                              ch_tc_pack_sv_owned_inline(vm, cage, v1, &sv1), 1)) {
                                             uint8_t *objDst = cage + savedNursery;
-                                            ChObjectCell oc = { { CH_CELL_OBJECT, 0, (uint16_t)cap, sh2 }, 0, cl.env };
+                                            ChObjectCell oc = { { CH_CELL_OBJECT, vm->allocFlags, (uint16_t)cap, sh2 }, 0, cl.env };
                                             memcpy(objDst, &oc, sizeof(oc));
                                             uint8_t *slots = objDst + sizeof(ChObjectCell);
                                             const uint64_t undef2 = ((uint64_t)CH_SV_UNDEFINED << 32) | (uint64_t)CH_SV_UNDEFINED;
@@ -3687,69 +4026,195 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_leaf(CH_TC_PARAM
     if (__builtin_expect((ke >> 8) != vm->picEpoch, 0)) CH_TC_TAIL(ch_tc_call_method_slow);
     const uint32_t kind = ke & 0xffu;
     const uint32_t slot = e->slot;
-    if (kind == CH_PIC_PROTO_LEAF_PROP) {
-        uint32_t sv;
-        memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
-        regs[dst] = ch_unpack_sv_hot(cage, sv);
-        ip++;
-        CH_TC_DISPATCH();
-    }
-    if (kind == CH_PIC_PROTO_LEAF_FN) {
-        ChFuncMeta *cfm = &vm->funcs[slot];
-        if (__builtin_expect((((uint64_t)(cfm->pad1 ^ (uint16_t)vm->padFast)) | (uintptr_t)cfm->aotFn) != 0u, 0)) {
+    switch (kind) {
+        case CH_PIC_PROTO_LEAF_PROP: {
+            uint32_t sv;
+            memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+            regs[dst] = ch_unpack_sv_hot(cage, sv);
+            ip++;
+            CH_TC_DISPATCH();
+        }
+        case CH_PIC_PROTO_LEAF_CONST:
+            regs[dst] = ch_unpack_sv_hot(cage, slot);
+            ip++;
+            CH_TC_DISPATCH();
+        case CH_PIC_PROTO_LEAF_SET_IMM: {
+            if (__builtin_expect((oc.header.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)) != 0u, 0)) {
+                CH_TC_TAIL(ch_tc_call_method_slow);
+            }
+            const uint32_t immSv = CH_SV_UNDEFINED + ((slot >> 16) << 3);
+            memcpy(cage + off + sizeof(ChObjectCell) + (size_t)(slot & 0xffffu) * 4u, &immSv, 4);
+            regs[dst] = CH_ETAG_UNDEFINED;
+            ip++;
+            CH_TC_DISPATCH();
+        }
+        case CH_PIC_PROTO_LEAF_PROP_LEN: {
+            uint32_t sv;
+            memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+            if (__builtin_expect((sv & CH_STAG_MASK) == CH_STAG_OBJECT && sv != 0u, 1)) {
+                ChCellHeader ah;
+                memcpy(&ah, cage + sv, sizeof(ah));
+                if (__builtin_expect(ah.kind == CH_CELL_ARRAY, 1)) {
+                    regs[dst] = ch_f64_to_u64_nonan((double)ah.extra);
+                    ip++;
+                    CH_TC_DISPATCH();
+                }
+            }
             CH_TC_TAIL(ch_tc_call_method_slow);
         }
-        fp = (ChCallFrame *)((uintptr_t)cfm | (uintptr_t)1u);
-        CH_TC_TAIL(ch_tc_call_leaf_method);
-    }
-    if (kind == CH_PIC_PROTO_LEAF_CONST) {
-        regs[dst] = ch_unpack_sv_hot(cage, slot);
-        ip++;
-        CH_TC_DISPATCH();
-    }
-    if (kind == CH_PIC_PROTO_LEAF_SET_IMM) {
-        if (__builtin_expect((oc.header.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)) != 0u, 0)) {
+        case CH_PIC_PROTO_LEAF_PROP_ELEM: {
+            uint32_t sv;
+            memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+            if (__builtin_expect((sv & CH_STAG_MASK) == CH_STAG_OBJECT && sv != 0u, 1)) {
+                const uint64_t idxVal = (C_OF(w) >= 1u) ? regs[(uint8_t)(reg + 1u)] : CH_ETAG_UNDEFINED;
+                uint64_t out;
+                if (__builtin_expect(ch_get_elem_sv_array_fast(cage, CH_PTAG_OBJECT | (uint64_t)sv, idxVal, &out), 1)) {
+                    regs[dst] = out;
+                    ip++;
+                    CH_TC_DISPATCH();
+                }
+            }
             CH_TC_TAIL(ch_tc_call_method_slow);
         }
-        const uint32_t immSv = CH_SV_UNDEFINED + ((slot >> 16) << 3);
-        memcpy(cage + off + sizeof(ChObjectCell) + (size_t)(slot & 0xffffu) * 4u, &immSv, 4);
-        regs[dst] = CH_ETAG_UNDEFINED;
-        ip++;
-        CH_TC_DISPATCH();
-    }
-    if (kind == CH_PIC_PROTO_LEAF_PROP_LEN) {
-        uint32_t sv;
-        memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
-        if (__builtin_expect((sv & CH_STAG_MASK) == CH_STAG_OBJECT && sv != 0u, 1)) {
-            ChCellHeader ah;
-            memcpy(&ah, cage + sv, sizeof(ah));
-            if (__builtin_expect(ah.kind == CH_CELL_ARRAY, 1)) {
-                regs[dst] = ch_f64_to_u64_nonan((double)ah.extra);
+        case CH_PIC_PROTO_LEAF_FN: {
+            ChFuncMeta *cfm = &vm->funcs[slot];
+            if (__builtin_expect((((uint64_t)(cfm->pad1 ^ (uint16_t)vm->padFast)) | (uintptr_t)cfm->aotFn) != 0u, 0)) {
+                CH_TC_TAIL(ch_tc_call_method_slow);
+            }
+            fp = (ChCallFrame *)((uintptr_t)cfm | (uintptr_t)1u);
+            CH_TC_TAIL(ch_tc_call_leaf_method);
+        }
+        case CH_PIC_PROTO_LEAF_SET_ARG0: {
+            if (__builtin_expect((oc.header.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)) != 0u, 0)) {
+                CH_TC_TAIL(ch_tc_call_method_slow);
+            }
+            const uint64_t av = (C_OF(w) >= 1u) ? regs[(uint8_t)(reg + 1u)] : CH_ETAG_UNDEFINED;
+            uint32_t nsv;
+            if (__builtin_expect(ch_interp_pack_sv_noalloc(av, &nsv) &&
+                                 !((oc.header.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN &&
+                                   ch_sv_is_barrier_ptr(vm->barrierLimit, nsv)), 1)) {
+                memcpy(cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, &nsv, 4);
+                regs[dst] = CH_ETAG_UNDEFINED;
                 ip++;
                 CH_TC_DISPATCH();
             }
+            CH_TC_TAIL(ch_tc_call_method_slow);
         }
-        CH_TC_TAIL(ch_tc_call_method_slow);
-    }
-    if (kind == CH_PIC_PROTO_LEAF_PROP_ELEM) {
-        uint32_t sv;
-        memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
-        if (__builtin_expect((sv & CH_STAG_MASK) == CH_STAG_OBJECT && sv != 0u, 1)) {
-            const uint64_t idxVal = (C_OF(w) >= 1u) ? regs[(uint8_t)(reg + 1u)] : CH_ETAG_UNDEFINED;
-            uint64_t out;
-            if (__builtin_expect(ch_get_elem_sv_array_fast(cage, CH_PTAG_OBJECT | (uint64_t)sv, idxVal, &out), 1)) {
-                regs[dst] = out;
-                ip++;
-                CH_TC_DISPATCH();
+        case CH_PIC_PROTO_LEAF_INC_PROP: {
+            if (__builtin_expect((oc.header.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)) != 0u, 0)) {
+                CH_TC_TAIL(ch_tc_call_method_slow);
             }
+            uint32_t sv;
+            memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+            if (__builtin_expect((sv & CH_STAG_MASK) == CH_STAG_SMI, 1)) {
+                const int32_t nv = ((int32_t)sv >> 3) + 1;
+                if (__builtin_expect(((int32_t)((uint32_t)nv << 3) >> 3) == nv, 1)) {
+                    const uint32_t nsv = ((uint32_t)nv << 3) | CH_STAG_SMI;
+                    memcpy(cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, &nsv, 4);
+                    regs[dst] = ch_f64_to_u64_nonan((double)nv);
+                    ip++;
+                    CH_TC_DISPATCH();
+                }
+            }
+            CH_TC_TAIL(ch_tc_call_method_slow);
         }
-        CH_TC_TAIL(ch_tc_call_method_slow);
+        case CH_PIC_PROTO_LEAF_BITOP_GLOB: {
+            if (__builtin_expect((oc.header.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)) != 0u, 0)) {
+                CH_TC_TAIL(ch_tc_call_method_slow);
+            }
+            const uint32_t pSlot = slot >> 20;
+            const ChFuncMeta *cfm = &vm->funcs[slot & 0xfffffu];
+            if (__builtin_expect((((uint64_t)(cfm->pad1 ^ (uint16_t)vm->padFast)) | (uintptr_t)cfm->aotFn) != 0u || cfm->ics == NULL, 0)) {
+                CH_TC_TAIL(ch_tc_call_method_slow);
+            }
+            uint32_t sv;
+            memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)pSlot * 4u, 4);
+            if (__builtin_expect((sv & CH_STAG_MASK) == CH_STAG_SMI, 1)) {
+                const int32_t li = (int32_t)sv >> 3;
+                uint64_t gVal;
+                if (__builtin_expect(ch_tc_get_global_inline(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv,
+                                                             &cfm->ics[cfm->code[4] >> 16], &gVal) && ch_is_number(gVal), 1)) {
+                    const int32_t gi = ch_interp_to_i32(ch_u64_to_f64(gVal));
+                    const int32_t res = (cfm->leafAux != 0u) ? (li & gi) : (li | gi);
+                    if (__builtin_expect(((int32_t)((uint32_t)res << 3) >> 3) == res, 1)) {
+                        const uint32_t nsv = ((uint32_t)res << 3) | CH_STAG_SMI;
+                        memcpy(cage + off + sizeof(ChObjectCell) + (size_t)pSlot * 4u, &nsv, 4);
+                        regs[dst] = CH_ETAG_UNDEFINED;
+                        ip++;
+                        CH_TC_DISPATCH();
+                    }
+                }
+            }
+            CH_TC_TAIL(ch_tc_call_method_slow);
+        }
+        case CH_PIC_PROTO_LEAF_MASK_OR_EQ: {
+            const uint32_t pSlot = slot >> 20;
+            const ChFuncMeta *cfm = &vm->funcs[slot & 0xfffffu];
+            if (__builtin_expect((((uint64_t)(cfm->pad1 ^ (uint16_t)vm->padFast)) | (uintptr_t)cfm->aotFn) != 0u || cfm->ics == NULL, 0)) {
+                CH_TC_TAIL(ch_tc_call_method_slow);
+            }
+            uint32_t sv;
+            memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)pSlot * 4u, 4);
+            if (__builtin_expect((sv & CH_STAG_MASK) == CH_STAG_SMI, 1)) {
+                const int32_t pv = (int32_t)sv >> 3;
+                uint64_t g1Val, g2Val;
+                if (__builtin_expect(ch_tc_get_global_inline(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv,
+                                                             &cfm->ics[cfm->code[4] >> 16], &g1Val) && ch_is_number(g1Val), 1)) {
+                    if ((pv & ch_interp_to_i32(ch_u64_to_f64(g1Val))) != 0) {
+                        regs[dst] = CH_ETAG_TRUE;
+                        ip++;
+                        CH_TC_DISPATCH();
+                    }
+                    if (__builtin_expect(ch_tc_get_global_inline(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv,
+                                                                 &cfm->ics[cfm->code[12] >> 16], &g2Val) && ch_is_number(g2Val), 1)) {
+                        regs[dst] = ((double)pv == ch_u64_to_f64(g2Val)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+                        ip++;
+                        CH_TC_DISPATCH();
+                    }
+                }
+            }
+            CH_TC_TAIL(ch_tc_call_method_slow);
+        }
+        case CH_PIC_PROTO_LEAF_SET_GLOB: {
+            if (__builtin_expect((oc.header.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)) != 0u, 0)) {
+                CH_TC_TAIL(ch_tc_call_method_slow);
+            }
+            const uint32_t pSlot = slot >> 20;
+            const ChFuncMeta *cfm = &vm->funcs[slot & 0xfffffu];
+            if (__builtin_expect((((uint64_t)(cfm->pad1 ^ (uint16_t)vm->padFast)) | (uintptr_t)cfm->aotFn) != 0u || cfm->ics == NULL, 0)) {
+                CH_TC_TAIL(ch_tc_call_method_slow);
+            }
+            uint64_t gVal;
+            uint32_t nsv;
+            if (__builtin_expect(ch_tc_get_global_inline(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv,
+                                                         &cfm->ics[cfm->code[2] >> 16], &gVal) &&
+                                 ch_interp_pack_sv_noalloc(gVal, &nsv), 1)) {
+                if (__builtin_expect(!((oc.header.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN &&
+                                       ch_sv_is_barrier_ptr(vm->barrierLimit, nsv)), 1)) {
+                    memcpy(cage + off + sizeof(ChObjectCell) + (size_t)pSlot * 4u, &nsv, 4);
+                    regs[dst] = CH_ETAG_UNDEFINED;
+                    ip++;
+                    CH_TC_DISPATCH();
+                }
+            }
+            CH_TC_TAIL(ch_tc_call_method_slow);
+        }
+        case CH_PIC_PROTO_LEAF_STRAIGHT: {
+            ChFuncMeta *cfm = &vm->funcs[slot];
+            if (__builtin_expect((((uint64_t)(cfm->pad1 ^ (uint16_t)vm->padFast)) | (uintptr_t)cfm->aotFn) != 0u, 0)) {
+                CH_TC_TAIL(ch_tc_call_method_slow);
+            }
+            fp = (ChCallFrame *)((uintptr_t)cfm | (uintptr_t)1u);
+            CH_TC_TAIL(ch_tc_call_straight_method);
+        }
+        case CH_PIC_PROTO_METHOD:
+        case CH_PIC_PROTO_INLINE:
+        case CH_PIC_PROTO_DEEP_INLINE:
+        case CH_PIC_PROTO_OVERFLOW:
+            CH_TC_TAIL(ch_tc_call_method);
+        default:
+            CH_TC_TAIL(ch_tc_call_method_slow);
     }
-    if (kind == CH_PIC_PROTO_METHOD || kind == CH_PIC_PROTO_INLINE ||
-        kind == CH_PIC_PROTO_DEEP_INLINE || kind == CH_PIC_PROTO_OVERFLOW) {
-        CH_TC_TAIL(ch_tc_call_method);
-    }
-    CH_TC_TAIL(ch_tc_call_method_slow);
 }
 
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_builtin(CH_TC_PARAMS) {
@@ -3979,30 +4444,26 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_this_builtin(CH_TC_PARA
 #undef CH_TC_PUSH_CLOSURE_OFF_FAST_EX
 #undef CH_TC_PUSH_CLOSURE_OFF_FAST_NOLEAF
 
-/* Zero-frame constructor leaf execution for plain base constructors that assign 1..6 own
- * properties (`this.p = arg / int / imm`) and return `this`. Uses atomic nursery watermark
- * rollback on any IC miss or nursery overflow so side effects are zero on slow fallback.
- * Tail-called from ch_tc_construct with cfm packed in the `fp` parameter slot. */
-static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_construct_leaf(CH_TC_PARAMS) {
-    const ChFuncMeta *cfm = (const ChFuncMeta *)fp;
-    fp = vm->fp;
-    if (__builtin_expect(fp + 1 >= vm->frameEnd || vm->allocFlags != 0u, 0)) {
-        CH_TC_TAIL(ch_tc_construct_slow);
-    }
-    const uint32_t clOff = ch_as_ptr(regs[B_OF(w)]);
-    uint32_t protoOff;
-    memcpy(&protoOff, cage + clOff + offsetof(ChClosureCell, env), 4);
-    const uint32_t cap = ch_ctor_inline_cap(cfm);
+/* Shared inline executor for a resolved ChCtorPlanEntry: allocates a fresh CH_CELL_OBJECT with
+ * its final shape already stamped and fills 1..6 inline slots with atomic nursery rollback. */
+static inline __attribute__((always_inline)) int ch_tc_exec_ctor_plan_inline(
+    ChVmState *vm,
+    uint8_t *cage,
+    const ChCtorPlanEntry *plan,
+    uint32_t protoOff,
+    uint32_t cap,
+    const uint64_t *argSrc,
+    uint32_t argc,
+    uint64_t *outObj
+) {
     const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + (size_t)cap * 4u + 7u) & ~7u);
     const uint32_t savedNursery = vm->nurseryPtr;
-    if (__builtin_expect(savedNursery + objSize > vm->nurseryEnd, 0)) {
-        CH_TC_TAIL(ch_tc_construct_slow);
-    }
+    if (__builtin_expect(savedNursery + objSize > vm->nurseryEnd, 0)) return 0;
     vm->nurseryPtr = savedNursery + objSize;
-    ChObjectCell oc = { { CH_CELL_OBJECT, 0, (uint16_t)cap, 0 }, 0, protoOff };
-    memcpy(cage + savedNursery, &oc, sizeof(oc));
-    {
-        uint8_t *const slots = cage + savedNursery + sizeof(ChObjectCell);
+    uint8_t *const objDst = cage + savedNursery;
+    uint8_t *const slots = objDst + sizeof(ChObjectCell);
+    const uint32_t count = plan->count;
+    if (!plan->contiguous) {
         const uint64_t undef2 = ((uint64_t)CH_SV_UNDEFINED << 32) | (uint64_t)CH_SV_UNDEFINED;
         if (__builtin_expect(cap == 8u, 1)) {
             memcpy(slots, &undef2, 8);
@@ -4015,73 +4476,244 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_construct_leaf(CH_TC_PARAMS) {
             }
         }
     }
-    uint32_t shape = 0u;
-    const uint32_t count = (cfm->leafKind == CH_LEAF_CTOR_SET_PROPS) ? (uint32_t)cfm->leafAux : 1u;
-    uint32_t pc = 1u;
-    for (uint32_t idx = 0u; idx < count; idx++) {
-        const uint32_t *const code = cfm->code;
-        const uint32_t wi = code[pc];
-        const uint32_t opi = OP_OF(wi);
-        uint64_t val;
-        uint32_t icIdx;
-        if (opi == CH_OP_SET_PROP) {
-            const uint8_t pIdx = B_OF(wi);
-            val = (pIdx < C_OF(w)) ? regs[(uint8_t)(B_OF(w) + 1u + pIdx)] : CH_ETAG_UNDEFINED;
-            icIdx = code[pc + 1u] >> 16;
-            pc += 2u;
-        } else if (opi == CH_OP_LOAD_INT || opi == CH_XOP_KI_SET_PROP) {
-            val = ch_f64_to_u64_nonan((double)SBX_OF(wi));
-            icIdx = code[pc + 2u] >> 16;
-            pc += 3u;
-        } else {
-            val = ch_interp_imm_value(B_OF(wi));
-            icIdx = code[pc + 2u] >> 16;
-            pc += 3u;
-        }
-        const ChPic4 *const cics = cfm->ics;
-        const ChPicEntry *e0 = &cics[icIdx].entries[0];
-        if (__builtin_expect(e0->shapeId != shape, 0)) {
-            e0 = ch_interp_set_scan(&cics[icIdx], shape);
-            if (e0 == NULL) {
-                vm->nurseryPtr = savedNursery;
-                CH_TC_TAIL(ch_tc_construct_slow);
-            }
-        }
-        const uint32_t ke = e0->kindEpoch;
-        const uint32_t epoch = vm->picEpoch;
-        uint32_t slot, newShape;
-        if (__builtin_expect(ke == ((epoch << 8) | CH_PIC_ADD_INLINE_PROTO), 1)) {
-            if (__builtin_expect(protoOff != e0->aux, 0)) {
-                vm->nurseryPtr = savedNursery;
-                CH_TC_TAIL(ch_tc_construct_slow);
-            }
-            slot = CH_PIC_ADD_PROTO_SLOT(e0->slot);
-            newShape = CH_PIC_ADD_PROTO_SHAPE(e0->slot);
-        } else if (ke == ((epoch << 8) | CH_PIC_ADD_INLINE)) {
-            slot = e0->slot;
-            newShape = e0->aux;
-        } else if (ke == ((epoch << 8) | CH_PIC_OWN_INLINE)) {
-            slot = e0->slot;
-            newShape = shape;
-        } else {
-            vm->nurseryPtr = savedNursery;
-            CH_TC_TAIL(ch_tc_construct_slow);
-        }
-        if (__builtin_expect(slot >= cap, 0)) {
-            vm->nurseryPtr = savedNursery;
-            CH_TC_TAIL(ch_tc_construct_slow);
-        }
+    for (uint32_t k = 0u; k < count; k++) {
+        const uint8_t sk = plan->srcKind[k];
         uint32_t sv;
-        if (__builtin_expect(!ch_tc_pack_sv_owned_inline(vm, cage, val, &sv), 0)) {
-            vm->nurseryPtr = savedNursery;
+        if (__builtin_expect(sk <= 1u, 1)) {
+            const uint32_t pIdx = (uint32_t)(uint16_t)plan->srcVal[k];
+            uint64_t val = (pIdx < argc) ? argSrc[pIdx] : CH_ETAG_UNDEFINED;
+            if (sk == 1u) {
+                if (ch_is_number(val)) {
+                    const double d = ch_u64_to_f64(val);
+                    if (!(d != 0.0)) val = 0u; /* +0.0 bits */
+                } else if (val == CH_ETAG_UNDEFINED || val == CH_ETAG_NULL || val == CH_ETAG_FALSE) {
+                    val = 0u;
+                } else if (val != CH_ETAG_TRUE && !ch_is_object(val) && !ch_is_closure(val)) {
+                    vm->nurseryPtr = savedNursery;
+                    return 0;
+                }
+            }
+            if (__builtin_expect(!ch_tc_pack_sv_owned_inline(vm, cage, val, &sv), 0)) {
+                vm->nurseryPtr = savedNursery;
+                return 0;
+            }
+        } else if (sk == 2u) {
+            sv = ((uint32_t)(int32_t)plan->srcVal[k] << 3) | CH_STAG_SMI;
+        } else {
+            sv = CH_SV_UNDEFINED + ((uint32_t)(uint16_t)plan->srcVal[k] << 3);
+        }
+        memcpy(slots + (size_t)plan->slots[k] * 4u, &sv, 4);
+    }
+    if (plan->contiguous) {
+        const uint32_t uSv = CH_SV_UNDEFINED;
+        for (uint32_t i = count; i < cap; i++) {
+            memcpy(slots + (size_t)i * 4u, &uSv, 4);
+        }
+    }
+    ChObjectCell oc = { { CH_CELL_OBJECT, vm->allocFlags, (uint16_t)cap, plan->finalShape }, 0, protoOff };
+    memcpy(objDst, &oc, sizeof(oc));
+    *outObj = CH_PTAG_OBJECT | (uint64_t)savedNursery;
+    return 1;
+}
+
+static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_construct_leaf_miss(CH_TC_PARAMS) {
+    const ChFuncMeta *cfm = (const ChFuncMeta *)fp;
+    fp = vm->fp;
+    const uint8_t calleeReg = B_OF(w);
+    const uint32_t clOff = ch_as_ptr(regs[calleeReg]);
+    uint32_t protoOff;
+    memcpy(&protoOff, cage + clOff + offsetof(ChClosureCell, env), 4);
+    const uint32_t fnId = (uint32_t)(cfm - vm->funcs);
+    const uint32_t cap = ch_ctor_inline_cap(cfm);
+    const ChCtorPlanEntry *plan = ch_interp_build_ctor_plan(vm, cage, cfm, fnId, protoOff, cap);
+    if (__builtin_expect(plan != NULL, 1)) {
+        uint64_t outObj;
+        if (__builtin_expect(ch_tc_exec_ctor_plan_inline(vm, cage, plan, protoOff, cap,
+                                                         &regs[(uint8_t)(calleeReg + 1u)], C_OF(w), &outObj), 1)) {
+            regs[A_OF(w)] = outObj;
+            CH_TC_DISPATCH();
+        }
+    }
+    CH_TC_TAIL(ch_tc_construct_slow);
+}
+
+/* Zero-frame constructor leaf execution for plain base constructors that assign 1..6 own
+ * properties (`this.p = arg / (arg?arg:0) / int / imm`) and return `this`. Uses cached
+ * ChCtorPlanEntry + atomic nursery watermark rollback on any miss or overflow.
+ * Tail-called from ch_tc_construct with cfm packed in the `fp` parameter slot. */
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_construct_leaf(CH_TC_PARAMS) {
+    const ChFuncMeta *cfm = (const ChFuncMeta *)fp;
+    fp = vm->fp;
+    if (__builtin_expect(fp + 1 >= vm->frameEnd || (vm->allocFlags != 0u && vm->barrierLimit > 8u), 0)) {
+        CH_TC_TAIL(ch_tc_construct_slow);
+    }
+    const uint8_t calleeReg = B_OF(w);
+    const uint32_t clOff = ch_as_ptr(regs[calleeReg]);
+    uint32_t protoOff;
+    memcpy(&protoOff, cage + clOff + offsetof(ChClosureCell, env), 4);
+    const uint32_t fnId = (uint32_t)(cfm - vm->funcs);
+    const uint32_t cap = ch_ctor_inline_cap(cfm);
+    const uint32_t cidx = ((protoOff >> 3) ^ fnId) & (CH_CTOR_PLAN_CACHE_SIZE - 1u);
+    const ChCtorPlanEntry *plan = &vm->ctorPlanCache[cidx];
+    if (__builtin_expect(plan->fnId != fnId || plan->protoOff != protoOff ||
+                         plan->epoch != vm->picEpoch || plan->cap != cap, 0)) {
+        fp = (ChCallFrame *)cfm;
+        CH_TC_TAIL(ch_tc_construct_leaf_miss);
+    }
+    uint64_t outObj;
+    if (__builtin_expect(ch_tc_exec_ctor_plan_inline(vm, cage, plan, protoOff, cap,
+                                                     &regs[(uint8_t)(calleeReg + 1u)], C_OF(w), &outObj), 1)) {
+        regs[A_OF(w)] = outObj;
+        CH_TC_DISPATCH();
+    }
+    CH_TC_TAIL(ch_tc_construct_slow);
+}
+
+static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_construct_apply_init_miss(CH_TC_PARAMS) {
+    const ChFuncMeta *wfm = (const ChFuncMeta *)fp;
+    fp = vm->fp;
+    const uint8_t dst = A_OF(w);
+    const uint8_t calleeReg = B_OF(w);
+    const uint8_t argc = C_OF(w);
+    const uint32_t clOff = ch_as_ptr(regs[calleeReg]);
+    uint32_t protoOff;
+    memcpy(&protoOff, cage + clOff + offsetof(ChClosureCell, env), 4);
+    const uint32_t wFnId = (uint32_t)(wfm - vm->funcs);
+    const uint32_t initIc = (uint32_t)(wfm->leafAux & 0xfu);
+    const uint32_t applyIc = (uint32_t)(wfm->leafAux >> 4);
+    uint32_t initClOff = 0u, initFnId = 0u;
+    if (__builtin_expect(!ch_aot_lookup_ctor_init_wrapper(vm, cage, vm->picEpoch, protoOff,
+                                                          wFnId, wfm, initIc, applyIc,
+                                                          &initClOff, &initFnId), 0)) {
+        CH_TC_TAIL(ch_tc_construct_slow);
+    }
+    ChFuncMeta *initFm = &vm->funcs[initFnId];
+    if (__builtin_expect((((uint64_t)(initFm->pad1 ^ (uint16_t)vm->padFast)) |
+                          (uintptr_t)initFm->aotFn) != 0u, 0)) {
+        CH_TC_TAIL(ch_tc_construct_slow);
+    }
+    const uint32_t cap = ch_ctor_inline_cap(wfm);
+    const uint8_t ilk = initFm->leafKind;
+    if (ilk == CH_LEAF_CTOR_SET_PROPS || ilk == CH_LEAF_THIS_SET_PROP_ARG0 || ilk == CH_LEAF_THIS_SET_PROP_IMM) {
+        const ChCtorPlanEntry *plan = ch_interp_build_ctor_plan(vm, cage, initFm, initFnId, protoOff, cap);
+        if (__builtin_expect(plan != NULL, 1)) {
+            uint64_t outObj;
+            if (__builtin_expect(ch_tc_exec_ctor_plan_inline(vm, cage, plan, protoOff, cap,
+                                                             &regs[(uint8_t)(calleeReg + 1u)], argc, &outObj), 1)) {
+                regs[dst] = outObj;
+                CH_TC_DISPATCH();
+            }
+        }
+    }
+    CH_TC_TAIL(ch_tc_construct_slow);
+}
+
+/* Forwarding `function() { [return] this.<init>.apply(this, arguments); }` constructor bypass:
+ * resolves `<init>` via vm->ctorInitCache and either executes a CH_LEAF_CTOR_SET_PROPS initializer
+ * in zero frames via vm->ctorPlanCache or pushes a single construct frame directly for a
+ * CH_LEAF_CTOR_INIT_VOID initializer (skipping the wrapper frame and Function.prototype.apply). */
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_construct_apply_init(CH_TC_PARAMS) {
+    const ChFuncMeta *wfm = (const ChFuncMeta *)fp;
+    fp = vm->fp;
+    if (__builtin_expect(fp + 1 >= vm->frameEnd || (vm->allocFlags != 0u && vm->barrierLimit > 8u), 0)) {
+        CH_TC_TAIL(ch_tc_construct_slow);
+    }
+    const uint8_t dst = A_OF(w);
+    const uint8_t calleeReg = B_OF(w);
+    const uint8_t argc = C_OF(w);
+    const uint64_t callee = regs[calleeReg];
+    const uint32_t clOff = ch_as_ptr(callee);
+    uint32_t protoOff;
+    memcpy(&protoOff, cage + clOff + offsetof(ChClosureCell, env), 4);
+    const uint32_t wFnId = (uint32_t)(wfm - vm->funcs);
+    const uint32_t epoch = vm->picEpoch;
+    const uint32_t icidx = ((protoOff >> 3) ^ wFnId) & (CH_CTOR_INIT_CACHE_SIZE - 1u);
+    const ChCtorInitCacheEntry *ce = &vm->ctorInitCache[icidx];
+    if (__builtin_expect(ce->protoOff != protoOff || ce->wFnId != wFnId ||
+                         ce->epoch != epoch || ce->padFast != vm->padFast, 0)) {
+        fp = (ChCallFrame *)wfm;
+        CH_TC_TAIL(ch_tc_construct_apply_init_miss);
+    }
+    const uint32_t initClOff = ce->initClOff;
+    uint32_t iclPad;
+    memcpy(&iclPad, cage + initClOff + offsetof(ChClosureCell, pad), 4);
+    if (__builtin_expect(iclPad != 0u, 0)) {
+        CH_TC_TAIL(ch_tc_construct_slow);
+    }
+    const uint32_t initFnId = ce->initFnId;
+    ChFuncMeta *initFm = &vm->funcs[initFnId];
+    if (__builtin_expect((((uint64_t)(initFm->pad1 ^ (uint16_t)vm->padFast)) |
+                          (uintptr_t)initFm->aotFn) != 0u, 0)) {
+        CH_TC_TAIL(ch_tc_construct_slow);
+    }
+    const uint32_t cap = ch_ctor_inline_cap(wfm);
+    const uint8_t ilk = initFm->leafKind;
+    if (__builtin_expect(ilk == CH_LEAF_CTOR_SET_PROPS ||
+                         ilk == CH_LEAF_THIS_SET_PROP_ARG0 ||
+                         ilk == CH_LEAF_THIS_SET_PROP_IMM, 1)) {
+        const uint32_t cidx = ((protoOff >> 3) ^ initFnId) & (CH_CTOR_PLAN_CACHE_SIZE - 1u);
+        const ChCtorPlanEntry *plan = &vm->ctorPlanCache[cidx];
+        if (__builtin_expect(plan->fnId != initFnId || plan->protoOff != protoOff ||
+                             plan->epoch != epoch || plan->cap != cap, 0)) {
+            fp = (ChCallFrame *)wfm;
+            CH_TC_TAIL(ch_tc_construct_apply_init_miss);
+        }
+        uint64_t outObj;
+        if (__builtin_expect(ch_tc_exec_ctor_plan_inline(vm, cage, plan, protoOff, cap,
+                                                         &regs[(uint8_t)(calleeReg + 1u)], argc, &outObj), 1)) {
+            regs[dst] = outObj;
+            CH_TC_DISPATCH();
+        }
+        CH_TC_TAIL(ch_tc_construct_slow);
+    }
+    if (__builtin_expect(ilk == CH_LEAF_CTOR_INIT_VOID, 1)) {
+        ChCallFrame *nxt = fp + 1;
+        uint64_t *newRegs = regs + fm->numRegs;
+        const uint32_t calleeRegs = initFm->numRegs;
+        if (__builtin_expect(nxt >= vm->frameEnd || newRegs + calleeRegs > vm->regEnd, 0)) {
             CH_TC_TAIL(ch_tc_construct_slow);
         }
-        memcpy(cage + savedNursery + sizeof(ChObjectCell) + (size_t)slot * 4u, &sv, 4);
-        shape = newShape;
+        const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + (size_t)cap * 4u + 7u) & ~7u);
+        const uint32_t objOff = vm->nurseryPtr;
+        if (__builtin_expect(objOff + objSize > vm->nurseryEnd, 0)) {
+            CH_TC_TAIL(ch_tc_construct_slow);
+        }
+        vm->nurseryPtr = objOff + objSize;
+        uint8_t *objDst = cage + objOff;
+        ChObjectCell oc = { { CH_CELL_OBJECT, vm->allocFlags, (uint16_t)cap, 0 }, 0, protoOff };
+        memcpy(objDst, &oc, sizeof(oc));
+        uint8_t *slots = objDst + sizeof(ChObjectCell);
+        const uint64_t undef2 = ((uint64_t)CH_SV_UNDEFINED << 32) | (uint64_t)CH_SV_UNDEFINED;
+        if (__builtin_expect(cap == 8u, 1)) {
+            memcpy(slots, &undef2, 8);
+            memcpy(slots + 8u, &undef2, 8);
+            memcpy(slots + 16u, &undef2, 8);
+            memcpy(slots + 24u, &undef2, 8);
+        } else {
+            for (uint32_t i = 0; i < cap; i += 2u) {
+                memcpy(slots + (size_t)i * 4u, &undef2, 8);
+            }
+        }
+        const uint32_t copyCount = argc < calleeRegs ? argc : calleeRegs;
+        const uint64_t *argSrc = &regs[(uint8_t)(calleeReg + 1u)];
+        ch_tc_init_call_regs(newRegs, argSrc, copyCount, calleeRegs);
+        nxt->savedIp = ip;
+        nxt->savedIcs = ics;
+        nxt->regs = newRegs;
+        nxt->argPtr = argSrc;
+        nxt->thisVal = CH_PTAG_OBJECT | (uint64_t)objOff;
+        nxt->newTarget = callee;
+        ch_frame_store_ids(nxt, initFnId, initClOff);
+        ch_frame_store_argc_dst(nxt, argc, dst);
+        fp = nxt;
+        vm->fp = fp;
+        fm = initFm;
+        ip = initFm->code;
+        regs = newRegs;
+        ics = initFm->ics;
+        CH_TC_DISPATCH();
     }
-    memcpy(cage + savedNursery + offsetof(ChCellHeader, extra), &shape, 4);
-    regs[A_OF(w)] = CH_PTAG_OBJECT | (uint64_t)savedNursery;
-    CH_TC_DISPATCH();
+    CH_TC_TAIL(ch_tc_construct_slow);
 }
 
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_construct_slow(CH_TC_PARAMS) {
@@ -4135,6 +4767,9 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_construct(CH_TC_PARAMS) {
                           (uint64_t)(vm->hasFuelLimit | vm->debugFlags | (uint32_t)vm->gcStress)) != 0u, 0)) {
         CH_TC_TAIL(ch_tc_construct_slow);
     }
+    if (__builtin_expect(cfm->leafKind == CH_LEAF_CTOR_APPLY_INIT, 0)) {
+        CH_MUSTTAIL return ch_tc_construct_apply_init(vm, (ChCallFrame *)cfm, fm, ip, regs, ics, cage, tbl, w);
+    }
     if (__builtin_expect(cfm->leafKind == CH_LEAF_CTOR_SET_PROPS ||
                          cfm->leafKind == CH_LEAF_THIS_SET_PROP_ARG0 ||
                          cfm->leafKind == CH_LEAF_THIS_SET_PROP_IMM, 0)) {
@@ -4158,7 +4793,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_construct(CH_TC_PARAMS) {
         }
         vm->nurseryPtr = objOff + objSize;
         uint8_t *objDst = cage + objOff;
-        ChObjectCell oc = { { CH_CELL_OBJECT, 0, (uint16_t)cap, 0 }, 0, cl.env };
+        ChObjectCell oc = { { CH_CELL_OBJECT, vm->allocFlags, (uint16_t)cap, 0 }, 0, cl.env };
         memcpy(objDst, &oc, sizeof(oc));
         uint8_t *slots = objDst + sizeof(ChObjectCell);
         const uint64_t undef2 = ((uint64_t)CH_SV_UNDEFINED << 32) | (uint64_t)CH_SV_UNDEFINED;
@@ -4968,7 +5603,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_upval_store_cell(CH_TC_PARAM
             vm->remBuf[vm->remCount++] = cellOff;
         }
         vm->nurseryPtr = nextOff;
-        ChCellHeader bhdr = { CH_CELL_BOXED_DOUBLE, 0, 0, 0 };
+        ChCellHeader bhdr = { CH_CELL_BOXED_DOUBLE, vm->allocFlags, 0, 0 };
         memcpy(cage + boxOff, &bhdr, sizeof(bhdr));
         memcpy(cage + boxOff + 8u, &val, sizeof(val));
         nsv = boxOff | CH_STAG_BOXED_DOUBLE;
@@ -5003,29 +5638,160 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_inc_jmp(CH_TC_PARAMS) {
 }
 
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_get_prop2(CH_TC_PARAMS) {
-    uint64_t hitVal;
-    if (__builtin_expect(ch_pic_get_prop_own4(cage, regs[B_OF(w)], &ics[ip[0] >> 16], &hitVal), 1)) {
-        regs[A_OF(w)] = hitVal;
+    const uint64_t obj1 = regs[B_OF(w)];
+    if (__builtin_expect(ics != NULL && ch_is_object(obj1), 1)) {
+        const uint32_t off1 = ch_as_ptr(obj1);
+        if (__builtin_expect(off1 != 0u, 1)) {
+            ChCellHeader h1;
+            memcpy(&h1, cage + off1, sizeof(h1));
+            if (__builtin_expect(h1.kind == CH_CELL_OBJECT, 1)) {
+                const uint32_t sh1 = h1.extra;
+                const ChPic4 *ic1 = &ics[ip[0] >> 16];
+                const ChPicEntry *e1 = &ic1->entries[0];
+                uint64_t v1;
+                if (__builtin_expect(e1->shapeId == sh1 && (e1->kindEpoch & 0xffu) == CH_PIC_OWN_INLINE, 1)) {
+                    uint32_t sv1;
+                    memcpy(&sv1, cage + off1 + sizeof(ChObjectCell) + (size_t)e1->slot * 4u, 4);
+                    v1 = ch_unpack_sv_hot(cage, sv1);
+                } else if (__builtin_expect(!ch_pic_get_prop_own4(cage, obj1, ic1, &v1), 0)) {
+                    CH_TC_TAIL(ch_tc_get_prop);
+                }
+                regs[A_OF(w)] = v1;
+                const uint32_t w2 = ip[1];
+                if (__builtin_expect(OP_OF(w2) == CH_XOP_GET_PROP_PROTO, 0)) {
+                    w = w2;
+                    ip += 2;
+                    CH_TC_TAIL(ch_tc_x_get_prop_proto);
+                }
+                if (__builtin_expect(OP_OF(w2) == CH_XOP_GET_PROP_MEGA, 0)) {
+                    w = w2;
+                    ip += 2;
+                    CH_TC_TAIL(ch_tc_x_get_prop_mega);
+                }
+                const uint64_t obj2 = regs[B_OF(w2)];
+                const ChPic4 *ic2 = &ics[ip[2] >> 16];
+                uint64_t v2;
+                if (obj2 == obj1) {
+                    const ChPicEntry *e2 = &ic2->entries[0];
+                    if (__builtin_expect(e2->shapeId == sh1 && (e2->kindEpoch & 0xffu) == CH_PIC_OWN_INLINE, 1)) {
+                        uint32_t sv2;
+                        memcpy(&sv2, cage + off1 + sizeof(ChObjectCell) + (size_t)e2->slot * 4u, 4);
+                        regs[A_OF(w2)] = ch_unpack_sv_hot(cage, sv2);
+                        ip += 3;
+                        CH_TC_DISPATCH();
+                    }
+                }
+                if (__builtin_expect(ch_pic_get_prop_own4(cage, obj2, ic2, &v2), 1)) {
+                    regs[A_OF(w2)] = v2;
+                    ip += 3;
+                    CH_TC_DISPATCH();
+                }
+                ip++;
+                CH_TC_DISPATCH();
+            }
+        }
+    }
+    CH_TC_TAIL(ch_tc_get_prop);
+}
+
+#define CH_TC_FUSED_GET_PROP2_ARITH(NAME, OPER) \
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_get_prop2_##NAME(CH_TC_PARAMS) { \
+    const uint64_t obj1 = regs[B_OF(w)]; \
+    if (__builtin_expect(ics != NULL && ch_is_object(obj1), 1)) { \
+        const uint32_t off1 = ch_as_ptr(obj1); \
+        if (__builtin_expect(off1 != 0u, 1)) { \
+            ChCellHeader h1; \
+            memcpy(&h1, cage + off1, sizeof(h1)); \
+            if (__builtin_expect(h1.kind == CH_CELL_OBJECT, 1)) { \
+                const uint32_t sh1 = h1.extra; \
+                const ChPic4 *ic1 = &ics[ip[0] >> 16]; \
+                const ChPicEntry *e1 = &ic1->entries[0]; \
+                uint64_t v1; \
+                if (__builtin_expect(e1->shapeId == sh1 && (e1->kindEpoch & 0xffu) == CH_PIC_OWN_INLINE, 1)) { \
+                    uint32_t sv1; \
+                    memcpy(&sv1, cage + off1 + sizeof(ChObjectCell) + (size_t)e1->slot * 4u, 4); \
+                    v1 = ch_unpack_sv_hot(cage, sv1); \
+                } else if (__builtin_expect(!ch_pic_get_prop_own4(cage, obj1, ic1, &v1), 0)) { \
+                    CH_TC_TAIL(ch_tc_get_prop); \
+                } \
+                regs[A_OF(w)] = v1; \
+                const uint32_t w2 = ip[1]; \
+                const uint64_t obj2 = regs[B_OF(w2)]; \
+                const ChPic4 *ic2 = &ics[ip[2] >> 16]; \
+                uint64_t v2; \
+                if (obj2 == obj1) { \
+                    const ChPicEntry *e2 = &ic2->entries[0]; \
+                    if (__builtin_expect(e2->shapeId == sh1 && (e2->kindEpoch & 0xffu) == CH_PIC_OWN_INLINE, 1)) { \
+                        uint32_t sv2; \
+                        memcpy(&sv2, cage + off1 + sizeof(ChObjectCell) + (size_t)e2->slot * 4u, 4); \
+                        v2 = ch_unpack_sv_hot(cage, sv2); \
+                    } else if (__builtin_expect(!ch_pic_get_prop_own4(cage, obj2, ic2, &v2), 0)) { \
+                        ip++; \
+                        CH_TC_DISPATCH(); \
+                    } \
+                } else if (__builtin_expect(!ch_pic_get_prop_own4(cage, obj2, ic2, &v2), 0)) { \
+                    ip++; \
+                    CH_TC_DISPATCH(); \
+                } \
+                regs[A_OF(w2)] = v2; \
+                if (__builtin_expect(ch_is_number(v1) && ch_is_number(v2), 1)) { \
+                    regs[A_OF(ip[3])] = ch_box_arith_result(ch_u64_to_f64(v1) OPER ch_u64_to_f64(v2)); \
+                    ip += 4; \
+                    CH_TC_DISPATCH(); \
+                } \
+                ip += 3; \
+                CH_TC_DISPATCH(); \
+            } \
+        } \
+    } \
+    CH_TC_TAIL(ch_tc_get_prop); \
+}
+
+CH_TC_FUSED_GET_PROP2_ARITH(add, +)
+CH_TC_FUSED_GET_PROP2_ARITH(sub, -)
+CH_TC_FUSED_GET_PROP2_ARITH(mul, *)
+#undef CH_TC_FUSED_GET_PROP2_ARITH
+
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_get_prop_mul(CH_TC_PARAMS) {
+    uint64_t v1;
+    if (__builtin_expect(ics != NULL && ch_pic_get_prop_own4(cage, regs[B_OF(w)], &ics[ip[0] >> 16], &v1), 1)) {
+        regs[A_OF(w)] = v1;
         const uint32_t w2 = ip[1];
-        if (__builtin_expect(OP_OF(w2) == CH_XOP_GET_PROP_PROTO, 0)) {
-            w = w2;
+        const uint64_t lb = regs[B_OF(w2)];
+        const uint64_t rb = regs[C_OF(w2)];
+        if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+            regs[A_OF(w2)] = ch_box_arith_result(ch_u64_to_f64(lb) * ch_u64_to_f64(rb));
             ip += 2;
-            CH_TC_TAIL(ch_tc_x_get_prop_proto);
-        }
-        if (__builtin_expect(OP_OF(w2) == CH_XOP_GET_PROP_MEGA, 0)) {
-            w = w2;
-            ip += 2;
-            CH_TC_TAIL(ch_tc_x_get_prop_mega);
-        }
-        if (__builtin_expect(ch_pic_get_prop_own4(cage, regs[B_OF(w2)], &ics[ip[2] >> 16], &hitVal), 1)) {
-            regs[A_OF(w2)] = hitVal;
-            ip += 3;
             CH_TC_DISPATCH();
         }
         ip++;
         CH_TC_DISPATCH();
     }
     CH_TC_TAIL(ch_tc_get_prop);
+}
+
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_add_str3(CH_TC_PARAMS) {
+    const uint64_t a = regs[B_OF(w)];
+    const uint64_t b = regs[C_OF(w)];
+    if (__builtin_expect((ch_is_string(a) || ch_is_string(b)) &&
+                         (vm->debugFlags & CH_DEBUG_FLAG_DEBUGGER) == 0u &&
+                         fp->tryDepth == 0u && fm->strPool != NULL, 1)) {
+        const uint32_t wStr = ip[0];
+        const uint32_t sIdx = BX_OF(wStr);
+        if (__builtin_expect(sIdx < fm->numStrings, 1)) {
+            const uint64_t c = fm->strPool[sIdx];
+            if (__builtin_expect(c != 0u, 1)) {
+                uint64_t out = CH_ETAG_UNDEFINED;
+                if (__builtin_expect(ch_concat_str3_fast(vm, a, b, c, &out), 1)) {
+                    regs[A_OF(wStr)] = c;
+                    regs[A_OF(ip[1])] = out;
+                    ip += 2;
+                    CH_TC_DISPATCH();
+                }
+            }
+        }
+    }
+    CH_TC_TAIL(ch_tc_add);
 }
 
 #define CH_TC_FUSED_ARITH_MOVE(NAME, CANON, OPER) \
@@ -5387,7 +6153,8 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_set_prop_run(CH_TC_PARAMS) {
     ChCellHeader hdr;
     memcpy(&hdr, cage + off, sizeof(hdr));
     if (__builtin_expect(hdr.kind != CH_CELL_OBJECT || (hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)) != 0, 0)) goto L_canonical;
-    const uint32_t addCap = (hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN | CH_FLAG_PROTO_HOLDER)) != 0 ? 0u : (uint32_t)hdr.aux;
+    const uint32_t addCap = ((hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_PROTO_HOLDER)) != 0 ||
+                             off == vm->globalObj || off == vm->arrayProto) ? 0u : (uint32_t)hdr.aux;
     const int ptrNeedsBarrier = (hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN;
     uint8_t *const slots = cage + off + sizeof(ChObjectCell);
     const uint32_t shape0 = hdr.extra;
@@ -5425,11 +6192,11 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_set_prop_run(CH_TC_PARAMS) {
         } else if (kind == 1u) {
             v = regs[B_OF(w)];
             if (__builtin_expect(!ch_interp_pack_sv_noalloc(v, &sv), 0)) {
-                if (v >= CH_FIRST_TAG_BITS || ptrNeedsBarrier || vm->gcStress != 0) break;
                 const uint32_t dOff = vm->nurseryPtr;
+                if (v >= CH_FIRST_TAG_BITS || (ptrNeedsBarrier && dOff < vm->barrierLimit) || vm->gcStress != 0) break;
                 if (__builtin_expect(dOff + 16u > vm->nurseryEnd, 0)) break;
                 vm->nurseryPtr = dOff + 16u;
-                ChCellHeader dh = { CH_CELL_BOXED_DOUBLE, CH_FLAG_BOXED_OWNED, 0, 0 };
+                ChCellHeader dh = { CH_CELL_BOXED_DOUBLE, (uint8_t)(CH_FLAG_BOXED_OWNED | vm->allocFlags), 0, 0 };
                 memcpy(cage + dOff, &dh, sizeof(dh));
                 memcpy(cage + dOff + 8u, &v, 8u);
                 sv = dOff | CH_STAG_BOXED_DOUBLE;
@@ -6256,7 +7023,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_get_prop_nullish_jmp(CH_TC_P
 }
 
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_new_object_props(CH_TC_PARAMS) {
-    if (__builtin_expect(ics == NULL || vm->gcStress != 0u, 0)) {
+    if (__builtin_expect(ics == NULL || vm->gcStress != 0u || (vm->allocFlags != 0u && vm->barrierLimit > 8u), 0)) {
         CH_TC_TAIL(ch_tc_new_object);
     }
     const uint32_t inlineCap = B_OF(w);
@@ -6300,7 +7067,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_new_object_props(CH_TC_PARAM
         }
         memcpy(slots + (size_t)k * 4u, &sv, 4);
     }
-    ChObjectCell cell = { { CH_CELL_OBJECT, 0, (uint16_t)cap, shape }, 0, objProto };
+    ChObjectCell cell = { { CH_CELL_OBJECT, vm->allocFlags, (uint16_t)cap, shape }, 0, objProto };
     memcpy(objDst, &cell, sizeof(cell));
     for (uint32_t k = count; k < cap; k++) {
         const uint32_t u = CH_SV_UNDEFINED;
@@ -6686,6 +7453,11 @@ static const ChTcHandler ch_tc_dispatch[CH_XOP_COUNT] = {
     [CH_XOP_POSTINC] = ch_tc_x_postinc,
     [CH_XOP_GET_PROP_NULLISH_JMP] = ch_tc_x_get_prop_nullish_jmp,
     [CH_XOP_NEW_OBJECT_PROPS] = ch_tc_x_new_object_props,
+    [CH_XOP_ADD_STR3] = ch_tc_x_add_str3,
+    [CH_XOP_GET_PROP2_ADD] = ch_tc_x_get_prop2_add,
+    [CH_XOP_GET_PROP2_SUB] = ch_tc_x_get_prop2_sub,
+    [CH_XOP_GET_PROP2_MUL] = ch_tc_x_get_prop2_mul,
+    [CH_XOP_GET_PROP_MUL] = ch_tc_x_get_prop_mul,
     [CH_XOP_UNDEF_PROLOGUE] = ch_tc_x_undef_prologue,
     [CH_XOP_FUSE_ENTRY] = ch_tc_x_fuse_entry,
 };
@@ -6794,7 +7566,8 @@ static CH_NOINLINE int32_t chamois_drain_c_microtasks_tail(ChVmState *vm, int32_
 }
 
 static CH_NOINLINE int32_t chamois_dispatch_run_tail(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet) {
-    CH_MARK_DIRECT_UNSTAMPED(vm);
+    /* Inline interpreter allocations in DispatchTail.h stamp vm->allocFlags directly; legacy
+     * builtin helpers in Dispatch.c mark vm->directHasUnstamped on demand when they bump. */
     ChCallFrame *prevEntry = vm->entryFp;
     uint64_t *prevOutRet = vm->dispatchOutRet;
     vm->entryFp = entryFp;
