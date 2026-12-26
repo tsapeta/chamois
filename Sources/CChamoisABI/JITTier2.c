@@ -1495,7 +1495,13 @@ static int t2_resolve_proto_method_entry(
     return 1;
 }
 
-static uint32_t t2_peek_math_unary(const ChVmState *vm, const ChFuncMeta *fm, uint32_t icIdx, int32_t recvGlobIc, uint32_t *outMathOff) {
+/* Resolve `Math.sqrt/abs/floor/ceil/trunc` at a warmed CALL_METHOD site. A store to an existing
+ * property of `Math` does not bump picEpoch (Math is not a prototype holder), so the caller must
+ * guard the method slot: outEntry gives its shape and slot, outFnOff the old-gen native function. */
+static uint32_t t2_peek_math_unary(
+    const ChVmState *vm, const ChFuncMeta *fm, uint32_t icIdx, int32_t recvGlobIc,
+    uint32_t *outMathOff, uint32_t *outFnOff, ChPicEntry *outEntry
+) {
     if (!vm || !vm->cageBase || !fm || !fm->ics || icIdx >= fm->numIcs) return 0u;
     if (recvGlobIc < 0 || (uint32_t)recvGlobIc >= fm->numIcs) return 0u;
     uint32_t recvSv = 0;
@@ -1526,7 +1532,10 @@ static uint32_t t2_peek_math_unary(const ChVmState *vm, const ChFuncMeta *fm, ui
     if (nh.aux == CH_NATIVE_FAST_MATH_SQRT || nh.aux == CH_NATIVE_FAST_MATH_ABS ||
         nh.aux == CH_NATIVE_FAST_MATH_FLOOR || nh.aux == CH_NATIVE_FAST_MATH_CEIL ||
         nh.aux == CH_NATIVE_FAST_MATH_TRUNC) {
+        if (fnSv < vm->nurseryEnd || CH_SHAPE_IS_DICT(e.shapeId)) return 0u;
         *outMathOff = recvSv;
+        *outFnOff = fnSv;
+        *outEntry = e;
         return (uint32_t)nh.aux;
     }
     return 0u;
@@ -2750,8 +2759,10 @@ static int t2_build_frame_ir(T2FrameBuilder *fb, const uint16_t *inArgs, uint32_
                 int inlined = 0;
                 /* 1. Math unary intrinsics (sqrt/abs/floor/ceil/trunc) */
                 if (argc == 1u && rb < T2_MAX_REGS_FN && fb->regGlobIc[rb] >= 0) {
-                    uint32_t mathOff = 0u;
-                    uint32_t mid = t2_peek_math_unary(vm, fm, icIdx, fb->regGlobIc[rb], &mathOff);
+                    uint32_t mathOff = 0u, mathFnOff = 0u;
+                    ChPicEntry me;
+                    memset(&me, 0, sizeof(me));
+                    uint32_t mid = t2_peek_math_unary(vm, fm, icIdx, fb->regGlobIc[rb], &mathOff, &mathFnOff, &me);
                     if (mid != 0u) {
                         uint16_t fs = fb_capture_fs(fb, pc);
                         fb_emit_guard_epoch(fb, fs);
@@ -2759,6 +2770,18 @@ static int t2_build_frame_ir(T2FrameBuilder *fb, const uint16_t *inArgs, uint32_
                         uint16_t gm = t2_emit(f, fb->curBlock, T2_GUARD_EQ_VAL, T2_TY_VOID, T2F_DEOPT, fs);
                         f->nodes[gm].in[0] = recvAny;
                         f->nodes[gm].imm64 = CH_PTAG_OBJECT | (uint64_t)mathOff;
+                        /* `Math.sqrt = f` keeps the shape and the epoch, so check the slot value too. */
+                        uint16_t mo = fb_as_obj32(fb, recvV, fs);
+                        uint16_t gs = t2_emit(f, fb->curBlock, T2_GUARD_SHAPE, T2_TY_VOID, T2F_DEOPT, fs);
+                        f->nodes[gs].in[0] = mo; f->nodes[gs].imm0 = me.shapeId;
+                        uint16_t fnLd = t2_emit(f, fb->curBlock,
+                                                ((me.kindEpoch & 0xFFu) == CH_PIC_OWN_OVERFLOW) ? T2_LOAD_OVF_SLOT : T2_LOAD_SLOT,
+                                                T2_TY_ANY, 0u, T2_NONE);
+                        f->nodes[fnLd].in[0] = mo; f->nodes[fnLd].imm0 = me.slot;
+                        f->nodes[fnLd].imm1 = t2_global_atom(fm, localAtom);
+                        uint16_t gf = t2_emit(f, fb->curBlock, T2_GUARD_EQ_VAL, T2_TY_VOID, T2F_DEOPT, fs);
+                        f->nodes[gf].in[0] = fnLd;
+                        f->nodes[gf].imm64 = CH_PTAG_OBJECT | (uint64_t)mathFnOff;
                         uint16_t d = fb_as_f64(fb, argNodes[0], fs);
                         uint16_t mop = (mid == CH_NATIVE_FAST_MATH_SQRT) ? T2_FSQRT
                                      : (mid == CH_NATIVE_FAST_MATH_ABS)  ? T2_FABS

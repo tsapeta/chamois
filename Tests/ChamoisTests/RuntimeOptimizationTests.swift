@@ -3347,4 +3347,46 @@ struct RuntimeOptimizationTests {
             #expect(hitFuel, "expected VMError.outOfFuel inside Tier-2 JIT loop")
         }
     }
+
+    @Test("Tier-2 JIT checks the Math method slot: a new Math.sqrt, floor, ceil, abs, or trunc takes effect in hot code")
+    func testTier2MathMethodReplacement() throws {
+        let js = """
+        function V(x, y) { this.x = x; this.y = y; }
+        V.prototype.mag = function () { return Math.sqrt(this.x * this.x + this.y * this.y); };
+        V.prototype.cell = function () { return Math.floor(this.x / 3) + Math.ceil(this.y / 3); };
+        V.prototype.dist = function (o) { return Math.abs(this.x - o.x) + Math.trunc(this.y - o.y); };
+        function run(n) {
+            var a = new V(3, 4), b = new V(1, 9), s = 0;
+            for (var i = 0; i < n; i++) s += a.mag() + a.cell() + a.dist(b);
+            return s;
+        }
+        function one() { var a = new V(3, 4), b = new V(1, 9); return [a.mag(), a.cell(), a.dist(b)].join(","); }
+        var out = [];
+        for (var w = 0; w < 40; w++) run(500);
+        for (var w2 = 0; w2 < 4000; w2++) one();
+        out.push(run(10), one());
+        var saved = {}, names = ["sqrt", "floor", "ceil", "abs", "trunc"];
+        for (var k = 0; k < names.length; k++) {
+            saved[names[k]] = Math[names[k]];
+            Math[names[k]] = function (v) { return 100; };
+            out.push(names[k] + ":" + one() + ":" + run(3));
+            Math[names[k]] = saved[names[k]];
+            out.push(one());
+        }
+        /* A change from inside the hot loop is visible in the same call. */
+        function swap(n) {
+            var a = new V(3, 4), s = 0;
+            for (var i = 0; i < n; i++) { if (i === n - 2) Math.sqrt = Math.abs; s += a.mag(); }
+            Math.sqrt = saved.sqrt;
+            return s;
+        }
+        for (var w3 = 0; w3 < 200; w3++) swap(50);
+        out.push(swap(50));
+        out.join("|");
+        """
+        // The expected string comes from Node.js.
+        let expected = "50|5,3,-3|sqrt:100,3,-3:300|5,3,-3|floor:5,102,-3:312|5,3,-3|ceil:5,101,-3:309|5,3,-3|abs:5,3,95:309|5,3,-3|trunc:5,3,102:330|5,3,-3|290"
+        let got = try runAcrossModes(js, moduleName: "tier2_math_slot")
+        #expect(got == expected)
+    }
 }
