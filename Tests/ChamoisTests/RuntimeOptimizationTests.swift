@@ -3348,6 +3348,169 @@ struct RuntimeOptimizationTests {
         }
     }
 
+    @Test("Phase 4 AOT: return-value SRA, falsy-zero ctor defaults, static closure methods, same-property ctor diamonds, read-write shape views, and non-self tail calls")
+    func testPhase4AOTOptimizations() throws {
+        let js = """
+        // Return-value SRA (Class.create + direct constructors), shape views, static closure methods,
+        // same-property constructor diamonds, and non-self CALL_METHOD tail calls.
+        var Class = {
+            create: function () {
+                return function () { this.initialize.apply(this, arguments); };
+            }
+        };
+
+        var Vec = Class.create();
+        Vec.prototype = {
+            initialize: function (x, y, z) {
+                this.x = (x ? x : 0);
+                this.y = (y ? y : 0);
+                this.z = (z ? z : 0);
+            },
+            add: function (w) { return new Vec(this.x + w.x, this.y + w.y, this.z + w.z); },
+            sub: function (w) { return new Vec(this.x - w.x, this.y - w.y, this.z - w.z); },
+            scale: function (s) { return new Vec(this.x * s, this.y * s, this.z * s); },
+            dot: function (w) { return this.x * w.x + this.y * w.y + this.z * w.z; },
+            mag: function () { return Math.sqrt(this.x * this.x + this.y * this.y + this.z * this.z); },
+            norm: function () { var m = this.mag(); return new Vec(this.x / m, this.y / m, this.z / m); },
+            cross: function (w) {
+                var r = new Vec(0, 0, 0);
+                r.x = this.y * w.z - this.z * w.y;
+                r.y = this.z * w.x - this.x * w.z;
+                r.z = this.x * w.y - this.y * w.x;
+                return r;
+            }
+        };
+
+        function Pt(x, y) { this.x = x; this.y = y; }
+        Pt.prototype.plus = function (o) { return new Pt(this.x + o.x, this.y + o.y); };
+        Pt.prototype.len2 = function () { return this.x * this.x + this.y * this.y; };
+
+        // Static method on a constructor closure (CH_PIC_FN_OWN_INLINE).
+        function Strength(v) { this.v = v; }
+        Strength.stronger = function (a, b) { return a.v < b.v; };
+        Strength.prototype.beats = function (o) { return Strength.stronger(this, o); };
+
+        // Same-property diamond in a constructor plus read-write shape-view spans.
+        function Tcb(id, busy) {
+            this.id = id;
+            if (busy) this.state = 1; else this.state = 2;
+            this.count = 0;
+            this.link = null;
+        }
+        Tcb.prototype.tick = function (k) {
+            this.count = this.count + k;
+            this.state = this.state ^ 3;
+            return this.count + this.state + this.id;
+        };
+
+        // Polymorphic non-self method call in tail position, plus genuine self recursion.
+        function A() { this.n = 1; }
+        A.prototype.run = function (p) { return p + this.n; };
+        function B() { this.n = 2; }
+        B.prototype.run = function (p) { return p * this.n; };
+        function Holder(t) { this.task = t; }
+        Holder.prototype.go = function (p) { return this.task.run(p); };
+        function Counter() { this.k = 0; }
+        Counter.prototype.down = function (n) { if (n <= 0) return this.k; this.k++; return this.down(n - 1); };
+
+        function main() {
+            var out = [];
+            var acc = new Vec(0, 0, 0);
+            var s = 0;
+            for (var i = 0; i < 3000; i++) {
+                var a = new Vec(i, i + 1, i + 2);
+                var b = new Vec(1, 2, 3);
+                var c = a.add(b).sub(b.scale(0.5)).norm();
+                s += c.dot(b) + a.cross(b).mag();
+                acc = acc.add(c);
+            }
+            out.push(s.toFixed(6), acc.x.toFixed(6), acc.y.toFixed(6), acc.z.toFixed(6));
+
+            // Identity through aliases after materialization.
+            var p = new Vec(1, 2, 3).add(new Vec(4, 5, 6));
+            var q = p;
+            q.x = 99;
+            out.push(p === q, p.x, p instanceof Vec);
+
+            // -0 and NaN survive scalarization; falsy-zero default turns -0 into 0 in initialize.
+            var nz = new Vec(1, 1, 1).scale(-0);
+            out.push(Object.is(nz.x, -0), Object.is(new Vec(-0, 0, 0).x, 0));
+            var nn = new Vec(1, 2, 3).scale(NaN);
+            out.push(nn.x !== nn.x, nn.mag() !== nn.mag());
+            var cr = new Vec(1, 0, 0).cross(new Vec(0, -0, 1));
+            out.push(Object.is(cr.y, -1), Object.is(cr.z, 0) || Object.is(cr.z, -0));
+
+            // Non-number fields take the generic path.
+            var sv = new Vec("a", 1, 2).add(new Vec(1, 1, 1));
+            out.push(sv.x, sv.y);
+
+            // Direct constructor SRA.
+            var pt = new Pt(0, 0);
+            for (var j = 0; j < 2000; j++) pt = pt.plus(new Pt(1, 2));
+            out.push(pt.x, pt.y, pt.len2());
+
+            // Prototype mutation after warmup: methods and an accessor on the prototype.
+            Vec.prototype.add = function (w) { return new Vec(this.x + w.x + 1, this.y, this.z); };
+            var m1 = new Vec(1, 2, 3).add(new Vec(1, 1, 1));
+            out.push(m1.x, m1.y, m1.z);
+            var setterHits = 0;
+            Object.defineProperty(Pt.prototype, "y", {
+                set: function (v) { setterHits++; this._y = v * 10; },
+                get: function () { return this._y; },
+                configurable: true
+            });
+            var pt2 = new Pt(3, 4).plus(new Pt(1, 1));
+            out.push(pt2.x, pt2.y, setterHits);
+
+            // Static closure methods, then redefinition.
+            var st = new Strength(1), sw = new Strength(5), wins = 0;
+            for (var k = 0; k < 2000; k++) if (st.beats(sw)) wins++;
+            Strength.stronger = function (a, b) { return a.v > b.v; };
+            for (var k2 = 0; k2 < 10; k2++) if (st.beats(sw)) wins++;
+            out.push(wins);
+
+            // Same-property diamond constructors and shape-view writes.
+            var tcbs = [new Tcb(1, true), new Tcb(2, false), new Tcb(3, 0), new Tcb(4, "x")];
+            var ts = 0;
+            for (var t = 0; t < 4000; t++) ts += tcbs[t & 3].tick(t & 7);
+            Object.freeze(tcbs[1]);
+            ts += tcbs[1].tick(5);
+            out.push(ts, tcbs[0].state, tcbs[1].count, tcbs[2].state);
+
+            // Polymorphic non-self tail calls and genuine self recursion.
+            var hs = [new Holder(new A()), new Holder(new B())], hsum = 0;
+            for (var h = 0; h < 3000; h++) hsum += hs[h & 1].go(h);
+            out.push(hsum, new Counter().down(400));
+
+            return out.join("|");
+        }
+        main();
+        """
+        // The expected string comes from Node.js.
+        let expected = "11022089.775654|1725.345749|1731.803686|1738.261623|true|99|true|false|true|false|false|true|true|a1|2|2000|4000|20000000|3|2|3|4|500|3|2000|7022004|1|3000|2|6750000|400"
+        let mod = try JSCompiler.compile(js, moduleName: "phase4_aot.js")
+        let c = try AOTEmitter.emitCModule(mod)
+        #expect(c.contains("_sraRef_"), "expected return-value SRA registers")
+        #expect(c.contains("ch_aot_sra_resolve_method"), "expected SRA method resolution on a virtual receiver")
+        #expect(c.contains("ch_aot_shape_view_check"), "expected planned shape views")
+        let got = try runAcrossModes(js, moduleName: "phase4_aot")
+        #expect(got == expected)
+
+        // Fuel limits stop AOT code that runs SRA and inline leaf paths.
+        let fuelVm = JSVM()
+        let (_, fuelLib) = try fuelVm.evaluateAOT(js, moduleName: "phase4_aot_fuel")
+        try withExtendedLifetime(fuelLib) {
+            fuelVm.setFuelBudget(20_000)
+            var hitFuel = false
+            do {
+                _ = try fuelVm.evaluate("main()")
+            } catch VMError.outOfFuel {
+                hitFuel = true
+            }
+            #expect(hitFuel, "expected VMError.outOfFuel in AOT code")
+        }
+    }
+
     @Test("Tier-2 JIT checks the Math method slot: a new Math.sqrt, floor, ceil, abs, or trunc takes effect in hot code")
     func testTier2MathMethodReplacement() throws {
         let js = """
@@ -3387,6 +3550,94 @@ struct RuntimeOptimizationTests {
         // The expected string comes from Node.js.
         let expected = "50|5,3,-3|sqrt:100,3,-3:300|5,3,-3|floor:5,102,-3:312|5,3,-3|ceil:5,101,-3:309|5,3,-3|abs:5,3,95:309|5,3,-3|trunc:5,3,102:330|5,3,-3|290"
         let got = try runAcrossModes(js, moduleName: "tier2_math_slot")
+        #expect(got == expected)
+    }
+
+    /// Objects with two names, and registers with two values, in the AOT leaf functions: a stale
+    /// known object or shape view gives the property of a different object (`LLP 0004`).
+    @Test("AOT leaf functions with aliased objects and registers that are written again")
+    func testAOTLeafAliasSoundness() throws {
+        let js = """
+        var out = [];
+        /* A register that held a known object gets a second value. The functions are top-level functions. */
+        function V(x, y, z) { this.x = x; this.y = y; this.z = z; }
+        V.prototype.dot = function (w) { return this.x * w.x + this.y * w.y + this.z * w.z; };
+        V.prototype.mk = function (p, q) { var t = p; var s = t.a + t.b; t = q; return new V(s, t.a, t.b); };
+        V.prototype.mk2 = function (p, q) { var s = p.a + p.b; p = q; return new V(s, p.a, p.b); };
+        function run(n) {
+          var p = { a: 1, b: 2 }, q = { a: 3, b: 4 }, u = new V(1, 2, 3), acc = 0, o = "";
+          for (var i = 0; i < n; i++) { var k = u.mk(p, q); var d = k.dot(u); var k2 = u.mk2(q, p); var d2 = k2.dot(u); acc += d + d2; }
+          return d + "," + d2 + "," + acc;
+        }
+        out.push(run(10), run(300));
+        /* A staged write changes the method that a later call finds, directly and in a nested call. */
+        (function () {
+          var hA = {}, hB = {}, kA = {}, kB = {};
+          hA.m = function () { return this.a + 1; }; hB.m = function () { return this.a * 100; };
+          kA.sqrt = function (v) { return v + 1000; }; kB.sqrt = function (v) { return v * this.a; };
+          var mA = hA.m, mB = hB.m, qA = kA.sqrt, qB = kB.sqrt;
+          function R(i) { this.a = i; this.b = i + 0.5; this.m = mA; this.sqrt = qA; }
+          R.prototype.cm = function () { return this.m(); };
+          R.prototype.cq = function (v) { return this.sqrt(v); };
+          R.prototype.direct = function (p, q, f) { var s = 1; q.m = f; s = s + p.m(); return s; };
+          R.prototype.nested = function (p, q, f) { var s = 1; q.m = f; s = s + p.cm(); return s; };
+          R.prototype.math = function (p, q, f) { var s = 1; q.sqrt = f; s = s + p.sqrt(4); return s; };
+          R.prototype.mathNested = function (p, q, f) { var s = 1; q.sqrt = f; s = s + p.cq(4); return s; };
+          function run(n, x, y, z) {
+            var o = "";
+            for (var i = 0; i < n; i++) {
+              z.m = mA; z.sqrt = qA;
+              var r1 = x.direct(y, z, mB); z.m = mA; var r2 = x.nested(y, z, mB);
+              var r3 = x.math(y, z, qB); z.sqrt = qA; var r4 = x.mathNested(y, z, qB);
+              o = r1 + "," + r2 + "," + r3 + "," + r4;
+            }
+            return o;
+          }
+          var a = new R(2), b = new R(3), c = new R(4);
+          out.push(run(200, a, b, c), run(200, a, b, b), run(200, a, a, a));
+        })();
+        /* A write to a frozen object does not change the value that a later read gives. */
+        (function () {
+          function V(p0, p1, p2) { this.x = (p0 ? p0 : 0); this.y = (p1 ? p1 : 0); this.z = (p2 ? p2 : 0); }
+          function R(i) { this.a = i; this.b = i + 0.5; this.c = 2; this.d = i & 3; }
+          V.prototype.v0 = function (w, p, q) { var s = 0; q.b = p.a; s = s + q.a; if (p.c > 7) { s = s + q.c; } else { s = s + p.a; } return new V(s, q.b, this.x); };
+          R.prototype.r1 = function (p, q) { var s = 0; q.b = p.a; s = s + q.a; if (p.c > 7) { s = s + q.c; } else { s = s + p.a; } return s * 100 + q.b; };
+          function run(n, A, B, C) {
+            var o = "";
+            for (var i = 0; i < n; i++) { var k = new V(i, i * 0.5, 1); var e = k.v0(k, A, C); o = [e.x, e.y, e.z, B.r1(A, C), C.b].join(); }
+            return o;
+          }
+          var a = [new R(1), new R(2), new R(3)];
+          out.push(run(9, a[0], a[1], a[2]));
+          Object.freeze(a[2]);
+          out.push(run(9, a[0], a[1], a[2]), run(200, a[1], a[0], a[2]));
+        })();
+        /* A branch gives the register of a known object a second value. */
+        (function () {
+          function R(i) { this.a = i; this.b = 2; this.c = 3; }
+          R.prototype.t3 = function (p, q) { var s = 1; s = s + q.a; if (this.a > 1) { q = this; } else { s = s + p.a; } return s * 100 + q.a + q.b * 10; };
+          R.prototype.t4 = function (p, q) { var s = 1; s = s + q.a + q.b; if (this.a > 1) { q = p; } return s * 100 + q.a + q.b * 10; };
+          function run(n) {
+            var x = new R(1), y = new R(4), z = new R(9), o = "";
+            for (var i = 0; i < n; i++) o = [x.t3(y, z), y.t3(x, z), x.t4(y, z), y.t4(x, z)].join();
+            return o;
+          }
+          out.push(run(8), run(300));
+        })();
+        /* `this` replaces a parameter that has a shape view. */
+        (function () {
+          function R(i) { this.a = i; this.b = i + 0.5; this.c = 2; this.d = i & 3; this.m = mA; }
+          function mA() { return this.a + 1; }
+          R.prototype.cm = function () { return this.m(); };
+          R.prototype.r4 = function (p, q) { var s = 1; s = s + q.a; s = s + p.c; s = s + p.cm(); p = this; return p.b - p.d * p.c; };
+          function run(n, B, C) { var r = 0, o = ""; for (var i = 0; i < n; i++) { B.c = 2; C.d = i & 1; r = C.r4(B, C); if (i > n - 4) o += r + ";"; } return o; }
+          out.push(run(6, new R(2), new R(3)), run(300, new R(2), new R(3)));
+        })();
+        out.join("|");
+        """
+        // The expected string comes from Node.js.
+        let expected = "21,15,360|21,15,10800|5,5,1005,1005|301,301,13,13|201,201,9,9|4,1,8,401,1|4,1,8,401,1|5,1,199,501,1|1429,1024,1229,1221|1429,1024,1229,1221|1.5;3.5;1.5;|1.5;3.5;1.5;"
+        let got = try runAcrossModes(js, moduleName: "aot_leaf_alias")
         #expect(got == expected)
     }
 }

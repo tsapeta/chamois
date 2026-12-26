@@ -4485,7 +4485,7 @@ static inline __attribute__((always_inline)) int ch_tc_exec_ctor_plan_inline(
             if (sk == 1u) {
                 if (ch_is_number(val)) {
                     const double d = ch_u64_to_f64(val);
-                    if (!(d != 0.0)) val = 0u; /* +0.0 bits */
+                    if (d == 0.0 || d != d) val = 0u; /* +0.0 bits for the falsy +0, -0, and NaN */
                 } else if (val == CH_ETAG_UNDEFINED || val == CH_ETAG_NULL || val == CH_ETAG_FALSE) {
                     val = 0u;
                 } else if (val != CH_ETAG_TRUE && !ch_is_object(val) && !ch_is_closure(val)) {
