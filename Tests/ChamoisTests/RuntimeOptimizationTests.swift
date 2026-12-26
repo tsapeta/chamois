@@ -3034,4 +3034,317 @@ struct RuntimeOptimizationTests {
             #expect(afterFork == expected)
         }
     }
+
+    @Test("Phase 2 Tier-2 optimizing JIT: inlining, SRA deopt, polymorphic dispatch, typed slot fusion, virtArgs, epoch recompile, checkpoints, debugger, and fuel")
+    func testPhase2Tier2OptimizingJIT() throws {
+        let js = """
+        // 1. 4-way polymorphic method dispatch where two classes share identical shapeId ({ v })
+        //    with distinct prototypes, plus mixed own/proto/absent property reads and mid-callee deopt.
+        function PolyA(v) { this.v = v; }
+        PolyA.prototype.kind = 1;
+        PolyA.prototype.score = function(x) { return this.v + x + this.kind; };
+
+        function PolyB(v) { this.v = v; } // identical own shape to PolyA, different prototype!
+        PolyB.prototype.kind = 10;
+        PolyB.prototype.score = function(x) { return this.v * 2 + x + this.kind; };
+
+        function PolyC(v, w) { this.v = v; this.w = w; }
+        PolyC.prototype.score = function(x) { return this.v + this.w + x; };
+
+        function PolyD(v) { this.v = v; this.kind = 100; }
+        PolyD.prototype.score = function(x) { return this.v + this.kind + x; };
+
+        // Mid-callee observable mutation followed by deopt on unexpected argument type.
+        const mutLog = { count: 0 };
+        function mutateAndCompute(o, x) {
+            mutLog.count = mutLog.count + 1;
+            return o.score(x);
+        }
+        function polyDriver(arr, x) {
+            let sum = 0;
+            for (let i = 0; i < arr.length; i++) {
+                sum += mutateAndCompute(arr[i], x);
+            }
+            return sum;
+        }
+
+        // 2. Class.create() forwarding wrapper, Function.prototype.call super constructor,
+        //    SRA of nested non-escaping virtual objects, and mid-function deopt materializing them.
+        const Class = {
+            create: function() {
+                return function() { this.initialize.apply(this, arguments); };
+            }
+        };
+        function BaseVec(x, y) { this.x = x; this.y = y; }
+        function SubVec(x, y, z) {
+            BaseVec.call(this, x, y);
+            this.z = z;
+        }
+        SubVec.prototype = Object.create(BaseVec.prototype);
+        SubVec.prototype.constructor = SubVec;
+        SubVec.prototype.magSq = function() { return this.x * this.x + this.y * this.y + this.z * this.z; };
+
+        const Pair = Class.create();
+        Pair.prototype = {
+            initialize: function(a, b) { this.a = a; this.b = b; },
+            sum: function() { return this.a + this.b; }
+        };
+
+        function sraCompute(a, b, triggerDeopt) {
+            const p = new Pair(a, b);
+            const v = new SubVec(p.sum(), a - b, 2);
+            const box = { inner: v, tag: a };
+            if (triggerDeopt) {
+                // Force deopt after virtual objects exist so materialization must reconstruct them accurately.
+                return box.inner.magSq() + box.tag + (triggerDeopt.extra || 0);
+            }
+            return v.magSq() + p.a;
+        }
+
+        // 3. instanceof (1-hop, 2-hop, primitive, array, custom Symbol.hasInstance) and strict equality.
+        function checkInstanceAndEq(x, s1, s2) {
+            const isSub = x instanceof SubVec;
+            const isBase = x instanceof BaseVec;
+            const eqSame = s1 === s2;
+            const eqSelf = s1 === s1;
+            return (isSub ? 1 : 0) + (isBase ? 2 : 0) + (eqSame ? 4 : 0) + (eqSelf ? 8 : 0);
+        }
+
+        // 4. T2_LOAD_FN_OWN_SLOT on closures and native functions (Object.*).
+        function FnHolder() {}
+        FnHolder.scale = function(n) { return n * 3; };
+        function fnSlotHot(obj, n) {
+            const kLen = Object.keys(obj).length;
+            return FnHolder.scale(n) + kLen;
+        }
+
+        // 5. T2_LOAD_SLOT_OBJ + T2_LOAD_SLOT_F64 fusion soundness:
+        //    must deopt cleanly when box.child transitions from plain object to Array (CH_STAG_OBJECT == 0!)
+        //    or null, and when val transitions from SMI to boxed double to string.
+        function readNested(box) {
+            const c = box.child;
+            const v = c.val;
+            return v + 1;
+        }
+
+        // 6. Tier-2 calling Tier-1 arguments callee (virtArgsActive argPtr rooting) + closures/upvals/arrays.
+        function sumVarArgs() {
+            let s = 0;
+            for (let i = 0; i < arguments.length; i++) s += arguments[i];
+            return s + arguments.length * 10;
+        }
+        function makeAcc(seed) {
+            let acc = seed;
+            const items = [];
+            return function(a, b, c) {
+                acc = acc + sumVarArgs(a, b, c);
+                items.push(acc);
+                return items[items.length - 1];
+            };
+        }
+        function setElemHot(arr, idx, val) {
+            arr[idx] = val;
+            return arr[idx];
+        }
+
+        // 7. Recursive function unwinding across a picEpoch change (stale-frame deopt check).
+        function EpochBox(v) { this.v = v; }
+        EpochBox.prototype.bump = function() { return this.v + 1; };
+        function recEpoch(box, depth, flip) {
+            const cur = box.bump();
+            if (depth <= 0) {
+                if (flip) {
+                    EpochBox.prototype.bump = function() { return this.v + 100; };
+                }
+                return cur;
+            }
+            return cur + recEpoch(box, depth - 1, flip);
+        }
+
+        function runPhase2Tier2() {
+            mutLog.count = 0;
+            const polys = [new PolyA(1), new PolyB(2), new PolyC(3, 4), new PolyD(5)];
+            let polySum = 0;
+            for (let i = 0; i < 900; i++) {
+                polySum += polyDriver(polys, i & 3);
+            }
+            // Deopt mid-callee on a 5th unseen shape with observable mutation right before it.
+            function PolyE(v) { this.v = v; this.z = 9; }
+            PolyE.prototype.score = function(x) { return this.v + this.z + x; };
+            const countBefore = mutLog.count;
+            const deoptPoly = polyDriver([new PolyA(2), new PolyE(7)], 3);
+            const countDelta = mutLog.count - countBefore; // must be exactly 2, never double-mutated!
+
+            // SRA hot loop + mid-function virtual object materialization deopt.
+            let sraSum = 0;
+            for (let i = 0; i < 1000; i++) {
+                sraSum += sraCompute(i & 7, (i + 3) & 7, false);
+            }
+            const sraMat = sraCompute(5, 2, { extra: 41 });
+
+            // instanceof & strict equality.
+            const sv = new SubVec(1, 2, 3);
+            const bv = new BaseVec(1, 2);
+            let ieSum = 0;
+            for (let i = 0; i < 1000; i++) {
+                const s1 = "sym_" + (i & 3);
+                const s2 = "sym_" + ((i + 1) & 3);
+                ieSum += checkInstanceAndEq((i & 1) === 0 ? sv : bv, s1, s2);
+            }
+            // Edge cases: primitive, array, NaN, -0, equal different-ref strings, same-length diff strings.
+            const iePrim = checkInstanceAndEq(42, "ab" + "cd", "abcd");
+            const ieArr = checkInstanceAndEq([1, 2], "abcd", "abce");
+            const nanEq = (NaN === NaN);
+            const negZeroEq = (-0 === 0);
+            // Custom Symbol.hasInstance triggers deopt cleanly.
+            const customCtor = { [Symbol.hasInstance](inst) { return inst && inst.ok === true; } };
+            const customHit = ({ ok: true }) instanceof customCtor;
+
+            // T2_LOAD_FN_OWN_SLOT (closure + native Object.keys).
+            const sampleObj = { a: 1, b: 2, c: 3 };
+            let fnSlotSum = 0;
+            for (let i = 0; i < 1000; i++) fnSlotSum += fnSlotHot(sampleObj, i & 7);
+
+            // T2_LOAD_SLOT_OBJ + T2_LOAD_SLOT_F64 fusion + Array/double/string transitions.
+            const box = { child: { val: 10 } };
+            let nestSum = 0;
+            for (let i = 0; i < 1000; i++) {
+                box.child.val = i & 15;
+                nestSum += readNested(box);
+            }
+            // Boxed double value.
+            box.child.val = 1.25;
+            const nestDouble = readNested(box);
+            // String value (non-number deopt).
+            box.child.val = "7";
+            const nestStr = readNested(box);
+            // Array as box.child (CH_STAG_OBJECT == 0, kind == CH_CELL_ARRAY -> MUST deopt cleanly!).
+            const arrChild = [10, 20];
+            arrChild.val = 99;
+            box.child = arrChild;
+            const nestArr = readNested(box);
+
+            // virtArgsActive + closures + upvals + arrays + frozen array deopt.
+            const accFn = makeAcc(0);
+            let accLast = 0;
+            for (let i = 0; i < 900; i++) accLast = accFn(i & 3, 1, 2);
+            const dynArr = [0, 0, 0, 0];
+            let elemSum = 0;
+            for (let i = 0; i < 1000; i++) elemSum += setElemHot(dynArr, i & 3, i);
+            const frozenArr = Object.freeze([10, 20]);
+            let frozenVal = setElemHot(frozenArr, 0, 999);
+
+            // Recursive epoch flip and unwind.
+            EpochBox.prototype.bump = function() { return this.v + 1; };
+            const eb = new EpochBox(5);
+            let recSum = 0;
+            for (let i = 0; i < 800; i++) recSum += recEpoch(eb, 3, false);
+            const recFlip = recEpoch(eb, 5, true);
+            const recAfter = recEpoch(eb, 2, false);
+            EpochBox.prototype.bump = function() { return this.v + 1; };
+
+            return [
+                polySum, deoptPoly, countDelta,
+                sraSum, sraMat,
+                ieSum, iePrim, ieArr, nanEq, negZeroEq, customHit,
+                fnSlotSum,
+                nestSum, nestDouble, nestStr, nestArr,
+                accLast, elemSum, frozenVal,
+                recSum, recFlip, recAfter,
+            ].join("|");
+        }
+        runPhase2Tier2();
+        """
+        let expected = try runAcrossModes(js, moduleName: "phase2_tier2_jit")
+
+        // Verify under 4 KiB nursery + JIT (hammers SRA materialization, callSub argPtr rooting, write barriers)
+        do {
+            let smallJitVm = JSVM(nurseryBytes: 4096, oldSemiSpaceBytes: 8 * 1024 * 1024)
+            smallJitVm.jitEnabled = true
+            let got = smallJitVm.readString(try smallJitVm.evaluate(js)) ?? ""
+            #expect(got == expected, "Phase 2 Tier-2 JIT 4KiB nursery mismatch")
+        }
+
+        // Verify under gcStress + JIT
+        do {
+            let stressJitVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 8 * 1024 * 1024)
+            stressJitVm.heap.gcStress = true
+            stressJitVm.jitEnabled = true
+            let got = stressJitVm.readString(try stressJitVm.evaluate(js)) ?? ""
+            #expect(got == expected, "Phase 2 Tier-2 JIT gcStress mismatch")
+        }
+
+        // Verify VMCheckpoint capture / rollback / fork with Tier-2 promoted functions
+        do {
+            let cpVm = JSVM(nurseryBytes: 64 * 1024, oldSemiSpaceBytes: 8 * 1024 * 1024)
+            cpVm.jitEnabled = true
+            let first = cpVm.readString(try cpVm.evaluate(js)) ?? ""
+            #expect(first == expected)
+            let cp = try cpVm.checkpoint()
+            let afterMut = cpVm.readString(try cpVm.evaluate("runPhase2Tier2()")) ?? ""
+            #expect(afterMut == expected)
+            try cpVm.rollback(to: cp)
+            let afterRollback = cpVm.readString(try cpVm.evaluate("runPhase2Tier2()")) ?? ""
+            #expect(afterRollback == expected)
+            let forked = try cp.fork()
+            forked.jitEnabled = true
+            let afterFork = forked.readString(try forked.evaluate("runPhase2Tier2()")) ?? ""
+            #expect(afterFork == expected)
+        }
+
+        // Verify debugger activation cleanly deopts Tier-2 code and delivers statement events
+        do {
+            let dbgVm = JSVM()
+            dbgVm.jitEnabled = true
+            var stmtEvents = 0
+            dbgVm.onDebugEvent = { _, kind, _, _ in
+                if kind == .statement || kind == .debuggerStmt { stmtEvents += 1 }
+                return true
+            }
+            let src = """
+            function hotStep(a, b) { return a + b + 1; }
+            function runLoop(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += hotStep(i, 2);
+                return s;
+            }
+            """
+            let mod = try JSCompiler.compile(src, moduleName: "t2_dbg.js", debugStatements: true)
+            try dbgVm.withBoundary {
+                _ = try dbgVm.run(try dbgVm.loadModule(mod, sourceURL: "t2_dbg.js"))
+            }
+            // Warm up to Tier-2 with debugger off.
+            let warmRes = try dbgVm.evaluate("runLoop(1000)").asNumber
+            #expect(warmRes == 502_500)
+            #expect(stmtEvents == 0)
+            // Enable debugger: Tier-2 entry guard must deopt cleanly and report statements.
+            dbgVm.setDebuggerEnabled(true)
+            let dbgRes = try dbgVm.evaluate("runLoop(5)").asNumber
+            #expect(dbgRes == 25)
+            #expect(stmtEvents > 0)
+        }
+
+        // Verify fuel exhaustion triggers VMError.outOfFuel inside Tier-2 promoted loops
+        do {
+            let fuelVm = JSVM()
+            fuelVm.jitEnabled = true
+            _ = try fuelVm.evaluate("""
+            function spinAdd(x) { return (x + 1) | 0; }
+            function spin(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s = spinAdd(s);
+                return s;
+            }
+            spin(1200);
+            """)
+            fuelVm.setFuelBudget(5_000)
+            var hitFuel = false
+            do {
+                _ = try fuelVm.evaluate("spin(1000000)")
+            } catch VMError.outOfFuel {
+                hitFuel = true
+            }
+            #expect(hitFuel, "expected VMError.outOfFuel inside Tier-2 JIT loop")
+        }
+    }
 }

@@ -2298,6 +2298,12 @@ uint32_t chamois_static_aot_module_count(void);
 
 /* C interpreter entry point (tail-call threaded on Clang arm64/x86_64, computed-goto fallback) */
 int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet);
+/* Resume interpreter execution at an arbitrary frame and ip after Tier-2 JIT deoptimization,
+ * stopping when control returns from (or unwinds past) stopFp. */
+int32_t chamois_dispatch_resume(
+    ChVmState *vm, ChCallFrame *stopFp, ChCallFrame *startFp,
+    const uint32_t *startIp, uint64_t *outRet
+);
 
 /* Load-time superinstruction pass for the interpreter. It rewrites, in place, the interpreter's
  * private copy of one function's code (the ChFuncMeta.code buffer): for some adjacent instruction

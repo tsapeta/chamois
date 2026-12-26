@@ -20,31 +20,7 @@
  *   - Zero bytes on iOS / tvOS / visionOS / watchOS / Windows (compiled to tiny stubs).
  */
 
-#include "include/DispatchABI.h"
-#include <stdlib.h>
-#include <string.h>
-#include <math.h>
-
-#if defined(CH_ENABLE_JIT) && defined(__aarch64__) && !defined(_WIN32)
-#  if defined(__APPLE__)
-#    include <TargetConditionals.h>
-#    if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
-#      define CH_JIT_ACTIVE 0
-#    else
-#      define CH_JIT_ACTIVE 1
-#      include <sys/mman.h>
-#      include <pthread.h>
-#      include <libkern/OSCacheControl.h>
-#    endif
-#  elif defined(__linux__)
-#    define CH_JIT_ACTIVE 1
-#    include <sys/mman.h>
-#  else
-#    define CH_JIT_ACTIVE 0
-#  endif
-#else
-#  define CH_JIT_ACTIVE 0
-#endif
+#include "JITInternal.h"
 
 #if !CH_JIT_ACTIVE
 
@@ -61,51 +37,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
 
 #else /* CH_JIT_ACTIVE == 1 */
 
-/* -------------------------------------------------------------------------
- * Executable Code Arena & VM-Scoped JIT State
- * ------------------------------------------------------------------------- */
-
-#define CH_JIT_CHUNK_SIZE        (16u * 1024u * 1024u)
-#define CH_JIT_DEFAULT_THRESHOLD 128u
-#define CH_JIT_MAX_CODE_LEN      16384u
-#define CH_JIT_HOT_DONE          0xFFFFu
-#define CH_JIT_FAST_ENTRY_WORDS  32u
-#define CH_JIT_FAST_ENTRY_BYTES  (CH_JIT_FAST_ENTRY_WORDS * 4u) /* 128 bytes */
-
-#define CH_JIT_SLAB_SIZE         (1024u * 1024u)
-#define CH_JIT_SLAB_HALF         (512u * 1024u)
-#define CH_JIT_SLAB_MAX_HALF     (CH_JIT_SLAB_HALF - 64u)
-
-typedef struct ChJitChunk {
-    struct ChJitChunk *next;
-    uint8_t *base;
-    size_t size;
-    size_t used;
-    size_t slabBase;
-    size_t hotUsed;
-    size_t coldUsed;
-    int isSplit;
-} ChJitChunk;
-
-typedef struct ChJitDataBlock {
-    struct ChJitDataBlock *next;
-    void *ptr;
-} ChJitDataBlock;
-
-typedef struct {
-    ChJitChunk *chunks;
-    ChJitDataBlock *dataBlocks;
-    uint16_t *hotness;
-    uint32_t *compiledEpoch;
-    uint8_t  *recompiled;
-    uint16_t *missCount;
-    uint8_t  *noArgs;
-    uint32_t hotnessCap;
-    uint32_t compiledCount;
-    uint32_t compileDepth;
-} ChJitState;
-
-static int ch_jit_ensure_meta(ChJitState *st, uint32_t fnId) {
+int ch_jit_ensure_meta(ChJitState *st, uint32_t fnId) {
     if (fnId < st->hotnessCap) return 1;
     uint32_t newCap = st->hotnessCap ? st->hotnessCap * 2u : 256u;
     while (newCap <= fnId) newCap *= 2u;
@@ -129,6 +61,30 @@ static int ch_jit_ensure_meta(ChJitState *st, uint32_t fnId) {
     if (!nna) return 0;
     memset(nna + st->hotnessCap, 0, (size_t)(newCap - st->hotnessCap) * sizeof(uint8_t));
     st->noArgs = nna;
+    uint8_t *nt2s = (uint8_t *)realloc(st->t2State, (size_t)newCap * sizeof(uint8_t));
+    if (!nt2s) return 0;
+    memset(nt2s + st->hotnessCap, 0, (size_t)(newCap - st->hotnessCap) * sizeof(uint8_t));
+    st->t2State = nt2s;
+    uint16_t *nt2d = (uint16_t *)realloc(st->t2DeoptCount, (size_t)newCap * sizeof(uint16_t));
+    if (!nt2d) return 0;
+    memset(nt2d + st->hotnessCap, 0, (size_t)(newCap - st->hotnessCap) * sizeof(uint16_t));
+    st->t2DeoptCount = nt2d;
+    uint8_t *nt2r = (uint8_t *)realloc(st->t2RecompCount, (size_t)newCap * sizeof(uint8_t));
+    if (!nt2r) return 0;
+    memset(nt2r + st->hotnessCap, 0, (size_t)(newCap - st->hotnessCap) * sizeof(uint8_t));
+    st->t2RecompCount = nt2r;
+    uint8_t **nt1p = (uint8_t **)realloc(st->t1CodePtr, (size_t)newCap * sizeof(uint8_t *));
+    if (!nt1p) return 0;
+    memset(nt1p + st->hotnessCap, 0, (size_t)(newCap - st->hotnessCap) * sizeof(uint8_t *));
+    st->t1CodePtr = nt1p;
+    uint32_t *nt1w0 = (uint32_t *)realloc(st->t1OrigWord0, (size_t)newCap * sizeof(uint32_t));
+    if (!nt1w0) return 0;
+    memset(nt1w0 + st->hotnessCap, 0, (size_t)(newCap - st->hotnessCap) * sizeof(uint32_t));
+    st->t1OrigWord0 = nt1w0;
+    uint32_t *nt1w32 = (uint32_t *)realloc(st->t1OrigWord32, (size_t)newCap * sizeof(uint32_t));
+    if (!nt1w32) return 0;
+    memset(nt1w32 + st->hotnessCap, 0, (size_t)(newCap - st->hotnessCap) * sizeof(uint32_t));
+    st->t1OrigWord32 = nt1w32;
     st->hotnessCap = newCap;
     return 1;
 }
@@ -152,7 +108,7 @@ static void ch_jit_free_chunks(ChJitState *st) {
     st->dataBlocks = NULL;
 }
 
-static void *ch_jit_alloc_data(ChJitState *st, size_t bytes) {
+void *ch_jit_alloc_data(ChJitState *st, size_t bytes) {
     void *p = malloc(bytes);
     if (!p) return NULL;
     ChJitDataBlock *b = (ChJitDataBlock *)malloc(sizeof(ChJitDataBlock));
@@ -163,13 +119,56 @@ static void *ch_jit_alloc_data(ChJitState *st, size_t bytes) {
     return p;
 }
 
-typedef struct {
-    uint32_t srcIdx;
-    uint64_t targetAddr;
-} JitAbsBl;
+void ch_jit_patch_entry_jmp(uint8_t *oldCode, uint8_t *newCode) {
+    if (oldCode == NULL || newCode == NULL || oldCode == newCode) return;
+    intptr_t diff = (intptr_t)newCode - (intptr_t)oldCode;
+    intptr_t disp = diff >> 2;
+    if ((diff & 3) != 0 || disp < -(1 << 25) || disp >= (1 << 25)) return;
+    uint32_t bInsn = 0x14000000u | ((uint32_t)disp & 0x03FFFFFFu);
+#if defined(__APPLE__)
+    pthread_jit_write_protect_np(0);
+    memcpy(oldCode, &bInsn, 4);
+    memcpy(oldCode + CH_JIT_FAST_ENTRY_BYTES, &bInsn, 4);
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(oldCode, 4);
+    sys_icache_invalidate(oldCode + CH_JIT_FAST_ENTRY_BYTES, 4);
+#else
+    size_t pageSz = 4096u;
+    uintptr_t pAddr = (uintptr_t)oldCode & ~(pageSz - 1u);
+    size_t span = ((uintptr_t)(oldCode + CH_JIT_FAST_ENTRY_BYTES + 4u) - pAddr + pageSz - 1u) & ~(pageSz - 1u);
+    if (mprotect((void *)pAddr, span, PROT_READ | PROT_WRITE) == 0) {
+        memcpy(oldCode, &bInsn, 4);
+        memcpy(oldCode + CH_JIT_FAST_ENTRY_BYTES, &bInsn, 4);
+        mprotect((void *)pAddr, span, PROT_READ | PROT_EXEC);
+        __builtin___clear_cache((char *)oldCode, (char *)(oldCode + CH_JIT_FAST_ENTRY_BYTES + 4u));
+    }
+#endif
+}
+
+void ch_jit_restore_entry_words(uint8_t *code, uint32_t w0, uint32_t w32) {
+    if (code == NULL || w0 == 0u || w32 == 0u) return;
+#if defined(__APPLE__)
+    pthread_jit_write_protect_np(0);
+    memcpy(code, &w0, 4);
+    memcpy(code + CH_JIT_FAST_ENTRY_BYTES, &w32, 4);
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(code, 4);
+    sys_icache_invalidate(code + CH_JIT_FAST_ENTRY_BYTES, 4);
+#else
+    size_t pageSz = 4096u;
+    uintptr_t pAddr = (uintptr_t)code & ~(pageSz - 1u);
+    size_t span = ((uintptr_t)(code + CH_JIT_FAST_ENTRY_BYTES + 4u) - pAddr + pageSz - 1u) & ~(pageSz - 1u);
+    if (mprotect((void *)pAddr, span, PROT_READ | PROT_WRITE) == 0) {
+        memcpy(code, &w0, 4);
+        memcpy(code + CH_JIT_FAST_ENTRY_BYTES, &w32, 4);
+        mprotect((void *)pAddr, span, PROT_READ | PROT_EXEC);
+        __builtin___clear_cache((char *)code, (char *)(code + CH_JIT_FAST_ENTRY_BYTES + 4u));
+    }
+#endif
+}
 
 #if defined(__APPLE__)
-static int ch_jit_reserve_split(
+int ch_jit_reserve_split(
     ChJitState *st, size_t hotAligned, size_t coldMaxAligned,
     ChJitChunk **outChunk, uint8_t **outMainDst, uint8_t **outColdDst
 ) {
@@ -208,7 +207,7 @@ static int ch_jit_reserve_split(
 }
 #endif
 
-static uint8_t *ch_jit_commit_code(
+uint8_t *ch_jit_commit_code(
     ChJitState *st, uint32_t *words, size_t wordCount,
     const JitAbsBl *absBls, uint32_t absBlCount
 ) {
@@ -309,57 +308,6 @@ static uint8_t *ch_jit_commit_code(
 /* -------------------------------------------------------------------------
  * C Slow-Path Helpers Called from JIT Machine Code (Shared ChJitHelpers Table)
  * ------------------------------------------------------------------------- */
-
-typedef struct {
-    /* Offset 0: unified 12-entry SmallValue unpack LUT pinned in R_HELPERS (x26)!
-     *   [0..7]: ptrTagLut indexed by (sv & 7) for OBJECT(0), STRING(1), CLOSURE(4), CELL(5)
-     *   [8..11]: immLut indexed by ((sv >> 3) - 1) + 8 for UNDEF(15), NULL(23), FALSE(31), TRUE(39) */
-    uint64_t unpackLut[12];
-    int32_t (*dispatchInterpreted)(ChVmState *vm, ChCallFrame *fp, uint64_t *outRet);
-    int32_t (*fuelTick)(ChVmState *vm);
-    int32_t (*loadStr)(ChVmState *vm, ChCallFrame *fp, uint32_t strIdx, uint64_t *outVal);
-    int32_t (*opAdd)(ChVmState *vm, uint64_t lhs, uint64_t rhs, uint64_t *outVal);
-    int32_t (*concat3)(ChVmState *vm, uint64_t a, uint64_t b, uint64_t c, uint64_t *outVal);
-    int32_t (*opBinary)(ChVmState *vm, uint32_t op, uint64_t lhs, uint64_t rhs, uint64_t *outVal);
-    int32_t (*opUnaryNum)(ChVmState *vm, uint32_t op, uint64_t val, uint64_t *outVal);
-    int32_t (*opCompare)(ChVmState *vm, uint32_t op, uint64_t lhs, uint64_t rhs, uint64_t *outVal);
-    int32_t (*toBool)(ChVmState *vm, uint64_t val);
-    int32_t (*newObject)(ChVmState *vm, uint32_t inlineCap, uint64_t *outVal);
-    int32_t (*newArray)(ChVmState *vm, uint32_t len, uint32_t elemKind, uint64_t *outVal);
-    int32_t (*newObjBuf)(ChVmState *vm, ChCallFrame *fp, uint32_t tplIdx, uint64_t *outVal);
-    int32_t (*newArrBuf)(ChVmState *vm, ChCallFrame *fp, uint32_t tplIdx, uint64_t *outVal);
-    uint32_t (*switchInt)(uint64_t val, int32_t minVal, uint32_t range);
-    int32_t (*switchStr)(ChVmState *vm, ChCallFrame *fp, uint64_t discVal, const uint32_t *payload, uint32_t log2Sz, uint32_t *outSlot);
-    int32_t (*getProp)(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint32_t atomId, ChPic4 *ic, uint64_t *outVal);
-    int32_t (*setProp)(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint32_t rawAtom, uint64_t val, ChPic4 *ic);
-    int32_t (*getElem)(ChVmState *vm, uint64_t obj, uint64_t key, uint64_t *outVal);
-    int32_t (*setElem)(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint64_t key, uint64_t val);
-    int32_t (*getLength)(ChVmState *vm, uint64_t obj, uint64_t *outVal);
-    int32_t (*arrayPush)(ChVmState *vm, uint64_t arr, uint64_t val);
-    int32_t (*newClosure)(ChVmState *vm, ChCallFrame *fp, uint32_t bx, uint64_t *outVal);
-    int32_t (*setClUpval)(ChVmState *vm, uint64_t clVal, uint32_t idx, uint64_t val);
-    int32_t (*newCell)(ChVmState *vm, uint64_t initVal, uint64_t *outVal);
-    int32_t (*storeCell)(ChVmState *vm, uint64_t cellVal, uint64_t val, uint32_t checkTdz);
-    int32_t (*tdzThrow)(ChVmState *vm);
-    int32_t (*getGlobal)(ChVmState *vm, uint32_t atomId, ChPic4 *ic, uint64_t *outVal);
-    int32_t (*setGlobal)(ChVmState *vm, uint32_t atomId, uint64_t val, ChPic4 *ic);
-    int32_t (*call)(ChVmState *vm, ChCallFrame *fp, uint32_t nregs, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet);
-    int32_t (*callMethod)(ChVmState *vm, ChCallFrame *fp, uint32_t nregs, uint64_t thisVal, uint32_t atomId, ChPic4 *ic, const uint64_t *args, uint32_t argc, uint64_t *outRet);
-    int32_t (*construct)(ChVmState *vm, ChCallFrame *fp, uint32_t nregs, uint64_t ctor, const uint64_t *args, uint32_t argc, uint64_t *outRet);
-    uint64_t (*typeOf)(ChVmState *vm, uint64_t val);
-    int32_t (*loadThisSloppy)(ChVmState *vm, ChCallFrame *fp, uint64_t *outVal);
-    int32_t (*instanceOf)(ChVmState *vm, uint64_t lhs, uint64_t rhs, uint64_t *outVal);
-    int32_t (*setProto)(ChVmState *vm, uint64_t obj, uint64_t proto);
-    int32_t (*superInit)(ChVmState *vm, uint64_t inst, uint64_t targetCtor, uint64_t *outVal);
-    int32_t (*loadArguments)(ChVmState *vm, ChCallFrame *fp, uint32_t restStart, uint64_t *outVal);
-    uint64_t (*unpackSv)(const uint8_t *cage, uint32_t sv);
-    int32_t (*regexpTest)(ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t *outVal);
-    int32_t (*regexpExec)(ChVmState *vm, ChCallFrame *fp, uint64_t thisVal, uint64_t arg0, uint32_t dstIsDead, uint64_t *outVal);
-    int32_t (*strReplace)(ChVmState *vm, ChCallFrame *fp, uint64_t thisVal, uint64_t arg0, uint64_t arg1, uint32_t dstIsDead, uint64_t *outVal);
-    int32_t (*regexpLiteral)(ChVmState *vm, uint64_t patVal, uint64_t flgVal, uint64_t *outVal);
-    uint64_t (*mathPow)(double a, double b);
-    void (*recompileFn)(ChVmState *vm, uint32_t fnId, uint32_t isEpochMiss);
-} ChJitHelpers;
 
 static int32_t jit_h_dispatch_interp(ChVmState *vm, ChCallFrame *fp, uint64_t *outRet) {
     return ch_slow_dispatch_interpreted(vm, fp, outRet);
@@ -632,21 +580,9 @@ static void jit_h_recompile(ChVmState *vm, uint32_t fnId, uint32_t isEpochMiss) 
     }
     uint8_t *newCode = NULL;
     memcpy(&newCode, &cfm->aotFn, sizeof(newCode));
-#if defined(__APPLE__)
     if (oldCode != NULL && newCode != NULL && oldCode != newCode) {
-        intptr_t diff = (intptr_t)newCode - (intptr_t)oldCode;
-        intptr_t disp = diff >> 2;
-        if ((diff & 3) == 0 && disp >= -(1 << 25) && disp < (1 << 25)) {
-            uint32_t bInsn = 0x14000000u | ((uint32_t)disp & 0x03FFFFFFu);
-            pthread_jit_write_protect_np(0);
-            memcpy(oldCode, &bInsn, 4);
-            memcpy(oldCode + CH_JIT_FAST_ENTRY_BYTES, &bInsn, 4);
-            pthread_jit_write_protect_np(1);
-            sys_icache_invalidate(oldCode, 4);
-            sys_icache_invalidate(oldCode + CH_JIT_FAST_ENTRY_BYTES, 4);
-        }
+        ch_jit_patch_entry_jmp(oldCode, newCode);
     }
-#endif
 }
 
 static int32_t jit_h_get_prop(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint32_t atomId, ChPic4 *ic, uint64_t *outVal) {
@@ -1022,7 +958,36 @@ static uint64_t jit_h_math_pow(double a, double b) {
     return ch_f64_to_u64(ch_js_math_pow(a, b));
 }
 
-static const ChJitHelpers g_jit_helpers = {
+// @ref LLP 0002#jit-helper-arguments -- root protoVal across slow allocation
+static int32_t jit_h_new_object_proto(ChVmState *vm, uint32_t inlineCap, uint64_t protoVal, uint64_t *outVal) {
+    ChRootBlock block = { vm->cRootChain, &protoVal, 1u, 0u };
+    vm->cRootChain = &block;
+    int32_t st = CH_DISPATCH_OK;
+    if (!ch_new_object_fast(vm, inlineCap, outVal)) {
+        st = ch_slow_new_object(vm, inlineCap, outVal);
+    }
+    vm->cRootChain = block.prev;
+    if (st != CH_DISPATCH_OK) return st;
+    if (ch_is_object(protoVal)) {
+        uint32_t objOff = ch_as_ptr(*outVal);
+        uint32_t protoOff = ch_as_ptr(protoVal);
+        memcpy(vm->cageBase + objOff + offsetof(ChObjectCell, proto), &protoOff, 4);
+        ch_check_write_barrier(vm, objOff, protoOff);
+    }
+    return CH_DISPATCH_OK;
+}
+
+static int32_t jit_h_box_double(ChVmState *vm, double num, uint32_t *outSv) {
+    uint64_t val = ch_f64_to_u64(num);
+    if (ch_try_pack_sv_fast(vm, val, outSv)) return CH_DISPATCH_OK;
+    return ch_slow_box_double(vm, num, outSv);
+}
+
+static int32_t jit_h_write_barrier(ChVmState *vm, uint32_t objOff, uint32_t sv) {
+    return vm->ops.writeBarrier(vm, objOff, sv);
+}
+
+const ChJitHelpers g_jit_helpers = {
     .unpackLut           = {
         CH_PTAG_OBJECT, CH_PTAG_STRING, 0u, 0u,
         CH_PTAG_CLOSURE, CH_PTAG_CELL, 0u, 0u,
@@ -1072,79 +1037,16 @@ static const ChJitHelpers g_jit_helpers = {
     .regexpLiteral       = jit_h_regexp_literal,
     .mathPow             = jit_h_math_pow,
     .recompileFn         = jit_h_recompile,
+    .t2Promote           = chamois_jit_tier2_promote,
+    .t2Deopt             = chamois_jit_tier2_deopt,
+    .newObjectProto      = jit_h_new_object_proto,
+    .boxDouble           = jit_h_box_double,
+    .writeBarrier        = jit_h_write_barrier,
 };
 
 /* -------------------------------------------------------------------------
- * ARM64 Assembler & Two-Stream Buffer (mainBuf + coldBuf)
+ * Tier-1 Two-Stream Fixup Definitions & Loop Metadata
  * ------------------------------------------------------------------------- */
-
-enum {
-    A64_EQ = 0, A64_NE = 1, A64_HS = 2, A64_LO = 3,
-    A64_MI = 4, A64_PL = 5, A64_VS = 6, A64_VC = 7,
-    A64_HI = 8, A64_LS = 9, A64_GE = 10, A64_LT = 11,
-    A64_GT = 12, A64_LE = 13
-};
-
-/* Pinned registers:
- *   VM-global across ALL JIT functions (never touched by fastEntry!):
- *     x19 = vm, x23 = cage, x26 = CH_FIRST_TAG_BITS, x27 = &g_jit_helpers, x28 = CH_ETAG_UNDEFINED
- *   Per-function in fastEntry:
- *     x20 = fp, x22 = fp->regs, x25 = consts (only saved/loaded if usesConsts)
- *     x21, x24, d8..d15 = loop-promoted regs/arrays (only saved if hasLoopOpt)
- */
-enum {
-    R_VM      = 19,
-    R_FP      = 20,
-    R_ARR1    = 21, /* outRet in public wrapper; hoisted arr1 dataPtr inside promoted loop */
-    R_REGS    = 22,
-    R_CAGE    = 23,
-    R_ARR0    = 24, /* hoisted arr0 dataPtr inside promoted loop */
-    R_CONSTS  = 25,
-    R_TAGBASE = 26,
-    R_HELPERS = 27,
-    R_UNDEF   = 28,
-    R_FP29    = 29,
-    R_LR      = 30,
-    R_SP      = 31,
-    R_ZR      = 31,
-};
-
-typedef struct {
-    uint32_t *words;
-    uint32_t len;
-    uint32_t cap;
-    int oom;
-    uint8_t zeroX21OnHelper; /* when 1, e_call_helper emits `mov x21, xzr` after blr for GC-safe BB obj cache */
-} JitBuf;
-
-static void jb_init(JitBuf *b, uint32_t cap) {
-    b->words = (uint32_t *)malloc((size_t)cap * 4u);
-    b->len = 0;
-    b->cap = b->words ? cap : 0;
-    b->oom = b->words ? 0 : 1;
-    b->zeroX21OnHelper = 0u;
-}
-
-static void jb_free(JitBuf *b) {
-    free(b->words);
-    b->words = NULL;
-    b->len = 0;
-    b->cap = 0;
-}
-
-static inline uint32_t jb_emit(JitBuf *b, uint32_t insn) {
-    if (__builtin_expect(b->oom, 0)) return 0;
-    if (__builtin_expect(b->len >= b->cap, 0)) {
-        uint32_t ncap = b->cap ? b->cap * 2u : 256u;
-        uint32_t *nw = (uint32_t *)realloc(b->words, (size_t)ncap * 4u);
-        if (!nw) { b->oom = 1; return 0; }
-        b->words = nw;
-        b->cap = ncap;
-    }
-    uint32_t idx = b->len++;
-    b->words[idx] = insn;
-    return idx;
-}
 
 enum {
     FIX_B26  = 0,
@@ -1160,6 +1062,7 @@ enum {
     TGT_UNPACK_TAIL = 5, /* shared hot SmallValue unpack tail in mainBuf */
     TGT_RECOMP_STUB = 6, /* shared polymorphism recompile stub in coldBuf */
     TGT_EPOCH_RECOMP = 7, /* shared 1-shot picEpoch refresh stub in coldBuf */
+    TGT_T2_PROMOTE = 8, /* shared Tier-1 -> Tier-2 promotion stub in coldBuf */
 };
 
 typedef struct {
@@ -1269,9 +1172,11 @@ typedef struct {
     uint32_t unpackTailMainIdx;
     uint32_t recompStubColdIdx;
     uint32_t epochRecompStubColdIdx;
+    uint32_t t2PromoteStubColdIdx;
     uint32_t unwindColdIdx;
     int32_t *missQuotaPtr;
     uint32_t *epochRecompFlagPtr;
+    uint32_t *t2PromoCntPtr;
     int usesUnpackTail;
     uint32_t codeLen;
     uint32_t numRegs;
@@ -1462,416 +1367,12 @@ static void jc_add_fixup(JitCtx *c, uint32_t srcStream, uint32_t srcIdx, uint8_t
     c->fixups[c->fixLen++] = (JitFixup){ srcStream, srcIdx, targetKind, targetId, fixKind };
 }
 
-/* --- ARM64 instruction emitters --- */
-
-static inline void e_nop(JitBuf *b) { jb_emit(b, 0xD503201Fu); }
-static inline void e_movz64(JitBuf *b, uint32_t rd, uint16_t imm, uint32_t hw) {
-    jb_emit(b, 0xD2800000u | ((hw & 3u) << 21) | ((uint32_t)imm << 5) | (rd & 31u));
-}
-static inline void e_movk64(JitBuf *b, uint32_t rd, uint16_t imm, uint32_t hw) {
-    jb_emit(b, 0xF2800000u | ((hw & 3u) << 21) | ((uint32_t)imm << 5) | (rd & 31u));
-}
-static inline void e_movz32(JitBuf *b, uint32_t rd, uint16_t imm, uint32_t hw) {
-    jb_emit(b, 0x52800000u | ((hw & 1u) << 21) | ((uint32_t)imm << 5) | (rd & 31u));
-}
-static inline void e_movk32(JitBuf *b, uint32_t rd, uint16_t imm, uint32_t hw) {
-    jb_emit(b, 0x72800000u | ((hw & 1u) << 21) | ((uint32_t)imm << 5) | (rd & 31u));
-}
-static void e_imm64(JitBuf *b, uint32_t rd, uint64_t v) {
-    uint16_t p0 = (uint16_t)(v & 0xFFFFu);
-    uint16_t p1 = (uint16_t)((v >> 16) & 0xFFFFu);
-    uint16_t p2 = (uint16_t)((v >> 32) & 0xFFFFu);
-    uint16_t p3 = (uint16_t)((v >> 48) & 0xFFFFu);
-    int emitted = 0;
-    if (p0) { e_movz64(b, rd, p0, 0); emitted = 1; }
-    if (p1) { if (emitted) e_movk64(b, rd, p1, 1); else { e_movz64(b, rd, p1, 1); emitted = 1; } }
-    if (p2) { if (emitted) e_movk64(b, rd, p2, 2); else { e_movz64(b, rd, p2, 2); emitted = 1; } }
-    if (p3) { if (emitted) e_movk64(b, rd, p3, 3); else { e_movz64(b, rd, p3, 3); emitted = 1; } }
-    if (!emitted) e_movz64(b, rd, 0, 0);
-}
-static void e_imm32(JitBuf *b, uint32_t rd, uint32_t v) {
-    uint16_t lo = (uint16_t)(v & 0xFFFFu);
-    uint16_t hi = (uint16_t)(v >> 16);
-    if (lo || !hi) {
-        e_movz32(b, rd, lo, 0);
-        if (hi) e_movk32(b, rd, hi, 1);
-    } else {
-        e_movz32(b, rd, hi, 1);
-    }
-}
-
-static inline void e_mov64(JitBuf *b, uint32_t rd, uint32_t rm) {
-    jb_emit(b, 0xAA0003E0u | ((rm & 31u) << 16) | (rd & 31u));
-}
 static inline void bb_invalidate_x21(JitCtx *c, JitBuf *b) {
     bb_obj_clear(c);
     if (c->thisOnlyCache) {
         e_mov64(b, 21, R_ZR);
         c->x21KnownZero = 1;
     }
-}
-static inline void e_mov32(JitBuf *b, uint32_t rd, uint32_t rm) {
-    jb_emit(b, 0x2A0003E0u | ((rm & 31u) << 16) | (rd & 31u));
-}
-static inline void e_add64_imm(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t imm12) {
-    jb_emit(b, 0x91000000u | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_sub64_imm(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t imm12) {
-    jb_emit(b, 0xD1000000u | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_add32_imm(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t imm12) {
-    jb_emit(b, 0x11000000u | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_sub32_imm(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t imm12) {
-    jb_emit(b, 0x51000000u | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_add64_reg(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
-    jb_emit(b, 0x8B000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_sub64_reg(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
-    jb_emit(b, 0xCB000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_add64_lsl1(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
-    jb_emit(b, 0x8B000400u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_add64_uxtw(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm, uint32_t sh) {
-    jb_emit(b, 0x8B204000u | ((rm & 31u) << 16) | ((sh & 7u) << 10) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_madd64(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm, uint32_t ra) {
-    jb_emit(b, 0x9B000000u | ((rm & 31u) << 16) | ((ra & 31u) << 10) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_mul32(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
-    jb_emit(b, 0x1B007C00u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_mul64(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
-    jb_emit(b, 0x9B007C00u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_smulh(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
-    jb_emit(b, 0x9B407C00u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_cmp64(JitBuf *b, uint32_t rn, uint32_t rm) {
-    jb_emit(b, 0xEB00001Fu | ((rm & 31u) << 16) | ((rn & 31u) << 5));
-}
-static inline void e_cmp32(JitBuf *b, uint32_t rn, uint32_t rm) {
-    jb_emit(b, 0x6B00001Fu | ((rm & 31u) << 16) | ((rn & 31u) << 5));
-}
-static inline void e_cmp32_imm(JitBuf *b, uint32_t rn, uint32_t imm12) {
-    jb_emit(b, 0x7100001Fu | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5));
-}
-static inline void e_cmp64_imm(JitBuf *b, uint32_t rn, uint32_t imm12) {
-    jb_emit(b, 0xF100001Fu | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5));
-}
-static inline void e_lsr64(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t sh) {
-    jb_emit(b, 0xD340FC00u | ((sh & 63u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_asr64(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t sh) {
-    jb_emit(b, 0x9340FC00u | ((sh & 63u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_lsl64_2(JitBuf *b, uint32_t rd, uint32_t rn) {
-    jb_emit(b, 0xD37EF400u | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_lsl64_3(JitBuf *b, uint32_t rd, uint32_t rn) {
-    jb_emit(b, 0xD37DF000u | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_lsl64_35(JitBuf *b, uint32_t rd, uint32_t rn) {
-    jb_emit(b, 0xD35D7000u | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_sxtw(JitBuf *b, uint32_t rd, uint32_t rn) {
-    jb_emit(b, 0x93407C00u | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_sbfx64_smi(JitBuf *b, uint32_t rd, uint32_t rn) {
-    jb_emit(b, 0x93437C00u | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_and32_mask_bits(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t kBits) {
-    jb_emit(b, 0x12000000u | (((kBits - 1u) & 31u) << 10) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline uint32_t jit_mask_bits(uint32_t m) {
-    if (m == 0u || m > 0x7FFFFFFFu || (m & (m + 1u)) != 0u) return 0u;
-    uint32_t k = 0;
-    while (m != 0u) { k++; m >>= 1; }
-    return k;
-}
-static inline void e_lsr32(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t sh) {
-    jb_emit(b, 0x53007C00u | ((sh & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_asr32(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t sh) {
-    jb_emit(b, 0x13007C00u | ((sh & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_lsl32(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t sh) {
-    jb_emit(b, 0x53000000u | (((32u - sh) & 31u) << 16) | (((31u - sh) & 31u) << 10) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_eor64_asr63(JitBuf *b, uint32_t rd, uint32_t rn) {
-    jb_emit(b, 0xCA80FC00u | ((rn & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_orr64_reg(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
-    jb_emit(b, 0xAA000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_orr64_lsl32(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
-    jb_emit(b, 0xAA008000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_and64_reg(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
-    jb_emit(b, 0x8A000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_tst32_reg(JitBuf *b, uint32_t rn, uint32_t rm) {
-    jb_emit(b, 0x6A00001Fu | ((rm & 31u) << 16) | ((rn & 31u) << 5));
-}
-static inline void e_and32_reg(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
-    jb_emit(b, 0x0A000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_orr32_reg(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
-    jb_emit(b, 0x2A000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_eor32_reg(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
-    jb_emit(b, 0x4A000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_mvn32(JitBuf *b, uint32_t rd, uint32_t rm) {
-    jb_emit(b, 0x2A2003E0u | ((rm & 31u) << 16) | (rd & 31u));
-}
-static inline void e_lslv32(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
-    jb_emit(b, 0x1AC02000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_lsrv32(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
-    jb_emit(b, 0x1AC02400u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_asrv32(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
-    jb_emit(b, 0x1AC02800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_and32_7(JitBuf *b, uint32_t rd, uint32_t rn)    { jb_emit(b, 0x12000800u | ((rn & 31u) << 5) | (rd & 31u)); }
-static inline void e_and32_not7(JitBuf *b, uint32_t rd, uint32_t rn) { jb_emit(b, 0x121D7000u | ((rn & 31u) << 5) | (rd & 31u)); }
-static inline void e_and32_ff(JitBuf *b, uint32_t rd, uint32_t rn)   { jb_emit(b, 0x12001C00u | ((rn & 31u) << 5) | (rd & 31u)); }
-static inline void e_and32_ffff(JitBuf *b, uint32_t rd, uint32_t rn) { jb_emit(b, 0x12003C00u | ((rn & 31u) << 5) | (rd & 31u)); }
-static inline void e_orr32_1(JitBuf *b, uint32_t rd, uint32_t rn)    { jb_emit(b, 0x32000000u | ((rn & 31u) << 5) | (rd & 31u)); }
-static inline void e_orr32_2(JitBuf *b, uint32_t rd, uint32_t rn)    { jb_emit(b, 0x321F0000u | ((rn & 31u) << 5) | (rd & 31u)); }
-static inline void e_orr32_3(JitBuf *b, uint32_t rd, uint32_t rn)    { jb_emit(b, 0x32000400u | ((rn & 31u) << 5) | (rd & 31u)); }
-static inline void e_orr32_4(JitBuf *b, uint32_t rd, uint32_t rn)    { jb_emit(b, 0x321E0000u | ((rn & 31u) << 5) | (rd & 31u)); }
-static inline void e_tst32_0x01(JitBuf *b, uint32_t rn) { jb_emit(b, 0x7200001Fu | ((rn & 31u) << 5)); }
-static inline void e_tst32_0x02(JitBuf *b, uint32_t rn) { jb_emit(b, 0x721F001Fu | ((rn & 31u) << 5)); }
-static inline void e_tst32_0x03(JitBuf *b, uint32_t rn) { jb_emit(b, 0x7200041Fu | ((rn & 31u) << 5)); }
-static inline void e_tst32_0x04(JitBuf *b, uint32_t rn) { jb_emit(b, 0x721E001Fu | ((rn & 31u) << 5)); }
-static inline void e_tst32_0x08(JitBuf *b, uint32_t rn) { jb_emit(b, 0x721D001Fu | ((rn & 31u) << 5)); }
-static inline void e_tst32_0x10(JitBuf *b, uint32_t rn) { jb_emit(b, 0x721C001Fu | ((rn & 31u) << 5)); }
-static inline void e_tst32_0x20(JitBuf *b, uint32_t rn) { jb_emit(b, 0x721B001Fu | ((rn & 31u) << 5)); }
-static inline void e_tst32_0x30(JitBuf *b, uint32_t rn) { jb_emit(b, 0x721C041Fu | ((rn & 31u) << 5)); }
-static inline void e_tst32_0x40(JitBuf *b, uint32_t rn) { jb_emit(b, 0x721A001Fu | ((rn & 31u) << 5)); }
-static inline void e_tst32_0x60(JitBuf *b, uint32_t rn) { jb_emit(b, 0x721B041Fu | ((rn & 31u) << 5)); }
-static inline void e_tst32_0x80(JitBuf *b, uint32_t rn) { jb_emit(b, 0x7219001Fu | ((rn & 31u) << 5)); }
-static inline void e_tst32_0xC0(JitBuf *b, uint32_t rn) { jb_emit(b, 0x721A041Fu | ((rn & 31u) << 5)); }
-static inline void e_csel64(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm, uint32_t cond) {
-    jb_emit(b, 0x9A800000u | ((rm & 31u) << 16) | ((cond & 15u) << 12) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_csel32(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm, uint32_t cond) {
-    jb_emit(b, 0x1A800000u | ((rm & 31u) << 16) | ((cond & 15u) << 12) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_cset32(JitBuf *b, uint32_t rd, uint32_t cond) {
-    jb_emit(b, 0x1A9F07E0u | (((cond ^ 1u) & 15u) << 12) | (rd & 31u));
-}
-
-/* Safe scaled loads/stores */
-static void e_ldr64(JitBuf *b, uint32_t rt, uint32_t rn, uint32_t off) {
-    if ((off & 7u) == 0u && (off >> 3) <= 0xFFFu) {
-        jb_emit(b, 0xF9400000u | (((off >> 3) & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rt & 31u));
-    } else {
-        e_imm32(b, 17, off);
-        e_add64_reg(b, 17, rn, 17);
-        jb_emit(b, 0xF9400000u | (17u << 5) | (rt & 31u));
-    }
-}
-static void e_str64(JitBuf *b, uint32_t rt, uint32_t rn, uint32_t off) {
-    if ((off & 7u) == 0u && (off >> 3) <= 0xFFFu) {
-        jb_emit(b, 0xF9000000u | (((off >> 3) & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rt & 31u));
-    } else {
-        e_imm32(b, 17, off);
-        e_add64_reg(b, 17, rn, 17);
-        jb_emit(b, 0xF9000000u | (17u << 5) | (rt & 31u));
-    }
-}
-static void e_ldr32(JitBuf *b, uint32_t rt, uint32_t rn, uint32_t off) {
-    if ((off & 3u) == 0u && (off >> 2) <= 0xFFFu) {
-        jb_emit(b, 0xB9400000u | (((off >> 2) & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rt & 31u));
-    } else {
-        e_imm32(b, 17, off);
-        e_add64_reg(b, 17, rn, 17);
-        jb_emit(b, 0xB9400000u | (17u << 5) | (rt & 31u));
-    }
-}
-static void e_str32(JitBuf *b, uint32_t rt, uint32_t rn, uint32_t off) {
-    if ((off & 3u) == 0u && (off >> 2) <= 0xFFFu) {
-        jb_emit(b, 0xB9000000u | (((off >> 2) & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rt & 31u));
-    } else {
-        e_imm32(b, 17, off);
-        e_add64_reg(b, 17, rn, 17);
-        jb_emit(b, 0xB9000000u | (17u << 5) | (rt & 31u));
-    }
-}
-static void e_ldr16(JitBuf *b, uint32_t rt, uint32_t rn, uint32_t off) {
-    if ((off & 1u) == 0u && (off >> 1) <= 0xFFFu) {
-        jb_emit(b, 0x79400000u | (((off >> 1) & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rt & 31u));
-    } else {
-        e_imm32(b, 17, off);
-        e_add64_reg(b, 17, rn, 17);
-        jb_emit(b, 0x79400000u | (17u << 5) | (rt & 31u));
-    }
-}
-static void e_str16(JitBuf *b, uint32_t rt, uint32_t rn, uint32_t off) {
-    if ((off & 1u) == 0u && (off >> 1) <= 0xFFFu) {
-        jb_emit(b, 0x79000000u | (((off >> 1) & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rt & 31u));
-    } else {
-        e_imm32(b, 17, off);
-        e_add64_reg(b, 17, rn, 17);
-        jb_emit(b, 0x79000000u | (17u << 5) | (rt & 31u));
-    }
-}
-static void e_ldr8(JitBuf *b, uint32_t rt, uint32_t rn, uint32_t off) {
-    if (off <= 0xFFFu) {
-        jb_emit(b, 0x39400000u | ((off & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rt & 31u));
-    } else {
-        e_imm32(b, 17, off);
-        e_add64_reg(b, 17, rn, 17);
-        jb_emit(b, 0x39400000u | (17u << 5) | (rt & 31u));
-    }
-}
-static void e_str8(JitBuf *b, uint32_t rt, uint32_t rn, uint32_t off) {
-    if (off <= 0xFFFu) {
-        jb_emit(b, 0x39000000u | ((off & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rt & 31u));
-    } else {
-        e_imm32(b, 17, off);
-        e_add64_reg(b, 17, rn, 17);
-        jb_emit(b, 0x39000000u | (17u << 5) | (rt & 31u));
-    }
-}
-static void e_ldrd(JitBuf *b, uint32_t dt, uint32_t rn, uint32_t off) {
-    if ((off & 7u) == 0u && (off >> 3) <= 0xFFFu) {
-        jb_emit(b, 0xFD400000u | (((off >> 3) & 0xFFFu) << 10) | ((rn & 31u) << 5) | (dt & 31u));
-    } else {
-        e_imm32(b, 17, off);
-        e_add64_reg(b, 17, rn, 17);
-        jb_emit(b, 0xFD400000u | (17u << 5) | (dt & 31u));
-    }
-}
-static void e_strd(JitBuf *b, uint32_t dt, uint32_t rn, uint32_t off) {
-    if ((off & 7u) == 0u && (off >> 3) <= 0xFFFu) {
-        jb_emit(b, 0xFD000000u | (((off >> 3) & 0xFFFu) << 10) | ((rn & 31u) << 5) | (dt & 31u));
-    } else {
-        e_imm32(b, 17, off);
-        e_add64_reg(b, 17, rn, 17);
-        jb_emit(b, 0xFD000000u | (17u << 5) | (dt & 31u));
-    }
-}
-static inline void e_ldr64_idx(JitBuf *b, uint32_t rt, uint32_t rn, uint32_t rm) { jb_emit(b, 0xF8607800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rt & 31u)); }
-static inline void e_str64_idx(JitBuf *b, uint32_t rt, uint32_t rn, uint32_t rm) { jb_emit(b, 0xF8207800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rt & 31u)); }
-static inline void e_ldr32_idx(JitBuf *b, uint32_t rt, uint32_t rn, uint32_t rm) { jb_emit(b, 0xB8607800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rt & 31u)); }
-static inline void e_ldrsw_idx(JitBuf *b, uint32_t rt, uint32_t rn, uint32_t rm) { jb_emit(b, 0xB8A07800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rt & 31u)); }
-static inline void e_str32_idx(JitBuf *b, uint32_t rt, uint32_t rn, uint32_t rm) { jb_emit(b, 0xB8207800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rt & 31u)); }
-static inline void e_ldr8_idx(JitBuf *b, uint32_t rt, uint32_t rn, uint32_t rm)  { jb_emit(b, 0x38606800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rt & 31u)); }
-static inline void e_str8_idx(JitBuf *b, uint32_t rt, uint32_t rn, uint32_t rm)  { jb_emit(b, 0x38206800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rt & 31u)); }
-static inline void e_ldrd_idx(JitBuf *b, uint32_t dt, uint32_t rn, uint32_t rm)  { jb_emit(b, 0xFC607800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (dt & 31u)); }
-static inline void e_strd_idx(JitBuf *b, uint32_t dt, uint32_t rn, uint32_t rm)  { jb_emit(b, 0xFC207800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (dt & 31u)); }
-static inline void e_ldrd_reg(JitBuf *b, uint32_t dt, uint32_t rn, uint32_t rm)  { jb_emit(b, 0xFC606800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (dt & 31u)); }
-static inline void e_strd_reg(JitBuf *b, uint32_t dt, uint32_t rn, uint32_t rm)  { jb_emit(b, 0xFC206800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (dt & 31u)); }
-
-static inline void e_stp_pre(JitBuf *b, uint32_t rt1, uint32_t rt2, uint32_t rn, int32_t off) {
-    jb_emit(b, 0xA9800000u | ((((uint32_t)(off >> 3)) & 0x7Fu) << 15) | ((rt2 & 31u) << 10) | ((rn & 31u) << 5) | (rt1 & 31u));
-}
-static inline void e_stp_off(JitBuf *b, uint32_t rt1, uint32_t rt2, uint32_t rn, int32_t off) {
-    jb_emit(b, 0xA9000000u | ((((uint32_t)(off >> 3)) & 0x7Fu) << 15) | ((rt2 & 31u) << 10) | ((rn & 31u) << 5) | (rt1 & 31u));
-}
-static inline void e_ldp_off(JitBuf *b, uint32_t rt1, uint32_t rt2, uint32_t rn, int32_t off) {
-    jb_emit(b, 0xA9400000u | ((((uint32_t)(off >> 3)) & 0x7Fu) << 15) | ((rt2 & 31u) << 10) | ((rn & 31u) << 5) | (rt1 & 31u));
-}
-static inline void e_ldp_post(JitBuf *b, uint32_t rt1, uint32_t rt2, uint32_t rn, int32_t off) {
-    jb_emit(b, 0xA8C00000u | ((((uint32_t)(off >> 3)) & 0x7Fu) << 15) | ((rt2 & 31u) << 10) | ((rn & 31u) << 5) | (rt1 & 31u));
-}
-static inline void e_stpd_off(JitBuf *b, uint32_t dt1, uint32_t dt2, uint32_t rn, int32_t off) {
-    jb_emit(b, 0x6D000000u | ((((uint32_t)(off >> 3)) & 0x7Fu) << 15) | ((dt2 & 31u) << 10) | ((rn & 31u) << 5) | (dt1 & 31u));
-}
-static inline void e_ldpd_off(JitBuf *b, uint32_t dt1, uint32_t dt2, uint32_t rn, int32_t off) {
-    jb_emit(b, 0x6D400000u | ((((uint32_t)(off >> 3)) & 0x7Fu) << 15) | ((dt2 & 31u) << 10) | ((rn & 31u) << 5) | (dt1 & 31u));
-}
-
-/* FP emitters */
-static inline void e_fmov_d_x(JitBuf *b, uint32_t dd, uint32_t rn) { jb_emit(b, 0x9E670000u | ((rn & 31u) << 5) | (dd & 31u)); }
-static inline void e_fmov_x_d(JitBuf *b, uint32_t rd, uint32_t dn) { jb_emit(b, 0x9E660000u | ((dn & 31u) << 5) | (rd & 31u)); }
-static inline void e_fmov_d_d(JitBuf *b, uint32_t dd, uint32_t dn) { jb_emit(b, 0x1E604000u | ((dn & 31u) << 5) | (dd & 31u)); }
-static inline void e_fmov_d_1(JitBuf *b, uint32_t dd)              { jb_emit(b, 0x1E6E1000u | (dd & 31u)); }
-static inline void e_fadd(JitBuf *b, uint32_t dd, uint32_t dn, uint32_t dm) { jb_emit(b, 0x1E602800u | ((dm & 31u) << 16) | ((dn & 31u) << 5) | (dd & 31u)); }
-static inline void e_fsub(JitBuf *b, uint32_t dd, uint32_t dn, uint32_t dm) { jb_emit(b, 0x1E603800u | ((dm & 31u) << 16) | ((dn & 31u) << 5) | (dd & 31u)); }
-static inline void e_fmul(JitBuf *b, uint32_t dd, uint32_t dn, uint32_t dm) { jb_emit(b, 0x1E600800u | ((dm & 31u) << 16) | ((dn & 31u) << 5) | (dd & 31u)); }
-static inline void e_fdiv(JitBuf *b, uint32_t dd, uint32_t dn, uint32_t dm) { jb_emit(b, 0x1E601800u | ((dm & 31u) << 16) | ((dn & 31u) << 5) | (dd & 31u)); }
-static inline void e_fmax(JitBuf *b, uint32_t dd, uint32_t dn, uint32_t dm) { jb_emit(b, 0x1E604800u | ((dm & 31u) << 16) | ((dn & 31u) << 5) | (dd & 31u)); }
-static inline void e_fmin(JitBuf *b, uint32_t dd, uint32_t dn, uint32_t dm) { jb_emit(b, 0x1E605800u | ((dm & 31u) << 16) | ((dn & 31u) << 5) | (dd & 31u)); }
-static inline void e_fneg(JitBuf *b, uint32_t dd, uint32_t dn)              { jb_emit(b, 0x1E614000u | ((dn & 31u) << 5) | (dd & 31u)); }
-static inline void e_fsqrt(JitBuf *b, uint32_t dd, uint32_t dn)             { jb_emit(b, 0x1E61C000u | ((dn & 31u) << 5) | (dd & 31u)); }
-static inline void e_fabs(JitBuf *b, uint32_t dd, uint32_t dn)              { jb_emit(b, 0x1E60C000u | ((dn & 31u) << 5) | (dd & 31u)); }
-static inline void e_frintm(JitBuf *b, uint32_t dd, uint32_t dn)            { jb_emit(b, 0x1E654000u | ((dn & 31u) << 5) | (dd & 31u)); }
-static inline void e_frintp(JitBuf *b, uint32_t dd, uint32_t dn)            { jb_emit(b, 0x1E64C000u | ((dn & 31u) << 5) | (dd & 31u)); }
-static inline void e_frintz(JitBuf *b, uint32_t dd, uint32_t dn)            { jb_emit(b, 0x1E65C000u | ((dn & 31u) << 5) | (dd & 31u)); }
-static inline void e_fcmp(JitBuf *b, uint32_t dn, uint32_t dm)              { jb_emit(b, 0x1E602000u | ((dm & 31u) << 16) | ((dn & 31u) << 5)); }
-static inline void e_fcmp0(JitBuf *b, uint32_t dn)                          { jb_emit(b, 0x1E602008u | ((dn & 31u) << 5)); }
-static inline void e_scvtf_d_w(JitBuf *b, uint32_t dd, uint32_t rn)         { jb_emit(b, 0x1E620000u | ((rn & 31u) << 5) | (dd & 31u)); }
-static inline void e_scvtf_d_x(JitBuf *b, uint32_t dd, uint32_t rn)         { jb_emit(b, 0x9E620000u | ((rn & 31u) << 5) | (dd & 31u)); }
-static inline void e_ucvtf_d_w(JitBuf *b, uint32_t dd, uint32_t rn)         { jb_emit(b, 0x1E630000u | ((rn & 31u) << 5) | (dd & 31u)); }
-static inline void e_ucvtf_d_x(JitBuf *b, uint32_t dd, uint32_t rn)         { jb_emit(b, 0x9E630000u | ((rn & 31u) << 5) | (dd & 31u)); }
-static inline void e_fcvtzs_w_d(JitBuf *b, uint32_t rd, uint32_t dn)        { jb_emit(b, 0x1E780000u | ((dn & 31u) << 5) | (rd & 31u)); }
-static inline void e_fcvtzs_x_d(JitBuf *b, uint32_t rd, uint32_t dn)        { jb_emit(b, 0x9E780000u | ((dn & 31u) << 5) | (rd & 31u)); }
-static inline void e_fcvtzu_x_d(JitBuf *b, uint32_t rd, uint32_t dn)        { jb_emit(b, 0x9E790000u | ((dn & 31u) << 5) | (rd & 31u)); }
-static inline void e_fjcvtzs(JitBuf *b, uint32_t rd, uint32_t dn)           { jb_emit(b, 0x1E7E0000u | ((dn & 31u) << 5) | (rd & 31u)); }
-
-/* Branch & call emitters */
-static inline void e_adr(JitBuf *b, uint32_t rd, int32_t byteOff) {
-    uint32_t immlo = (uint32_t)byteOff & 3u;
-    uint32_t immhi = ((uint32_t)byteOff >> 2) & 0x7FFFFu;
-    jb_emit(b, 0x10000000u | (immlo << 29) | (immhi << 5) | (rd & 31u));
-}
-static inline void e_add64_lsl2(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
-    jb_emit(b, 0x8B000800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
-}
-static inline void e_blr(JitBuf *b, uint32_t rn) { jb_emit(b, 0xD63F0000u | ((rn & 31u) << 5)); }
-static inline void e_br(JitBuf *b, uint32_t rn)  { jb_emit(b, 0xD61F0000u | ((rn & 31u) << 5)); }
-static inline void e_ret(JitBuf *b)              { jb_emit(b, 0xD65F03C0u); }
-
-static inline uint32_t e_bl_raw(JitBuf *b, int32_t disp) {
-    return jb_emit(b, 0x94000000u | ((uint32_t)disp & 0x03FFFFFFu));
-}
-static inline uint32_t e_b_raw(JitBuf *b, int32_t disp) {
-    return jb_emit(b, 0x14000000u | ((uint32_t)disp & 0x03FFFFFFu));
-}
-static inline uint32_t e_bcond_raw(JitBuf *b, uint32_t cond, int32_t disp) {
-    return jb_emit(b, 0x54000000u | (((uint32_t)disp & 0x7FFFFu) << 5) | (cond & 15u));
-}
-static inline uint32_t e_cbz64_raw(JitBuf *b, uint32_t rt, int32_t disp) {
-    return jb_emit(b, 0xB4000000u | (((uint32_t)disp & 0x7FFFFu) << 5) | (rt & 31u));
-}
-static inline uint32_t e_cbnz64_raw(JitBuf *b, uint32_t rt, int32_t disp) {
-    return jb_emit(b, 0xB5000000u | (((uint32_t)disp & 0x7FFFFu) << 5) | (rt & 31u));
-}
-static inline uint32_t e_cbz32_raw(JitBuf *b, uint32_t rt, int32_t disp) {
-    return jb_emit(b, 0x34000000u | (((uint32_t)disp & 0x7FFFFu) << 5) | (rt & 31u));
-}
-static inline uint32_t e_cbnz32_raw(JitBuf *b, uint32_t rt, int32_t disp) {
-    return jb_emit(b, 0x35000000u | (((uint32_t)disp & 0x7FFFFu) << 5) | (rt & 31u));
-}
-
-static inline void patch_b19_local(JitBuf *b, uint32_t srcIdx, uint32_t dstIdx) {
-    if (b->oom) return;
-    int32_t disp = (int32_t)dstIdx - (int32_t)srcIdx;
-    b->words[srcIdx] = (b->words[srcIdx] & ~((uint32_t)0x7FFFFu << 5)) | (((uint32_t)disp & 0x7FFFFu) << 5);
-}
-static inline void patch_b26_local(JitBuf *b, uint32_t srcIdx, uint32_t dstIdx) {
-    if (b->oom) return;
-    int32_t disp = (int32_t)dstIdx - (int32_t)srcIdx;
-    b->words[srcIdx] = (b->words[srcIdx] & ~0x03FFFFFFu) | ((uint32_t)disp & 0x03FFFFFFu);
-}
-
-static void e_call_helper(JitBuf *b, uint32_t helperOff) {
-    e_ldr64(b, 16, R_HELPERS, helperOff);
-    e_blr(b, 16);
-    if (b->zeroX21OnHelper) e_mov64(b, 21, R_ZR);
-}
-static inline void e_load_reg(JitBuf *b, uint32_t rt, uint32_t regIdx)  { e_ldr64(b, rt, R_REGS, regIdx * 8u); }
-static inline void e_store_reg(JitBuf *b, uint32_t rt, uint32_t regIdx) { e_str64(b, rt, R_REGS, regIdx * 8u); }
-static inline void e_cmp32_val(JitBuf *b, uint32_t rn, uint32_t imm, uint32_t tmp) {
-    if (imm <= 0xFFFu) { e_cmp32_imm(b, rn, imm); }
-    else { e_imm32(b, tmp, imm); e_cmp32(b, rn, tmp); }
 }
 
 /* Inline SmallValue unpack: input w0 (sv), output x0 (JSValue). Clobbers x9, x16, d0.
@@ -3691,6 +3192,16 @@ static uint32_t jit_find_promo_loops(
 }
 
 static void jit_emit_backedge_fuel(JitCtx *jc, JitBuf *b) {
+    if (jc->t2PromoCntPtr != NULL) {
+        e_imm64(b, 9, (uint64_t)(uintptr_t)jc->t2PromoCntPtr);
+        e_ldr32(b, 10, 9, 0);
+        jb_emit(b, 0x7100054Au); /* subs w10, w10, #1 */
+        e_str32(b, 10, 9, 0);
+        uint32_t brSkipT2 = e_bcond_raw(b, A64_GT, 0);
+        uint32_t blT2 = e_bl_raw(b, 0);
+        jc_add_fixup(jc, 0, blT2, FIX_B26, TGT_T2_PROMOTE, 0);
+        patch_b19_local(b, brSkipT2, b->len);
+    }
     e_ldr32(b, 9, R_VM, (uint32_t)offsetof(ChVmState, hasFuelLimit));
     uint32_t coldIdx = jc->coldB.len;
     uint32_t brFuel = e_cbnz32_raw(b, 9, 0);
@@ -11518,8 +11029,18 @@ static inline void inl_store_off(JitBuf *b, uint32_t rt, uint32_t baseOff, uint3
 static int jit_peek_global_sv(const ChVmState *vm, const ChPic4 *ic, uint32_t *outSv) {
     if (!vm || !vm->cageBase || !ic) return 0;
     const ChPicEntry e = ic->entries[0];
-    if (e.shapeId == 0u || (e.kindEpoch >> 8) != vm->picEpoch) return 0;
+    if (e.shapeId == 0u) return 0;
     uint32_t ek = e.kindEpoch & 0xFFu;
+    if ((e.kindEpoch >> 8) != vm->picEpoch) {
+        /* After major GC compaction, globalObj shapeId + slot stay valid when no global lex binding exists. */
+        if (ek != CH_PIC_OWN_INLINE && ek != CH_PIC_OWN_OVERFLOW) return 0;
+        if (vm->globalLexEnv != 0u) {
+            if ((vm->globalLexEnv & 7u) != 0u) return 0;
+            ChCellHeader lh;
+            memcpy(&lh, vm->cageBase + vm->globalLexEnv, sizeof(lh));
+            if (lh.extra != 0u) return 0;
+        }
+    }
     uint32_t objOff = 0u;
     int isOvf = 0, checkTdz = 0;
     if (ek == CH_PIC_OWN_OVERFLOW)             { objOff = vm->globalObj; isOvf = 1; }
@@ -11673,6 +11194,14 @@ static int jit_peek_prop_sv(const ChVmState *vm, uint32_t objSv, const ChPic4 *p
         }
     }
     return 0;
+}
+
+/* Exported wrappers for Tier-2 compile-time PIC inspection */
+int ch_jit_peek_global_sv(const ChVmState *vm, const ChPic4 *ic, uint32_t *outSv) {
+    return jit_peek_global_sv(vm, ic, outSv);
+}
+int ch_jit_peek_prop_sv(const ChVmState *vm, uint32_t objSv, const ChPic4 *pic, uint32_t *outSv) {
+    return jit_peek_prop_sv(vm, objSv, pic, outSv);
 }
 
 typedef struct {
@@ -12134,9 +11663,9 @@ static int jit_can_inline_leaf(
 
 /* Detect forwarding constructor wrappers of the form `function() { [return] this.<init>.apply(this, arguments); }`
  * (e.g. Prototype.js `Class.create()`). Zero hardcoded names; checks exact bytecode + Function.prototype.apply PIC! */
-static int jit_detect_apply_init_wrapper(
+int ch_jit_detect_apply_init_wrapper(
     const ChVmState *vm, const ChFuncMeta *wfm,
-    uint32_t *outInitIc, uint8_t *outReturnsInit,
+    uint32_t *outInitIc, uint32_t *outApplyIc, uint8_t *outReturnsInit,
     uint32_t *outFnProtoShape, uint16_t *outApplySlot
 ) {
     if (!vm || !vm->cageBase || !wfm || !wfm->code || !wfm->ics) return 0;
@@ -12191,6 +11720,7 @@ static int jit_detect_apply_init_wrapper(
             memcpy(&nh, cage + apSv, sizeof(nh));
             if (nh.kind != CH_CELL_NATIVE_FN || (nh.flags & CH_FLAG_JSI_HOST_FN) != 0u || nh.aux != CH_NATIVE_FAST_FN_APPLY) return 0;
             *outInitIc = initIc;
+            if (outApplyIc) *outApplyIc = applyIc;
             *outReturnsInit = returnsInit;
             *outFnProtoShape = ae.shapeId;
             *outApplySlot = (uint16_t)ae.slot;
@@ -12243,7 +11773,7 @@ static int jit_resolve_ctor_cand(
     uint32_t initIc = 0, fnProtoShape = 0;
     uint8_t returnsInit = 0;
     uint16_t applySlot = 0;
-    if (jit_detect_apply_init_wrapper(vm, wfm, &initIc, &returnsInit, &fnProtoShape, &applySlot)) {
+    if (ch_jit_detect_apply_init_wrapper(vm, wfm, &initIc, NULL, &returnsInit, &fnProtoShape, &applySlot)) {
         ChObjectCell protoObj;
         memcpy(&protoObj, cage + cl.env, sizeof(protoObj));
         /* The JIT code keeps this shape id, so it must not be a dictionary shape (see CH_SHAPE_IS_DICT). */
@@ -16878,6 +16408,65 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 e_ret(rcb);
             }
         }
+        /* Tier-1 -> Tier-2 promotion counter & stub for Tier-2-eligible functions.
+         * Keep Tier-1's specialized 2D grid stencils, int64 loops, double loops, and pointer loops
+         * unless Tier-2 explicitly replaces them, while promoting OOP, call-heavy, recursive,
+         * and general functions once PICs are warmed. */
+        if (jc.hasGridStencil || jc.hasIntLoop || jc.hasDoubleLoop) {
+            jst->t2State[fnId] = CH_T2_STATE_DECLINED;
+        }
+        if (!hasTry && !fnUsesArgs && !jc.hasGridStencil && !jc.hasIntLoop && !jc.hasDoubleLoop &&
+            codeLen <= 600u && fm->numRegs <= 64u &&
+            jst->t2State[fnId] == CH_T2_STATE_NONE) {
+            /* Keep functions with Tier-1's specialized RegExp / String.replace fast paths on Tier-1 */
+            int hasRegExpSite = 0;
+            if (fm->ics != NULL) {
+                for (uint32_t ii = 0; ii < fm->numIcs && !hasRegExpSite; ii++) {
+                    ChPicEntry e0 = fm->ics[ii].entries[0];
+                    uint32_t ek = e0.kindEpoch & 0xFFu;
+                    if (ek == CH_PIC_STRING_PROTO_INLINE) {
+                        hasRegExpSite = 1;
+                    } else if (ek == CH_PIC_PROTO_INLINE && e0.aux != 0u && e0.aux >= vm->nurseryEnd &&
+                               (e0.kindEpoch >> 8) == vm->picEpoch) {
+                        ChObjectCell ho;
+                        memcpy(&ho, vm->cageBase + e0.aux, sizeof(ho));
+                        if (ho.header.kind == CH_CELL_OBJECT && e0.slot < ho.header.aux) {
+                            uint32_t sv = 0;
+                            memcpy(&sv, vm->cageBase + e0.aux + sizeof(ChObjectCell) + (size_t)e0.slot * 4u, 4);
+                            if ((sv & CH_STAG_MASK) == CH_STAG_OBJECT && sv != 0u) {
+                                ChCellHeader nh;
+                                memcpy(&nh, vm->cageBase + sv, sizeof(nh));
+                                if (nh.kind == CH_CELL_NATIVE_FN && (nh.flags & CH_FLAG_JSI_HOST_FN) == 0u &&
+                                    (nh.aux == CH_NATIVE_FAST_REGEXP_EXEC || nh.aux == CH_NATIVE_FAST_REGEXP_TEST ||
+                                     nh.aux == CH_NATIVE_FAST_STR_REPLACE)) {
+                                    hasRegExpSite = 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!hasRegExpSite) {
+                jc.t2PromoCntPtr = (uint32_t *)ch_jit_alloc_data(jst, sizeof(uint32_t));
+            }
+            if (jc.t2PromoCntPtr != NULL) {
+                *jc.t2PromoCntPtr = 2048u;
+                jc.t2PromoteStubColdIdx = jc.coldB.len;
+                JitBuf *tcb = &jc.coldB;
+                e_imm32(tcb, 10, 0x7FFFFFFFu);
+                e_str32(tcb, 10, 9, 0);
+                e_stp_pre(tcb, 29, 30, R_SP, -32);
+                e_stp_off(tcb, 0, 1, R_SP, 16);
+                e_mov64(tcb, 0, R_VM);
+                e_imm32(tcb, 1, fnId);
+                e_ldr64(tcb, 16, R_HELPERS, (uint32_t)offsetof(ChJitHelpers, t2Promote));
+                e_blr(tcb, 16);
+                if (jc.hasBbObjCache) e_mov64(tcb, 21, R_ZR);
+                e_ldp_off(tcb, 0, 1, R_SP, 16);
+                e_ldp_post(tcb, 29, 30, R_SP, 32);
+                e_ret(tcb);
+            }
+        }
     }
 
     /* Unwind stub for try/catch */
@@ -17012,6 +16601,18 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
         patch_b19_local(dcb, brNoFuel, dcb->len);
         patch_b19_local(dcb, brFuelOk, dcb->len);
         jc_add_fixup(&jc, 1, e_b_raw(dcb, 0), FIX_B26, TGT_MAIN, b->len);
+    }
+
+    /* Tier-2 promotion countdown on function entry (step 4: promotes after 512 calls or 2048 backedges) */
+    if (jc.t2PromoCntPtr != NULL) {
+        e_imm64(b, 9, (uint64_t)(uintptr_t)jc.t2PromoCntPtr);
+        e_ldr32(b, 10, 9, 0);
+        jb_emit(b, 0x7100114Au); /* subs w10, w10, #4 */
+        e_str32(b, 10, 9, 0);
+        uint32_t brSkipT2 = e_bcond_raw(b, A64_GT, 0);
+        uint32_t blT2 = e_bl_raw(b, 0);
+        jc_add_fixup(&jc, 0, blT2, FIX_B26, TGT_T2_PROMOTE, 0);
+        patch_b19_local(b, brSkipT2, b->len);
     }
 
     /* Track cold->generic bailout fixups from promoted loops */
@@ -20906,6 +20507,8 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                             dstWord = coldBaseWord + (int32_t)jc.recompStubColdIdx;
                         } else if (fx.targetKind == TGT_EPOCH_RECOMP) {
                             dstWord = coldBaseWord + (int32_t)jc.epochRecompStubColdIdx;
+                        } else if (fx.targetKind == TGT_T2_PROMOTE) {
+                            dstWord = coldBaseWord + (int32_t)jc.t2PromoteStubColdIdx;
                         } else {
                             patchOk = 0; break;
                         }
@@ -20968,6 +20571,9 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                         if (ch_jit_ensure_meta(jst, fnId)) {
                             jst->compiledEpoch[fnId] = vm->picEpoch;
                             jst->noArgs[fnId] = fnUsesArgs ? 0u : 1u;
+                            jst->t1CodePtr[fnId] = mainDst;
+                            jst->t1OrigWord0[fnId] = mBuf[0];
+                            jst->t1OrigWord32[fnId] = mBuf[CH_JIT_FAST_ENTRY_WORDS];
                         }
                         jst->compiledCount++;
                         compiledOk = 1;
@@ -21008,6 +20614,8 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                     dstWord = mainLen + jc.recompStubColdIdx;
                 } else if (fx.targetKind == TGT_EPOCH_RECOMP) {
                     dstWord = mainLen + jc.epochRecompStubColdIdx;
+                } else if (fx.targetKind == TGT_T2_PROMOTE) {
+                    dstWord = mainLen + jc.t2PromoteStubColdIdx;
                 } else {
                     patchOk = 0; break;
                 }
@@ -21060,6 +20668,9 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                     if (ch_jit_ensure_meta(jst, fnId)) {
                         jst->compiledEpoch[fnId] = vm->picEpoch;
                         jst->noArgs[fnId] = fnUsesArgs ? 0u : 1u;
+                        jst->t1CodePtr[fnId] = codePtr;
+                        jst->t1OrigWord0[fnId] = finalWords[0];
+                        jst->t1OrigWord32[fnId] = finalWords[CH_JIT_FAST_ENTRY_WORDS];
                     }
                     jst->compiledCount++;
                     compiledOk = 1;
@@ -21102,6 +20713,12 @@ void chamois_jit_destroy(ChVmState *vm) {
     free(st->recompiled);
     free(st->missCount);
     free(st->noArgs);
+    free(st->t2State);
+    free(st->t2DeoptCount);
+    free(st->t2RecompCount);
+    free(st->t1CodePtr);
+    free(st->t1OrigWord0);
+    free(st->t1OrigWord32);
     free(st);
     vm->jitState = NULL;
 }
@@ -21134,7 +20751,26 @@ void chamois_jit_reset(ChVmState *vm) {
         if (st->noArgs != NULL) {
             memset(st->noArgs, 0, (size_t)st->hotnessCap * sizeof(uint8_t));
         }
+        if (st->t2State != NULL) {
+            memset(st->t2State, 0, (size_t)st->hotnessCap * sizeof(uint8_t));
+        }
+        if (st->t2DeoptCount != NULL) {
+            memset(st->t2DeoptCount, 0, (size_t)st->hotnessCap * sizeof(uint16_t));
+        }
+        if (st->t2RecompCount != NULL) {
+            memset(st->t2RecompCount, 0, (size_t)st->hotnessCap * sizeof(uint8_t));
+        }
+        if (st->t1CodePtr != NULL) {
+            memset(st->t1CodePtr, 0, (size_t)st->hotnessCap * sizeof(uint8_t *));
+        }
+        if (st->t1OrigWord0 != NULL) {
+            memset(st->t1OrigWord0, 0, (size_t)st->hotnessCap * sizeof(uint32_t));
+        }
+        if (st->t1OrigWord32 != NULL) {
+            memset(st->t1OrigWord32, 0, (size_t)st->hotnessCap * sizeof(uint32_t));
+        }
         st->compiledCount = 0;
+        st->t2CompiledCount = 0;
     }
 }
 

@@ -7586,6 +7586,30 @@ static CH_NOINLINE int32_t chamois_dispatch_run_tail(ChVmState *vm, ChCallFrame 
     return st;
 }
 
+int32_t chamois_dispatch_resume(
+    ChVmState *vm, ChCallFrame *stopFp, ChCallFrame *startFp,
+    const uint32_t *startIp, uint64_t *outRet
+) {
+    ChCallFrame *prevEntry = vm->entryFp;
+    uint64_t *prevOutRet = vm->dispatchOutRet;
+    vm->entryFp = stopFp;
+    vm->dispatchOutRet = outRet;
+    vm->fp = startFp;
+
+    ChFuncMeta *fm = &vm->funcs[startFp->fnId];
+    const uint32_t *ip = startIp;
+    uint32_t w = *ip++;
+    int32_t st = ch_tc_dispatch[OP_OF(w)](
+        vm, startFp, fm, ip, startFp->regs, fm->ics, vm->cageBase,
+        (const void *)ch_tc_dispatch, w
+    );
+
+    vm->fp = stopFp;
+    vm->entryFp = prevEntry;
+    vm->dispatchOutRet = prevOutRet;
+    return st;
+}
+
 /* Zero-frame leaf fast path for trivial 1-to-2 instruction JSI/host callbacks (`() => {}`,
  * `(x) => x`, `(a, b) => a + b`, `(x) => x * 2`) so they avoid saving/restoring all
  * callee-saved registers across the preserve_none entry boundary. */

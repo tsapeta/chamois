@@ -12218,14 +12218,18 @@ static CH_NOINLINE CH_COLD const ChCtorPlanEntry *ch_interp_build_ctor_plan(
 #if CH_HAVE_TAIL_DISPATCH
 #include "DispatchTail.h"
 #else
-int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet) {
+static int32_t chamois_dispatch_run_impl(
+    ChVmState *vm, ChCallFrame *entryFp, ChCallFrame *startFp,
+    const uint32_t *startIp, uint64_t *outRet
+) {
     CH_MARK_DIRECT_UNSTAMPED(vm);
     ChCallFrame *prevEntry = vm->entryFp;
     vm->entryFp = entryFp;
 
-    ChCallFrame *fp = entryFp;
+    ChCallFrame *fp = startFp;
+    vm->fp = fp;
     ChFuncMeta *fm = &vm->funcs[fp->fnId];
-    const uint32_t *ip = fm->code;
+    const uint32_t *ip = startIp;
     uint64_t *regs = fp->regs;
     ChPic4 *ics = fm->ics;
     uint8_t *cage = vm->cageBase;
@@ -15981,6 +15985,20 @@ L_x_call_apply_lazy_args: {
 
 #undef DISPATCH
 #undef HANDLE_STATUS
+}
+
+int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet) {
+    const uint32_t *startIp = vm->funcs[entryFp->fnId].code;
+    return chamois_dispatch_run_impl(vm, entryFp, entryFp, startIp, outRet);
+}
+
+int32_t chamois_dispatch_resume(
+    ChVmState *vm, ChCallFrame *stopFp, ChCallFrame *startFp,
+    const uint32_t *startIp, uint64_t *outRet
+) {
+    int32_t st = chamois_dispatch_run_impl(vm, stopFp, startFp, startIp, outRet);
+    vm->fp = stopFp;
+    return st;
 }
 #endif /* CH_HAVE_TAIL_DISPATCH */
 
