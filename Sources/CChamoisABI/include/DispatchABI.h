@@ -3030,13 +3030,7 @@ static inline double ch_js_math_imul(double a, double b) {
 static inline double ch_js_math_clz32(double x) {
     uint32_t u = ch_f64_to_u32(x);
     if (u == 0u) return 32.0;
-#if defined(_MSC_VER)
-    unsigned long idx;
-    _BitScanReverse(&idx, u);
-    return (double)(31u - (uint32_t)idx);
-#else
     return (double)__builtin_clz(u);
-#endif
 }
 
 /* Fast inline SmallValue -> double helper (29-bit SMI in 2 cycles, boxed double fallback). */
