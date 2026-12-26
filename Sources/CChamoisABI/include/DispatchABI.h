@@ -7372,9 +7372,11 @@ CH_AOT_INLINE int ch_aot_get_prop_known_obj(
     if (__builtin_expect(off == 0u, 0)) {
         goto cold_pk;
     }
-    uint32_t ownKE = (epoch << 8) | CH_PIC_OWN_INLINE;
-    const ChPicEntry *e = &ic->entries[0];
-    uint32_t slotIdx;
+    /* C++ (ChamoisJSI) includes this header: a `goto` must not skip an initializer. */
+    uint32_t ownKE, slotIdx;
+    const ChPicEntry *e;
+    ownKE = (epoch << 8) | CH_PIC_OWN_INLINE;
+    e = &ic->entries[0];
     if (__builtin_expect(e->shapeId != sh, 0)) {
         if (e->shapeId == CH_PIC_MEGA_SENTINEL && (e->kindEpoch >> 8) == epoch) {
             ChCellHeader hdr;
@@ -7694,8 +7696,10 @@ CH_AOT_INLINE int ch_aot_get_prop_mega_known_obj(
         goto cold_k;
     }
 found_k:;
-    uint32_t ke = e->kindEpoch;
-    uint32_t slot = e->slot;
+    /* C++ (ChamoisJSI) includes this header: a `goto` must not skip an initializer. */
+    uint32_t ke, slot;
+    ke = e->kindEpoch;
+    slot = e->slot;
     if (__builtin_expect(ke == ownKE, 1)) {
         memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
     unpack_k:;
@@ -7851,9 +7855,12 @@ CH_AOT_INLINE int ch_aot_set_prop(
     uint32_t *outAccFnId
 ) {
     if (__builtin_expect(ch_is_object(objVal), 1)) {
-        uint32_t off = ch_as_ptr(objVal);
+        /* C++ (ChamoisJSI) includes this header: a `goto` must not skip an initializer. */
+        uint32_t off;
+        off = ch_as_ptr(objVal);
         if (__builtin_expect(off != 0, 1)) {
-            uint8_t *cage = vm->cageBase;
+            uint8_t *cage;
+            cage = vm->cageBase;
             ChCellHeader hdr;
             memcpy(&hdr, cage + off, sizeof(hdr));
             if (__builtin_expect(hdr.kind == CH_CELL_OBJECT && !(hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_PROTO_HOLDER)), 1)) {
@@ -7954,9 +7961,12 @@ CH_AOT_INLINE int ch_aot_set_prop_prim(
     uint32_t *outAccFnId
 ) {
     if (__builtin_expect(ch_is_object(objVal), 1)) {
-        uint32_t off = ch_as_ptr(objVal);
+        /* C++ (ChamoisJSI) includes this header: a `goto` must not skip an initializer. */
+        uint32_t off;
+        off = ch_as_ptr(objVal);
         if (__builtin_expect(off != 0u, 1)) {
-            uint8_t *cage = vm->cageBase;
+            uint8_t *cage;
+            cage = vm->cageBase;
             ChCellHeader hdr;
             memcpy(&hdr, cage + off, sizeof(hdr));
             if (__builtin_expect(hdr.kind == CH_CELL_OBJECT && !(hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_PROTO_HOLDER)), 1)) {
