@@ -189,10 +189,9 @@ static inline void mask_add_space(uint64_t m[2]) {
 }
 
 static inline void mask_add_dot(uint64_t m[2], int dotall) {
-    mask_set_all(m);
-    if (!dotall) {
-        m[0] &= ~(((uint64_t)1u << '\n') | ((uint64_t)1u << '\r'));
-    }
+    /* Keep a line terminator that is already in the mask: /\s|.+?/ can start at one. */
+    m[0] |= dotall ? UINT64_MAX : ~(((uint64_t)1u << '\n') | ((uint64_t)1u << '\r'));
+    m[1] = UINT64_MAX;
 }
 
 static inline int mask_is_all(const uint64_t m[2]) {
@@ -1639,9 +1638,10 @@ static DfaSet dfa_eps_closure(const DfaBuilder *b, DfaSet set, int at_eof) {
 
 static ChRegexDfa *dfa_build(const ReParser *p, int32_t root) {
     /* Cannot build DFA if root has ^ on only one branch of an alternation */
-    DfaBuilder b;
-    memset(&b, 0, sizeof(b));
+    DfaBuilder b; /* dfa_add_node initializes each node */
+    b.count = 0;
     b.ok = 1;
+    b.has_alt = b.has_bol = b.has_eol = 0;
     int32_t match_node = dfa_add_node(&b, NFA_MATCH, -1, -1);
     int32_t start_node = dfa_lower(&b, p, root, match_node, 1);
     if (!b.ok || start_node < 0) return NULL;
@@ -1656,6 +1656,8 @@ static ChRegexDfa *dfa_build(const ReParser *p, int32_t root) {
     DfaSet start_set = dfa_eps_closure(&b, dfa_set_bit(start_node), 0);
     states[0] = start_set;
     uint32_t num_states = 1;
+    uint64_t first_mask[2] = {0, 0};
+    int prefix_free = 1;
 
     for (uint32_t s = 0; s < num_states; s++) {
         DfaSet cur = states[s];
@@ -1663,30 +1665,36 @@ static ChRegexDfa *dfa_build(const ReParser *p, int32_t root) {
         DfaSet eof_cl = dfa_eps_closure(&b, cur, 1);
         if (dfa_set_has(eof_cl, match_node)) dfa_bit_set(accept_eof, (uint8_t)s);
 
-        for (uint8_t ch = 0; ch < 128; ch++) {
+        const NfaNode *mask_nodes[CH_RE_DFA_MAX_NFA];
+        int mask_node_count = 0;
+        for (DfaSet t = cur; t.lo | t.hi;) {
+            int bit;
+            if (t.lo) { bit = __builtin_ctzll(t.lo); t.lo &= t.lo - 1u; }
+            else { bit = 64 + __builtin_ctzll(t.hi); t.hi &= t.hi - 1u; }
+            if (b.nodes[bit].kind == NFA_MASK) mask_nodes[mask_node_count++] = &b.nodes[bit];
+        }
+
+        /* Characters that are in the same masks have the same next state. So each step takes the
+         * lowest character that is left, and all characters of its class. States get their numbers in
+         * the order of the lowest character that leads to them. */
+        memset(trans_buf[s], CH_RE_DFA_DEAD, 128u);
+        uint64_t left[2] = {UINT64_MAX, UINT64_MAX};
+        while (left[0] | left[1]) {
+            uint32_t ch = left[0] ? (uint32_t)__builtin_ctzll(left[0]) : 64u + (uint32_t)__builtin_ctzll(left[1]);
+            uint64_t cls[2] = {left[0], left[1]};
             DfaSet next_raw = {0, 0};
-            uint64_t tlo = cur.lo;
-            while (tlo) {
-                int bit = __builtin_ctzll(tlo);
-                tlo &= tlo - 1u;
-                if (b.nodes[bit].kind == NFA_MASK && mask_test(b.nodes[bit].mask, ch)) {
-                    DfaSet nb = dfa_set_bit(b.nodes[bit].out1);
+            for (int i = 0; i < mask_node_count; i++) {
+                const NfaNode *nd = mask_nodes[i];
+                if (mask_test(nd->mask, ch)) {
+                    DfaSet nb = dfa_set_bit(nd->out1);
                     next_raw.lo |= nb.lo; next_raw.hi |= nb.hi;
+                    cls[0] &= nd->mask[0]; cls[1] &= nd->mask[1];
+                } else {
+                    cls[0] &= ~nd->mask[0]; cls[1] &= ~nd->mask[1];
                 }
             }
-            uint64_t thi = cur.hi;
-            while (thi) {
-                int bit = 64 + __builtin_ctzll(thi);
-                thi &= thi - 1u;
-                if (b.nodes[bit].kind == NFA_MASK && mask_test(b.nodes[bit].mask, ch)) {
-                    DfaSet nb = dfa_set_bit(b.nodes[bit].out1);
-                    next_raw.lo |= nb.lo; next_raw.hi |= nb.hi;
-                }
-            }
-            if (dfa_set_empty(next_raw)) {
-                trans_buf[s][ch] = CH_RE_DFA_DEAD;
-                continue;
-            }
+            left[0] &= ~cls[0]; left[1] &= ~cls[1];
+            if (dfa_set_empty(next_raw)) continue;
             DfaSet next_set = dfa_eps_closure(&b, next_raw, 0);
             uint8_t found = CH_RE_DFA_DEAD;
             for (uint32_t k = 0; k < num_states; k++) {
@@ -1700,7 +1708,10 @@ static ChRegexDfa *dfa_build(const ReParser *p, int32_t root) {
                 found = (uint8_t)num_states;
                 states[num_states++] = next_set;
             }
-            trans_buf[s][ch] = found;
+            if (s == 0) { first_mask[0] |= cls[0]; first_mask[1] |= cls[1]; }
+            if (dfa_bit_test(accept, (uint8_t)s)) prefix_free = 0;
+            for (uint64_t m = cls[0]; m; m &= m - 1u) trans_buf[s][__builtin_ctzll(m)] = found;
+            for (uint64_t m = cls[1]; m; m &= m - 1u) trans_buf[s][64 + __builtin_ctzll(m)] = found;
         }
     }
 
@@ -1711,27 +1722,16 @@ static ChRegexDfa *dfa_build(const ReParser *p, int32_t root) {
     }
     memcpy(dfa->accept, accept, sizeof(accept));
     memcpy(dfa->accept_eof, accept_eof, sizeof(accept_eof));
+    memcpy(dfa->first_mask, first_mask, sizeof(first_mask));
     dfa->num_states = (uint8_t)num_states;
     dfa->anchored_start = b.has_bol ? 1u : 0u;
     int any_accept = ((accept[0] | accept[1] | accept[2] | accept[3]) != 0);
     dfa->has_non_empty_accept = any_accept ? 1u : 0u;
     memset(dfa->pad_, 0, sizeof(dfa->pad_));
-    mask_clear(dfa->first_mask);
-    for (uint8_t ch = 0; ch < 128; ch++) {
-        if (trans_buf[0][ch] != CH_RE_DFA_DEAD) mask_set(dfa->first_mask, ch);
-    }
 
     /* exact_end is provably true if there is no alternation (pure greedy chain),
      * OR every accepting state has no non-dead outgoing transitions (prefix-free),
      * OR acceptance only occurs at EOF (any_accept == 0). */
-    int prefix_free = 1;
-    for (uint32_t s = 0; s < num_states && prefix_free; s++) {
-        if (dfa_bit_test(accept, (uint8_t)s)) {
-            for (uint8_t ch = 0; ch < 128; ch++) {
-                if (trans_buf[s][ch] != CH_RE_DFA_DEAD) { prefix_free = 0; break; }
-            }
-        }
-    }
     dfa->exact_end = (!b.has_alt || !any_accept || prefix_free) ? 1u : 0u;
     memcpy(dfa->trans, trans_buf, (size_t)num_states * 128u);
     free(trans_buf);
