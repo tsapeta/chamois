@@ -279,7 +279,7 @@ struct NetworkingTLSTests {
         import tls from "node:tls";
         globalThis.__netTlsRes = await new Promise((resolve) => {
             let sock, timer, text = "";
-            const finish = (what) => { clearTimeout(timer); sock.destroy(); resolve(what + ":" + text.endsWith("body")); };
+            const finish = (what) => { clearTimeout(timer); sock.destroy(); server.close(); resolve(what + ":" + JSON.stringify(text.split("\\r\\n\\r\\n")[1])); };
             const server = https.createServer({ key: globalThis.__TEST_EC_KEY, cert: globalThis.__TEST_EC_CERT }, (req, res) => res.end("body"));
             timer = setTimeout(() => finish("timeout"), 20000);
             server.listen(0, "127.0.0.1", () => {
@@ -287,13 +287,14 @@ struct NetworkingTLSTests {
                     sock.write("GET / HTTP/1.1\\r\\nHost: a\\r\\nConnection: close\\r\\n\\r\\n");
                 });
                 sock.on("data", (c) => { text += c; });
-                sock.on("error", () => {});
+                sock.on("error", (e) => finish("error " + e.code));
                 sock.on("end", () => server.close(() => finish("closed")));
             });
         });
         """
         for gcStress in [false, true] {
-            #expect(try runModule(js, gcStress: gcStress) == "closed:true")
+            let out = try runModule(js, gcStress: gcStress)
+            #expect(out == "closed:\"body\"")
         }
     }
 

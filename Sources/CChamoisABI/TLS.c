@@ -1124,7 +1124,9 @@ int64_t ch_tls_read(ChTlsConn *conn, void *buf, size_t len, int32_t *outErrCode)
                 size_t plainLen = 0;
                 const uint8_t *extraPtr = NULL;
                 size_t extraLen = 0;
-                for (int i = 0; i < 4; i++) {
+                /* Not bufs[0]: decrypted data comes after the record header, in bufs[1]. For a
+                 * close_notify (SEC_I_CONTEXT_EXPIRED), bufs[0] can still be the encrypted input. */
+                for (int i = 1; i < 4; i++) {
                     if (bufs[i].BufferType == SECBUFFER_DATA && bufs[i].cbBuffer > 0) {
                         plainPtr = (const uint8_t *)bufs[i].pvBuffer;
                         plainLen = bufs[i].cbBuffer;
