@@ -1402,6 +1402,34 @@ struct RuntimeOptimizationTests {
         #expect(jitVm.heap.countUnstampedOldGenCells() == 0)
     }
 
+    /// `ch_interp_to_string_fast` stamps `allocFlags` on its cell, so a direct old-space window that
+    /// has only such strings needs no stamp sweep (`LLP 0002`).
+    @Test("Number to string conversions in direct old-space windows make stamped cells with no stamp sweep")
+    func testNumberToStringStampsDirectWindowCells() throws {
+        let js = """
+        (function () {
+            const keep = [];
+            for (let i = 0; i < 200000; i++) keep.push(null);
+            function fill(offset) {
+                for (let i = 0; i < 200000; i++) keep[i] = String(i * 1.5 + offset);
+            }
+            for (let round = 0; round < 4; round++) fill(round * 1000);
+            let hash = 0;
+            for (let i = 0; i < keep.length; i++) hash = (hash * 31 + keep[i].length * 7 + keep[i].charCodeAt(1)) | 0;
+            return keep[0] + "|" + keep[1] + "|" + keep[199999] + "|" + hash;
+        })();
+        """
+        for jit in [false, true] {
+            let vm = JSVM(nurseryBytes: 2 * 1024 * 1024, oldSemiSpaceBytes: 6 * 1024 * 1024, maxOldSemiSpaceBytes: 128 * 1024 * 1024)
+            vm.jitEnabled = jit
+            #expect(vm.readString(try vm.evaluate(js)) == "3000|3001.5|302998.5|-1718910770")
+            #expect(vm.heap.directWindowCount > 2, "JIT: \(jit)")
+            // Before a major GC: a major GC stamps all the cells that it keeps, and hides the error.
+            #expect(vm.heap.countUnstampedOldGenCells() == 0, "JIT: \(jit)")
+            if !jit { #expect(vm.heap.directStampSweeps == 0) }
+        }
+    }
+
     @Test("Ctor init cache invalidation, delegating array method loops, PtrLoopOpt MRU, and live-mask frame calls stay sound")
     func testCtorInitCacheDelegatingLoopPtrLoopAndLiveMask() throws {
         let js = """
