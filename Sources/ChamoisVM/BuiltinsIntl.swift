@@ -2010,7 +2010,7 @@ enum IntlFormatterEngine {
             let numStr = relativeTimeNumber(data, Double(absInt))
             return isPast ? "\(numStr) \(qLabel) ago" : "in \(numStr) \(qLabel)"
         case "month": comps.month = intVal
-        case "week": comps.weekOfYear = intVal
+        case "week": comps.weekOfMonth = intVal // The formatter ignores weekOfYear.
         case "day": comps.day = intVal
         case "hour": comps.hour = intVal
         case "minute": comps.minute = intVal
@@ -2027,6 +2027,7 @@ enum IntlFormatterEngine {
             case ("day", 0): return "today"
             case ("day", 1): return "tomorrow"
             case ("second", 0): return "now"
+            case ("hour", -1), ("hour", 1), ("minute", -1), ("minute", 1), ("second", -1), ("second", 1): break
             case (_, -1): return "last \(canonUnit)"
             case (_, 0): return "this \(canonUnit)"
             case (_, 1): return "next \(canonUnit)"

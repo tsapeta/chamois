@@ -13564,6 +13564,9 @@ struct ChamoisTests {
             for (const v of [1, -1000, 9223372036854774784, 9223372036854775808, -9223372036854775808, 1e20, -1.5e25]) {
                 out.push([rtf.format(v, "day"), rtf.format(v, "quarter"), auto.format(v, "seconds")].join("; "));
             }
+            for (const unit of ["year", "quarter", "month", "week", "day", "hour", "minute", "second"]) {
+                out.push([auto.format(-1, unit), auto.format(0, unit), auto.format(1, unit), rtf.format(-2, unit), rtf.format(1e20, unit)].join("; "));
+            }
             out.push(rtf.format(-Number.MAX_VALUE, "year").length);
             out.push(rtf.formatToParts(-1e20, "day").map((p) => p.type + p.value + (p.unit || "")).join(" "));
             out.push(rtf.formatToParts(12345, "quarter").map((p) => p.type + p.value + (p.unit || "")).join(" "));
@@ -13581,6 +13584,14 @@ struct ChamoisTests {
         9,223,372,036,854,776,000 days ago; 9,223,372,036,854,776,000 quarters ago; 9,223,372,036,854,776,000 seconds ago
         in 100,000,000,000,000,000,000 days; in 100,000,000,000,000,000,000 quarters; in 100,000,000,000,000,000,000 seconds
         15,000,000,000,000,000,000,000,000 days ago; 15,000,000,000,000,000,000,000,000 quarters ago; 15,000,000,000,000,000,000,000,000 seconds ago
+        last year; this year; next year; 2 years ago; in 100,000,000,000,000,000,000 years
+        last quarter; this quarter; next quarter; 2 quarters ago; in 100,000,000,000,000,000,000 quarters
+        last month; this month; next month; 2 months ago; in 100,000,000,000,000,000,000 months
+        last week; this week; next week; 2 weeks ago; in 100,000,000,000,000,000,000 weeks
+        yesterday; today; tomorrow; 2 days ago; in 100,000,000,000,000,000,000 days
+        1 hour ago; this hour; in 1 hour; 2 hours ago; in 100,000,000,000,000,000,000 hours
+        1 minute ago; this minute; in 1 minute; 2 minutes ago; in 100,000,000,000,000,000,000 minutes
+        1 second ago; now; in 1 second; 2 seconds ago; in 100,000,000,000,000,000,000 seconds
         421
         integer100day group,day integer000day group,day integer000day group,day integer000day group,day integer000day group,day integer000day group,day integer000day literal days ago
         literalin  integer12quarter group,quarter integer345quarter literal quarters
