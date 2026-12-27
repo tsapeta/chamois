@@ -1169,6 +1169,12 @@ enum NodeTLS {
                     cb(err || null);
                 }
 
+                destroySoon() {
+                    if (this.writable) this.end();
+                    if (this.writableFinished) this.destroy();
+                    else this.once("finish", () => this.destroy());
+                }
+
                 setNoDelay(enable) {
                     if (this._nativeId >= 0) native.socketSetNoDelay(this._nativeId, enable !== false);
                     return this;

@@ -1268,6 +1268,48 @@ struct ChamoisNodeTests {
         #expect(actualStress == expected)
     }
 
+    @Test("node:http Server closes the socket after the last response, also when the client keeps its side open (normal + gcStress)")
+    func testHTTPServerCloseWithOpenClient() throws {
+        // An HTTP client with a connection pool (libcurl) does not answer the FIN of the server. The
+        // server must not wait for that client, or close() never completes.
+        let src = """
+        import http from "node:http";
+        import net from "node:net";
+        const log = [];
+        const run = (requestText, closeInHandler) => new Promise((resolve) => {
+            let sock, timer, text = "", left = 2;
+            const finish = () => { clearTimeout(timer); sock.destroy(); resolve(); };
+            const step = (what) => { log.push(what); if (--left === 0) finish(); };
+            const server = http.createServer((req, res) => {
+                res.end("body");
+                if (closeInHandler) server.close(() => step("closed"));
+            });
+            timer = setTimeout(() => { log.push("timeout"); finish(); }, 20000);
+            server.listen(0, "127.0.0.1", () => {
+                sock = new net.Socket({ allowHalfOpen: true });
+                sock.on("data", (c) => { text += c; });
+                sock.on("error", (e) => log.push("error:" + e.code));
+                sock.on("end", () => {
+                    step("end:" + (text.endsWith("body") || text.startsWith("HTTP/1.1 400")));
+                    if (!closeInHandler) server.close(() => step("closed"));
+                });
+                sock.connect(server.address().port, "127.0.0.1", () => sock.write(requestText));
+            });
+        });
+        await run("GET / HTTP/1.1\\r\\nHost: a\\r\\nConnection: close\\r\\n\\r\\n", false);
+        await run("GET / HTTP/1.0\\r\\nHost: a\\r\\n\\r\\n", false);
+        await run("BAD\\r\\n\\r\\n", false);
+        // close() runs before the server finished the exchange, so the socket is not idle yet.
+        await run("GET / HTTP/1.0\\r\\nHost: a\\r\\nConnection: keep-alive\\r\\n\\r\\n", true);
+        export const summary = log.sort().join("|");
+        """
+        let expected = "closed|closed|closed|closed|end:true|end:true|end:true|end:true"
+        for gcStress in [false, true] {
+            let got = try evalModuleSummary(source: src, gcStress: gcStress)
+            #expect(got == expected)
+        }
+    }
+
     @Test("ChamoisNode AOT UBSan parity and .chsnap snapshot save/restore round-trip")
     func testNodeAOTUBSanAndSnapshotRoundTrip() throws {
         // 1. AOT UBSan with global Buffer & process

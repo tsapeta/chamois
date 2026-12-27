@@ -819,7 +819,9 @@ enum NodeHTTP {
                                 });
                             }
                         } else if (!socket.destroyed) {
-                            socket.end();
+                            // Not end(): a client that keeps the connection in a pool does not answer
+                            // the FIN, and then close() of the server never completes.
+                            socket.destroySoon();
                         }
                     }
 
@@ -876,6 +878,7 @@ enum NodeHTTP {
                                 server.emit("clientError", err, socket);
                             } else if (!socket.destroyed) {
                                 socket.end("HTTP/1.1 400 Bad Request\\r\\nConnection: close\\r\\n\\r\\n");
+                                socket.destroySoon();
                             }
                         }
                     });
