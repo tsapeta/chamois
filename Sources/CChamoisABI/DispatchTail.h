@@ -5389,6 +5389,20 @@ CH_TC_FUSED_LOOSE_EQ_JUMP(neq_jt, ch_tc_neq, 1, 1)
 #undef CH_TC_FUSED_LOOSE_EQ_JUMP
 
 #define CH_TC_FUSED_STRICT_JUMP(NAME, CANON, NEGATE, JUMP_WHEN) \
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_x_##NAME##_str(CH_TC_PARAMS) { \
+    /* Both operands are strings and not the same cell: compare the contents, then take the jump \
+     * here, so that the pair costs one dispatch (not CANON, its slow path, and the jump). */ \
+    const int eq = ch_str_eq_fast(cage, regs[B_OF(w)], regs[C_OF(w)]); \
+    const int cond = eq != (NEGATE); \
+    regs[A_OF(w)] = cond ? CH_ETAG_TRUE : CH_ETAG_FALSE; \
+    if (cond == (JUMP_WHEN)) { \
+        const int16_t off = SBX_OF(ip[0]); \
+        if (__builtin_expect(off < 0 && (vm->hasFuelLimit | vm->debugFlags), 0)) CH_TC_DISPATCH(); \
+        ip += off; \
+    } \
+    ip++; \
+    CH_TC_DISPATCH(); \
+} \
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_##NAME(CH_TC_PARAMS) { \
     const uint64_t a = regs[B_OF(w)]; \
     const uint64_t b = regs[C_OF(w)]; \
@@ -5397,7 +5411,9 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_##NAME(CH_TC_PARAMS) { \
         eq = (ch_u64_to_f64(a) == ch_u64_to_f64(b)); \
     } else if (a == b) { \
         eq = 1; \
-    } else if (__builtin_expect((ch_is_string(a) && ch_is_string(b)) || (ch_is_cell(a) && ch_is_cell(b)), 0)) { \
+    } else if (ch_is_string(a) && ch_is_string(b)) { \
+        CH_TC_TAIL(ch_tc_x_##NAME##_str); \
+    } else if (__builtin_expect(ch_is_cell(a) && ch_is_cell(b), 0)) { \
         CH_TC_TAIL(CANON); \
     } else { \
         eq = 0; \

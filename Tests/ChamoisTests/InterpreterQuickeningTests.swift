@@ -382,6 +382,119 @@ struct InterpreterQuickeningTests {
         }
     }
 
+    /// A `===` or `!==` of two different string cells and the jump after it are one instruction
+    /// (`CH_TC_FUSED_STRICT_JUMP`). The expected string is the output of Node.js.
+    @Test("=== and !== of strings with a jump match Node.js (all string kinds, backward jumps, debug statements, AOT with UBSan)")
+    func testStrictStringCompareAndJump() throws {
+        let js = #"""
+            (function () {
+              function join(a, b) { return [a, b].join(""); }
+              function chain(text, n) { var s = ""; for (var i = 0; i < n; i++) s += text; return s; }
+              // One function for each pair of compare and jump. Each has the four forms of the pair.
+              function probe(a, b) {
+                var r = "";
+                if (a === b) r += "E"; else r += "e";
+                if (a !== b) r += "N"; else r += "n";
+                r += a === b || r === "" ? "T" : "F";
+                r += a !== b || r === "" ? "U" : "G";
+                // Backward jumps: the pair is the condition at the end of the loop.
+                var i = 0;
+                do { i++; } while (a !== b && i < 3);
+                var j = 0;
+                do { j++; if (j === 3) break; } while (a === b);
+                // The value of the comparison stays in use after the jump.
+                var kept = a === b;
+                if (kept) r += "k";
+                return r + i + j + (kept === (a === b));
+              }
+              // Scans that end when two strings with different cells have equal contents.
+              function scan(list, key) {
+                var i = 0;
+                while (list[i] !== key) i++;
+                return i;
+              }
+              function scanDo(list, key) {
+                var i = -1;
+                do { i++; } while (list[i] !== key);
+                return i;
+              }
+              function countEqual(list, key) {
+                var n = 0;
+                for (var i = 0; i < list.length; i++) { if (list[i] === key) n++; }
+                return n;
+              }
+              var eight = "abcdefgh", nine = "abcdefghi", long1 = "abcdefghijklmnopqrstuvwxyz0123456789";
+              var view = chain("0123456789", 60), view2 = chain("0123456789", 60), accents = chain("é", 400), accents2 = chain("é", 400);
+              var cases = [
+                ["", ""], ["", "a"], ["a", "a"], ["a", "b"], ["ab", "a"], ["ab", join("a", "b")], ["ab", join("a", "c")],
+                [eight, join("abcd", "efgh")], [eight, join("abcd", "efgx")], [nine, join("abcd", "efghi")], [nine, join("abcd", "efghx")], [nine, eight],
+                [long1, join(long1.slice(0, 20), long1.slice(20))], [long1, join(long1.slice(0, 20), long1.slice(20, 35) + "x")],
+                [view, view2], [view, view2 + "x"], [view + "x", view2 + "x"], [view, view2.slice(0, 600)], [view + "y", view2 + "x"], [view, long1],
+                [accents, accents2], [accents + "x", accents2 + "y"], ["é", join("", "é")], ["é", "e"], ["é", "e\u0301"], ["\ud83d", "\ud83d\ude00"],
+                [join("\ud83d", "\ude00"), "😀"], ["\ud800", join("", "\ud800")], ["\ud800", "\ud801"], ["a\u0000", "a"], ["a\u0000b", join("a\u0000", "b")],
+                ["1", 1], [1, 1], [1, 1.5], [0, -0], [NaN, NaN], [null, undefined], [null, null], [true, "true"], [true, true],
+                [10n, 10n], [10n, 11n], [2n ** 80n, 2n ** 80n], [10n, "10"], [Symbol.iterator, Symbol.iterator], [Symbol("a"), "a"],
+                ["x", new String("x")], [cases, cases], [{}, {}], [[], ""],
+              ];
+              var out = [];
+              for (var round = 0; round < 8; round++) {
+                out.length = 0;
+                for (var k = 0; k < cases.length; k++) out.push(probe(cases[k][0], cases[k][1]) + probe(cases[k][1], cases[k][0]));
+              }
+              var names = [];
+              for (var i = 0; i < 60; i++) names.push(join("name-of-entry-", i), join("k", i), join("é", i));
+              names.push(view + "z");
+              var sums = [0, 0, 0];
+              for (var i = 0; i < 60; i++) {
+                sums[0] += scan(names, "name-of-entry-" + i) + scan(names, "k" + i) + scan(names, "é" + i);
+                sums[1] += scanDo(names, "name-of-entry-" + i) + scanDo(names, "k" + i) + scanDo(names, "é" + i);
+                sums[2] += countEqual(names, "k" + (i % 70)) + countEqual(names, "missing" + i);
+              }
+              sums.push(scan(names, view2 + "z"), scanDo(names, view2 + "z"), countEqual(names, view2 + "z"));
+              return out.join(" ") + "|" + sums.join(",");
+            })();
+            """#
+        let expected = #"""
+            EnTGk13trueEnTGk13true eNFU31trueeNFU31true EnTGk13trueEnTGk13true eNFU31trueeNFU31true eNFU31trueeNFU31true EnTGk13trueEnTGk13true \#
+            eNFU31trueeNFU31true EnTGk13trueEnTGk13true eNFU31trueeNFU31true EnTGk13trueEnTGk13true eNFU31trueeNFU31true eNFU31trueeNFU31true \#
+            EnTGk13trueEnTGk13true eNFU31trueeNFU31true EnTGk13trueEnTGk13true eNFU31trueeNFU31true EnTGk13trueEnTGk13true EnTGk13trueEnTGk13true \#
+            eNFU31trueeNFU31true eNFU31trueeNFU31true EnTGk13trueEnTGk13true eNFU31trueeNFU31true EnTGk13trueEnTGk13true eNFU31trueeNFU31true eNFU31trueeNFU31true \#
+            eNFU31trueeNFU31true EnTGk13trueEnTGk13true EnTGk13trueEnTGk13true eNFU31trueeNFU31true eNFU31trueeNFU31true EnTGk13trueEnTGk13true \#
+            eNFU31trueeNFU31true EnTGk13trueEnTGk13true eNFU31trueeNFU31true EnTGk13trueEnTGk13true eNFU31trueeNFU31true eNFU31trueeNFU31true \#
+            EnTGk13trueEnTGk13true eNFU31trueeNFU31true EnTGk13trueEnTGk13true EnTGk13trueEnTGk13true eNFU31trueeNFU31true EnTGk13trueEnTGk13true \#
+            eNFU31trueeNFU31true EnTGk13trueEnTGk13true eNFU31trueeNFU31true eNFU31trueeNFU31true EnTGk13trueEnTGk13true eNFU31trueeNFU31true \#
+            eNFU31trueeNFU31true|16110,16110,60,180,180,1
+            """#
+        for (mode, result) in try runModes(js).enumerated() { #expect(result == expected, "mode \(mode)") }
+
+        let aotVM = JSVM()
+        let (value, library) = try aotVM.evaluateAOT(js, moduleName: "strict_string_jump", ubsan: true)
+        withExtendedLifetime(library) { #expect(aotVM.readString(value) == expected) }
+
+        // With a fuel limit or debug statements, a backward jump goes through the plain jump instruction.
+        let fuelVM = JSVM()
+        fuelVM.setFuelBudget(50_000_000)
+        #expect(fuelVM.readString(try fuelVM.evaluate(js)) == expected)
+        let debugVM = JSVM()
+        let debugModule = try JSCompiler.compile(js, moduleName: "debug.js", debugStatements: true)
+        #expect(debugVM.readString(try debugVM.run(debugVM.loadModule(debugModule, sourceURL: "debug.js"))) == expected)
+    }
+
+    @Test("A loop that is only a string comparison and a backward jump stops when the fuel ends")
+    func testFuelLimitOfStringCompareLoop() throws {
+        for loop in ["do {} while (a === b);", "do {} while (a !== c);", "while (a === b) {}", "while (a !== c) {}"] {
+            let vm = JSVM()
+            vm.setFuelBudget(20_000)
+            var hitBudget = false
+            do {
+                _ = try vm.evaluate("(function () { var a = 'ab', b = ['a', 'b'].join(''), c = ['a', 'c'].join(''); \(loop) })();")
+            } catch let error as VMError {
+                if case .outOfFuel = error { hitBudget = true }
+            }
+            #expect(hitBudget, "\(loop)")
+        }
+    }
+
     @Test("Fuel budget enforcement across quickened CALL_METHOD_BUILTIN and CALL_BUILTIN")
     func testFuelEnforcementWithQuickenedCalls() throws {
         let vm = JSVM()
