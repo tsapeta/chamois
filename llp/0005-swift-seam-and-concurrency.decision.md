@@ -28,7 +28,9 @@ Zero-copy views into the moving GC cage (`JSReadView`, `RootScope`, `DetachedBuf
 
 Raw 64-bit `JSValue` heap pointers encode 32-bit offsets relative to their owning VM's `HeapCage`. Passing a raw heap `JSValue` across VMs can alias unrelated cells or corrupt GC tracing:
 - `HostRoot` (backed by a flat generational slot table with zero weak side tables) and `RegisteredRecordShape` embed `vmId` and trap cross-VM or stale-handle misuse in O(1).
-- `JSVMConfiguration(validateForeignValues: true)` validates heap-tagged `JSValue` alignment, cage bounds, and headers on host boundaries and staggers `nurseryStart` per VM.
+- `JSVMConfiguration(validateForeignValues: true)` validates heap-tagged `JSValue` alignment, cage bounds, and headers on host boundaries. A value holds only an offset, and all cages have the same layout, so built-in objects have the same offsets in all VMs. Because of this, the check is exact only when cages do not share offsets: `CageOffsetRanges` gives the cage of each VM with this option its own range of the 32-bit offsets, above the cages of VMs without the check (which start at offset 0). The address space below the range is reserved, but only page 0 is usable.
+  - Six VMs with the default heap sizes can have a range at the same time. A VM that gets no range (more VMs, a very large `maxOldSemiSpaceBytes`, or no address space) starts at offset 0. Then the check finds foreign values only by their cell headers, and `nurseryStart` is staggered per VM.
+  - A fork and a VM from a disk snapshot keep the offsets of their source. The check does not separate them from the source or from each other.
 - Cross-VM transfers must use `JSTransferValue`, cage-to-cage `clone(val, from:)` (which acquires `.locked` VMs in deterministic ascending `vmId` order to prevent AB-BA deadlocks), zero-copy `transferArrayBuffer` / `transferTypedArray` (detaching the source), or `SharedArrayBuffer` backing boxes with process-wide `Atomics.wait`/`waitAsync`/`notify`.
 
 ## Async Promise Bridge

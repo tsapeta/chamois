@@ -1697,7 +1697,8 @@ public final class JSVM: GCRootVisitor {
             oldSemiSpaceBytes: oldSemiSpaceBytes,
             maxOldSemiSpaceBytes: maxOldSemiSpaceBytes
                 ?? max(oldSemiSpaceBytes, HeapCage.defaultMaxOldSemiSpaceBytes),
-            nurseryOffsetStagger: stagger
+            nurseryOffsetStagger: stagger,
+            separateOffsets: configuration.validateForeignValues
         )
         self.init(
             vmId: mintedId,

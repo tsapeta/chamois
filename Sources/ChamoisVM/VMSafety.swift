@@ -26,7 +26,10 @@ public struct JSVMConfiguration: Sendable, Equatable {
 
     /// When `true`, validates that every heap-tagged `JSValue` crossing a Swift <-> VM boundary
     /// points to an 8-byte-aligned live cell in this VM's cage with a matching `ChCellHeader.kind`
-    /// and valid metadata. Staggers the VM's `nurseryStart` to catch naive cross-VM offset aliasing.
+    /// and valid metadata. The VM also gets heap offsets that other VMs do not use, so that a value
+    /// of another VM is always out of bounds. This works for six VMs with the default heap sizes at
+    /// the same time. The check finds most, but not all, foreign values of further VMs, of forks,
+    /// and of VMs from the same disk snapshot.
     /// Defaults to `false` for zero hot-path overhead.
     public var validateForeignValues: Bool
 

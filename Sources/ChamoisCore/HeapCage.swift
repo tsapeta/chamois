@@ -357,10 +357,53 @@ public final class HostStringArena {
     }
 }
 
+/// The offset ranges of the live cages of VMs that check foreign values.
+///
+/// A heap value holds only an offset in its cage, not its VM. When two cages use the same offsets,
+/// a value of one VM can point to a live cell of the other VM, and no check can see this. So each
+/// of these cages gets its own range of the 32-bit offsets.
+// @ref LLP 0005#cross-vm-isolation -- disjoint offset ranges make the foreign value check exact
+enum CageOffsetRanges {
+    /// The end is below 4 GiB, so that small 32-bit additions to an offset cannot wrap.
+    private static let limit = 0xFFF0_0000
+    /// The cages of the other VMs start at 0. With the default sizes they end below this offset.
+    private static let otherCagesEnd = HeapCage.defaultMaxOldSemiSpaceBytes * 2 + 32 * 1024 * 1024
+    private static let live = ChamoisLock<[Range<Int>]>(initialState: [])
+
+    /// Takes the lowest free range of `length` bytes above the cages of VMs without the
+    /// check that have the default sizes or the sizes of this cage. Returns `nil` when no range is free.
+    static func take(length: Int) -> Range<Int>? {
+        let first = max(otherCagesEnd, length)
+        return live.withLock { ranges in
+            let starts = ([first] + ranges.map(\.upperBound)).map { ($0 + 0xFFFF) & ~0xFFFF }
+            let free = starts.filter { start in
+                start >= first && start + length <= limit
+                    && !ranges.contains { $0.overlaps(start..<(start + length)) }
+            }
+            guard let start = free.min() else { return nil }
+            ranges.append(start..<(start + length))
+            return start..<(start + length)
+        }
+    }
+
+    /// Adds the range of a cage that must keep the offsets of its snapshot.
+    static func add(_ range: Range<Int>) {
+        live.withLock { $0.append(range) }
+    }
+
+    static func release(_ range: Range<Int>) {
+        live.withLock { ranges in
+            if let i = ranges.firstIndex(of: range) { ranges.remove(at: i) }
+        }
+    }
+}
+
 /// Contiguous 32-bit offset heap cage with a stop-the-world generational copying GC:
 ///   [8 ..< nurseryEnd)                        : bump-allocated nursery (young gen)
 ///   [oldAStart ..< oldAStart + reserved)      : old-gen semi-space A
 ///   [oldBStart ..< oldBStart + reserved)      : old-gen semi-space B
+/// The cage of a VM that checks foreign values starts at a higher offset (`CageOffsetRanges`). Then
+/// only the first page (the target of the null offset) is usable below the nursery.
 /// Each semi-space reserves `oldReservedBytes` of address space. Only the bytes below the soft
 /// limit (`oldFromEnd` / `oldToEnd`) are usable. The limit starts at `initialOldBytes` and a major
 /// GC moves it to about two times the live bytes, up to the reservation.
@@ -369,6 +412,8 @@ public final class HeapCage {
     public let base: UnsafeMutableRawPointer
     public let totalBytes: Int
     private let isMmapBacked: Bool
+    /// The range that this cage holds in `CageOffsetRanges`.
+    private let offsetRange: Range<Int>?
     public let nurseryStart: UInt32
     public private(set) var nurseryEnd: UInt32 {
         didSet {
@@ -384,7 +429,7 @@ public final class HeapCage {
     private var normalNurseryEnd: UInt32
     /// Maximum virtual nursery upper bound (`<= spaceAStart`) that adaptive sizing can grow to.
     private let nurseryMaxEnd: UInt32
-    /// Bytes committed in `[0 ..< spaceAStart)` for the nursery.
+    /// End offset of the committed nursery pages (`<= spaceAStart`).
     private var committedNursery: Int
     /// Consecutive full-nursery minor GCs with low (<20%) or high (>=50%) survival.
     private var lowSurvivalStreak: Int = 0
@@ -602,11 +647,15 @@ public final class HeapCage {
     ///   - oldSemiSpaceBytes: Initial soft limit of the old generation.
     ///   - maxOldSemiSpaceBytes: Address space reserved for each old semi-space. The old generation
     ///     cannot become larger than this value. `nil` keeps the size fixed at `oldSemiSpaceBytes`.
+    ///   - nurseryOffsetStagger: Bytes between the start of the cage and the nursery.
+    ///   - separateOffsets: Gives the cage offsets that no other live cage with this option uses.
+    ///     The cage starts at offset 0 when no such range is free.
     public init(
         nurseryBytes: Int = 2 * 1024 * 1024,
         oldSemiSpaceBytes: Int = 6 * 1024 * 1024,
         maxOldSemiSpaceBytes: Int? = nil,
-        nurseryOffsetStagger: UInt32 = 0
+        nurseryOffsetStagger: UInt32 = 0,
+        separateOffsets: Bool = false
     ) {
         let pageSize = max(Int(ch_page_size()), 4096)
         let nBytes = max(align8(nurseryBytes), 4096)
@@ -638,36 +687,48 @@ public final class HeapCage {
         var rBytes = min(preliminaryRBytes, maxReservable)
         var total = alignedOldFromStart + rBytes * 2 + pageSize
 
-        var reserved = ch_vm_reserve(total)
+        var range = separateOffsets ? CageOffsetRanges.take(length: total) : nil
+        var reserved = range.flatMap { ch_vm_reserve($0.upperBound) }
+        if let taken = range, reserved == nil {
+            // Not enough address space for the offsets below the cage.
+            CageOffsetRanges.release(taken)
+            range = nil
+        }
+        if reserved == nil {
+            reserved = ch_vm_reserve(total)
+        }
         if reserved == nil && rBytes > oBytes {
             // Not enough address space for the reservation: use a fixed-size old generation.
             rBytes = oBytes
             total = alignedOldFromStart + rBytes * 2 + pageSize
             reserved = ch_vm_reserve(total)
         }
-        self.totalBytes = total
+        let start = range?.lowerBound ?? 0
+        let spaceA = start + alignedOldFromStart
+        self.offsetRange = range
+        self.totalBytes = start + total
         if let ptr = reserved {
             self.base = ptr
             self.isMmapBacked = true
             let usable = min(oBytes + pageSize, rBytes + pageSize)
-            let ok = ch_vm_commit(ptr, initialCommittedNursery) != 0
-                && ch_vm_commit(ptr.advanced(by: alignedOldFromStart), usable) != 0
-                && ch_vm_commit(ptr.advanced(by: alignedOldFromStart + rBytes), usable) != 0
+            let ok = Self.commitFirstPages(ptr, from: start, to: start + initialCommittedNursery, pageSize: pageSize)
+                && ch_vm_commit(ptr.advanced(by: spaceA), usable) != 0
+                && ch_vm_commit(ptr.advanced(by: spaceA + rBytes), usable) != 0
             precondition(ok, "HeapCage cannot commit its initial pages")
-            self.committedNursery = initialCommittedNursery
+            self.committedNursery = start + initialCommittedNursery
             self.committedA = usable
             self.committedB = usable
         } else {
             self.base = UnsafeMutableRawPointer.allocate(byteCount: total, alignment: pageSize)
             self.isMmapBacked = false
-            self.committedNursery = alignedOldFromStart
+            self.committedNursery = spaceA
             self.committedA = rBytes + pageSize
             self.committedB = rBytes + pageSize
         }
-        self.base.initializeMemory(as: UInt8.self, repeating: 0, count: 8 + Int(stagger))
+        Self.clearFirstBytes(self.base, from: start, nurseryStart: start + 8 + Int(stagger))
         self.pageBytes = pageSize
 
-        self.nurseryStart = 8 + stagger
+        self.nurseryStart = UInt32(start) + 8 + stagger
         self.initialNurseryEnd = self.nurseryStart + UInt32(nBytes)
         self.normalNurseryEnd = self.initialNurseryEnd
         self.nurseryMaxEnd = (self.isMmapBacked && rBytes >= 64 * 1024 * 1024)
@@ -680,8 +741,8 @@ public final class HeapCage {
         self.oldReservedBytes = rBytes
         self.oldHardLimitBytes = rBytes
         self.initialOldBytes = oBytes
-        self.spaceAStart = UInt32(alignedOldFromStart)
-        self.spaceBStart = UInt32(alignedOldFromStart + rBytes)
+        self.spaceAStart = UInt32(spaceA)
+        self.spaceBStart = UInt32(spaceA + rBytes)
 
         self.oldFromStart = self.spaceAStart
         self.oldFromEnd = self.oldFromStart + UInt32(oBytes)
@@ -708,13 +769,15 @@ public final class HeapCage {
         let spaceA = min(snapshot.oldFromStart, snapshot.oldToStart)
         let spaceB = max(snapshot.oldFromStart, snapshot.oldToStart)
         let limit = Int(snapshot.oldFromEnd &- snapshot.oldFromStart)
+        let start = Self.firstPage(ofNurseryAt: snapshot.nurseryStart, pageSize: pageSize)
+        self.offsetRange = Self.addOffsetRange(from: start, to: snapshot.totalBytes)
         self.totalBytes = snapshot.totalBytes
         let initialCommittedNursery = min(Int(spaceA), (Int(snapshot.nurseryEnd) + pageSize - 1) & ~(pageSize - 1))
         if let ptr = ch_vm_reserve(snapshot.totalBytes) {
             self.base = ptr
             self.isMmapBacked = true
             let usable = min(limit + pageSize, rBytes + pageSize)
-            let ok = ch_vm_commit(ptr, initialCommittedNursery) != 0
+            let ok = Self.commitFirstPages(ptr, from: start, to: initialCommittedNursery, pageSize: pageSize)
                 && ch_vm_commit(ptr.advanced(by: Int(spaceA)), usable) != 0
                 && ch_vm_commit(ptr.advanced(by: Int(spaceB)), usable) != 0
             precondition(ok, "HeapCage cannot commit its initial pages")
@@ -728,7 +791,7 @@ public final class HeapCage {
             self.committedA = rBytes + pageSize
             self.committedB = rBytes + pageSize
         }
-        self.base.initializeMemory(as: UInt8.self, repeating: 0, count: Int(snapshot.nurseryStart))
+        Self.clearFirstBytes(self.base, from: start, nurseryStart: Int(snapshot.nurseryStart))
         self.pageBytes = pageSize
 
         self.nurseryStart = snapshot.nurseryStart
@@ -767,6 +830,31 @@ public final class HeapCage {
         self.evacStack = UnsafeMutablePointer<UInt32>.allocate(capacity: 4096)
         self.remBuf = UnsafeMutablePointer<UInt32>.allocate(capacity: 4096)
         self.nextMarkTriggerBytes = max(limit * 5 / 8, 32 * 1024)
+    }
+
+    // MARK: - Start of the cage
+
+    /// The start of the page that has the first nursery byte: 0, or the start of an offset range.
+    private static func firstPage(ofNurseryAt nurseryStart: UInt32, pageSize: Int) -> Int {
+        Int(nurseryStart) & ~(pageSize - 1)
+    }
+
+    private static func addOffsetRange(from start: Int, to end: Int) -> Range<Int>? {
+        guard start > 0 else { return nil }
+        CageOffsetRanges.add(start..<end)
+        return start..<end
+    }
+
+    /// Commits page 0 (the target of the null offset) and the pages `[start ..< end)`.
+    private static func commitFirstPages(_ base: UnsafeMutableRawPointer, from start: Int, to end: Int, pageSize: Int) -> Bool {
+        if start > 0 && ch_vm_commit(base, pageSize) == 0 { return false }
+        return ch_vm_commit(base.advanced(by: start), end - start) != 0
+    }
+
+    /// Clears the null cell and the bytes between the start of the cage and the nursery.
+    private static func clearFirstBytes(_ base: UnsafeMutableRawPointer, from start: Int, nurseryStart: Int) {
+        base.initializeMemory(as: UInt8.self, repeating: 0, count: 8)
+        base.advanced(by: start).initializeMemory(as: UInt8.self, repeating: 0, count: nurseryStart - start)
     }
 
     // MARK: - Old-generation limit
@@ -1345,13 +1433,15 @@ public final class HeapCage {
             clampedInitialEnd = oldFromStart
         }
         let initCommitNursery = min(spaceA, (Int(clampedInitialEnd) + pageSize - 1) & ~(pageSize - 1))
+        let start = Self.firstPage(ofNurseryAt: nStart, pageSize: pageSize)
+        self.offsetRange = Self.addOffsetRange(from: start, to: total)
         self.totalBytes = total
         if let ptr = reserved {
             self.base = ptr
             self.isMmapBacked = true
             if canGrow {
                 let usable = min(oBytes + pageSize, rBytes + pageSize)
-                let ok = ch_vm_commit(ptr, initCommitNursery) != 0
+                let ok = Self.commitFirstPages(ptr, from: start, to: initCommitNursery, pageSize: pageSize)
                     && ch_vm_commit(ptr.advanced(by: spaceA), usable) != 0
                     && ch_vm_commit(ptr.advanced(by: spaceA + rBytes), usable) != 0
                 precondition(ok, "HeapCage cannot commit its initial pages")
@@ -1359,7 +1449,8 @@ public final class HeapCage {
                 self.committedA = usable
                 self.committedB = usable
             } else {
-                precondition(ch_vm_commit(ptr, total) != 0, "HeapCage cannot commit its initial pages")
+                let ok = Self.commitFirstPages(ptr, from: start, to: total, pageSize: pageSize)
+                precondition(ok, "HeapCage cannot commit its initial pages")
                 self.committedNursery = spaceA
                 self.committedA = rBytes + pageSize
                 self.committedB = rBytes + pageSize
@@ -1371,7 +1462,7 @@ public final class HeapCage {
             self.committedA = rBytes + pageSize
             self.committedB = rBytes + pageSize
         }
-        self.base.initializeMemory(as: UInt8.self, repeating: 0, count: Int(nStart))
+        Self.clearFirstBytes(self.base, from: start, nurseryStart: Int(nStart))
         self.pageBytes = pageSize
 
         self.nurseryStart = nStart
@@ -1954,6 +2045,9 @@ public final class HeapCage {
             ch_vm_free(base, totalBytes)
         } else {
             base.deallocate()
+        }
+        if let offsetRange {
+            CageOffsetRanges.release(offsetRange)
         }
     }
 
@@ -3294,7 +3388,7 @@ public final class HeapCage {
                     ch_vm_discard(base.advanced(by: Int(oldToStart)), vacatedCommitted)
                 }
                 let committedNurseryEnd = UInt32(committedNursery)
-                let keepNurseryEnd = min(committedNurseryEnd, UInt32(pageBytes))
+                let keepNurseryEnd = min(committedNurseryEnd, UInt32(pageAlign(Int(nurseryStart))))
                 let nurseryDiscardEnd = min(committedNurseryEnd, UInt32(pageAlign(Int(prevNurseryHigh))))
                 if nurseryDiscardEnd > keepNurseryEnd {
                     ch_vm_discard(base.advanced(by: Int(keepNurseryEnd)), Int(nurseryDiscardEnd &- keepNurseryEnd))
