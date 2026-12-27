@@ -24,7 +24,7 @@ Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built from scratch
 
 ## Why Chamois?
 
-- **#1 JIT-less execution on unmodified V8-v7 &amp; 9/10 wins on Meta's Hermes Showcase (plus opt-in desktop ARM64 JIT):** Scores **38,936** in C11 AOT with the JIT off (#1 JIT-less, 1.42x Ibex AOT `37ee91bc` at 27,346; 4.74x Static Hermes AOT, 6.10x Hermes, 6.25x V8 `--jitless`, 7.47x JSC `--useJIT=false`) and **13,005** in the pure bytecode interpreter (#1 interpreter, 1.06x Ibex Interpreter at 12,266; 1.58x Static Hermes AOT, 2.04x Hermes, 2.09x V8 `--jitless`, 2.49x JSC `--useJIT=false`) on Apple M5 Pro, or **24,501** with the opt-in `--jit` tier on macOS/Linux ARM64 (compiled out completely on iOS and Windows). Beats Static Hermes (`-O`) on **9 of 10** Hermes Showcase workloads, JSC (`--useJIT=false`) on **10 of 10**, and ranks #1 across all 16 `expo/ibex3` workloads with zero JIT entitlements; on 15 real-world React/app workloads, the pure interpreter averages **2.06x faster than Hermes** (sweeping **15 of 15**), **1.89x faster than JSC (`--useJIT=false`)** (sweeping **15 of 15**), and **1.55x faster than V8 (`--jitless`)** (14 of 15).
+- **#1 JIT-less execution on unmodified V8-v7 &amp; 9/10 wins on Meta's Hermes Showcase (plus opt-in desktop ARM64 JIT):** Scores **41,826** in C11 AOT with the JIT off (#1 JIT-less, 2.04x Ibex AOT `195beea5` at 20,493; 5.19x Static Hermes AOT, 6.63x Hermes, 6.87x V8 `--jitless`, 7.56x JSC `--useJIT=false`) and **14,403** in the pure bytecode interpreter (#1 interpreter, 1.35x Ibex Interpreter at 10,707; 1.79x Static Hermes AOT, 2.28x Hermes, 2.37x V8 `--jitless`, 2.60x JSC `--useJIT=false`) on Apple M5 Pro, or **47,625** with the opt-in `--jit` tier on macOS/Linux ARM64 (compiled out completely on iOS and Windows). Beats Static Hermes (`-O`) on **9 of 10** Hermes Showcase workloads, JSC (`--useJIT=false`) on **10 of 10**, and ranks #1 across all 16 `expo/ibex3` workloads with zero JIT entitlements; on 15 real-world React/app workloads, the pure interpreter averages **2.06x faster than Hermes** (sweeping **15 of 15**), **1.89x faster than JSC (`--useJIT=false`)** (sweeping **15 of 15**), and **1.55x faster than V8 (`--jitless`)** (14 of 15).
 - **Microsecond VM fork &amp; atomic rollback (transactional sandboxing):** Because every internal heap reference is a 32-bit offset inside one contiguous cage, Chamois checkpoints, forks (`73,708 ns`, ~13,500 isolated sandboxes/sec), and rolls back (`28,417 ns`, ~35,000 rollbacks/sec) even a ~1 MiB warmed VM in constant time via OS Copy-on-Write with zero object-graph deserialization. Paired with deterministic fuel limits, strict cage memory caps, no JIT (`MAP_JIT`) pages unless the host turns the JIT on, and capability-only globals, untrusted plugin or LLM-generated code can even trigger OOM or infinite loops and rewind cleanly via `vm.withTransaction`.
 - **Modern cross-platform Swift 6 alternative to `JavaScriptCore`:** Zero C++ runtime, zero bundled ICU tables, and zero external SwiftPM dependencies. Compiles out of the box with SwiftPM (`from: "0.6.0"`) on **macOS, iOS, Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`)**. Share pre-shaped `JSRecord` structs, Swift classes with real JS prototype chains and `extends`, raw binary buffers (`JSReadView`, `DetachedBufferScope` via Swift 6 `~Copyable` lifetimes, 9 ns property reads), and native Swift `async`/`await` <-> JS `Promise` calls (`LockedJSVM`, `JSEventLoop`, opt-in Web/WinterCG globals).
 - **Direct TypeScript, JSX/TSX, `node_modules` resolution &amp; standalone binaries:** Parses and runs `.ts`, `.jsx`, and `.tsx` directly (classic and React 17+ automatic JSX runtimes, `@jsx`/`@jsxImportSource` pragmas), resolves `node_modules` (`package.json` `exports`/`imports`, scoped packages, symlinks, CommonJS interop), and uses `: number` and `TypedArray` annotations in C11 AOT for SIMD-friendly loops (**8.55x to 71.39x** faster than untyped JS AOT). Bundle JS/TS/TSX, ESM, CJS, and `node_modules` graphs into self-contained executables (`chamois build app.tsx -o myapp [--aot]`) on macOS (Mach-O), Linux (ELF), and Windows (PE), or emit App Store-safe static `.a` archives (`chamois compile-aot --target ios-arm64 --pgo app.cpuprofile --aot-size`).
@@ -351,7 +351,7 @@ All macOS numbers below were measured on Apple Silicon (Apple M5 Pro, arm64 macO
 
 ### V8 Benchmark Suite v7 (Unmodified JS, Embeddable JIT-less Engines)
 
-Unmodified 8-suite `v8-v7` composite score across embeddable JIT-less JS engines on Apple M5 Pro (higher is faster; median of 3 alternating runs in `-c release` with `CHAMOIS_FAST_BUILD=1`; `expo/ibex` `37ee91bc` compiled with `--script` and run with `--no-lockdown --max-heap-mb 512` so `Splay` does not hit its default heap cap). Opt-in desktop ARM64 JIT tiers (compiled out on iOS) are included separately in the breakdown table below:
+Unmodified 8-suite `v8-v7` composite score across embeddable JIT-less JS engines on Apple M5 Pro (higher is faster; median of 3 alternating runs in `-c release` with `CHAMOIS_FAST_BUILD=1`; `expo/ibex` `195beea5` compiled with `--script` and run with `--no-lockdown --max-heap-mb 512` so `Splay` does not hit its default heap cap). Opt-in desktop ARM64 JIT tiers (compiled out on iOS) are included separately in the breakdown table below:
 
 <p align="center">
   <img alt="Chamois V8 Benchmark Suite v7 results on Apple M5 Pro" src="assets/bench-v8-v7.svg" width="100%">
@@ -362,16 +362,16 @@ Unmodified 8-suite `v8-v7` composite score across embeddable JIT-less JS engines
 
 | Engine | Score | Richards | DeltaBlue | Crypto | RayTrace | EarleyBoyer | RegExp | Splay | NavierStokes |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Chamois (AOT, JIT off)** | **38,936** | 10,178 | 18,520 | 43,860 | 36,851 | 43,179 | 36,439 | 44,567 | 247,234 |
-| Ibex (AOT, JIT off, `37ee91bc`) | 27,346 | 6,997 | 8,258 | 46,544 | 14,032 | 30,157 | 29,395 | 47,297 | 197,669 |
-| **Chamois (Interpreter, JIT off)** | **13,005** | 4,879 | 8,470 | 7,702 | 14,211 | 22,278 | 27,730 | 22,703 | 12,898 |
-| Ibex (Interpreter, JIT off, `37ee91bc`) | 12,266 | 5,828 | 6,962 | 4,528 | 21,682 | 24,225 | 26,510 | 24,863 | 8,057 |
-| Static Hermes (AOT, `-O`) | 8,207 | 5,532 | 5,296 | 8,394 | 14,623 | 17,684 | 2,338 | 13,642 | 10,148 |
-| Hermes (Interpreter) | 6,385 | 3,287 | 3,749 | 5,645 | 11,384 | 13,703 | 2,375 | 12,260 | 8,738 |
-| V8 (JIT off, Node.js `--jitless`) | 6,230 | 3,011 | 3,385 | 2,923 | 9,546 | 14,143 | 7,539 | 16,950 | 4,414 |
-| JSC (JIT off, `jsc --useJIT=false`) | 5,214 | 3,498 | 3,016 | 4,077 | 7,407 | 10,304 | 2,073 | 16,510 | 4,858 |
-| *Ibex Opt-In JIT (`--jit`, ARM64, `37ee91bc`)* | *47,812* | *23,762* | *33,568* | *47,371* | *50,319* | *32,817* | *50,286* | *75,094* | *115,900* |
-| ***Chamois Opt-In JIT (`--jit`, ARM64)*** | ***24,501*** | *8,614* | *13,944* | *23,760* | *40,585* | *36,533* | *31,184* | *28,367* | *34,691* |
+| **Chamois (AOT, JIT off)** | **41,826** | 10,548 | 19,340 | 45,760 | 46,767 | 47,173 | 38,587 | 45,537 | 258,810 |
+| Ibex (AOT, JIT off, `195beea5`) | 20,493 | 4,332 | 4,148 | 36,765 | 12,198 | 18,822 | 21,526 | 44,926 | 212,064 |
+| **Chamois (Interpreter, JIT off)** | **14,403** | 5,313 | 8,456 | 7,572 | 22,104 | 22,937 | 28,758 | 28,017 | 13,329 |
+| Ibex (Interpreter, JIT off, `195beea5`) | 10,707 | 4,787 | 5,865 | 3,611 | 19,349 | 20,668 | 21,499 | 24,488 | 8,089 |
+| Static Hermes (AOT, `-O`, `ad4b25d2`) | 8,059 | 5,288 | 5,131 | 8,193 | 14,800 | 17,390 | 2,352 | 13,356 | 9,903 |
+| Hermes (Interpreter, `ad4b25d2`) | 6,305 | 3,213 | 3,451 | 5,664 | 10,952 | 13,503 | 2,409 | 12,134 | 9,201 |
+| V8 (JIT off, Node.js `--jitless`) | 6,089 | 2,977 | 3,223 | 2,892 | 9,388 | 13,801 | 7,320 | 16,372 | 4,386 |
+| JSC (JIT off, `jsc --useJIT=false`) | 5,536 | 3,544 | 3,108 | 4,280 | 7,994 | 11,641 | 2,223 | 16,787 | 5,388 |
+| ***Chamois Opt-In JIT (`--jit`, ARM64)*** | ***47,625*** | *21,912* | *27,161* | *42,820* | *71,113* | *43,201* | *36,585* | *34,153* | *270,533* |
+| *Ibex Opt-In JIT (`--jit`, ARM64, `195beea5`)* | *46,778* | *25,594* | *34,011* | *48,844* | *57,645* | *31,980* | *31,793* | *76,805* | *119,787* |
 
 </details>
 
