@@ -1816,37 +1816,36 @@ extension JSVM {
             let mark = vm.pushTempRoot(thisVal)
             let sepArgIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let sep: String
+            var separator = WTF8Builder()
             if sepArgIdx < 0 || vm.tempRoot(at: sepArgIdx).isUndefined {
-                sep = ","
+                separator.append(",")
             } else {
                 do {
-                    sep = try vm.toJSString(vm.tempRoot(at: sepArgIdx))
+                    try vm.appendString(of: vm.tempRoot(at: sepArgIdx), to: &separator)
                 } catch {
                     vm.iteratorCloseAbrupt(vm.tempRoot(at: mark))
                     throw error
                 }
             }
             let nxIdx = vm.pushTempRoot(try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: nextAtom))
-            var parts: [String] = []
+            var out = WTF8Builder()
+            var isFirst = true
             while true {
                 try checkIterFuel(vm)
                 guard let val = try iteratorStepValue(vm, iterIdx: mark, nextIdx: nxIdx) else {
-                    return try vm.allocString(parts.joined(separator: sep))
+                    return try vm.allocString(out)
                 }
-                if val.isUndefined || val.isNull {
-                    parts.append("")
-                } else {
+                if !isFirst { separator.bytes.withUnsafeBufferPointer { out.append($0) } }
+                isFirst = false
+                if !val.isUndefined && !val.isNull {
                     let valIdx = vm.pushTempRoot(val)
-                    let s: String
                     do {
-                        s = try vm.toJSString(vm.tempRoot(at: valIdx))
+                        try vm.appendString(of: vm.tempRoot(at: valIdx), to: &out)
                     } catch {
                         vm.iteratorCloseAbrupt(vm.tempRoot(at: mark))
                         throw error
                     }
                     vm.popTempRoots(to: valIdx)
-                    parts.append(s)
                 }
             }
         }, name: "join", length: 1), attrs: .builtinMethod)

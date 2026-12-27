@@ -2579,11 +2579,11 @@ extension JSVM {
 
         let trimStartFn = try registerNativeFunction({ vm, thisVal, _ in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.trimStart called on null or undefined") }
-            return try vm.allocString(JSVM.trimJSWhitespaceStart(try vm.toJSString(thisVal)))
+            return try vm.trimmedString(thisVal, start: true, end: false)
         }, name: "trimStart", length: 0)
         let trimEndFn = try registerNativeFunction({ vm, thisVal, _ in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.trimEnd called on null or undefined") }
-            return try vm.allocString(JSVM.trimJSWhitespaceEnd(try vm.toJSString(thisVal)))
+            return try vm.trimmedString(thisVal, start: false, end: true)
         }, name: "trimEnd", length: 0)
         try defineBuiltin(strProtoVal, name: "trimStart", value: trimStartFn, attrs: .builtinMethod)
         try defineBuiltin(strProtoVal, name: "trimLeft", value: trimStartFn, attrs: .builtinMethod)
@@ -2597,13 +2597,13 @@ extension JSVM {
             let mark = vm.tempRoots.count
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let s = try vm.toJSString(thisVal)
+            let sIdx = vm.pushTempRoot(try vm.toJSStringValue(thisVal))
             let form = (a0 < 0 || vm.tempRoot(at: a0).isUndefined) ? "NFC" : try vm.toJSString(vm.tempRoot(at: a0))
             switch form {
-            case "NFC": return try vm.allocString(s.precomposedStringWithCanonicalMapping)
-            case "NFD": return try vm.allocString(s.decomposedStringWithCanonicalMapping)
-            case "NFKC": return try vm.allocString(s.precomposedStringWithCompatibilityMapping)
-            case "NFKD": return try vm.allocString(s.decomposedStringWithCompatibilityMapping)
+            case "NFC": return try vm.mapString(vm.tempRoot(at: sIdx)) { $0.precomposedStringWithCanonicalMapping }
+            case "NFD": return try vm.mapString(vm.tempRoot(at: sIdx)) { $0.decomposedStringWithCanonicalMapping }
+            case "NFKC": return try vm.mapString(vm.tempRoot(at: sIdx)) { $0.precomposedStringWithCompatibilityMapping }
+            case "NFKD": return try vm.mapString(vm.tempRoot(at: sIdx)) { $0.decomposedStringWithCompatibilityMapping }
             default: throw VMError.jsException("RangeError: The normalization form should be one of NFC, NFD, NFKC, NFKD.")
             }
         }, name: "normalize", length: 0), attrs: .builtinMethod)

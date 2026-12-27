@@ -1449,23 +1449,19 @@ extension JSVM {
             let sepArgIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
             let len = try vm.getArrayLikeLengthThrowing(vm.tempRoot(at: mark))
-            let sepStr: String
+            var separator = WTF8Builder()
             if sepArgIdx < 0 || vm.tempRoot(at: sepArgIdx).isUndefined {
-                sepStr = ","
+                separator.append(",")
             } else {
-                sepStr = try vm.toJSString(vm.tempRoot(at: sepArgIdx))
+                try vm.appendString(of: vm.tempRoot(at: sepArgIdx), to: &separator)
             }
-            var parts: [String] = []
-            parts.reserveCapacity(min(len, 4096))
+            var out = WTF8Builder()
             for i in 0..<len {
+                if i > 0 { separator.bytes.withUnsafeBufferPointer { out.append($0) } }
                 let elem = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: Int64(i))
-                if elem.isUndefined || elem.isNull {
-                    parts.append("")
-                } else {
-                    parts.append(try vm.toJSString(elem))
-                }
+                if !elem.isUndefined && !elem.isNull { try vm.appendString(of: elem, to: &out) }
             }
-            return try vm.allocString(parts.joined(separator: sepStr))
+            return try vm.allocString(out)
         }, name: "join", length: 1), attrs: .builtinMethod)
         setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("join")), CH_NATIVE_FAST_ARRAY_JOIN)
         let arrToStringFn = try registerNativeFunction({ vm, thisVal, _ in
@@ -1773,8 +1769,7 @@ extension JSVM {
                 let desc = vm.symbolDescription(args[0]) ?? ""
                 return try vm.allocString("Symbol(\(desc))")
             }
-            let s = try vm.toJSString(args[0])
-            return try vm.allocString(s)
+            return try vm.toJSStringValue(args[0])
         }, name: "String", length: 1, isConstructor: true, constructor: { vm, _, args in
             let strVal = args.isEmpty ? try vm.allocString("") : try vm.toJSStringValue(args[0])
             let mark = vm.pushTempRoot(strVal)
@@ -2138,17 +2133,17 @@ extension JSVM {
         setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("split")), CH_NATIVE_FAST_STR_SPLIT)
         try defineBuiltin(strProtoVal, name: "toLowerCase", value: try registerNativeFunction({ vm, thisVal, _ in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.toLowerCase called on null or undefined") }
-            return try vm.allocString(JSVM.jsToLowerCase(try vm.toJSString(thisVal)))
+            return try vm.mapString(thisVal) { JSVM.jsToLowerCase($0) }
         }, name: "toLowerCase", length: 0), attrs: .builtinMethod)
         try defineBuiltin(strProtoVal, name: "toUpperCase", value: try registerNativeFunction({ vm, thisVal, _ in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.toUpperCase called on null or undefined") }
-            return try vm.allocString(try vm.toJSString(thisVal).uppercased())
+            return try vm.mapString(thisVal) { $0.uppercased() }
         }, name: "toUpperCase", length: 0), attrs: .builtinMethod)
         setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("toUpperCase")), CH_NATIVE_FAST_STR_TO_UPPER)
         setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("toLowerCase")), CH_NATIVE_FAST_STR_TO_LOWER)
         try defineBuiltin(strProtoVal, name: "trim", value: try registerNativeFunction({ vm, thisVal, _ in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.trim called on null or undefined") }
-            return try vm.allocString(JSVM.trimJSWhitespace(try vm.toJSString(thisVal)))
+            return try vm.trimmedString(thisVal, start: true, end: true)
         }, name: "trim", length: 0), attrs: .builtinMethod)
         setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("trim")), CH_NATIVE_FAST_STR_TRIM)
         let strIterProtoVal = JSValue.object(stringIterProto)
@@ -2200,18 +2195,22 @@ extension JSVM {
             let mark = vm.tempRoots.count
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let s = try vm.toJSString(thisVal)
+            var part = WTF8Builder()
+            try vm.appendString(of: thisVal, to: &part)
             let n = a0 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
             let cntD = n.isNaN ? 0.0 : trunc(n)
             if cntD < 0 || !cntD.isFinite {
                 throw VMError.jsException("RangeError: Invalid count value")
             }
-            if cntD == 0 || s.isEmpty { return try vm.allocString("") }
+            if cntD == 0 || part.bytes.isEmpty { return try vm.allocString("") }
             if cntD > Double(1 << 22) {
                 throw VMError.jsException("RangeError: Invalid count value")
             }
             let count = Int(cntD)
-            return try vm.allocString(String(repeating: s, count: count))
+            var out = WTF8Builder()
+            out.reserveCapacity(part.bytes.count * count)
+            part.bytes.withUnsafeBufferPointer { for _ in 0..<count { out.append($0) } }
+            return try vm.allocString(out)
         }, name: "repeat", length: 1), attrs: .builtinMethod)
         setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("repeat")), CH_NATIVE_FAST_STR_REPEAT)
         try defineBuiltin(strProtoVal, name: "concat", value: try registerNativeFunction({ vm, thisVal, args in
@@ -3445,9 +3444,9 @@ extension JSVM {
         setNativeFastKind(getGlobal("__ch_tpl_prim"), CH_NATIVE_FAST_TPL_PRIM)
         try setGlobal("__ch_tpl_concat", try registerNativeFunction { vm, _, args in
             if args.isEmpty { return try vm.allocString("") }
-            var out = ""
+            var out = WTF8Builder()
             for i in 0..<args.count {
-                out.append(try vm.toJSString(args[i]))
+                try vm.appendString(of: args[i], to: &out)
             }
             return try vm.allocString(out)
         })

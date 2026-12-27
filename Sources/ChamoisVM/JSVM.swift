@@ -11427,16 +11427,6 @@ public final class JSVM: GCRootVisitor {
         return String(scalars[start..<scalars.endIndex])
     }
 
-    static func trimJSWhitespaceEnd(_ s: String) -> String {
-        let scalars = s.unicodeScalars
-        var end = scalars.endIndex
-        while end > scalars.startIndex {
-            let prev = scalars.index(before: end)
-            if isJSWhitespace(scalars[prev]) { end = prev } else { break }
-        }
-        return String(scalars[scalars.startIndex..<end])
-    }
-
     enum PrimitiveHint {
         case `default`
         case number

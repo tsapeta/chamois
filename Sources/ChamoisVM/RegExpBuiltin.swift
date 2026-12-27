@@ -28,6 +28,8 @@ extension JSVM {
 
     func toJSStringValue(_ val: JSValue) throws -> JSValue {
         if val.isString && !isSymbolValue(val) { return val }
+        // Not through `toJSString`: the string of an object can have lone surrogates.
+        if val.isObject || val.isClosure { return try toJSStringValue(toPrimitiveThrowing(val, hint: .string)) }
         let s = try toJSString(val)
         return try allocString(s)
     }
