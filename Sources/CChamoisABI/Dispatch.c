@@ -16002,8 +16002,26 @@ int32_t chamois_dispatch_resume(
 }
 #endif /* CH_HAVE_TAIL_DISPATCH */
 
+/* What a walk over canonical code needs to know about an opcode: the words after the first word, or
+ * CH_WALK_VARLEN when they depend on the instruction (ch_insn_word_count). CH_WALK_JUMP marks the
+ * jumps and ENTER_TRY. A table, since the load-time passes below read it for each instruction. */
+#define CH_WALK_EXTRA_WORDS 0x03u
+#define CH_WALK_VARLEN      0x40u
+#define CH_WALK_JUMP        0x80u
+static const uint8_t ch_walk_info[CH_OP_COUNT] = {
+    [CH_OP_GET_PROP] = 1, [CH_OP_SET_PROP] = 1, [CH_OP_CALL_METHOD] = 1,
+    [CH_OP_GET_GLOBAL] = 1, [CH_OP_SET_GLOBAL] = 1,
+    [CH_OP_SWITCH_INT] = CH_WALK_VARLEN, [CH_OP_SWITCH_STR] = CH_WALK_VARLEN,
+    [CH_OP_JMP] = CH_WALK_JUMP, [CH_OP_JMP_FALSE] = CH_WALK_JUMP, [CH_OP_JMP_TRUE] = CH_WALK_JUMP,
+    [CH_OP_ENTER_TRY] = CH_WALK_JUMP,
+};
+
+/* The length in words of the instruction with the canonical opcode canonOp and the first word w. */
 static inline uint32_t ch_interp_insn_words(uint32_t canonOp, uint32_t w) {
-    return ch_insn_word_count((w & ~0xffu) | (canonOp & 0xffu));
+    if (canonOp >= CH_OP_COUNT) return 1u;
+    const uint32_t info = ch_walk_info[canonOp];
+    if (info & CH_WALK_VARLEN) return ch_insn_word_count((w & ~0xffu) | canonOp);
+    return 1u + (info & CH_WALK_EXTRA_WORDS);
 }
 
 /* The fused opcode (CH_XOP_ITER_STEP*) for the iterator step whose CALL is at pc, or 0. *end gets the
@@ -16069,64 +16087,36 @@ static uint32_t ch_fuse_iter_moves(const uint32_t *code, uint32_t codeLen, uint3
     return 0;
 }
 
-/* Forward jump threading: a JMP_FALSE / JMP_TRUE whose forward target is another JMP_FALSE /
+/* Handles the jump or ENTER_TRY at pc for chamois_interp_fuse. Returns 1 when it leads to pc 0.
+ *
+ * Forward jump threading: a JMP_FALSE / JMP_TRUE whose forward target is another JMP_FALSE /
  * JMP_TRUE on the same register goes straight to where that one leads, since nothing runs in
  * between and the register still holds the value that made the first jump (`a && b` chains in a
  * condition). Only forward targets, so the fuel charges of backward jumps stay the same. The fused
  * handlers read jump offsets from the jump words, so they see the new offsets. */
-static void ch_fuse_thread_jumps(uint32_t *code, uint32_t codeLen) {
-    uint32_t pc = 0;
-    while (pc < codeLen) {
-        const uint32_t w = code[pc];
-        const uint32_t op = OP_OF(w);
-        if (op >= CH_OP_COUNT) {
-            pc++;
-            continue;
+static inline int ch_fuse_visit_jump(uint32_t *code, uint32_t codeLen, uint32_t pc) {
+    const uint32_t w = code[pc];
+    const uint32_t op = OP_OF(w);
+    if (SBX_OF(w) < 0) return (int64_t)pc + 1 + (int64_t)SBX_OF(w) == 0;
+    if (op != CH_OP_JMP_FALSE && op != CH_OP_JMP_TRUE) return 0;
+    const int whenTrue = op == CH_OP_JMP_TRUE;
+    uint32_t t = pc + 1u + (uint32_t)SBX_OF(w);
+    for (int hops = 0; hops < 8 && t < codeLen; hops++) {
+        const uint32_t tw = code[t];
+        const uint32_t top = OP_OF(tw);
+        if ((top != CH_OP_JMP_FALSE && top != CH_OP_JMP_TRUE) || A_OF(tw) != A_OF(w)) break;
+        if ((top == CH_OP_JMP_TRUE) == whenTrue) {
+            if (SBX_OF(tw) < 0) break;
+            t = t + 1u + (uint32_t)SBX_OF(tw);
+        } else {
+            t = t + 1u;
         }
-        if ((op == CH_OP_JMP_FALSE || op == CH_OP_JMP_TRUE) && SBX_OF(w) >= 0) {
-            const int whenTrue = op == CH_OP_JMP_TRUE;
-            uint32_t t = pc + 1u + (uint32_t)SBX_OF(w);
-            for (int hops = 0; hops < 8 && t < codeLen; hops++) {
-                const uint32_t tw = code[t];
-                const uint32_t top = OP_OF(tw);
-                if ((top != CH_OP_JMP_FALSE && top != CH_OP_JMP_TRUE) || A_OF(tw) != A_OF(w)) break;
-                if ((top == CH_OP_JMP_TRUE) == whenTrue) {
-                    if (SBX_OF(tw) < 0) break;
-                    t = t + 1u + (uint32_t)SBX_OF(tw);
-                } else {
-                    t = t + 1u;
-                }
-            }
-            const uint32_t off = t - (pc + 1u);
-            if (t < codeLen && off <= (uint32_t)INT16_MAX && off != (uint32_t)SBX_OF(w)) {
-                code[pc] = (w & 0xffffu) | (off << 16);
-            }
-        }
-        pc += ch_interp_insn_words(op, w);
     }
-}
-
-/* Writes CH_XOP_UNDEF_PROLOGUE over the first word of the run of LOAD_IMM undefined at pc 0, when
- * the run has 2 to 255 instructions and no jump or catch target is pc 0. */
-static void ch_fuse_undef_prologue(uint32_t *code, uint32_t codeLen) {
-    uint32_t run = 0;
-    uint32_t minReg = 255u;
-    while (run < codeLen && run < 255u && OP_OF(code[run]) == CH_OP_LOAD_IMM && B_OF(code[run]) == 0u) {
-        if (A_OF(code[run]) < minReg) minReg = A_OF(code[run]);
-        run++;
+    const uint32_t off = t - (pc + 1u);
+    if (t < codeLen && off <= (uint32_t)INT16_MAX && off != (uint32_t)SBX_OF(w)) {
+        code[pc] = (w & 0xffffu) | (off << 16);
     }
-    if (run < 2u) return;
-    uint32_t pc = 0;
-    while (pc < codeLen) {
-        const uint32_t w = code[pc];
-        const uint32_t op = OP_OF(w);
-        if (op >= CH_OP_COUNT) return;
-        if (op == CH_OP_JMP || op == CH_OP_JMP_FALSE || op == CH_OP_JMP_TRUE || op == CH_OP_ENTER_TRY) {
-            if ((int64_t)pc + 1 + (int64_t)SBX_OF(w) == 0) return;
-        }
-        pc += ch_interp_insn_words(op, w);
-    }
-    code[0] = (uint32_t)CH_XOP_UNDEF_PROLOGUE | ((uint32_t)A_OF(code[0]) << 8) | (run << 16) | (minReg << 24);
+    return 0;
 }
 
 static const uint32_t ch_interp_prep_stub_word = (uint32_t)CH_XOP_FUSE_ENTRY;
@@ -17202,18 +17192,32 @@ static void ch_interp_fuse_lazy_args(ChFuncMeta *fm) {
     }
 }
 
+/* The pair pass: `code` holds canonical instructions, except for words that an earlier pass already
+ * rewrote. It selects on the first opcode, since most instructions start no fusion: a function runs
+ * this pass once, when it becomes warm, and app startup makes hundreds of functions warm.
+ * Within one opcode, the first test that matches wins. */
 void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, uint32_t valueAtom) {
-    ch_fuse_thread_jumps(code, codeLen);
-    ch_fuse_undef_prologue(code, codeLen);
+    /* CH_XOP_UNDEF_PROLOGUE goes over the first word of the run of LOAD_IMM undefined at pc 0, when
+     * the run has 2 to 255 instructions, no jump or catch target is pc 0, and no earlier pass rewrote
+     * an instruction. The loop below finds the jumps; it fuses nothing at pc 0 of such a run. */
+    uint32_t run = 0;
+    uint32_t minReg = 255u;
+    while (run < codeLen && run < 255u && OP_OF(code[run]) == CH_OP_LOAD_IMM && B_OF(code[run]) == 0u) {
+        if (A_OF(code[run]) < minReg) minReg = A_OF(code[run]);
+        run++;
+    }
+    int prologue = run >= 2u;
     uint32_t pc = 0;
     while (pc < codeLen) {
         const uint32_t w1 = code[pc];
         const uint32_t op1 = OP_OF(w1);
         if (op1 >= CH_OP_COUNT) {
             /* Already rewritten (e.g. lazy arguments pass) or unverified input: skip its words. */
+            prologue = 0;
             pc += (op1 == CH_XOP_CALL_APPLY_LAZY_ARGS || op1 == CH_XOP_GET_PROP_PROTO) ? 2u : 1u;
             continue;
         }
+        if ((ch_walk_info[op1] & CH_WALK_JUMP) && ch_fuse_visit_jump(code, codeLen, pc)) prologue = 0;
         const uint32_t pc2 = pc + ch_interp_insn_words(op1, w1);
         if (pc2 >= codeLen) {
             break;
@@ -17231,7 +17235,9 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
 
         uint32_t fused = 0;
         uint32_t fusedEnd = pc2 + len2; /* first word after the fused instructions */
-        if (op1 == CH_OP_LOAD_INT || op1 == CH_OP_LOAD_CONST) {
+        switch (op1) {
+        case CH_OP_LOAD_INT:
+        case CH_OP_LOAD_CONST: {
             const int isInt = op1 == CH_OP_LOAD_INT;
             const uint32_t k = A_OF(w1);
             if (C_OF(w2) == k && B_OF(w2) != k) {
@@ -17302,298 +17308,136 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
             } else if (isInt && SBX_OF(w1) >= 0 && op2 == CH_OP_GET_ELEM && C_OF(w2) == k && B_OF(w2) != k) {
                 fused = CH_XOP_KI_GET_ELEM;
             }
-        } else if (op1 == CH_OP_INC_REG && op2 == CH_OP_GET_ELEM && C_OF(w2) == A_OF(w1) && B_OF(w2) != A_OF(w1)) {
-            const uint32_t pc3 = pc2 + len2;
-            if (pc3 < codeLen && OP_OF(code[pc3]) == CH_OP_ADD &&
-                (B_OF(code[pc3]) == A_OF(w2) || C_OF(code[pc3]) == A_OF(w2))) {
-                fused = CH_XOP_INC_GET_ELEM_ADD;
-                fusedEnd = pc3 + 1u;
-            } else {
-                fused = CH_XOP_INC_GET_ELEM;
-            }
-        } else if (op1 == CH_OP_MOVE && op2 == CH_OP_INC_REG && A_OF(w1) != B_OF(w1) && A_OF(w2) == B_OF(w1)) {
-            const uint32_t pc3 = pc2 + len2;
-            if (pc3 < codeLen && OP_OF(code[pc3]) == CH_OP_GET_ELEM &&
-                C_OF(code[pc3]) == A_OF(w1) && B_OF(code[pc3]) != A_OF(w1) && B_OF(code[pc3]) != B_OF(w1)) {
-                const uint32_t w3 = code[pc3];
-                if (pc3 + 2u < codeLen && OP_OF(code[pc3 + 1u]) == CH_OP_LOAD_INT &&
-                    A_OF(code[pc3 + 1u]) != A_OF(w3) && OP_OF(code[pc3 + 2u]) == CH_OP_SHR &&
-                    B_OF(code[pc3 + 2u]) == A_OF(w3) && C_OF(code[pc3 + 2u]) == A_OF(code[pc3 + 1u])) {
-                    fused = CH_XOP_POSTINC_GET_ELEM_KI_SHR;
-                    fusedEnd = pc3 + 3u;
-                } else {
-                    fused = CH_XOP_POSTINC_GET_ELEM;
-                    fusedEnd = pc3 + 1u;
-                }
-            } else {
-                fused = CH_XOP_POSTINC;
-            }
-        } else if (op1 == CH_OP_MOVE && op2 == CH_OP_GET_ELEM &&
-                   !(pc2 + 1u < codeLen &&
-                     ((OP_OF(code[pc2 + 1u]) == CH_OP_ADD &&
-                       (B_OF(code[pc2 + 1u]) == A_OF(w2) || C_OF(code[pc2 + 1u]) == A_OF(w2))) ||
-                      (OP_OF(code[pc2 + 1u]) == CH_OP_LOAD_INT && pc2 + 2u < codeLen &&
-                       OP_OF(code[pc2 + 2u]) == CH_OP_BIT_AND &&
-                       B_OF(code[pc2 + 2u]) == A_OF(w2) && C_OF(code[pc2 + 2u]) == A_OF(code[pc2 + 1u]))))) {
-            fused = CH_XOP_MOVE_GET_ELEM;
-        } else if (op1 == CH_OP_GET_ELEM) {
-            if (op2 == CH_OP_ADD && (B_OF(w2) == A_OF(w1) || C_OF(w2) == A_OF(w1))) {
-                fused = CH_XOP_GET_ELEM_ADD;
-            } else if (op2 == CH_OP_LOAD_INT && A_OF(w2) != A_OF(w1) && pc2 + 1u < codeLen &&
-                       OP_OF(code[pc2 + 1u]) == CH_OP_BIT_AND &&
-                       B_OF(code[pc2 + 1u]) == A_OF(w1) && C_OF(code[pc2 + 1u]) == A_OF(w2)) {
-                fused = CH_XOP_GET_ELEM_KI_AND;
-                fusedEnd = pc2 + 2u;
-            }
-        } else if (op1 == CH_OP_MUL && op2 == CH_OP_ADD && (B_OF(w2) == A_OF(w1) || C_OF(w2) == A_OF(w1))) {
-            const uint32_t pc3 = pc2 + len2;
-            if (pc3 < codeLen && OP_OF(code[pc3]) == CH_OP_MUL &&
-                (B_OF(code[pc3]) == A_OF(w2) || C_OF(code[pc3]) == A_OF(w2))) {
-                fused = CH_XOP_MUL_ADD_MUL;
-                fusedEnd = pc3 + 1u;
-            } else {
-                fused = CH_XOP_MUL_ADD;
-            }
-        } else if (op1 == CH_OP_MUL && op2 == CH_OP_MUL && A_OF(w2) != A_OF(w1) &&
-                   pc2 + len2 < codeLen && OP_OF(code[pc2 + len2]) == CH_OP_ADD &&
-                   ((B_OF(code[pc2 + len2]) == A_OF(w1) && C_OF(code[pc2 + len2]) == A_OF(w2)) ||
-                    (B_OF(code[pc2 + len2]) == A_OF(w2) && C_OF(code[pc2 + len2]) == A_OF(w1)))) {
-            fused = CH_XOP_MUL2_ADD;
-            fusedEnd = pc2 + len2 + 1u;
-        } else if (op1 == CH_OP_SET_ELEM && op2 == CH_OP_MOVE && B_OF(w2) == C_OF(w1)) {
-            fused = CH_XOP_SET_ELEM_MOVE;
-        } else if (op1 == CH_OP_NEW_OBJECT && op2 == CH_OP_SET_PROP && A_OF(w2) == A_OF(w1) && B_OF(w2) != A_OF(w1)) {
-            const uint32_t objReg = A_OF(w1);
-            const uint32_t inlineCap = B_OF(w1);
-            const uint32_t cap = inlineCap == 0u ? 4u : (inlineCap < 2u ? 2u : inlineCap);
-            const uint32_t maxProps = cap < 6u ? cap : 6u;
-            uint32_t count = 0u;
-            uint32_t scan = pc2;
-            while (count < maxProps && scan + 1u < codeLen &&
-                   OP_OF(code[scan]) == CH_OP_SET_PROP &&
-                   A_OF(code[scan]) == objReg && B_OF(code[scan]) != objReg) {
-                count++;
-                scan += 2u;
-            }
-            if (count >= 1u) {
-                code[pc] = (count << 24) | (w1 & 0x00ffff00u) | CH_XOP_NEW_OBJECT_PROPS;
-                pc = scan;
-                continue;
-            }
-        } else if (op1 == CH_OP_DEC_REG && op2 == CH_OP_LOAD_INT && A_OF(w2) != A_OF(w1) && pc2 + 2u < codeLen) {
-            const uint32_t w3 = code[pc2 + 1u];
-            const uint32_t op3 = OP_OF(w3);
-            const uint32_t w4 = code[pc2 + 2u];
-            if ((op3 == CH_OP_GE || op3 == CH_OP_GT) && B_OF(w3) == A_OF(w1) && C_OF(w3) == A_OF(w2) &&
-                OP_OF(w4) == CH_OP_JMP_FALSE && A_OF(w4) == A_OF(w3)) {
-                fused = (op3 == CH_OP_GE) ? CH_XOP_DEC_KI_GE_JF : CH_XOP_DEC_KI_GT_JF;
-                fusedEnd = pc2 + 3u;
-            }
-        } else if (op1 == CH_OP_JMP) {
-            const int64_t t = (int64_t)pc + 1 + SBX_OF(w1);
-            if (t >= 0 && t < (int64_t)pc && (uint64_t)t + 4u <= codeLen) {
-                const uint32_t hop = OP_OF(code[t]);
-                if (hop == CH_XOP_DEC_KI_GE_JF) {
-                    fused = CH_XOP_JMP_DEC_LOOP_GE;
-                    fusedEnd = pc2;
-                } else if (hop == CH_XOP_DEC_KI_GT_JF) {
-                    fused = CH_XOP_JMP_DEC_LOOP_GT;
-                    fusedEnd = pc2;
-                }
-            }
-        } else if ((op1 == CH_OP_MOVE || op1 == CH_OP_LOAD_IMM || op1 == CH_OP_LOAD_STR) &&
-                   op2 == CH_OP_SET_PROP && B_OF(w2) == A_OF(w1) && A_OF(w2) != A_OF(w1)) {
-            /* Store items (see L_x_ki_set_prop): the SET_PROP stores the register that the first
-             * instruction writes, into an object held in another register. */
-            fused = op1 == CH_OP_MOVE ? CH_XOP_MV_SET_PROP : (op1 == CH_OP_LOAD_IMM ? CH_XOP_IMM_SET_PROP : CH_XOP_STR_SET_PROP);
-        } else if (op1 >= CH_OP_LT && op1 <= CH_OP_STRICT_NEQ && A_OF(w2) == A_OF(w1)) {
-            if (op2 == CH_OP_JMP_FALSE || op2 == CH_OP_JMP_TRUE) {
-                fused = (op2 == CH_OP_JMP_FALSE ? CH_XOP_LT_JF : CH_XOP_LT_JT) + (op1 - CH_OP_LT);
-            }
-        } else if (op1 == CH_OP_INC_REG && op2 == CH_OP_JMP) {
-            fused = CH_XOP_INC_JMP;
-            /* A backward jump to a loop header that this pass already fused (see CH_XOP_INC_LOOP_*).
-             * Its fused opcode guarantees the header's shape: the compare (whose right operand is the
-             * constant register for KI and KC) and its JMP_FALSE follow. For LEN, the compare's right
-             * operand must be the GET_LENGTH result. */
-            const int64_t t = (int64_t)pc2 + 1 + SBX_OF(w2);
-            if (t >= 0 && t < (int64_t)pc && (uint64_t)t + 3u <= codeLen) {
-                const uint32_t h0 = code[t];
-                switch (OP_OF(h0)) {
-                    case CH_XOP_KI_LT_JF: fused = CH_XOP_INC_LOOP_KI_LT; break;
-                    case CH_XOP_KI_LE_JF: fused = CH_XOP_INC_LOOP_KI_LE; break;
-                    case CH_XOP_KC_LT_JF: fused = CH_XOP_INC_LOOP_KC_LT; break;
-                    case CH_XOP_KC_LE_JF: fused = CH_XOP_INC_LOOP_KC_LE; break;
-                    case CH_XOP_LT_JF: fused = CH_XOP_INC_LOOP_R_LT; break;
-                    case CH_XOP_LE_JF: fused = CH_XOP_INC_LOOP_R_LE; break;
-                    case CH_OP_GET_LENGTH: {
-                        const uint32_t h1 = code[t + 1];
-                        if (C_OF(h1) == A_OF(h0)) {
-                            if (OP_OF(h1) == CH_XOP_LT_JF) {
-                                fused = CH_XOP_INC_LOOP_LEN_LT;
-                            } else if (OP_OF(h1) == CH_XOP_LE_JF) {
-                                fused = CH_XOP_INC_LOOP_LEN_LE;
-                            }
-                        }
-                        break;
-                    }
-                    case CH_XOP_UPVAL_LOAD_CELL: {
-                        if ((uint64_t)t + 4u <= codeLen) {
-                            const uint32_t h1 = code[t + 1];
-                            const uint32_t h2 = code[t + 2];
-                            if (OP_OF(h1) == CH_OP_LOAD_CELL && C_OF(h2) == A_OF(h1)) {
-                                if (OP_OF(h2) == CH_XOP_LT_JF) {
-                                    fused = CH_XOP_INC_LOOP_UPVAL_LT;
-                                } else if (OP_OF(h2) == CH_XOP_LE_JF) {
-                                    fused = CH_XOP_INC_LOOP_UPVAL_LE;
-                                }
-                            }
-                        }
-                        break;
-                    }
-                    default:
-                        break;
-                }
-            }
-        } else if (op1 == CH_OP_CALL && op2 == CH_OP_GET_PROP) {
-            fused = ch_fuse_iter_step(code, codeLen, pc, doneAtom, valueAtom, &fusedEnd);
-        } else if (op1 == CH_OP_MOVE && op2 == CH_OP_MOVE && A_OF(w2) == A_OF(w1) + 1u) {
-            /* The argument MOVEs of a fused iterator step (see CH_XOP_ITER_MOVE3): the CALL gets its
-             * own fused opcode here as well, since the MOVE handler jumps straight to it. */
-            uint32_t callPc = 0, stepOp = 0, end = 0;
-            const uint32_t k = ch_fuse_iter_moves(code, codeLen, pc, doneAtom, valueAtom, &callPc, &stepOp, &end);
-            if (k != 0) {
-                code[callPc] = (code[callPc] & ~0xffu) | stepOp;
-                fused = k;
-                fusedEnd = end;
-            }
-        } else if (op1 == CH_OP_GET_PROP && op2 == CH_OP_LOAD_IMM && B_OF(w2) <= 1u &&
-                   A_OF(w2) != A_OF(w1) && pc2 + 2u < codeLen &&
-                   (OP_OF(code[pc2 + 1u]) == CH_OP_EQ || OP_OF(code[pc2 + 1u]) == CH_OP_NEQ) &&
-                   ((B_OF(code[pc2 + 1u]) == A_OF(w1) && C_OF(code[pc2 + 1u]) == A_OF(w2)) ||
-                    (B_OF(code[pc2 + 1u]) == A_OF(w2) && C_OF(code[pc2 + 1u]) == A_OF(w1))) &&
-                   (OP_OF(code[pc2 + 2u]) == CH_OP_JMP_FALSE || OP_OF(code[pc2 + 2u]) == CH_OP_JMP_TRUE) &&
-                   A_OF(code[pc2 + 2u]) == A_OF(code[pc2 + 1u])) {
-            fused = CH_XOP_GET_PROP_NULLISH_JMP;
-            fusedEnd = pc2 + 3u;
-        } else if (op1 == CH_OP_GET_PROP && op2 == CH_OP_GET_PROP) {
-            const uint32_t pc3 = pc2 + len2;
-            const uint8_t r1 = A_OF(w1), r2 = A_OF(w2);
-            if (pc3 < codeLen && r1 != r2 && r1 != B_OF(w2)) {
-                const uint32_t w3 = code[pc3];
-                const uint32_t op3 = OP_OF(w3);
-                if (op3 == CH_OP_ADD && ((B_OF(w3) == r1 && C_OF(w3) == r2) || (B_OF(w3) == r2 && C_OF(w3) == r1))) {
-                    fused = CH_XOP_GET_PROP2_ADD;
-                    fusedEnd = pc3 + 1u;
-                } else if (op3 == CH_OP_SUB && B_OF(w3) == r1 && C_OF(w3) == r2) {
-                    fused = CH_XOP_GET_PROP2_SUB;
-                    fusedEnd = pc3 + 1u;
-                } else if (op3 == CH_OP_MUL && ((B_OF(w3) == r1 && C_OF(w3) == r2) || (B_OF(w3) == r2 && C_OF(w3) == r1))) {
-                    fused = CH_XOP_GET_PROP2_MUL;
-                    fusedEnd = pc3 + 1u;
-                } else {
-                    fused = CH_XOP_GET_PROP2;
-                }
-            } else {
-                fused = CH_XOP_GET_PROP2;
-            }
-        } else if (op1 == CH_OP_GET_PROP && op2 == CH_OP_MUL && (B_OF(w2) == A_OF(w1) || C_OF(w2) == A_OF(w1))) {
-            fused = CH_XOP_GET_PROP_MUL;
-        } else if (op1 == CH_OP_ADD && op2 == CH_OP_LOAD_STR && A_OF(w2) != A_OF(w1) && pc2 + 1u < codeLen) {
-            const uint32_t w3 = code[pc2 + 1u];
-            if (OP_OF(w3) == CH_OP_ADD && B_OF(w3) == A_OF(w1) && C_OF(w3) == A_OF(w2) &&
-                (A_OF(w3) == A_OF(w1) ||
-                 ch_interp_reg_dead_soon_static(code, code + pc2 + 2u, code + codeLen, A_OF(w1)))) {
-                fused = CH_XOP_ADD_STR3;
-                fusedEnd = pc2 + 2u;
-            }
-        } else if (op1 == CH_OP_NEW_CLOSURE &&
-                   ((op2 == CH_OP_SET_CL_UPVAL && A_OF(w2) == A_OF(w1)) ||
-                    (op2 == CH_OP_GET_UPVAL && A_OF(w2) != A_OF(w1) && pc2 + 1u < codeLen &&
-                     OP_OF(code[pc2 + 1u]) == CH_OP_SET_CL_UPVAL &&
-                     A_OF(code[pc2 + 1u]) == A_OF(w1) && C_OF(code[pc2 + 1u]) == A_OF(w2)))) {
-            const uint8_t clReg = A_OF(w1);
-            uint32_t scan = pc2;
-            while (scan < codeLen) {
-                const uint32_t ws = code[scan];
-                const uint32_t ops = OP_OF(ws);
-                if (ops == CH_OP_SET_CL_UPVAL && A_OF(ws) == clReg) {
-                    scan += 1u;
-                } else if (ops == CH_OP_GET_UPVAL && A_OF(ws) != clReg && scan + 1u < codeLen &&
-                           OP_OF(code[scan + 1u]) == CH_OP_SET_CL_UPVAL &&
-                           A_OF(code[scan + 1u]) == clReg && C_OF(code[scan + 1u]) == A_OF(ws)) {
-                    scan += 2u;
-                } else {
-                    break;
-                }
-            }
-            fused = CH_XOP_NEW_CLOSURE_UPVALS;
-            fusedEnd = scan;
-        } else if (op1 == CH_OP_TYPEOF && op2 == CH_OP_LOAD_STR && A_OF(w2) != A_OF(w1)) {
-            const uint32_t pc3 = pc2 + len2;
-            if (pc3 < codeLen) {
-                const uint32_t w3 = code[pc3];
-                const uint32_t op3 = OP_OF(w3);
-                if ((op3 == CH_OP_STRICT_EQ || op3 == CH_OP_STRICT_NEQ) &&
-                    ((B_OF(w3) == A_OF(w1) && C_OF(w3) == A_OF(w2)) || (B_OF(w3) == A_OF(w2) && C_OF(w3) == A_OF(w1)))) {
-                    fused = CH_XOP_TYPEOF_IS;
-                    fusedEnd = pc3 + 1;
-                    if (pc3 + 1 < codeLen) {
-                        const uint32_t w4 = code[pc3 + 1];
-                        if ((OP_OF(w4) == CH_OP_JMP_FALSE || OP_OF(w4) == CH_OP_JMP_TRUE) && A_OF(w4) == A_OF(w3)) {
-                            fused = CH_XOP_TYPEOF_IS_JMP;
-                            fusedEnd = pc3 + 2;
-                        }
-                    }
-                }
-            }
-        } else if (op2 == CH_OP_MOVE && B_OF(w2) == A_OF(w1)) {
-            if (op1 == CH_OP_ADD) {
-                fused = CH_XOP_ADD_MOVE;
-            } else if (op1 == CH_OP_SUB) {
-                fused = CH_XOP_SUB_MOVE;
-            } else if (op1 == CH_OP_MUL) {
-                fused = CH_XOP_MUL_MOVE;
-            }
-        }
-
-        if (fused == 0) {
-            if ((op1 == CH_OP_LOAD_INT || op1 == CH_OP_LOAD_CONST || op1 == CH_OP_MOVE || op1 == CH_OP_LOAD_IMM ||
-                 op1 == CH_OP_LOAD_STR) &&
-                op2 == CH_OP_ARRAY_PUSH && B_OF(w2) == A_OF(w1) && A_OF(w2) != A_OF(w1)) {
+            if (fused == 0 && op2 == CH_OP_ARRAY_PUSH && B_OF(w2) == k && A_OF(w2) != k) {
                 /* Array items (see L_array_push): the ARRAY_PUSH appends the register that the
                  * first instruction writes, to an array held in another register. */
-                fused = op1 == CH_OP_LOAD_INT ? CH_XOP_KI_ARRAY_PUSH
-                      : op1 == CH_OP_LOAD_CONST ? CH_XOP_KC_ARRAY_PUSH
-                      : op1 == CH_OP_MOVE ? CH_XOP_MV_ARRAY_PUSH
-                      : op1 == CH_OP_LOAD_IMM ? CH_XOP_IMM_ARRAY_PUSH
-                      : CH_XOP_STR_ARRAY_PUSH;
-            } else if (op1 == CH_OP_LOAD_THIS && B_OF(w1) <= 1u && op2 == CH_OP_GET_PROP && B_OF(w2) == A_OF(w1)) {
-                fused = CH_XOP_THIS_GET_PROP;
-            } else if (op1 == CH_OP_LOAD_THIS && B_OF(w1) <= 1u && op2 == CH_OP_SET_PROP &&
-                       A_OF(w2) == A_OF(w1) && B_OF(w2) != A_OF(w1)) {
-                fused = CH_XOP_THIS_SET_PROP;
-            } else if (op1 == CH_OP_LOAD_THIS && B_OF(w1) <= 1u && op2 == CH_OP_CALL_METHOD && B_OF(w2) == A_OF(w1)) {
-                fused = CH_XOP_THIS_CALL_METHOD;
-            } else if (op1 == CH_OP_GET_UPVAL && op2 == CH_OP_LOAD_CELL && B_OF(w2) == A_OF(w1)) {
-                fused = CH_XOP_UPVAL_LOAD_CELL;
-            } else if (op1 == CH_OP_GET_UPVAL && op2 == CH_OP_STORE_CELL && A_OF(w2) == A_OF(w1)) {
-                fused = CH_XOP_UPVAL_STORE_CELL;
-            } else if (op1 == CH_OP_LOAD_IMM && (op2 == CH_OP_STRICT_EQ || op2 == CH_OP_STRICT_NEQ) &&
-                       (C_OF(w2) == A_OF(w1)) != (B_OF(w2) == A_OF(w1)) && pc2 + len2 < codeLen &&
-                       (OP_OF(code[pc2 + len2]) == CH_OP_JMP_FALSE || OP_OF(code[pc2 + len2]) == CH_OP_JMP_TRUE) &&
-                       A_OF(code[pc2 + len2]) == A_OF(w2)) {
-                fused = CH_XOP_IMM_STRICT_JMP;
-                fusedEnd = pc2 + len2 + 1;
-            } else if (op1 == CH_OP_LOAD_IMM && B_OF(w1) <= 1u && (op2 == CH_OP_EQ || op2 == CH_OP_NEQ) &&
-                       (C_OF(w2) == A_OF(w1)) != (B_OF(w2) == A_OF(w1)) && pc2 + len2 < codeLen &&
-                       (OP_OF(code[pc2 + len2]) == CH_OP_JMP_FALSE || OP_OF(code[pc2 + len2]) == CH_OP_JMP_TRUE) &&
-                       A_OF(code[pc2 + len2]) == A_OF(w2)) {
-                fused = CH_XOP_IMM_NULLISH_JMP;
-                fusedEnd = pc2 + len2 + 1;
-            } else if ((op1 == CH_OP_LOAD_IMM || op1 == CH_OP_MOVE) && op2 == CH_OP_RET) {
-                fused = op1 == CH_OP_LOAD_IMM ? CH_XOP_IMM_RET : CH_XOP_MOVE_RET;
-            } else if (op1 == CH_OP_MOVE && op2 == CH_OP_MOVE) {
+                fused = isInt ? CH_XOP_KI_ARRAY_PUSH : CH_XOP_KC_ARRAY_PUSH;
+            }
+            break;
+        }
+        case CH_OP_INC_REG:
+            if (op2 == CH_OP_GET_ELEM && C_OF(w2) == A_OF(w1) && B_OF(w2) != A_OF(w1)) {
+                const uint32_t pc3 = pc2 + len2;
+                if (pc3 < codeLen && OP_OF(code[pc3]) == CH_OP_ADD &&
+                    (B_OF(code[pc3]) == A_OF(w2) || C_OF(code[pc3]) == A_OF(w2))) {
+                    fused = CH_XOP_INC_GET_ELEM_ADD;
+                    fusedEnd = pc3 + 1u;
+                } else {
+                    fused = CH_XOP_INC_GET_ELEM;
+                }
+            } else if (op2 == CH_OP_JMP) {
+                fused = CH_XOP_INC_JMP;
+                /* A backward jump to a loop header that this pass already fused (see CH_XOP_INC_LOOP_*).
+                 * Its fused opcode guarantees the header's shape: the compare (whose right operand is the
+                 * constant register for KI and KC) and its JMP_FALSE follow. For LEN, the compare's right
+                 * operand must be the GET_LENGTH result. */
+                const int64_t t = (int64_t)pc2 + 1 + SBX_OF(w2);
+                if (t >= 0 && t < (int64_t)pc && (uint64_t)t + 3u <= codeLen) {
+                    const uint32_t h0 = code[t];
+                    switch (OP_OF(h0)) {
+                        case CH_XOP_KI_LT_JF: fused = CH_XOP_INC_LOOP_KI_LT; break;
+                        case CH_XOP_KI_LE_JF: fused = CH_XOP_INC_LOOP_KI_LE; break;
+                        case CH_XOP_KC_LT_JF: fused = CH_XOP_INC_LOOP_KC_LT; break;
+                        case CH_XOP_KC_LE_JF: fused = CH_XOP_INC_LOOP_KC_LE; break;
+                        case CH_XOP_LT_JF: fused = CH_XOP_INC_LOOP_R_LT; break;
+                        case CH_XOP_LE_JF: fused = CH_XOP_INC_LOOP_R_LE; break;
+                        case CH_OP_GET_LENGTH: {
+                            const uint32_t h1 = code[t + 1];
+                            if (C_OF(h1) == A_OF(h0)) {
+                                if (OP_OF(h1) == CH_XOP_LT_JF) {
+                                    fused = CH_XOP_INC_LOOP_LEN_LT;
+                                } else if (OP_OF(h1) == CH_XOP_LE_JF) {
+                                    fused = CH_XOP_INC_LOOP_LEN_LE;
+                                }
+                            }
+                            break;
+                        }
+                        case CH_XOP_UPVAL_LOAD_CELL: {
+                            if ((uint64_t)t + 4u <= codeLen) {
+                                const uint32_t h1 = code[t + 1];
+                                const uint32_t h2 = code[t + 2];
+                                if (OP_OF(h1) == CH_OP_LOAD_CELL && C_OF(h2) == A_OF(h1)) {
+                                    if (OP_OF(h2) == CH_XOP_LT_JF) {
+                                        fused = CH_XOP_INC_LOOP_UPVAL_LT;
+                                    } else if (OP_OF(h2) == CH_XOP_LE_JF) {
+                                        fused = CH_XOP_INC_LOOP_UPVAL_LE;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        default:
+                            break;
+                    }
+                }
+            }
+            break;
+        case CH_OP_DEC_REG:
+            if (op2 == CH_OP_LOAD_INT && A_OF(w2) != A_OF(w1) && pc2 + 2u < codeLen) {
+                const uint32_t w3 = code[pc2 + 1u];
+                const uint32_t op3 = OP_OF(w3);
+                const uint32_t w4 = code[pc2 + 2u];
+                if ((op3 == CH_OP_GE || op3 == CH_OP_GT) && B_OF(w3) == A_OF(w1) && C_OF(w3) == A_OF(w2) &&
+                    OP_OF(w4) == CH_OP_JMP_FALSE && A_OF(w4) == A_OF(w3)) {
+                    fused = (op3 == CH_OP_GE) ? CH_XOP_DEC_KI_GE_JF : CH_XOP_DEC_KI_GT_JF;
+                    fusedEnd = pc2 + 3u;
+                }
+            }
+            break;
+        case CH_OP_MOVE:
+            switch (op2) {
+            case CH_OP_INC_REG:
+                if (A_OF(w1) != B_OF(w1) && A_OF(w2) == B_OF(w1)) {
+                    const uint32_t pc3 = pc2 + len2;
+                    if (pc3 < codeLen && OP_OF(code[pc3]) == CH_OP_GET_ELEM &&
+                        C_OF(code[pc3]) == A_OF(w1) && B_OF(code[pc3]) != A_OF(w1) && B_OF(code[pc3]) != B_OF(w1)) {
+                        const uint32_t w3 = code[pc3];
+                        if (pc3 + 2u < codeLen && OP_OF(code[pc3 + 1u]) == CH_OP_LOAD_INT &&
+                            A_OF(code[pc3 + 1u]) != A_OF(w3) && OP_OF(code[pc3 + 2u]) == CH_OP_SHR &&
+                            B_OF(code[pc3 + 2u]) == A_OF(w3) && C_OF(code[pc3 + 2u]) == A_OF(code[pc3 + 1u])) {
+                            fused = CH_XOP_POSTINC_GET_ELEM_KI_SHR;
+                            fusedEnd = pc3 + 3u;
+                        } else {
+                            fused = CH_XOP_POSTINC_GET_ELEM;
+                            fusedEnd = pc3 + 1u;
+                        }
+                    } else {
+                        fused = CH_XOP_POSTINC;
+                    }
+                }
+                break;
+            case CH_OP_GET_ELEM:
+                if (!(pc2 + 1u < codeLen &&
+                      ((OP_OF(code[pc2 + 1u]) == CH_OP_ADD &&
+                        (B_OF(code[pc2 + 1u]) == A_OF(w2) || C_OF(code[pc2 + 1u]) == A_OF(w2))) ||
+                       (OP_OF(code[pc2 + 1u]) == CH_OP_LOAD_INT && pc2 + 2u < codeLen &&
+                        OP_OF(code[pc2 + 2u]) == CH_OP_BIT_AND &&
+                        B_OF(code[pc2 + 2u]) == A_OF(w2) && C_OF(code[pc2 + 2u]) == A_OF(code[pc2 + 1u]))))) {
+                    fused = CH_XOP_MOVE_GET_ELEM;
+                }
+                break;
+            case CH_OP_SET_PROP:
+                if (B_OF(w2) == A_OF(w1) && A_OF(w2) != A_OF(w1)) fused = CH_XOP_MV_SET_PROP; /* store item */
+                break;
+            case CH_OP_ARRAY_PUSH:
+                if (B_OF(w2) == A_OF(w1) && A_OF(w2) != A_OF(w1)) fused = CH_XOP_MV_ARRAY_PUSH; /* array item */
+                break;
+            case CH_OP_RET:
+                fused = CH_XOP_MOVE_RET;
+                break;
+            case CH_OP_MOVE: {
+                if (A_OF(w2) == A_OF(w1) + 1u) {
+                    /* The argument MOVEs of a fused iterator step (see CH_XOP_ITER_MOVE3): the CALL gets its
+                     * own fused opcode here as well, since the MOVE handler jumps straight to it. */
+                    uint32_t callPc = 0, stepOp = 0, end = 0;
+                    const uint32_t k = ch_fuse_iter_moves(code, codeLen, pc, doneAtom, valueAtom, &callPc, &stepOp, &end);
+                    if (k != 0) {
+                        code[callPc] = (code[callPc] & ~0xffu) | stepOp;
+                        fused = k;
+                        fusedEnd = end;
+                    }
+                }
+                if (fused != 0) break;
                 /* Leave the second MOVE to its own fusion when it starts a store item, an array
                  * item, a MOVE + RET, or the MOVEs of an iterator step. The second MOVE is not
                  * fused, so a jump to it runs it as usual. */
@@ -17606,15 +17450,246 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
                     fused = CH_XOP_MOVE2;
                     fusedEnd = pc3;
                 }
-            } else if (op1 == CH_OP_MOVE && op2 == CH_OP_CALL) {
+                break;
+            }
+            case CH_OP_CALL: {
                 /* A CALL that starts a fused iterator step keeps that fusion instead. */
                 uint32_t end = 0;
                 if (ch_fuse_iter_step(code, codeLen, pc2, doneAtom, valueAtom, &end) == 0) {
                     fused = CH_XOP_MOVE_CALL;
                 }
-            } else if (op1 == CH_OP_MOVE && op2 == CH_OP_CALL_METHOD) {
-                fused = CH_XOP_MOVE_CALL_METHOD;
+                break;
             }
+            case CH_OP_CALL_METHOD:
+                fused = CH_XOP_MOVE_CALL_METHOD;
+                break;
+            default:
+                break;
+            }
+            break;
+        case CH_OP_LOAD_IMM:
+            if (op2 == CH_OP_SET_PROP || op2 == CH_OP_ARRAY_PUSH) {
+                /* Store items (see L_x_ki_set_prop): the SET_PROP stores the register that the first
+                 * instruction writes, into an object held in another register. The same for the
+                 * array items of ARRAY_PUSH. */
+                if (B_OF(w2) == A_OF(w1) && A_OF(w2) != A_OF(w1)) {
+                    fused = op2 == CH_OP_SET_PROP ? CH_XOP_IMM_SET_PROP : CH_XOP_IMM_ARRAY_PUSH;
+                }
+            } else if (op2 == CH_OP_RET) {
+                fused = CH_XOP_IMM_RET;
+            } else if ((op2 == CH_OP_STRICT_EQ || op2 == CH_OP_STRICT_NEQ ||
+                        (B_OF(w1) <= 1u && (op2 == CH_OP_EQ || op2 == CH_OP_NEQ))) &&
+                       (C_OF(w2) == A_OF(w1)) != (B_OF(w2) == A_OF(w1)) && pc2 + len2 < codeLen &&
+                       (OP_OF(code[pc2 + len2]) == CH_OP_JMP_FALSE || OP_OF(code[pc2 + len2]) == CH_OP_JMP_TRUE) &&
+                       A_OF(code[pc2 + len2]) == A_OF(w2)) {
+                fused = (op2 == CH_OP_EQ || op2 == CH_OP_NEQ) ? CH_XOP_IMM_NULLISH_JMP : CH_XOP_IMM_STRICT_JMP;
+                fusedEnd = pc2 + len2 + 1;
+            }
+            break;
+        case CH_OP_LOAD_STR:
+            if ((op2 == CH_OP_SET_PROP || op2 == CH_OP_ARRAY_PUSH) && B_OF(w2) == A_OF(w1) && A_OF(w2) != A_OF(w1)) {
+                fused = op2 == CH_OP_SET_PROP ? CH_XOP_STR_SET_PROP : CH_XOP_STR_ARRAY_PUSH;
+            }
+            break;
+        case CH_OP_GET_ELEM:
+            if (op2 == CH_OP_ADD && (B_OF(w2) == A_OF(w1) || C_OF(w2) == A_OF(w1))) {
+                fused = CH_XOP_GET_ELEM_ADD;
+            } else if (op2 == CH_OP_LOAD_INT && A_OF(w2) != A_OF(w1) && pc2 + 1u < codeLen &&
+                       OP_OF(code[pc2 + 1u]) == CH_OP_BIT_AND &&
+                       B_OF(code[pc2 + 1u]) == A_OF(w1) && C_OF(code[pc2 + 1u]) == A_OF(w2)) {
+                fused = CH_XOP_GET_ELEM_KI_AND;
+                fusedEnd = pc2 + 2u;
+            }
+            break;
+        case CH_OP_ADD:
+            if (op2 == CH_OP_LOAD_STR && A_OF(w2) != A_OF(w1) && pc2 + 1u < codeLen) {
+                const uint32_t w3 = code[pc2 + 1u];
+                if (OP_OF(w3) == CH_OP_ADD && B_OF(w3) == A_OF(w1) && C_OF(w3) == A_OF(w2) &&
+                    (A_OF(w3) == A_OF(w1) ||
+                     ch_interp_reg_dead_soon_static(code, code + pc2 + 2u, code + codeLen, A_OF(w1)))) {
+                    fused = CH_XOP_ADD_STR3;
+                    fusedEnd = pc2 + 2u;
+                }
+            } else if (op2 == CH_OP_MOVE && B_OF(w2) == A_OF(w1)) {
+                fused = CH_XOP_ADD_MOVE;
+            }
+            break;
+        case CH_OP_SUB:
+            if (op2 == CH_OP_MOVE && B_OF(w2) == A_OF(w1)) fused = CH_XOP_SUB_MOVE;
+            break;
+        case CH_OP_MUL:
+            if (op2 == CH_OP_ADD && (B_OF(w2) == A_OF(w1) || C_OF(w2) == A_OF(w1))) {
+                const uint32_t pc3 = pc2 + len2;
+                if (pc3 < codeLen && OP_OF(code[pc3]) == CH_OP_MUL &&
+                    (B_OF(code[pc3]) == A_OF(w2) || C_OF(code[pc3]) == A_OF(w2))) {
+                    fused = CH_XOP_MUL_ADD_MUL;
+                    fusedEnd = pc3 + 1u;
+                } else {
+                    fused = CH_XOP_MUL_ADD;
+                }
+            } else if (op2 == CH_OP_MUL && A_OF(w2) != A_OF(w1) &&
+                       pc2 + len2 < codeLen && OP_OF(code[pc2 + len2]) == CH_OP_ADD &&
+                       ((B_OF(code[pc2 + len2]) == A_OF(w1) && C_OF(code[pc2 + len2]) == A_OF(w2)) ||
+                        (B_OF(code[pc2 + len2]) == A_OF(w2) && C_OF(code[pc2 + len2]) == A_OF(w1)))) {
+                fused = CH_XOP_MUL2_ADD;
+                fusedEnd = pc2 + len2 + 1u;
+            } else if (op2 == CH_OP_MOVE && B_OF(w2) == A_OF(w1)) {
+                fused = CH_XOP_MUL_MOVE;
+            }
+            break;
+        case CH_OP_SET_ELEM:
+            if (op2 == CH_OP_MOVE && B_OF(w2) == C_OF(w1)) fused = CH_XOP_SET_ELEM_MOVE;
+            break;
+        case CH_OP_NEW_OBJECT:
+            if (op2 == CH_OP_SET_PROP && A_OF(w2) == A_OF(w1) && B_OF(w2) != A_OF(w1)) {
+                const uint32_t objReg = A_OF(w1);
+                const uint32_t inlineCap = B_OF(w1);
+                const uint32_t cap = inlineCap == 0u ? 4u : (inlineCap < 2u ? 2u : inlineCap);
+                const uint32_t maxProps = cap < 6u ? cap : 6u;
+                uint32_t count = 0u;
+                uint32_t scan = pc2;
+                while (count < maxProps && scan + 1u < codeLen &&
+                       OP_OF(code[scan]) == CH_OP_SET_PROP &&
+                       A_OF(code[scan]) == objReg && B_OF(code[scan]) != objReg) {
+                    count++;
+                    scan += 2u;
+                }
+                if (count >= 1u) {
+                    code[pc] = (count << 24) | (w1 & 0x00ffff00u) | CH_XOP_NEW_OBJECT_PROPS;
+                    pc = scan;
+                    continue;
+                }
+            }
+            break;
+        case CH_OP_JMP: {
+            const int64_t t = (int64_t)pc + 1 + SBX_OF(w1);
+            if (t >= 0 && t < (int64_t)pc && (uint64_t)t + 4u <= codeLen) {
+                const uint32_t hop = OP_OF(code[t]);
+                if (hop == CH_XOP_DEC_KI_GE_JF) {
+                    fused = CH_XOP_JMP_DEC_LOOP_GE;
+                    fusedEnd = pc2;
+                } else if (hop == CH_XOP_DEC_KI_GT_JF) {
+                    fused = CH_XOP_JMP_DEC_LOOP_GT;
+                    fusedEnd = pc2;
+                }
+            }
+            break;
+        }
+        case CH_OP_LT:
+        case CH_OP_LE:
+        case CH_OP_GT:
+        case CH_OP_GE:
+        case CH_OP_EQ:
+        case CH_OP_NEQ:
+        case CH_OP_STRICT_EQ:
+        case CH_OP_STRICT_NEQ:
+            if ((op2 == CH_OP_JMP_FALSE || op2 == CH_OP_JMP_TRUE) && A_OF(w2) == A_OF(w1)) {
+                fused = (op2 == CH_OP_JMP_FALSE ? CH_XOP_LT_JF : CH_XOP_LT_JT) + (op1 - CH_OP_LT);
+            }
+            break;
+        case CH_OP_CALL:
+            if (op2 == CH_OP_GET_PROP) fused = ch_fuse_iter_step(code, codeLen, pc, doneAtom, valueAtom, &fusedEnd);
+            break;
+        case CH_OP_GET_PROP:
+            if (op2 == CH_OP_GET_PROP) {
+                const uint32_t pc3 = pc2 + len2;
+                const uint8_t r1 = A_OF(w1), r2 = A_OF(w2);
+                if (pc3 < codeLen && r1 != r2 && r1 != B_OF(w2)) {
+                    const uint32_t w3 = code[pc3];
+                    const uint32_t op3 = OP_OF(w3);
+                    if (op3 == CH_OP_ADD && ((B_OF(w3) == r1 && C_OF(w3) == r2) || (B_OF(w3) == r2 && C_OF(w3) == r1))) {
+                        fused = CH_XOP_GET_PROP2_ADD;
+                        fusedEnd = pc3 + 1u;
+                    } else if (op3 == CH_OP_SUB && B_OF(w3) == r1 && C_OF(w3) == r2) {
+                        fused = CH_XOP_GET_PROP2_SUB;
+                        fusedEnd = pc3 + 1u;
+                    } else if (op3 == CH_OP_MUL && ((B_OF(w3) == r1 && C_OF(w3) == r2) || (B_OF(w3) == r2 && C_OF(w3) == r1))) {
+                        fused = CH_XOP_GET_PROP2_MUL;
+                        fusedEnd = pc3 + 1u;
+                    } else {
+                        fused = CH_XOP_GET_PROP2;
+                    }
+                } else {
+                    fused = CH_XOP_GET_PROP2;
+                }
+            } else if (op2 == CH_OP_LOAD_IMM && B_OF(w2) <= 1u &&
+                       A_OF(w2) != A_OF(w1) && pc2 + 2u < codeLen &&
+                       (OP_OF(code[pc2 + 1u]) == CH_OP_EQ || OP_OF(code[pc2 + 1u]) == CH_OP_NEQ) &&
+                       ((B_OF(code[pc2 + 1u]) == A_OF(w1) && C_OF(code[pc2 + 1u]) == A_OF(w2)) ||
+                        (B_OF(code[pc2 + 1u]) == A_OF(w2) && C_OF(code[pc2 + 1u]) == A_OF(w1))) &&
+                       (OP_OF(code[pc2 + 2u]) == CH_OP_JMP_FALSE || OP_OF(code[pc2 + 2u]) == CH_OP_JMP_TRUE) &&
+                       A_OF(code[pc2 + 2u]) == A_OF(code[pc2 + 1u])) {
+                fused = CH_XOP_GET_PROP_NULLISH_JMP;
+                fusedEnd = pc2 + 3u;
+            } else if (op2 == CH_OP_MUL && (B_OF(w2) == A_OF(w1) || C_OF(w2) == A_OF(w1))) {
+                fused = CH_XOP_GET_PROP_MUL;
+            }
+            break;
+        case CH_OP_NEW_CLOSURE:
+            if ((op2 == CH_OP_SET_CL_UPVAL && A_OF(w2) == A_OF(w1)) ||
+                (op2 == CH_OP_GET_UPVAL && A_OF(w2) != A_OF(w1) && pc2 + 1u < codeLen &&
+                 OP_OF(code[pc2 + 1u]) == CH_OP_SET_CL_UPVAL &&
+                 A_OF(code[pc2 + 1u]) == A_OF(w1) && C_OF(code[pc2 + 1u]) == A_OF(w2))) {
+                const uint8_t clReg = A_OF(w1);
+                uint32_t scan = pc2;
+                while (scan < codeLen) {
+                    const uint32_t ws = code[scan];
+                    const uint32_t ops = OP_OF(ws);
+                    if (ops == CH_OP_SET_CL_UPVAL && A_OF(ws) == clReg) {
+                        scan += 1u;
+                    } else if (ops == CH_OP_GET_UPVAL && A_OF(ws) != clReg && scan + 1u < codeLen &&
+                               OP_OF(code[scan + 1u]) == CH_OP_SET_CL_UPVAL &&
+                               A_OF(code[scan + 1u]) == clReg && C_OF(code[scan + 1u]) == A_OF(ws)) {
+                        scan += 2u;
+                    } else {
+                        break;
+                    }
+                }
+                fused = CH_XOP_NEW_CLOSURE_UPVALS;
+                fusedEnd = scan;
+            }
+            break;
+        case CH_OP_TYPEOF:
+            if (op2 == CH_OP_LOAD_STR && A_OF(w2) != A_OF(w1)) {
+                const uint32_t pc3 = pc2 + len2;
+                if (pc3 < codeLen) {
+                    const uint32_t w3 = code[pc3];
+                    const uint32_t op3 = OP_OF(w3);
+                    if ((op3 == CH_OP_STRICT_EQ || op3 == CH_OP_STRICT_NEQ) &&
+                        ((B_OF(w3) == A_OF(w1) && C_OF(w3) == A_OF(w2)) || (B_OF(w3) == A_OF(w2) && C_OF(w3) == A_OF(w1)))) {
+                        fused = CH_XOP_TYPEOF_IS;
+                        fusedEnd = pc3 + 1;
+                        if (pc3 + 1 < codeLen) {
+                            const uint32_t w4 = code[pc3 + 1];
+                            if ((OP_OF(w4) == CH_OP_JMP_FALSE || OP_OF(w4) == CH_OP_JMP_TRUE) && A_OF(w4) == A_OF(w3)) {
+                                fused = CH_XOP_TYPEOF_IS_JMP;
+                                fusedEnd = pc3 + 2;
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        case CH_OP_LOAD_THIS:
+            if (B_OF(w1) <= 1u) {
+                if (op2 == CH_OP_GET_PROP && B_OF(w2) == A_OF(w1)) {
+                    fused = CH_XOP_THIS_GET_PROP;
+                } else if (op2 == CH_OP_SET_PROP && A_OF(w2) == A_OF(w1) && B_OF(w2) != A_OF(w1)) {
+                    fused = CH_XOP_THIS_SET_PROP;
+                } else if (op2 == CH_OP_CALL_METHOD && B_OF(w2) == A_OF(w1)) {
+                    fused = CH_XOP_THIS_CALL_METHOD;
+                }
+            }
+            break;
+        case CH_OP_GET_UPVAL:
+            if (op2 == CH_OP_LOAD_CELL && B_OF(w2) == A_OF(w1)) {
+                fused = CH_XOP_UPVAL_LOAD_CELL;
+            } else if (op2 == CH_OP_STORE_CELL && A_OF(w2) == A_OF(w1)) {
+                fused = CH_XOP_UPVAL_STORE_CELL;
+            }
+            break;
+        default:
+            break;
         }
 
         if (fused != 0) {
@@ -17624,10 +17699,20 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
             } else {
                 code[pc] = (w1 & ~0xffu) | fused;
             }
+            for (uint32_t q = pc2; q < fusedEnd; ) {
+                const uint32_t opq = OP_OF(code[q]);
+                if (opq < CH_OP_COUNT && (ch_walk_info[opq] & CH_WALK_JUMP) && ch_fuse_visit_jump(code, codeLen, q)) {
+                    prologue = 0;
+                }
+                q += ch_interp_insn_words(opq, code[q]);
+            }
             pc = fusedEnd;
         } else {
             pc = pc2;
         }
+    }
+    if (prologue) {
+        code[0] = (uint32_t)CH_XOP_UNDEF_PROLOGUE | ((uint32_t)A_OF(code[0]) << 8) | (run << 16) | (minReg << 24);
     }
 }
 

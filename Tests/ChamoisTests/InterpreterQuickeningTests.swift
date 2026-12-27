@@ -1,3 +1,4 @@
+import CChamoisABI
 import Chamois
 import ChamoisCore
 @testable import ChamoisVM
@@ -1623,5 +1624,46 @@ struct InterpreterQuickeningTests {
                 #expect(got == expected)
             }
         }
+    }
+
+    /// `fn.apply(this, arguments)` becomes one rewritten instruction of two words before the fusion
+    /// pass. The second word holds the property atom and the cache index, and it can look like a
+    /// jump: here atom 28 (the number of JMP_FALSE) and cache index 2. The fusion pass must not
+    /// change it, also when the words after it are jumps that jump threading joins.
+    @Test("The fusion pass keeps the property word of a lazy `arguments` call")
+    func testFusionKeepsLazyArgumentsPropertyWord() {
+        func word(_ op: Int, _ a: UInt32 = 0, _ b: UInt32 = 0, _ c: UInt32 = 0) -> UInt32 {
+            UInt32(op) | (a << 8) | (b << 16) | (c << 24)
+        }
+        func jump(_ op: Int, _ a: UInt32, _ offset: UInt32) -> UInt32 { UInt32(op) | (a << 8) | (offset << 16) }
+        let propertyWord = UInt32(CH_OP_JMP_FALSE.rawValue) | (2 << 16)
+        let source: [UInt32] = [
+            UInt32(CH_OP_LOAD_ARGUMENTS.rawValue) | (3 << 8) | (0xFFFF << 16),
+            word(Int(CH_OP_CALL_METHOD.rawValue), 4, 1, 2), // r4 = r1.apply(r2, r3)
+            propertyWord,
+            jump(Int(CH_OP_JMP_FALSE.rawValue), 0, 1),
+            word(Int(CH_OP_LOAD_IMM.rawValue), 5, 1),
+            jump(Int(CH_OP_JMP_FALSE.rawValue), 0, 1),
+            word(Int(CH_OP_LOAD_IMM.rawValue), 5, 1),
+            word(Int(CH_OP_RET.rawValue), 4),
+        ]
+        var code = source + [0, 0]
+        code.withUnsafeMutableBufferPointer { buf in
+            var meta = ChFuncMeta()
+            meta.code = UnsafePointer(buf.baseAddress!)
+            meta.codeLen = UInt32(source.count)
+            meta.numRegs = 8
+            chamois_interp_classify_leaf(&meta)
+            #expect(buf[1] & 0xFF >= UInt32(CH_OP_COUNT.rawValue), "the call must use the lazy arguments form")
+            chamois_interp_fuse(buf.baseAddress!, UInt32(source.count), .max, .max)
+        }
+        #expect(code[2] == propertyWord)
+        // The first of the two real jumps goes straight to the target of the second one.
+        #expect(code[3] == jump(Int(CH_OP_JMP_FALSE.rawValue), 0, 3))
+        // Without the jump offset, the canonical form is the source again.
+        var canonical = [UInt32](repeating: 0, count: source.count)
+        chamois_interp_unfuse_copy(code, &canonical, UInt32(source.count))
+        canonical[3] = source[3]
+        #expect(canonical == source)
     }
 }
