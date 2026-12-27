@@ -368,6 +368,18 @@ public final class LoadedModule {
         }
     }
 
+    /// Calls `body` with the UTF-8 bytes of the function name. The bytes are valid only during the call.
+    @inline(__always)
+    func withFunctionNameBytes<R>(localId: Int, _ body: (UnsafeBufferPointer<UInt8>) -> R) -> R {
+        switch backing {
+        case .bytecode(let mod, _):
+            var name = mod.functions[localId].name
+            return name.withUTF8(body)
+        case .mapped(let img):
+            return withExtendedLifetime(img) { body(img.functionNameBytes(at: localId)) }
+        }
+    }
+
     @inline(__always)
     func functionSourceText(localId: Int) -> String? {
         guard localId >= 0 && localId < functionCount else { return nil }
@@ -6864,6 +6876,22 @@ public final class JSVM: GCRootVisitor {
         return ""
     }
 
+    /// True when the function has no own property object and its name from the compiler is `prefix`
+    /// followed by the name of the atom. This compares the bytes and makes no Swift strings.
+    func closureHasCompiledName(_ cl: ChClosureCell, prefix: StaticString = "", atomId: UInt32) -> Bool {
+        guard cl.pad == 0, let atomName = atomTable.bytes(of: atomId) else { return false }
+        guard let (mod, localId) = resolveFunctionOrigin(Int(cl.header.extra)), localId >= 0, localId < mod.functionCount else {
+            return false
+        }
+        let n = prefix.utf8CodeUnitCount
+        return mod.withFunctionNameBytes(localId: localId) { name in
+            // An anonymous function has the name "" in JavaScript.
+            guard let base = name.baseAddress, name.count == n + atomName.count,
+                  !(n == 0 && name.elementsEqual("<anonymous>".utf8)) else { return false }
+            return memcmp(base, prefix.utf8Start, n) == 0 && (atomName.isEmpty || memcmp(base + n, atomName.baseAddress!, atomName.count) == 0)
+        }
+    }
+
     func closureFormalLength(fnId: Int) -> Int {
         if let (mod, localId) = resolveFunctionOrigin(fnId) {
             if localId >= 0 && localId < mod.functionCount {
@@ -9570,6 +9598,7 @@ public final class JSVM: GCRootVisitor {
                 try validateValue(objVal)
                 try validateValue(value)
             }
+            if addNewPlainProperty(objVal, atomId: atomId, value: value, attrs: .defaultData, ic: ic) { return }
             if objVal.isObject, let ptr = objVal.asPtr, !ptr.isNull {
                 let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
                 let kind = UInt32(hdr.kind)
@@ -9637,6 +9666,58 @@ public final class JSVM: GCRootVisitor {
         }
     }
 
+    /// Adds a property to a plain object that does not have it, when this needs no allocation in the
+    /// cage: most properties of object literals, class prototypes, and module exports. It returns false
+    /// when it changed nothing and the caller must use the general path: the object has the property, a
+    /// flag or a lazy property needs more checks, the overflow array must grow, or the value is a double
+    /// that needs a cell.
+    private func addNewPlainProperty(
+        _ objVal: JSValue, atomId: UInt32, value: JSValue, attrs: PropAttrs, ic: UnsafeMutablePointer<ChPic4>?
+    ) -> Bool {
+        guard objVal.isObject, let ptr = objVal.asPtr, !ptr.isNull else { return false }
+        let raw = heap.rawPtr(ptr)
+        let hdr = raw.load(as: ChCellHeader.self)
+        let oldShape = hdr.extra
+        guard UInt32(hdr.kind) == CH_CELL_OBJECT,
+              (hdr.flags & UInt8(CH_FLAG_NON_EXTENSIBLE | CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_PROTO_HOLDER)) == 0,
+              !ShapeTable.isDictionary(oldShape), ptr != regexpProto,
+              shapes.lookupSlot(shapeId: oldShape, atomId: atomId) == nil, !shapes.hasLazyProps(oldShape),
+              let sv = heap.packWithoutAlloc(value) else { return false }
+        let isAccessor = asAccessorCell(value) != nil
+        let (newShape, slot) = shapes.transitionAdd(
+            from: oldShape, atomId: atomId, inlineCap: hdr.aux, attrs: attrs, accessor: isAccessor
+        )
+        if slot < hdr.aux {
+            raw.advanced(by: MemoryLayout<ChObjectCell>.stride + Int(slot) * 4).storeBytes(of: sv.raw, as: UInt32.self)
+            heap.writeBarrier(container: ptr.raw, stored: sv)
+            raw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = newShape
+            if attrs == .defaultData, !isAccessor {
+                if !isAnyRealmArrayProto(ptr) {
+                    recordMegaSet(shapeId: oldShape, atomId: atomId, kind: CH_PIC_ADD_INLINE, slot: slot, aux: newShape, defaultAttrs: true)
+                }
+                if let ic {
+                    recordPIC(ic: ic, shapeId: oldShape, kind: CH_PIC_ADD_INLINE, slot: slot, aux: newShape)
+                }
+            }
+        } else {
+            let ovf = HeapPtr32(unchecked: raw.load(as: ChObjectCell.self).overflow)
+            let i = slot - UInt32(hdr.aux)
+            // The general path takes the same transition again.
+            guard !ovf.isNull, i < heap.rawPtr(ovf).load(as: ChCellHeader.self).extra else { return false }
+            let cell = heap.rawPtr(ovf).assumingMemoryBound(to: ChSmallValueArrayCell.self)
+            if i >= cell.pointee.len { cell.pointee.len = i + 1 }
+            heap.rawPtr(ovf).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + Int(i) * 4).storeBytes(of: sv.raw, as: UInt32.self)
+            heap.writeBarrier(container: ovf.raw, stored: sv)
+            raw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = newShape
+            noteConstructorOverflow(objVal, slot: slot)
+        }
+        if cStateDirty {
+            syncFromC()
+            syncToC()
+        }
+        return true
+    }
+
     private func defineOwnPropertyLocked(
         _ objVal: JSValue,
         atomId: UInt32,
@@ -9644,6 +9725,7 @@ public final class JSVM: GCRootVisitor {
         attrs: PropAttrs,
         ic: UnsafeMutablePointer<ChPic4>? = nil
     ) throws {
+        if let value, addNewPlainProperty(objVal, atomId: atomId, value: value, attrs: attrs, ic: ic) { return }
         if objVal.isClosure, let ptr = objVal.asPtr, !ptr.isNull {
             let mark = tempRoots.count
             let clIdx = pushTempRoot(objVal)

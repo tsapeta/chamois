@@ -758,13 +758,17 @@ public final class MappedBytecodeImage: @unchecked Sendable {
     }
 
     public func functionName(at localId: Int) -> String {
-        guard localId >= 0 && localId < functionCount else { return "" }
+        String(decoding: functionNameBytes(at: localId), as: UTF8.self)
+    }
+
+    /// The bytes of the function name in the image. They are valid while the image is.
+    public func functionNameBytes(at localId: Int) -> UnsafeBufferPointer<UInt8> {
+        guard localId >= 0 && localId < functionCount else { return UnsafeBufferPointer(start: nil, count: 0) }
         let (off, len) = coldFunctionNameSpan(at: localId)
         guard len > 0, UInt64(off) + UInt64(len) <= UInt64(utf8BlobSize) else {
-            return ""
+            return UnsafeBufferPointer(start: nil, count: 0)
         }
-        let span = UnsafeBufferPointer(start: utf8BlobPtr.advanced(by: Int(off)), count: Int(len))
-        return String(decoding: span, as: UTF8.self)
+        return UnsafeBufferPointer(start: utf8BlobPtr.advanced(by: Int(off)), count: Int(len))
     }
 
     public func functionSourceText(at localId: Int) -> String? {

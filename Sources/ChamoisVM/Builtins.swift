@@ -4488,24 +4488,19 @@ extension JSVM {
                         throw VMError.jsException("TypeError: Cannot redefine property: prototype")
                     }
                 }
-                let keyName = vm.atomName(atomId)
                 let getter = vm.tempRoot(at: getIdx)
                 if getter.isClosure, let gPtr = getter.asPtr, !gPtr.isNull {
                     let cl = vm.heap.rawPtr(gPtr).load(as: ChClosureCell.self)
-                    let intr = cl.pad == 0 ? vm.closureIntrinsicName(fnId: Int(cl.header.extra)) : ""
-                    let matchesIntrinsic = cl.pad == 0 && intr.hasPrefix("get ") && intr.utf8.dropFirst(4).elementsEqual(keyName.utf8)
-                    if !matchesIntrinsic {
-                        let nameVal = try vm.allocString("get \(keyName)")
+                    if !vm.closureHasCompiledName(cl, prefix: "get ", atomId: atomId) {
+                        let nameVal = try vm.allocString("get \(vm.atomName(atomId))")
                         try vm.defineOwnProperty(vm.tempRoot(at: getIdx), atomId: defNameAtomId, value: nameVal, attrs: .builtinMeta)
                     }
                 }
                 let setter = vm.tempRoot(at: setIdx)
                 if setter.isClosure, let sPtr = setter.asPtr, !sPtr.isNull {
                     let cl = vm.heap.rawPtr(sPtr).load(as: ChClosureCell.self)
-                    let intr = cl.pad == 0 ? vm.closureIntrinsicName(fnId: Int(cl.header.extra)) : ""
-                    let matchesIntrinsic = cl.pad == 0 && intr.hasPrefix("set ") && intr.utf8.dropFirst(4).elementsEqual(keyName.utf8)
-                    if !matchesIntrinsic {
-                        let nameVal = try vm.allocString("set \(keyName)")
+                    if !vm.closureHasCompiledName(cl, prefix: "set ", atomId: atomId) {
+                        let nameVal = try vm.allocString("set \(vm.atomName(atomId))")
                         try vm.defineOwnProperty(vm.tempRoot(at: setIdx), atomId: defNameAtomId, value: nameVal, attrs: .builtinMeta)
                     }
                 }
@@ -4619,7 +4614,7 @@ extension JSVM {
                 let fnNow = vm.tempRoot(at: fnIdx)
                 if fnNow.isClosure, let fnPtr = fnNow.asPtr, !fnPtr.isNull {
                     let cl = vm.heap.rawPtr(fnPtr).load(as: ChClosureCell.self)
-                    if cl.pad != 0 || vm.closureIntrinsicName(fnId: Int(cl.header.extra)) != vm.atomName(atomId) {
+                    if !vm.closureHasCompiledName(cl, atomId: atomId) {
                         let nameVal = try vm.allocStringFromAtom(atomId)
                         try vm.defineOwnProperty(vm.tempRoot(at: fnIdx), atomId: defNameAtomId, value: nameVal, attrs: .builtinMeta)
                     }

@@ -2407,6 +2407,18 @@ public final class HeapCage {
         return .empty
     }
 
+    /// The `SmallValue` of a value that needs no cell of its own, or nil for a double that is not a small integer.
+    @inline(__always)
+    public func packWithoutAlloc(_ val: JSValue) -> SmallValue? {
+        if let d = val.asNumber {
+            guard d >= -268_435_456.0 && d <= 268_435_455.0 else { return nil }
+            let i = Int32(d)
+            return Double(i) == d && !(i == 0 && d.sign == .minus) ? SmallValue.smi(i) : nil
+        }
+        // Not a number, so this does not allocate and does not throw.
+        return try? packSmallValue(val, roots: nil)
+    }
+
     @inline(__always)
     public func unpackSmallValue(_ sv: SmallValue) -> JSValue {
         JSValue(raw: ch_unpack_sv(base.assumingMemoryBound(to: UInt8.self), sv.raw))

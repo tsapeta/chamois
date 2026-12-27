@@ -267,6 +267,13 @@ public final class AtomTable {
         return intern(buf.isEmpty ? "" : String(decoding: buf, as: UTF8.self))
     }
 
+    /// The bytes of the name of an atom, or nil for an unknown id. They are valid until the next new atom.
+    func bytes(of id: UInt32) -> UnsafeBufferPointer<UInt8>? {
+        guard Int(id) < metaCount else { return nil }
+        let m = metaBase[Int(id)]
+        return UnsafeBufferPointer(start: byteBase.advanced(by: Int(m.off)), count: m.len)
+    }
+
     public func name(for id: UInt32) -> String {
         let i = Int(id)
         guard i < metaCount else { return "" }
