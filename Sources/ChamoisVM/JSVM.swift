@@ -3769,7 +3769,7 @@ public final class JSVM: GCRootVisitor {
     /// - `warm == false` (1st run): verifies bytecode in C11, interns referenced atoms, and for mapped
     ///   `.chbc` v2 functions ending with a terminator runs raw mmap bytecode directly with `ics = nil`
     ///   (zero `codeSlabs` copy, zero `chamois_interp_fuse`, zero `icSlabs` allocation for 1-shot module init).
-    /// - `warm == true` (2nd call or loop back-edge OSR): allocates fused code in `codeSlabs` and
+    /// - `warm == true` (4th call or loop back-edge OSR): allocates fused code in `codeSlabs` and
     ///   `ChPic4` inline caches in `icSlabs`, clearing `CH_FUNC_FLAG_COLD`.
     func prepareFunctionLocked(fnId: UInt32, warm: Bool) throws {
         let denseId = try materializeFuncMetaLocked(fnId: fnId)
@@ -3832,7 +3832,8 @@ public final class JSVM: GCRootVisitor {
             }
             if !warm && funcMetaPtr[idx].aotFn == nil && endsWithTerm && codeLen > 0 {
                 // Tier 1 (Cold): run directly out of read-only mmap codeSection with ics == nil.
-                // Stays Cold for 3 calls (1st run + 2 decrements) and promotes on the 4th call or any loop back-edge.
+                // Stays Cold for 3 calls (1st run + 2 decrements) and promotes on the 4th call or on a loop back-edge
+                // (`ch_cold_backedge_promotes`: a large function first runs some of them cold).
                 funcMetaPtr[idx].code = rawCode
                 funcMetaPtr[idx].ics = nil
                 funcMetaPtr[idx].pad0 |= UInt8(CH_FUNC_FLAG_COLD)

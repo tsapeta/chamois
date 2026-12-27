@@ -1349,6 +1349,10 @@ typedef void (*ChFastSetterFn)(void *swiftObj, uint64_t rawVal);
 #define CH_FUNC_PAD1_COUNT_SHIFT  12u
 #define CH_FUNC_PAD1_REALM_MASK   0x0fffu
 #define CH_FUNC_COLD_INIT_COUNT   2u /* 3 cold calls (1st run + 2 decrements), promotes to warm on 4th call */
+/* A backward jump also makes a function warm, but that copies and fuses all its code. So a function first
+ * runs one backward jump in the cold tier for each 128 words of code: the module functions of large libraries
+ * run once, and often have only a small loop. */
+#define CH_FUNC_COLD_EDGE_SHIFT   7u
 
 /* High bit of a closure's fnId (ChClosureCell.header.extra) and ChFuncMeta.closureBase:
  *   bit 31 == 0 -> dense index in vm->funcs[0 ..< vm->numFuncs]
@@ -1679,7 +1683,7 @@ typedef struct {
     /* Prepares or promotes a function:
      *   warm == 0: 1st execution. Verifies bytecode, interns referenced atoms, and for mapped
      *              .chbc v2 functions runs raw mmap code in place with ics == NULL (cold tier).
-     *   warm == 1: 2nd call or loop back-edge. Allocates writable fused code slab + ChPic4 ICs
+     *   warm == 1: 4th call or loop back-edge (ch_cold_backedge_promotes). Allocates writable fused code slab + ChPic4 ICs
      *              and promotes the function to warm tier. */
     int32_t (*prepareFunc)(ChVmState *vm, uint32_t fnId, uint32_t warm);
     /* Appends mappedVal (flattening 1 level if Array.isArray(mappedVal)) to plain outArr.
@@ -2098,6 +2102,10 @@ struct ChVmState {
     uint32_t nurserySettled;
     /* Interned atom ID of compiler helper "__ch_to_prop_key" (for unwarmed Tier B loop matching). */
     uint32_t toPropKeyAtom;
+    /* The large cold function that runs a loop now (its fnId + 1), and the number of backward jumps
+     * that it still runs in the cold tier. See ch_cold_backedge_promotes. */
+    uint32_t coldEdgeFn;
+    uint32_t coldEdgeLeft;
 };
 
 static inline ChTryHandler *ch_frame_try_stack(const ChVmState *vm, const ChCallFrame *fp) {

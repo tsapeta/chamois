@@ -290,7 +290,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_backedge_slow(CH_TC_PARAMS) {
         ics = fm->ics;
         ip = fm->code + dbgPc;
     }
-    if (__builtin_expect((fm->pad0 & CH_FUNC_FLAG_COLD) != 0, 0)) {
+    if (__builtin_expect((fm->pad0 & CH_FUNC_FLAG_COLD) != 0, 0) && ch_cold_backedge_promotes(vm, fm, fp->fnId)) {
         const ptrdiff_t targetPc = ip - fm->code;
         ch_sync_before_slow(vm, fp, ip);
         CH_TC_HANDLE_STATUS(vm->ops.prepareFunc(vm, fp->fnId, 1u));

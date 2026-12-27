@@ -226,4 +226,39 @@ struct ColdFramePromotionTests {
             #expect(Array(img.rawBytes) == bytes, "the interpreter wrote to the mapped image")
         }
     }
+
+    @Test("A large function runs a number of backward jumps cold before it becomes warm")
+    func largeFunctionWithLoops() throws {
+        // About 6,000 words of code, so the function runs about 47 backward jumps cold.
+        func large(_ name: String, _ loop: String) -> String {
+            let lines = (0..<600).map { "o.p\($0 % 7) = x + \($0); t += o.p\($0 % 7) & 3;" }.joined(separator: "\n")
+            return "function \(name)(n, x) { var o = {}, t = 0;\n\(lines)\nfor (var i = 0; i < n; i++) { \(loop) } return t; }\n"
+        }
+        func warmFunctions(_ script: String, _ expected: Double, sourceLocation: SourceLocation = #_sourceLocation) throws -> Int {
+            let bytes = try JSCompiler.compile(script, moduleName: "large.js").serialized()
+            var counts: Set<Int> = []
+            for gcStress in [false, true] {
+                let vm = JSVM(nurseryBytes: 32 * 1024)
+                vm.heap.gcStress = gcStress
+                let img = try bytes.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }
+                let loaded = try vm.loadMappedModule(img, sourceURL: "large.js")
+                #expect(try vm.run(loaded).asNumber == expected, sourceLocation: sourceLocation)
+                #expect(Array(img.rawBytes) == bytes, sourceLocation: sourceLocation)
+                counts.insert(loaded.warmFunctionCount)
+            }
+            #expect(counts.count == 1, sourceLocation: sourceLocation)
+            return counts.first ?? -1
+        }
+        let a = large("a", "t += i;")
+        #expect(try warmFunctions(a + "a(10, 1);", 945) == 0)
+        #expect(try warmFunctions(a + "a(500, 1);", 125_650) == 1)
+        // Two loops in one call share the count.
+        #expect(try warmFunctions(a.replacingOccurrences(of: "return t;", with: "for (i = 0; i < 40; i++) t++; return t;") + "a(40, 1);", 1720) == 1)
+        // A loop that calls another large function with a loop: both become warm.
+        let b = large("b", "t += a(3, i);")
+        #expect(try warmFunctions(a + b + "b(200, 1);", 181_500) == 2)
+        // A call of itself, a try block, and a loop that ends with a throw.
+        let c = large("c", "try { if (i % 9 == 5) throw i; t += n > 90 ? c(2, i) : i; } catch (e) { t -= e; }")
+        #expect(try warmFunctions(c + "c(100, 1);", 80_539) == 1)
+    }
 }

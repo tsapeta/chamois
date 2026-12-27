@@ -11356,6 +11356,24 @@ static CH_NOINLINE int32_t ch_interp_tail_call_frame(
     return CH_INTERP_FRAME_PUSHED;
 }
 
+/* True when this backward jump of a cold function must make the function warm. Only one function at a
+ * time is counted: a backward jump in a second large cold function starts a new count. A loop that calls
+ * such functions cannot wait forever because of that, because each of them is warm after a few calls. */
+static int ch_cold_backedge_promotes(ChVmState *vm, const ChFuncMeta *fm, uint32_t fnId) {
+    const uint32_t wait = fm->codeLen >> CH_FUNC_COLD_EDGE_SHIFT;
+    if (wait == 0u) return 1;
+    if (vm->coldEdgeFn != fnId + 1u) {
+        vm->coldEdgeFn = fnId + 1u;
+        vm->coldEdgeLeft = wait;
+    }
+    if (vm->coldEdgeLeft != 0u) {
+        vm->coldEdgeLeft--;
+        return 0;
+    }
+    vm->coldEdgeFn = 0u;
+    return 1;
+}
+
 /* Changes the opcode of the instruction word at `insn` to `op` (quickening), but only when the
  * word is in the writable code of the warm function `fm` (see ch_ip_in_code). */
 static inline __attribute__((always_inline)) void ch_interp_quicken(const ChFuncMeta *fm, const uint32_t *insn, uint32_t op) {
@@ -13128,7 +13146,7 @@ L_jmp: {
             ics = fm->ics;
             ip = fm->code + dbgPc;
         }
-        if (__builtin_expect((fm->pad0 & CH_FUNC_FLAG_COLD) != 0, 0)) {
+        if (__builtin_expect((fm->pad0 & CH_FUNC_FLAG_COLD) != 0, 0) && ch_cold_backedge_promotes(vm, fm, fp->fnId)) {
             const ptrdiff_t targetPc = ip - fm->code;
             ch_sync_before_slow(vm, fp, ip);
             HANDLE_STATUS(vm->ops.prepareFunc(vm, fp->fnId, 1u));
@@ -13167,7 +13185,7 @@ L_jmp_false: {
                 ics = fm->ics;
                 ip = fm->code + dbgPc;
             }
-            if (__builtin_expect((fm->pad0 & CH_FUNC_FLAG_COLD) != 0, 0)) {
+            if (__builtin_expect((fm->pad0 & CH_FUNC_FLAG_COLD) != 0, 0) && ch_cold_backedge_promotes(vm, fm, fp->fnId)) {
                 const ptrdiff_t targetPc = ip - fm->code;
                 ch_sync_before_slow(vm, fp, ip);
                 HANDLE_STATUS(vm->ops.prepareFunc(vm, fp->fnId, 1u));
@@ -13206,7 +13224,7 @@ L_jmp_true: {
                 ics = fm->ics;
                 ip = fm->code + dbgPc;
             }
-            if (__builtin_expect((fm->pad0 & CH_FUNC_FLAG_COLD) != 0, 0)) {
+            if (__builtin_expect((fm->pad0 & CH_FUNC_FLAG_COLD) != 0, 0) && ch_cold_backedge_promotes(vm, fm, fp->fnId)) {
                 const ptrdiff_t targetPc = ip - fm->code;
                 ch_sync_before_slow(vm, fp, ip);
                 HANDLE_STATUS(vm->ops.prepareFunc(vm, fp->fnId, 1u));
