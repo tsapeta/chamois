@@ -58,7 +58,19 @@ A dictionary shape is the private property table of one object (`DictionaryShape
 - An id is not given again until the id counter starts again at `0xC000_0000`. Before that, `JSVM.dropDictionaryShapeIdsFromCaches` empties each cache that can hold a dictionary id (also `ch_json_drop_dict_descs`). `ShapeTable.dictionaryIdLimit` lets a test make the id range small.
 - The id table (`dictSlots`) has a shape at index `id & (count - 1)`, and the table gives out only ids whose index is free. Two ids that have different indexes in a table can have the same index in a smaller table. So a snapshot (`ShapeTable.Snapshot`, for `VMCheckpoint` and for `.chsnap` files) records the size of the table, and a restore makes a table of that size.
 
-**JSON:** `JSON.parse` makes dictionary shapes without its caches, allocates its `ChJsonParseCache` lazily on first parse, and keeps parse roots on the stack (`inlineRoots[512]`) unless a call exceeds 512 live roots. `JSON.stringify` keeps pre-quoted keys for shared shapes in a fixed 512-entry direct-mapped `ChJsonShapeSlot` cache (`~20 KiB`, epoch-guarded against same-call hash collisions) and for dictionary shapes in a small direct-mapped `ChJsonDictDesc` table. A descriptor has 16-bit slots, so the generic serializer writes an object that has a slot above 65,535. The generic serializer also writes a value that has a dictionary object above a `toJSON` call, because that function can change the object, and a dictionary shape uses slots again.
+**JSON:** `JSON.parse` makes dictionary shapes without its caches, allocates its `ChJsonParseCache` lazily on first parse, and keeps parse roots on the stack (`inlineRoots[512]`) unless a call exceeds 512 live roots. `JSON.stringify` keeps pre-quoted keys for shared shapes in a fixed 512-entry direct-mapped `ChJsonShapeSlot` cache (`~20 KiB`, epoch-guarded against same-call hash collisions) and for dictionary shapes in a small direct-mapped `ChJsonDictDesc` table. A descriptor has 16-bit slots, so the general serializer writes an object that has a slot above 65,535 (see [JSON stringify](#json-stringify)).
+
+## JSON stringify
+
+A shape does not know the prototype of its objects, but `JSON.stringify` applies `toJSON`, which is almost always inherited (`Date.prototype`, a class). So the C writer (`JSON.c`) writes a value directly only when three facts are true:
+
+1. The shape of the object has no property `toJSON` (`ChJsonShapeDesc.hasToJson`, also for a property that is not enumerable).
+2. No object of its prototype chain has `toJSON`. `cleanProtos` keeps the prototypes that the call has examined, and `ChJsonCache.lacksToJson` keeps the shared shapes without `toJSON` between calls.
+3. The C code can write the value. It cannot write proxies, wrapper objects of primitive values, `JSON.rawJSON` objects, and BigInt values.
+
+For all other values, `js_write_general` calls the host (`ChJsonHostOps`): `getProperty` (accessors, arrays that are not dense), `applyToJSON`, and `serializeValue` (the general serializer in `JSONBuiltin.swift`, for this value only). The call never starts again from the root value, because script code must not run two times.
+
+Script code in a host call can change each object that a writer is in the middle of, and a GC can move it. After a host call, a writer reads its object again from the rooted stack. When the shape of the object is different, the slots of the descriptor are not correct (a dictionary shape uses the slot of a deleted property again), so the writer reads the other properties by name. When an array is not dense now, the writer reads its other elements by index.
 
 ## Lazy Properties
 

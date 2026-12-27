@@ -1790,7 +1790,7 @@ private extension JSVM {
         w.writeU32(reFlagsAtomId)
         w.writeU32(lastIndexAtomId)
         w.writeU32(dateShapeId)
-        w.writeBool(jsonSawBoxedPrimitive)
+        w.writeBool(false) // not used now
 
         w.writeU32(nextSymbolId)
         w.writeU32(UInt32(globalSymbolRegistry.count))
@@ -3058,7 +3058,7 @@ private extension JSVM {
         lastIndexAtomId = try r.readU32()
         dateShapeId = try r.readU32()
         hasPendingJSException = false
-        jsonSawBoxedPrimitive = try r.readBool()
+        _ = try r.readBool() // not used now
 
         nextSymbolId = try r.readU32()
         globalSymbolRegistry.removeAll(keepingCapacity: true)

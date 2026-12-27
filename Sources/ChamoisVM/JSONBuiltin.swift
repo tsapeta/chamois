@@ -43,102 +43,137 @@ extension JSVM {
             return 0
         }
 
-        ops.shapeDescribe = { state, shapeId, ctx, addProp in
+        ops.shapeDescribe = { state, shapeId, ctx, addProp, outHasToJSON in
             guard let addProp else { return -1 }
             let vm = recoverJsonVM(state)
-            let primAtom = vm.internAtom(JSVM.symPrim)
-            let rawAtom = vm.internAtom(JSVM.symRawJSON)
             if vm.shapes.hasLazyProps(shapeId) ||
-               vm.shapes.lookupSlot(shapeId: shapeId, atomId: primAtom) != nil ||
-               vm.shapes.lookupSlot(shapeId: shapeId, atomId: rawAtom) != nil {
-                vm.jsonSawBoxedPrimitive = true
+               vm.shapes.lookupSlot(shapeId: shapeId, atomId: vm.internAtom(JSVM.symPrim)) != nil ||
+               vm.shapes.lookupSlot(shapeId: shapeId, atomId: vm.internAtom(JSVM.symRawJSON)) != nil {
                 return -1
             }
             let entries = vm.shapes.orderedEntries(of: shapeId, enumerableOnly: true)
             // A descriptor has 16-bit slots. Only a dictionary shape can have a larger slot, and
             // then the generic serializer takes the value.
             if ShapeTable.isDictionary(shapeId), entries.contains(where: { $0.1 > UInt32(UInt16.max) }) {
-                vm.jsonSawBoxedPrimitive = true
                 return -1
             }
-            var idxProps: [(UInt32, String, UInt32)] = []
-            var strProps: [(String, UInt32)] = []
+            if vm.shapes.lookupSlot(shapeId: shapeId, atomId: vm.internAtom("toJSON")) != nil {
+                outHasToJSON?.pointee = 1
+            }
+            var idxProps: [(index: UInt32, atom: UInt32, slot: UInt32)] = []
+            var strProps: [(atom: UInt32, slot: UInt32)] = []
             strProps.reserveCapacity(entries.count)
             for (atomId, slot) in entries {
-                let name = vm.atomName(atomId)
-                if name.hasPrefix(JSVM.symPrefix) || name.hasPrefix(JSVM.privPrefix) || name.hasPrefix(JSVM.internalPrefix) {
-                    continue
-                }
-                let utf8 = name.utf8
-                var parsedIdx: UInt32? = nil
-                if !utf8.isEmpty && utf8.count <= 10 {
-                    let first = utf8[utf8.startIndex]
-                    if first == UInt8(ascii: "0") {
-                        if utf8.count == 1 { parsedIdx = 0 }
-                    } else if first >= UInt8(ascii: "1") && first <= UInt8(ascii: "9") {
-                        var acc: UInt64 = 0
-                        var ok = true
-                        for b in utf8 {
-                            if b < UInt8(ascii: "0") || b > UInt8(ascii: "9") { ok = false; break }
-                            acc = acc * 10 + UInt64(b - UInt8(ascii: "0"))
-                        }
-                        if ok && acc < UInt64(UInt32.max) { parsedIdx = UInt32(acc) }
+                if vm.atomTable.isSpecialPrefixAtom(atomId) {
+                    let name = vm.atomName(atomId)
+                    if name.hasPrefix(JSVM.symPrefix) || name.hasPrefix(JSVM.privPrefix) || name.hasPrefix(JSVM.internalPrefix) {
+                        continue
                     }
                 }
-                if let idx = parsedIdx {
-                    idxProps.append((idx, name, slot))
+                if let idx = vm.atomTable.parseCanonicalArrayIndex(atomId) {
+                    idxProps.append((idx, atomId, slot))
                 } else {
-                    strProps.append((name, slot))
+                    strProps.append((atomId, slot))
                 }
             }
             if idxProps.count > 1 {
-                idxProps.sort { $0.0 < $1.0 }
+                idxProps.sort { $0.index < $1.index }
             }
-            for (_, var name, slot) in idxProps {
+            for (atomId, slot) in idxProps.map({ ($0.atom, $0.slot) }) + strProps {
+                var name = vm.atomName(atomId)
                 name.withUTF8 { buf in
-                    addProp(ctx, buf.baseAddress, UInt32(buf.count), slot, 0)
-                }
-            }
-            for (var name, slot) in strProps {
-                let isToJson: UInt8 = (name == "toJSON") ? 1 : 0
-                name.withUTF8 { buf in
-                    addProp(ctx, buf.baseAddress, UInt32(buf.count), slot, isToJson)
+                    addProp(ctx, buf.baseAddress, UInt32(buf.count), atomId, slot)
                 }
             }
             return 0
         }
 
-        ops.callToJSON = { state, objRaw, fnRaw, keyBytes, keyLen, outVal in
+        ops.shapeLacksToJSON = { state, shapeId in
             let vm = recoverJsonVM(state)
-            vm.syncFromC()
-            let mark = vm.tempRoots.count
-            let objIdx = vm.pushTempRoot(JSValue(raw: objRaw))
-            let fnIdx = vm.pushTempRoot(JSValue(raw: fnRaw))
-            defer { vm.popTempRoots(to: mark) }
-            do {
-                let keyStr: String
-                if keyLen == 0 || keyBytes == nil {
-                    keyStr = ""
-                } else {
-                    keyStr = String(decoding: UnsafeBufferPointer(start: keyBytes!, count: Int(keyLen)), as: UTF8.self)
+            return !vm.shapes.hasLazyProps(shapeId)
+                && vm.shapes.lookupSlot(shapeId: shapeId, atomId: vm.internAtom("toJSON")) == nil ? 1 : 0
+        }
+
+        ops.getProperty = { state, objRaw, key, keyKind, outVal in
+            recoverJsonVM(state).runJSONCallback(outVal) { vm, _ in
+                let atomId = keyKind == CH_JSON_KEY_INDEX ? vm.internAtom(String(key)) : key
+                return try vm.getPropertyThrowing(JSValue(raw: objRaw), atomId: atomId)
+            }
+        }
+
+        ops.applyToJSON = { state, valRaw, key, keyKind, outVal in
+            recoverJsonVM(state).runJSONCallback(outVal) { vm, _ in
+                let mark = vm.pushTempRoot(JSValue(raw: valRaw))
+                defer { vm.popTempRoots(to: mark) }
+                let method = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("toJSON"))
+                guard vm.isCallable(method) else { return vm.tempRoot(at: mark) }
+                let methodIdx = vm.pushTempRoot(method)
+                let keyVal: JSValue
+                switch keyKind {
+                case CH_JSON_KEY_ATOM: keyVal = try vm.allocStringFromAtom(key)
+                case CH_JSON_KEY_INDEX: keyVal = try vm.allocString(String(key))
+                default: keyVal = try vm.allocString("")
                 }
-                let keyVal = try vm.allocString(keyStr)
-                let res = try vm.call(
-                    vm.tempRoot(at: fnIdx),
-                    thisVal: vm.tempRoot(at: objIdx),
-                    args: [keyVal]
+                return try vm.call(vm.tempRoot(at: methodIdx), thisVal: vm.tempRoot(at: mark), args: [keyVal])
+            }
+        }
+
+        ops.serializeValue = { state, valRaw, depth, outText in
+            recoverJsonVM(state).runJSONCallback(outText) { vm, parents in
+                let mark = vm.pushTempRoot(JSValue(raw: valRaw))
+                defer { vm.popTempRoots(to: mark) }
+                var active = Array(parents)
+                let text = try vm.serializeWithReplacer(
+                    holderIdx: mark,
+                    key: "",
+                    val: vm.tempRoot(at: mark),
+                    appliesToJSON: false,
+                    isFunc: false,
+                    repIdx: mark,
+                    allowedKeys: nil,
+                    space: vm.jsonSpace,
+                    depth: Int(depth),
+                    active: &active
                 )
-                outVal?.pointee = res.raw
-                vm.syncToC()
-                return 0
-            } catch {
-                vm.syncToC()
-                return -1
+                guard let text else { return .undefined }
+                return try vm.allocString(text)
             }
         }
 
         return ops
     }()
+
+    /// Runs the body of a `JSON.stringify` callback that can run script code or a GC. The error of
+    /// the body stays in `jsonCallbackError` until the C writer returns.
+    ///
+    /// During the call, the objects that the writer is in the middle of are in `tempRoots`: the
+    /// script code can call `JSON.stringify` again, and that call puts its own roots into
+    /// `cTempRoots`. The body gets the indexes of these roots.
+    private func runJSONCallback(
+        _ outVal: UnsafeMutablePointer<UInt64>?,
+        _ body: (JSVM, Range<Int>) throws -> JSValue
+    ) -> Int32 {
+        syncFromC()
+        let cRoots = statePtr.pointee.cTempRoots
+        let count = cRoots == nil ? 0 : Int(statePtr.pointee.cTempRootCount)
+        let mark = tempRoots.count
+        for i in 0..<count { _ = pushTempRoot(JSValue(raw: cRoots![i])) }
+        statePtr.pointee.cTempRootCount = 0
+        defer {
+            for i in 0..<count { cRoots![i] = tempRoot(at: mark + i).raw }
+            popTempRoots(to: mark)
+            statePtr.pointee.cTempRoots = cRoots
+            statePtr.pointee.cTempRootCount = UInt32(count)
+            syncToC()
+        }
+        do {
+            outVal?.pointee = try body(self, mark..<(mark + count)).raw
+            return 0
+        } catch {
+            jsonCallbackError = error
+            return -1
+        }
+    }
 
     /// Parse a JSON string value directly into Chamois heap values via C11 `ch_json_parse`.
     public func jsonParse(_ inputVal: JSValue, reviver: JSValue = .undefined) throws -> JSValue {
@@ -228,13 +263,14 @@ extension JSVM {
         let hasFuncReplacer = isCallable(tempRoot(at: repIdx))
         let hasArrayReplacer = try !hasFuncReplacer && isArrayThrowing(tempRoot(at: repIdx))
         let spaceStr = try computeJsonSpace(tempRoot(at: spIdx))
-        let curVal = tempRoot(at: mark)
 
-        if hasFuncReplacer || hasArrayReplacer || isProxyValue(curVal) || isBigIntValue(curVal) {
-            return try jsonStringifyWithReplacer(curVal, replacer: tempRoot(at: repIdx), space: spaceStr)
+        if hasFuncReplacer || hasArrayReplacer {
+            return try jsonStringifyWithReplacer(tempRoot(at: mark), replacer: tempRoot(at: repIdx), space: spaceStr)
         }
 
-        jsonSawBoxedPrimitive = false
+        let outerSpace = jsonSpace
+        jsonSpace = spaceStr
+        defer { jsonSpace = outerSpace }
         syncToC()
         var outRaw: UInt64 = CH_ETAG_UNDEFINED
         var errBuf = [CChar](repeating: 0, count: 256)
@@ -254,18 +290,20 @@ extension JSVM {
         }
         syncFromC()
 
-        if jsonSawBoxedPrimitive || status == CH_JSON_ERR_FALLBACK {
-            jsonSawBoxedPrimitive = false
-            return try jsonStringifyWithReplacer(tempRoot(at: mark), replacer: .undefined, space: spaceStr)
-        }
-
         if status != CH_JSON_OK {
+            if status == CH_JSON_ERR_THROWN, let error = jsonCallbackError {
+                jsonCallbackError = nil
+                throw error
+            }
             let msg = Self.decodeCString(errBuf)
             if status == CH_JSON_ERR_OOM {
                 throw HeapError.outOfMemory
             }
             if status == CH_JSON_ERR_CIRCULAR {
                 throw VMError.jsException("TypeError: \(msg)")
+            }
+            if status == CH_JSON_ERR_DEPTH {
+                throw VMError.jsException("RangeError: \(msg)")
             }
             throw VMError.jsException("Error: \(msg.isEmpty ? "JSON.stringify failed" : msg)")
         }
@@ -342,15 +380,6 @@ extension JSVM {
     private static func decodeCString(_ buf: [CChar]) -> String {
         let bytes = buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
         return String(decoding: bytes, as: UTF8.self)
-    }
-
-    private func isCallableValue(_ v: JSValue) -> Bool {
-        if v.isClosure { return true }
-        if v.isObject, let ptr = v.asPtr, !ptr.isNull {
-            let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
-            return UInt32(hdr.kind) == CH_CELL_NATIVE_FN
-        }
-        return false
     }
 
     private func computeJsonSpace(_ space: JSValue) throws -> String {
@@ -680,6 +709,7 @@ extension JSVM {
             holderIdx: holderIdx,
             key: "",
             val: tempRoot(at: valIdx),
+            appliesToJSON: true,
             isFunc: isFunc,
             repIdx: repIdx,
             allowedKeys: allowedKeys,
@@ -692,10 +722,13 @@ extension JSVM {
         return try allocString(out)
     }
 
+    /// SerializeJSONProperty for all kinds of values. `ch_json_stringify` uses it for a value that
+    /// the C code cannot write, after the call of `toJSON` (`appliesToJSON` is false then).
     private func serializeWithReplacer(
         holderIdx: Int,
         key: String,
         val initialVal: JSValue,
+        appliesToJSON: Bool,
         isFunc: Bool,
         repIdx: Int,
         allowedKeys: [String]?,
@@ -707,7 +740,7 @@ extension JSVM {
         defer { popTempRoots(to: vMark) }
 
         var cur = tempRoot(at: vMark)
-        if cur.isObject || cur.isClosure || isBigIntValue(cur) {
+        if appliesToJSON, cur.isObject || cur.isClosure || isBigIntValue(cur) {
             let toJsonFn = try getPropertyThrowing(cur, atomId: internAtom("toJSON"))
             if isCallable(toJsonFn) {
                 let fnIdx = pushTempRoot(toJsonFn)
@@ -761,6 +794,9 @@ extension JSVM {
         if active.contains(where: { tempRoot(at: $0) == cur }) {
             throw VMError.jsException("TypeError: Converting circular structure to JSON")
         }
+        if active.count >= 32, nativeStackIsLow() {
+            throw VMError.jsException("RangeError: Maximum call stack size exceeded")
+        }
         active.append(vMark)
         defer { active.removeLast() }
 
@@ -780,6 +816,7 @@ extension JSVM {
                     holderIdx: vMark,
                     key: String(i),
                     val: elemVal,
+                    appliesToJSON: true,
                     isFunc: isFunc,
                     repIdx: repIdx,
                     allowedKeys: allowedKeys,
@@ -820,6 +857,7 @@ extension JSVM {
                 holderIdx: vMark,
                 key: k,
                 val: propVal,
+                appliesToJSON: true,
                 isFunc: isFunc,
                 repIdx: repIdx,
                 allowedKeys: allowedKeys,

@@ -2240,15 +2240,32 @@ static inline int ch_for_in_cache_lookup(const ChVmState *vm, uint64_t objVal, u
 }
 
 /* Native C11 JSON.parse / JSON.stringify host callbacks */
-typedef void (*ChJsonAddPropFn)(void *ctx, const uint8_t *keyBytes, uint32_t keyLen, uint32_t slot, uint8_t isToJson);
+typedef void (*ChJsonAddPropFn)(void *ctx, const uint8_t *keyBytes, uint32_t keyLen, uint32_t atomId, uint32_t slot);
+
+/* The kind of the property key in a JSON.stringify callback. */
+#define CH_JSON_KEY_ATOM        0u  /* `key` is an atom */
+#define CH_JSON_KEY_INDEX       1u  /* `key` is an array index */
+#define CH_JSON_KEY_EMPTY       2u  /* the empty string: the key of the root value */
 
 typedef struct {
     uint32_t (*allocBytes)(ChVmState *vm, uint32_t byteSize, uint8_t *outIsOld);
     /* A dictionary shape (CH_SHAPE_IS_DICT) as the result belongs to the object that the caller
      * builds now: the caller must not cache the transition. */
     int32_t (*shapeTransition)(ChVmState *vm, uint32_t parentShapeId, const uint8_t *keyBytes, uint32_t keyLen, uint32_t *outNextShapeId, uint32_t *outSlot);
-    int32_t (*shapeDescribe)(ChVmState *vm, uint32_t shapeId, void *ctx, ChJsonAddPropFn addProp);
-    int32_t (*callToJSON)(ChVmState *vm, uint64_t objVal, uint64_t fnVal, const uint8_t *keyBytes, uint32_t keyLen, uint64_t *outVal);
+    /* Gives the enumerable properties of a shape to `addProp`, in the order of JSON.stringify.
+     * -1 when only `serializeValue` can write an object with this shape. */
+    int32_t (*shapeDescribe)(ChVmState *vm, uint32_t shapeId, void *ctx, ChJsonAddPropFn addProp, uint8_t *outHasToJSON);
+    /* 1 when an object with this shape has no property `toJSON`. */
+    int32_t (*shapeLacksToJSON)(ChVmState *vm, uint32_t shapeId);
+    /* The callbacks below can run script code and a GC. They return -1 after an exception, which
+     * the host keeps. */
+    int32_t (*getProperty)(ChVmState *vm, uint64_t objVal, uint32_t key, uint32_t keyKind, uint64_t *outVal);
+    /* The value after the call of its method `toJSON`, or the value itself without that method. */
+    int32_t (*applyToJSON)(ChVmState *vm, uint64_t val, uint32_t key, uint32_t keyKind, uint64_t *outVal);
+    /* The JSON text of a value at nesting depth `depth`, or undefined for a value that JSON
+     * leaves out. The caller has applied `toJSON`, and `vm->cTempRoots` has the objects around
+     * the value. */
+    int32_t (*serializeValue)(ChVmState *vm, uint64_t val, uint32_t depth, uint64_t *outText);
 } ChJsonHostOps;
 
 #define CH_JSON_OK              0
@@ -2257,7 +2274,6 @@ typedef struct {
 #define CH_JSON_ERR_CIRCULAR    3
 #define CH_JSON_ERR_OOM         4
 #define CH_JSON_ERR_THROWN      5
-#define CH_JSON_ERR_FALLBACK    6
 
 int32_t ch_json_parse(
     ChVmState *vm,

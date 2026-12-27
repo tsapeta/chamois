@@ -73,7 +73,6 @@ public final class VMCheckpoint: @unchecked Sendable {
     let promiseRecShapeId: UInt32
     let pristinePromiseProtoShape: UInt32
     let pristinePromiseProtoCtorSlot: UInt32
-    let jsonSawBoxedPrimitive: Bool
 
     let nextSymbolId: UInt32
     let globalSymbolRegistry: [String: JSValue]
@@ -314,7 +313,6 @@ public final class VMCheckpoint: @unchecked Sendable {
         self.promiseRecShapeId = vm.promiseRecShapeId
         self.pristinePromiseProtoShape = vm.pristinePromiseProtoShape
         self.pristinePromiseProtoCtorSlot = vm.pristinePromiseProtoCtorSlot
-        self.jsonSawBoxedPrimitive = vm.jsonSawBoxedPrimitive
 
         self.nextSymbolId = vm.nextSymbolId
         self.globalSymbolRegistry = vm.globalSymbolRegistry
@@ -765,7 +763,6 @@ extension JSVM {
         pristinePromiseProtoShape = cp.pristinePromiseProtoShape
         pristinePromiseProtoCtorSlot = cp.pristinePromiseProtoCtorSlot
         hasPendingJSException = false
-        jsonSawBoxedPrimitive = cp.jsonSawBoxedPrimitive
 
         nextSymbolId = cp.nextSymbolId
         globalSymbolRegistry = cp.globalSymbolRegistry

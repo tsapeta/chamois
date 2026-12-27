@@ -929,7 +929,9 @@ public final class JSVM: GCRootVisitor {
     var errorCtors: [String: JSValue] = [:]
     var errorProtos: [String: HeapPtr32] = [:]
     var hasPendingJSException: Bool = false
-    var jsonSawBoxedPrimitive: Bool = false
+    /// The indentation of the `JSON.stringify` call in progress, and the error of its last callback.
+    var jsonSpace = ""
+    var jsonCallbackError: (any Error)?
 
     // Symbol registries (CH_CELL_SYMBOL)
     var nextSymbolId: UInt32 = 1
@@ -1038,6 +1040,7 @@ public final class JSVM: GCRootVisitor {
     /// and its UTF-16 code units. Key 0 marks an empty entry (no string has the raw value 0).
     var utf16DecodeCache: ((key: UInt64, units: [UInt16]), (key: UInt64, units: [UInt16])) = ((0, []), (0, []))
     static let utf16DecodeCacheMinBytes = 64
+
 
     /// The C heap bytes of the Map and Set tables that were alive after the last GC (an estimate,
     /// `CH_COLL_BYTES_PER_ENTRY` for each entry of capacity), and the bytes above which

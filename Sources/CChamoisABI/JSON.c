@@ -11,6 +11,7 @@
  */
 
 #include "DispatchABI.h"
+#include "ChamoisPlatform.h"
 #include "RyuDtoa.h"
 
 #include <errno.h>
@@ -27,6 +28,9 @@
 #endif
 
 #define CH_JSON_MAX_DEPTH       512u
+#define CH_JSON_LACKS_TOJSON_CAP 64u
+#define CH_JSON_CLEAN_PROTOS    16u
+#define CH_JSON_CLEAN_PROTO_INDEX(proto) (((proto) * 2654435761u) >> 28)
 #define CH_JSON_TRANS_CAP       512u
 #define CH_JSON_TRANS_MASK      (CH_JSON_TRANS_CAP - 1u)
 #define CH_JSON_PRED_CAP        256u
@@ -70,20 +74,21 @@ typedef struct {
 typedef struct {
     uint8_t *quotedKey;    /* "\"escaped_key\":" (no trailing space) */
     uint32_t quotedLen;
+    uint32_t atomId;
     uint16_t slot;
-    uint8_t isToJson;
     uint8_t isAscii;
+    uint8_t pad;
 } ChJsonPropDesc;
 
 typedef struct {
     ChJsonPropDesc *props;
     uint32_t propCount;
     uint32_t propCap;
-    int32_t toJsonSlot;    /* -1 if no own toJSON property */
     uint32_t minKeyBytes;  /* sum of (quotedLen + 1) + 2 */
     uint8_t populated;
     uint8_t allAsciiKeys;
-    uint8_t pad[2];
+    uint8_t hasToJson;     /* the shape has a property `toJSON`, also one that is not enumerable */
+    uint8_t pad;
 } ChJsonShapeDesc;
 
 /* Direct-mapped descriptor cache for shared shapes (caps memory at ~20 KiB regardless of how
@@ -160,6 +165,9 @@ typedef struct {
     /* An outermost JSON.stringify call adds 1. A call does not remove an entry that it (or a
      * call inside one of its toJSON functions) uses, because a writer keeps the pointer. */
     uint32_t dictDescEpoch;
+    /* Shared shapes that have no property `toJSON` (shape id + 1, or 0): the prototypes of the
+     * objects that JSON.stringify writes. */
+    uint32_t lacksToJson[CH_JSON_LACKS_TOJSON_CAP];
     uint8_t strBufInUse;
     uint8_t rootsInUse;
     uint8_t padBuf[6];
@@ -2043,7 +2051,12 @@ typedef struct {
     const uint8_t *space;
     uint32_t spaceLen;
     uint32_t depth;
-    uint32_t toJsonCalls;
+
+    /* The number of host calls that can run script code or a GC. After such a call, a writer
+     * reads its object again. */
+    uint32_t hostCalls;
+    /* Prototypes (cage offsets) without `toJSON` in their chain. A host call empties the table. */
+    uint32_t cleanProtos[CH_JSON_CLEAN_PROTOS];
 
     /* Cycle detection & GC-rooted stack (stores tagged object values so GC updates offsets) */
     uint64_t *stack;
@@ -2483,7 +2496,7 @@ static int js_write_quoted_bytes(JsonStringifier *s, const uint8_t *bytes, uint3
 }
 
 /* Build pre-quoted JSON key "\"<escaped>\":" once per shape property */
-static void ch_json_add_shape_prop(void *ctx, const uint8_t *keyBytes, uint32_t keyLen, uint32_t slot, uint8_t isToJson) {
+static void ch_json_add_shape_prop(void *ctx, const uint8_t *keyBytes, uint32_t keyLen, uint32_t atomId, uint32_t slot) {
     ChJsonShapeDesc *desc = (ChJsonShapeDesc *)ctx;
     if (desc->propCount >= desc->propCap) {
         uint32_t newCap = desc->propCap == 0 ? 8u : desc->propCap * 2u;
@@ -2530,16 +2543,15 @@ static void ch_json_add_shape_prop(void *ctx, const uint8_t *keyBytes, uint32_t 
     ChJsonPropDesc *pd = &desc->props[desc->propCount++];
     pd->quotedKey = qbuf;
     pd->quotedLen = qi;
+    pd->atomId = atomId;
     pd->slot = (uint16_t)slot; /* the host gives no descriptor to a shape with a slot above 65,535 */
-    pd->isToJson = isToJson;
     pd->isAscii = isAscii;
     if (!isAscii) desc->allAsciiKeys = 0;
     desc->minKeyBytes += qi + 1u;
-    if (isToJson) {
-        desc->toJsonSlot = (int32_t)slot;
-    }
 }
 
+/* NULL when this file cannot write an object with the shape: the general serializer of the host
+ * writes it (js_host_serialize). s->status is an error only when the memory is full. */
 static __attribute__((noinline)) ChJsonShapeDesc *js_get_shape_desc_slow(JsonStringifier *s, uint32_t shapeId) {
     ChJsonCache *c = s->cache;
     if (__builtin_expect(CH_SHAPE_IS_DICT(shapeId), 0)) {
@@ -2557,19 +2569,17 @@ static __attribute__((noinline)) ChJsonShapeDesc *js_get_shape_desc_slow(JsonStr
         }
         if (e->desc.populated && e->useEpoch == c->dictDescEpoch) {
             /* This call uses the entry for a different dictionary shape, and a writer can have
-             * a pointer to it. The host serializes the value. */
-            js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
+             * a pointer to it. */
             return NULL;
         }
         ch_json_free_desc_props(&e->desc);
         e->shapeId = 0;
         e->useEpoch = c->dictDescEpoch;
-        e->desc.toJsonSlot = -1;
+        e->desc.hasToJson = 0;
         e->desc.allAsciiKeys = 1;
         e->desc.minKeyBytes = 2u;
-        if (s->host->shapeDescribe(s->vm, shapeId, &e->desc, ch_json_add_shape_prop) != 0) {
+        if (s->host->shapeDescribe(s->vm, shapeId, &e->desc, ch_json_add_shape_prop, &e->desc.hasToJson) != 0) {
             ch_json_free_desc_props(&e->desc);
-            js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
             return NULL;
         }
         e->desc.populated = 1;
@@ -2590,26 +2600,24 @@ static __attribute__((noinline)) ChJsonShapeDesc *js_get_shape_desc_slow(JsonStr
     }
     if (e->desc.populated && e->useEpoch == c->dictDescEpoch) {
         /* This call uses the entry for a different shape, and a writer can still hold a pointer
-         * to it. Fall back to the host serializer instead of evicting an in-flight descriptor. */
-        js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
+         * to it. */
         return NULL;
     }
     ch_json_free_desc_props(&e->desc);
     e->shapeId = shapeId;
     e->useEpoch = c->dictDescEpoch;
-    e->desc.toJsonSlot = -1;
+    e->desc.hasToJson = 0;
     e->desc.allAsciiKeys = 1;
     e->desc.minKeyBytes = 2u;
-    if (s->host->shapeDescribe(s->vm, shapeId, &e->desc, ch_json_add_shape_prop) != 0) {
+    if (s->host->shapeDescribe(s->vm, shapeId, &e->desc, ch_json_add_shape_prop, &e->desc.hasToJson) != 0) {
         ch_json_free_desc_props(&e->desc);
-        js_set_err(s, CH_JSON_ERR_OOM, "Shape describe failed");
         return NULL;
     }
     e->desc.populated = 1;
     return &e->desc;
 }
 
-static inline ChJsonShapeDesc *js_get_shape_desc(JsonStringifier *s, uint32_t shapeId) {
+static __attribute__((always_inline)) inline ChJsonShapeDesc *js_get_shape_desc(JsonStringifier *s, uint32_t shapeId) {
     ChJsonCache *c = s->cache;
     if (__builtin_expect(!CH_SHAPE_IS_DICT(shapeId) && c->shapeCache != NULL, 1)) {
         ChJsonShapeSlot *e = &c->shapeCache[(shapeId * 2654435761u) >> 23];
@@ -2621,6 +2629,17 @@ static inline ChJsonShapeDesc *js_get_shape_desc(JsonStringifier *s, uint32_t sh
     return js_get_shape_desc_slow(s, shapeId);
 }
 
+/* True when the thread has less native stack left than script code in a host call needs. The limit is
+ * the same as in JSVM.nativeStackIsLow. */
+static __attribute__((noinline)) int js_native_stack_is_low(void) {
+    uintptr_t low = 0;
+    size_t size = 0;
+    if (!ch_thread_stack_bounds(&low, &size) || size == 0) return 0;
+    uint8_t marker = 0;
+    size_t reserve = size / 4u < ((size_t)256u << 10) ? size / 4u : ((size_t)256u << 10);
+    return (uintptr_t)(void *)&marker < low + reserve;
+}
+
 static inline int js_push_stack(JsonStringifier *s, uint64_t objVal) {
     /* Cycle detection: compare heap pointer offsets */
     uint32_t off = (uint32_t)objVal;
@@ -2630,8 +2649,9 @@ static inline int js_push_stack(JsonStringifier *s, uint64_t objVal) {
             return 0;
         }
     }
-    if (__builtin_expect(s->stackCount >= CH_JSON_MAX_DEPTH, 0)) {
-        js_set_err(s, CH_JSON_ERR_DEPTH, "Maximum JSON.stringify depth exceeded");
+    if (__builtin_expect(s->stackCount >= CH_JSON_MAX_DEPTH, 0) ||
+        __builtin_expect(s->stackCount % 32u == 31u && js_native_stack_is_low(), 0)) {
+        js_set_err(s, CH_JSON_ERR_DEPTH, "Maximum call stack size exceeded");
         return 0;
     }
     if (__builtin_expect(s->stackCount >= s->stackCap, 0)) {
@@ -2692,88 +2712,182 @@ static inline uint32_t js_read_obj_slot(const uint8_t *cage, uint32_t objOff, co
     return sv;
 }
 
-static int js_write_value(JsonStringifier *s, uint64_t v, const uint8_t *keyBytes, uint32_t keyLen);
-
-/* Resolve own toJSON() if present on an ObjectCell; sets *outVal and returns 1 on success (0 on error).
- * If keyBytes == NULL, formats arrayIdx as the key ONLY when toJSON actually exists (zero snprintf on hot path!). */
-static int js_resolve_tojson_idx(
-    JsonStringifier *s,
-    uint64_t val,
-    const uint8_t *keyBytes,
-    uint32_t keyLen,
-    uint32_t arrayIdx,
-    uint64_t *outVal
-) {
-    *outVal = val;
-    if ((val & CH_PTAG_MASK) != CH_PTAG_OBJECT) return 1;
+/* JSON.stringify applies `toJSON` to each object, function, and BigInt. The method is almost
+ * always inherited (Date.prototype, a class), and a shape does not know the prototype of its
+ * objects. So a fast path needs three facts: the shape has no `toJSON`, the prototype chain has
+ * no `toJSON` (cleanProtos), and this file can write the value. All other values use
+ * js_write_general, which calls the host for each step.
+ *
+ * A host call can run script code: the script can change each object that a writer is in the
+ * middle of, and a GC can move it. So a writer compares s->hostCalls after each value. If it
+ * changed, the writer reads its object again from s->stack. The descriptor of an object is
+ * correct only while the object keeps its shape: after a change, the writer reads the other
+ * properties by name.
+ * @ref LLP 0003#json-stringify -- which values the C writer can write */
+static __attribute__((noinline)) int js_proto_is_clean_slow(JsonStringifier *s, uint32_t proto) {
     const uint8_t *cage = s->vm->cageBase;
-    uint32_t objOff = (uint32_t)val;
-    ChCellHeader hdr;
-    memcpy(&hdr, cage + objOff, sizeof(hdr));
-    if (hdr.kind != CH_CELL_OBJECT) return 1;
-    ChObjectCell obj;
-    memcpy(&obj, cage + objOff, sizeof(obj));
-    ChJsonShapeDesc *desc = js_get_shape_desc(s, obj.header.extra);
-    if (!desc) return 0;
-    if (__builtin_expect(desc->toJsonSlot < 0, 1)) return 1;
-
-    uint32_t fnSv = js_read_obj_slot(cage, objOff, &obj, (uint16_t)desc->toJsonSlot);
-    uint64_t fnVal = ch_unpack_sv(cage, fnSv);
-    uint64_t ptag = fnVal & CH_PTAG_MASK;
-    int isCallable = (ptag == CH_PTAG_CLOSURE);
-    if (!isCallable && ptag == CH_PTAG_OBJECT) {
-        ChCellHeader fhdr;
-        memcpy(&fhdr, cage + (uint32_t)fnVal, sizeof(fhdr));
-        isCallable = (fhdr.kind == CH_CELL_NATIVE_FN);
-    }
-    if (!isCallable) return 1;
-
-    char idxBuf[16];
-    const uint8_t *kb = keyBytes;
-    uint32_t kl = keyLen;
-    if (!kb) {
-        int n = snprintf(idxBuf, sizeof(idxBuf), "%u", arrayIdx);
-        kb = (const uint8_t *)idxBuf;
-        kl = (uint32_t)n;
-    }
-
-    /* The toJSON function is script code. It can change an object that a writer is in the middle
-     * of. A shared shape keeps its slots, but a dictionary shape uses the slot of a deleted
-     * property again, and then the descriptor of the writer is wrong. So the host serializes a
-     * value that has a dictionary object above a toJSON call.
-     * @ref LLP 0003#dictionary-shapes -- slots of a dictionary shape are used again */
-    for (uint32_t i = 0; i < s->stackCount; i++) {
-        ChCellHeader ah;
-        memcpy(&ah, s->vm->cageBase + (uint32_t)s->stack[i], sizeof(ah));
-        if (ah.kind == CH_CELL_OBJECT && CH_SHAPE_IS_DICT(ah.extra)) {
-            js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
-            return 0;
+    for (uint32_t cur = proto; cur != 0;) {
+        ChObjectCell cell;
+        memcpy(&cell, cage + cur, sizeof(cell));
+        /* A proxy or a function in the chain needs the general lookup. */
+        if (cell.header.kind != CH_CELL_OBJECT) return 0;
+        uint32_t shapeId = cell.header.extra;
+        uint32_t *known = &s->cache->lacksToJson[(shapeId * 2654435761u) >> 26];
+        if (*known != shapeId + 1u) {
+            if (!s->host->shapeLacksToJSON(s->vm, shapeId)) return 0;
+            if (!CH_SHAPE_IS_DICT(shapeId)) *known = shapeId + 1u;
         }
+        cur = cell.proto;
     }
-
-    uint64_t replaced = CH_ETAG_UNDEFINED;
-    s->toJsonCalls++;
-    s->vm->cTempRoots = s->stack;
-    s->vm->cTempRootCount = s->stackCount;
-    if (s->host->callToJSON(s->vm, val, fnVal, kb, kl, &replaced) != 0) {
-        js_set_err(s, CH_JSON_ERR_THROWN, "toJSON threw an exception");
-        return 0;
-    }
-    *outVal = replaced;
+    s->cleanProtos[CH_JSON_CLEAN_PROTO_INDEX(proto)] = proto;
     return 1;
 }
 
-static inline int js_resolve_tojson(JsonStringifier *s, uint64_t val, const uint8_t *keyBytes, uint32_t keyLen, uint64_t *outVal) {
-    return js_resolve_tojson_idx(s, val, keyBytes, keyLen, 0u, outVal);
+static __attribute__((always_inline)) inline int js_proto_is_clean(JsonStringifier *s, uint32_t proto) {
+    if (__builtin_expect(s->cleanProtos[CH_JSON_CLEAN_PROTO_INDEX(proto)] == proto, 1)) return 1;
+    return js_proto_is_clean_slow(s, proto);
 }
 
-static int js_write_sv(JsonStringifier *s, uint32_t sv, const uint8_t *keyBytes, uint32_t keyLen) {
-    uint32_t tag = sv & CH_STAG_MASK;
-    switch (tag) {
-        case CH_STAG_SMI: {
-            int32_t smi = ((int32_t)sv) >> 3;
-            return js_write_i64(s, (int64_t)smi);
+/* The descriptor of an object that this file can write and that has no `toJSON`, or NULL. */
+static __attribute__((always_inline)) inline ChJsonShapeDesc *js_plain_object_desc(JsonStringifier *s, uint32_t objOff, uint32_t shapeId) {
+    ChJsonShapeDesc *desc = js_get_shape_desc(s, shapeId);
+    if (__builtin_expect(desc == NULL || desc->hasToJson, 0)) return NULL;
+    uint32_t proto;
+    memcpy(&proto, s->vm->cageBase + objOff + offsetof(ChObjectCell, proto), sizeof(proto));
+    return __builtin_expect(js_proto_is_clean(s, proto), 1) ? desc : NULL;
+}
+
+static __attribute__((always_inline)) inline int js_is_plain_array(JsonStringifier *s, uint32_t arrOff, uint8_t flags) {
+    if (__builtin_expect((flags & CH_FLAG_ARRAY_HAS_PROPS) != 0, 0)) return 0;
+    uint32_t proto;
+    memcpy(&proto, s->vm->cageBase + arrOff + offsetof(ChArrayCell, proto), sizeof(proto));
+    return js_proto_is_clean(s, proto);
+}
+
+/* True for a closure without own properties, and without a `toJSON` from Function.prototype. */
+static __attribute__((always_inline)) inline int js_is_plain_closure(JsonStringifier *s, uint32_t closureOff) {
+    ChClosureCell cl;
+    memcpy(&cl, s->vm->cageBase + closureOff, sizeof(cl));
+    return cl.pad == 0 && js_proto_is_clean(s, s->vm->functionProto);
+}
+
+/* Call this before each host callback that can run script code or a GC. */
+static void js_begin_host_call(JsonStringifier *s) {
+    s->hostCalls++;
+    memset(s->cleanProtos, 0, sizeof(s->cleanProtos));
+    s->vm->cTempRoots = s->stack;
+    s->vm->cTempRootCount = s->stackCount;
+}
+
+static int js_host_threw(JsonStringifier *s) {
+    js_set_err(s, CH_JSON_ERR_THROWN, "exception");
+    return 0;
+}
+
+/* True when the host must write `v`, a value after `toJSON`: a proxy, a wrapper object of a
+ * primitive value, JSON.rawJSON, a BigInt (the host throws), and rare kinds of objects. */
+static int js_needs_host(JsonStringifier *s, uint64_t v) {
+    uint64_t ptag = v & CH_PTAG_MASK;
+    if (ptag != CH_PTAG_OBJECT && ptag != CH_PTAG_CELL) return 0;
+    uint32_t off = (uint32_t)v;
+    if (off == 0) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, s->vm->cageBase + off, sizeof(hdr));
+    if (ptag == CH_PTAG_CELL) return hdr.kind == CH_CELL_BIGINT;
+    switch (hdr.kind) {
+        case CH_CELL_OBJECT:
+            return js_get_shape_desc(s, hdr.extra) == NULL;
+        case CH_CELL_HOST_OBJECT: {
+            ChHostObjectCell ho;
+            memcpy(&ho, s->vm->cageBase + off, sizeof(ho));
+            return ho.expando != 0;
         }
+        case CH_CELL_ARRAY:
+        case CH_CELL_NATIVE_FN:
+        case CH_CELL_TYPED_ARRAY:
+            return 0;
+        default:
+            return 1;
+    }
+}
+
+/* Writes the separator, the indentation, and the key of a property. */
+static int js_begin_prop(JsonStringifier *s, const ChJsonPropDesc *pd, uint8_t *wroteAny) {
+    if (*wroteAny && !js_putc(s, ',')) return 0;
+    if (s->spaceLen > 0 && !js_write_indent(s, s->depth)) return 0;
+    if (!pd->isAscii) s->isAscii = 0;
+    if (!js_puts(s, pd->quotedKey, pd->quotedLen)) return 0;
+    if (s->spaceLen > 0 && !js_putc(s, ' ')) return 0;
+    *wroteAny = 1;
+    return 1;
+}
+
+static int js_write_value(JsonStringifier *s, uint64_t v);
+static int js_write_array(JsonStringifier *s, uint64_t arrVal);
+
+/* Writes any value by the rules of SerializeJSONProperty, without the replacer. `pd` is the
+ * property, or NULL for an array element and for the root value. JSON leaves out some values: then
+ * this function writes nothing for a property and for the root value (*wroteAny stays the same),
+ * and "null" for an array element. */
+static __attribute__((noinline)) int js_write_general(
+    JsonStringifier *s,
+    uint64_t v,
+    uint32_t key,
+    uint32_t keyKind,
+    const ChJsonPropDesc *pd,
+    uint8_t *wroteAny
+) {
+    uint64_t ptag = v & CH_PTAG_MASK;
+    if (ptag == CH_PTAG_OBJECT || ptag == CH_PTAG_CLOSURE || ptag == CH_PTAG_CELL) {
+        js_begin_host_call(s);
+        if (s->host->applyToJSON(s->vm, v, key, keyKind, &v) != 0) return js_host_threw(s);
+    }
+    int isHostText = js_needs_host(s, v);
+    if (s->status != CH_JSON_OK) return 0;
+    uint64_t text = CH_ETAG_UNDEFINED;
+    if (isHostText) {
+        js_begin_host_call(s);
+        if (s->host->serializeValue(s->vm, v, s->depth, &text) != 0) return js_host_threw(s);
+    }
+    if (isHostText ? text == CH_ETAG_UNDEFINED : js_val_is_omitted(s->vm->cageBase, v)) {
+        return keyKind == CH_JSON_KEY_INDEX ? js_puts(s, "null", 4u) : 1;
+    }
+    if (pd && !js_begin_prop(s, pd, wroteAny)) return 0;
+    *wroteAny = 1;
+    if (isHostText) {
+        uint32_t len = 0;
+        uint8_t flags = 0;
+        const uint8_t *bytes = ch_json_str_bytes(s->vm->cageBase, text, &len, &flags);
+        if ((flags & CH_FLAG_ASCII) == 0) s->isAscii = 0;
+        return js_puts(s, (const char *)bytes, len);
+    }
+    return js_write_value(s, v);
+}
+
+/* Reads property `pd` of the object at s->stack[stackIdx] by name, and writes it. */
+static __attribute__((noinline)) int js_write_named(
+    JsonStringifier *s, uint32_t stackIdx, const ChJsonPropDesc *pd, uint8_t *wroteAny
+) {
+    uint64_t v = CH_ETAG_UNDEFINED;
+    js_begin_host_call(s);
+    if (s->host->getProperty(s->vm, s->stack[stackIdx], pd->atomId, CH_JSON_KEY_ATOM, &v) != 0) return js_host_threw(s);
+    return js_write_general(s, v, pd->atomId, CH_JSON_KEY_ATOM, pd, wroteAny);
+}
+
+/* Reads element `index` of the array at s->stack[stackIdx] by the general rules, and writes it. */
+static __attribute__((noinline)) int js_write_indexed(JsonStringifier *s, uint32_t stackIdx, uint32_t index) {
+    uint64_t v = CH_ETAG_UNDEFINED;
+    uint8_t wroteAny = 0;
+    js_begin_host_call(s);
+    if (s->host->getProperty(s->vm, s->stack[stackIdx], index, CH_JSON_KEY_INDEX, &v) != 0) return js_host_threw(s);
+    return js_write_general(s, v, index, CH_JSON_KEY_INDEX, NULL, &wroteAny);
+}
+
+/* Writes a primitive value. */
+static int js_write_sv(JsonStringifier *s, uint32_t sv) {
+    switch (sv & CH_STAG_MASK) {
+        case CH_STAG_SMI:
+            return js_write_i64(s, (int64_t)(((int32_t)sv) >> 3));
         case CH_STAG_STRING: {
             uint32_t slen = 0;
             uint8_t sflags = 0;
@@ -2782,21 +2896,15 @@ static int js_write_sv(JsonStringifier *s, uint32_t sv, const uint8_t *keyBytes,
         }
         case CH_STAG_IMMEDIATE: {
             uint32_t imm = sv >> 3;
-            if (imm == 2u) return js_puts(s, "null", 4u);
             if (imm == 3u) return js_puts(s, "false", 5u);
             if (imm == 4u) return js_puts(s, "true", 4u);
             return js_puts(s, "null", 4u);
         }
         case CH_STAG_BOXED_DOUBLE: {
-            uint32_t off = sv & ~7u;
             double d;
-            memcpy(&d, s->vm->cageBase + off + 8u, sizeof(d));
+            memcpy(&d, s->vm->cageBase + (sv & ~7u) + 8u, sizeof(d));
             return js_write_double(s, d);
         }
-        case CH_STAG_OBJECT:
-            return js_write_value(s, CH_PTAG_OBJECT | (uint64_t)(sv & ~7u), keyBytes, keyLen);
-        case CH_STAG_CELL:
-            return js_write_value(s, CH_PTAG_CELL | (uint64_t)(sv & ~7u), keyBytes, keyLen);
         default:
             return js_puts(s, "null", 4u);
     }
@@ -2849,69 +2957,45 @@ static inline uint8_t *js_emit_quoted_ascii_unchecked(
     return dst + len + 1u;
 }
 
-static int js_write_array(JsonStringifier *s, uint64_t arrVal) {
-    if (!js_push_stack(s, arrVal)) return 0;
-    uint32_t stackIdx = s->stackCount - 1u;
-
+/* The elements of the array when each of them is in the dense storage. NULL when the host must
+ * read them by index: after a gap or `arr.length = n`, with accessors, and when script code
+ * changed the array while a writer was in the middle of it. */
+static const uint32_t *js_dense_elements(JsonStringifier *s, uint32_t arrOff, uint32_t len) {
     const uint8_t *cage = s->vm->cageBase;
-    uint32_t arrOff = (uint32_t)arrVal;
     ChArrayCell arr;
     memcpy(&arr, cage + arrOff, sizeof(arr));
-    if (__builtin_expect((arr.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0, 0)) {
-        js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
-        js_pop_stack(s);
+    if ((arr.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0 || arr.storage == 0 || arr.header.aux == CH_ELEM_PACKED_DOUBLE) {
+        return NULL;
+    }
+    ChSmallValueArrayCell storage;
+    memcpy(&storage, cage + arr.storage, sizeof(storage));
+    if (storage.len < len) return NULL;
+    return (const uint32_t *)(cage + arr.storage + sizeof(ChSmallValueArrayCell));
+}
+
+static __attribute__((always_inline)) inline int js_write_array_elements(JsonStringifier *s, uint32_t stackIdx, uint32_t len) {
+    const uint8_t *cage = s->vm->cageBase;
+    uint32_t arrOff = (uint32_t)s->stack[stackIdx];
+    ChArrayCell arr;
+    memcpy(&arr, cage + arrOff, sizeof(arr));
+    uint32_t stLen = 0;
+    /* `len` has the same offset in both storage kinds. */
+    if (arr.storage != 0) memcpy(&stLen, cage + arr.storage + offsetof(ChSmallValueArrayCell, len), 4);
+    if (__builtin_expect(stLen < len && len > CH_ARRAY_DENSE_LIMIT, 0)) {
+        js_set_err(s, CH_JSON_ERR_OOM, "Out of memory");
         return 0;
     }
-    uint32_t len = arr.header.extra;
 
-    if (len == 0) {
-        js_pop_stack(s);
-        return js_puts(s, "[]", 2u);
-    }
-    if (__builtin_expect(arr.storage != 0, 1)) {
-        /* `length` can be larger than the dense storage (`arr.length = n`, a store after a gap).
-         * The loops below read `len` elements from the storage, so the generic serializer writes
-         * such an array. `len` has the same offset in both storage kinds. */
-        uint32_t stLen;
-        memcpy(&stLen, cage + arr.storage + offsetof(ChSmallValueArrayCell, len), 4);
-        if (__builtin_expect(stLen < len, 0)) {
-            js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
-            js_pop_stack(s);
-            return 0;
-        }
-    }
-    if (__builtin_expect(arr.storage == 0, 0)) {
-        if (len > CH_ARRAY_DENSE_LIMIT) {
-            js_set_err(s, CH_JSON_ERR_OOM, "Out of memory");
-            js_pop_stack(s);
-            return 0;
-        }
-        if (!js_putc(s, '[')) { js_pop_stack(s); return 0; }
-        s->depth++;
-        for (uint32_t i = 0; i < len; i++) {
-            if (i > 0 && !js_putc(s, ',')) { s->depth--; js_pop_stack(s); return 0; }
-            if (s->spaceLen > 0 && !js_write_indent(s, s->depth)) { s->depth--; js_pop_stack(s); return 0; }
-            if (!js_puts(s, "null", 4u)) { s->depth--; js_pop_stack(s); return 0; }
-        }
-        s->depth--;
-        if (s->spaceLen > 0 && !js_write_indent(s, s->depth)) { js_pop_stack(s); return 0; }
-        js_pop_stack(s);
-        return js_putc(s, ']');
-    }
-
-    if (!js_putc(s, '[')) { js_pop_stack(s); return 0; }
-    s->depth++;
-
-    if (arr.header.aux == CH_ELEM_PACKED_DOUBLE) {
+    if (arr.header.aux == CH_ELEM_PACKED_DOUBLE && stLen >= len && (arr.header.flags & CH_FLAG_ARRAY_HAS_PROPS) == 0) {
         const double *elems = (const double *)(cage + arr.storage + sizeof(ChDoubleArrayCell));
         if (__builtin_expect(s->spaceLen == 0, 1)) {
-            if (!js_reserve(s, (size_t)len * 28u + 4u)) { s->depth--; js_pop_stack(s); return 0; }
+            if (!js_reserve(s, (size_t)len * 28u + 4u)) return 0;
             uint8_t * __restrict dst = s->buf + s->len;
             uint8_t *limit = s->buf + s->cap - 40u;
             for (uint32_t i = 0; i < len; i++) {
                 if (__builtin_expect(dst >= limit, 0)) {
                     s->len = (size_t)(dst - s->buf);
-                    if (!js_reserve(s, (size_t)(len - i) * 32u + 64u)) { s->depth--; js_pop_stack(s); return 0; }
+                    if (!js_reserve(s, (size_t)(len - i) * 32u + 64u)) return 0;
                     dst = s->buf + s->len;
                     limit = s->buf + s->cap - 40u;
                 }
@@ -2919,456 +3003,350 @@ static int js_write_array(JsonStringifier *s, uint64_t arrVal) {
                 dst = js_emit_double_unchecked(dst, elems[i]);
             }
             s->len = (size_t)(dst - s->buf);
-        } else {
-            for (uint32_t i = 0; i < len; i++) {
-                if (i > 0) {
-                    if (!js_putc(s, ',')) { s->depth--; js_pop_stack(s); return 0; }
-                }
-                if (!js_write_indent(s, s->depth)) { s->depth--; js_pop_stack(s); return 0; }
-                if (!js_write_double(s, elems[i])) { s->depth--; js_pop_stack(s); return 0; }
-            }
-        }
-    } else if (__builtin_expect(s->spaceLen == 0, 1)) {
-        const uint32_t *slots = (const uint32_t *)(cage + arr.storage + sizeof(ChSmallValueArrayCell));
-        uint32_t seenToJson = s->toJsonCalls;
-        for (uint32_t i = 0; i < len; i++) {
-            if (i > 0) {
-                if (__builtin_expect(s->len < s->cap, 1)) {
-                    s->buf[s->len++] = ',';
-                } else if (!js_putc(s, ',')) { s->depth--; js_pop_stack(s); return 0; }
-            }
-            if (__builtin_expect(s->toJsonCalls != seenToJson, 0)) {
-                seenToJson = s->toJsonCalls;
-                cage = s->vm->cageBase;
-                arrOff = (uint32_t)s->stack[stackIdx];
-                memcpy(&arr, cage + arrOff, sizeof(arr));
-                slots = (const uint32_t *)(cage + arr.storage + sizeof(ChSmallValueArrayCell));
-            }
-            uint32_t sv = slots[i];
-            uint32_t tag = sv & CH_STAG_MASK;
-            if (tag == CH_STAG_STRING) {
-                uint32_t slen = 0;
-                uint8_t sflags = 0;
-                const uint8_t *bytes = ch_json_str_bytes(cage, CH_PTAG_STRING | (uint64_t)(sv & ~7u), &slen, &sflags);
-                if (__builtin_expect((sflags & CH_FLAG_ASCII) != 0 && s->cap - s->len >= (size_t)slen + 2u, 1)) {
-                    uint32_t escPos = 0;
-                    uint8_t *nextDst = js_emit_quoted_ascii_unchecked(s->buf + s->len, bytes, slen, &escPos);
-                    if (__builtin_expect(nextDst != NULL, 1)) {
-                        s->len = (size_t)(nextDst - s->buf);
-                    } else {
-                        s->len += 1u + (size_t)escPos;
-                        if (!js_write_quoted_escaped(s, bytes, slen, escPos)) { s->depth--; js_pop_stack(s); return 0; }
-                    }
-                } else if (!js_write_quoted_bytes(s, bytes, slen, (sflags & CH_FLAG_ASCII) ? 1u : 0u)) {
-                    s->depth--; js_pop_stack(s); return 0;
-                }
-            } else if (tag == CH_STAG_OBJECT) {
-                uint32_t eoff = sv & ~7u;
-                ChCellHeader ehdr;
-                memcpy(&ehdr, cage + eoff, sizeof(ehdr));
-                if (__builtin_expect(ehdr.kind == CH_CELL_OBJECT, 1)) {
-                    ChJsonShapeDesc *edesc = js_get_shape_desc(s, ehdr.extra);
-                    if (!edesc) { s->depth--; js_pop_stack(s); return 0; }
-                    uint64_t eval = CH_PTAG_OBJECT | (uint64_t)eoff;
-                    if (__builtin_expect(edesc->toJsonSlot < 0, 1)) {
-                        if (!js_write_object_desc(s, eval, edesc)) {
-                            s->depth--; js_pop_stack(s); return 0;
-                        }
-                    } else {
-                        uint64_t resolved = eval;
-                        if (!js_resolve_tojson_idx(s, eval, NULL, 0u, i, &resolved)) {
-                            s->depth--; js_pop_stack(s); return 0;
-                        }
-                        if (js_val_is_omitted(s->vm->cageBase, resolved)) {
-                            if (!js_puts(s, "null", 4u)) { s->depth--; js_pop_stack(s); return 0; }
-                        } else if (!js_write_value(s, resolved, NULL, 0u)) {
-                            s->depth--; js_pop_stack(s); return 0;
-                        }
-                    }
-                } else if (ehdr.kind == CH_CELL_NATIVE_FN) {
-                    if (!js_puts(s, "null", 4u)) { s->depth--; js_pop_stack(s); return 0; }
-                } else {
-                    if (!js_write_value(s, CH_PTAG_OBJECT | (uint64_t)eoff, NULL, 0u)) {
-                        s->depth--; js_pop_stack(s); return 0;
-                    }
-                }
-            } else if (tag == CH_STAG_SMI) {
-                int32_t smi = ((int32_t)sv) >> 3;
-                if (!js_write_i64(s, (int64_t)smi)) { s->depth--; js_pop_stack(s); return 0; }
-            } else if (tag == CH_STAG_CLOSURE || sv == CH_SV_UNDEFINED || sv == CH_SV_EMPTY) {
-                if (!js_puts(s, "null", 4u)) { s->depth--; js_pop_stack(s); return 0; }
-            } else {
-                if (!js_write_sv(s, sv, NULL, 0)) { s->depth--; js_pop_stack(s); return 0; }
-            }
-        }
-    } else {
-        for (uint32_t i = 0; i < len; i++) {
-            if (i > 0) {
-                if (!js_putc(s, ',')) { s->depth--; js_pop_stack(s); return 0; }
-            }
-            if (s->spaceLen > 0) {
-                if (!js_write_indent(s, s->depth)) { s->depth--; js_pop_stack(s); return 0; }
-            }
-            /* Re-read arrOff in case a nested toJSON() moved the heap */
-            cage = s->vm->cageBase;
-            arrOff = (uint32_t)s->stack[stackIdx];
-            memcpy(&arr, cage + arrOff, sizeof(arr));
-            uint32_t sv = CH_SV_UNDEFINED;
-            memcpy(&sv, cage + arr.storage + sizeof(ChSmallValueArrayCell) + i * 4u, sizeof(sv));
-            /* In arrays, undefined / functions serialize as "null" */
-            uint32_t tag = sv & CH_STAG_MASK;
-            if (tag == CH_STAG_CLOSURE || sv == CH_SV_UNDEFINED || sv == CH_SV_EMPTY) {
-                if (!js_puts(s, "null", 4u)) { s->depth--; js_pop_stack(s); return 0; }
-            } else if (tag == CH_STAG_OBJECT) {
-                uint32_t eoff = sv & ~7u;
-                ChCellHeader ehdr;
-                memcpy(&ehdr, cage + eoff, sizeof(ehdr));
-                if (ehdr.kind == CH_CELL_NATIVE_FN) {
-                    if (!js_puts(s, "null", 4u)) { s->depth--; js_pop_stack(s); return 0; }
-                } else {
-                    uint64_t resolved = CH_PTAG_OBJECT | (uint64_t)eoff;
-                    if (!js_resolve_tojson_idx(s, resolved, NULL, 0u, i, &resolved)) {
-                        s->depth--; js_pop_stack(s); return 0;
-                    }
-                    if (js_val_is_omitted(s->vm->cageBase, resolved)) {
-                        if (!js_puts(s, "null", 4u)) { s->depth--; js_pop_stack(s); return 0; }
-                    } else if (!js_write_value(s, resolved, NULL, 0u)) {
-                        s->depth--; js_pop_stack(s); return 0;
-                    }
-                }
-            } else {
-                if (!js_write_sv(s, sv, NULL, 0)) { s->depth--; js_pop_stack(s); return 0; }
-            }
-        }
-    }
-
-    s->depth--;
-    if (s->spaceLen > 0) {
-        if (!js_write_indent(s, s->depth)) { js_pop_stack(s); return 0; }
-    }
-    js_pop_stack(s);
-    return js_putc(s, ']');
-}
-
-static int js_write_object_desc(JsonStringifier *s, uint64_t objVal, ChJsonShapeDesc *desc) {
-    const uint8_t *cage = s->vm->cageBase;
-    uint32_t objOff = (uint32_t)objVal;
-    ChObjectCell obj;
-    memcpy(&obj, cage + objOff, sizeof(obj));
-
-    if (!js_push_stack(s, objVal)) return 0;
-    uint32_t stackIdx = s->stackCount - 1u;
-
-    uint32_t propCount = desc->propCount;
-    if (propCount == 0) {
-        js_pop_stack(s);
-        return js_puts(s, "{}", 2u);
-    }
-
-    if (__builtin_expect(s->spaceLen == 0, 1)) {
-        if (!desc->allAsciiKeys) s->isAscii = 0;
-        size_t needEst = (size_t)desc->minKeyBytes + (size_t)propCount * 64u + 64u;
-        if (__builtin_expect(s->cap - s->len < needEst, 0)) {
-            if (!js_reserve(s, needEst)) { js_pop_stack(s); return 0; }
-        }
-        s->depth++;
-        uint8_t * __restrict dst = s->buf + s->len;
-        uint8_t *limit = s->buf + s->cap;
-        *dst++ = '{';
-        uint8_t wroteAny = 0;
-
-        const ChJsonPropDesc *props = desc->props;
-        const uint32_t *inlineSlots = (const uint32_t *)(cage + objOff + sizeof(ChObjectCell));
-        uint16_t inlineCap = obj.header.aux;
-        uint32_t seenToJson = s->toJsonCalls;
-
-        for (uint32_t i = 0; i < propCount; i++) {
-            const ChJsonPropDesc *pd = &props[i];
-            uint32_t sv;
-            if (__builtin_expect(pd->slot < inlineCap, 1)) {
-                sv = inlineSlots[pd->slot];
-            } else {
-                sv = js_read_obj_slot(cage, objOff, &obj, pd->slot);
-            }
-            uint32_t tag = sv & CH_STAG_MASK;
-
-            if (__builtin_expect(sv == CH_SV_UNDEFINED || sv == CH_SV_EMPTY || tag == CH_STAG_CLOSURE, 0)) {
-                continue;
-            }
-            if (__builtin_expect(tag == CH_STAG_CELL, 0)) {
-                uint32_t coff = sv & ~7u;
-                ChCellHeader chdr;
-                memcpy(&chdr, cage + coff, sizeof(chdr));
-                if (chdr.kind == CH_CELL_SYMBOL) continue;
-                if (chdr.kind == CH_CELL_BIGINT) {
-                    s->len = (size_t)(dst - s->buf);
-                    js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
-                    s->depth--; js_pop_stack(s);
-                    return 0;
-                }
-            }
-            uint64_t resolvedObj = 0;
-            uint8_t hasResolvedObj = 0;
-            ChJsonShapeDesc *childDesc = NULL;
-            if (tag == CH_STAG_OBJECT) {
-                uint32_t voff = sv & ~7u;
-                ChCellHeader vhdr;
-                memcpy(&vhdr, cage + voff, sizeof(vhdr));
-                if (__builtin_expect(vhdr.kind == CH_CELL_NATIVE_FN, 0)) continue;
-                if (__builtin_expect(vhdr.kind == CH_CELL_PROXY || vhdr.kind == CH_CELL_ACCESSOR, 0)) {
-                    s->len = (size_t)(dst - s->buf);
-                    js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
-                    s->depth--; js_pop_stack(s);
-                    return 0;
-                }
-                if (vhdr.kind == CH_CELL_OBJECT) {
-                    ChJsonShapeDesc *cd = js_get_shape_desc(s, vhdr.extra);
-                    if (!cd) { s->len = (size_t)(dst - s->buf); s->depth--; js_pop_stack(s); return 0; }
-                    if (__builtin_expect(cd->toJsonSlot < 0, 1)) {
-                        childDesc = cd;
-                    } else {
-                        s->len = (size_t)(dst - s->buf);
-                        const uint8_t *rawKey = pd->quotedLen >= 3u ? pd->quotedKey + 1u : (const uint8_t *)"";
-                        uint32_t rawKeyLen = pd->quotedLen >= 3u ? pd->quotedLen - 3u : 0u;
-                        if (!js_resolve_tojson(s, CH_PTAG_OBJECT | (uint64_t)voff, rawKey, rawKeyLen, &resolvedObj)) {
-                            s->depth--; js_pop_stack(s); return 0;
-                        }
-                        dst = s->buf + s->len;
-                        limit = s->buf + s->cap;
-                        seenToJson = s->toJsonCalls;
-                        cage = s->vm->cageBase;
-                        objOff = (uint32_t)s->stack[stackIdx];
-                        memcpy(&obj, cage + objOff, sizeof(obj));
-                        inlineSlots = (const uint32_t *)(cage + objOff + sizeof(ChObjectCell));
-                        inlineCap = obj.header.aux;
-                        if (js_val_is_omitted(cage, resolvedObj)) continue;
-                        hasResolvedObj = 1;
-                    }
-                }
-            }
-
-            size_t keyNeed = (size_t)pd->quotedLen + 18u;
-            if (__builtin_expect((size_t)(limit - dst) < keyNeed, 0)) {
-                s->len = (size_t)(dst - s->buf);
-                if (!js_reserve(s, keyNeed + 64u)) { s->depth--; js_pop_stack(s); return 0; }
-                dst = s->buf + s->len;
-                limit = s->buf + s->cap;
-            }
-            if (wroteAny) *dst++ = ',';
-            if (__builtin_expect(pd->quotedLen <= 16u, 1)) {
-                uint64_t k0, k1;
-                memcpy(&k0, pd->quotedKey, 8u);
-                memcpy(&k1, pd->quotedKey + 8u, 8u);
-                memcpy(dst, &k0, 8u);
-                memcpy(dst + 8u, &k1, 8u);
-            } else {
-                memcpy(dst, pd->quotedKey, pd->quotedLen);
-            }
-            dst += pd->quotedLen;
-            wroteAny = 1;
-
-            if (tag == CH_STAG_SMI) {
-                int32_t smi = ((int32_t)sv) >> 3;
-                if (__builtin_expect((size_t)(limit - dst) < 24u, 0)) {
-                    s->len = (size_t)(dst - s->buf);
-                    if (!js_reserve(s, 64u)) { s->depth--; js_pop_stack(s); return 0; }
-                    dst = s->buf + s->len;
-                    limit = s->buf + s->cap;
-                }
-                dst = js_emit_i64_unchecked(dst, (int64_t)smi);
-            } else if (tag == CH_STAG_STRING) {
-                uint32_t slen = 0;
-                uint8_t sflags = 0;
-                const uint8_t *bytes = ch_json_str_bytes(cage, CH_PTAG_STRING | (uint64_t)(sv & ~7u), &slen, &sflags);
-                if (__builtin_expect((sflags & CH_FLAG_ASCII) != 0 && (size_t)(limit - dst) >= (size_t)slen + 2u, 1)) {
-                    uint32_t escPos = 0;
-                    uint8_t *nextDst = js_emit_quoted_ascii_unchecked(dst, bytes, slen, &escPos);
-                    if (__builtin_expect(nextDst != NULL, 1)) {
-                        dst = nextDst;
-                    } else {
-                        s->len = (size_t)(dst - s->buf) + 1u + (size_t)escPos;
-                        if (!js_write_quoted_escaped(s, bytes, slen, escPos)) { s->depth--; js_pop_stack(s); return 0; }
-                        dst = s->buf + s->len;
-                        limit = s->buf + s->cap;
-                    }
-                } else {
-                    s->len = (size_t)(dst - s->buf);
-                    if (!js_write_quoted_bytes(s, bytes, slen, (sflags & CH_FLAG_ASCII) ? 1u : 0u)) {
-                        s->depth--; js_pop_stack(s); return 0;
-                    }
-                    dst = s->buf + s->len;
-                    limit = s->buf + s->cap;
-                }
-            } else if (tag == CH_STAG_IMMEDIATE) {
-                uint32_t imm = sv >> 3;
-                if (__builtin_expect((size_t)(limit - dst) < 8u, 0)) {
-                    s->len = (size_t)(dst - s->buf);
-                    if (!js_reserve(s, 64u)) { s->depth--; js_pop_stack(s); return 0; }
-                    dst = s->buf + s->len;
-                    limit = s->buf + s->cap;
-                }
-                if (imm == 4u) {
-                    memcpy(dst, "true", 4u); dst += 4u;
-                } else if (imm == 3u) {
-                    memcpy(dst, "false", 5u); dst += 5u;
-                } else {
-                    memcpy(dst, "null", 4u); dst += 4u;
-                }
-            } else if (childDesc) {
-                s->len = (size_t)(dst - s->buf);
-                if (!js_write_object_desc(s, CH_PTAG_OBJECT | (uint64_t)(sv & ~7u), childDesc)) {
-                    s->depth--; js_pop_stack(s); return 0;
-                }
-                dst = s->buf + s->len;
-                limit = s->buf + s->cap;
-            } else if (hasResolvedObj) {
-                s->len = (size_t)(dst - s->buf);
-                const uint8_t *rawKey = pd->quotedLen >= 3u ? pd->quotedKey + 1u : (const uint8_t *)"";
-                uint32_t rawKeyLen = pd->quotedLen >= 3u ? pd->quotedLen - 3u : 0u;
-                if (!js_write_value(s, resolvedObj, rawKey, rawKeyLen)) { s->depth--; js_pop_stack(s); return 0; }
-                dst = s->buf + s->len;
-                limit = s->buf + s->cap;
-            } else {
-                s->len = (size_t)(dst - s->buf);
-                const uint8_t *rawKey = pd->quotedLen >= 3u ? pd->quotedKey + 1u : (const uint8_t *)"";
-                uint32_t rawKeyLen = pd->quotedLen >= 3u ? pd->quotedLen - 3u : 0u;
-                if (!js_write_sv(s, sv, rawKey, rawKeyLen)) { s->depth--; js_pop_stack(s); return 0; }
-                dst = s->buf + s->len;
-                limit = s->buf + s->cap;
-            }
-            if (__builtin_expect(s->toJsonCalls != seenToJson, 0)) {
-                seenToJson = s->toJsonCalls;
-                cage = s->vm->cageBase;
-                objOff = (uint32_t)s->stack[stackIdx];
-                memcpy(&obj, cage + objOff, sizeof(obj));
-                inlineSlots = (const uint32_t *)(cage + objOff + sizeof(ChObjectCell));
-                inlineCap = obj.header.aux;
-            }
-        }
-
-        if (__builtin_expect(dst < limit, 1)) {
-            *dst++ = '}';
-            s->len = (size_t)(dst - s->buf);
-            s->depth--;
-            js_pop_stack(s);
             return 1;
         }
-        s->len = (size_t)(dst - s->buf);
-        s->depth--;
-        js_pop_stack(s);
-        return js_putc(s, '}');
+        for (uint32_t i = 0; i < len; i++) {
+            if (i > 0 && !js_putc(s, ',')) return 0;
+            if (!js_write_indent(s, s->depth)) return 0;
+            if (!js_write_double(s, elems[i])) return 0;
+        }
+        return 1;
     }
 
-    if (!js_putc(s, '{')) { js_pop_stack(s); return 0; }
-    s->depth++;
-    uint8_t wroteAny = 0;
-
-    for (uint32_t i = 0; i < propCount; i++) {
-        /* Re-fetch obj in case a nested toJSON() ran GC */
-        cage = s->vm->cageBase;
-        objOff = (uint32_t)s->stack[stackIdx];
-        memcpy(&obj, cage + objOff, sizeof(obj));
-
-        const ChJsonPropDesc *pd = &desc->props[i];
-        uint32_t sv = js_read_obj_slot(cage, objOff, &obj, pd->slot);
-        uint32_t tag = sv & CH_STAG_MASK;
-
-        /* Skip undefined, empty, closures, symbols, and native functions */
-        if (sv == CH_SV_UNDEFINED || sv == CH_SV_EMPTY || tag == CH_STAG_CLOSURE) {
+    const uint32_t *slots = js_dense_elements(s, arrOff, len);
+    uint32_t seenHostCalls = s->hostCalls;
+    for (uint32_t i = 0; i < len; i++) {
+        if (i > 0) {
+            if (__builtin_expect(s->len < s->cap, 1)) {
+                s->buf[s->len++] = ',';
+            } else if (!js_putc(s, ',')) {
+                return 0;
+            }
+        }
+        if (s->spaceLen > 0 && !js_write_indent(s, s->depth)) return 0;
+        if (__builtin_expect(s->hostCalls != seenHostCalls, 0)) {
+            seenHostCalls = s->hostCalls;
+            cage = s->vm->cageBase;
+            slots = js_dense_elements(s, (uint32_t)s->stack[stackIdx], len);
+        }
+        if (__builtin_expect(slots == NULL, 0)) {
+            if (!js_write_indexed(s, stackIdx, i)) return 0;
             continue;
         }
-        if (tag == CH_STAG_CELL) {
-            uint32_t coff = sv & ~7u;
-            ChCellHeader chdr;
-            memcpy(&chdr, cage + coff, sizeof(chdr));
-            if (chdr.kind == CH_CELL_SYMBOL) continue;
-            if (chdr.kind == CH_CELL_BIGINT) {
-                js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
-                s->depth--; js_pop_stack(s);
-                return 0;
-            }
-        }
-        uint64_t resolvedObj = 0;
-        uint8_t hasResolvedObj = 0;
-        if (tag == CH_STAG_OBJECT) {
-            uint32_t voff = sv & ~7u;
-            ChCellHeader vhdr;
-            memcpy(&vhdr, cage + voff, sizeof(vhdr));
-            if (vhdr.kind == CH_CELL_NATIVE_FN) continue;
-            if (vhdr.kind == CH_CELL_PROXY || vhdr.kind == CH_CELL_ACCESSOR) {
-                js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
-                s->depth--; js_pop_stack(s);
-                return 0;
-            }
-            if (vhdr.kind == CH_CELL_OBJECT) {
-                const uint8_t *rawKey = pd->quotedLen >= 3u ? pd->quotedKey + 1u : (const uint8_t *)"";
-                uint32_t rawKeyLen = pd->quotedLen >= 3u ? pd->quotedLen - 3u : 0u;
-                if (!js_resolve_tojson(s, CH_PTAG_OBJECT | (uint64_t)voff, rawKey, rawKeyLen, &resolvedObj)) {
-                    s->depth--; js_pop_stack(s); return 0;
-                }
-                if (js_val_is_omitted(s->vm->cageBase, resolvedObj)) {
-                    continue;
-                }
-                hasResolvedObj = 1;
-            }
-        }
-
-        if (wroteAny) {
-            if (!js_putc(s, ',')) { s->depth--; js_pop_stack(s); return 0; }
-        }
-        if (s->spaceLen > 0) {
-            if (!js_write_indent(s, s->depth)) { s->depth--; js_pop_stack(s); return 0; }
-        }
-        if (!pd->isAscii) s->isAscii = 0;
-        if (!js_puts(s, pd->quotedKey, pd->quotedLen)) { s->depth--; js_pop_stack(s); return 0; }
-        if (s->spaceLen > 0) {
-            if (!js_putc(s, ' ')) { s->depth--; js_pop_stack(s); return 0; }
-        }
-        wroteAny = 1;
-
-        /* Fast inline serialization for non-object values (zero extra dispatch) */
-        if (hasResolvedObj) {
-            const uint8_t *rawKey = pd->quotedLen >= 3u ? pd->quotedKey + 1u : (const uint8_t *)"";
-            uint32_t rawKeyLen = pd->quotedLen >= 3u ? pd->quotedLen - 3u : 0u;
-            if (!js_write_value(s, resolvedObj, rawKey, rawKeyLen)) { s->depth--; js_pop_stack(s); return 0; }
-        } else if (tag == CH_STAG_SMI) {
-            int32_t smi = ((int32_t)sv) >> 3;
-            if (!js_write_i64(s, (int64_t)smi)) { s->depth--; js_pop_stack(s); return 0; }
-        } else if (tag == CH_STAG_STRING) {
+        uint32_t sv = slots[i];
+        uint32_t tag = sv & CH_STAG_MASK;
+        if (tag == CH_STAG_STRING) {
             uint32_t slen = 0;
             uint8_t sflags = 0;
             const uint8_t *bytes = ch_json_str_bytes(cage, CH_PTAG_STRING | (uint64_t)(sv & ~7u), &slen, &sflags);
-            if (!js_write_quoted_bytes(s, bytes, slen, (sflags & CH_FLAG_ASCII) ? 1u : 0u)) {
-                s->depth--; js_pop_stack(s); return 0;
+            if (__builtin_expect((sflags & CH_FLAG_ASCII) != 0 && s->cap - s->len >= (size_t)slen + 2u, 1)) {
+                uint32_t escPos = 0;
+                uint8_t *nextDst = js_emit_quoted_ascii_unchecked(s->buf + s->len, bytes, slen, &escPos);
+                if (__builtin_expect(nextDst != NULL, 1)) {
+                    s->len = (size_t)(nextDst - s->buf);
+                } else {
+                    s->len += 1u + (size_t)escPos;
+                    if (!js_write_quoted_escaped(s, bytes, slen, escPos)) return 0;
+                }
+            } else if (!js_write_quoted_bytes(s, bytes, slen, (sflags & CH_FLAG_ASCII) ? 1u : 0u)) {
+                return 0;
+            }
+        } else if (tag == CH_STAG_OBJECT || tag == CH_STAG_CLOSURE || tag == CH_STAG_CELL) {
+            uint32_t eoff = sv & ~7u;
+            ChCellHeader ehdr;
+            memcpy(&ehdr, cage + eoff, sizeof(ehdr));
+            if (__builtin_expect(ehdr.kind == CH_CELL_OBJECT, 1)) {
+                ChJsonShapeDesc *edesc = js_plain_object_desc(s, eoff, ehdr.extra);
+                if (__builtin_expect(edesc != NULL, 1)) {
+                    if (!js_write_object_desc(s, CH_PTAG_OBJECT | (uint64_t)eoff, edesc)) return 0;
+                    continue;
+                }
+                if (s->status != CH_JSON_OK) return 0;
+            } else if (ehdr.kind == CH_CELL_ARRAY && js_is_plain_array(s, eoff, ehdr.flags)) {
+                if (!js_write_array(s, CH_PTAG_OBJECT | (uint64_t)eoff)) return 0;
+                continue;
+            } else if (ehdr.kind == CH_CELL_ACCESSOR) {
+                if (!js_write_indexed(s, stackIdx, i)) return 0;
+                continue;
+            }
+            uint8_t wroteAny = 0;
+            if (!js_write_general(s, ch_unpack_sv(cage, sv), i, CH_JSON_KEY_INDEX, NULL, &wroteAny)) return 0;
+        } else if (!js_write_sv(s, sv)) { /* a number, a boolean, null, or undefined and a hole ("null") */
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int js_write_array(JsonStringifier *s, uint64_t arrVal) {
+    uint32_t len;
+    memcpy(&len, s->vm->cageBase + (uint32_t)arrVal + offsetof(ChCellHeader, extra), sizeof(len));
+    if (!js_push_stack(s, arrVal)) return 0;
+    uint32_t stackIdx = s->stackCount - 1u;
+    int ok;
+    if (len == 0) {
+        ok = js_puts(s, "[]", 2u);
+    } else {
+        ok = js_putc(s, '[');
+        if (ok) {
+            s->depth++;
+            ok = js_write_array_elements(s, stackIdx, len);
+            s->depth--;
+        }
+        ok = ok && (s->spaceLen == 0 || js_write_indent(s, s->depth)) && js_putc(s, ']');
+    }
+    js_pop_stack(s);
+    return ok;
+}
+
+/* The object of a writer. `inlineSlots` points into the cage. */
+typedef struct {
+    const uint8_t *cage;
+    const uint32_t *inlineSlots;
+    ChObjectCell cell;
+    uint32_t off;
+} JsonObjectView;
+
+static inline void js_load_object(JsonStringifier *s, uint32_t stackIdx, JsonObjectView *o) {
+    o->cage = s->vm->cageBase;
+    o->off = (uint32_t)s->stack[stackIdx];
+    memcpy(&o->cell, o->cage + o->off, sizeof(o->cell));
+    o->inlineSlots = (const uint32_t *)(o->cage + o->off + sizeof(ChObjectCell));
+}
+
+/* What a writer does with a property value that is not a string, a number, a boolean, or null. */
+typedef enum {
+    CH_JSON_CHILD_SKIP = 0,     /* JSON leaves it out */
+    CH_JSON_CHILD_OBJECT = 1,   /* js_write_object_desc with *outDesc */
+    CH_JSON_CHILD_ARRAY = 2,    /* js_write_array */
+    CH_JSON_CHILD_GENERAL = 3,  /* js_write_general, or js_write_named for an accessor */
+    CH_JSON_CHILD_ACCESSOR = 4
+} JsonChildKind;
+
+static __attribute__((always_inline)) inline JsonChildKind js_classify_child(JsonStringifier *s, const uint8_t *cage, uint32_t sv, ChJsonShapeDesc **outDesc) {
+    uint32_t off = sv & ~7u;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if (__builtin_expect(hdr.kind == CH_CELL_OBJECT, 1)) {
+        *outDesc = js_plain_object_desc(s, off, hdr.extra);
+        return __builtin_expect(*outDesc != NULL, 1) ? CH_JSON_CHILD_OBJECT : CH_JSON_CHILD_GENERAL;
+    }
+    if (hdr.kind == CH_CELL_ARRAY) {
+        return js_is_plain_array(s, off, hdr.flags) ? CH_JSON_CHILD_ARRAY : CH_JSON_CHILD_GENERAL;
+    }
+    if (hdr.kind == CH_CELL_CLOSURE) {
+        return js_is_plain_closure(s, off) ? CH_JSON_CHILD_SKIP : CH_JSON_CHILD_GENERAL;
+    }
+    return hdr.kind == CH_CELL_ACCESSOR ? CH_JSON_CHILD_ACCESSOR : CH_JSON_CHILD_GENERAL;
+}
+
+static __attribute__((noinline)) int js_write_props_indented(JsonStringifier *s, uint32_t stackIdx, const ChJsonShapeDesc *desc) {
+    JsonObjectView o;
+    js_load_object(s, stackIdx, &o);
+    const uint32_t shapeId = o.cell.header.extra;
+    uint32_t seenHostCalls = s->hostCalls;
+    uint8_t byName = 0;
+    uint8_t wroteAny = 0;
+    if (!js_putc(s, '{')) return 0;
+    s->depth++;
+    for (uint32_t i = 0; i < desc->propCount; i++) {
+        if (__builtin_expect(s->hostCalls != seenHostCalls, 0)) {
+            seenHostCalls = s->hostCalls;
+            js_load_object(s, stackIdx, &o);
+            byName = o.cell.header.extra != shapeId;
+        }
+        const ChJsonPropDesc *pd = &desc->props[i];
+        if (__builtin_expect(byName, 0)) {
+            if (!js_write_named(s, stackIdx, pd, &wroteAny)) return 0;
+            continue;
+        }
+        uint32_t sv = js_read_obj_slot(o.cage, o.off, &o.cell, pd->slot);
+        uint32_t tag = sv & CH_STAG_MASK;
+        if (sv == CH_SV_UNDEFINED || sv == CH_SV_EMPTY) continue;
+        ChJsonShapeDesc *childDesc = NULL;
+        JsonChildKind child = CH_JSON_CHILD_SKIP;
+        if (tag == CH_STAG_OBJECT || tag == CH_STAG_CLOSURE || tag == CH_STAG_CELL) {
+            child = js_classify_child(s, o.cage, sv, &childDesc);
+            if (s->status != CH_JSON_OK) return 0;
+            if (child == CH_JSON_CHILD_SKIP) continue;
+            if (child == CH_JSON_CHILD_ACCESSOR) {
+                if (!js_write_named(s, stackIdx, pd, &wroteAny)) return 0;
+                continue;
+            }
+            if (child == CH_JSON_CHILD_GENERAL) {
+                if (!js_write_general(s, ch_unpack_sv(o.cage, sv), pd->atomId, CH_JSON_KEY_ATOM, pd, &wroteAny)) return 0;
+                continue;
+            }
+        }
+        if (!js_begin_prop(s, pd, &wroteAny)) return 0;
+        uint64_t childVal = CH_PTAG_OBJECT | (uint64_t)(sv & ~7u);
+        int ok = child == CH_JSON_CHILD_OBJECT ? js_write_object_desc(s, childVal, childDesc)
+            : child == CH_JSON_CHILD_ARRAY     ? js_write_array(s, childVal)
+                                               : js_write_sv(s, sv);
+        if (!ok) return 0;
+    }
+    s->depth--;
+    if (wroteAny && !js_write_indent(s, s->depth)) return 0;
+    return js_putc(s, '}');
+}
+
+static __attribute__((always_inline)) inline int js_write_props_compact(JsonStringifier *s, uint32_t stackIdx, const ChJsonShapeDesc *desc) {
+    const uint32_t propCount = desc->propCount;
+    if (!desc->allAsciiKeys) s->isAscii = 0;
+    size_t needEst = (size_t)desc->minKeyBytes + (size_t)propCount * 64u + 64u;
+    if (__builtin_expect(s->cap - s->len < needEst, 0)) {
+        if (!js_reserve(s, needEst)) return 0;
+    }
+    s->depth++;
+    uint8_t * __restrict dst = s->buf + s->len;
+    uint8_t *limit = s->buf + s->cap;
+    *dst++ = '{';
+    uint8_t wroteAny = 0;
+
+    const ChJsonPropDesc *props = desc->props;
+    JsonObjectView o;
+    js_load_object(s, stackIdx, &o);
+    const uint32_t shapeId = o.cell.header.extra;
+    uint32_t seenHostCalls = s->hostCalls;
+    uint8_t byName = 0;
+
+    for (uint32_t i = 0; i < propCount; i++) {
+        if (__builtin_expect(s->hostCalls != seenHostCalls, 0)) {
+            seenHostCalls = s->hostCalls;
+            js_load_object(s, stackIdx, &o);
+            byName = o.cell.header.extra != shapeId;
+        }
+        const ChJsonPropDesc *pd = &props[i];
+        if (__builtin_expect(byName, 0)) {
+            s->len = (size_t)(dst - s->buf);
+            if (!js_write_named(s, stackIdx, pd, &wroteAny)) return 0;
+            dst = s->buf + s->len;
+            limit = s->buf + s->cap;
+            continue;
+        }
+        uint32_t sv;
+        if (__builtin_expect(pd->slot < o.cell.header.aux, 1)) {
+            sv = o.inlineSlots[pd->slot];
+        } else {
+            sv = js_read_obj_slot(o.cage, o.off, &o.cell, pd->slot);
+        }
+        uint32_t tag = sv & CH_STAG_MASK;
+        if (__builtin_expect(sv == CH_SV_UNDEFINED || sv == CH_SV_EMPTY, 0)) continue;
+
+        ChJsonShapeDesc *childDesc = NULL;
+        JsonChildKind child = CH_JSON_CHILD_SKIP;
+        if (tag == CH_STAG_OBJECT || tag == CH_STAG_CLOSURE || tag == CH_STAG_CELL) {
+            child = js_classify_child(s, o.cage, sv, &childDesc);
+            if (child == CH_JSON_CHILD_SKIP) continue;
+            if (__builtin_expect(child >= CH_JSON_CHILD_GENERAL, 0)) {
+                s->len = (size_t)(dst - s->buf);
+                if (s->status != CH_JSON_OK) return 0;
+                if (child == CH_JSON_CHILD_ACCESSOR) {
+                    if (!js_write_named(s, stackIdx, pd, &wroteAny)) return 0;
+                } else if (!js_write_general(s, ch_unpack_sv(o.cage, sv), pd->atomId, CH_JSON_KEY_ATOM, pd, &wroteAny)) {
+                    return 0;
+                }
+                dst = s->buf + s->len;
+                limit = s->buf + s->cap;
+                continue;
+            }
+        }
+
+        size_t keyNeed = (size_t)pd->quotedLen + 18u;
+        if (__builtin_expect((size_t)(limit - dst) < keyNeed, 0)) {
+            s->len = (size_t)(dst - s->buf);
+            if (!js_reserve(s, keyNeed + 64u)) return 0;
+            dst = s->buf + s->len;
+            limit = s->buf + s->cap;
+        }
+        if (wroteAny) *dst++ = ',';
+        if (__builtin_expect(pd->quotedLen <= 16u, 1)) {
+            uint64_t k0, k1;
+            memcpy(&k0, pd->quotedKey, 8u);
+            memcpy(&k1, pd->quotedKey + 8u, 8u);
+            memcpy(dst, &k0, 8u);
+            memcpy(dst + 8u, &k1, 8u);
+        } else {
+            memcpy(dst, pd->quotedKey, pd->quotedLen);
+        }
+        dst += pd->quotedLen;
+        wroteAny = 1;
+
+        if (tag == CH_STAG_SMI) {
+            int32_t smi = ((int32_t)sv) >> 3;
+            if (__builtin_expect((size_t)(limit - dst) < 24u, 0)) {
+                s->len = (size_t)(dst - s->buf);
+                if (!js_reserve(s, 64u)) return 0;
+                dst = s->buf + s->len;
+                limit = s->buf + s->cap;
+            }
+            dst = js_emit_i64_unchecked(dst, (int64_t)smi);
+        } else if (tag == CH_STAG_STRING) {
+            uint32_t slen = 0;
+            uint8_t sflags = 0;
+            const uint8_t *bytes = ch_json_str_bytes(o.cage, CH_PTAG_STRING | (uint64_t)(sv & ~7u), &slen, &sflags);
+            if (__builtin_expect((sflags & CH_FLAG_ASCII) != 0 && (size_t)(limit - dst) >= (size_t)slen + 2u, 1)) {
+                uint32_t escPos = 0;
+                uint8_t *nextDst = js_emit_quoted_ascii_unchecked(dst, bytes, slen, &escPos);
+                if (__builtin_expect(nextDst != NULL, 1)) {
+                    dst = nextDst;
+                } else {
+                    s->len = (size_t)(dst - s->buf) + 1u + (size_t)escPos;
+                    if (!js_write_quoted_escaped(s, bytes, slen, escPos)) return 0;
+                    dst = s->buf + s->len;
+                    limit = s->buf + s->cap;
+                }
+            } else {
+                s->len = (size_t)(dst - s->buf);
+                if (!js_write_quoted_bytes(s, bytes, slen, (sflags & CH_FLAG_ASCII) ? 1u : 0u)) return 0;
+                dst = s->buf + s->len;
+                limit = s->buf + s->cap;
             }
         } else if (tag == CH_STAG_IMMEDIATE) {
             uint32_t imm = sv >> 3;
-            const char *lit = (imm == 4u) ? "true" : (imm == 3u) ? "false" : "null";
-            size_t litLen = (imm == 3u) ? 5u : 4u;
-            if (!js_puts(s, lit, litLen)) { s->depth--; js_pop_stack(s); return 0; }
+            if (__builtin_expect((size_t)(limit - dst) < 8u, 0)) {
+                s->len = (size_t)(dst - s->buf);
+                if (!js_reserve(s, 64u)) return 0;
+                dst = s->buf + s->len;
+                limit = s->buf + s->cap;
+            }
+            if (imm == 4u) {
+                memcpy(dst, "true", 4u); dst += 4u;
+            } else if (imm == 3u) {
+                memcpy(dst, "false", 5u); dst += 5u;
+            } else {
+                memcpy(dst, "null", 4u); dst += 4u;
+            }
         } else {
-            const uint8_t *rawKey = pd->quotedLen >= 3u ? pd->quotedKey + 1u : (const uint8_t *)"";
-            uint32_t rawKeyLen = pd->quotedLen >= 3u ? pd->quotedLen - 3u : 0u;
-            if (!js_write_sv(s, sv, rawKey, rawKeyLen)) { s->depth--; js_pop_stack(s); return 0; }
+            s->len = (size_t)(dst - s->buf);
+            uint64_t childVal = CH_PTAG_OBJECT | (uint64_t)(sv & ~7u);
+            int ok = child == CH_JSON_CHILD_OBJECT ? js_write_object_desc(s, childVal, childDesc)
+                : child == CH_JSON_CHILD_ARRAY     ? js_write_array(s, childVal)
+                                                   : js_write_sv(s, sv);
+            if (!ok) return 0;
+            dst = s->buf + s->len;
+            limit = s->buf + s->cap;
         }
     }
 
     s->depth--;
-    if (wroteAny && s->spaceLen > 0) {
-        if (!js_write_indent(s, s->depth)) { js_pop_stack(s); return 0; }
+    if (__builtin_expect(dst < limit, 1)) {
+        *dst++ = '}';
+        s->len = (size_t)(dst - s->buf);
+        return 1;
     }
-    js_pop_stack(s);
+    s->len = (size_t)(dst - s->buf);
     return js_putc(s, '}');
 }
 
-static inline int js_write_object(JsonStringifier *s, uint64_t objVal, const uint8_t *keyBytes, uint32_t keyLen) {
-    (void)keyBytes;
-    (void)keyLen;
-    ChCellHeader hdr;
-    memcpy(&hdr, s->vm->cageBase + (uint32_t)objVal, sizeof(hdr));
-    ChJsonShapeDesc *desc = js_get_shape_desc(s, hdr.extra);
-    if (!desc) return 0;
-    return js_write_object_desc(s, objVal, desc);
+static int js_write_object_desc(JsonStringifier *s, uint64_t objVal, ChJsonShapeDesc *desc) {
+    if (!js_push_stack(s, objVal)) return 0;
+    uint32_t stackIdx = s->stackCount - 1u;
+    int ok = desc->propCount == 0       ? js_puts(s, "{}", 2u)
+        : __builtin_expect(s->spaceLen == 0, 1) ? js_write_props_compact(s, stackIdx, desc)
+                                        : js_write_props_indented(s, stackIdx, desc);
+    js_pop_stack(s);
+    return ok;
 }
 
 static int js_write_typed_array(JsonStringifier *s, uint64_t taVal) {
@@ -3431,7 +3409,8 @@ static int js_write_typed_array(JsonStringifier *s, uint64_t taVal) {
     return js_putc(s, '}');
 }
 
-static int js_write_value(JsonStringifier *s, uint64_t v, const uint8_t *keyBytes, uint32_t keyLen) {
+/* Writes a value after `toJSON`. js_needs_host is false for it, and JSON does not leave it out. */
+static int js_write_value(JsonStringifier *s, uint64_t v) {
     if (v < CH_FIRST_TAG_BITS) {
         return js_write_double(s, ch_u64_to_f64(v));
     }
@@ -3446,42 +3425,16 @@ static int js_write_value(JsonStringifier *s, uint64_t v, const uint8_t *keyByte
         const uint8_t *bytes = ch_json_str_bytes(s->vm->cageBase, v, &slen, &sflags);
         return js_write_quoted_bytes(s, bytes, slen, (sflags & CH_FLAG_ASCII) ? 1u : 0u);
     }
-    if (ptag == CH_PTAG_CELL) {
-        uint32_t off = (uint32_t)v;
-        if (off != 0) {
-            ChCellHeader hdr;
-            memcpy(&hdr, s->vm->cageBase + off, sizeof(hdr));
-            if (hdr.kind == CH_CELL_BIGINT) {
-                js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
-                return 0;
-            }
-        }
-    }
     if (ptag == CH_PTAG_OBJECT) {
-        uint32_t off = (uint32_t)v;
         ChCellHeader hdr;
-        memcpy(&hdr, s->vm->cageBase + off, sizeof(hdr));
-        if (hdr.kind == CH_CELL_PROXY || hdr.kind == CH_CELL_ACCESSOR) {
-            js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
-            return 0;
-        }
+        memcpy(&hdr, s->vm->cageBase + (uint32_t)v, sizeof(hdr));
         if (hdr.kind == CH_CELL_OBJECT) {
-            return js_write_object(s, v, keyBytes, keyLen);
+            ChJsonShapeDesc *desc = js_get_shape_desc(s, hdr.extra);
+            return desc ? js_write_object_desc(s, v, desc) : 0;
         }
-        if (hdr.kind == CH_CELL_ARRAY) {
-            return js_write_array(s, v);
-        }
-        if (hdr.kind == CH_CELL_TYPED_ARRAY) {
-            return js_write_typed_array(s, v);
-        }
-        if (hdr.kind == CH_CELL_HOST_OBJECT) {
-            ChHostObjectCell ho;
-            memcpy(&ho, s->vm->cageBase + off, sizeof(ho));
-            if (ho.expando != 0) {
-                return js_write_object(s, CH_PTAG_OBJECT | (uint64_t)ho.expando, keyBytes, keyLen);
-            }
-            return js_puts(s, "{}", 2u);
-        }
+        if (hdr.kind == CH_CELL_ARRAY) return js_write_array(s, v);
+        if (hdr.kind == CH_CELL_TYPED_ARRAY) return js_write_typed_array(s, v);
+        if (hdr.kind == CH_CELL_HOST_OBJECT) return js_puts(s, "{}", 2u);
     }
     return js_puts(s, "null", 4u);
 }
@@ -3496,12 +3449,6 @@ int32_t ch_json_stringify(
     char *errBuf,
     uint32_t errBufLen
 ) {
-    /* Top-level undefined / function -> return undefined */
-    if (js_val_is_omitted(vm->cageBase, rootVal)) {
-        *outVal = CH_ETAG_UNDEFINED;
-        return CH_JSON_OK;
-    }
-
     ChJsonCache *cache = ch_json_get_cache(vm);
     if (!cache) return CH_JSON_ERR_OOM;
 
@@ -3539,7 +3486,8 @@ int32_t ch_json_stringify(
     s.space = spaceBytes;
     s.spaceLen = spaceLen > 10u ? 10u : spaceLen;
     s.depth = 0;
-    s.toJsonCalls = 0;
+    s.hostCalls = 0;
+    memset(s.cleanProtos, 0, sizeof(s.cleanProtos));
     s.stack = s.inlineStack;
     s.stackCount = 0;
     s.stackCap = 64u;
@@ -3571,22 +3519,24 @@ int32_t ch_json_stringify(
     vm->cTempRoots = s.stack;
     vm->cTempRootCount = 0;
 
-    uint8_t omittedRoot = 0;
+    uint8_t wroteRoot = 0;
     if (s.status == CH_JSON_OK) {
-        uint64_t resolvedRoot = rootVal;
-        if (js_resolve_tojson(&s, rootVal, (const uint8_t *)"", 0u, &resolvedRoot)) {
-            if (js_val_is_omitted(vm->cageBase, resolvedRoot)) {
-                omittedRoot = 1;
-            } else {
-                (void)js_write_value(&s, resolvedRoot, (const uint8_t *)"", 0u);
-            }
+        ChJsonShapeDesc *desc = NULL;
+        ChCellHeader hdr = { 0 };
+        if ((rootVal & CH_PTAG_MASK) == CH_PTAG_OBJECT) memcpy(&hdr, vm->cageBase + (uint32_t)rootVal, sizeof(hdr));
+        if (hdr.kind == CH_CELL_OBJECT) desc = js_plain_object_desc(&s, (uint32_t)rootVal, hdr.extra);
+        if (desc) {
+            wroteRoot = 1;
+            (void)js_write_object_desc(&s, rootVal, desc);
+        } else if (s.status == CH_JSON_OK) {
+            (void)js_write_general(&s, rootVal, 0u, CH_JSON_KEY_EMPTY, NULL, &wroteRoot);
         }
     }
 
     vm->cTempRoots = savedRoots;
     vm->cTempRootCount = savedRootCount;
 
-    if (s.status == CH_JSON_OK && omittedRoot) {
+    if (s.status == CH_JSON_OK && !wroteRoot) {
         *outVal = CH_ETAG_UNDEFINED;
     } else if (s.status == CH_JSON_OK) {
         uint32_t byteLen = (uint32_t)s.len;
