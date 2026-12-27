@@ -13556,6 +13556,48 @@ struct ChamoisTests {
         #expect(fnNames.contains("hotKernel"))
     }
 
+    @Test("Intl.RelativeTimeFormat and Segments.containing accept numbers outside the Int range (interpreter, AOT UBSan, gcStress)")
+    func testIntlNumbersOutsideIntRange() throws {
+        let js = #"""
+        (function () {
+            const rtf = new Intl.RelativeTimeFormat("en"), auto = new Intl.RelativeTimeFormat("en", { numeric: "auto" }), out = [];
+            for (const v of [1, -1000, 9223372036854774784, 9223372036854775808, -9223372036854775808, 1e20, -1.5e25]) {
+                out.push([rtf.format(v, "day"), rtf.format(v, "quarter"), auto.format(v, "seconds")].join("; "));
+            }
+            out.push(rtf.format(-Number.MAX_VALUE, "year").length);
+            out.push(rtf.formatToParts(-1e20, "day").map((p) => p.type + p.value + (p.unit || "")).join(" "));
+            out.push(rtf.formatToParts(12345, "quarter").map((p) => p.type + p.value + (p.unit || "")).join(" "));
+            const segments = new Intl.Segmenter("en").segment("ab");
+            out.push([1e300, -1e300, 2, -1, -0.5, 1.9, NaN, Infinity].map((i) => String(segments.containing(i)?.index)).join(" "));
+            return out.join("\n");
+        })()
+        """#
+        // The output of Node.js for the same script.
+        let expected = """
+        in 1 day; in 1 quarter; in 1 second
+        1,000 days ago; 1,000 quarters ago; 1,000 seconds ago
+        in 9,223,372,036,854,775,000 days; in 9,223,372,036,854,775,000 quarters; in 9,223,372,036,854,775,000 seconds
+        in 9,223,372,036,854,776,000 days; in 9,223,372,036,854,776,000 quarters; in 9,223,372,036,854,776,000 seconds
+        9,223,372,036,854,776,000 days ago; 9,223,372,036,854,776,000 quarters ago; 9,223,372,036,854,776,000 seconds ago
+        in 100,000,000,000,000,000,000 days; in 100,000,000,000,000,000,000 quarters; in 100,000,000,000,000,000,000 seconds
+        15,000,000,000,000,000,000,000,000 days ago; 15,000,000,000,000,000,000,000,000 quarters ago; 15,000,000,000,000,000,000,000,000 seconds ago
+        421
+        integer100day group,day integer000day group,day integer000day group,day integer000day group,day integer000day group,day integer000day group,day integer000day literal days ago
+        literalin  integer12quarter group,quarter integer345quarter literal quarters
+        undefined undefined undefined undefined 0 1 0 undefined
+        """
+        for gcStress in [false, true] {
+            let vm = JSVM()
+            vm.heap.gcStress = gcStress
+            #expect(vm.readString(try vm.evaluate(js)) == expected)
+        }
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(js, moduleName: "intl_large_numbers", ubsan: true)
+        withExtendedLifetime(aotLib) {
+            #expect(aotVm.readString(aotVal) == expected)
+        }
+    }
+
     @Test("Numbers above 2^53 give the same text as Node in conversions, property keys, JSON, Intl, and uncaught exceptions (interpreter, AOT UBSan, gcStress)")
     func testLargeNumberText() throws {
         let js = #"""

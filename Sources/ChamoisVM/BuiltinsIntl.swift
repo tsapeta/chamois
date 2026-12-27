@@ -1936,6 +1936,53 @@ enum IntlFormatterEngine {
             throw VMError.jsException("RangeError: Value need to be finite number for Intl.RelativeTimeFormat.prototype.format()")
         }
         let canonUnit = try canonicalRelativeUnit(unit)
+        let isPast = value < 0 || value.sign == .minus
+        let whole = value.rounded(.towardZero)
+        if abs(whole) < 0x1p63 {
+            return relativeTimeText(data, Int(whole), isPast: isPast, canonUnit: canonUnit)
+        }
+        // The number does not fit in Int. Format a smaller number with
+        // the same last six digits, which has the same plural form, and then replace its digits.
+        let standIn = 1_000_000 + (Int(largeIntegerDigits(abs(whole)).suffix(6)) ?? 0)
+        let text = relativeTimeText(data, isPast ? -standIn : standIn, isPast: isPast, canonUnit: canonUnit)
+        guard let number = numberRange(in: text, numberingSystem: data.numberingSystem) else { return text }
+        var digits = relativeTimeNumber(data, abs(whole))
+        // The formatter can use the digits of the locale (ar-EG) when the numbering system is latn.
+        if let first = text[number.lowerBound].unicodeScalars.first, !first.isASCII,
+           first.properties.numericType == .decimal, let digit = first.properties.numericValue {
+            let zero = first.value - UInt32(digit)
+            digits = String(String.UnicodeScalarView(digits.unicodeScalars.map { ch in
+                ("0"..."9").contains(ch) ? Unicode.Scalar(zero + ch.value - 48) ?? ch : ch
+            }))
+        }
+        return text.replacingCharacters(in: number, with: digits)
+    }
+
+    /// The digits of an integral `value` with the groups of the locale.
+    private static func relativeTimeNumber(_ data: IntlRelativeTimeFormatData, _ value: Double) -> String {
+        formatNumberParts(IntlNumberFormatData(
+            locale: data.locale, numberingSystem: data.numberingSystem, style: "decimal",
+            currency: nil, currencyDisplay: nil, currencySign: nil, unit: nil, unitDisplay: nil,
+            minimumIntegerDigits: 1, minimumFractionDigits: 0, maximumFractionDigits: 0,
+            minimumSignificantDigits: nil, maximumSignificantDigits: nil,
+            useGrouping: "auto", notation: "standard", compactDisplay: nil, signDisplay: "never",
+            roundingMode: "trunc", roundingIncrement: 1, roundingPriority: "auto", trailingZeroDisplay: "auto"
+        ), rawValue: value).map(\.value).joined()
+    }
+
+    static func isDigit(_ ch: Character, numberingSystem: String) -> Bool {
+        ch.unicodeScalars.first?.properties.numericType == .decimal
+            || IntlTagEngine.numberingSystemDigits[numberingSystem]?.contains(ch) == true
+    }
+
+    /// The part of a relative time text from the first digit to the last digit.
+    static func numberRange(in text: String, numberingSystem: String) -> Range<String.Index>? {
+        guard let first = text.firstIndex(where: { isDigit($0, numberingSystem: numberingSystem) }),
+              let last = text.lastIndex(where: { isDigit($0, numberingSystem: numberingSystem) }) else { return nil }
+        return first..<text.index(after: last)
+    }
+
+    private static func relativeTimeText(_ data: IntlRelativeTimeFormatData, _ intVal: Int, isPast: Bool, canonUnit: String) -> String {
         #if canImport(Darwin)
         let loc = IntlTagEngine.foundationLocale(for: data.locale)
         let rtf = RelativeDateTimeFormatter()
@@ -1948,7 +1995,6 @@ enum IntlFormatterEngine {
         }
 
         // Map to DateComponents for Foundation's RelativeDateTimeFormatter
-        let intVal = Int(value.rounded(.towardZero))
         var comps = DateComponents()
         switch canonUnit {
         case "year": comps.year = intVal
@@ -1961,8 +2007,8 @@ enum IntlFormatterEngine {
                 if intVal == 1 { return "next quarter" }
                 if intVal == -1 { return "last quarter" }
             }
-            let numStr = IntlTagEngine.transliterateDigits(String(absInt), numberingSystem: data.numberingSystem)
-            return value < 0 || value.sign == .minus ? "\(numStr) \(qLabel) ago" : "in \(numStr) \(qLabel)"
+            let numStr = relativeTimeNumber(data, Double(absInt))
+            return isPast ? "\(numStr) \(qLabel) ago" : "in \(numStr) \(qLabel)"
         case "month": comps.month = intVal
         case "week": comps.weekOfYear = intVal
         case "day": comps.day = intVal
@@ -1974,9 +2020,7 @@ enum IntlFormatterEngine {
         let raw = rtf.localizedString(from: comps)
         return IntlTagEngine.transliterateDigits(raw, numberingSystem: data.numberingSystem)
         #else
-        let intVal = Int(value.rounded(.towardZero))
         let absInt = abs(intVal)
-        let isPast = value < 0 || value.sign == .minus
         if data.numeric == "auto" {
             switch (canonUnit, intVal) {
             case ("day", -1): return "yesterday"
@@ -2006,7 +2050,7 @@ enum IntlFormatterEngine {
         default:
             label = absInt == 1 ? canonUnit : "\(canonUnit)s"
         }
-        let numStr = IntlTagEngine.transliterateDigits(String(absInt), numberingSystem: data.numberingSystem)
+        let numStr = relativeTimeNumber(data, Double(absInt))
         return isPast ? "\(numStr) \(label) ago" : "in \(numStr) \(label)"
         #endif
     }
@@ -3664,16 +3708,10 @@ extension JSVM {
                 throw VMError.jsException("TypeError: Segments.prototype.containing called on incompatible receiver")
             }
             let rawNum = args.isEmpty ? 0.0 : try vm.toNumberThrowing(args[0])
-            let n: Int
-            if rawNum.isNaN || rawNum == 0 {
-                n = 0
-            } else if !rawNum.isFinite {
-                return .undefined
-            } else {
-                n = Int(trunc(rawNum))
-            }
-            let totalUTF16 = segs.input.utf16.count
-            if n < 0 || n >= totalUTF16 { return .undefined }
+            let index = rawNum.isNaN ? 0.0 : trunc(rawNum)
+            // Compare as Double: a large number does not fit in Int.
+            guard index >= 0 && index < Double(segs.input.utf16.count) else { return .undefined }
+            let n = Int(index)
             for e in segs.entries {
                 if n >= e.index && n < e.index + e.utf16Length {
                     return try buildSegmentDataObject(vm, entry: e, input: segs.input)
@@ -3908,14 +3946,20 @@ extension JSVM {
             let unit = try vm.toJSString(vm.tempRoot(at: unitArgIdx))
             let formatted = try IntlFormatterEngine.formatRelativeTime(d, value: val, unit: unit)
             let canonUnit = try IntlFormatterEngine.canonicalRelativeUnit(unit)
-            // Split numeric token vs surrounding literals for parts
-            let absIntStr = IntlTagEngine.transliterateDigits(String(Int(abs(val).rounded(.towardZero))), numberingSystem: d.numberingSystem)
+            // Split the number and the literals around it. A number has digits and group separators.
             var parts: [(type: String, value: String, unit: String?)] = []
-            if let range = formatted.range(of: absIntStr) {
+            if let range = IntlFormatterEngine.numberRange(in: formatted, numberingSystem: d.numberingSystem) {
                 let prefix = String(formatted[..<range.lowerBound])
                 let suffix = String(formatted[range.upperBound...])
                 if !prefix.isEmpty { parts.append(("literal", prefix, nil)) }
-                parts.append(("integer", absIntStr, canonUnit))
+                for ch in formatted[range] {
+                    let type = IntlFormatterEngine.isDigit(ch, numberingSystem: d.numberingSystem) ? "integer" : "group"
+                    if parts.last?.type == type {
+                        parts[parts.count - 1].value.append(ch)
+                    } else {
+                        parts.append((type, String(ch), canonUnit))
+                    }
+                }
                 if !suffix.isEmpty { parts.append(("literal", suffix, nil)) }
             } else {
                 parts.append(("literal", formatted, nil))
