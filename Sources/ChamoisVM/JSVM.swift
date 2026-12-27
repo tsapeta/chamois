@@ -11111,88 +11111,15 @@ public final class JSVM: GCRootVisitor {
         }
     }
 
-    private static func ecmaDoubleToString(_ n: Double) -> String {
-        if n.isNaN { return "NaN" }
-        if n.isInfinite { return n > 0 ? "Infinity" : "-Infinity" }
-        if n == 0 { return "0" }
-        let neg = n < 0
-        let a = neg ? -n : n
-        if a.rounded() == a && a < 1e18 {
-            return neg ? "-\(Int64(a))" : "\(Int64(a))"
+    /// ECMA-262 Number::toString(n, 10): the shortest digits that give `n` back. The C interpreter
+    /// and AOT code use the same function.
+    static func ecmaDoubleToString(_ n: Double) -> String {
+        // Above 2^53 the shortest digits can differ from the exact integer.
+        if let i = Int64(exactly: n), i.magnitude <= 1 << 53 { return String(i) }
+        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 36) { buf in
+            let len = Int(chamois_ecma_number_to_ascii(n, buf.baseAddress!))
+            return String(decoding: UnsafeBufferPointer(rebasing: buf[..<len]), as: UTF8.self)
         }
-        // Swift's String(a) yields exact shortest roundtrip decimal digits (Dragonbox).
-        // Reparse into ECMA-262 6.1.6.1.20 (digits, k, nExp) where a = 0.<digits> * 10^nExp.
-        let raw = String(a)
-        let bytes = Array(raw.utf8)
-        var eIdx = bytes.count
-        for i in 0..<bytes.count {
-            if bytes[i] == UInt8(ascii: "e") || bytes[i] == UInt8(ascii: "E") {
-                eIdx = i
-                break
-            }
-        }
-        var expPart = 0
-        if eIdx < bytes.count {
-            var sign = 1
-            var j = eIdx + 1
-            if j < bytes.count && bytes[j] == UInt8(ascii: "-") { sign = -1; j += 1 }
-            else if j < bytes.count && bytes[j] == UInt8(ascii: "+") { j += 1 }
-            var ev = 0
-            while j < bytes.count {
-                ev = ev * 10 + Int(bytes[j] - UInt8(ascii: "0"))
-                j += 1
-            }
-            expPart = sign * ev
-        }
-        var digits: [UInt8] = []
-        digits.reserveCapacity(eIdx)
-        var dotPos = -1
-        var firstNonZeroIdx = -1
-        var rawDigitIdx = 0
-        for i in 0..<eIdx {
-            let b = bytes[i]
-            if b == UInt8(ascii: ".") {
-                dotPos = rawDigitIdx
-                continue
-            }
-            if firstNonZeroIdx < 0 {
-                if b == UInt8(ascii: "0") {
-                    rawDigitIdx += 1
-                    continue
-                }
-                firstNonZeroIdx = rawDigitIdx
-            }
-            digits.append(b)
-            rawDigitIdx += 1
-        }
-        if dotPos < 0 { dotPos = rawDigitIdx }
-        while digits.count > 1 && digits.last == UInt8(ascii: "0") {
-            digits.removeLast()
-        }
-        if digits.isEmpty { return "0" }
-        let nExp = (dotPos - firstNonZeroIdx) + expPart
-        let k = digits.count
-        let digitStr = String(decoding: digits, as: UTF8.self)
-        let core: String
-        if k <= nExp && nExp <= 21 {
-            core = digitStr + String(repeating: "0", count: nExp - k)
-        } else if 0 < nExp && nExp <= 21 {
-            let split = digitStr.index(digitStr.startIndex, offsetBy: nExp)
-            core = "\(digitStr[..<split]).\(digitStr[split...])"
-        } else if -6 < nExp && nExp <= 0 {
-            core = "0.\(String(repeating: "0", count: -nExp))\(digitStr)"
-        } else {
-            let e = nExp - 1
-            let eSign = e >= 0 ? "+" : "-"
-            let eAbs = e >= 0 ? e : -e
-            if k == 1 {
-                core = "\(digitStr)e\(eSign)\(eAbs)"
-            } else {
-                let second = digitStr.index(after: digitStr.startIndex)
-                core = "\(digitStr[digitStr.startIndex]).\(digitStr[second...])e\(eSign)\(eAbs)"
-            }
-        }
-        return neg ? "-\(core)" : core
     }
 
     private func toDisplayStringLocked(_ val: JSValue) -> String {

@@ -965,6 +965,32 @@ enum IntlFormatterEngine {
         return result == 0 ? (value.sign == .minus ? -0.0 : 0.0) : result
     }
 
+    /// The decimal digits of an integral `value` of 2^53 or more: the digits of Number::toString,
+    /// rounded to `maxSig` digits, and then zeros. `%.0f` gives the exact binary value instead, so
+    /// it prints digits that the number does not have (903890466432176768 for 903890466432176800).
+    private static func largeIntegerDigits(_ value: Double, maxSig: Int = 21, mode: String = "halfExpand") -> String {
+        let text = JSVM.ecmaDoubleToString(value)
+        var digits = text.prefix { $0 != "e" }.filter { $0 != "." }
+        let length = text.firstIndex(of: "e").flatMap { Int(text[text.index(after: $0)...]) }.map { $0 + 1 } ?? digits.count
+        while digits.last == "0" { digits.removeLast() }
+        if digits.count > maxSig, let all = UInt64(digits) {
+            // At most 17 digits, so the integer arithmetic is exact.
+            var unit: UInt64 = 1
+            for _ in maxSig..<digits.count { unit *= 10 }
+            let (kept, rest) = all.quotientAndRemainder(dividingBy: unit)
+            let up: Bool
+            switch mode {
+            case "ceil": up = rest > 0
+            case "floor", "trunc": up = false
+            case "halfEven": up = rest * 2 > unit || (rest * 2 == unit && kept % 2 == 1)
+            default: up = rest * 2 >= unit
+            }
+            let zeros = length - maxSig
+            return String(up ? kept + 1 : kept) + String(repeating: "0", count: zeros)
+        }
+        return digits + String(repeating: "0", count: length - digits.count)
+    }
+
     static func formatNumberParts(_ data: IntlNumberFormatData, rawValue: Double, bigIntText: String? = nil) -> [(type: String, value: String)] {
         let loc = IntlTagEngine.foundationLocale(for: data.locale)
         let nf = NumberFormatter()
@@ -1053,6 +1079,11 @@ enum IntlFormatterEngine {
             let formatted = formatSignificantDigits(workingVal, minSig: minSig, maxSig: maxSig, mode: data.roundingMode)
             intStr = formatted.intPart
             fracStr = formatted.fracPart
+        } else if workingVal >= 9_007_199_254_740_992 && data.roundingIncrement <= 1 {
+            // The product with 100 is not exact, so the percent style adds the zeros to the digits.
+            intStr = data.style == "percent" && absValue.rounded() == absValue
+                ? largeIntegerDigits(absValue) + "00" : largeIntegerDigits(workingVal)
+            fracStr = data.trailingZeroDisplay == "stripIfInteger" ? "" : String(repeating: "0", count: data.minimumFractionDigits ?? 0)
         } else {
             let minFrac = data.minimumFractionDigits ?? (data.notation == "compact" ? 0 : 0)
             let maxFrac = data.maximumFractionDigits ?? (data.notation == "compact" ? (workingVal < 10 ? 1 : 0) : 3)
@@ -1217,6 +1248,10 @@ enum IntlFormatterEngine {
         if value == 0 {
             let fracCount = max(0, minSig - 1)
             return ("0", String(repeating: "0", count: fracCount))
+        }
+        if value >= 9_007_199_254_740_992 {
+            let intPart = largeIntegerDigits(value, maxSig: maxSig, mode: mode)
+            return (intPart, String(repeating: "0", count: max(0, minSig - intPart.count)))
         }
         let mag = Int(floor(log10(value)))
         let fracDigits = max(0, maxSig - 1 - mag)

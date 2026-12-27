@@ -1310,6 +1310,15 @@ struct ChamoisNodeTests {
         }
     }
 
+    @Test("util.format %i prints numbers above the Int64 range")
+    func testUtilFormatLargeInteger() throws {
+        let src = """
+        import util from "node:util";
+        export const summary = util.format("%i|%i|%i|%i", 903890466432176768, 2 ** 63, -(2 ** 64), -12.7);
+        """
+        #expect(try evalModuleSummary(source: src) == "903890466432176800|9223372036854776000|-18446744073709552000|-12")
+    }
+
     @Test("ChamoisNode AOT UBSan parity and .chsnap snapshot save/restore round-trip")
     func testNodeAOTUBSanAndSnapshotRoundTrip() throws {
         // 1. AOT UBSan with global Buffer & process

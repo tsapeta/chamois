@@ -502,7 +502,7 @@ enum NodeUtil {
                         argIdx += 1; i += 2; continue
                     case "i":
                         let n = try vm.toNumberThrowing(v)
-                        out.append(n.isFinite ? String(Int64(n)) : "NaN")
+                        out.append(n.isFinite ? vm.toDisplayString(.number(n.rounded(.towardZero))) : "NaN")
                         argIdx += 1; i += 2; continue
                     case "f":
                         out.append(vm.toDisplayString(.number(try vm.toNumberThrowing(v))))

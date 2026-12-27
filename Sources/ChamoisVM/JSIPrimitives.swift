@@ -3877,13 +3877,7 @@ extension JSVM {
         if exc.isUndefined { return "undefined" }
         if exc.isNull { return "null" }
         if let b = exc.asBool { return b ? "true" : "false" }
-        if let n = exc.asNumber {
-            if n.isNaN { return "NaN" }
-            if n.isInfinite { return n > 0 ? "Infinity" : "-Infinity" }
-            if n == 0 { return "0" }
-            if n.rounded() == n && abs(n) < 1e18 { return String(Int64(n)) }
-            return String(n)
-        }
+        if let n = exc.asNumber { return Self.ecmaDoubleToString(n) }
         if let s = readString(exc) { return s }
         if isSymbolValue(exc) { return "Symbol(\(symbolDescription(exc) ?? ""))" }
         if isBigIntValue(exc) { return bigIntToString(exc, radix: 10) }
