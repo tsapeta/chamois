@@ -39,6 +39,24 @@ struct WTF8Builder {
         var text = text
         text.withUTF8 { append($0) }
     }
+
+    /// Adds the digits of `value` (0 or more), with zeros before them up to `width` digits.
+    mutating func append(_ value: Int64, width: Int) {
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 20) { buffer in
+            var start = 20
+            var rest = value
+            repeat {
+                start -= 1
+                buffer[start] = UInt8(0x30 + rest % 10)
+                rest /= 10
+            } while rest > 0
+            while 20 - start < width {
+                start -= 1
+                buffer[start] = 0x30
+            }
+            bytes.append(contentsOf: buffer[start...])
+        }
+    }
 }
 
 extension JSVM {

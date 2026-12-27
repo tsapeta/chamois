@@ -2840,12 +2840,12 @@ extension JSVM {
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             let a2 = args.count > 2 ? vm.pushTempRoot(args[2]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let a = try vm.toJSString(thisVal)
-            let b = a0 >= 0 ? try vm.toJSString(vm.tempRoot(at: a0)) : "undefined"
+            let a = vm.pushTempRoot(try vm.toJSStringValue(thisVal))
+            let b = vm.pushTempRoot(try vm.toJSStringValue(a0 >= 0 ? vm.tempRoot(at: a0) : .undefined))
             let locVal = a1 >= 0 ? vm.tempRoot(at: a1) : .undefined
             let optVal = a2 >= 0 ? vm.tempRoot(at: a2) : .undefined
-            let cmp = try vm.intlCompareStrings(a, b, localesVal: locVal, optionsVal: optVal)
-            return .number(cmp)
+            let data = try vm.createCollatorData(localesVal: locVal, optionsVal: optVal)
+            return .number(vm.intlCompareStrings(data, aIdx: a, bIdx: b))
         }, name: "localeCompare", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(strProtoVal, name: "isWellFormed", value: try registerNativeFunction({ vm, thisVal, _ in
@@ -3204,68 +3204,82 @@ extension JSVM {
         let dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
         let monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
-        func pad4Year(_ y: Int64) -> String {
-            if y < 0 {
-                let ay = -y
-                return ay < 10000 ? String(format: "-%04lld", ay) : "-\(ay)"
-            }
-            return y < 10000 ? String(format: "%04lld", y) : "\(y)"
+        // These functions write the bytes directly: `String(format:)` takes about 500 ns for each call.
+        func appendYear(_ year: Int64, to out: inout WTF8Builder) {
+            if year < 0 { out.append("-") }
+            out.append(abs(year), width: 4)
         }
 
-        func formatISO(_ ms: Double) -> String {
+        func appendTime(_ tod: Int64, to out: inout WTF8Builder) {
+            out.append(tod / 3_600_000, width: 2)
+            out.append(":")
+            out.append((tod / 60_000) % 60, width: 2)
+            out.append(":")
+            out.append((tod / 1_000) % 60, width: 2)
+        }
+
+        func appendISO(_ ms: Double, to out: inout WTF8Builder) {
             let (dayNum, tod) = splitDayAndTime(ms)
             let (y, m0, d) = civilFromDays(dayNum)
-            let h = tod / 3_600_000
-            let mi = (tod / 60_000) % 60
-            let s = (tod / 1_000) % 60
-            let millis = tod % 1_000
-            let yStr: String
-            if y < 0 {
-                yStr = String(format: "-%06lld", -y)
-            } else if y > 9999 {
-                yStr = String(format: "+%06lld", y)
+            if y < 0 || y > 9999 {
+                out.append(y < 0 ? "-" : "+")
+                out.append(abs(y), width: 6)
             } else {
-                yStr = String(format: "%04lld", y)
+                out.append(y, width: 4)
             }
-            return "\(yStr)-\(String(format: "%02lld-%02lldT%02lld:%02lld:%02lld.%03lldZ", m0 + 1, d, h, mi, s, millis))"
+            out.append("-")
+            out.append(m0 + 1, width: 2)
+            out.append("-")
+            out.append(d, width: 2)
+            out.append("T")
+            appendTime(tod, to: &out)
+            out.append(".")
+            out.append(tod % 1_000, width: 3)
+            out.append("Z")
         }
 
-        func formatDateString(_ localMs: Double) -> String {
+        func appendDateString(_ localMs: Double, to out: inout WTF8Builder) {
             let (dayNum, _) = splitDayAndTime(localMs)
             let (y, m0, d) = civilFromDays(dayNum)
-            let wd = Int(weekdayFromDays(dayNum))
-            return "\(dayNames[wd]) \(monthNames[Int(m0)]) \(String(format: "%02lld", d)) \(pad4Year(y))"
+            out.append(dayNames[Int(weekdayFromDays(dayNum))])
+            out.append(" ")
+            out.append(monthNames[Int(m0)])
+            out.append(" ")
+            out.append(d, width: 2)
+            out.append(" ")
+            appendYear(y, to: &out)
         }
 
-        func formatTimeString(_ localMs: Double, offsetMs: Double) -> String {
-            let (_, tod) = splitDayAndTime(localMs)
-            let h = tod / 3_600_000
-            let mi = (tod / 60_000) % 60
-            let s = (tod / 1_000) % 60
+        func appendTimeString(_ localMs: Double, offsetMs: Double, to out: inout WTF8Builder) {
+            appendTime(splitDayAndTime(localMs).1, to: &out)
             let totalMin = Int64(trunc(offsetMs / 60_000.0))
-            let sign = totalMin < 0 ? "-" : "+"
-            let absMin = abs(totalMin)
-            let offH = absMin / 60
-            let offM = absMin % 60
-            return "\(String(format: "%02lld:%02lld:%02lld", h, mi, s)) GMT\(sign)\(String(format: "%02lld%02lld", offH, offM))"
+            out.append(totalMin < 0 ? " GMT-" : " GMT+")
+            out.append(abs(totalMin) / 60, width: 2)
+            out.append(abs(totalMin) % 60, width: 2)
         }
 
-        func formatToString(_ utcMs: Double) -> String {
-            guard utcMs.isFinite else { return "Invalid Date" }
+        func appendToString(_ utcMs: Double, to out: inout WTF8Builder) {
+            guard utcMs.isFinite else { return out.append("Invalid Date") }
             let off = localOffsetMs(utcMs: utcMs)
-            let loc = utcMs + off
-            return "\(formatDateString(loc)) \(formatTimeString(loc, offsetMs: off))"
+            appendDateString(utcMs + off, to: &out)
+            out.append(" ")
+            appendTimeString(utcMs + off, offsetMs: off, to: &out)
         }
 
-        func formatUTCString(_ utcMs: Double) -> String {
-            guard utcMs.isFinite else { return "Invalid Date" }
+        func appendUTCString(_ utcMs: Double, to out: inout WTF8Builder) {
+            guard utcMs.isFinite else { return out.append("Invalid Date") }
             let (dayNum, tod) = splitDayAndTime(utcMs)
             let (y, m0, d) = civilFromDays(dayNum)
-            let wd = Int(weekdayFromDays(dayNum))
-            let h = tod / 3_600_000
-            let mi = (tod / 60_000) % 60
-            let s = (tod / 1_000) % 60
-            return "\(dayNames[wd]), \(String(format: "%02lld", d)) \(monthNames[Int(m0)]) \(pad4Year(y)) \(String(format: "%02lld:%02lld:%02lld", h, mi, s)) GMT"
+            out.append(dayNames[Int(weekdayFromDays(dayNum))])
+            out.append(", ")
+            out.append(d, width: 2)
+            out.append(" ")
+            out.append(monthNames[Int(m0)])
+            out.append(" ")
+            appendYear(y, to: &out)
+            out.append(" ")
+            appendTime(tod, to: &out)
+            out.append(" GMT")
         }
 
         func parseMonthAbbr(_ s: Substring) -> Int64? {
@@ -3480,7 +3494,9 @@ extension JSVM {
 
         let dateCtor = try registerNativeFunction({ vm, _, _ in
             let nowMs = floor(Date().timeIntervalSince1970 * 1000.0)
-            return try vm.allocString(formatToString(nowMs))
+            var out = WTF8Builder()
+            appendToString(nowMs, to: &out)
+            return try vm.allocString(out)
         }, name: "Date", length: 7, isConstructor: true, constructor: { vm, _, args in
             if args.isEmpty {
                 return try makeDateObj(vm, ms: floor(Date().timeIntervalSince1970 * 1000.0))
@@ -3716,7 +3732,9 @@ extension JSVM {
         try defineBuiltin(dateProtoVal, name: "toISOString", value: try registerNativeFunction({ vm, thisVal, _ in
             let ms = try unwrapDateMs(vm, thisVal)
             guard ms.isFinite else { throw VMError.jsException("RangeError: Invalid time value") }
-            return try vm.allocString(formatISO(ms))
+            var out = WTF8Builder()
+            appendISO(ms, to: &out)
+            return try vm.allocString(out)
         }, name: "toISOString", length: 0), attrs: .builtinMethod)
         try defineBuiltin(dateProtoVal, name: "toJSON", value: try registerNativeFunction({ vm, thisVal, _ in
             if thisVal.isNull || thisVal.isUndefined {
@@ -3731,22 +3749,30 @@ extension JSVM {
         }, name: "toJSON", length: 1), attrs: .builtinMethod)
         try defineBuiltin(dateProtoVal, name: "toString", value: try registerNativeFunction({ vm, thisVal, _ in
             let ms = try unwrapDateMs(vm, thisVal)
-            return try vm.allocString(formatToString(ms))
+            var out = WTF8Builder()
+            appendToString(ms, to: &out)
+            return try vm.allocString(out)
         }, name: "toString", length: 0), attrs: .builtinMethod)
         try defineBuiltin(dateProtoVal, name: "toDateString", value: try registerNativeFunction({ vm, thisVal, _ in
             let ms = try unwrapDateMs(vm, thisVal)
             guard ms.isFinite else { return try vm.allocString("Invalid Date") }
-            return try vm.allocString(formatDateString(localTime(ms)))
+            var out = WTF8Builder()
+            appendDateString(localTime(ms), to: &out)
+            return try vm.allocString(out)
         }, name: "toDateString", length: 0), attrs: .builtinMethod)
         try defineBuiltin(dateProtoVal, name: "toTimeString", value: try registerNativeFunction({ vm, thisVal, _ in
             let ms = try unwrapDateMs(vm, thisVal)
             guard ms.isFinite else { return try vm.allocString("Invalid Date") }
             let off = localOffsetMs(utcMs: ms)
-            return try vm.allocString(formatTimeString(ms + off, offsetMs: off))
+            var out = WTF8Builder()
+            appendTimeString(ms + off, offsetMs: off, to: &out)
+            return try vm.allocString(out)
         }, name: "toTimeString", length: 0), attrs: .builtinMethod)
         let toUTCStringFn = try registerNativeFunction({ vm, thisVal, _ in
             let ms = try unwrapDateMs(vm, thisVal)
-            return try vm.allocString(formatUTCString(ms))
+            var out = WTF8Builder()
+            appendUTCString(ms, to: &out)
+            return try vm.allocString(out)
         }, name: "toUTCString", length: 0)
         try defineBuiltin(dateProtoVal, name: "toUTCString", value: toUTCStringFn, attrs: .builtinMethod)
         try defineBuiltin(dateProtoVal, name: "toGMTString", value: toUTCStringFn, attrs: .builtinMethod)

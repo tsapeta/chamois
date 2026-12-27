@@ -1041,6 +1041,7 @@ public final class JSVM: GCRootVisitor {
     var utf16DecodeCache: ((key: UInt64, units: [UInt16]), (key: UInt64, units: [UInt16])) = ((0, []), (0, []))
     static let utf16DecodeCacheMinBytes = 64
 
+    lazy var intlCache = IntlCache()
 
     /// The C heap bytes of the Map and Set tables that were alive after the last GC (an estimate,
     /// `CH_COLL_BYTES_PER_ENTRY` for each entry of capacity), and the bytes above which

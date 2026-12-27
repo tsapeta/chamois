@@ -95,7 +95,7 @@ struct IntlNumberFormatData {
     let trailingZeroDisplay: String
 }
 
-struct IntlDateTimeFormatData {
+struct IntlDateTimeFormatData: Equatable {
     let locale: String
     let calendar: String
     let numberingSystem: String
@@ -125,6 +125,19 @@ struct IntlCollatorData {
     let numeric: Bool
     let caseFirst: String // upper | lower | false
     let collation: String
+    /// Whether `compareASCII` gives the order of this collator.
+    let hasASCIIOrder: Bool
+
+    init(locale: String, usage: String, sensitivity: String, ignorePunctuation: Bool, numeric: Bool, caseFirst: String, collation: String) {
+        self.locale = locale
+        self.usage = usage
+        self.sensitivity = sensitivity
+        self.ignorePunctuation = ignorePunctuation
+        self.numeric = numeric
+        self.caseFirst = caseFirst
+        self.collation = collation
+        self.hasASCIIOrder = !ignorePunctuation && IntlFormatterEngine.hasRootASCIIOrder(locale)
+    }
 }
 
 struct IntlPluralRulesData {
@@ -944,26 +957,68 @@ enum IntlTagEngine {
 enum IntlFormatterEngine {
     // MARK: NumberFormat
 
+    /// `scaled` as an integer, with the rounding mode of a number format.
+    private static func roundInteger(_ scaled: Double, mode: String) -> Double {
+        switch mode {
+        case "ceil": return ceil(scaled)
+        case "floor": return floor(scaled)
+        case "trunc": return trunc(scaled)
+        case "expand": return scaled >= 0 ? ceil(scaled) : floor(scaled)
+        case "halfCeil": return floor(scaled + 0.5)
+        case "halfFloor": return ceil(scaled - 0.5)
+        case "halfTrunc": return scaled >= 0 ? ceil(scaled - 0.5) : floor(scaled + 0.5)
+        case "halfEven": return rint(scaled)
+        default: return scaled.rounded(.toNearestOrAwayFromZero) // halfExpand
+        }
+    }
+
     static func roundValue(_ value: Double, digits: Int, mode: String) -> Double {
         guard value.isFinite else { return value }
         let factor = pow(10.0, Double(digits))
-        let scaled = value * factor
-        let rounded: Double
-        switch mode {
-        case "ceil": rounded = ceil(scaled)
-        case "floor": rounded = floor(scaled)
-        case "trunc": rounded = trunc(scaled)
-        case "expand": rounded = scaled >= 0 ? ceil(scaled) : floor(scaled)
-        case "halfCeil": rounded = floor(scaled + 0.5)
-        case "halfFloor": rounded = ceil(scaled - 0.5)
-        case "halfTrunc": rounded = scaled >= 0 ? ceil(scaled - 0.5) : floor(scaled + 0.5)
-        case "halfEven": rounded = rint(scaled)
-        default: // halfExpand
-            rounded = scaled.rounded(.toNearestOrAwayFromZero)
-        }
-        let result = rounded / factor
+        let result = roundInteger(value * factor, mode: mode) / factor
         return result == 0 ? (value.sign == .minus ? -0.0 : 0.0) : result
     }
+
+    /// The digits of `value` (0 or more) before and after the decimal point, with `maxDigits` digits
+    /// after the point and then without the zeros at the end that `minDigits` does not need.
+    static func fixedDigits(
+        _ value: Double, minDigits: Int, maxDigits: Int, mode: String, increment: Int
+    ) -> (integer: String, fraction: String) {
+        let factor = pow(10.0, Double(maxDigits))
+        var units = roundInteger(value * factor, mode: mode)
+        if units == 0 { units = 0 } // not -0
+        var integer: String
+        var fraction: String
+        if increment <= 1 && maxDigits <= 15 && units < 0x1p52 {
+            // `units / factor` has the digits of the integer `units`: the error of the division is
+            // smaller than half of the last digit.
+            let (whole, rest) = UInt64(units).quotientAndRemainder(dividingBy: UInt64(factor))
+            integer = String(whole)
+            fraction = maxDigits > 0 ? String(rest) : ""
+            let zeros = maxDigits - fraction.utf8.count
+            if zeros > 0 { fraction = String(repeating: "0", count: zeros) + fraction }
+        } else {
+            var rounded = units / factor
+            if increment > 1 {
+                let step = Double(increment) / factor
+                rounded = (rounded / step).rounded(.toNearestOrAwayFromZero) * step
+            }
+            let pieces = String(format: "%.\(maxDigits)f", rounded).split(separator: ".", omittingEmptySubsequences: false)
+            integer = String(pieces[0])
+            fraction = pieces.count > 1 ? String(pieces[1]) : ""
+        }
+        let digits = fraction.utf8
+        var count = digits.count
+        var end = digits.endIndex
+        while count > minDigits, digits[digits.index(before: end)] == 0x30 {
+            end = digits.index(before: end)
+            count -= 1
+        }
+        if end != digits.endIndex { fraction = String(fraction[..<end]) }
+        return (integer, fraction)
+    }
+
+    private static func isAllZeros(_ digits: String) -> Bool { digits.utf8.allSatisfy { $0 == 0x30 } }
 
     /// The decimal digits of an integral `value` of 2^53 or more: the digits of Number::toString,
     /// rounded to `maxSig` digits, and then zeros. `%.0f` gives the exact binary value instead, so
@@ -991,22 +1046,12 @@ enum IntlFormatterEngine {
         return digits + String(repeating: "0", count: length - digits.count)
     }
 
-    static func formatNumberParts(_ data: IntlNumberFormatData, rawValue: Double, bigIntText: String? = nil) -> [(type: String, value: String)] {
-        let loc = IntlTagEngine.foundationLocale(for: data.locale)
-        let nf = NumberFormatter()
-        nf.locale = loc
-
-        let decSep = nf.decimalSeparator ?? "."
-        let grpSep = nf.groupingSeparator ?? ","
-        let minusSym = nf.minusSign ?? "-"
-        let plusSym = nf.plusSign ?? "+"
-        let percentSym = nf.percentSymbol ?? "%"
-        let nanSym = nf.notANumberSymbol ?? "NaN"
-        let rawInf = nf.positiveInfinitySymbol
-        let infSym = rawInf.hasPrefix("+") ? String(rawInf.dropFirst()) : rawInf
-
+    static func formatNumberParts(
+        _ data: IntlNumberFormatData, rawValue: Double, bigIntText: String? = nil, cache: IntlCache
+    ) -> [(type: String, value: String)] {
+        let symbols = cache.numberSymbols(data.locale)
         if bigIntText == nil && rawValue.isNaN {
-            return [("nan", nanSym)]
+            return [("nan", symbols.nan)]
         }
 
         let isNegative: Bool
@@ -1021,12 +1066,12 @@ enum IntlFormatterEngine {
         if bigIntText == nil && absValue.isInfinite {
             var parts: [(String, String)] = []
             if isNegative && data.signDisplay != "never" {
-                parts.append(("minusSign", minusSym))
+                parts.append(("minusSign", symbols.minus))
             } else if !isNegative && (data.signDisplay == "always" || data.signDisplay == "exceptZero") {
-                parts.append(("plusSign", plusSym))
+                parts.append(("plusSign", symbols.plus))
             }
-            parts.append(("infinity", infSym))
-            return wrapCurrencyOrUnit(parts, data: data, loc: loc, isNegative: isNegative)
+            parts.append(("infinity", symbols.infinity))
+            return wrapCurrencyOrUnit(parts, data: data, cache: cache)
         }
 
         // Scale for percent
@@ -1087,28 +1132,19 @@ enum IntlFormatterEngine {
         } else {
             let minFrac = data.minimumFractionDigits ?? (data.notation == "compact" ? 0 : 0)
             let maxFrac = data.maximumFractionDigits ?? (data.notation == "compact" ? (workingVal < 10 ? 1 : 0) : 3)
-            var rounded = roundValue(workingVal, digits: maxFrac, mode: data.roundingMode)
-            if data.roundingIncrement > 1 {
-                let step = Double(data.roundingIncrement) / pow(10.0, Double(maxFrac))
-                rounded = (rounded / step).rounded(.toNearestOrAwayFromZero) * step
-            }
-            let fixed = String(format: "%.\(maxFrac)f", rounded)
-            let pieces = fixed.split(separator: ".", omittingEmptySubsequences: false)
-            intStr = String(pieces[0])
-            fracStr = pieces.count > 1 ? String(pieces[1]) : ""
-            while fracStr.count > minFrac && fracStr.hasSuffix("0") {
-                fracStr.removeLast()
-            }
-            if data.trailingZeroDisplay == "stripIfInteger" && fracStr.allSatisfy({ $0 == "0" }) {
+            (intStr, fracStr) = fixedDigits(
+                workingVal, minDigits: minFrac, maxDigits: maxFrac, mode: data.roundingMode, increment: data.roundingIncrement
+            )
+            if data.trailingZeroDisplay == "stripIfInteger" && isAllZeros(fracStr) {
                 fracStr = ""
             }
         }
 
-        if intStr.count < data.minimumIntegerDigits {
-            intStr = String(repeating: "0", count: data.minimumIntegerDigits - intStr.count) + intStr
+        if intStr.utf8.count < data.minimumIntegerDigits {
+            intStr = String(repeating: "0", count: data.minimumIntegerDigits - intStr.utf8.count) + intStr
         }
 
-        let isZeroResult = intStr.allSatisfy({ $0 == "0" }) && fracStr.allSatisfy({ $0 == "0" })
+        let isZeroResult = isAllZeros(intStr) && isAllZeros(fracStr)
 
         var parts: [(String, String)] = []
         // Sign
@@ -1134,13 +1170,13 @@ enum IntlFormatterEngine {
         if accounting {
             parts.append(("literal", "("))
         } else if showMinus {
-            parts.append(("minusSign", minusSym))
+            parts.append(("minusSign", symbols.minus))
         } else if showPlus {
-            parts.append(("plusSign", plusSym))
+            parts.append(("plusSign", symbols.plus))
         }
 
         // Prefix currency symbol if currency comes before digits in this locale
-        let currencyInfo = data.style == "currency" ? resolveCurrencyDisplay(data: data, loc: loc) : nil
+        let currencyInfo = data.style == "currency" ? cache.currencyDisplay(data) : nil
         if let ci = currencyInfo, ci.isPrefix {
             parts.append(("currency", ci.symbol))
             if ci.needsSpace { parts.append(("literal", "\u{00A0}")) }
@@ -1148,33 +1184,26 @@ enum IntlFormatterEngine {
 
         // Grouping
         let shouldGroup: Bool
+        let intCount = intStr.utf8.count
         switch data.useGrouping {
         case "false": shouldGroup = false
-        case "always": shouldGroup = intStr.count > 3
-        case "min2": shouldGroup = intStr.count >= 5
+        case "always": shouldGroup = intCount > 3
+        case "min2": shouldGroup = intCount >= 5
         default: // auto
-            shouldGroup = data.notation == "compact" ? (intStr.count >= 5) : (intStr.count > 3)
+            shouldGroup = data.notation == "compact" ? (intCount >= 5) : (intCount > 3)
         }
 
-        let trInt = IntlTagEngine.transliterateDigits(intStr, numberingSystem: data.numberingSystem)
-        if shouldGroup && trInt.count > 3 {
-            let chars = Array(trInt)
-            let primaryGroup = 3
-            var firstLen = chars.count % primaryGroup
-            if firstLen == 0 { firstLen = primaryGroup }
-            parts.append(("integer", String(chars[0..<firstLen])))
-            var pos = firstLen
-            while pos < chars.count {
-                parts.append(("group", grpSep))
-                parts.append(("integer", String(chars[pos..<min(pos + primaryGroup, chars.count)])))
-                pos += primaryGroup
-            }
-        } else {
-            parts.append(("integer", trInt))
+        var rest = Substring(intStr)
+        while shouldGroup && rest.utf8.count > 3 {
+            let group = rest.prefix((rest.utf8.count - 1) % 3 + 1)
+            parts.append(("integer", IntlTagEngine.transliterateDigits(String(group), numberingSystem: data.numberingSystem)))
+            parts.append(("group", symbols.grouping))
+            rest = rest[group.endIndex...]
         }
+        parts.append(("integer", IntlTagEngine.transliterateDigits(String(rest), numberingSystem: data.numberingSystem)))
 
         if !fracStr.isEmpty {
-            parts.append(("decimal", decSep))
+            parts.append(("decimal", symbols.decimal))
             parts.append(("fraction", IntlTagEngine.transliterateDigits(fracStr, numberingSystem: data.numberingSystem)))
         }
 
@@ -1189,12 +1218,12 @@ enum IntlFormatterEngine {
 
         if let exp = exponentVal {
             parts.append(("exponentSeparator", "E"))
-            if exp < 0 { parts.append(("exponentMinusSign", minusSym)) }
+            if exp < 0 { parts.append(("exponentMinusSign", symbols.minus)) }
             parts.append(("exponentInteger", IntlTagEngine.transliterateDigits(String(abs(exp)), numberingSystem: data.numberingSystem)))
         }
 
         if data.style == "percent" {
-            parts.append(("percentSign", percentSym))
+            parts.append(("percentSign", symbols.percent))
         }
 
         if let ci = currencyInfo, !ci.isPrefix {
@@ -1203,7 +1232,7 @@ enum IntlFormatterEngine {
         }
 
         if data.style == "unit", let unit = data.unit {
-            let unitText = formatUnitLabel(unit: unit, display: data.unitDisplay ?? "short", pluralValue: absValue, loc: loc)
+            let unitText = formatUnitLabel(unit: unit, display: data.unitDisplay ?? "short", pluralValue: absValue)
             if data.unitDisplay != "narrow" {
                 parts.append(("literal", " "))
             }
@@ -1220,12 +1249,11 @@ enum IntlFormatterEngine {
     private static func wrapCurrencyOrUnit(
         _ parts: [(String, String)],
         data: IntlNumberFormatData,
-        loc: Locale,
-        isNegative: Bool
+        cache: IntlCache
     ) -> [(String, String)] {
         var out = parts
         if data.style == "currency" {
-            let ci = resolveCurrencyDisplay(data: data, loc: loc)
+            let ci = cache.currencyDisplay(data)
             if ci.isPrefix {
                 let insertIdx = (out.first?.0 == "minusSign" || out.first?.0 == "plusSign") ? 1 : 0
                 if ci.needsSpace { out.insert(("literal", "\u{00A0}"), at: insertIdx) }
@@ -1237,7 +1265,7 @@ enum IntlFormatterEngine {
         } else if data.style == "percent" {
             out.append(("percentSign", "%"))
         } else if data.style == "unit", let unit = data.unit {
-            let unitText = formatUnitLabel(unit: unit, display: data.unitDisplay ?? "short", pluralValue: 2, loc: loc)
+            let unitText = formatUnitLabel(unit: unit, display: data.unitDisplay ?? "short", pluralValue: 2)
             if data.unitDisplay != "narrow" { out.append(("literal", " ")) }
             out.append(("unit", unitText))
         }
@@ -1281,7 +1309,8 @@ enum IntlFormatterEngine {
         return (intPart, fracPart)
     }
 
-    private static func resolveCurrencyDisplay(data: IntlNumberFormatData, loc: Locale) -> (symbol: String, isPrefix: Bool, needsSpace: Bool) {
+    /// `IntlCache.currencyDisplay` keeps the result.
+    static func resolveCurrencyDisplay(data: IntlNumberFormatData, loc: Locale) -> IntlCache.CurrencyDisplay {
         let code = (data.currency ?? "USD").uppercased()
         let display = data.currencyDisplay ?? "symbol"
         let nf = NumberFormatter()
@@ -1314,7 +1343,7 @@ enum IntlFormatterEngine {
         }
     }
 
-    private static func formatUnitLabel(unit: String, display: String, pluralValue: Double, loc: Locale) -> String {
+    private static func formatUnitLabel(unit: String, display: String, pluralValue: Double) -> String {
         let isSingular = abs(pluralValue) == 1.0
         let shortMap: [String: String] = [
             "kilometer": "km", "meter": "m", "centimeter": "cm", "millimeter": "mm",
@@ -1333,7 +1362,7 @@ enum IntlFormatterEngine {
         if unit.contains("-per-") {
             let parts = unit.components(separatedBy: "-per-")
             if parts.count == 2 {
-                let num = formatUnitLabel(unit: parts[0], display: display, pluralValue: pluralValue, loc: loc)
+                let num = formatUnitLabel(unit: parts[0], display: display, pluralValue: pluralValue)
                 let rawDen = parts[1]
                 let den: String
                 if display != "long" && rawDen == "hour" {
@@ -1341,7 +1370,7 @@ enum IntlFormatterEngine {
                 } else if display != "long" && rawDen == "second" {
                     den = "s"
                 } else {
-                    den = formatUnitLabel(unit: rawDen, display: display, pluralValue: 1, loc: loc)
+                    den = formatUnitLabel(unit: rawDen, display: display, pluralValue: 1)
                 }
                 return display == "long" ? "\(num) per \(den)" : "\(num)/\(den)"
             }
@@ -1355,16 +1384,16 @@ enum IntlFormatterEngine {
 
     // MARK: DateTimeFormat
 
-    static func formatDateTime(_ data: IntlDateTimeFormatData, ms: Double) throws -> String {
+    static func formatDateTime(_ data: IntlDateTimeFormatData, ms: Double, cache: IntlCache) throws -> String {
         guard ms.isFinite, abs(ms) <= 8.64e15 else {
             throw VMError.jsException("RangeError: Invalid time value")
         }
         let date = Date(timeIntervalSince1970: ms / 1000.0)
-        let df = buildDateFormatter(data)
-        let raw = df.string(from: date)
+        let raw = cache.dateFormatters(data).formatter.string(from: date)
         return IntlTagEngine.transliterateDigits(raw, numberingSystem: data.numberingSystem)
     }
 
+    /// `IntlCache.dateFormatters` keeps the result.
     static func buildDateFormatter(_ data: IntlDateTimeFormatData) -> DateFormatter {
         let loc = IntlTagEngine.foundationLocale(for: data.locale)
         let tz = IntlTagEngine.foundationTimeZone(for: data.timeZone)
@@ -1460,13 +1489,13 @@ enum IntlFormatterEngine {
         }
     }
 
-    static func formatDateTimeParts(_ data: IntlDateTimeFormatData, ms: Double) throws -> [(type: String, value: String)] {
+    static func formatDateTimeParts(_ data: IntlDateTimeFormatData, ms: Double, cache: IntlCache) throws -> [(type: String, value: String)] {
         guard ms.isFinite, abs(ms) <= 8.64e15 else {
             throw VMError.jsException("RangeError: Invalid time value")
         }
         let date = Date(timeIntervalSince1970: ms / 1000.0)
-        let df = buildDateFormatter(data)
-        let pattern = df.dateFormat ?? "y-MM-dd"
+        let formatters = cache.dateFormatters(data)
+        let pattern = formatters.formatter.dateFormat ?? "y-MM-dd"
 
         // Parse ICU dateFormat pattern into literal + field runs and format each field individually
         var parts: [(String, String)] = []
@@ -1511,12 +1540,7 @@ enum IntlFormatterEngine {
                 var j = i + 1
                 while j < chars.count && chars[j] == ch { j += 1 }
                 let run = String(chars[i..<j])
-                let subDf = DateFormatter()
-                subDf.locale = df.locale
-                subDf.timeZone = df.timeZone
-                subDf.calendar = df.calendar
-                subDf.dateFormat = run
-                let val = IntlTagEngine.transliterateDigits(subDf.string(from: date), numberingSystem: data.numberingSystem)
+                let val = IntlTagEngine.transliterateDigits(formatters.field(run).string(from: date), numberingSystem: data.numberingSystem)
                 parts.append((fieldType, val))
                 i = j
             } else {
@@ -1547,7 +1571,65 @@ enum IntlFormatterEngine {
 
     // MARK: Collator
 
-    static func compareStrings(_ data: IntlCollatorData, _ x: String, _ y: String) -> Int {
+    /// The primary weight of each printable ASCII character in the root collation order of CLDR, and 0
+    /// for the control characters. The two cases of a letter have the same weight.
+    private static let asciiWeights: [UInt8] = {
+        var weights = [UInt8](repeating: 0, count: 128)
+        for (index, byte) in " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789".utf8.enumerated() {
+            weights[Int(byte)] = UInt8(index + 1)
+        }
+        for letter in 0..<26 {
+            weights[0x41 + letter] = UInt8(100 + letter)
+            weights[0x61 + letter] = UInt8(100 + letter)
+        }
+        return weights
+    }()
+
+    /// Whether the collation of a locale has the root order for ASCII text. Other languages have
+    /// letter pairs (`ch` in Czech, `aa` in Danish) or a different order of the letters. The tag must
+    /// have only a language and a region: a variant (`POSIX`) or an extension can change the order.
+    static func hasRootASCIIOrder(_ tag: String) -> Bool {
+        let parts = tag.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count <= 2, parts.count == 1 || parts[1].count == 2 || parts[1].count == 3 else { return false }
+        return ["en", "de", "fr", "it", "pt", "es", "nl", "pl", "ru", "uk", "ja", "ko", "zh"].contains(parts[0])
+    }
+
+    /// The order that `compareStrings` gives, when ASCII characters decide it. Returns `nil` when the
+    /// result can depend on a control character, on non-ASCII text, or on the value of a number.
+    static func compareASCII(_ data: IntlCollatorData, _ a: UnsafeBufferPointer<UInt8>, _ b: UnsafeBufferPointer<UInt8>) -> Int? {
+        asciiWeights.withUnsafeBufferPointer { weights in
+            func weight(_ bytes: UnsafeBufferPointer<UInt8>, _ index: Int) -> UInt8 {
+                bytes[index] < 0x80 ? weights[Int(bytes[index])] : 0
+            }
+            // A combining mark or an ignorable character after the character at `index` can change its weight.
+            func isLast(_ bytes: UnsafeBufferPointer<UInt8>, _ index: Int) -> Bool {
+                index + 1 >= bytes.count || weight(bytes, index + 1) != 0
+            }
+            func isDigit(_ byte: UInt8) -> Bool { byte >= 0x30 && byte <= 0x39 }
+            var caseOrder = 0
+            let count = min(a.count, b.count)
+            for i in 0..<count {
+                let x = weight(a, i), y = weight(b, i)
+                if x == 0 || y == 0 { return nil }
+                if x != y {
+                    if data.numeric && (isDigit(a[i]) || isDigit(b[i])) { return nil }
+                    return isLast(a, i) && isLast(b, i) ? (x < y ? -1 : 1) : nil
+                }
+                // The first difference in case decides, and lower case comes first.
+                if caseOrder == 0 && a[i] != b[i] { caseOrder = a[i] > b[i] ? -1 : 1 }
+            }
+            if a.count != b.count {
+                let longer = a.count > count ? a : b
+                if weight(longer, count) == 0 { return nil }
+                // Two numbers with a different count of digits can be equal: "0" and "00".
+                if data.numeric && count > 0 && isDigit(longer[count - 1]) && isDigit(longer[count]) { return nil }
+                return a.count < b.count ? -1 : 1
+            }
+            return data.sensitivity == "variant" || data.sensitivity == "case" ? caseOrder : 0
+        }
+    }
+
+    static func compareStrings(_ data: IntlCollatorData, _ x: String, _ y: String, cache: IntlCache) -> Int {
         var a = x
         var b = y
         if data.ignorePunctuation {
@@ -1556,7 +1638,7 @@ enum IntlFormatterEngine {
             b = String(b.unicodeScalars.filter { !punct.contains($0) })
         }
 
-        let loc = IntlTagEngine.foundationLocale(for: data.locale)
+        let loc = cache.locale(data.locale)
         var opts: String.CompareOptions = []
         switch data.sensitivity {
         case "base":
@@ -1931,7 +2013,7 @@ enum IntlFormatterEngine {
         }
     }
 
-    static func formatRelativeTime(_ data: IntlRelativeTimeFormatData, value: Double, unit: String) throws -> String {
+    static func formatRelativeTime(_ data: IntlRelativeTimeFormatData, value: Double, unit: String, cache: IntlCache) throws -> String {
         guard value.isFinite else {
             throw VMError.jsException("RangeError: Value need to be finite number for Intl.RelativeTimeFormat.prototype.format()")
         }
@@ -1939,14 +2021,14 @@ enum IntlFormatterEngine {
         let isPast = value < 0 || value.sign == .minus
         let whole = value.rounded(.towardZero)
         if abs(whole) < 0x1p63 {
-            return relativeTimeText(data, Int(whole), isPast: isPast, canonUnit: canonUnit)
+            return relativeTimeText(data, Int(whole), isPast: isPast, canonUnit: canonUnit, cache: cache)
         }
         // The number does not fit in Int. Format a smaller number with
         // the same last six digits, which has the same plural form, and then replace its digits.
         let standIn = 1_000_000 + (Int(largeIntegerDigits(abs(whole)).suffix(6)) ?? 0)
-        let text = relativeTimeText(data, isPast ? -standIn : standIn, isPast: isPast, canonUnit: canonUnit)
+        let text = relativeTimeText(data, isPast ? -standIn : standIn, isPast: isPast, canonUnit: canonUnit, cache: cache)
         guard let number = numberRange(in: text, numberingSystem: data.numberingSystem) else { return text }
-        var digits = relativeTimeNumber(data, abs(whole))
+        var digits = relativeTimeNumber(data, abs(whole), cache: cache)
         // The formatter can use the digits of the locale (ar-EG) when the numbering system is latn.
         if let first = text[number.lowerBound].unicodeScalars.first, !first.isASCII,
            first.properties.numericType == .decimal, let digit = first.properties.numericValue {
@@ -1959,7 +2041,7 @@ enum IntlFormatterEngine {
     }
 
     /// The digits of an integral `value` with the groups of the locale.
-    private static func relativeTimeNumber(_ data: IntlRelativeTimeFormatData, _ value: Double) -> String {
+    private static func relativeTimeNumber(_ data: IntlRelativeTimeFormatData, _ value: Double, cache: IntlCache) -> String {
         formatNumberParts(IntlNumberFormatData(
             locale: data.locale, numberingSystem: data.numberingSystem, style: "decimal",
             currency: nil, currencyDisplay: nil, currencySign: nil, unit: nil, unitDisplay: nil,
@@ -1967,7 +2049,7 @@ enum IntlFormatterEngine {
             minimumSignificantDigits: nil, maximumSignificantDigits: nil,
             useGrouping: "auto", notation: "standard", compactDisplay: nil, signDisplay: "never",
             roundingMode: "trunc", roundingIncrement: 1, roundingPriority: "auto", trailingZeroDisplay: "auto"
-        ), rawValue: value).map(\.value).joined()
+        ), rawValue: value, cache: cache).map(\.value).joined()
     }
 
     static func isDigit(_ ch: Character, numberingSystem: String) -> Bool {
@@ -1982,18 +2064,8 @@ enum IntlFormatterEngine {
         return first..<text.index(after: last)
     }
 
-    private static func relativeTimeText(_ data: IntlRelativeTimeFormatData, _ intVal: Int, isPast: Bool, canonUnit: String) -> String {
+    private static func relativeTimeText(_ data: IntlRelativeTimeFormatData, _ intVal: Int, isPast: Bool, canonUnit: String, cache: IntlCache) -> String {
         #if canImport(Darwin)
-        let loc = IntlTagEngine.foundationLocale(for: data.locale)
-        let rtf = RelativeDateTimeFormatter()
-        rtf.locale = loc
-        rtf.dateTimeStyle = (data.numeric == "auto") ? .named : .numeric
-        switch data.style {
-        case "short": rtf.unitsStyle = .short
-        case "narrow": rtf.unitsStyle = .abbreviated
-        default: rtf.unitsStyle = .full
-        }
-
         // Map to DateComponents for Foundation's RelativeDateTimeFormatter
         var comps = DateComponents()
         switch canonUnit {
@@ -2007,7 +2079,7 @@ enum IntlFormatterEngine {
                 if intVal == 1 { return "next quarter" }
                 if intVal == -1 { return "last quarter" }
             }
-            let numStr = relativeTimeNumber(data, Double(absInt))
+            let numStr = relativeTimeNumber(data, Double(absInt), cache: cache)
             return isPast ? "\(numStr) \(qLabel) ago" : "in \(numStr) \(qLabel)"
         case "month": comps.month = intVal
         case "week": comps.weekOfMonth = intVal // The formatter ignores weekOfYear.
@@ -2017,7 +2089,7 @@ enum IntlFormatterEngine {
         case "second": comps.second = intVal
         default: break
         }
-        let raw = rtf.localizedString(from: comps)
+        let raw = cache.relativeFormatter(data).localizedString(from: comps)
         return IntlTagEngine.transliterateDigits(raw, numberingSystem: data.numberingSystem)
         #else
         let absInt = abs(intVal)
@@ -2051,7 +2123,7 @@ enum IntlFormatterEngine {
         default:
             label = absInt == 1 ? canonUnit : "\(canonUnit)s"
         }
-        let numStr = relativeTimeNumber(data, Double(absInt))
+        let numStr = relativeTimeNumber(data, Double(absInt), cache: cache)
         return isPast ? "\(numStr) \(label) ago" : "in \(numStr) \(label)"
         #endif
     }
@@ -2155,8 +2227,7 @@ extension JSVM {
         let cur = tempRoot(at: mark)
         if cur.isString && !isSymbolValue(cur) {
             let tag = readString(cur) ?? ""
-            let parsed = try IntlTagEngine.parseAndCanonicalize(tag)
-            return [parsed.canonicalString()]
+            return [try intlCache.canonicalTag(tag)]
         }
         if let locData = unwrapIntlLocale(cur) {
             return [locData.tag]
@@ -2203,7 +2274,7 @@ extension JSVM {
                 tag = try toJSString(kv)
             }
             popTempRoots(to: kIdx)
-            let canonical = try IntlTagEngine.parseAndCanonicalize(tag).canonicalString()
+            let canonical = try intlCache.canonicalTag(tag)
             if seen.insert(canonical).inserted {
                 result.append(canonical)
             }
@@ -2381,7 +2452,25 @@ extension JSVM {
 
     // MARK: Constructors Helpers (Shared by Intl + Prototype.toLocaleString)
 
+    /// The key of a call without options, or `nil` when the arguments can run JavaScript code.
+    private func plainIntlKey(_ localesVal: JSValue, _ optionsVal: JSValue) -> IntlCache.PlainKey? {
+        guard optionsVal.isUndefined else { return nil }
+        if localesVal.isUndefined { return IntlCache.PlainKey(locale: nil) }
+        guard localesVal.isString, !isSymbolValue(localesVal) else { return nil }
+        return IntlCache.PlainKey(locale: readString(localesVal))
+    }
+
     func createNumberFormatData(localesVal: JSValue, optionsVal: JSValue) throws -> IntlNumberFormatData {
+        guard let key = plainIntlKey(localesVal, optionsVal) else {
+            return try makeNumberFormatData(localesVal: localesVal, optionsVal: optionsVal)
+        }
+        if let hit = intlCache.plainNumberFormats.find(key) { return hit }
+        let data = try makeNumberFormatData(localesVal: localesVal, optionsVal: optionsVal)
+        intlCache.plainNumberFormats.add(data, for: key)
+        return data
+    }
+
+    private func makeNumberFormatData(localesVal: JSValue, optionsVal: JSValue) throws -> IntlNumberFormatData {
         let optArgIdx = pushTempRoot(optionsVal)
         defer { popTempRoots(to: optArgIdx) }
         let requested = try intlCanonicalizeLocaleList(localesVal)
@@ -2395,7 +2484,7 @@ extension JSVM {
                 throw VMError.jsException("RangeError: Invalid numberingSystem: \(nu)")
             }
         }
-        let resolved = IntlTagEngine.resolveLocale(
+        let resolved = intlCache.resolveLocale(
             requested: requested,
             relevantKeys: ["nu"],
             optOverrides: ["nu": optNu.flatMap { IntlTagEngine.supportedNumberingSystemsSorted.contains($0) ? $0 : nil }]
@@ -2569,6 +2658,24 @@ extension JSVM {
         required: String = "any",
         defaults: String = "date"
     ) throws -> IntlDateTimeFormatData {
+        guard var key = plainIntlKey(localesVal, optionsVal) else {
+            return try makeDateTimeFormatData(localesVal: localesVal, optionsVal: optionsVal, required: required, defaults: defaults)
+        }
+        key.required = required
+        key.defaults = defaults
+        key.timeZone = TimeZone.current.identifier
+        if let hit = intlCache.plainDateTimeFormats.find(key) { return hit }
+        let data = try makeDateTimeFormatData(localesVal: localesVal, optionsVal: optionsVal, required: required, defaults: defaults)
+        intlCache.plainDateTimeFormats.add(data, for: key)
+        return data
+    }
+
+    private func makeDateTimeFormatData(
+        localesVal: JSValue,
+        optionsVal: JSValue,
+        required: String,
+        defaults: String
+    ) throws -> IntlDateTimeFormatData {
         let optArgIdx = pushTempRoot(optionsVal)
         defer { popTempRoots(to: optArgIdx) }
         let requested = try intlCanonicalizeLocaleList(localesVal)
@@ -2581,7 +2688,7 @@ extension JSVM {
         let optHour12 = try intlGetOptionBool(optIdx, property: "hour12")
         let optHc = try intlGetOptionString(optIdx, property: "hourCycle", values: ["h11", "h12", "h23", "h24"])
 
-        let resolved = IntlTagEngine.resolveLocale(
+        let resolved = intlCache.resolveLocale(
             requested: requested,
             relevantKeys: ["ca", "hc", "nu"],
             optOverrides: [
@@ -2656,8 +2763,7 @@ extension JSVM {
                 finalHour12 = (hc == "h11" || hc == "h12")
             } else {
                 // Infer locale default hourCycle
-                let sample = DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: IntlTagEngine.foundationLocale(for: resolved.locale)) ?? "H"
-                let is12 = sample.contains("h") || sample.contains("K")
+                let is12 = intlCache.usesTwelveHours(resolved.locale)
                 finalHour12 = is12
                 finalHourCycle = is12 ? "h12" : "h23"
             }
@@ -2687,6 +2793,16 @@ extension JSVM {
     }
 
     func createCollatorData(localesVal: JSValue, optionsVal: JSValue) throws -> IntlCollatorData {
+        guard let key = plainIntlKey(localesVal, optionsVal) else {
+            return try makeCollatorData(localesVal: localesVal, optionsVal: optionsVal)
+        }
+        if let hit = intlCache.plainCollators.find(key) { return hit }
+        let data = try makeCollatorData(localesVal: localesVal, optionsVal: optionsVal)
+        intlCache.plainCollators.add(data, for: key)
+        return data
+    }
+
+    private func makeCollatorData(localesVal: JSValue, optionsVal: JSValue) throws -> IntlCollatorData {
         let optArgIdx = pushTempRoot(optionsVal)
         defer { popTempRoots(to: optArgIdx) }
         let requested = try intlCanonicalizeLocaleList(localesVal)
@@ -2699,7 +2815,7 @@ extension JSVM {
         let optNumeric = try intlGetOptionBool(optIdx, property: "numeric")
         let optCaseFirst = try intlGetOptionString(optIdx, property: "caseFirst", values: ["upper", "lower", "false"])
 
-        let resolved = IntlTagEngine.resolveLocale(
+        let resolved = intlCache.resolveLocale(
             requested: requested,
             relevantKeys: ["co", "kf", "kn"],
             optOverrides: [
@@ -2745,33 +2861,39 @@ extension JSVM {
     }
 
     func formatJSNumberValue(_ data: IntlNumberFormatData, _ val: JSValue) throws -> String {
-        let parts = try formatJSNumberValueToParts(data, val)
-        return parts.map(\.value).joined()
+        var text = ""
+        for part in try formatJSNumberValueToParts(data, val) { text += part.value }
+        return text
     }
 
     func formatJSNumberValueToParts(_ data: IntlNumberFormatData, _ val: JSValue) throws -> [(type: String, value: String)] {
         if isBigIntValue(val) {
-            return IntlFormatterEngine.formatNumberParts(data, rawValue: 0, bigIntText: bigIntToString(val, radix: 10))
+            return IntlFormatterEngine.formatNumberParts(data, rawValue: 0, bigIntText: bigIntToString(val, radix: 10), cache: intlCache)
         }
         let num = try toNumberThrowing(val)
-        return IntlFormatterEngine.formatNumberParts(data, rawValue: num, bigIntText: nil)
+        return IntlFormatterEngine.formatNumberParts(data, rawValue: num, bigIntText: nil, cache: intlCache)
     }
 
     func intlFormatDate(ms: Double, localesVal: JSValue, optionsVal: JSValue, required: String, defaults: String) throws -> String {
         guard ms.isFinite else { return "Invalid Date" }
         let data = try createDateTimeFormatData(localesVal: localesVal, optionsVal: optionsVal, required: required, defaults: defaults)
-        return try IntlFormatterEngine.formatDateTime(data, ms: ms)
+        return try IntlFormatterEngine.formatDateTime(data, ms: ms, cache: intlCache)
     }
 
-    func intlCompareStrings(_ a: String, _ b: String, localesVal: JSValue, optionsVal: JSValue) throws -> Double {
-        let data = try createCollatorData(localesVal: localesVal, optionsVal: optionsVal)
-        return Double(IntlFormatterEngine.compareStrings(data, a, b))
+    /// The order (-1, 0, or 1) of the strings at two temp roots.
+    func intlCompareStrings(_ data: IntlCollatorData, aIdx: Int, bIdx: Int) -> Double {
+        let a = tempRoot(at: aIdx), b = tempRoot(at: bIdx)
+        if data.hasASCIIOrder, let aBytes = readStringBytes(a), let bBytes = readStringBytes(b),
+           let order = IntlFormatterEngine.compareASCII(data, aBytes, bBytes) {
+            return Double(order)
+        }
+        return Double(IntlFormatterEngine.compareStrings(data, readString(a) ?? "", readString(b) ?? "", cache: intlCache))
     }
 
     func intlToLocaleCase(_ str: String, localesVal: JSValue, upper: Bool) throws -> String {
         let requested = try intlCanonicalizeLocaleList(localesVal)
-        let resolved = IntlTagEngine.resolveLocale(requested: requested, relevantKeys: [], optOverrides: [:])
-        let loc = IntlTagEngine.foundationLocale(for: resolved.locale)
+        let resolved = intlCache.resolveLocale(requested: requested, relevantKeys: [], optOverrides: [:])
+        let loc = intlCache.locale(resolved.locale)
         return upper ? str.uppercased(with: loc) : str.lowercased(with: loc)
     }
 
@@ -3339,7 +3461,7 @@ extension JSVM {
             defer { vm.popTempRoots(to: thisIdx) }
             let fn = try vm.registerNativeFunction({ vm, _, args in
                 let ms = try extractDateMs(vm, args.first ?? .undefined)
-                let str = try IntlFormatterEngine.formatDateTime(data, ms: ms)
+                let str = try IntlFormatterEngine.formatDateTime(data, ms: ms, cache: vm.intlCache)
                 return try vm.allocString(str)
             }, name: "", length: 1)
             let fnIdx = vm.pushTempRoot(fn)
@@ -3352,7 +3474,7 @@ extension JSVM {
         try defineBuiltin(tempRoot(at: protoIdx), name: "formatToParts", value: try registerNativeFunction({ vm, thisVal, args in
             let data = try requireDTF(vm, thisVal)
             let ms = try extractDateMs(vm, args.first ?? .undefined)
-            let parts = try IntlFormatterEngine.formatDateTimeParts(data, ms: ms)
+            let parts = try IntlFormatterEngine.formatDateTimeParts(data, ms: ms, cache: vm.intlCache)
             return try vm.allocPartsArray(parts)
         }, name: "formatToParts", length: 1), attrs: .builtinMethod)
 
@@ -3365,8 +3487,8 @@ extension JSVM {
             defer { vm.popTempRoots(to: endIdx) }
             let ms1 = try vm.toNumberThrowing(args[0])
             let ms2 = try vm.toNumberThrowing(vm.tempRoot(at: endIdx))
-            let a = try IntlFormatterEngine.formatDateTime(data, ms: ms1)
-            let b = try IntlFormatterEngine.formatDateTime(data, ms: ms2)
+            let a = try IntlFormatterEngine.formatDateTime(data, ms: ms1, cache: vm.intlCache)
+            let b = try IntlFormatterEngine.formatDateTime(data, ms: ms2, cache: vm.intlCache)
             return try vm.allocString(a == b ? a : "\(a) \u{2013} \(b)")
         }, name: "formatRange", length: 2), attrs: .builtinMethod)
 
@@ -3379,8 +3501,8 @@ extension JSVM {
             defer { vm.popTempRoots(to: endIdx) }
             let ms1 = try vm.toNumberThrowing(args[0])
             let ms2 = try vm.toNumberThrowing(vm.tempRoot(at: endIdx))
-            let p1 = try IntlFormatterEngine.formatDateTimeParts(data, ms: ms1)
-            let p2 = try IntlFormatterEngine.formatDateTimeParts(data, ms: ms2)
+            let p1 = try IntlFormatterEngine.formatDateTimeParts(data, ms: ms1, cache: vm.intlCache)
+            let p2 = try IntlFormatterEngine.formatDateTimeParts(data, ms: ms2, cache: vm.intlCache)
             if p1.map(\.value) == p2.map(\.value) {
                 return try vm.allocPartsArray(p1, source: "shared")
             }
@@ -3486,9 +3608,9 @@ extension JSVM {
                 let aIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
                 let bIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
                 defer { vm.popTempRoots(to: mark) }
-                let a = aIdx >= 0 ? try vm.toJSString(vm.tempRoot(at: aIdx)) : "undefined"
-                let b = bIdx >= 0 ? try vm.toJSString(vm.tempRoot(at: bIdx)) : "undefined"
-                return .number(Double(IntlFormatterEngine.compareStrings(data, a, b)))
+                let a = vm.pushTempRoot(try vm.toJSStringValue(aIdx >= 0 ? vm.tempRoot(at: aIdx) : .undefined))
+                let b = vm.pushTempRoot(try vm.toJSStringValue(bIdx >= 0 ? vm.tempRoot(at: bIdx) : .undefined))
+                return .number(vm.intlCompareStrings(data, aIdx: a, bIdx: b))
             }, name: "", length: 2)
             let fnIdx = vm.pushTempRoot(fn)
             try vm.defineOwnProperty(vm.tempRoot(at: thisIdx), atomId: boundAtom, value: vm.tempRoot(at: fnIdx), attrs: [])
@@ -3573,7 +3695,7 @@ extension JSVM {
             let roundingPriority = try vm.intlGetOptionString(optIdx, property: "roundingPriority", values: ["auto", "morePrecision", "lessPrecision"], fallback: "auto")!
             let trailingZeroDisplay = try vm.intlGetOptionString(optIdx, property: "trailingZeroDisplay", values: ["auto", "stripIfInteger"], fallback: "auto")!
 
-            let resolved = IntlTagEngine.resolveLocale(requested: requested, relevantKeys: [], optOverrides: [:])
+            let resolved = vm.intlCache.resolveLocale(requested: requested, relevantKeys: [], optOverrides: [:])
             let data = IntlPluralRulesData(
                 locale: resolved.locale,
                 type: type,
@@ -3740,7 +3862,7 @@ extension JSVM {
             let optIdx = vm.pushTempRoot(optObj)
             _ = try vm.intlGetOptionString(optIdx, property: "localeMatcher", values: ["lookup", "best fit"], fallback: "best fit")
             let gran = try vm.intlGetOptionString(optIdx, property: "granularity", values: ["grapheme", "word", "sentence"], fallback: "grapheme")!
-            let resolved = IntlTagEngine.resolveLocale(requested: requested, relevantKeys: [], optOverrides: [:])
+            let resolved = vm.intlCache.resolveLocale(requested: requested, relevantKeys: [], optOverrides: [:])
             return try vm.allocIntlObject(proto: vm.intlSegmenterProto, backing: .segmenter(IntlSegmenterData(locale: resolved.locale, granularity: gran)))
         }, prototype: segProto)
         let ctorIdx = pushTempRoot(ctor)
@@ -3799,7 +3921,7 @@ extension JSVM {
             _ = try vm.intlGetOptionString(optIdx, property: "localeMatcher", values: ["lookup", "best fit"], fallback: "best fit")
             let type = try vm.intlGetOptionString(optIdx, property: "type", values: ["conjunction", "disjunction", "unit"], fallback: "conjunction")!
             let style = try vm.intlGetOptionString(optIdx, property: "style", values: ["long", "short", "narrow"], fallback: "long")!
-            let resolved = IntlTagEngine.resolveLocale(requested: requested, relevantKeys: [], optOverrides: [:])
+            let resolved = vm.intlCache.resolveLocale(requested: requested, relevantKeys: [], optOverrides: [:])
             return try vm.allocIntlObject(proto: vm.intlListFormatProto, backing: .listFormat(IntlListFormatData(locale: resolved.locale, type: type, style: style)))
         }, prototype: proto)
         let ctorIdx = pushTempRoot(ctor)
@@ -3902,7 +4024,7 @@ extension JSVM {
             let optNu = try vm.intlGetOptionString(optIdx, property: "numberingSystem")
             let style = try vm.intlGetOptionString(optIdx, property: "style", values: ["long", "short", "narrow"], fallback: "long")!
             let numeric = try vm.intlGetOptionString(optIdx, property: "numeric", values: ["always", "auto"], fallback: "always")!
-            let resolved = IntlTagEngine.resolveLocale(
+            let resolved = vm.intlCache.resolveLocale(
                 requested: requested,
                 relevantKeys: ["nu"],
                 optOverrides: ["nu": optNu.flatMap { IntlTagEngine.supportedNumberingSystemsSorted.contains($0) ? $0 : nil }]
@@ -3933,7 +4055,7 @@ extension JSVM {
             defer { vm.popTempRoots(to: unitArgIdx) }
             let val = try vm.toNumberThrowing(args.first ?? .undefined)
             let unit = try vm.toJSString(vm.tempRoot(at: unitArgIdx))
-            let formatted = try IntlFormatterEngine.formatRelativeTime(d, value: val, unit: unit)
+            let formatted = try IntlFormatterEngine.formatRelativeTime(d, value: val, unit: unit, cache: vm.intlCache)
             return try vm.allocString(formatted)
         }, name: "format", length: 2), attrs: .builtinMethod)
 
@@ -3945,7 +4067,7 @@ extension JSVM {
             defer { vm.popTempRoots(to: unitArgIdx) }
             let val = try vm.toNumberThrowing(args.first ?? .undefined)
             let unit = try vm.toJSString(vm.tempRoot(at: unitArgIdx))
-            let formatted = try IntlFormatterEngine.formatRelativeTime(d, value: val, unit: unit)
+            let formatted = try IntlFormatterEngine.formatRelativeTime(d, value: val, unit: unit, cache: vm.intlCache)
             let canonUnit = try IntlFormatterEngine.canonicalRelativeUnit(unit)
             // Split the number and the literals around it. A number has digits and group separators.
             var parts: [(type: String, value: String, unit: String?)] = []
@@ -4029,7 +4151,7 @@ extension JSVM {
             }
             let fallback = try vm.intlGetOptionString(optIdx, property: "fallback", values: ["code", "none"], fallback: "code")!
             let langDisplayOpt = try vm.intlGetOptionString(optIdx, property: "languageDisplay", values: ["dialect", "standard"], fallback: "dialect")
-            let resolved = IntlTagEngine.resolveLocale(requested: requested, relevantKeys: [], optOverrides: [:])
+            let resolved = vm.intlCache.resolveLocale(requested: requested, relevantKeys: [], optOverrides: [:])
             let data = IntlDisplayNamesData(
                 locale: resolved.locale,
                 style: style,
