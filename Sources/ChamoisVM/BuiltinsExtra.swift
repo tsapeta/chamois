@@ -1344,10 +1344,7 @@ extension JSVM {
                 // Fast path: unmodified String with default Array constructor (with or without mapFn).
                 // Skips StringIterator allocation, per-char {value, done} boxes, and ASCII 1-char allocs.
                 let itemsNow = vm.tempRoot(at: itemsIdx)
-                if (!ctorIsCtor || isDefaultArr) && itemsNow.isString && iterMethod == vm.defaultStringIterFn,
-                   !vm.stringIterProto.isNull,
-                   vm.heap.rawPtr(vm.stringIterProto).load(as: ChCellHeader.self).extra == vm.defaultStringIterProtoShape,
-                   vm.getProperty(.object(vm.stringIterProto), atomId: vm.internAtom("next")) == vm.defaultStringIterNextFn,
+                if (!ctorIsCtor || isDefaultArr) && itemsNow.isString && vm.usesIntrinsicStringIteration(iterMethod),
                    let rawBytes = vm.readStringBytes(itemsNow) {
                     let isAscii = vm.isAsciiString(itemsNow)
                     let byteLen = rawBytes.count
@@ -1418,39 +1415,9 @@ extension JSVM {
                         var pos = 0
                         var k = 0
                         while pos < byteLen {
-                            let b0 = bytesCopy[pos]
-                            let chVal: JSValue
-                            if b0 < 0x80 {
-                                pos += 1
-                                chVal = vm.asciiCharString(b0)!
-                            } else if (b0 & 0xE0) == 0xC0 && pos + 2 <= byteLen {
-                                chVal = try bytesCopy[pos..<(pos + 2)].withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
-                                pos += 2
-                            } else if (b0 & 0xF0) == 0xE0 && pos + 3 <= byteLen {
-                                if b0 == 0xED && bytesCopy[pos + 1] >= 0xA0 && bytesCopy[pos + 1] <= 0xAF &&
-                                   pos + 6 <= byteLen && bytesCopy[pos + 3] == 0xED && bytesCopy[pos + 4] >= 0xB0 && bytesCopy[pos + 4] <= 0xBF {
-                                    let hi = (UInt32(b0 & 0x0F) << 12) | (UInt32(bytesCopy[pos + 1] & 0x3F) << 6) | UInt32(bytesCopy[pos + 2] & 0x3F)
-                                    let lo = (UInt32(bytesCopy[pos + 3] & 0x0F) << 12) | (UInt32(bytesCopy[pos + 4] & 0x3F) << 6) | UInt32(bytesCopy[pos + 5] & 0x3F)
-                                    let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
-                                    let utf8Bytes: [UInt8] = [
-                                        UInt8(0xF0 | (cp >> 18)),
-                                        UInt8(0x80 | ((cp >> 12) & 0x3F)),
-                                        UInt8(0x80 | ((cp >> 6) & 0x3F)),
-                                        UInt8(0x80 | (cp & 0x3F)),
-                                    ]
-                                    chVal = try utf8Bytes.withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
-                                    pos += 6
-                                } else {
-                                    chVal = try bytesCopy[pos..<(pos + 3)].withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
-                                    pos += 3
-                                }
-                            } else if (b0 & 0xF8) == 0xF0 && pos + 4 <= byteLen {
-                                chVal = try bytesCopy[pos..<(pos + 4)].withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
-                                pos += 4
-                            } else {
-                                chVal = try bytesCopy[pos..<(pos + 1)].withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
-                                pos += 1
-                            }
+                            let cp = bytesCopy.withUnsafeBufferPointer { StringCodePoint(in: $0, at: pos) }
+                            pos += cp.step
+                            let chVal = try vm.stringValue(of: cp)
                             if hasMap {
                                 let chIdx = vm.pushTempRoot(chVal)
                                 do {

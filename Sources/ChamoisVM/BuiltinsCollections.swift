@@ -1187,15 +1187,22 @@ extension JSVM {
                 try vm.constructValue(vm.tempRoot(at: mark), args: UnsafeBufferPointer(start: p, count: 1))
             }
             let newIdx = vm.pushTempRoot(newTA)
-            let (_, _, newLen) = try validateTypedArray(vm, vm.tempRoot(at: newIdx), method: "TypedArray.of", forWrite: true)
+            let (_, newKind, newLen) = try validateTypedArray(vm, vm.tempRoot(at: newIdx), method: "TypedArray.of", forWrite: true)
             if newLen < argRoots.count {
                 throw VMError.jsException("TypeError: Derived TypedArray constructor created too small a TypedArray")
             }
             for (i, r) in argRoots.enumerated() {
-                try vm.setProperty(vm.tempRoot(at: newIdx), atomId: vm.internAtom(String(i)), value: vm.tempRoot(at: r), strict: true)
+                try writeTAElem(vm, newIdx, kind: newKind, index: i, value: vm.tempRoot(at: r))
             }
             return vm.tempRoot(at: newIdx)
         }, name: "of", length: 0), attrs: .builtinMethod)
+
+        /// Calls the map function at the temp root `mapIdx` with (value, index).
+        func callMapFn(_ vm: JSVM, _ mapIdx: Int, _ thisArgIdx: Int, _ value: JSValue, _ index: Int) throws -> JSValue {
+            try withUnsafeBytes(of: (value, JSValue.number(Double(index)))) { raw in
+                try vm.call(vm.tempRoot(at: mapIdx), thisVal: vm.tempRoot(at: thisArgIdx), argsBuf: raw.bindMemory(to: JSValue.self))
+            }
+        }
 
         try defineBuiltin(taSuperCtor, name: "from", value: try registerNativeFunction({ vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
@@ -1219,40 +1226,24 @@ extension JSVM {
                 guard iterMethod.isClosure || vm.isNativeFunction(iterMethod) else {
                     throw VMError.jsException("TypeError: Source is not iterable")
                 }
-                // The method can be a closure in the nursery, and the array allocation can run a GC.
-                let iterMethodIdx = vm.pushTempRoot(iterMethod)
-                let collected = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-                let colIdx = vm.pushTempRoot(collected)
-                let iter = try vm.call(vm.tempRoot(at: iterMethodIdx), thisVal: vm.tempRoot(at: srcIdx), args: [])
-                let iterIdx = vm.pushTempRoot(iter)
-                let nextFn = try vm.getPropertyThrowing(vm.tempRoot(at: iterIdx), atomId: vm.internAtom("next"))
-                let nextIdx = vm.pushTempRoot(nextFn)
-                while true {
-                    let step = try vm.call(vm.tempRoot(at: nextIdx), thisVal: vm.tempRoot(at: iterIdx), args: [])
-                    let sIdx = vm.pushTempRoot(step)
-                    let done = try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: vm.internAtom("done"))
-                    if vm.isTruthy(done) { vm.popTempRoots(to: sIdx); break }
-                    let v = try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: vm.internAtom("value"))
-                    try vm.arrayPush(arrayVal: vm.tempRoot(at: colIdx), element: v)
-                    vm.popTempRoots(to: sIdx)
-                }
-                vm.popTempRoots(to: iterIdx)
+                let methodIdx = vm.pushTempRoot(iterMethod)
+                let colIdx = vm.pushTempRoot(try vm.iterableToList(itemsIdx: srcIdx, methodIdx: methodIdx))
                 let count = vm.getArrayLikeLength(vm.tempRoot(at: colIdx))
                 var lenVal = JSValue.number(Double(count))
                 let newTA = try withUnsafePointer(to: &lenVal) { p in
                     try vm.constructValue(vm.tempRoot(at: mark), args: UnsafeBufferPointer(start: p, count: 1))
                 }
                 let newIdx = vm.pushTempRoot(newTA)
-                let (_, _, newLen) = try validateTypedArray(vm, vm.tempRoot(at: newIdx), method: "TypedArray.from", forWrite: true)
+                let (_, newKind, newLen) = try validateTypedArray(vm, vm.tempRoot(at: newIdx), method: "TypedArray.from", forWrite: true)
                 if newLen < count {
                     throw VMError.jsException("TypeError: Derived TypedArray constructor created too small a TypedArray")
                 }
                 for i in 0..<count {
                     var val = vm.getIndexedElement(vm.tempRoot(at: colIdx), index: i)
                     if hasMap {
-                        val = try vm.call(vm.tempRoot(at: mapIdx), thisVal: vm.tempRoot(at: thisArgIdx), args: [val, .number(Double(i))])
+                        val = try callMapFn(vm, mapIdx, thisArgIdx, val, i)
                     }
-                    try vm.setProperty(vm.tempRoot(at: newIdx), atomId: vm.internAtom(String(i)), value: val, strict: true)
+                    try writeTAElem(vm, newIdx, kind: newKind, index: i, value: val)
                 }
                 return vm.tempRoot(at: newIdx)
             } else {
@@ -1262,16 +1253,16 @@ extension JSVM {
                     try vm.constructValue(vm.tempRoot(at: mark), args: UnsafeBufferPointer(start: p, count: 1))
                 }
                 let newIdx = vm.pushTempRoot(newTA)
-                let (_, _, newLen) = try validateTypedArray(vm, vm.tempRoot(at: newIdx), method: "TypedArray.from", forWrite: true)
+                let (_, newKind, newLen) = try validateTypedArray(vm, vm.tempRoot(at: newIdx), method: "TypedArray.from", forWrite: true)
                 if newLen < count {
                     throw VMError.jsException("TypeError: Derived TypedArray constructor created too small a TypedArray")
                 }
                 for i in 0..<count {
                     var val = try vm.getIndexedElementThrowing(vm.tempRoot(at: srcIdx), index: Int64(i))
                     if hasMap {
-                        val = try vm.call(vm.tempRoot(at: mapIdx), thisVal: vm.tempRoot(at: thisArgIdx), args: [val, .number(Double(i))])
+                        val = try callMapFn(vm, mapIdx, thisArgIdx, val, i)
                     }
-                    try vm.setProperty(vm.tempRoot(at: newIdx), atomId: vm.internAtom(String(i)), value: val, strict: true)
+                    try writeTAElem(vm, newIdx, kind: newKind, index: i, value: val)
                 }
                 return vm.tempRoot(at: newIdx)
             }
@@ -1374,24 +1365,8 @@ extension JSVM {
                     guard iterMethod.isClosure || vm.isNativeFunction(iterMethod) else {
                         throw VMError.jsException("TypeError: Object is not iterable")
                     }
-                    // The method can be a closure in the nursery, and the array allocation can run a GC.
-                    let iterMethodIdx = vm.pushTempRoot(iterMethod)
-                    let items = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-                    let itemsIdx = vm.pushTempRoot(items)
-                    let iter = try vm.call(vm.tempRoot(at: iterMethodIdx), thisVal: vm.tempRoot(at: mark), args: [])
-                    let iterIdx = vm.pushTempRoot(iter)
-                    let nextFn = try vm.getPropertyThrowing(vm.tempRoot(at: iterIdx), atomId: vm.internAtom("next"))
-                    let nextIdx = vm.pushTempRoot(nextFn)
-                    while true {
-                        let step = try vm.call(vm.tempRoot(at: nextIdx), thisVal: vm.tempRoot(at: iterIdx), args: [])
-                        let sIdx = vm.pushTempRoot(step)
-                        let done = try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: vm.internAtom("done"))
-                        if vm.isTruthy(done) { vm.popTempRoots(to: sIdx); break }
-                        let v = try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: vm.internAtom("value"))
-                        try vm.arrayPush(arrayVal: vm.tempRoot(at: itemsIdx), element: v)
-                        vm.popTempRoots(to: sIdx)
-                    }
-                    vm.popTempRoots(to: iterIdx)
+                    let methodIdx = vm.pushTempRoot(iterMethod)
+                    let itemsIdx = vm.pushTempRoot(try vm.iterableToList(itemsIdx: mark, methodIdx: methodIdx))
                     let len = vm.getArrayLikeLength(vm.tempRoot(at: itemsIdx))
                     let (taVal, _) = try vm.allocTypedArray(kind: kind, length: len)
                     let taIdx = vm.pushTempRoot(taVal)

@@ -2173,39 +2173,9 @@ extension JSVM {
                 try vm.setProperty(vm.tempRoot(at: mark), atomId: strIterStrAtom, value: .undefined)
                 return try vm.makeIterResult(value: .undefined, done: true)
             }
-            let n = bytes.count
-            let b0 = bytes[pos]
-            var step = 1
-            if b0 < 0x80 {
-                step = 1
-            } else if (b0 & 0xE0) == 0xC0 && pos + 2 <= n {
-                step = 2
-            } else if (b0 & 0xF0) == 0xE0 && pos + 3 <= n {
-                step = 3
-                // Merge adjacent WTF-8 high surrogate + low surrogate into one code point if present
-                if b0 == 0xED && bytes[pos + 1] >= 0xA0 && bytes[pos + 1] <= 0xAF &&
-                   pos + 6 <= n && bytes[pos + 3] == 0xED && bytes[pos + 4] >= 0xB0 && bytes[pos + 4] <= 0xBF {
-                    let hi = (UInt32(b0 & 0x0F) << 12) | (UInt32(bytes[pos + 1] & 0x3F) << 6) | UInt32(bytes[pos + 2] & 0x3F)
-                    let lo = (UInt32(bytes[pos + 3] & 0x0F) << 12) | (UInt32(bytes[pos + 4] & 0x3F) << 6) | UInt32(bytes[pos + 5] & 0x3F)
-                    let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
-                    let utf8Bytes: [UInt8] = [
-                        UInt8(0xF0 | (cp >> 18)),
-                        UInt8(0x80 | ((cp >> 12) & 0x3F)),
-                        UInt8(0x80 | ((cp >> 6) & 0x3F)),
-                        UInt8(0x80 | (cp & 0x3F)),
-                    ]
-                    try vm.setProperty(vm.tempRoot(at: mark), atomId: strIterPosAtom, value: .number(Double(pos + 6)))
-                    let val = try utf8Bytes.withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
-                    return try vm.makeIterResult(value: val, done: false)
-                }
-            } else if (b0 & 0xF8) == 0xF0 && pos + 4 <= n {
-                step = 4
-            }
-            var chunk: [UInt8] = []
-            chunk.reserveCapacity(step)
-            for k in 0..<step { chunk.append(bytes[pos + k]) }
-            try vm.setProperty(vm.tempRoot(at: mark), atomId: strIterPosAtom, value: .number(Double(pos + step)))
-            let val = try chunk.withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
+            let cp = StringCodePoint(in: bytes, at: pos)
+            try vm.setProperty(vm.tempRoot(at: mark), atomId: strIterPosAtom, value: .number(Double(pos + cp.step)))
+            let val = try vm.stringValue(of: cp)
             return try vm.makeIterResult(value: val, done: false)
         }, name: "next", length: 0)
         try defineBuiltin(strIterProtoVal, name: "next", value: strIterNextFn, attrs: .builtinMethod)

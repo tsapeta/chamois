@@ -52,6 +52,149 @@ extension JSVM {
         return UInt32(hdr.kind) == CH_CELL_NATIVE_FN && UInt32(hdr.aux) == CH_NATIVE_FAST_ARRAY_ITER_NEXT
     }
 
+    /// True when iterating a string whose @@iterator is `iterFn` runs no user code: `iterFn` is the
+    /// builtin, and %StringIteratorPrototype% did not change.
+    func usesIntrinsicStringIteration(_ iterFn: JSValue) -> Bool {
+        guard iterFn == defaultStringIterFn, !stringIterProto.isNull,
+              heap.rawPtr(stringIterProto).load(as: ChCellHeader.self).extra == defaultStringIterProtoShape else { return false }
+        return getProperty(.object(stringIterProto), atomId: internAtom("next")) == defaultStringIterNextFn
+    }
+
+    /// The code point that a string iterator reads at byte `pos` of a WTF-8 string.
+    struct StringCodePoint {
+        /// The UTF-8 bytes of the code point. The first `count` bytes are used.
+        var utf8: (UInt8, UInt8, UInt8, UInt8)
+        var count: Int
+        /// The number of bytes in the string. A surrogate pair that the string keeps as two halves
+        /// of three bytes gives one code point of four bytes.
+        var step: Int
+
+        init(in bytes: UnsafeBufferPointer<UInt8>, at pos: Int) {
+            let b0 = bytes[pos]
+            let left = bytes.count - pos
+            if b0 >= 0xC0 && b0 < 0xE0 && left >= 2 {
+                utf8 = (b0, bytes[pos + 1], 0, 0)
+                count = 2
+            } else if b0 >= 0xE0 && b0 < 0xF0 && left >= 3 {
+                let b1 = bytes[pos + 1], b2 = bytes[pos + 2]
+                if b0 == 0xED && b1 >= 0xA0 && b1 <= 0xAF && left >= 6 &&
+                    bytes[pos + 3] == 0xED && bytes[pos + 4] >= 0xB0 && bytes[pos + 4] <= 0xBF {
+                    let hi = (UInt32(b0 & 0x0F) << 12) | (UInt32(b1 & 0x3F) << 6) | UInt32(b2 & 0x3F)
+                    let lo = (UInt32(bytes[pos + 3] & 0x0F) << 12) | (UInt32(bytes[pos + 4] & 0x3F) << 6) | UInt32(bytes[pos + 5] & 0x3F)
+                    let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                    utf8 = (
+                        UInt8(0xF0 | (cp >> 18)),
+                        UInt8(0x80 | ((cp >> 12) & 0x3F)),
+                        UInt8(0x80 | ((cp >> 6) & 0x3F)),
+                        UInt8(0x80 | (cp & 0x3F))
+                    )
+                    count = 4
+                    step = 6
+                    return
+                }
+                utf8 = (b0, b1, b2, 0)
+                count = 3
+            } else if b0 >= 0xF0 && b0 < 0xF8 && left >= 4 {
+                utf8 = (b0, bytes[pos + 1], bytes[pos + 2], bytes[pos + 3])
+                count = 4
+            } else {
+                utf8 = (b0, 0, 0, 0)
+                count = 1
+            }
+            step = count
+        }
+    }
+
+    /// The string value of a code point. The value is not rooted.
+    func stringValue(of cp: StringCodePoint) throws -> JSValue {
+        if cp.count == 1, let ascii = asciiCharString(cp.utf8.0) { return ascii }
+        return try withUnsafeBytes(of: cp.utf8) { raw in
+            try allocStringInline(bytes: UnsafeBufferPointer(rebasing: raw.bindMemory(to: UInt8.self)[0..<cp.count]))
+        }
+    }
+
+    /// IteratorToList(GetIteratorFromMethod(items, method)) for the values at the temp roots
+    /// `itemsIdx` and `methodIdx`: a new array with the values of the iterable. It has no holes,
+    /// and its elements are all in dense storage. Arrays without holes and strings do not use the
+    /// iterator protocol when no script code can see the difference.
+    func iterableToList(itemsIdx: Int, methodIdx: Int) throws -> JSValue {
+        let mark = tempRoots.count
+        defer { popTempRoots(to: mark) }
+        if isArrayValue(tempRoot(at: itemsIdx)), usesIntrinsicArrayIteration(tempRoot(at: methodIdx)),
+           let copy = try copyPackedArray(srcIdx: itemsIdx) {
+            return copy
+        }
+        if tempRoot(at: itemsIdx).isString, usesIntrinsicStringIteration(tempRoot(at: methodIdx)),
+           let source = readStringBytes(tempRoot(at: itemsIdx)) {
+            // An allocation can move the bytes of the string.
+            let bytes = Array(source)
+            let outIdx = pushTempRoot(try allocArray(capacity: min(bytes.count, 4096), elementsKind: UInt16(CH_ELEM_PACKED_SV)))
+            var pos = 0
+            while pos < bytes.count {
+                let cp = bytes.withUnsafeBufferPointer { StringCodePoint(in: $0, at: pos) }
+                pos += cp.step
+                // Read the root after `stringValue`, which can run a GC.
+                let value = try stringValue(of: cp)
+                try arrayPush(arrayVal: tempRoot(at: outIdx), element: value)
+            }
+            return tempRoot(at: outIdx)
+        }
+        let outIdx = pushTempRoot(try allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV)))
+        let iterIdx = pushTempRoot(try call(tempRoot(at: methodIdx), thisVal: tempRoot(at: itemsIdx), args: []))
+        guard tempRoot(at: iterIdx).isObject || tempRoot(at: iterIdx).isClosure else {
+            throw VMError.jsException("TypeError: Result of the Symbol.iterator method is not an object")
+        }
+        let doneAtom = internAtom("done"), valueAtom = internAtom("value")
+        let nextIdx = pushTempRoot(try getPropertyThrowing(tempRoot(at: iterIdx), atomId: internAtom("next")))
+        while true {
+            let step = try call(tempRoot(at: nextIdx), thisVal: tempRoot(at: iterIdx), args: [])
+            guard step.isObject || step.isClosure else {
+                throw VMError.jsException("TypeError: Iterator result is not an object")
+            }
+            let stepIdx = pushTempRoot(step)
+            if isTruthy(try getPropertyThrowing(tempRoot(at: stepIdx), atomId: doneAtom)) { break }
+            let value = try getPropertyThrowing(tempRoot(at: stepIdx), atomId: valueAtom)
+            try arrayPush(arrayVal: tempRoot(at: outIdx), element: value)
+            popTempRoots(to: stepIdx)
+        }
+        return tempRoot(at: outIdx)
+    }
+
+    /// A copy of the array at the temp root `srcIdx`, or nil when the array has a hole or can have
+    /// an element that is not in its dense storage (to read such an element can run a getter).
+    private func copyPackedArray(srcIdx: Int) throws -> JSValue? {
+        let src = heap.rawPtr(tempRoot(at: srcIdx).asPtr!).load(as: ChArrayCell.self)
+        let count = Int(src.header.extra)
+        guard (src.header.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) == 0, denseElementCount(src) == count else { return nil }
+        let isDouble = src.header.aux == UInt16(CH_ELEM_PACKED_DOUBLE)
+        if !isDouble && count > 0 {
+            let slots = heap.rawPtr(HeapPtr32(unchecked: src.storage)).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride)
+                .assumingMemoryBound(to: UInt32.self)
+            for i in 0..<count where slots[i] == CH_SV_EMPTY { return nil }
+        }
+        let out = try allocArray(capacity: count, elementsKind: src.header.aux)
+        if count == 0 { return out }
+        // The allocation can move the source array and its storage.
+        let from = heap.rawPtr(HeapPtr32(unchecked: heap.rawPtr(tempRoot(at: srcIdx).asPtr!).load(as: ChArrayCell.self).storage))
+        let outCell = heap.rawPtr(out.asPtr!).assumingMemoryBound(to: ChArrayCell.self)
+        let toPtr = HeapPtr32(unchecked: outCell.pointee.storage)
+        let to = heap.rawPtr(toPtr)
+        if isDouble {
+            memcpy(to.advanced(by: MemoryLayout<ChDoubleArrayCell>.stride), from.advanced(by: MemoryLayout<ChDoubleArrayCell>.stride), count * 8)
+            to.assumingMemoryBound(to: ChDoubleArrayCell.self).pointee.len = UInt32(count)
+        } else {
+            let slots = to.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride)
+            memcpy(slots, from.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride), count * 4)
+            to.assumingMemoryBound(to: ChSmallValueArrayCell.self).pointee.len = UInt32(count)
+            if !heap.isInNursery(toPtr.raw) {
+                let svs = slots.assumingMemoryBound(to: UInt32.self)
+                for i in 0..<count { heap.writeBarrier(container: toPtr.raw, stored: SmallValue(raw: svs[i])) }
+            }
+        }
+        outCell.pointee.header.extra = UInt32(count)
+        return out
+    }
+
     func createArrayIterator(target: JSValue, kind: Int) throws -> JSValue {
         let mark = pushTempRoot(target)
         defer { popTempRoots(to: mark) }
