@@ -845,7 +845,7 @@ extension JSVM {
                 regExpProtoAccessorsMutated = true
                 statePtr.pointee.regExpProtoMutated = 1
             }
-            if mustInvalidateAllPICs || (mutatedObject && !picPrototypeHolders.isEmpty && picPrototypeHolders.contains(curPtr.raw)) {
+            if mustInvalidateAllPICs || (mutatedObject && isPICPrototypeHolder(curPtr)) {
                 invalidatePICs()
             }
         }
@@ -1240,7 +1240,7 @@ extension JSVM {
                 regExpProtoAccessorsMutated = true
                 statePtr.pointee.regExpProtoMutated = 1
             }
-            if mustInvalidateAllPICs || (mutatedObject && !picPrototypeHolders.isEmpty && picPrototypeHolders.contains(curPtr.raw)) {
+            if mustInvalidateAllPICs || (mutatedObject && isPICPrototypeHolder(curPtr)) {
                 invalidatePICs()
             }
         }

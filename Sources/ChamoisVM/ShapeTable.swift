@@ -1,7 +1,7 @@
 import CChamoisABI
 import Foundation
 
-/// Compact flat UTF-8 atom table with zero-allocation byte-slice lookup and open-addressed FNV-1a hashing.
+/// Compact flat UTF-8 atom table with zero-allocation byte-slice lookup and an open-addressed hash index.
 public final class AtomTable {
     fileprivate struct Meta {
         let off: UInt32
@@ -26,7 +26,10 @@ public final class AtomTable {
     private var metaCap: Int
     private var metaMmapBytes: Int
 
-    /// Open-addressed bucket table storing `atomId + 1` (0 = empty). Always a power of two.
+    /// Open-addressed bucket table (0 = empty). The size is always a power of two. The low
+    /// `log2(bucketCap)` bits of a bucket hold `atomId + 1`, and the other bits hold the same bits
+    /// of the hash, so a lookup reads the text of an atom only when these bits are equal. (The
+    /// low bits of the hash select the first bucket.)
     private var buckets: UnsafeMutablePointer<UInt32>
     private var bucketCap: Int
 
@@ -116,32 +119,74 @@ public final class AtomTable {
         metaMmapBytes = newBytes
     }
 
+    /// A hash of the bytes that reads 8 bytes at a time.
     @inline(__always)
     private static func hashBytesAndAscii(_ ptr: UnsafePointer<UInt8>?, _ len: Int) -> (hash: UInt32, isAscii: Bool) {
-        var h: UInt32 = 2166136261
-        var orAll: UInt8 = 0
-        guard let ptr else { return (h, true) }
-        var i = 0
-        while i < len {
-            let b = ptr[i]
-            orAll |= b
-            h ^= UInt32(b)
-            h &*= 16777619
-            i += 1
+        let k: UInt64 = 0x9E37_79B9_7F4A_7C15
+        var h = UInt64(truncatingIfNeeded: len) &* k
+        var orAll: UInt64 = 0
+        if let ptr, len > 0 {
+            let raw = UnsafeRawPointer(ptr)
+            if len >= 8 {
+                var i = 0
+                while i &+ 8 < len {
+                    let w = raw.loadUnaligned(fromByteOffset: i, as: UInt64.self)
+                    orAll |= w
+                    h = (h ^ w) &* k
+                    h ^= h >> 32
+                    i &+= 8
+                }
+                // The last 8 bytes. They can overlap the bytes before.
+                let w = raw.loadUnaligned(fromByteOffset: len &- 8, as: UInt64.self)
+                orAll |= w
+                h ^= w
+            } else if len >= 4 {
+                let lo = raw.loadUnaligned(as: UInt32.self)
+                let hi = raw.loadUnaligned(fromByteOffset: len &- 4, as: UInt32.self)
+                let w = UInt64(lo) | (UInt64(hi) << 32)
+                orAll = w
+                h ^= w
+            } else {
+                let w = UInt64(ptr[0]) | (UInt64(ptr[len >> 1]) << 8) | (UInt64(ptr[len &- 1]) << 16)
+                orAll = w
+                h ^= w
+            }
         }
-        return (h, (orAll & 0x80) == 0)
+        h = (h ^ (h >> 29)) &* 0xBF58_476D_1CE4_E5B9
+        h ^= h >> 32
+        return (UInt32(truncatingIfNeeded: h), (orAll & 0x8080_8080_8080_8080) == 0)
+    }
+
+    /// The hash of the `.chsnap` format (FNV-1a).
+    private static func fileHash(_ bytes: UnsafeBufferPointer<UInt8>) -> UInt32 {
+        bytes.reduce(2_166_136_261) { ($0 ^ UInt32($1)) &* 16_777_619 }
+    }
+
+    @inline(__always)
+    private static func bucket(_ hash: UInt32, id: Int, mask: Int) -> UInt32 {
+        (hash & ~UInt32(truncatingIfNeeded: mask)) | UInt32(truncatingIfNeeded: id &+ 1)
+    }
+
+    /// The buckets for atoms with these hashes, for a table of `cap` buckets.
+    private static func fillBuckets(
+        _ buckets: UnsafeMutablePointer<UInt32>, cap: Int, count: Int, hash: (Int) -> UInt32, value: (UInt32, Int) -> UInt32
+    ) {
+        buckets.initialize(repeating: 0, count: cap)
+        let mask = cap - 1
+        for id in 0..<count {
+            let hv = hash(id)
+            var h = Int(hv) & mask
+            while buckets[h] != 0 { h = (h + 1) & mask }
+            buckets[h] = value(hv, id)
+        }
     }
 
     private func rehash(newCap: Int) {
         let newBuckets = UnsafeMutablePointer<UInt32>.allocate(capacity: newCap)
-        newBuckets.initialize(repeating: 0, count: newCap)
-        let mask = newCap - 1
-        let mPtr = metaBase
-        for id in 0..<metaCount {
-            var h = Int(mPtr[id].hash) & mask
-            while newBuckets[h] != 0 { h = (h + 1) & mask }
-            newBuckets[h] = UInt32(id + 1)
-        }
+        let metas = metaBase
+        Self.fillBuckets(newBuckets, cap: newCap, count: metaCount, hash: { metas[$0].hash }, value: {
+            Self.bucket($0, id: $1, mask: newCap - 1)
+        })
         buckets.deallocate()
         buckets = newBuckets
         bucketCap = newCap
@@ -154,21 +199,21 @@ public final class AtomTable {
         let ptr = buf.baseAddress
         let (hash, isAscii) = Self.hashBytesAndAscii(ptr, len)
         let mask = bucketCap - 1
+        let tag = hash & ~UInt32(truncatingIfNeeded: mask)
         var h = Int(hash) & mask
         let bPtr = buckets
-        let mPtr = metaBase
-        let arenaBase = byteBase
         while true {
             let entry = bPtr[h]
             if entry == 0 { break }
-            let id = Int(entry - 1)
-            let m = mPtr[id]
-            if m.hash == hash && m.len == len {
-                if len == 0 || (ptr != nil && memcmp(arenaBase.advanced(by: Int(m.off)), ptr!, len) == 0) {
-                    return UInt32(id)
+            if entry & ~UInt32(truncatingIfNeeded: mask) == tag {
+                let id = (Int(entry) & mask) &- 1
+                let m = metaBase[id]
+                if m.hash == hash && m.len == len &&
+                    (len == 0 || memcmp(byteBase.advanced(by: Int(m.off)), ptr!, len) == 0) {
+                    return UInt32(truncatingIfNeeded: id)
                 }
             }
-            h = (h + 1) & mask
+            h = (h &+ 1) & mask
         }
         let id = UInt32(metaCount)
         let off = UInt32(byteCount)
@@ -188,7 +233,7 @@ public final class AtomTable {
         if metaCount * 10 >= bucketCap * 7 {
             rehash(newCap: bucketCap << 1)
         } else {
-            buckets[h] = id + 1
+            buckets[h] = Self.bucket(hash, id: Int(id), mask: mask)
         }
         return id
     }
@@ -279,6 +324,22 @@ public final class AtomTable {
                byteBase[off + 2] == 0x63 && byteBase[off + 3] == 0x68 && byteBase[off + 4] == 0x5F
     }
 
+    /// True when atom `id` is the name of a normal string property: not a symbol, a private field,
+    /// an internal slot, a compiler helper, `__proto__`, or a canonical array index.
+    public func isPlainPropertyName(_ id: UInt32) -> Bool {
+        let i = Int(id)
+        guard i < metaCount else { return false }
+        let m = metaBase[i]
+        if m.len == 0 { return true }
+        let p = byteBase.advanced(by: Int(m.off))
+        switch p[0] {
+        case 0xEE: return !isSpecialPrefixAtom(id)
+        case 0x5F: return !isCompilerHelperAtom(id) && !(m.len == 9 && memcmp(p, "__proto__", 9) == 0)
+        case 0x30...0x39: return parseCanonicalArrayIndex(id) == nil
+        default: return true
+        }
+    }
+
     /// Parses atom `id` as a canonical array index (`0 <= idx < 2^32 - 1`) without allocating a Swift `String`.
     @inline(__always)
     public func parseCanonicalArrayIndex(_ id: UInt32) -> UInt32? {
@@ -343,12 +404,22 @@ public final class AtomTable {
             if byteCount > 0 {
                 out.append(bytes.prefix(byteCount))
             }
-            for m in metas {
+            // The file has its own hash (FNV-1a) and buckets for it. `decode` does not use them: it
+            // makes the hashes and the buckets of the table.
+            let hashes: [UInt32] = bytes.withUnsafeBytes { raw in
+                let all = raw.bindMemory(to: UInt8.self)
+                return metas.map { AtomTable.fileHash(UnsafeBufferPointer(rebasing: all[Int($0.off)..<Int($0.off) + $0.len])) }
+            }
+            for (m, hash) in zip(metas, hashes) {
                 putU32(m.off)
                 putU32(m.lenAndFlags)
-                putU32(m.hash)
+                putU32(hash)
             }
-            for b in buckets {
+            var fileBuckets = [UInt32](repeating: 0, count: buckets.count)
+            fileBuckets.withUnsafeMutableBufferPointer {
+                AtomTable.fillBuckets($0.baseAddress!, cap: $0.count, count: metas.count, hash: { hashes[$0] }, value: { UInt32($1 + 1) })
+            }
+            for b in fileBuckets {
                 putU32(b)
             }
             return out
@@ -369,7 +440,7 @@ public final class AtomTable {
             let bCount = Int(bCountU32)
             let mCount = Int(mCountU32)
             let bkCount = Int(bkCountU32)
-            guard bkCount > 0 && (bkCount & (bkCount - 1)) == 0 else { return nil }
+            guard bkCount > 0 && (bkCount & (bkCount - 1)) == 0 && mCount * 10 < bkCount * 7 else { return nil }
             let needed = bCount + mCount * 12 + bkCount * 4
             guard off + needed <= data.count else { return nil }
             let rawBytes = bCount > 0
@@ -378,15 +449,24 @@ public final class AtomTable {
             off += bCount
             var metas: [Meta] = []
             metas.reserveCapacity(mCount)
-            for _ in 0..<mCount {
-                guard let mo = readU32(), let ml = readU32(), let mh = readU32() else { return nil }
-                metas.append(Meta(off: mo, lenAndFlags: ml, hash: mh))
+            let valid = rawBytes.withUnsafeBytes { raw -> Bool in
+                let all = raw.bindMemory(to: UInt8.self)
+                for _ in 0..<mCount {
+                    guard let mo = readU32(), let ml = readU32(), readU32() != nil else { return false }
+                    let len = Int(ml & 0x7FFF_FFFF)
+                    guard Int(mo) + len <= bCount else { return false }
+                    let hash = len == 0 ? AtomTable.hashBytesAndAscii(nil, 0).hash
+                        : AtomTable.hashBytesAndAscii(all.baseAddress!.advanced(by: Int(mo)), len).hash
+                    metas.append(Meta(off: mo, lenAndFlags: ml, hash: hash))
+                }
+                return true
             }
-            var buckets: [UInt32] = []
-            buckets.reserveCapacity(bkCount)
-            for _ in 0..<bkCount {
-                guard let b = readU32() else { return nil }
-                buckets.append(b)
+            guard valid else { return nil }
+            let buckets = [UInt32](unsafeUninitializedCapacity: bkCount) { buf, count in
+                AtomTable.fillBuckets(buf.baseAddress!, cap: bkCount, count: mCount, hash: { metas[$0].hash }, value: {
+                    AtomTable.bucket($0, id: $1, mask: bkCount - 1)
+                })
+                count = bkCount
             }
             return Snapshot(bytes: rawBytes, byteCount: bCount, metas: metas, buckets: buckets)
         }
@@ -467,7 +547,7 @@ public final class ShapeTable {
         public let atomId: UInt32
         public let slot: UInt16
         public let propCount: UInt16
-        /// The shape's properties are the first `tableCount` entries of `tables[table]`.
+        /// The shape's properties are the first `tableCount` entries of the table `table` in `properties`.
         let table: UInt32
         let tableCount: UInt32
         /// First outgoing transition atom (`UInt32.max` when the shape has no outgoing edges yet).
@@ -556,97 +636,9 @@ public final class ShapeTable {
     public private(set) var shapes = ShapeList()
     public let rootShapeId: UInt32 = 0
 
-    fileprivate struct Entry {
-        let atom: UInt32
-        let slot: UInt16
-        let attrs: UInt8
-    }
-
-    /// The live properties of shapes, in insertion order. A shape sees a prefix of one table, and
-    /// shapes on one chain of adds share the table: an add from the shape that sees the whole table
-    /// appends to it. Only an add from another shape of the chain, a delete, or an attribute change
-    /// copies the entries. Uses a compact flat open-addressed `UInt32` hash index (4 bytes/bucket)
-    /// once a table grows past `linearLimit` entries.
-    private final class PropertyTable {
-        var entries: [Entry] = []
-        /// Open-addressed hash table storing `entryIdx + 1` (0 = empty). Always power-of-two when non-empty.
-        var buckets: [UInt32] = []
-        static let linearLimit = 12
-
-        init() {}
-
-        init(_ entries: [Entry], buckets: [UInt32]) {
-            self.entries = entries
-            self.buckets = buckets
-        }
-
-        init(_ entries: [Entry]) {
-            self.entries = entries
-            if entries.count > Self.linearLimit {
-                buildIndex(minBuckets: entries.count * 2)
-            }
-        }
-
-        @inline(__always)
-        private static func hashAtom(_ atom: UInt32) -> Int {
-            Int(atom &* 2654435761)
-        }
-
-        private func buildIndex(minBuckets: Int) {
-            var cap = 16
-            while cap < minBuckets { cap <<= 1 }
-            buckets = [UInt32](repeating: 0, count: cap)
-            let mask = cap - 1
-            for i in 0..<entries.count {
-                var h = Self.hashAtom(entries[i].atom) & mask
-                while buckets[h] != 0 { h = (h + 1) & mask }
-                buckets[h] = UInt32(i + 1)
-            }
-        }
-
-        func append(_ e: Entry) {
-            let newIdx = entries.count
-            entries.append(e)
-            if entries.count > Self.linearLimit {
-                if buckets.isEmpty {
-                    buildIndex(minBuckets: entries.count * 2)
-                } else if entries.count * 10 >= buckets.count * 7 {
-                    buildIndex(minBuckets: buckets.count * 2)
-                } else {
-                    let mask = buckets.count - 1
-                    var h = Self.hashAtom(e.atom) & mask
-                    while buckets[h] != 0 { h = (h + 1) & mask }
-                    buckets[h] = UInt32(newIdx + 1)
-                }
-            }
-        }
-
-        /// The index of `atom` among the first `count` entries.
-        @inline(__always)
-        func find(_ atom: UInt32, count: Int) -> Int? {
-            if buckets.isEmpty {
-                var i = 0
-                while i < count {
-                    if entries[i].atom == atom { return i }
-                    i += 1
-                }
-                return nil
-            }
-            let mask = buckets.count - 1
-            var h = Self.hashAtom(atom) & mask
-            while true {
-                let b = buckets[h]
-                if b == 0 { return nil }
-                let idx = Int(b - 1)
-                if entries[idx].atom == atom {
-                    return idx < count ? idx : nil
-                }
-                h = (h + 1) & mask
-            }
-        }
-    }
-
-    private var tables: [PropertyTable] = [PropertyTable()]
+    /// The live properties of all shared shapes. A shape sees a prefix of one table.
+    private var properties = PropertyStore()
+    private typealias Entry = PropertyStore.Entry
 
     // MARK: Dictionary shapes
 
@@ -966,7 +958,6 @@ public final class ShapeTable {
 
     private func dictionaryCopy(ofShared shapeId: UInt32) -> DictionaryShape {
         let s = shapes[Int(shapeId)]
-        let t = tables[Int(s.table)]
         let d = DictionaryShape()
         let count = Int(s.tableCount)
         d.entries.reserveCapacity(count + 8)
@@ -978,7 +969,7 @@ public final class ShapeTable {
         d.hasLazyProps = s.hasLazyProps
         var used = [Bool](repeating: false, count: Int(s.propCount))
         for i in 0..<count {
-            let e = t.entries[i]
+            let e = properties.entry(s.table, i)
             d.append(DictEntry(atom: e.atom, slot: UInt32(e.slot), attrs: e.attrs))
             used[Int(e.slot)] = true
         }
@@ -1088,32 +1079,29 @@ public final class ShapeTable {
     @inline(__always)
     private func entry(of shapeId: UInt32, atomId: UInt32) -> Entry? {
         let s = shapes[Int(shapeId)]
-        let t = tables[Int(s.table)]
-        guard let i = t.find(atomId, count: Int(s.tableCount)) else { return nil }
-        return t.entries[i]
+        guard let i = properties.find(atomId, in: s.table, count: Int(s.tableCount)) else { return nil }
+        return properties.entry(s.table, i)
     }
 
     /// Adds `e` after the properties of `s`. Returns the table and the entry count of the new shape.
     private func appendEntry(after s: Shape, _ e: Entry) -> (table: UInt32, count: UInt32) {
-        let t = tables[Int(s.table)]
-        if Int(s.tableCount) == t.entries.count {
-            t.append(e)
+        if Int(s.tableCount) == properties.count(of: s.table) {
+            properties.append(e, to: s.table)
             return (s.table, s.tableCount + 1)
         }
-        var copy = Array(t.entries[0..<Int(s.tableCount)])
-        copy.append(e)
-        return (addTable(copy), s.tableCount + 1)
-    }
-
-    private func addTable(_ entries: [Entry]) -> UInt32 {
-        tables.append(PropertyTable(entries))
-        return UInt32(tables.count - 1)
+        let table = properties.addTable(copying: s.table, count: Int(s.tableCount), extra: 1)
+        properties.append(e, to: table)
+        return (table, s.tableCount + 1)
     }
 
     /// The number of property entries that all tables hold together (for tests: it grows linearly
     /// when an object gets properties one by one).
     public var storedEntryCount: Int {
-        tables.reduce(0) { $0 + $1.entries.count }
+        properties.storedEntryCount
+    }
+
+    private func allDefaultAttrs(_ table: UInt32) -> Bool {
+        (0..<properties.count(of: table)).allSatisfy { properties.entry(table, $0).attrs == PropAttrs.defaultData.rawValue }
     }
 
     /// The number of live properties of the shape.
@@ -1306,6 +1294,7 @@ public final class ShapeTable {
         slotVals = calloc(Self.cacheSize, MemoryLayout<UInt32>.stride)!.assumingMemoryBound(to: UInt32.self)
         addKeys = calloc(Self.cacheSize, MemoryLayout<UInt64>.stride)!.assumingMemoryBound(to: UInt64.self)
         addVals = calloc(Self.cacheSize, MemoryLayout<UInt64>.stride)!.assumingMemoryBound(to: UInt64.self)
+        _ = properties.addTable(capacity: 0)
         shapes.append(Shape(
             parent: 0,
             atomId: 0,
@@ -1350,6 +1339,7 @@ public final class ShapeTable {
         free(addVals)
         batchCache?.deallocate()
         shapes.deallocateAll()
+        properties.deallocate()
     }
 
     /// The slot of the property. A slot of a shared shape is below `sharedSlotLimit`; only a
@@ -1428,18 +1418,8 @@ public final class ShapeTable {
 
         // If the object already has properties, reject if any incoming atom overwrites an existing slot.
         if existingCount > 0 {
-            let pt = tables[Int(parent.table)]
-            if existingCount <= 4 {
-                for k in 0..<addCount {
-                    let a = entries[k].atom
-                    for j in 0..<existingCount {
-                        if pt.entries[j].atom == a { return nil }
-                    }
-                }
-            } else {
-                for k in 0..<addCount {
-                    if pt.find(entries[k].atom, count: existingCount) != nil { return nil }
-                }
+            for k in 0..<addCount {
+                if properties.find(entries[k].atom, in: parent.table, count: existingCount) != nil { return nil }
             }
         }
 
@@ -1488,11 +1468,9 @@ public final class ShapeTable {
                Int(c.addedCount) == addCount &&
                c.accMask == accMask {
                 let targetShape = shapes[Int(c.targetShape)]
-                let targetTable = tables[Int(targetShape.table)]
-                let te = targetTable.entries
                 var matched = true
                 for k in 0..<addCount {
-                    let existingE = te[existingCount + k]
+                    let existingE = properties.entry(targetShape.table, existingCount + k)
                     let wantE = entries[k]
                     if existingE.atom != wantE.atom || existingE.attrs != wantE.attrs {
                         matched = false
@@ -1505,19 +1483,12 @@ public final class ShapeTable {
             }
         }
 
-        var newEntries: [Entry] = []
-        newEntries.reserveCapacity(totalCount)
-        if existingCount > 0 {
-            let pt = tables[Int(parent.table)]
-            for j in 0..<existingCount {
-                newEntries.append(pt.entries[j])
-            }
-        }
+        let tableId = properties.addTable(copying: parent.table, count: existingCount, extra: addCount)
         for k in 0..<addCount {
             let e = entries[k]
-            newEntries.append(Entry(atom: e.atom, slot: UInt16(existingCount + k), attrs: e.attrs))
+            properties.appendUnindexed(Entry(atom: e.atom, slot: UInt16(existingCount + k), attrs: e.attrs), to: tableId)
         }
-        let tableId = addTable(newEntries)
+        properties.buildIndexIfNeeded(tableId)
         let newId = UInt32(shapes.count)
         let lastEntry = entries[addCount - 1]
         shapes.append(Shape(
@@ -1697,25 +1668,25 @@ public final class ShapeTable {
         }
         let idx = Int(shapeId)
         let s = shapes[idx]
-        let t = tables[Int(s.table)]
-        guard let i = t.find(atomId, count: Int(s.tableCount)) else { return shapeId }
+        guard let i = properties.find(atomId, in: s.table, count: Int(s.tableCount)) else { return shapeId }
         if !kindChanged && self.attrs(of: shapeId, atomId: atomId) == attrs { return shapeId }
         let tag = Self.packEdgeTag(kind: .setAttrs, attrs: attrs.rawValue, accessor: accessor, overflow: false)
         if let next = lookupEdge(from: shapeId, atomId: atomId, tag: tag) { return next }
-        var entries = Array(t.entries[0..<Int(s.tableCount)])
-        entries[i] = Entry(atom: atomId, slot: entries[i].slot, attrs: attrs.rawValue)
+        let table = properties.addTable(copying: s.table, count: Int(s.tableCount))
+        properties.updateAttrs(table, i, attrs.rawValue)
+        properties.buildIndexIfNeeded(table)
         let newId = UInt32(shapes.count)
         shapes.append(Shape(
             parent: shapeId,
             atomId: 0,
             slot: 0,
             propCount: s.propCount,
-            table: addTable(entries),
+            table: table,
             tableCount: s.tableCount,
             firstEdgeAtom: UInt32.max,
             firstEdgeTarget: 0,
             firstEdgeMeta: 0,
-            defaultAttrsOnly: entries.allSatisfy { $0.attrs == PropAttrs.defaultData.rawValue },
+            defaultAttrsOnly: allDefaultAttrs(table),
             hasSymPrim: s.hasSymPrim,
             hasLazyProps: s.hasLazyProps
         ))
@@ -1731,28 +1702,24 @@ public final class ShapeTable {
         if let cached = freezeTransitions[shapeId] { return cached }
         let s = shapes[Int(shapeId)]
         if s.hasLazyProps { return nil }
-        let t = tables[Int(s.table)]
-        var entries = Array(t.entries[0..<Int(s.tableCount)])
-        var changed = false
-        for i in 0..<entries.count {
-            let oldA = entries[i].attrs
-            let newA = oldA & ~(PropAttrs.writable.rawValue | PropAttrs.configurable.rawValue)
-            if newA != oldA {
-                entries[i] = Entry(atom: entries[i].atom, slot: entries[i].slot, attrs: newA)
-                changed = true
-            }
-        }
-        if !changed {
+        let count = Int(s.tableCount)
+        let thawed = PropAttrs.writable.rawValue | PropAttrs.configurable.rawValue
+        if !(0..<count).contains(where: { (properties.entry(s.table, $0).attrs & thawed) != 0 }) {
             freezeTransitions[shapeId] = shapeId
             return shapeId
         }
+        let table = properties.addTable(copying: s.table, count: count)
+        for i in 0..<count {
+            properties.updateAttrs(table, i, properties.entry(table, i).attrs & ~thawed)
+        }
+        properties.buildIndexIfNeeded(table)
         let newId = UInt32(shapes.count)
         shapes.append(Shape(
             parent: shapeId,
             atomId: 0,
             slot: 0,
             propCount: s.propCount,
-            table: addTable(entries),
+            table: table,
             tableCount: s.tableCount,
             firstEdgeAtom: UInt32.max,
             firstEdgeTarget: 0,
@@ -1777,24 +1744,24 @@ public final class ShapeTable {
         }
         let idx = Int(shapeId)
         let s = shapes[idx]
-        let t = tables[Int(s.table)]
-        guard let i = t.find(atomId, count: Int(s.tableCount)) else { return shapeId }
+        guard let i = properties.find(atomId, in: s.table, count: Int(s.tableCount)) else { return shapeId }
         let tag = Self.packEdgeTag(kind: .delete, attrs: 0, accessor: false, overflow: false)
         if let next = lookupEdge(from: shapeId, atomId: atomId, tag: tag) { return next }
-        var entries = Array(t.entries[0..<Int(s.tableCount)])
-        entries.remove(at: i)
+        let table = properties.addTable(copying: s.table, count: Int(s.tableCount))
+        properties.removeEntry(table, i)
+        properties.buildIndexIfNeeded(table)
         let newId = UInt32(shapes.count)
         shapes.append(Shape(
             parent: shapeId,
             atomId: 0,
             slot: 0,
             propCount: s.propCount,
-            table: addTable(entries),
+            table: table,
             tableCount: s.tableCount - 1,
             firstEdgeAtom: UInt32.max,
             firstEdgeTarget: 0,
             firstEdgeMeta: 0,
-            defaultAttrsOnly: entries.allSatisfy { $0.attrs == PropAttrs.defaultData.rawValue },
+            defaultAttrsOnly: allDefaultAttrs(table),
             hasSymPrim: s.hasSymPrim && atomId != symPrimAtom,
             hasLazyProps: s.hasLazyProps && atomId != lazyPropsAtom
         ))
@@ -1804,7 +1771,8 @@ public final class ShapeTable {
 
     /// Visits every property of `shapeId` in insertion order without allocating a temporary array.
     /// Safe across shape creation and re-entrant JS execution because the prefix `0..<tableCount`
-    /// of a `PropertyTable` is immutable.
+    /// of a table does not change. Each step reads the entry through `properties`, because `body`
+    /// can add shapes, and then the entries can move.
     @inline(__always)
     public func forEachEntry(
         of shapeId: UInt32,
@@ -1831,9 +1799,8 @@ public final class ShapeTable {
         let s = shapes[Int(shapeId)]
         let count = Int(s.tableCount)
         if count == 0 { return }
-        let t = tables[Int(s.table)]
         for i in 0..<count {
-            let e = t.entries[i]
+            let e = properties.entry(s.table, i)
             if !enumerableOnly || (e.attrs & PropAttrs.enumerable.rawValue) != 0 {
                 try body(e.atom, UInt32(e.slot), PropAttrs(rawValue: e.attrs))
             }
@@ -1850,10 +1817,9 @@ public final class ShapeTable {
         let s = shapes[Int(shapeId)]
         let count = Int(s.tableCount)
         if count == 0 { return [] }
-        let t = tables[Int(s.table)]
         result.reserveCapacity(count)
         for i in 0..<count {
-            let e = t.entries[i]
+            let e = properties.entry(s.table, i)
             if !enumerableOnly || (e.attrs & PropAttrs.enumerable.rawValue) != 0 {
                 result.append((e.atom, UInt32(e.slot)))
             }
@@ -1863,7 +1829,7 @@ public final class ShapeTable {
 
     struct Snapshot {
         fileprivate let shapes: [Shape]
-        fileprivate let tables: [(entries: [Entry], buckets: [UInt32])]
+        fileprivate let properties: PropertyStore.Snapshot
         fileprivate let extraEdges: [ExtraEdgeEntry]
         fileprivate let extraEdgeCount: Int
         fileprivate let dictionaries: [DictionaryShape]
@@ -1904,18 +1870,20 @@ public final class ShapeTable {
                 putU8(s.hasSymPrim ? 1 : 0)
                 putU8(s.hasLazyProps ? 1 : 0)
             }
-            putU32(UInt32(tables.count))
-            for t in tables {
-                putU32(UInt32(t.entries.count))
-                putU32(UInt32(t.buckets.count))
-                for e in t.entries {
-                    putU32(e.atom)
-                    putU16(e.slot)
-                    putU8(e.attrs)
-                    putU8(0)
-                }
-                for b in t.buckets {
-                    putU32(b)
+            putU32(UInt32(properties.tableCount))
+            for i in 0..<properties.tableCount {
+                properties.withTable(i) { entries, buckets in
+                    putU32(UInt32(entries.count))
+                    putU32(UInt32(buckets.count))
+                    for e in entries {
+                        putU32(e.atom)
+                        putU16(e.slot)
+                        putU8(e.attrs)
+                        putU8(0)
+                    }
+                    for b in buckets {
+                        putU32(b)
+                    }
                 }
             }
             putU32(UInt32(extraEdges.count))
@@ -2020,26 +1988,24 @@ public final class ShapeTable {
             guard let tableCountU32 = readU32() else { return nil }
             let tableCount = Int(tableCountU32)
             guard tableCount > 0 else { return nil }
-            var tables: [(entries: [Entry], buckets: [UInt32])] = []
-            tables.reserveCapacity(tableCount)
+            var properties = PropertyStore()
+            defer { properties.deallocate() }
             for _ in 0..<tableCount {
                 guard let eCountU32 = readU32(), let bCountU32 = readU32() else { return nil }
                 let eCount = Int(eCountU32)
                 let bCount = Int(bCountU32)
                 guard off + eCount * 8 + bCount * 4 <= data.count else { return nil }
-                var entries: [Entry] = []
-                entries.reserveCapacity(eCount)
+                let table = properties.addTable(capacity: eCount)
                 for _ in 0..<eCount {
                     guard let atom = readU32(), let slot = readU16(), let attrs = readU8(), readU8() != nil else { return nil }
-                    entries.append(Entry(atom: atom, slot: slot, attrs: attrs))
+                    properties.appendUnindexed(PropertyStore.Entry(atom: atom, slot: slot, attrs: attrs), to: table)
                 }
-                var buckets: [UInt32] = []
-                buckets.reserveCapacity(bCount)
-                for _ in 0..<bCount {
-                    guard let b = readU32() else { return nil }
-                    buckets.append(b)
-                }
-                tables.append((entries: entries, buckets: buckets))
+                // The hash index is built again, so that a damaged file can not give a wrong index.
+                off += bCount * 4
+                properties.buildIndexIfNeeded(table)
+            }
+            for s in shapes {
+                guard Int(s.table) < tableCount, Int(s.tableCount) <= properties.count(of: s.table) else { return nil }
             }
             guard let extraCapU32 = readU32(), let extraCntU32 = readU32() else { return nil }
             let extraCap = Int(extraCapU32)
@@ -2123,7 +2089,7 @@ public final class ShapeTable {
             }
             return Snapshot(
                 shapes: shapes,
-                tables: tables,
+                properties: properties.captureSnapshot(),
                 extraEdges: extraEdges,
                 extraEdgeCount: extraCnt,
                 dictionaries: dictionaries,
@@ -2139,11 +2105,6 @@ public final class ShapeTable {
 
     func captureSnapshot() -> Snapshot {
         let shapesCopy = shapes.copyAll()
-        var tablesCopy: [(entries: [Entry], buckets: [UInt32])] = []
-        tablesCopy.reserveCapacity(tables.count)
-        for t in tables {
-            tablesCopy.append((entries: t.entries, buckets: t.buckets))
-        }
         let edgesCopy: [ExtraEdgeEntry]
         if let buf = extraEdges, extraEdgeCap > 0 {
             edgesCopy = Array(UnsafeBufferPointer(start: buf, count: extraEdgeCap))
@@ -2152,7 +2113,7 @@ public final class ShapeTable {
         }
         return Snapshot(
             shapes: shapesCopy,
-            tables: tablesCopy,
+            properties: properties.captureSnapshot(),
             extraEdges: edgesCopy,
             extraEdgeCount: extraEdgeCount,
             dictionaries: dictionaryCopies(),
@@ -2174,11 +2135,7 @@ public final class ShapeTable {
 
     func restore(from snapshot: Snapshot) {
         shapes.replaceAll(with: snapshot.shapes)
-        tables.removeAll(keepingCapacity: true)
-        tables.reserveCapacity(snapshot.tables.count)
-        for pair in snapshot.tables {
-            tables.append(PropertyTable(pair.entries, buckets: pair.buckets))
-        }
+        properties.restore(from: snapshot.properties)
         if snapshot.extraEdges.isEmpty {
             extraEdges?.deallocate()
             extraEdges = nil
@@ -2240,9 +2197,8 @@ public final class ShapeTable {
         let s = shapes[Int(shapeId)]
         let count = Int(s.tableCount)
         if count == 0 { return false }
-        let t = tables[Int(s.table)]
         for i in 0..<count {
-            if atoms.parseCanonicalArrayIndex(t.entries[i].atom) != nil {
+            if atoms.parseCanonicalArrayIndex(properties.entry(s.table, i).atom) != nil {
                 return true
             }
         }

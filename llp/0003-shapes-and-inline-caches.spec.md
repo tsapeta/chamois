@@ -16,6 +16,14 @@ Own-property inline caches (`ChPic4`) compare only `obj->header.extra` (the `sha
 - Always call `ShapeTable.transitionAdd(from:atomId:inlineCap:)` with the target object's actual `header.aux`, or pass `ShapeTable.allInline` only when every object receiving that shape is guaranteed to store all slots inline.
 - Any path that assigns an existing shape directly (`Object.assign`, `JSON.parse` object templates, pre-built `JSRecord` shapes, class constructors) must uphold the same inline/overflow split.
 
+## Shared Property Store
+
+The entries of all shared shapes are in one `PropertyStore` (`Sources/ChamoisVM/PropertyStore.swift`): one `malloc` block of 8-byte words, with free lists for each power of two. Shapes on one chain of adds share one table and see a prefix of it. A table with more than 12 entries has a hash index.
+
+- **No pointer across a change:** An add can move a table, or the full block. Do not keep a pointer into the block across a change of the store.
+- **Copies:** A checkpoint copies the used part of the block with `memcpy`, so the block must not hold pointers.
+- **`.chsnap` data:** The file holds only the entries. `ShapeTable.Snapshot.decode` builds the tables and the hash indexes again and refuses a shape whose table or count is not in range. The atom section still holds an FNV-1a hash for each atom, for older readers. `AtomTable` uses a different hash in memory and calculates it again on decode.
+
 ## Batch Shape Transitions
 
 `ShapeTable.transitionAddBatch(from:inlineCap:entries:)` (`Sources/ChamoisVM/ShapeTable.swift`) resolves or creates a single target shape adding an ordered list of unique new properties in one step, avoiding intermediate shapes and transition edges during batched object creation (`JSVM.createObject(prototype:properties:)` and `defineProperties`).
@@ -80,5 +88,5 @@ Any normal `CH_CELL_OBJECT` (including realm globals, prototypes, and objects ca
 - Dynamic keyed accesses use 2-way `ChByValEntry` caches storing up to two recent keys and updating in place.
 - **Lazy VM caches and zero atom sentinels:** Atom ID `0` is reserved (`"\u{E002}@@reserved_atom_0"`), so every real property and module atom has `atomId >= 1`. `LoadedModule.atomMapBuf`, `ShapeTable`'s direct-mapped lookup/add caches, and the VM-wide C caches (`ownKeyCache`, `absentCache`, `globalCache`, `megaGetCache`, `megaSetCache`, `byValGet`, `byValSet`, `byValDefine`, `objRestCache`, `collCache`, `regExpFastCache`, and `shapeViewCache`) use `0` as the unmapped/empty sentinel and are allocated with `calloc` (with the VM-wide caches and `oldGenRegExpCache` allocated lazily on first write). Every C/AOT/JIT reader checks for `NULL` cache pointers and `globalAtom == 0u`, so cold VMs pay zero physical memory for unused caches. `shapeViewCache` (`ChShapeViewEntry[1024]`, 2-way verified per `(viewId, shapeId, picEpoch)`) caches multi-field own-inline layout verification for AOT planned shape views, rejects dictionary shapes (`CH_SHAPE_IS_DICT`), is freed on VM deinit, and is cleared on checkpoint restore.
 - **Global lexical environment sync:** Lazily allocating `globalLexEnv` in `__ch_decl_global` / `__ch_decl_lex` immediately updates `ChVmState.globalLexEnv` and sets `cStateDirty = true` so AOT, JIT, and interpreter `CH_PIC_GLOBAL_LEX_INLINE` / `CH_PIC_GLOBAL_LEX_OVERFLOW` lookups hit inline without falling through to slow paths.
-- Prototype mutations invalidate prototype PICs via `picEpoch`. `picPrototypeHolders` tracks shapes that actually participate in prototype chains so mutating unrelated old-gen objects (such as ES module namespace exports) does not needlessly flush `picEpoch` across the entire VM.
+- Prototype mutations invalidate prototype PICs via `picEpoch`. `picPrototypeHolders` tracks shapes that actually participate in prototype chains so mutating unrelated old-gen objects (such as ES module namespace exports) does not needlessly flush `picEpoch` across the entire VM. Each member of the set also has `CH_FLAG_PROTO_HOLDER`, and that flag is never removed from a cell, so `JSVM.isPICPrototypeHolder` reads the flag first and searches the set only for flagged cells.
 - Defining an accessor, freezing, deleting a property, or shadowing a prototype property must transition the shape or bump `picEpoch` so neither the interpreter nor AOT can observe stale cached slots.

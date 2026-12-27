@@ -171,7 +171,7 @@ extension JSVM {
         if newShape != hdr.extra {
             raw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = newShape
             clearObjectSlot(objPtr, slot: deletedSlot)
-            if !picPrototypeHolders.isEmpty && picPrototypeHolders.contains(objPtr.raw) {
+            if isPICPrototypeHolder(objPtr) {
                 invalidatePICs()
             }
             if pristineRegExpProtoShape != 0 && objPtr == regexpProto {
