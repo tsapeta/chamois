@@ -695,6 +695,9 @@ typedef struct {
 #define CH_NATIVE_FAST_MATH_RANDOM       196u
 #define CH_NATIVE_FAST_REFLECT_GET       197u
 #define CH_NATIVE_FAST_REFLECT_HAS       198u
+/* JSON.parse(text) and JSON.stringify(value) without other arguments (ch_interp_json_builtin) */
+#define CH_NATIVE_FAST_JSON_PARSE        199u
+#define CH_NATIVE_FAST_JSON_STRINGIFY    200u
 
 #define CH_FREEZE_CACHE_SIZE                 256u
 #define CH_FREEZE_CACHE_MASK                 255u
@@ -1321,6 +1324,9 @@ typedef struct {
 
 #define CH_AOT_ABI_VERSION      6u
 #define CH_AOT_MAX_DEPTH        256u
+/* Values that stay free above `regEnd`: a call can write this many values above the registers of the
+ * callee, because it copies arguments and fills registers four at a time (`ch_tc_init_call_regs`). */
+#define CH_REG_STACK_SLACK      8u
 #define CH_MAX_TRY_DEPTH        32u
 
 /* One Map or Set entry. key is the SameValueZero-normalized key (the element, for a Set) and value
@@ -2285,6 +2291,13 @@ struct ChVmState {
     uint64_t *microtaskReactionRoots;
     /* The pool of Math.random. C allocates it at the first call, and JSVM frees it. */
     ChRandomPool *randomPool;
+    /* The callbacks of the JSON functions, for the calls that do not go through Swift. */
+    const struct ChJsonHostOps *jsonHost;
+    /* 1 while a JSON.stringify call with a `space` argument is active: JSVM.jsonSpace is for that call. */
+    uint32_t jsonHasSpace;
+    /* The cage offset of the native function that the interpreter calls now
+     * (DispatchTailBuiltins.h). It is not a root. */
+    uint32_t tcCallee;
 };
 
 /* ChVmState.microtaskCurSwallow: the running closure is the handler of a reaction. Its result or its
@@ -2437,11 +2450,15 @@ typedef void (*ChJsonAddPropFn)(void *ctx, const uint8_t *keyBytes, uint32_t key
 #define CH_JSON_KEY_INDEX       1u  /* `key` is an array index */
 #define CH_JSON_KEY_EMPTY       2u  /* the empty string: the key of the root value */
 
-typedef struct {
+typedef struct ChJsonHostOps {
     uint32_t (*allocBytes)(ChVmState *vm, uint32_t byteSize, uint8_t *outIsOld);
     /* A dictionary shape (CH_SHAPE_IS_DICT) as the result belongs to the object that the caller
-     * builds now: the caller must not cache the transition. */
+     * builds now: the caller must not cache the transition. The host keeps such a shape until
+     * `releaseShapes`. Returns the number of shapes that the host keeps now and did not keep
+     * before this call (0 or 1), or a negative number for an error. */
     int32_t (*shapeTransition)(ChVmState *vm, uint32_t parentShapeId, const uint8_t *keyBytes, uint32_t keyLen, uint32_t *outNextShapeId, uint32_t *outSlot);
+    /* The objects with the last `count` shapes that shapeTransition counted are complete. */
+    void (*releaseShapes)(ChVmState *vm, uint32_t count);
     /* Gives the enumerable properties of a shape to `addProp`, in the order of JSON.stringify.
      * -1 when only `serializeValue` can write an object with this shape. */
     int32_t (*shapeDescribe)(ChVmState *vm, uint32_t shapeId, void *ctx, ChJsonAddPropFn addProp, uint8_t *outHasToJSON);
@@ -2456,6 +2473,9 @@ typedef struct {
      * leaves out. The caller has applied `toJSON`, and `vm->cTempRoots` has the objects around
      * the value. */
     int32_t (*serializeValue)(ChVmState *vm, uint64_t val, uint32_t depth, uint64_t *outText);
+    /* The interpreter's JSON.stringify ended with an error after a callback that can run script
+     * code. The host keeps the error, and the next call of the Swift function throws it. */
+    void (*keepError)(ChVmState *vm, int32_t status, const char *message);
 } ChJsonHostOps;
 
 #define CH_JSON_OK              0
@@ -2482,7 +2502,8 @@ int32_t ch_json_stringify(
     const ChJsonHostOps *host,
     uint64_t *outVal,
     char *errBuf,
-    uint32_t errBufLen
+    uint32_t errBufLen,
+    uint32_t *outHostCalls   /* the number of callbacks that can run script code, or NULL */
 );
 
 void ch_json_cache_destroy(ChVmState *vm);

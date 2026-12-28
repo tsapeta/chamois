@@ -37,10 +37,16 @@ extension JSVM {
                 from: parentShapeId, atomId: atomId, inlineCap: UInt16(CH_JSON_OBJ_INLINE_MAX)
             )
             // The parser keeps the shape of an object in a C local until the object is complete.
+            let pinCount = vm.shapes.dictionaryPinCount
             if ShapeTable.isDictionary(nextShape) { vm.shapes.pinDictionary(nextShape) }
             outNextShape?.pointee = nextShape
             outSlot?.pointee = slot
-            return 0
+            return Int32(vm.shapes.dictionaryPinCount - pinCount)
+        }
+
+        ops.releaseShapes = { state, count in
+            let vm = recoverJsonVM(state)
+            vm.shapes.unpinDictionaries(to: vm.shapes.dictionaryPinCount - Int(count))
         }
 
         ops.shapeDescribe = { state, shapeId, ctx, addProp, outHasToJSON in
@@ -140,8 +146,35 @@ extension JSVM {
             }
         }
 
+        ops.keepError = { state, status, message in
+            let vm = recoverJsonVM(state)
+            let error = vm.jsonStringifyError(status: status, message: String(cString: message!))
+            vm.jsonKeptError = (error, isThrownValue: status == CH_JSON_ERR_THROWN && vm.hasPendingJSException)
+        }
+
         return ops
     }()
+
+    /// The same callbacks for `ChVmState.jsonHost`, which C code reads. All VMs use one copy.
+    nonisolated(unsafe) static let jsonHostPointer: UnsafePointer<ChJsonHostOps> = {
+        let pointer = UnsafeMutablePointer<ChJsonHostOps>.allocate(capacity: 1)
+        pointer.initialize(to: jsonHostOps)
+        return UnsafePointer(pointer)
+    }()
+
+    /// The error of a `ch_json_stringify` call that ended with `status`.
+    private func jsonStringifyError(status: Int32, message: String) -> Error {
+        if status == CH_JSON_ERR_THROWN, let error = jsonCallbackError {
+            jsonCallbackError = nil
+            return error
+        }
+        switch status {
+        case CH_JSON_ERR_OOM: return HeapError.outOfMemory
+        case CH_JSON_ERR_CIRCULAR: return VMError.jsException("TypeError: \(message)")
+        case CH_JSON_ERR_DEPTH: return VMError.jsException("RangeError: \(message)")
+        default: return VMError.jsException("Error: \(message.isEmpty ? "JSON.stringify failed" : message)")
+        }
+    }
 
     /// Runs the body of a `JSON.stringify` callback that can run script code or a GC. The error of
     /// the body stays in `jsonCallbackError` until the C writer returns.
@@ -204,7 +237,6 @@ extension JSVM {
         var outRaw: UInt64 = CH_ETAG_UNDEFINED
         var errBuf = [CChar](repeating: 0, count: 256)
         var ops = Self.jsonHostOps
-        let pinMark = shapes.dictionaryPinCount
         let status = ch_json_parse(
             statePtr,
             tempRoot(at: mark).raw,
@@ -213,8 +245,6 @@ extension JSVM {
             &errBuf,
             UInt32(errBuf.count)
         )
-        // All the objects of the result have their shapes in their headers now.
-        shapes.unpinDictionaries(to: pinMark)
         syncFromC()
 
         if status != CH_JSON_OK {
@@ -270,7 +300,11 @@ extension JSVM {
 
         let outerSpace = jsonSpace
         jsonSpace = spaceStr
-        defer { jsonSpace = outerSpace }
+        statePtr.pointee.jsonHasSpace = spaceStr.isEmpty ? 0 : 1
+        defer {
+            jsonSpace = outerSpace
+            statePtr.pointee.jsonHasSpace = outerSpace.isEmpty ? 0 : 1
+        }
         syncToC()
         var outRaw: UInt64 = CH_ETAG_UNDEFINED
         var errBuf = [CChar](repeating: 0, count: 256)
@@ -285,27 +319,14 @@ extension JSVM {
                 &ops,
                 &outRaw,
                 &errBuf,
-                UInt32(errBuf.count)
+                UInt32(errBuf.count),
+                nil
             )
         }
         syncFromC()
 
         if status != CH_JSON_OK {
-            if status == CH_JSON_ERR_THROWN, let error = jsonCallbackError {
-                jsonCallbackError = nil
-                throw error
-            }
-            let msg = Self.decodeCString(errBuf)
-            if status == CH_JSON_ERR_OOM {
-                throw HeapError.outOfMemory
-            }
-            if status == CH_JSON_ERR_CIRCULAR {
-                throw VMError.jsException("TypeError: \(msg)")
-            }
-            if status == CH_JSON_ERR_DEPTH {
-                throw VMError.jsException("RangeError: \(msg)")
-            }
-            throw VMError.jsException("Error: \(msg.isEmpty ? "JSON.stringify failed" : msg)")
+            throw jsonStringifyError(status: status, message: Self.decodeCString(errBuf))
         }
         return JSValue(raw: outRaw)
     }
@@ -319,14 +340,22 @@ extension JSVM {
             let reviver = args.count > 1 ? args[1] : .undefined
             return try vm.jsonParse(textVal, reviver: reviver)
         }, name: "parse", length: 2)
+        setNativeFastKind(parseFn, CH_NATIVE_FAST_JSON_PARSE)
         try defineBuiltin(jsonObj, name: "parse", value: parseFn, attrs: .builtinMethod)
 
         let stringifyFn = try registerNativeFunction({ vm, _, args in
+            // The interpreter ran this call in C (ch_interp_json_builtin), and it ended with an error.
+            if let (error, isThrownValue) = vm.jsonKeptError {
+                vm.jsonKeptError = nil
+                vm.hasPendingJSException = isThrownValue
+                throw error
+            }
             let val = args.count > 0 ? args[0] : .undefined
             let replacer = args.count > 1 ? args[1] : .undefined
             let space = args.count > 2 ? args[2] : .undefined
             return try vm.jsonStringify(val, replacer: replacer, space: space)
         }, name: "stringify", length: 3)
+        setNativeFastKind(stringifyFn, CH_NATIVE_FAST_JSON_STRINGIFY)
         try defineBuiltin(jsonObj, name: "stringify", value: stringifyFn, attrs: .builtinMethod)
 
         let rawJSONFn = try registerNativeFunction({ vm, _, args in

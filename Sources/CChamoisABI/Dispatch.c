@@ -1165,11 +1165,9 @@ static inline __attribute__((always_inline)) int ch_interp_byval_set_fast(
     return 0;
 }
 
-/* Predicate for CH_CELL_NATIVE_FN fast kinds eligible for adaptive CH_XOP_CALL_METHOD_BUILTIN
- * quickening: pure C builtins, C array/collection iteration helpers, and Function.prototype.call/
- * apply / Reflect.apply. Excludes construct helpers, bound functions, and generator.next. */
+/* Predicate for the functions that CH_XOP_CALL_METHOD_BUILTIN calls: all native functions (the
+ * handler of kind 0 calls Swift) but construct helpers, bound functions, and generator.next. */
 static inline int ch_is_builtin_quicken_kind(uint16_t aux) {
-    if (aux == CH_NATIVE_FAST_NONE) return 0;
     switch (aux) {
     case CH_NATIVE_FAST_BOUND:
     case CH_NATIVE_FAST_GEN_NEXT:
@@ -2804,6 +2802,94 @@ static __attribute__((noinline)) int ch_interp_array_iter_step(ChVmState *vm, ui
     memcpy(&hh, vm->cageBase + hOff, sizeof(hh));
     if (hh.kind != CH_CELL_NATIVE_FN || (hh.flags & CH_FLAG_JSI_HOST_FN) != 0 || hh.aux != CH_NATIVE_FAST_ITER_STEP) return -1;
     return ch_interp_iter_step(vm, iterVal, next, outVal);
+}
+
+/* The most frequent steps of ch_interp_array_iter_step, for the handlers themselves. They make no call
+ * and allocate nothing.
+ *
+ * ch_interp_iter_step_kind checks `helper(iter, next)` (three registers) and returns the CH_NATIVE_FAST_*
+ * kind of `next`, or 0 when ch_interp_array_iter_step must decide. The two steps return 1 when done, 0
+ * with *outVal set, or -1 (with nothing changed) when ch_interp_array_iter_step must decide. */
+#define CH_NATIVE_HDR_WORD(KIND) ((uint32_t)CH_CELL_NATIVE_FN | ((uint32_t)(KIND) << 16))
+#define CH_NATIVE_HDR_MASK (0xffff00ffu | ((uint32_t)CH_FLAG_JSI_HOST_FN << 8))
+static inline __attribute__((always_inline)) uint32_t ch_interp_iter_step_kind(const ChVmState *vm, const uint8_t *cage, const uint64_t *args) {
+    const uint32_t hOff = ch_as_ptr(args[0]), nOff = ch_as_ptr(args[2]);
+    if (__builtin_expect((((args[0] ^ CH_PTAG_OBJECT) | (args[1] ^ CH_PTAG_OBJECT) | (args[2] ^ CH_PTAG_OBJECT)) >> 48) != 0u ||
+                         hOff == 0u || ch_as_ptr(args[1]) == 0u || nOff == 0u || vm->hasFuelLimit != 0, 0)) {
+        return 0u;
+    }
+    uint32_t hh, nh;
+    memcpy(&hh, cage + hOff, 4);
+    memcpy(&nh, cage + nOff, 4);
+    nh &= CH_NATIVE_HDR_MASK;
+    if (__builtin_expect((hh & CH_NATIVE_HDR_MASK) != CH_NATIVE_HDR_WORD(CH_NATIVE_FAST_ITER_STEP) || (nh & 0xffffu) != CH_CELL_NATIVE_FN, 0)) return 0u;
+    return nh >> 16;
+}
+
+/* A values iterator over an array with dense elements. */
+static inline __attribute__((always_inline)) int ch_interp_array_values_step(const ChVmState *vm, uint8_t *cage, uint64_t iterVal, uint64_t *outVal) {
+    const uint32_t itOff = ch_as_ptr(iterVal);
+    ChCellHeader ih;
+    memcpy(&ih, cage + itOff, sizeof(ih));
+    if (__builtin_expect(ih.kind != CH_CELL_OBJECT || ih.extra != vm->arrayIterShape || ih.aux < 3u, 0)) return -1;
+    uint32_t it[3];
+    memcpy(it, cage + itOff + sizeof(ChObjectCell), sizeof(it));
+    /* Slot 2 is the kind: 1 = values. Slot 1 is the index, a small integer that is not negative. */
+    if (__builtin_expect(it[2] != ((1u << 3) | CH_STAG_SMI) || (it[1] & (0x80000000u | CH_STAG_MASK)) != CH_STAG_SMI ||
+                         (it[0] & CH_STAG_MASK) != CH_STAG_OBJECT || it[0] == 0u, 0)) {
+        return -1;
+    }
+    ChArrayCell ac;
+    memcpy(&ac, cage + it[0], sizeof(ac));
+    if (__builtin_expect(ac.header.kind != CH_CELL_ARRAY, 0)) return -1;
+    const uint32_t index = it[1] >> 3;
+    if (index >= ac.header.extra) {
+        const uint32_t undef = CH_SV_UNDEFINED;
+        memcpy(cage + itOff + sizeof(ChObjectCell), &undef, 4);
+        return 1;
+    }
+    if (__builtin_expect(index >= 268435455u || ac.storage == 0u, 0)) return -1;
+    uint32_t len;
+    _Static_assert(offsetof(ChDoubleArrayCell, len) == offsetof(ChSmallValueArrayCell, len), "one length read for both storages");
+    memcpy(&len, cage + ac.storage + offsetof(ChSmallValueArrayCell, len), 4);
+    if (__builtin_expect(index >= len, 0)) return -1;
+    if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
+        double d;
+        memcpy(&d, cage + ac.storage + sizeof(ChDoubleArrayCell) + (size_t)index * 8u, 8);
+        *outVal = ch_f64_to_u64(d);
+    } else {
+        uint32_t sv;
+        memcpy(&sv, cage + ac.storage + sizeof(ChSmallValueArrayCell) + (size_t)index * 4u, 4);
+        if (__builtin_expect(sv == CH_SV_EMPTY, 0)) return -1;
+        *outVal = ch_unpack_sv_hot(cage, sv);
+    }
+    const uint32_t nextIdx = it[1] + (1u << 3);
+    memcpy(cage + itOff + sizeof(ChObjectCell) + 4u, &nextIdx, 4);
+    return 0;
+}
+
+/* A keys or values iterator over a Map or a Set in which no entry moved. */
+static inline __attribute__((always_inline)) int ch_interp_coll_values_step(const ChVmState *vm, uint8_t *cage, uint64_t iterVal, uint32_t isSet, uint64_t *outVal) {
+    const uint32_t itOff = ch_as_ptr(iterVal);
+    ChCellHeader ih;
+    memcpy(&ih, cage + itOff, sizeof(ih));
+    if (__builtin_expect(ih.kind != CH_CELL_OBJECT || ih.extra != (isSet ? vm->setIterShape : vm->mapIterShape) || ih.aux < 4u, 0)) return -1;
+    uint32_t it[4];
+    memcpy(it, cage + itOff + sizeof(ChObjectCell), sizeof(it));
+    /* Slot 2 is the kind: 0 = keys, 1 = values. Slot 1 is the position, and slot 3 its high bits. */
+    if (__builtin_expect((it[2] & ~(1u << 3)) != CH_STAG_SMI || (it[1] & CH_STAG_MASK) != CH_STAG_SMI || it[3] != CH_STAG_SMI ||
+                         (it[0] & CH_STAG_MASK) != CH_STAG_OBJECT || it[0] == 0u, 0)) {
+        return -1;
+    }
+    const ChCollTable *t = ch_interp_coll_table(vm, CH_PTAG_OBJECT | (uint64_t)it[0], isSet);
+    const uint32_t pos = it[1] >> 3;
+    if (__builtin_expect(t == NULL || t->orders != NULL || pos >= t->count || pos >= 0x0fffffffu, 0)) return -1;
+    const ChCollEntry *e = &t->entries[pos];
+    if (__builtin_expect(e->alive == 0u, 0)) return -1;
+    const uint32_t low = it[1] + (1u << 3);
+    memcpy(cage + itOff + sizeof(ChObjectCell) + 4u, &low, 4);
+    *outVal = isSet || it[2] == CH_STAG_SMI ? e->key : e->value;
+    return 0;
 }
 
 /* The same step for the C loops over iterables (ch_interp_iter_value). */
@@ -8814,6 +8900,81 @@ CH_HOT_INLINE int ch_interp_await_then_step_fast(ChVmState *vm, uint64_t awaited
     return 0;
 }
 
+/* `arr.pop()`: the same fast case as the Swift Array.prototype.pop. */
+static __attribute__((noinline)) int ch_interp_array_pop(ChVmState *vm, uint64_t thisVal, uint64_t *out) {
+    const uint8_t *cage = vm->cageBase;
+    if (!ch_is_object(thisVal)) return 0;
+    const uint32_t off = ch_as_ptr(thisVal);
+    if (off == 0) return 0;
+    ChArrayCell ac;
+    memcpy(&ac, cage + off, sizeof(ac));
+    if (ac.header.kind != CH_CELL_ARRAY ||
+        (ac.header.flags & (CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) != 0 ||
+        ac.header.extra == 0 || ac.storage == 0) {
+        return 0;
+    }
+    /* The element read is the CH_CELL_ARRAY case of ch_get_elem_fast. */
+    const uint32_t idx = ac.header.extra - 1u;
+    if (idx >= 2147483647u) return 0;
+    uint64_t v;
+    if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
+        uint32_t dlen;
+        memcpy(&dlen, cage + ac.storage + offsetof(ChDoubleArrayCell, len), 4);
+        if (idx >= dlen) return 0;
+        double d;
+        memcpy(&d, cage + ac.storage + sizeof(ChDoubleArrayCell) + (size_t)idx * 8u, 8);
+        v = ch_f64_to_u64(d);
+    } else {
+        uint32_t slen;
+        memcpy(&slen, cage + ac.storage + offsetof(ChSmallValueArrayCell, len), 4);
+        if (idx >= slen) return 0;
+        uint32_t sv;
+        memcpy(&sv, cage + ac.storage + sizeof(ChSmallValueArrayCell) + (size_t)idx * 4u, 4);
+        if (sv == CH_SV_EMPTY) return 0;
+        v = ch_unpack_sv(cage, sv);
+    }
+    uint8_t *mcage = vm->cageBase;
+    memcpy(mcage + off + offsetof(ChArrayCell, header.extra), &idx, 4);
+    if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
+        memcpy(mcage + ac.storage + offsetof(ChDoubleArrayCell, len), &idx, 4);
+    } else {
+        memcpy(mcage + ac.storage + offsetof(ChSmallValueArrayCell, len), &idx, 4);
+    }
+    *out = v;
+    return 1;
+}
+
+/* `arr.slice(start, end)` with Number or undefined bounds on a packed array whose species is %Array%
+ * (ch_interp_array_species_plain). */
+static __attribute__((noinline)) int ch_interp_array_slice(ChVmState *vm, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
+    const uint8_t *cage = vm->cageBase;
+    if (argc > 2u || !ch_is_object(thisVal)) return 0;
+    const uint32_t off = ch_as_ptr(thisVal);
+    if (off == 0) return 0;
+    ChArrayCell ac;
+    memcpy(&ac, cage + off, sizeof(ac));
+    ChInterpDense src;
+    if (!ch_interp_array_species_plain(vm, cage, &ac) || !ch_interp_dense(cage, &ac, &src)) return 0;
+    double sd = 0.0, ed = (double)src.len;
+    if (argc >= 1u && args[0] != CH_ETAG_UNDEFINED) {
+        if (!ch_is_number(args[0])) return 0;
+        sd = ch_u64_to_f64(args[0]);
+    }
+    if (argc >= 2u && args[1] != CH_ETAG_UNDEFINED) {
+        if (!ch_is_number(args[1])) return 0;
+        ed = ch_u64_to_f64(args[1]);
+    }
+    const uint32_t s = ch_interp_rel_index(sd, src.len);
+    const uint32_t e = ch_interp_rel_index(ed, src.len);
+    const uint32_t n = e > s ? e - s : 0u;
+    if (!src.isDouble && !ch_interp_svs_packed(src.el, s, n)) return 0;
+    uint8_t *dst;
+    if (!ch_interp_new_dense(vm, n, src.isDouble, out, &dst)) return 0;
+    const size_t w = src.isDouble ? 8u : 4u;
+    if (n > 0) memcpy(dst, src.el + (size_t)s * w, (size_t)n * w);
+    return 1;
+}
+
 static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out);
 static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
     const uint32_t savedNP = vm->nurseryPtr;
@@ -9602,77 +9763,10 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
         *out = CH_ETAG_UNDEFINED;
         return 1;
     }
-    case CH_NATIVE_FAST_ARRAY_POP: {
-        /* Same fast case as the Swift Array.prototype.pop */
-        if (!ch_is_object(thisVal)) return 0;
-        const uint32_t off = ch_as_ptr(thisVal);
-        if (off == 0) return 0;
-        ChArrayCell ac;
-        memcpy(&ac, cage + off, sizeof(ac));
-        if (ac.header.kind != CH_CELL_ARRAY ||
-            (ac.header.flags & (CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) != 0 ||
-            ac.header.extra == 0 || ac.storage == 0) {
-            return 0;
-        }
-        /* The element read is the CH_CELL_ARRAY case of ch_get_elem_fast. */
-        const uint32_t idx = ac.header.extra - 1u;
-        if (idx >= 2147483647u) return 0;
-        uint64_t v;
-        if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
-            uint32_t dlen;
-            memcpy(&dlen, cage + ac.storage + offsetof(ChDoubleArrayCell, len), 4);
-            if (idx >= dlen) return 0;
-            double d;
-            memcpy(&d, cage + ac.storage + sizeof(ChDoubleArrayCell) + (size_t)idx * 8u, 8);
-            v = ch_f64_to_u64(d);
-        } else {
-            uint32_t slen;
-            memcpy(&slen, cage + ac.storage + offsetof(ChSmallValueArrayCell, len), 4);
-            if (idx >= slen) return 0;
-            uint32_t sv;
-            memcpy(&sv, cage + ac.storage + sizeof(ChSmallValueArrayCell) + (size_t)idx * 4u, 4);
-            if (sv == CH_SV_EMPTY) return 0;
-            v = ch_unpack_sv(cage, sv);
-        }
-        uint8_t *mcage = vm->cageBase;
-        memcpy(mcage + off + offsetof(ChArrayCell, header.extra), &idx, 4);
-        if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
-            memcpy(mcage + ac.storage + offsetof(ChDoubleArrayCell, len), &idx, 4);
-        } else {
-            memcpy(mcage + ac.storage + offsetof(ChSmallValueArrayCell, len), &idx, 4);
-        }
-        *out = v;
-        return 1;
-    }
-    case CH_NATIVE_FAST_ARRAY_SLICE: {
-        /* `arr.slice(start, end)` with Number or undefined bounds on a packed array whose species is
-         * %Array% (ch_interp_array_species_plain). */
-        if (argc > 2u || !ch_is_object(thisVal)) return 0;
-        const uint32_t off = ch_as_ptr(thisVal);
-        if (off == 0) return 0;
-        ChArrayCell ac;
-        memcpy(&ac, cage + off, sizeof(ac));
-        ChInterpDense src;
-        if (!ch_interp_array_species_plain(vm, cage, &ac) || !ch_interp_dense(cage, &ac, &src)) return 0;
-        double sd = 0.0, ed = (double)src.len;
-        if (argc >= 1u && args[0] != CH_ETAG_UNDEFINED) {
-            if (!ch_is_number(args[0])) return 0;
-            sd = ch_u64_to_f64(args[0]);
-        }
-        if (argc >= 2u && args[1] != CH_ETAG_UNDEFINED) {
-            if (!ch_is_number(args[1])) return 0;
-            ed = ch_u64_to_f64(args[1]);
-        }
-        const uint32_t s = ch_interp_rel_index(sd, src.len);
-        const uint32_t e = ch_interp_rel_index(ed, src.len);
-        const uint32_t n = e > s ? e - s : 0u;
-        if (!src.isDouble && !ch_interp_svs_packed(src.el, s, n)) return 0;
-        uint8_t *dst;
-        if (!ch_interp_new_dense(vm, n, src.isDouble, out, &dst)) return 0;
-        const size_t w = src.isDouble ? 8u : 4u;
-        if (n > 0) memcpy(dst, src.el + (size_t)s * w, (size_t)n * w);
-        return 1;
-    }
+    case CH_NATIVE_FAST_ARRAY_POP:
+        return ch_interp_array_pop(vm, thisVal, out);
+    case CH_NATIVE_FAST_ARRAY_SLICE:
+        return ch_interp_array_slice(vm, thisVal, args, argc, out);
     case CH_NATIVE_FAST_ARRAY_CONCAT: {
         /* `arr.concat(...items)` on a packed array whose species is %Array%, for items that are
          * packed arrays with the same pristine prototype chain (so no @@isConcatSpreadable can
@@ -11237,6 +11331,32 @@ int32_t ch_append_iterable(ChVmState *vm, uint64_t arr, uint64_t items, uint64_t
     return ch_interp_spread_iterable(vm, vm->fp, vm->curIp, arr, items, out);
 }
 
+/* JSON.parse(text) and JSON.stringify(value) for a site in the interpreter. Returns 0 when the caller
+ * must call the Swift function: other arguments, or an error, which the Swift function throws. A
+ * second run finds the error of JSON.parse again. JSON.stringify can run script code (`toJSON`,
+ * getters), so the host keeps the error of such a call, and there is no second run.
+ * @ref LLP 0003#json-in-c -- a safepoint: reload the cage after it */
+static CH_NOINLINE int ch_interp_json_builtin(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint32_t kind, const uint64_t *args, uint32_t argc, uint64_t *out) {
+    const ChJsonHostOps *host = vm->jsonHost;
+    if (host == NULL || argc == 0u || vm->hasFuelLimit != 0) return 0;
+    /* The reviver and the replacer: only functions and objects have an effect. */
+    if (argc >= 2u && (ch_is_object(args[1]) || ch_is_closure(args[1]))) return 0;
+    ch_sync_before_slow(vm, fp, ip);
+    if (kind == CH_NATIVE_FAST_JSON_PARSE) {
+        return ch_is_string(args[0]) && ch_json_parse(vm, args[0], host, out, NULL, 0u) == CH_JSON_OK;
+    }
+    if (vm->jsonHasSpace != 0u || (argc >= 3u && args[2] != CH_ETAG_UNDEFINED && args[2] != CH_ETAG_NULL)) return 0;
+    char message[256];
+    message[0] = '\0';
+    uint32_t hostCalls = 0u;
+    const int32_t status = ch_json_stringify(vm, args[0], NULL, 0u, host, out, message, sizeof(message), &hostCalls);
+    if (__builtin_expect(status != CH_JSON_OK, 0)) {
+        if (hostCalls != 0u) host->keepError(vm, status, message);
+        return 0;
+    }
+    return 1;
+}
+
 static __attribute__((noinline)) int32_t ch_interp_call_native(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint32_t dst, uint64_t *out) {
     if (ch_is_object(callee)) {
         const uint32_t off = ch_as_ptr(callee);
@@ -11265,6 +11385,8 @@ static __attribute__((noinline)) int32_t ch_interp_call_native(ChVmState *vm, Ch
                 } else if (hdr.aux == CH_NATIVE_FAST_MAP_FOR_EACH || hdr.aux == CH_NATIVE_FAST_SET_FOR_EACH) {
                     const int32_t st = ch_interp_coll_for_each(vm, fp, ip, hdr.aux, thisVal, args, argc, out);
                     if (st != CH_DISPATCH_FALLBACK) return st;
+                } else if (hdr.aux == CH_NATIVE_FAST_JSON_PARSE || hdr.aux == CH_NATIVE_FAST_JSON_STRINGIFY) {
+                    if (ch_interp_json_builtin(vm, fp, ip, hdr.aux, args, argc, out)) return CH_DISPATCH_OK;
                 } else if (hdr.aux != CH_NATIVE_FAST_NONE && ch_interp_call_builtin(vm, hdr.aux, thisVal, args, argc, out)) {
                     return CH_DISPATCH_OK;
                 } else if (ch_is_iteration_builtin_kind(hdr.aux)) {
@@ -12095,6 +12217,9 @@ enum {
      *   MOVE c+1, it; MOVE c+2, nx               (ITER_MOVE2) */
     CH_XOP_ITER_MOVE3,
     CH_XOP_ITER_MOVE2,
+    /* LEAVE_TRY + JMP (the end of the body of a for-of loop, and of a `try` block). The JMP keeps its
+     * canonical opcode. */
+    CH_XOP_LEAVE_TRY_JMP,
     /* LOAD_INT k; STRICT_EQ c, x, k; JMP_TRUE c (a `switch` case on an integer). */
     CH_XOP_KI_STRICT_EQ_JT,
     /* GET_UPVAL a, i + LOAD_CELL b, a (a read of a captured variable that some code assigns), and
@@ -12185,6 +12310,9 @@ enum {
     /* Adaptive runtime-quickened ByVal string-keyed object element read/write sites
      * (CH_OP_GET_ELEM / CH_OP_SET_ELEM -> ByVal fast path without numeric array miss). */
     CH_XOP_GET_ELEM_BYVAL,
+    /* GET_ELEM of a typed array, and of a string (tail-call interpreter only). */
+    CH_XOP_GET_ELEM_TYPED,
+    CH_XOP_GET_ELEM_STR,
     CH_XOP_SET_ELEM_BYVAL,
     /* Adaptive runtime-quickened primitive/function/prototype GET_PROP site
      * (CH_OP_GET_PROP -> ch_interp_get_prim_method directly for Object.assign, fn.apply, etc.). */
@@ -12342,6 +12470,8 @@ static inline int ch_interp_reg_dead_soon_static(
             break;
         case CH_OP_GET_ELEM:
         case CH_XOP_GET_ELEM_BYVAL:
+        case CH_XOP_GET_ELEM_TYPED:
+        case CH_XOP_GET_ELEM_STR:
         case CH_XOP_GET_ELEM_ARGS:
             if (nb == dst || nc == dst) return 0;
             if (na == dst) return 1;
@@ -13288,8 +13418,9 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_reflect_construct_frame(
 /* The value of LOAD_IMM's immediate k: 0 undefined, 1 null, 2 false, 3 true, 4 the hole marker, and
  * undefined for any other k. */
 static inline __attribute__((always_inline)) uint64_t ch_interp_imm_value(uint32_t k) {
-    static const uint64_t vals[5] = { CH_ETAG_UNDEFINED, CH_ETAG_NULL, CH_ETAG_FALSE, CH_ETAG_TRUE, CH_ETAG_EMPTY };
-    return k < 5u ? vals[k] : CH_ETAG_UNDEFINED;
+    static const uint64_t vals[8] = { CH_ETAG_UNDEFINED, CH_ETAG_NULL, CH_ETAG_FALSE, CH_ETAG_TRUE, CH_ETAG_EMPTY,
+                                      CH_ETAG_UNDEFINED, CH_ETAG_UNDEFINED, CH_ETAG_UNDEFINED };
+    return vals[k & 7u];
 }
 
 /* a === b with no calls: numbers by value, strings by contents, BigInts by value, and every other
@@ -13744,6 +13875,7 @@ static int32_t chamois_dispatch_run_impl(
         [CH_XOP_ITER_STEP_NOT] = &&L_x_iter_step,
         [CH_XOP_ITER_MOVE3] = &&L_x_iter_moves,
         [CH_XOP_ITER_MOVE2] = &&L_x_iter_moves,
+        [CH_XOP_LEAVE_TRY_JMP] = &&L_leave_try,
         [CH_XOP_KI_STRICT_EQ_JT] = &&L_x_ki_strict_eq_jt,
         [CH_XOP_UPVAL_LOAD_CELL] = &&L_x_upval_load_cell,
         [CH_XOP_UPVAL_STORE_CELL] = &&L_x_upval_store_cell,
@@ -13782,6 +13914,8 @@ static int32_t chamois_dispatch_run_impl(
         [CH_XOP_CALL_BUILTIN] = &&L_x_call_builtin,
         [CH_XOP_CALL_ASYNC] = &&L_x_call_builtin,
         [CH_XOP_GET_ELEM_BYVAL] = &&L_x_get_elem_byval,
+        [CH_XOP_GET_ELEM_TYPED] = &&L_get_elem,
+        [CH_XOP_GET_ELEM_STR] = &&L_get_elem,
         [CH_XOP_SET_ELEM_BYVAL] = &&L_x_set_elem_byval,
         [CH_XOP_GET_PROP_PRIM] = &&L_x_get_prop_prim,
         [CH_XOP_GET_PROP_PROTO] = &&L_x_get_prop_proto,
@@ -16407,7 +16541,9 @@ L_x_iter_step: {
     {
         const uint32_t c = B_OF(w);
         uint64_t v;
-        const int r = ch_interp_array_iter_step(vm, regs[c], regs[c + 1u], regs[c + 2u], &v);
+        const uint32_t nextKind = ch_interp_iter_step_kind(vm, vm->cageBase, &regs[c]);
+        int r = nextKind == CH_NATIVE_FAST_ARRAY_ITER_NEXT ? ch_interp_array_values_step(vm, vm->cageBase, regs[c + 1u], &v) : -1;
+        if (r < 0) r = ch_interp_array_iter_step(vm, regs[c], regs[c + 1u], regs[c + 2u], &v);
         if (__builtin_expect(r >= 0, 1)) {
             const uint32_t op = OP_OF(w);
             const uint32_t wd = ip[0];
@@ -18835,6 +18971,9 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
                 break;
             }
             break;
+        case CH_OP_LEAVE_TRY:
+            if (op2 == CH_OP_JMP) fused = CH_XOP_LEAVE_TRY_JMP;
+            break;
         case CH_OP_LOAD_IMM:
             if (op2 == CH_OP_SET_PROP || op2 == CH_OP_ARRAY_PUSH) {
                 /* Store items (see L_x_ki_set_prop): the SET_PROP stores the register that the first
@@ -19152,6 +19291,8 @@ void chamois_interp_unfuse_copy(const uint32_t *src, uint32_t *dst, uint32_t cod
                     case CH_XOP_CALL_THIS_BUILTIN:
                         canonOp = CH_OP_CALL_THIS; break;
                     case CH_XOP_GET_ELEM_BYVAL:
+                    case CH_XOP_GET_ELEM_TYPED:
+                    case CH_XOP_GET_ELEM_STR:
                     case CH_XOP_GET_ELEM_ARGS:
                     case CH_XOP_GET_ELEM_ADD:
                     case CH_XOP_GET_ELEM_KI_AND:
@@ -19203,6 +19344,8 @@ void chamois_interp_unfuse_copy(const uint32_t *src, uint32_t *dst, uint32_t cod
                     case CH_XOP_ITER_STEP_IMM:
                     case CH_XOP_ITER_STEP_NOT:
                         canonOp = CH_OP_CALL; break;
+                    case CH_XOP_LEAVE_TRY_JMP:
+                        canonOp = CH_OP_LEAVE_TRY; break;
                     case CH_XOP_UPVAL_LOAD_CELL:
                     case CH_XOP_UPVAL_STORE_CELL:
                         canonOp = CH_OP_GET_UPVAL; break;

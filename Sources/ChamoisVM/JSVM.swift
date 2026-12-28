@@ -943,6 +943,9 @@ public final class JSVM: GCRootVisitor {
     /// The indentation of the `JSON.stringify` call in progress, and the error of its last callback.
     var jsonSpace = ""
     var jsonCallbackError: (any Error)?
+    /// The error of a `JSON.stringify` call that the interpreter did in C (`ChJsonHostOps.keepError`).
+    /// `isThrownValue`: the value that script code threw is in `ChVmState.exception`.
+    var jsonKeptError: (error: any Error, isThrownValue: Bool)?
 
     // Symbol registries (CH_CELL_SYMBOL)
     var nextSymbolId: UInt32 = 1
@@ -1677,13 +1680,14 @@ public final class JSVM: GCRootVisitor {
         self.regCapacity = regStackCapacity
         self.frameCapacity = frameStackCapacity
         let stackPageSize = 16_384
-        let regRawBytes = ((regStackCapacity * MemoryLayout<UInt64>.stride) + stackPageSize - 1) & ~(stackPageSize - 1)
+        let regStackCount = regStackCapacity + Int(CH_REG_STACK_SLACK)
+        let regRawBytes = ((regStackCount * MemoryLayout<UInt64>.stride) + stackPageSize - 1) & ~(stackPageSize - 1)
         if let ptr = ch_vm_alloc(regRawBytes) {
             self.regStack = ptr.assumingMemoryBound(to: UInt64.self)
             self.regStackMmapBytes = regRawBytes
         } else {
-            self.regStack = UnsafeMutablePointer<UInt64>.allocate(capacity: regStackCapacity)
-            self.regStack.initialize(repeating: CH_ETAG_UNDEFINED, count: regStackCapacity)
+            self.regStack = UnsafeMutablePointer<UInt64>.allocate(capacity: regStackCount)
+            self.regStack.initialize(repeating: CH_ETAG_UNDEFINED, count: regStackCount)
             self.regStackMmapBytes = 0
         }
         let frameRawBytes = ((frameStackCapacity * MemoryLayout<ChCallFrame>.stride) + stackPageSize - 1) & ~(stackPageSize - 1)

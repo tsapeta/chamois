@@ -45,6 +45,7 @@ private func handleSlowError(_ error: Error, vm: JSVM, state: UnsafeMutablePoint
 extension JSVM {
     /// `ChVmState.iterOp`: the parts of the iteration protocol that the C code does not do.
     static func installIterationOp(_ state: UnsafeMutablePointer<ChVmState>) {
+        state.pointee.jsonHost = jsonHostPointer
         state.pointee.iterOp = { state, op, aRaw, bRaw, outVal in
             let vm = recoverVM(state)
             vm.syncFromC()
