@@ -1237,15 +1237,7 @@ public enum AOTEmitter {
         var shapeViewGroupCount = 0
         var mayBeSra: Set<Int> = []
 
-        // Helper lambdas for safepoint spill/reload (full or liveness-filtered)
-        func emitSpill(_ indent: String = "        ") {
-            out += Self.spillCode(scalarRegs: scalarRegs, clearPropCache: hasPropCache, mayBeSra: mayBeSra, indent: indent)
-        }
-
-        func emitReload(_ indent: String = "        ") {
-            out += Self.reloadCode(scalarRegs: scalarRegs, indent: indent)
-        }
-
+        // Helper lambdas for safepoint spill/reload. `mask` has only registers that are live there.
         func emitSpillMask(_ mask: RegSet, _ indent: String = "        ") {
             out += Self.spillCode(mask: mask, scalarRegs: scalarRegs, clearPropCache: hasPropCache, mayBeSra: mayBeSra, indent: indent)
         }
@@ -2159,26 +2151,28 @@ public enum AOTEmitter {
             for (ti, tr) in sp.trackedRegs.enumerated() {
                 out += "#define _sraRef_\(tr) _sraRefs[\(ti)]\n"
             }
+            // `_lm` has the registers that are live at the site. The compiler evaluates the conditions.
             let allScalarBits = UInt32(truncatingIfNeeded: scalarRegs.w0 & 0x7fff_ffff)
-            var spillAllStr = ""
-            scalarRegs.forEach { r in spillAllStr += "fregs[\(r)] = r\(r); " }
-            var reloadAllStr = ""
-            scalarRegs.forEach { r in reloadAllStr += "r\(r) = fregs[\(r)]; " }
+            var spillLiveStr = ""
+            scalarRegs.forEach { r in spillLiveStr += "if ((((_lm) >> \(r)) & 1u) != 0u) fregs[\(r)] = r\(r); " }
+            var reloadLiveStr = ""
+            scalarRegs.forEach { r in reloadLiveStr += "if ((((_lm) >> \(r)) & 1u) != 0u) r\(r) = fregs[\(r)]; " }
+            let liveMaskStr = "CH_SET_LIVE_MASK((uint32_t)(_lm) & \(allScalarBits)u);"
             let clearPcStr = hasPropCache ? "_propValidMask = 0u; " : ""
-            out += "#define CH_SRA_MAT_SLOT_R(_ms, _ctorRegIdx, _extraRoot) do { \\\n"
+            out += "#define CH_SRA_MAT_SLOT_R(_lm, _ms, _ctorRegIdx, _extraRoot) do { \\\n"
             out += "    uint32_t _mIdx = (uint32_t)(_ms); \\\n"
-            out += "    CH_CLEAR_OBJ_CACHES(); \(clearPcStr)CH_ENSURE_FRAME(); CH_SET_LIVE_MASK(\(allScalarBits)u); \(spillAllStr)vm->fp = fp; \\\n"
+            out += "    CH_CLEAR_OBJ_CACHES(); \(clearPcStr)CH_ENSURE_FRAME(); \(liveMaskStr) \(spillLiveStr)vm->fp = fp; \\\n"
             out += "    int32_t _mSt = \(prefix)_sra_mat_slot_frame(vm, fp, _curFnId - \(fnId)u, \(nregs)u, _sraSlots, _sraRefs, _sraRegIds, \(numTr)u, _mIdx, (uint32_t)(_ctorRegIdx), (_extraRoot)); \\\n"
-            out += "    cage = vm->cageBase; _curClOff = fp->closure; CH_RELOAD_THIS(); \(reloadAllStr) \\\n"
+            out += "    cage = vm->cageBase; _curClOff = fp->closure; CH_RELOAD_THIS(); \(reloadLiveStr) \\\n"
             out += "    if (__builtin_expect(_mSt != CH_DISPATCH_OK, 0)) { if (_mSt == CH_DISPATCH_THROW) goto L_unwind_throw; CH_RET_ST(_mSt); } \\\n"
             out += "} while (0)\n"
-            out += "#define CH_SRA_MAT_SLOT(_ms, _ctorRegIdx) CH_SRA_MAT_SLOT_R((_ms), (_ctorRegIdx), NULL)\n"
+            out += "#define CH_SRA_MAT_SLOT(_lm, _ms, _ctorRegIdx) CH_SRA_MAT_SLOT_R(_lm, (_ms), (_ctorRegIdx), NULL)\n"
             let anyRefExpr = (0..<numTr).map { "_sraRefs[\($0)]" }.joined(separator: " | ")
-            out += "#define CH_SRA_MAT_ALL() do { \\\n"
+            out += "#define CH_SRA_MAT_ALL(_lm) do { \\\n"
             out += "    if (__builtin_expect((\(anyRefExpr)) != 0u, 0)) { \\\n"
-            out += "        CH_CLEAR_OBJ_CACHES(); \(clearPcStr)CH_ENSURE_FRAME(); CH_SET_LIVE_MASK(\(allScalarBits)u); \(spillAllStr)vm->fp = fp; \\\n"
-            out += "        int32_t _mSt = \(prefix)_sra_mat_all_frame(vm, fp, _curFnId - \(fnId)u, \(nregs)u, _sraSlots, _sraRefs, _sraRegIds, \(numTr)u, ~0ULL, NULL); \\\n"
-            out += "        cage = vm->cageBase; _curClOff = fp->closure; CH_RELOAD_THIS(); \(reloadAllStr) \\\n"
+            out += "        CH_CLEAR_OBJ_CACHES(); \(clearPcStr)CH_ENSURE_FRAME(); \(liveMaskStr) \(spillLiveStr)vm->fp = fp; \\\n"
+            out += "        int32_t _mSt = \(prefix)_sra_mat_all_frame(vm, fp, _curFnId - \(fnId)u, \(nregs)u, _sraSlots, _sraRefs, _sraRegIds, \(numTr)u, (_lm), NULL); \\\n"
+            out += "        cage = vm->cageBase; _curClOff = fp->closure; CH_RELOAD_THIS(); \(reloadLiveStr) \\\n"
             out += "        if (__builtin_expect(_mSt != CH_DISPATCH_OK, 0)) { if (_mSt == CH_DISPATCH_THROW) goto L_unwind_throw; CH_RET_ST(_mSt); } \\\n"
             out += "    } \\\n"
             out += "} while (0)\n"
@@ -2188,7 +2182,7 @@ public enum AOTEmitter {
             out += "    if (__builtin_expect(_mSt != CH_DISPATCH_OK, 0)) { if (_mSt == CH_DISPATCH_THROW) goto L_unwind_throw; CH_RET_ST(_mSt); } \\\n"
             out += "} while (0)\n"
         } else {
-            out += "#define CH_SRA_MAT_ALL() ((void)0)\n"
+            out += "#define CH_SRA_MAT_ALL(_lm) ((void)0)\n"
             out += "#define CH_SRA_MAT_SPILLED(_lm64, _extraRoot) ((void)0)\n"
         }
 
@@ -2268,9 +2262,11 @@ public enum AOTEmitter {
         var sraAtLabel: [Int: Set<Int>] = [:]
         var pc = 0
         while pc < fn.code.count {
+            let liveHere: RegSet = if let lv = liveness, let idx = pcToInstIdx[pc] { lv.liveIn[idx] } else { allRegsMask }
+            let sraLive = "\(liveHere.w0)ULL"
             if labelPcs.contains(pc) {
                 if let sp = sraPlan, sp.loopHeaderPcs.contains(pc) {
-                    out += "    CH_SRA_MAT_ALL();\n"
+                    out += "    CH_SRA_MAT_ALL(\(sraLive));\n"
                     mayBeSra.removeAll(keepingCapacity: true)
                 } else if sraPlan != nil {
                     if let incoming = sraAtLabel[pc] {
@@ -2287,7 +2283,7 @@ public enum AOTEmitter {
                 }
             }
             if let gridStencil = gridStencils[pc] {
-                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL();\n"; mayBeSra.removeAll(keepingCapacity: true) }
+                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL(\(sraLive));\n"; mayBeSra.removeAll(keepingCapacity: true) }
                 knownConstTag.removeAll(keepingCapacity: true)
                 knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
@@ -2295,35 +2291,43 @@ public enum AOTEmitter {
                 GridStencilOpt.emitFastStencil(gridStencil, into: &out)
             }
             if let loop = specializedLoops[pc] {
-                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL();\n"; mayBeSra.removeAll(keepingCapacity: true) }
+                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL(\(sraLive));\n"; mayBeSra.removeAll(keepingCapacity: true) }
                 knownConstTag.removeAll(keepingCapacity: true)
                 knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
                 if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
                 LoopOpt.emitSpecializedLoop(loop, curFnId: fnId, prefix: prefix, fnConsts: fn.consts, into: &out)
             } else if let aloop = allocLoops[pc] {
-                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL();\n"; mayBeSra.removeAll(keepingCapacity: true) }
+                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL(\(sraLive));\n"; mayBeSra.removeAll(keepingCapacity: true) }
                 knownConstTag.removeAll(keepingCapacity: true)
                 knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
                 if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
-                AllocLoopOpt.emitFastLoop(aloop, curFnId: fnId, nregs: nregs, prefix: prefix, into: &out)
+                AllocLoopOpt.emitFastLoop(
+                    aloop,
+                    curFnId: fnId,
+                    nregs: nregs,
+                    liveAfter: liveness.flatMap { lv in pcToInstIdx[aloop.afterPc].map { lv.liveIn[$0] } } ?? allRegsMask,
+                    liveAtStart: liveHere,
+                    prefix: prefix,
+                    into: &out
+                )
             } else if let arrLoop = arrayLoops[pc] {
-                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL();\n"; mayBeSra.removeAll(keepingCapacity: true) }
+                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL(\(sraLive));\n"; mayBeSra.removeAll(keepingCapacity: true) }
                 knownConstTag.removeAll(keepingCapacity: true)
                 knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
                 if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
                 ArrayLoopOpt.emitFastLoop(arrLoop, consts: fn.consts, into: &out)
             } else if let objLoop = objLoops[pc] {
-                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL();\n"; mayBeSra.removeAll(keepingCapacity: true) }
+                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL(\(sraLive));\n"; mayBeSra.removeAll(keepingCapacity: true) }
                 knownConstTag.removeAll(keepingCapacity: true)
                 knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
                 if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
                 ObjLoopOpt.emitFastLoop(objLoop, consts: fn.consts, into: &out)
             } else if let ptrLoop = ptrLoops[pc] {
-                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL();\n"; mayBeSra.removeAll(keepingCapacity: true) }
+                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL(\(sraLive));\n"; mayBeSra.removeAll(keepingCapacity: true) }
                 knownConstTag.removeAll(keepingCapacity: true)
                 knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
@@ -2331,7 +2335,7 @@ public enum AOTEmitter {
                 PtrLoopOpt.emitFastLoop(ptrLoop, consts: fn.consts, into: &out)
             }
             if let saSite = sunkArgSites[pc] {
-                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL();\n"; mayBeSra.removeAll(keepingCapacity: true) }
+                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL(\(sraLive));\n"; mayBeSra.removeAll(keepingCapacity: true) }
                 knownConstTag.removeAll(keepingCapacity: true)
                 knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
@@ -2339,7 +2343,7 @@ public enum AOTEmitter {
                 CallSpecOpt.emitCallSite(saSite, callees: sunkArgCallees, curFnId: fnId, prefix: prefix, into: &out)
             }
             if let fused = fusedLiterals[pc] {
-                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL();\n"; mayBeSra.removeAll(keepingCapacity: true) }
+                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL(\(sraLive));\n"; mayBeSra.removeAll(keepingCapacity: true) }
                 knownConstTag.removeAll(keepingCapacity: true)
                 knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
@@ -2347,15 +2351,15 @@ public enum AOTEmitter {
                 emitFusedLiteral(fused, curFnId: fnId, into: &out)
             }
             if let scs = sunkCallSites[pc] {
-                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL();\n"; mayBeSra.removeAll(keepingCapacity: true) }
+                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL(\(sraLive));\n"; mayBeSra.removeAll(keepingCapacity: true) }
                 knownConstTag.removeAll(keepingCapacity: true)
                 knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
                 if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
-                emitSunkCallSite(scs, curFnId: fnId, nregs: nregs, scalarRegs: scalarRegs, prefix: prefix, inlineLeaves: inlineLeaves, sunkLoops: sunkLoops, into: &out)
+                emitSunkCallSite(scs, curFnId: fnId, nregs: nregs, scalarRegs: scalarRegs, liveIn: liveHere, prefix: prefix, inlineLeaves: inlineLeaves, sunkLoops: sunkLoops, into: &out)
             }
             if let sw = intSwitchChains[pc] {
-                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL();\n"; mayBeSra.removeAll(keepingCapacity: true) }
+                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL(\(sraLive));\n"; mayBeSra.removeAll(keepingCapacity: true) }
                 knownConstTag.removeAll(keepingCapacity: true)
                 knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
@@ -2365,7 +2369,7 @@ public enum AOTEmitter {
                 continue
             }
             if let ssw = stringSwitchChains[pc] {
-                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL();\n"; mayBeSra.removeAll(keepingCapacity: true) }
+                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL(\(sraLive));\n"; mayBeSra.removeAll(keepingCapacity: true) }
                 knownConstTag.removeAll(keepingCapacity: true)
                 knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
@@ -2375,7 +2379,7 @@ public enum AOTEmitter {
                 continue
             }
             if let ieSw = intIfElseChains[pc] {
-                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL();\n"; mayBeSra.removeAll(keepingCapacity: true) }
+                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL(\(sraLive));\n"; mayBeSra.removeAll(keepingCapacity: true) }
                 knownConstTag.removeAll(keepingCapacity: true)
                 knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
@@ -2383,7 +2387,7 @@ public enum AOTEmitter {
                 emitIntIfElseChain(ieSw, into: &out)
             }
             if let seSw = strIfElseChains[pc] {
-                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL();\n"; mayBeSra.removeAll(keepingCapacity: true) }
+                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL(\(sraLive));\n"; mayBeSra.removeAll(keepingCapacity: true) }
                 knownConstTag.removeAll(keepingCapacity: true)
                 knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
@@ -2393,7 +2397,7 @@ public enum AOTEmitter {
             if let svSpans = svSpansByStartPc[pc] {
                 for sp in svSpans {
                     if mayBeSra.contains(sp.objReg) {
-                        out += "    if (__builtin_expect(_sraRef_\(sp.objReg) != 0u, 0)) { CH_SRA_MAT_SLOT(_sraRef_\(sp.objReg) - 1u, \(sp.objReg)u); }\n"
+                        out += "    if (__builtin_expect(_sraRef_\(sp.objReg) != 0u, 0)) { CH_SRA_MAT_SLOT(\(sraLive), _sraRef_\(sp.objReg) - 1u, \(sp.objReg)u); }\n"
                     }
                     let entriesStr = sp.verifyEntries.map { entry -> String in
                         let packed = (entry.icIdx << 16) | (entry.isWrite ? UInt32(0x8000) : UInt32(0)) | UInt32(entry.slot & 0x7fff)
@@ -2407,7 +2411,7 @@ public enum AOTEmitter {
                 }
             }
             if let fis = fusedIterSteps[pc] {
-                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL();\n"; mayBeSra.removeAll(keepingCapacity: true) }
+                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL(\(sraLive));\n"; mayBeSra.removeAll(keepingCapacity: true) }
                 knownConstTag.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
                 if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
@@ -2513,12 +2517,12 @@ public enum AOTEmitter {
                     let tgt = pc + 1 + sbx
                     if sp.loopHeaderPcs.contains(tgt) {
                         if !mayBeSra.isEmpty {
-                            out += "    CH_SRA_MAT_ALL();\n"
+                            out += "    CH_SRA_MAT_ALL(\(sraLive));\n"
                             if op == UInt32(CH_OP_JMP.rawValue) { mayBeSra.removeAll(keepingCapacity: true) }
                         }
                     } else {
                         if (op == UInt32(CH_OP_JMP_FALSE.rawValue) || op == UInt32(CH_OP_JMP_TRUE.rawValue)) && mayBeSra.contains(a) {
-                            out += "    if (__builtin_expect(_sraRef_\(a) != 0u, 0)) { CH_SRA_MAT_SLOT(_sraRef_\(a) - 1u, \(a)u); }\n"
+                            out += "    if (__builtin_expect(_sraRef_\(a) != 0u, 0)) { CH_SRA_MAT_SLOT(\(sraLive), _sraRef_\(a) - 1u, \(a)u); }\n"
                             mayBeSra.remove(a)
                         }
                         if !mayBeSra.isEmpty {
@@ -2530,7 +2534,7 @@ public enum AOTEmitter {
                     }
                 } else if op == UInt32(CH_OP_SWITCH_INT.rawValue) || op == UInt32(CH_OP_SWITCH_STR.rawValue) {
                     if !mayBeSra.isEmpty {
-                        out += "    CH_SRA_MAT_ALL();\n"
+                        out += "    CH_SRA_MAT_ALL(\(sraLive));\n"
                         mayBeSra.removeAll(keepingCapacity: true)
                     }
                 } else if !mayBeSra.isEmpty {
@@ -2571,7 +2575,7 @@ public enum AOTEmitter {
                         }
                     }
                     for tr in sp.trackedRegs where mayBeSra.contains(tr) && lv.uses[idx].contains(tr) && !sraHandledUses.contains(tr) {
-                        out += "    if (__builtin_expect(_sraRef_\(tr) != 0u, 0)) { CH_SRA_MAT_SLOT(_sraRef_\(tr) - 1u, \(tr)u); }\n"
+                        out += "    if (__builtin_expect(_sraRef_\(tr) != 0u, 0)) { CH_SRA_MAT_SLOT(\(sraLive), _sraRef_\(tr) - 1u, \(tr)u); }\n"
                         mayBeSra.remove(tr)
                     }
                 }
@@ -3153,7 +3157,7 @@ public enum AOTEmitter {
                         out += "        }\n"
                         sraGpEmittedJump = true
                     }
-                    out += "        CH_SRA_MAT_SLOT(_gs, \(b)u);\n"
+                    out += "        CH_SRA_MAT_SLOT(\(sraLive), _gs, \(b)u);\n"
                     out += "    }\n"
                 }
                 if let slot = propSlot, mayBeCached.contains(slot) {
@@ -4066,13 +4070,18 @@ public enum AOTEmitter {
 
         // Single-frame exception unwind handler (handles try/catch inside this AOT frame,
         // or returns CH_DISPATCH_THROW to let AOT or interpreted caller unwind).
+        // Only the registers that a catch block reads are live here.
+        var catchLive = RegSet()
+        for cpc in catchPcs {
+            if let lv = liveness, let idx = pcToInstIdx[cpc] { catchLive.formUnion(lv.liveIn[idx]) } else { catchLive = allRegsMask }
+        }
         out += "L_unwind_throw:\n"
         if !catchPcs.isEmpty {
             out += "    if (fp->tryDepth > 0) {\n"
             out += "        ChTryHandler _h = ch_frame_try_stack(vm, fp)[--fp->tryDepth];\n"
-            emitSpill()
+            emitSpillMask(catchLive)
             out += "        fregs[_h.excReg] = vm->exception;\n"
-            emitReload()
+            emitReloadMask(catchLive)
             out += "        switch (_h.catchPc) {\n"
             for cpc in catchPcs.sorted() {
                 out += "            case \(cpc)u: goto L_pc_\(cpc);\n"
@@ -4086,9 +4095,9 @@ public enum AOTEmitter {
             out += "L_tdz_throw:\n"
             out += "    {\n"
             out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-            emitSpill("        ")
+            emitSpillMask(catchLive)
             out += "        int32_t _st = ch_slow_binary_op(vm, CH_OP_LOAD_CELL, CH_ETAG_EMPTY, CH_ETAG_EMPTY, &_out);\n"
-            emitReload("        ")
+            emitReloadMask(catchLive)
             out += "        if (_st == CH_DISPATCH_THROW) goto L_unwind_throw;\n"
             out += "        CH_RET_ST(_st);\n"
             out += "    }\n"
@@ -4535,25 +4544,9 @@ public enum AOTEmitter {
         return result
     }
 
-    private static func spillCode(scalarRegs: RegSet, clearPropCache: Bool = false, mayBeSra: Set<Int> = [], extraRoot: String = "NULL", indent: String) -> String {
-        let bits = UInt32(truncatingIfNeeded: scalarRegs.w0 & 0x7fff_ffff)
-        var s = ""
-        s += "\(indent)CH_CLEAR_OBJ_CACHES();\n"
-        if clearPropCache { s += "\(indent)_propValidMask = 0u;\n" }
-        s += "\(indent)CH_ENSURE_FRAME();\n"
-        s += "\(indent)CH_SET_LIVE_MASK(\(bits)u);\n"
-        scalarRegs.forEach { r in s += "\(indent)fregs[\(r)] = r\(r);\n" }
-        s += "\(indent)vm->fp = fp;\n"
-        if !mayBeSra.isEmpty {
-            let orExpr = mayBeSra.sorted().map { "_sraRef_\($0)" }.joined(separator: " | ")
-            s += "\(indent)if (__builtin_expect((\(orExpr)) != 0u, 0)) {\n"
-            s += "\(indent)    CH_SRA_MAT_SPILLED(~0ULL, \(extraRoot));\n"
-            scalarRegs.forEach { r in s += "\(indent)    r\(r) = fregs[\(r)];\n" }
-            s += "\(indent)}\n"
-        }
-        return s
-    }
-
+    /// Writes the registers in `mask` to the frame before a safepoint. `mask` must have only registers that are live
+    /// at this place: the C variable of a dead register can hold a pointer from before a GC.
+    // @ref LLP 0002#c-rooting-and-initialization -- a dead register in the frame is a stale GC root
     private static func spillCode(mask: RegSet, scalarRegs: RegSet, clearPropCache: Bool = false, mayBeSra: Set<Int> = [], extraRoot: String = "NULL", indent: String) -> String {
         let live = mask.intersection(scalarRegs)
         let bits = UInt32(truncatingIfNeeded: live.w0 & 0x7fff_ffff)
@@ -4571,14 +4564,6 @@ public enum AOTEmitter {
             live.forEach { r in s += "\(indent)    r\(r) = fregs[\(r)];\n" }
             s += "\(indent)}\n"
         }
-        return s
-    }
-
-    private static func reloadCode(scalarRegs: RegSet, indent: String) -> String {
-        var s = "\(indent)cage = vm->cageBase;\n"
-        s += "\(indent)_curClOff = fp->closure;\n"
-        s += "\(indent)CH_RELOAD_THIS();\n"
-        scalarRegs.forEach { r in s += "\(indent)r\(r) = fregs[\(r)];\n" }
         return s
     }
 
@@ -4678,7 +4663,7 @@ public enum AOTEmitter {
             // Before reading `_callee`/`_clOff`, materialize any OTHER live register aliasing `slot`
             // so overwriting `_sraSlots[slot]` on hit cannot run a cold GC while `_clOff` is live.
             for tr in sp.trackedRegs where tr != dst && mayBeSra.contains(tr) && liveOutMask.contains(tr) {
-                out += "        if (__builtin_expect(_sraRef_\(tr) == \(slot + 1)u, 0)) { CH_SRA_MAT_SLOT(\(slot)u, \(tr)u); }\n"
+                out += "        if (__builtin_expect(_sraRef_\(tr) == \(slot + 1)u, 0)) { CH_SRA_MAT_SLOT(\(spillMask.w0)ULL, \(slot)u, \(tr)u); }\n"
             }
         }
         if let atomId = methodAtom, let ic = icIdx {
@@ -4693,7 +4678,7 @@ public enum AOTEmitter {
                 out += "            if (__builtin_expect(ch_aot_sra_resolve_method(vm, cage, vm->picEpoch, _sraSlots[_cs].epoch, _sraSlots[_cs].shape, r\(calleeReg), &ics[\(ic)], &_callee), 1)) {\n"
                 out += "                _hit = 1;\n"
                 out += "            } else {\n"
-                out += "                CH_SRA_MAT_SLOT(_cs, \(calleeReg)u);\n"
+                out += "                CH_SRA_MAT_SLOT(\(spillMask.w0)ULL, _cs, \(calleeReg)u);\n"
                 out += "                _thisVal = r\(calleeReg);\n"
                 out += "                _hit = \(getMethodFn)(vm, fm, cage, vm->picEpoch, _thisVal, \(atomId)u, &ics[\(ic)], &_callee, &_accFn);\n"
                 out += "            }\n"
@@ -4705,7 +4690,7 @@ public enum AOTEmitter {
             }
             out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
             if sraThisTracked {
-                out += "            if (__builtin_expect(_sraRef_\(calleeReg) != 0u, 0)) { CH_SRA_MAT_SLOT(_sraRef_\(calleeReg) - 1u, \(calleeReg)u); _thisVal = r\(calleeReg); }\n"
+                out += "            if (__builtin_expect(_sraRef_\(calleeReg) != 0u, 0)) { CH_SRA_MAT_SLOT(\(spillMask.w0)ULL, _sraRef_\(calleeReg) - 1u, \(calleeReg)u); _thisVal = r\(calleeReg); }\n"
             }
             out += spillCode(mask: spillMask, scalarRegs: scalarRegs, clearPropCache: hasPropCache, mayBeSra: mayBeSra, indent: "            ")
             if !mayBeSra.isEmpty {
@@ -4730,7 +4715,7 @@ public enum AOTEmitter {
             let depthCheck = tco.isProperTailCall ? "" : " && (vm->aotDepth + _tcoDepth) < CH_AOT_MAX_DEPTH"
             out += "        if (__builtin_expect(_callee == (CH_PTAG_CLOSURE | (uint64_t)_curClOff) && vm->debugFlags == 0\(depthCheck), 1)) {\n"
             if sraPlan != nil {
-                out += "            CH_SRA_MAT_ALL();\n"
+                out += "            CH_SRA_MAT_ALL(\(spillMask.w0)ULL);\n"
                 if methodAtom != nil {
                     out += "            _thisVal = r\(calleeReg);\n"
                 } else if hasExplicitThis {
@@ -5011,10 +4996,10 @@ public enum AOTEmitter {
         if sraPlan != nil {
             let callExtraRoot = methodAtom != nil ? "&_callee" : "NULL"
             if hasTrackedThis, let trIdx = thisRegIdx {
-                out += "        if (__builtin_expect(_sraRef_\(trIdx) != 0u, 0)) { CH_SRA_MAT_SLOT_R(_sraRef_\(trIdx) - 1u, \(trIdx)u, \(callExtraRoot)); _thisVal = r\(trIdx); }\n"
+                out += "        if (__builtin_expect(_sraRef_\(trIdx) != 0u, 0)) { CH_SRA_MAT_SLOT_R(\(spillMask.w0)ULL, _sraRef_\(trIdx) - 1u, \(trIdx)u, \(callExtraRoot)); _thisVal = r\(trIdx); }\n"
             }
             for p in trackedArgIdxs {
-                out += "        if (__builtin_expect(_sraRef_\(argBase + p) != 0u, 0)) { CH_SRA_MAT_SLOT_R(_sraRef_\(argBase + p) - 1u, \(argBase + p)u, \(callExtraRoot));"
+                out += "        if (__builtin_expect(_sraRef_\(argBase + p) != 0u, 0)) { CH_SRA_MAT_SLOT_R(\(spillMask.w0)ULL, _sraRef_\(argBase + p) - 1u, \(argBase + p)u, \(callExtraRoot));"
                 if let trIdx = thisRegIdx { out += " _thisVal = r\(trIdx);" }
                 if methodAtom == nil { out += " _callee = r\(calleeReg);" }
                 out += " }\n"
@@ -5590,7 +5575,7 @@ public enum AOTEmitter {
         if let sp = sraPlan, let targetSlot = sp.producerSlotAtPc[ctorPc],
            let cLayouts = sp.constructLayoutsAtPc[ctorPc], !cLayouts.isEmpty {
             for tr in sp.trackedRegs where tr != dst && mayBeSra.contains(tr) && liveOutMask.contains(tr) {
-                out += "        if (__builtin_expect(_sraRef_\(tr) == \(targetSlot + 1)u, 0)) { CH_SRA_MAT_SLOT(\(targetSlot)u, \(tr)u); }\n"
+                out += "        if (__builtin_expect(_sraRef_\(tr) == \(targetSlot + 1)u, 0)) { CH_SRA_MAT_SLOT(\(spillMask.w0)ULL, \(targetSlot)u, \(tr)u); }\n"
             }
         }
         out += "        uint64_t _ctor = r\(calleeReg);\n"
@@ -7192,6 +7177,7 @@ public enum AOTEmitter {
         curFnId: Int,
         nregs: Int,
         scalarRegs: RegSet,
+        liveIn: RegSet,
         prefix: String,
         inlineLeaves: [InlineLeafSpec],
         sunkLoops: [SunkObjLoopSpec],
@@ -7268,8 +7254,17 @@ public enum AOTEmitter {
         case .guardedMultiRead(let bodyInsts, let joinPc):
             // Store unwrapped payload directly in resReg so any slow-path spill/reload roots it cleanly!
             out += "            r\(site.resReg) = _sv1;\n"
+            // The registers that are live before the call, and those that this code has written.
+            var valid = liveIn
+            valid.insert(site.resReg)
             for bIns in bodyInsts {
                 let ba = bIns.a, bb = bIns.b, bc = bIns.c
+                defer {
+                    valid.insert(ba)
+                    if bIns.op == UInt32(CH_OP_INC_REG.rawValue) || bIns.op == UInt32(CH_OP_DEC_REG.rawValue), bc == Int(CH_UPDATE_KEEP_OLD) {
+                        valid.insert(bb)
+                    }
+                }
                 switch bIns.op {
                 case UInt32(CH_OP_GET_PROP.rawValue):
                     if bb == site.resReg {
@@ -7278,9 +7273,9 @@ public enum AOTEmitter {
                         out += "            { uint64_t _out = CH_ETAG_UNDEFINED; uint32_t _accFn = 0;\n"
                         out += "              int _hit = ch_aot_get_prop(vm, cage, vm->picEpoch, r\(bb), &ics[\(bIns.extIC)], &_out, &_accFn);\n"
                         out += "              if (__builtin_expect(_hit != 1, 0)) {\n"
-                        out += spillCode(scalarRegs: scalarRegs, indent: "                  ")
+                        out += spillCode(mask: valid, scalarRegs: scalarRegs, indent: "                  ")
                         out += "                  int32_t _st = ch_aot_get_prop_slow(vm, fp, _hit, r\(bb), \(bIns.extAtom)u, &ics[\(bIns.extIC)], _accFn, &_out);\n"
-                        out += reloadCode(scalarRegs: scalarRegs, indent: "                  ")
+                        out += reloadCode(mask: valid, scalarRegs: scalarRegs, indent: "                  ")
                         out += checkStatusCode("_st", indent: "                  ")
                         out += "              }\n"
                         out += "              r\(ba) = _out; }\n"
@@ -7289,17 +7284,17 @@ public enum AOTEmitter {
                     out += "            if (__builtin_expect(ch_is_number(r\(ba)), 1)) { r\(ba) = ch_f64_to_u64_nonan(ch_u64_to_f64(r\(ba)) + 1.0); }\n"
                     out += "            else {\n"
                     if bIns.c == Int(CH_UPDATE_KEEP_OLD) {
-                        out += spillCode(scalarRegs: scalarRegs, indent: "                ")
+                        out += spillCode(mask: valid, scalarRegs: scalarRegs, indent: "                ")
                         out += "                uint64_t _old = CH_ETAG_UNDEFINED;\n"
                         out += "                int32_t _stOld = ch_slow_to_numeric(vm, r\(ba), &_old);\n"
-                        out += reloadCode(scalarRegs: scalarRegs, indent: "                ")
+                        out += reloadCode(mask: valid, scalarRegs: scalarRegs, indent: "                ")
                         out += checkStatusCode("_stOld", indent: "                ")
                         out += "                r\(bIns.b) = r\(ba) = _old;\n"
                     }
-                    out += spillCode(scalarRegs: scalarRegs, indent: "                ")
+                    out += spillCode(mask: valid, scalarRegs: scalarRegs, indent: "                ")
                     out += "                uint64_t _out = CH_ETAG_UNDEFINED;\n"
                     out += "                int32_t _st = ch_slow_binary_op(vm, CH_OP_INC_REG, r\(ba), CH_ETAG_UNDEFINED, &_out);\n"
-                    out += reloadCode(scalarRegs: scalarRegs, indent: "                ")
+                    out += reloadCode(mask: valid, scalarRegs: scalarRegs, indent: "                ")
                     out += checkStatusCode("_st", indent: "                ")
                     out += "                r\(ba) = _out;\n"
                     out += "            }\n"
@@ -7307,17 +7302,17 @@ public enum AOTEmitter {
                     out += "            if (__builtin_expect(ch_is_number(r\(ba)), 1)) { r\(ba) = ch_f64_to_u64_nonan(ch_u64_to_f64(r\(ba)) - 1.0); }\n"
                     out += "            else {\n"
                     if bIns.c == Int(CH_UPDATE_KEEP_OLD) {
-                        out += spillCode(scalarRegs: scalarRegs, indent: "                ")
+                        out += spillCode(mask: valid, scalarRegs: scalarRegs, indent: "                ")
                         out += "                uint64_t _old = CH_ETAG_UNDEFINED;\n"
                         out += "                int32_t _stOld = ch_slow_to_numeric(vm, r\(ba), &_old);\n"
-                        out += reloadCode(scalarRegs: scalarRegs, indent: "                ")
+                        out += reloadCode(mask: valid, scalarRegs: scalarRegs, indent: "                ")
                         out += checkStatusCode("_stOld", indent: "                ")
                         out += "                r\(bIns.b) = r\(ba) = _old;\n"
                     }
-                    out += spillCode(scalarRegs: scalarRegs, indent: "                ")
+                    out += spillCode(mask: valid, scalarRegs: scalarRegs, indent: "                ")
                     out += "                uint64_t _out = CH_ETAG_UNDEFINED;\n"
                     out += "                int32_t _st = ch_slow_binary_op(vm, CH_OP_DEC_REG, r\(ba), CH_ETAG_UNDEFINED, &_out);\n"
-                    out += reloadCode(scalarRegs: scalarRegs, indent: "                ")
+                    out += reloadCode(mask: valid, scalarRegs: scalarRegs, indent: "                ")
                     out += checkStatusCode("_st", indent: "                ")
                     out += "                r\(ba) = _out;\n"
                     out += "            }\n"
@@ -7326,9 +7321,9 @@ public enum AOTEmitter {
                     out += "            else {\n"
                     out += "                uint64_t _out = CH_ETAG_UNDEFINED;\n"
                     out += "                if (__builtin_expect(!ch_concat_str_fast(vm, r\(bb), r\(bc), &_out), 0)) {\n"
-                    out += spillCode(scalarRegs: scalarRegs, indent: "                    ")
+                    out += spillCode(mask: valid, scalarRegs: scalarRegs, indent: "                    ")
                     out += "                    int32_t _st = ch_slow_add(vm, r\(bb), r\(bc), &_out);\n"
-                    out += reloadCode(scalarRegs: scalarRegs, indent: "                    ")
+                    out += reloadCode(mask: valid, scalarRegs: scalarRegs, indent: "                    ")
                     out += checkStatusCode("_st", indent: "                    ")
                     out += "                }\n"
                     out += "                r\(ba) = _out;\n"
@@ -7337,10 +7332,10 @@ public enum AOTEmitter {
                     let opStr = bIns.op == UInt32(CH_OP_SUB.rawValue) ? "-" : "*"
                     out += "            if (__builtin_expect(ch_is_number(r\(bb)) && ch_is_number(r\(bc)), 1)) { r\(ba) = ch_f64_to_u64(ch_u64_to_f64(r\(bb)) \(opStr) ch_u64_to_f64(r\(bc))); }\n"
                     out += "            else {\n"
-                    out += spillCode(scalarRegs: scalarRegs, indent: "                ")
+                    out += spillCode(mask: valid, scalarRegs: scalarRegs, indent: "                ")
                     out += "                uint64_t _out = CH_ETAG_UNDEFINED;\n"
                     out += "                int32_t _st = ch_slow_binary_op(vm, \(bIns.op)u, r\(bb), r\(bc), &_out);\n"
-                    out += reloadCode(scalarRegs: scalarRegs, indent: "                ")
+                    out += reloadCode(mask: valid, scalarRegs: scalarRegs, indent: "                ")
                     out += checkStatusCode("_st", indent: "                ")
                     out += "                r\(ba) = _out;\n"
                     out += "            }\n"

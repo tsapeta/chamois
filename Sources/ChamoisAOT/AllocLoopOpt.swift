@@ -738,6 +738,8 @@ enum AllocLoopOpt {
         _ loop: FastAllocLoop,
         curFnId: Int,
         nregs: Int,
+        liveAfter: AOTEmitter.RegSet,
+        liveAtStart: AOTEmitter.RegSet,
         prefix: String,
         into out: inout String
     ) {
@@ -1698,6 +1700,15 @@ enum AllocLoopOpt {
         }
         out += "        }\n"
 
+        // `fp->pad = 0` makes the GC read all registers of the frame, so the dead ones must not have an old pointer.
+        // @ref LLP 0002#c-rooting-and-initialization -- a dead register in the frame is a stale GC root
+        func emitSpill(_ live: AOTEmitter.RegSet) {
+            for r in 0..<nregs { out += "                fregs[\(r)] = \(live.contains(r) ? "r\(r)" : "CH_ETAG_UNDEFINED");\n" }
+        }
+        func emitReload(_ live: AOTEmitter.RegSet) {
+            for r in 0..<nregs where live.contains(r) { out += "                r\(r) = fregs[\(r)];\n" }
+        }
+
         // 8. Normal loop exit: flush nurseryPtr, deferred upval cells, mutable globals, and unboxed int registers -> goto L_pc_<after>
         out += "        \(exitLbl): ;\n"
         out += "        vm->nurseryPtr = _nPtr;\n"
@@ -1719,13 +1730,13 @@ enum AllocLoopOpt {
             out += "            } else {\n"
             out += "                CH_ENSURE_FRAME();\n"
             out += "                fp->pad = 0u;\n"
-            for r in 0..<nregs { out += "                fregs[\(r)] = r\(r);\n" }
+            emitSpill(liveAfter)
             out += "                vm->fp = fp;\n"
             out += "                int32_t _st = ch_slow_set_global(vm, \(a)u, _gv_\(a), &ics[\(g.repIC)]);\n"
             out += "                cage = vm->cageBase;\n"
             out += "                _curClOff = fp->closure;\n"
             out += "                CH_RELOAD_THIS();\n"
-            for r in 0..<nregs { out += "                r\(r) = fregs[\(r)];\n" }
+            emitReload(liveAfter)
             out += "                if (__builtin_expect(_st != CH_DISPATCH_OK, 0)) { if (_st == CH_DISPATCH_THROW) goto L_unwind_throw; CH_RET_ST(_st); }\n"
             out += "            }\n"
             out += "        }\n"
@@ -1760,13 +1771,13 @@ enum AllocLoopOpt {
             out += "            } else {\n"
             out += "                CH_ENSURE_FRAME();\n"
             out += "                fp->pad = 0u;\n"
-            for r in 0..<nregs { out += "                fregs[\(r)] = r\(r);\n" }
+            emitSpill(liveAtStart)
             out += "                vm->fp = fp;\n"
             out += "                int32_t _st = ch_slow_set_global(vm, \(a)u, _snap_gv_\(a), &ics[\(g.repIC)]);\n"
             out += "                cage = vm->cageBase;\n"
             out += "                _curClOff = fp->closure;\n"
             out += "                CH_RELOAD_THIS();\n"
-            for r in 0..<nregs { out += "                r\(r) = fregs[\(r)];\n" }
+            emitReload(liveAtStart)
             out += "                if (__builtin_expect(_st != CH_DISPATCH_OK, 0)) { if (_st == CH_DISPATCH_THROW) goto L_unwind_throw; CH_RET_ST(_st); }\n"
             out += "            }\n"
             out += "        }\n"
