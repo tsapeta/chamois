@@ -108,11 +108,73 @@ private let stringBytesExpected = #"""
     1:5
     """#
 
+// Strings with different bytes that Swift compares as equal (canonical equivalence): "\u{e9}" and "e\u{301}"
+// are different JavaScript strings (`UTF8Key`). The expected string comes from Node.js.
+private let equivalentStringsScript = #"""
+    (function () {
+      var a = "\u00e9", b = "e\u0301", out = [];
+      function units(s) { return String(s).split("").map(function (c) { var n = c.charCodeAt(0); return n > 126 ? n.toString(16) : c; }).join(""); }
+      function add(name) { out.push(name + "=" + Array.prototype.slice.call(arguments, 1).map(units).join(" ")); }
+      // 1. String constants, property names, and function names.
+      var o = { "\u00e9": 1, "e\u0301": 2, x: 3 }; o[a] += 10; o[b] += 20;
+      add("constants", a.length, b.length, a === b, a < b, "\u00e9x", "e\u0301x"); add("object", o["\u00e9"], o["e\u0301"], Object.keys(o), JSON.stringify(o));
+      var f = { "\u00e9f": function () {}, "e\u0301f": function () {} }; add("names", f["\u00e9f"].name, f["e\u0301f"].name);
+      // 2. Lists of keys: for in, rest, Reflect.ownKeys, proxies, assign, and spread.
+      var keys = []; for (var k in o) keys.push(k); add("for in", keys);
+      var child = Object.create(o); child["e\u0301"] = 1; child["o\u0308"] = 1; o["\u00f6"] = 1; keys = []; for (k in child) keys.push(k); add("for in, prototype", keys);
+      var { "\u00e9": first, ...rest } = o; add("rest", first, JSON.stringify(rest));
+      var proxy = new Proxy({}, { ownKeys: function () { return [a, b]; }, getOwnPropertyDescriptor: function (t, k) { return { value: k.length, enumerable: true, configurable: true }; }, get: function (t, k) { return k.length; } });
+      add("proxy", Reflect.ownKeys(proxy), JSON.stringify(Object.assign({}, proxy)), JSON.stringify({ ...proxy })); keys = []; for (k in proxy) keys.push(k); add("for in, proxy", keys);
+      var { [b]: second, ...others } = proxy; add("rest, proxy", second, JSON.stringify(others));
+      // 3. Collections, symbols, and switch.
+      add("collections", new Set([a, b, a]).size, new Map([[a, 1], [b, 2]]).get(b), [a, b].indexOf(b), [a, b].includes("e\u0301"));
+      add("symbols", Symbol.for(a) === Symbol.for(b), Symbol.keyFor(Symbol.for(a)), Symbol.keyFor(Symbol.for(b)), Symbol.for("\u00e9") === Symbol.for(a));
+      function kind(s) { switch (s) { case "\u00e9": return 1; case "e\u0301": return 2; case "\u00f6": return 3; case "o\u0308": return 4; default: return 0; } }
+      add("switch", kind(a), kind(b), kind("\u00f6"), kind("o\u0308"), kind("e"));
+      // 4. Regular expressions with the same flags.
+      var r1 = new RegExp(a), r2 = new RegExp(b); add("regexp", r1.test(a), r1.test(b), r2.test(a), r2.test(b), r1.source, r2.source, /\u00e9/.test(b), "e\u0301\u00e9".replace(/\u00e9/, "-"), "\u00e9e\u0301".replace(new RegExp(b), "-"));
+      // 5. JSON with a list of keys and with a reviver.
+      add("stringify", JSON.stringify(o, [b]), JSON.stringify(o, [a, b, a]));
+      add("parse", JSON.stringify(JSON.parse('{"\u00e9":1,"e\u0301":[2,3],"o":{"o\u0308":4,"\u00f6":5}}', function (k, v) { return typeof v === "number" ? k.length + ":" + v : v; })));
+      // 6. Code that is compiled at run time.
+      add("Function", Function("return '" + a + "'")(), Function("return '" + b + "'")(), (0, eval)("'" + a + "'"), (0, eval)("'" + b + "'"), (0, eval)("['\u00e9', 'e\u0301'].join('|')"));
+      return out.join("\n");
+    })();
+    """#
+
+private let equivalentStringsExpected = #"""
+    constants=1 2 false false e9x e301x
+    object=11 22 e9,e301,x {"e9":11,"e301":22,"x":3}
+    names=e9f e301f
+    for in=e9,e301,x
+    for in, prototype=e301,o308,e9,x,f6
+    rest=11 {"e301":22,"x":3,"f6":1}
+    proxy=e9,e301 {"e9":1,"e301":2} {"e9":1,"e301":2}
+    for in, proxy=e9,e301
+    rest, proxy=2 {"e9":1}
+    collections=2 2 1 true
+    symbols=false e9 e301 true
+    switch=1 2 3 4 0
+    regexp=true false false true e9 e301 false e301- e9-
+    stringify={"e301":22} {"e9":11,"e301":22}
+    parse={"e9":"1:1","e301":["1:2","1:3"],"o":{"o308":"2:4","f6":"1:5"}}
+    Function=e9 e301 e9 e301 e9|e301
+    """#
+
 @Suite("String Bytes")
 struct StringBytesTests {
     @Test("join, templates, trim, repeat, case, and normalize of non-ASCII strings match Node.js (interpreter, mapped image, JIT, AOT with UBSan, GC stress)")
     func matchesNode() throws {
-        let bytecode = try JSCompiler.compile(stringBytesScript, moduleName: "stringbytes.js")
+        try check(stringBytesScript, stringBytesExpected, moduleName: "stringbytes.js")
+    }
+
+    @Test("canonically equivalent strings are different constants, keys, symbols, and patterns (interpreter, mapped image, JIT, AOT with UBSan, GC stress)")
+    func equivalentStringsMatchNode() throws {
+        try check(equivalentStringsScript, equivalentStringsExpected, moduleName: "equivalentstrings.js")
+    }
+
+    private func check(_ script: String, _ expected: String, moduleName: String) throws {
+        let bytecode = try JSCompiler.compile(script, moduleName: moduleName)
         let aotLib = try ClangAOTDriver.compileAndLoad(bytecode, ubsan: true)
         defer { withExtendedLifetime(aotLib) {} }
         let image = bytecode.serialized()
@@ -120,12 +182,13 @@ struct StringBytesTests {
             for (nurseryBytes, gcStress) in [(2 * 1024 * 1024, false), (4096, false), (32_768, true)] {
                 let vm = JSVM(nurseryBytes: nurseryBytes, oldSemiSpaceBytes: 8 * 1024 * 1024)
                 vm.jitEnabled = mode == "JIT"
+                vm.dynamicCodeCompiler = .javaScript
                 vm.heap.gcStress = gcStress
                 let loaded = mode == "mapped image"
-                    ? try vm.loadMappedModule(image.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }, sourceURL: "stringbytes.js")
-                    : try vm.loadModule(bytecode, sourceURL: "stringbytes.js")
+                    ? try vm.loadMappedModule(image.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }, sourceURL: moduleName)
+                    : try vm.loadModule(bytecode, sourceURL: moduleName)
                 if mode == "AOT" { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
-                let difference = textDifference(vm.readString(try vm.run(loaded)), stringBytesExpected)
+                let difference = textDifference(vm.readString(try vm.run(loaded)), expected)
                 #expect(difference == nil, "\(mode), nursery: \(nurseryBytes), GC stress: \(gcStress)")
             }
         }

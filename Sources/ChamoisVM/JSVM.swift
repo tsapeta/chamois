@@ -921,7 +921,7 @@ public final class JSVM: GCRootVisitor {
     static let errorDataAtomName = "\(internalPrefix)err_data"
 
     struct RegExpCacheKey: Hashable {
-        let pattern: String
+        let pattern: UTF8Key
         let flags: String
     }
     var regExpCache: [RegExpCacheKey: CompiledJSRegExp] = [:]
@@ -946,7 +946,7 @@ public final class JSVM: GCRootVisitor {
 
     // Symbol registries (CH_CELL_SYMBOL)
     var nextSymbolId: UInt32 = 1
-    var globalSymbolRegistry: [String: JSValue] = [:]
+    var globalSymbolRegistry: [UTF8Key: JSValue] = [:]
     var wellKnownSymbols: [String: JSValue] = [:]
     var oldSymbolByAtomId: [UInt32: JSValue] = [:]
     var localSymbolByAtomId: [UInt32: JSValue] = [:]

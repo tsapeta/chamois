@@ -72,7 +72,7 @@ public final class VMCheckpoint: @unchecked Sendable {
     let promiseHooks: PromiseHooks
 
     let nextSymbolId: UInt32
-    let globalSymbolRegistry: [String: JSValue]
+    let globalSymbolRegistry: [UTF8Key: JSValue]
     let wellKnownSymbols: [String: JSValue]
     let oldSymbolByAtomId: [UInt32: JSValue]
 

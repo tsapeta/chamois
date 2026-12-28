@@ -277,9 +277,9 @@ extension JSVM {
             }
 
             var dedupedIndices: [Int] = []
-            var seen: Set<String> = []
+            var seen: Set<UTF8Key> = []
             for i in 0..<sorted.count {
-                if seen.insert(sorted[i].name).inserted {
+                if seen.insert(UTF8Key(sorted[i].name)).inserted {
                     dedupedIndices.append(i)
                 }
             }

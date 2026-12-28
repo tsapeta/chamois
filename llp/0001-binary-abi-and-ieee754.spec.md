@@ -39,6 +39,10 @@ A string is WTF-8 bytes. An ASCII string indexes by byte, but a read of one UTF-
 - A GC can move or free the cell and give the offset to a different string. So `visitRoots` and `visitRootsFast` drop the entries in each minor and major GC (`clearUTF16DecodeCache`), as they drop the for-in and `Object.keys` caches. `resetEphemeralCachesForSnapshot` drops them before a checkpoint, a rollback, or a snapshot.
 - Strings of less than `utf16DecodeCacheMinBytes` (64) bytes get no entry. The C fast paths read only ASCII strings and do not use the cache.
 
+## String Keys
+
+Two JavaScript strings are equal only when their code units are equal. Swift `String` compares by canonical equivalence: `"\u{e9}"` and `"e\u{301}"` are equal in Swift and different in JavaScript. So sets and dictionaries that have JavaScript strings as keys (string constants of `.chbc` files, the RegExp cache, `Symbol.for`, lists of property names) use `UTF8Key`, which compares the UTF-8 bytes. `String` keys are only for names that Chamois itself defines.
+
 ## Strict Aliasing and UBSan
 
 All C11 code (`Dispatch.c`, `GC.c`, `JSON.c`, `RegExp.c`, `Platform.c`, and `AOTEmitter` output) must remain clean under Clang UndefinedBehaviorSanitizer:

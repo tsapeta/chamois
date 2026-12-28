@@ -2,24 +2,6 @@ import CChamoisABI
 import ChamoisCore
 import Foundation
 
-/// Byte-exact UTF-8 dictionary key (avoids Swift `String` Unicode canonical equivalence collapsing distinct JS strings).
-private struct RawUTF8Key: Hashable, Sendable {
-    let value: String
-    @inline(__always)
-    init(_ value: String) { self.value = value }
-    @inline(__always)
-    static func == (lhs: RawUTF8Key, rhs: RawUTF8Key) -> Bool {
-        lhs.value.utf8.count == rhs.value.utf8.count && lhs.value.utf8.elementsEqual(rhs.value.utf8)
-    }
-    @inline(__always)
-    func hash(into hasher: inout Hasher) {
-        var copy = value
-        copy.withUTF8 { buf in
-            hasher.combine(bytes: UnsafeRawBufferPointer(buf))
-        }
-    }
-}
-
 extension DynamicCodeCompiler {
     /// The Chamois JavaScript compiler, for `JSVM.dynamicCodeCompiler` (`eval`, `Function`, and lazy dev functions).
     public static let javaScript = DynamicCodeCompiler(
@@ -39,9 +21,9 @@ extension DynamicCodeCompiler {
 public final class JSCompiler {
     private var functions: [FunctionBytecode] = []
     private var strings: [String] = []
-    private var stringMap: [RawUTF8Key: UInt16] = [:]
+    private var stringMap: [UTF8Key: UInt16] = [:]
     private var atoms: [String] = []
-    private var atomMap: [RawUTF8Key: UInt16] = [:]
+    private var atomMap: [UTF8Key: UInt16] = [:]
     private var literalObjects: [LiteralObjectDesc] = []
     private var literalArrays: [LiteralArrayDesc] = []
     private var literalObjEntries: [LiteralObjEntry] = []
@@ -348,7 +330,7 @@ public final class JSCompiler {
     /// Strings and atoms have 16-bit operands. Past 65,536 the ids wrap, and `finishModule`
     /// throws before anything uses them.
     private func internString(_ s: String) -> UInt16 {
-        let key = RawUTF8Key(s)
+        let key = UTF8Key(s)
         if let idx = stringMap[key] { return idx }
         let idx = UInt16(truncatingIfNeeded: strings.count)
         strings.append(s)
@@ -357,7 +339,7 @@ public final class JSCompiler {
     }
 
     func internAtom(_ s: String) -> UInt16 {
-        let key = RawUTF8Key(s)
+        let key = UTF8Key(s)
         if let idx = atomMap[key] { return idx }
         let idx = UInt16(truncatingIfNeeded: atoms.count)
         atoms.append(s)
@@ -6811,7 +6793,7 @@ public final class JSCompiler {
         var intCases: [Int32: Int] = [:]
         var minIntVal: Int32 = Int32.max
         var maxIntVal: Int32 = Int32.min
-        var strSeen: Set<String> = []
+        var strSeen: Set<UTF8Key> = []
         var strCases: [(String, Int)] = []
         for (idx, c) in cases.enumerated() {
             if let test = c.test {
@@ -6825,7 +6807,7 @@ public final class JSCompiler {
                     allInts = false
                 }
                 if allStrings, case .string(let sv) = test {
-                    if strSeen.insert(sv).inserted {
+                    if strSeen.insert(UTF8Key(sv)).inserted {
                         strCases.append((sv, idx))
                     }
                 } else {
@@ -7142,12 +7124,12 @@ public final class JSCompiler {
     private func emitObjectExpr(entries: [(String, Expr)], into dst: UInt8, fb: FuncBuilder, savedReg: UInt8) throws {
         var prefixCount = 0
         if entries.count >= 2 {
-            var seenKeys = Set<RawUTF8Key>()
+            var seenKeys = Set<UTF8Key>()
             seenKeys.reserveCapacity(min(entries.count, 255))
             for (k, v) in entries {
                 if prefixCount >= 255 { break }
                 guard Self.isSafeLiteralPropKey(k), Self.isConstantLiteralExpr(v) else { break }
-                let rk = RawUTF8Key(k)
+                let rk = UTF8Key(k)
                 if !seenKeys.insert(rk).inserted { break }
                 prefixCount += 1
             }
@@ -7166,12 +7148,12 @@ public final class JSCompiler {
             let canDeferAlloc: Bool = {
                 guard entries.count >= 2 && entries.count <= 6,
                       Int(fb.nextReg) + entries.count < 235 else { return false }
-                var seenKeys = Set<RawUTF8Key>()
+                var seenKeys = Set<UTF8Key>()
                 seenKeys.reserveCapacity(entries.count)
                 for (k, v) in entries {
                     guard Self.isSafeLiteralPropKey(k) else { return false }
                     if case .functionExpr(_, _, _, _, _, _, _, true, _, _, _, _, _) = v { return false }
-                    if !seenKeys.insert(RawUTF8Key(k)).inserted { return false }
+                    if !seenKeys.insert(UTF8Key(k)).inserted { return false }
                 }
                 return true
             }()
@@ -7246,13 +7228,13 @@ public final class JSCompiler {
         let spreadEstCap = hasSpreadItem ? min(max((items.count - spreadCount) + spreadCount * 8, 8), 32) : items.count
         var prefixPairs: [(String, Expr)] = []
         if items.count >= 2 {
-            var seenKeys = Set<RawUTF8Key>()
+            var seenKeys = Set<UTF8Key>()
             for item in items {
                 if prefixPairs.count >= 255 { break }
                 guard case .staticProp(let k, let v) = item,
                       Self.isSafeLiteralPropKey(k),
                       Self.isConstantLiteralExpr(v) else { break }
-                let rk = RawUTF8Key(k)
+                let rk = UTF8Key(k)
                 if !seenKeys.insert(rk).inserted { break }
                 prefixPairs.append((k, v))
             }

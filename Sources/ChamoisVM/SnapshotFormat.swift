@@ -1749,8 +1749,8 @@ private extension JSVM {
 
         w.writeU32(nextSymbolId)
         w.writeU32(UInt32(globalSymbolRegistry.count))
-        for k in globalSymbolRegistry.keys.sorted() {
-            w.writeString(k)
+        for k in globalSymbolRegistry.keys.sorted(by: { $0.value.utf8.lexicographicallyPrecedes($1.value.utf8) }) {
+            w.writeString(k.value)
             w.writeJSValue(globalSymbolRegistry[k]!)
         }
         w.writeU32(UInt32(wellKnownSymbols.count))
@@ -3021,7 +3021,7 @@ private extension JSVM {
         let gsrCount = Int(try r.readU32())
         for _ in 0..<gsrCount {
             let k = try r.readString()
-            globalSymbolRegistry[k] = try r.readJSValue()
+            globalSymbolRegistry[UTF8Key(k)] = try r.readJSValue()
         }
         wellKnownSymbols.removeAll(keepingCapacity: true)
         let wksCount = Int(try r.readU32())

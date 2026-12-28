@@ -3866,7 +3866,7 @@ extension JSVM {
             let outArr = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let outIdx = vm.pushTempRoot(outArr)
             defer { vm.popTempRoots(to: mark) }
-            var seen: Set<String> = []
+            var seen: Set<UTF8Key> = []
             var keyFromProto = false
             var steps = 0
             while steps < 64 {
@@ -3878,8 +3878,7 @@ extension JSVM {
                 for i in 0..<len {
                     let k = vm.getIndexedElement(vm.tempRoot(at: keysIdx), index: i)
                     let kIdx = vm.pushTempRoot(k)
-                    if let ks = vm.readString(k), !seen.contains(ks) {
-                        seen.insert(ks)
+                    if let ks = vm.readString(k), seen.insert(UTF8Key(ks)).inserted {
                         let isEnum: Bool
                         if vm.isProxyValue(vm.tempRoot(at: curIdx)) {
                             if let desc = try vm.getOwnPropertyDescriptorInfo(vm.tempRoot(at: curIdx), key: ks) {
@@ -4379,13 +4378,13 @@ extension JSVM {
             let outPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
             let outIdx = vm.pushTempRoot(.object(outPtr))
             defer { vm.popTempRoots(to: mark) }
-            var excluded: Set<String> = []
+            var excluded: Set<UTF8Key> = []
             if exclIdx >= 0 {
                 let exclArr = vm.tempRoot(at: exclIdx)
                 let elen = vm.getArrayLikeLength(exclArr)
                 for i in 0..<elen {
                     let k = vm.getIndexedElement(vm.tempRoot(at: exclIdx), index: i)
-                    excluded.insert(try vm.toPropertyKey(k))
+                    excluded.insert(UTF8Key(try vm.toPropertyKey(k)))
                 }
             }
             if vm.isProxyValue(vm.tempRoot(at: mark)) {
@@ -4395,7 +4394,7 @@ extension JSVM {
                 for i in 0..<len {
                     let k = vm.getIndexedElement(vm.tempRoot(at: akIdx), index: i)
                     let ks = try vm.toPropertyKey(k)
-                    if excluded.contains(ks) { continue }
+                    if excluded.contains(UTF8Key(ks)) { continue }
                     if let desc = try vm.proxyGetOwnPropertyDescriptor(proxy: vm.tempRoot(at: mark), key: ks) {
                         let isEnum: Bool
                         switch desc {
@@ -4415,7 +4414,7 @@ extension JSVM {
             let klen = vm.getArrayLikeLength(keysArr)
             for i in 0..<klen {
                 let kVal = vm.getIndexedElement(vm.tempRoot(at: keysIdx), index: i)
-                if let ks = vm.readString(kVal), !excluded.contains(ks) {
+                if let ks = vm.readString(kVal), !excluded.contains(UTF8Key(ks)) {
                     let atom = vm.internAtom(ks)
                     let v = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: atom)
                     try vm.defineOwnProperty(vm.tempRoot(at: outIdx), atomId: atom, value: v, attrs: .defaultData)
@@ -4427,7 +4426,7 @@ extension JSVM {
             for i in 0..<slen {
                 let sym = vm.getIndexedElement(vm.tempRoot(at: symsIdx), index: i)
                 let ks = try vm.toPropertyKey(sym)
-                if !excluded.contains(ks),
+                if !excluded.contains(UTF8Key(ks)),
                    let attrs = vm.getOwnPropertyAttrs(vm.tempRoot(at: mark), key: ks),
                    attrs.contains(.enumerable) {
                     let atom = vm.internAtom(ks)
@@ -5510,12 +5509,12 @@ extension JSVM {
             let outIdx = pushTempRoot(out)
             defer { popTempRoots(to: akIdx) }
             let len = getArrayLikeLength(tempRoot(at: akIdx))
-            var seen = Set<String>()
+            var seen = Set<UTF8Key>()
             seen.reserveCapacity(len)
             for i in 0..<len {
                 let k = getIndexedElement(tempRoot(at: akIdx), index: i)
                 if k.isString, let s = readString(k) {
-                    if seen.insert(s).inserted {
+                    if seen.insert(UTF8Key(s)).inserted {
                         try arrayPush(arrayVal: tempRoot(at: outIdx), element: k)
                     }
                 }

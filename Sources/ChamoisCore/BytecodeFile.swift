@@ -1076,14 +1076,15 @@ extension BytecodeModule {
 
         // Unified UTF-8 interning across atoms, strings, and function names shrinks the UTF-8 blob
         // and keeps hot pages dense, while cold `sourceText` stays appended at the tail.
-        var utf8Intern: [String: (UInt32, UInt32)] = [:]
+        var utf8Intern: [UTF8Key: (UInt32, UInt32)] = [:]
         utf8Intern.reserveCapacity(atoms.count + strings.count)
         @inline(__always)
         func internUTF8(_ s: String) -> (UInt32, UInt32) {
             if s.isEmpty { return (0, 0) }
-            if let existing = utf8Intern[s] { return existing }
+            let key = UTF8Key(s)
+            if let existing = utf8Intern[key] { return existing }
             let entry = appendUTF8(s)
-            utf8Intern[s] = entry
+            utf8Intern[key] = entry
             return entry
         }
 
@@ -1096,7 +1097,7 @@ extension BytecodeModule {
         for s in strings { stringEntries.append(internUTF8(s)) }
 
         var uniqueNames: [(UInt32, UInt32)] = []
-        var uniqueNameMap: [String: UInt32] = [:]
+        var uniqueNameMap: [UTF8Key: UInt32] = [:]
         var fnNameIndices: [UInt32] = []
         var nameEntries: [(UInt32, UInt32)] = []
         fnNameIndices.reserveCapacity(functions.count)
@@ -1105,14 +1106,14 @@ extension BytecodeModule {
             if fn.name.isEmpty {
                 fnNameIndices.append(0)
                 nameEntries.append((0, 0))
-            } else if let idx = uniqueNameMap[fn.name] {
+            } else if let idx = uniqueNameMap[UTF8Key(fn.name)] {
                 fnNameIndices.append(idx)
                 nameEntries.append(uniqueNames[Int(idx - 1)])
             } else {
                 let span = internUTF8(fn.name)
                 uniqueNames.append(span)
                 let idx = UInt32(uniqueNames.count)
-                uniqueNameMap[fn.name] = idx
+                uniqueNameMap[UTF8Key(fn.name)] = idx
                 fnNameIndices.append(idx)
                 nameEntries.append(span)
             }

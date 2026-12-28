@@ -176,11 +176,11 @@ extension JSVM {
 
     public func symbolFor(_ key: String) throws -> JSValue {
         try withBoundary {
-            if let existing = globalSymbolRegistry[key] {
+            if let existing = globalSymbolRegistry[UTF8Key(key)] {
                 return existing
             }
             let sym = try allocSymbolLocked(description: key, isRegistered: true, oldGen: true)
-            globalSymbolRegistry[key] = sym
+            globalSymbolRegistry[UTF8Key(key)] = sym
             return sym
         }
     }
@@ -4466,7 +4466,7 @@ extension JSVM {
             let outIdx = pushTempRoot(outArr)
             defer { popTempRoots(to: mark) }
 
-            var seen = Set<String>()
+            var seen = Set<UTF8Key>()
             var cur = tempRoot(at: startIdx)
             var depth = 0
             while depth < 64 && !cur.isNull && !cur.isUndefined {
@@ -4476,7 +4476,7 @@ extension JSVM {
                 let len = getArrayLikeLength(tempRoot(at: namesIdx))
                 for i in 0..<len {
                     let k = getIndexedElement(tempRoot(at: namesIdx), index: i)
-                    if k.isString, let s = readString(k), seen.insert(s).inserted {
+                    if k.isString, let s = readString(k), seen.insert(UTF8Key(s)).inserted {
                         try arrayPush(arrayVal: tempRoot(at: outIdx), element: k)
                     }
                 }

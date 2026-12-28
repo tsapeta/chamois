@@ -313,7 +313,7 @@ extension JSVM {
     }
 
     func compileRegExpCached(pattern: String, flags: String) throws -> CompiledJSRegExp {
-        let key = RegExpCacheKey(pattern: pattern, flags: flags)
+        let key = RegExpCacheKey(pattern: UTF8Key(pattern), flags: flags)
         if let cached = regExpCache[key] {
             return cached
         }

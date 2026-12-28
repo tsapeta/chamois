@@ -525,7 +525,7 @@ extension JSVM {
     private enum JsonSnapshot {
         case primitive(valIdx: Int, rawSource: String?)
         case array(valIdx: Int, elems: [JsonSnapshot])
-        case object(valIdx: Int, props: [String: JsonSnapshot])
+        case object(valIdx: Int, props: [UTF8Key: JsonSnapshot])
 
         var valIdx: Int {
             switch self {
@@ -552,17 +552,17 @@ extension JSVM {
             }
             return .array(valIdx: vIdx, elems: elems)
         }
-        var objSrcMap: [String: JsonSourceNode] = [:]
+        var objSrcMap: [UTF8Key: JsonSourceNode] = [:]
         if case .object(let pairs) = source {
-            for (k, v) in pairs { objSrcMap[k] = v }
+            for (k, v) in pairs { objSrcMap[UTF8Key(k)] = v }
         }
-        var props: [String: JsonSnapshot] = [:]
+        var props: [UTF8Key: JsonSnapshot] = [:]
         if let ptr = val.asPtr, !ptr.isNull {
             let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
             if UInt32(hdr.kind) == CH_CELL_OBJECT {
                 let entries = shapes.orderedEntries(of: hdr.extra, enumerableOnly: true)
                 for (atomId, _) in entries {
-                    let key = atomName(atomId)
+                    let key = UTF8Key(atomName(atomId))
                     let pv = getProperty(tempRoot(at: vIdx), atomId: atomId)
                     props[key] = buildJsonSnapshot(pv, source: objSrcMap[key])
                 }
@@ -634,14 +634,14 @@ extension JSVM {
                     }
                 }
             } else {
-                let objSnapMap: [String: JsonSnapshot]? = if case .object(_, let m) = matchedSnap { m } else { nil }
+                let objSnapMap: [UTF8Key: JsonSnapshot]? = if case .object(_, let m) = matchedSnap { m } else { nil }
                 let keysArr = try ownPropertyNamesArray(tempRoot(at: valMark), onlyEnumerable: true)
                 let keysIdx = pushTempRoot(keysArr)
                 let kLen = getArrayLikeLength(keysArr)
                 for i in 0..<kLen {
                     let kVal = getIndexedElement(tempRoot(at: keysIdx), index: i)
                     guard let propName = readString(kVal) else { continue }
-                    let newElem = try internalizeJsonProperty(holderIdx: valMark, name: propName, reviverIdx: reviverIdx, snapshot: objSnapMap?[propName])
+                    let newElem = try internalizeJsonProperty(holderIdx: valMark, name: propName, reviverIdx: reviverIdx, snapshot: objSnapMap?[UTF8Key(propName)])
                     let curObj = tempRoot(at: valMark)
                     if newElem.isUndefined {
                         _ = try deletePropertyThrowing(curObj, atomId: internAtom(propName))
@@ -671,7 +671,7 @@ extension JSVM {
         if try !isFunc && isArrayThrowing(tempRoot(at: repIdx)) {
             let lenVal = try getPropertyThrowing(tempRoot(at: repIdx), atomId: internAtom("length"))
             let len = Int(min(try toLengthThrowing(lenVal), Double(Int.max)))
-            var seen: Set<String> = []
+            var seen: Set<UTF8Key> = []
             var list: [String] = []
             for i in 0..<len {
                 let ev = try getPropertyThrowing(tempRoot(at: repIdx), atomId: internAtom(String(i)))
@@ -692,8 +692,7 @@ extension JSVM {
                     s = nil
                 }
                 popTempRoots(to: evIdx)
-                if let s, !seen.contains(s) {
-                    seen.insert(s)
+                if let s, seen.insert(UTF8Key(s)).inserted {
                     list.append(s)
                 }
             }
