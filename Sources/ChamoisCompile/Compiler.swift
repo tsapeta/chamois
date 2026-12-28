@@ -5672,6 +5672,26 @@ public final class JSCompiler {
         }
     }
 
+    /// Method call arguments that `CALL_METHOD` may evaluate before it reads the method
+    /// (ES 13.3.6.1 reads the method first). A new function, RegExp, array, or object is not visible
+    /// to the code that finds the method, so the order makes no difference for these literals.
+    private static func isEffectFreeArgument(_ expr: Expr) -> Bool {
+        switch expr {
+        case .functionExpr, .hole:
+            return true
+        case .call(.identifier("__ch_regexp"), let args):
+            return args.allSatisfy { if case .string = $0 { return true } else { return false } }
+        case .array(let items):
+            return items.allSatisfy(isEffectFreeArgument)
+        case .object(let props):
+            return props.allSatisfy { isEffectFreeArgument($0.1) }
+        case .ternary(let condition, let then, let otherwise):
+            return isEffectFreeArgument(condition) && isEffectFreeArgument(then) && isEffectFreeArgument(otherwise)
+        default:
+            return isSideEffectFree(expr)
+        }
+    }
+
     private static func compoundOpcode(_ op: AssignOp) -> ChOpcode {
         switch op {
         case .addAssign: return CH_OP_ADD
@@ -8202,7 +8222,7 @@ public final class JSCompiler {
                 try emitExpr(.call(.member(callee, "apply"), [.undefined, .array(args)]), into: dst, fb: fb)
             }
         } else if case .member(let receiver, let method) = callee {
-            if !args.isEmpty && !args.allSatisfy({ Self.isSideEffectFree($0) }) {
+            if !args.isEmpty && !args.allSatisfy({ Self.isEffectFreeArgument($0) }) {
                 // ES 13.3.6.1: evaluate receiver & look up property BEFORE evaluating side-effecting arguments
                 let base = try fb.allocContiguous(2 + args.count)
                 try emitExpr(receiver, into: base &+ 1, fb: fb)
