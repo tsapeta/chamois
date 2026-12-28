@@ -356,7 +356,7 @@ public final class JSCompiler {
         return idx
     }
 
-    private func internAtom(_ s: String) -> UInt16 {
+    func internAtom(_ s: String) -> UInt16 {
         let key = RawUTF8Key(s)
         if let idx = atomMap[key] { return idx }
         let idx = UInt16(truncatingIfNeeded: atoms.count)
@@ -484,13 +484,13 @@ public final class JSCompiler {
 
     // MARK: - Per-Function Codegen Context
 
-    private enum EvalVarMode {
+    enum EvalVarMode {
         case none
         case globalSloppy
         case localSloppy
     }
 
-    private final class FuncBuilder {
+    final class FuncBuilder {
         struct Local {
             let name: String
             let reg: UInt8
@@ -523,13 +523,28 @@ public final class JSCompiler {
             let isBlock: Bool
             let label: String?
             var iterReg: UInt8? = nil
+            /// `for await`: the code that closes the iterator awaits the result of `return()`.
+            var isAsyncIter = false
+            /// Unique in the function (`StepState.ReturnKey`).
+            var id = 0
             var breakJumps: [Int] = []
             var continueJumps: [Int] = []
         }
+        /// A `try` whose handler is active in the code that the compiler emits now.
         struct TryContext {
-            let loopDepth: Int
-            let hasTryHandler: Bool
+            /// Unique in the function (`StepState.ReturnKey`).
+            let id: Int
             let finallyBody: [Stmt]?
+            /// Array destructuring: the iterator to close when `generator.return(v)` ends the
+            /// pattern, and the register that is true when the iterator is done.
+            let pendingIter: (iterReg: UInt8, doneReg: UInt8)?
+            // The scope of the `try` statement. Each jump out of the `try` gets a copy of the
+            // `finally` block, and the copy must see this scope and not the scope of the jump.
+            let loopDepth: Int
+            let localsCount: Int
+            let scopeDepth: Int
+            let localWithDepth: Int
+            let activeLabels: Set<String>
         }
 
         let name: String
@@ -575,9 +590,9 @@ public final class JSCompiler {
         var scopeDepth: Int = 0
         var nextReg: UInt8 = 0
         var maxRegs: UInt8 = 0
-        /// Functions with more `var` and function declarations than registers keep some of them as
-        /// cells in an environment array: the register `envReg` holds the array, and `spillSlots`
-        /// maps each spilled name to its slot. Nested functions capture these cells like any other
+        /// Functions with more declarations than registers keep some of them as cells in an
+        /// environment array: the register `envReg` holds the array, and `spillSlots` maps each
+        /// spilled name to its slot. Nested functions capture these cells like any other
         /// boxed local, so only this function's own accesses go through the array.
         var envReg: UInt8? = nil
         var spillSlots: [String: Int] = [:]
@@ -598,6 +613,28 @@ public final class JSCompiler {
         }
         var loopStack: [LoopPatch] = []
         var tryStack: [TryContext] = []
+        private var nextContextId = 1
+
+        func pushLoop(_ loop: LoopPatch) {
+            var loop = loop
+            loop.id = nextContextId
+            nextContextId += 1
+            loopStack.append(loop)
+        }
+
+        /// Call it right after the ENTER_TRY instruction.
+        func pushTry(finallyBody: [Stmt]? = nil, pendingIter: (iterReg: UInt8, doneReg: UInt8)? = nil) {
+            tryStack.append(TryContext(
+                id: nextContextId, finallyBody: finallyBody, pendingIter: pendingIter,
+                loopDepth: loopStack.count, localsCount: locals.count, scopeDepth: scopeDepth,
+                localWithDepth: localWithDepth, activeLabels: activeLabels
+            ))
+            nextContextId += 1
+            // The VM ignores a handler above this limit, so the code would not catch the error.
+            if tryStack.count > Int(CH_MAX_TRY_DEPTH) && operandOverflow == nil {
+                operandOverflow = "nested try blocks"
+            }
+        }
         var finallyCompStack: [(outer: UInt8, inner: UInt8)] = []
         var pendingLabel: String? = nil
         var activeLabels: Set<String> = []
@@ -608,7 +645,15 @@ public final class JSCompiler {
         var derivedClassName: String? = nil
         var superClassExpr: Expr? = nil
         var homeObjectExpr: Expr? = nil
-        var synthThisExpr: Expr? = nil
+        /// Set while the compiler emits the step function of an async function or generator.
+        var step: StepState? = nil
+        /// This function has a step function that uses its parameters directly (`beginStep`).
+        var sharesParamsWithStep = false
+        /// Parameters of the outer function that `var` and function declarations of this step
+        /// function name. They are not new variables.
+        var sharedParams: Set<String> = []
+        /// The body of an `async` function without `await`: `return` makes a promise.
+        var returnsPromise = false
         var derivedFieldInitStmts: [Stmt] = []
         var currentClassCtorName: String? = nil
 
@@ -2441,12 +2486,11 @@ public final class JSCompiler {
         return stmts.contains(where: scanStmt)
     }
 
-    /// The name that stack traces and profiles show for a function. The step function of a
-    /// lowered async function or generator (AsyncLowering, GeneratorLowering) gets the name of
-    /// the user's function that it implements. Script code cannot read the name of a step
-    /// function.
-    private static func traceName(_ name: String, params: [String], parent: FuncBuilder?) -> String {
-        guard name == "$ch_a_step" || params.first == "$ch_g_cmd" else { return name }
+    /// The name that stack traces and profiles show for a function. The step function of an async
+    /// function or generator (ResumableFunctions.swift) gets the name of the user's function that it
+    /// implements. Script code cannot read the name of a step function.
+    private static func traceName(_ name: String, parent: FuncBuilder?) -> String {
+        guard ResumableFunctions.Kind(stepName: name) != nil else { return name }
         var p = parent
         while let cur = p {
             if cur.isTopLevel { break }
@@ -2478,7 +2522,7 @@ public final class JSCompiler {
         }
     }
 
-    private static func collectHoistedVars(in stmts: [Stmt]) -> [String] {
+    static func collectHoistedVars(in stmts: [Stmt]) -> [String] {
         var result: [String] = []
         var seen: Set<String> = []
         func visit(_ s: Stmt) {
@@ -2981,70 +3025,57 @@ public final class JSCompiler {
             }
         }
         let functionsAtStart = functions.count
+        /// Drops the functions of a failed attempt, so this function keeps its id.
+        func discardAttempt() {
+            for id in functionsAtStart..<functions.count {
+                upvalueTables[id] = nil
+                closureTargets[id] = nil
+            }
+            functions.removeSubrange(functionsAtStart...)
+        }
+        func attempt(_ body: [Stmt], reservesLongJumps: Bool = false) throws -> Int {
+            do {
+                return try compileFunctionOnce(
+                    name: name,
+                    params: params,
+                    formalLength: formalLength,
+                    restParam: restParam,
+                    body: body,
+                    parent: parent,
+                    isTopLevel: isTopLevel,
+                    isArrow: isArrow,
+                    isClassConstructor: isClassConstructor,
+                    isNonConstructor: isNonConstructor,
+                    hasNonSimpleParams: hasNonSimpleParams,
+                    generatorKind: generatorKind,
+                    forceStrict: forceStrict,
+                    derivedClassName: derivedClassName,
+                    superClassExpr: superClassExpr,
+                    homeObjectExpr: homeObjectExpr,
+                    derivedFieldInitStmts: derivedFieldInitStmts,
+                    currentClassCtorName: currentClassCtorName,
+                    selfBindingName: selfBindingName,
+                    inClassField: inClassField,
+                    evalContext: evalContext,
+                    sourceText: sourceText,
+                    typeHints: typeHints,
+                    debugEvalWriteback: debugEvalWriteback,
+                    reservesLongJumps: reservesLongJumps
+                )
+            } catch is StepNeedsLongJumps where !reservesLongJumps {
+                discardAttempt()
+                return try attempt(body, reservesLongJumps: true)
+            }
+        }
         do {
-            return try compileFunctionOnce(
-                name: name,
-                params: params,
-                formalLength: formalLength,
-                restParam: restParam,
-                body: body,
-                parent: parent,
-                isTopLevel: isTopLevel,
-                isArrow: isArrow,
-                isClassConstructor: isClassConstructor,
-                isNonConstructor: isNonConstructor,
-                hasNonSimpleParams: hasNonSimpleParams,
-                generatorKind: generatorKind,
-                forceStrict: forceStrict,
-                derivedClassName: derivedClassName,
-                superClassExpr: superClassExpr,
-                homeObjectExpr: homeObjectExpr,
-                derivedFieldInitStmts: derivedFieldInitStmts,
-                currentClassCtorName: currentClassCtorName,
-                selfBindingName: selfBindingName,
-                inClassField: inClassField,
-                evalContext: evalContext,
-                sourceText: sourceText,
-                typeHints: typeHints,
-                debugEvalWriteback: debugEvalWriteback
-            )
+            return try attempt(body)
         } catch CompileError.codegenError(let msg) where msg == "Register overflow in function '\(name)'" && evalContext == nil {
             var lastError: Error = CompileError.codegenError(msg)
             for levels in [32, 16, 8, 4] {
                 guard let outlined = RegisterOutlining.outline(body, levels: levels, allowThis: derivedClassName == nil) else { continue }
-                // Drop the functions of the failed attempt, so this function keeps its id.
-                for id in functionsAtStart..<functions.count {
-                    upvalueTables[id] = nil
-                    closureTargets[id] = nil
-                }
-                functions.removeSubrange(functionsAtStart...)
+                discardAttempt()
                 do {
-                    return try compileFunctionOnce(
-                        name: name,
-                        params: params,
-                        formalLength: formalLength,
-                        restParam: restParam,
-                        body: outlined,
-                        parent: parent,
-                        isTopLevel: isTopLevel,
-                        isArrow: isArrow,
-                        isClassConstructor: isClassConstructor,
-                        isNonConstructor: isNonConstructor,
-                        hasNonSimpleParams: hasNonSimpleParams,
-                        generatorKind: generatorKind,
-                        forceStrict: forceStrict,
-                        derivedClassName: derivedClassName,
-                        superClassExpr: superClassExpr,
-                        homeObjectExpr: homeObjectExpr,
-                        derivedFieldInitStmts: derivedFieldInitStmts,
-                        currentClassCtorName: currentClassCtorName,
-                        selfBindingName: selfBindingName,
-                        inClassField: inClassField,
-                        evalContext: evalContext,
-                        sourceText: sourceText,
-                        typeHints: typeHints,
-                        debugEvalWriteback: debugEvalWriteback
-                    )
+                    return try attempt(outlined)
                 } catch CompileError.codegenError(let m) where m == msg {
                     lastError = CompileError.codegenError(m)
                 }
@@ -3077,18 +3108,22 @@ public final class JSCompiler {
         evalContext: EvalCompileContext? = nil,
         sourceText: String? = nil,
         typeHints: FunctionTypeHints? = nil,
-        debugEvalWriteback: Bool = false
+        debugEvalWriteback: Bool = false,
+        reservesLongJumps: Bool = false
     ) throws -> Int {
         try stackGuard.check()
+        // The step function of an async function or generator, and the parameters of its outer
+        // function, which are in scope in the body like its own parameters.
+        let stepKind = isArrow ? ResumableFunctions.Kind(stepName: name) : nil
+        let outerParams = stepKind == nil ? [] : (parent.map { Self.outerParamNames($0) } ?? [])
         // Scalar replacement of object literals that never escape (ScalarReplacement.swift). Not for
-        // top-level code (its bindings are global), eval code, direct eval, generators and async
-        // functions (lowered bodies), debug builds (keep local objects inspectable), or constructors
-        // with field initializers.
-        let body = (isTopLevel || evalContext != nil || generatorKind != 0 || !derivedFieldInitStmts.isEmpty
+        // top-level code (its bindings are global), eval code, direct eval, debug builds (keep local
+        // objects inspectable), or constructors with field initializers.
+        let body = (isTopLevel || evalContext != nil || !derivedFieldInitStmts.isEmpty
             || emitDebugLocals || debugEvalWriteback
             || Self.containsDirectEval(in: body, recurseIntoFunctions: true))
             ? body
-            : Self.scalarReplaceObjectLiterals(in: body, params: params, restParam: restParam)
+            : Self.scalarReplaceObjectLiterals(in: body, params: params + outerParams, restParam: restParam)
         let isStrict = forceStrict || (parent?.isStrict ?? false) || Self.hasUseStrictDirective(body)
         if isStrict && !debugEvalWriteback {
             var seenParams: Set<String> = []
@@ -3127,15 +3162,27 @@ public final class JSCompiler {
         let hasDescendantEval = Self.containsDirectEval(in: body, recurseIntoFunctions: true)
             || Self.containsDirectEval(in: derivedFieldInitStmts, recurseIntoFunctions: true)
         let hasLocalEval = Self.containsDirectEval(in: body, recurseIntoFunctions: false)
-        var allParamNames = Set(params)
+        var allParamNames = Set(params + outerParams)
         if let restParam { allParamNames.insert(restParam) }
+        let needsArguments = !isTopLevel && evalContext == nil && !debugEvalWriteback && !isArrow && !params.contains("arguments") && restParam != "arguments" && Self.usesArguments(in: body)
+        let mapsArguments = needsArguments && !isStrict && !hasNonSimpleParams && restParam == nil && !params.isEmpty
+        // An async function or generator gives the values of its parameters to its step function when
+        // no other code can see them. Then the step function does not capture them as variables.
+        var bodyWithoutStep = body
+        var sharesParamsWithStep = false
+        if let stepIdx = ResumableFunctions.stepStatement(in: body) {
+            bodyWithoutStep.remove(at: stepIdx)
+            sharesParamsWithStep = hasDescendantEval || mapsArguments || !ResumableFunctions.namesInNestedFunctions(bodyWithoutStep)
+                .isDisjoint(with: allParamNames.union(Self.collectHoistedVars(in: bodyWithoutStep)).union(["arguments"]))
+            if sharesParamsWithStep { bodyWithoutStep = body }
+        }
         let canUnboxCaptures = !isTopLevel && evalContext == nil && !hasDescendantEval
-            && !debugEvalWriteback && !emitDebugLocals && generatorKind == 0 && !hasNonSimpleParams
+            && !debugEvalWriteback && !emitDebugLocals && !hasNonSimpleParams
         let selfBoundVars: Set<String> = canUnboxCaptures
             ? Self.findSelfBoundVarFuncs(in: body, paramNames: allParamNames)
             : []
         let captured = Self.findCapturedNames(
-            in: body,
+            in: bodyWithoutStep,
             paramNames: allParamNames,
             selfBoundVars: selfBoundVars,
             allowAfterLastWriteUnboxing: canUnboxCaptures
@@ -3149,6 +3196,7 @@ public final class JSCompiler {
             capturedNames: captured
         )
         fb.selfBoundVarFuncs = selfBoundVars
+        fb.sharesParamsWithStep = sharesParamsWithStep
         fb.forceBoxAllLocals = hasDescendantEval
         fb.trackDebugLocals = emitDebugLocals && !debugEvalWriteback
         fb.inClassFieldScope = inClassField
@@ -3165,19 +3213,11 @@ public final class JSCompiler {
         fb.derivedClassName = derivedClassName
         fb.superClassExpr = superClassExpr
         fb.homeObjectExpr = homeObjectExpr
-        if name.hasPrefix("$ch_a_") || params.first?.hasPrefix("$ch_a_") == true {
-            fb.synthThisExpr = .identifier("__ch_a_this")
-        } else if name.hasPrefix("$ch_g_") || params.first?.hasPrefix("$ch_g_") == true {
-            fb.synthThisExpr = .identifier("$ch_g_this")
-        } else if isArrow {
-            fb.synthThisExpr = parent?.synthThisExpr
-        }
         fb.derivedFieldInitStmts = derivedFieldInitStmts
         fb.currentClassCtorName = currentClassCtorName
 
-        let needsArguments = !isTopLevel && evalContext == nil && !debugEvalWriteback && !isArrow && !params.contains("arguments") && restParam != "arguments" && Self.usesArguments(in: body)
         var mappedParamIndices: Set<Int> = []
-        if needsArguments && !isStrict && !hasNonSimpleParams && restParam == nil && !params.isEmpty {
+        if mapsArguments {
             var lastIdxByName: [String: Int] = [:]
             for (i, p) in params.enumerated() where !p.hasPrefix("__ch_") {
                 lastIdxByName[p] = i
@@ -3402,7 +3442,8 @@ public final class JSCompiler {
             fb.emit(Insn.abc(CH_OP_RET, a: retUndef))
         } else {
         // Check duplicate lexical (`let`/`const`/`class`) declarations at function/top-level body scope
-        try Self.validateLexicalScope(body, paramNames: (isTopLevel || evalContext != nil) ? [] : Set(params + (restParam.map { [$0] } ?? [])))
+        try Self.validateLexicalScope(body, paramNames: (isTopLevel || evalContext != nil) ? [] : allParamNames.subtracting(outerParams.contains("arguments") ? ["arguments"] : []))
+        if let stepKind { try beginStep(stepKind, body: body, reservesLongJumps: reservesLongJumps, fb: fb) }
 
         if !isTopLevel && evalContext == nil && !isStrict && hasLocalEval {
             try emitPushEvarEnv(fb: fb)
@@ -3496,7 +3537,7 @@ public final class JSCompiler {
                 if isStrict && (vName == "eval" || vName == "arguments") {
                     throw CompileError.codegenError("SyntaxError: Unexpected eval or arguments in strict mode")
                 }
-                if !fb.addSpilledLocal(vName), fb.lookupLocal(vName) == nil {
+                if !fb.addSpilledLocal(vName), fb.lookupLocal(vName) == nil, !fb.sharedParams.contains(vName) {
                     let r = try fb.allocReg()
                     let boxed = fb.shouldBox(vName)
                     if boxed {
@@ -3550,12 +3591,18 @@ public final class JSCompiler {
             }
         }
 
-        if !isTopLevel, evalContext == nil, !isArrow, !isDerivedCtor,
-           fb.cachedThisReg == nil, fb.synthThisExpr == nil, !fb.isEvalDerivedCtorInScope(),
+        if !isTopLevel, evalContext == nil, !isArrow || stepKind != nil, !isDerivedCtor,
+           fb.cachedThisReg == nil, !fb.isEvalDerivedCtorInScope(),
            fb.nextReg < 200, Self.shouldCacheThis(in: body) {
-            let tr = try fb.allocReg()
-            fb.emit(Insn.abc(CH_OP_LOAD_THIS, a: tr, b: isStrict ? 1 : 0))
-            fb.cachedThisReg = tr
+            if !isArrow {
+                let tr = try fb.allocReg()
+                fb.emit(Insn.abc(CH_OP_LOAD_THIS, a: tr, b: isStrict ? 1 : 0))
+                fb.cachedThisReg = tr
+            } else if let uv = fb.resolveUpvalue("__ch_this"), !uv.isBoxed {
+                let tr = try fb.allocReg()
+                fb.emit(Insn.abc(CH_OP_GET_UPVAL, a: tr, b: uv.index))
+                fb.cachedThisReg = tr
+            }
         }
 
         let isCompletionMode = isTopLevel || (evalContext != nil) || debugEvalWriteback
@@ -3602,6 +3649,8 @@ public final class JSCompiler {
             fb.emit(Insn.abc(CH_OP_RET, a: arrReg))
         } else if isCompletionMode {
             fb.emit(Insn.abc(CH_OP_RET, a: lastExprReg))
+        } else if stepKind != nil {
+            try endStep(fb: fb)
         } else {
             let retUndef = try fb.allocReg()
             fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: retUndef, b: 0))
@@ -3618,8 +3667,12 @@ public final class JSCompiler {
         if fb.operandOverflow == nil && !fb.code.isEmpty {
             Self.peepholeOptimize(fb: fb, numParams: params.count)
         }
+        if stepKind != nil, fb.operandOverflow == nil, let parent {
+            try finishStep(fb: fb, outer: parent)
+        }
         if let what = fb.operandOverflow {
-            throw CompileError.codegenError("Function '\(name)' has too many \(what) for the bytecode operands")
+            let shownName = stepKind != nil ? parent?.name ?? name : name
+            throw CompileError.codegenError("Function '\(shownName)' has too many \(what) for the bytecode operands")
         }
         var encodedDebugLocals: [UInt8] = []
         if fb.trackDebugLocals {
@@ -3643,7 +3696,7 @@ public final class JSCompiler {
             encodedDebugLocals = DebugScopeTable.encode(locals: fb.debugLocals, upvalues: dbgUpvals)
         }
         functions[fnId] = FunctionBytecode(
-            name: Self.traceName(name, params: params, parent: parent),
+            name: Self.traceName(name, parent: parent),
             numRegs: max(UInt16(fb.maxRegs), UInt16(params.count) + 1),
             numParams: UInt16(params.count),
             formalLength: actualFormalLen,
@@ -3681,7 +3734,7 @@ public final class JSCompiler {
                     throw CompileError.codegenError("SyntaxError: Unexpected eval or arguments in strict mode")
                 }
                 if !isTopLevel && fb.evalVarMode == .none {
-                    if !fb.addSpilledLocal(fnName), fb.lookupLocal(fnName) == nil {
+                    if !fb.addSpilledLocal(fnName), fb.lookupLocal(fnName) == nil, !fb.sharedParams.contains(fnName) {
                         let r = try fb.allocReg()
                         let boxed = fb.shouldBox(fnName)
                         fb.addLocal(.init(name: fnName, reg: r, isBoxed: boxed, isConst: false, declKind: .varKind, depth: 0))
@@ -3698,12 +3751,12 @@ public final class JSCompiler {
     }
 
     /// A function body whose bindings need more than `spillThreshold` registers keeps enough of its
-    /// `var` and function declarations in an environment array to bring that down to `spillTarget`.
+    /// declarations in an environment array to bring that down to `spillTarget`.
     /// The rest of the 250 registers stay free for temporaries.
     static let spillThreshold = 192
     static let spillTarget = 128
 
-    /// Decides which `var` and function declarations of a function body live as cells in an
+    /// Decides which declarations of a function body (not of its blocks) live as cells in an
     /// environment array instead of in registers, so that a function with hundreds of declarations
     /// (a bundled CommonJS module such as React's renderer) fits the 8-bit register operands. It
     /// prefers bindings that nested functions capture: those are cells already, so nested functions
@@ -3726,20 +3779,25 @@ public final class JSCompiler {
         for v in hoistedVars where (v.hasPrefix("__ch_") || v.hasPrefix("$ch_")) && fb.lookupLocal(v) == nil {
             temps.insert(v)
         }
-        let needed = Int(fb.nextReg) + candidates.count + temps.count + collectImmediateLexDecls(in: body).count
+        let lexical = collectImmediateLexDecls(in: body).map(\.name)
+        let needed = Int(fb.nextReg) + candidates.count + temps.count + lexical.count
         guard needed > Self.spillThreshold else { return }
+        candidates += lexical
         let captured = candidates.filter { fb.capturedNames.contains($0) }
         let others = candidates.filter { !fb.capturedNames.contains($0) }
         let spilled = (captured + others).prefix(needed - Self.spillTarget)
+        let uninitialized = Set(lexical)
 
         let envReg = try fb.allocReg()
         fb.envReg = envReg
         fb.emit(Insn.abc(CH_OP_NEW_ARRAY, a: envReg, b: UInt8(min(spilled.count, 64)), c: UInt8(CH_ELEM_PACKED_SV)))
         let undefReg = try fb.allocReg()
+        let emptyReg = try fb.allocReg()
         let cellReg = try fb.allocReg()
         fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: undefReg, b: 0))
+        fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: emptyReg, b: 4))
         for (slot, name) in spilled.enumerated() {
-            fb.emit(Insn.abc(CH_OP_NEW_CELL, a: cellReg, b: undefReg))
+            fb.emit(Insn.abc(CH_OP_NEW_CELL, a: cellReg, b: uninitialized.contains(name) ? emptyReg : undefReg))
             fb.emit(Insn.abc(CH_OP_ARRAY_PUSH, a: envReg, b: cellReg))
             fb.spillSlots[name] = slot
         }
@@ -3775,13 +3833,17 @@ public final class JSCompiler {
     /// control flow cannot reach code after a declaration without running it (a plain block): reads
     /// before the declaration are compile-time TDZ errors, and only a closure, which would box the
     /// binding, could read it at another time. Switch cases share one scope and can jump past a
-    /// declaration, so they keep the store.
-    private func preRegisterLexDecls(in stmts: [Stmt], fb: FuncBuilder, emptyInitUnboxed: Bool = true) throws {
+    /// declaration, so they keep the store. `boxesAll` makes a cell for each binding.
+    private func preRegisterLexDecls(in stmts: [Stmt], fb: FuncBuilder, emptyInitUnboxed: Bool = true, boxesAll: Bool = false) throws {
         let decls = collectImmediateLexDecls(in: stmts)
         for (name, kind) in decls {
             if fb.lookupLocalIndexAtCurrentDepth(name) != nil { continue }
+            if let envReg = fb.envReg, fb.scopeDepth == 0, fb.spillSlots[name] != nil {
+                fb.addLocal(.init(name: name, reg: envReg, isBoxed: true, isConst: kind.isConstLike, declKind: kind, depth: 0, isUninitialized: true))
+                continue
+            }
             let r = try fb.allocReg()
-            let boxed = fb.shouldBox(name)
+            let boxed = boxesAll || fb.shouldBox(name)
             if boxed {
                 let emptyR = try fb.allocReg()
                 fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: emptyR, b: 4))
@@ -3866,48 +3928,89 @@ public final class JSCompiler {
 
     // MARK: - Statement Emission
 
-    private func emitAbruptTryCleanup(targetLoopIdx: Int, isContinue: Bool = false, fb: FuncBuilder) throws {
+    /// Emits what `break`, `continue`, and `return` do before they jump: leave the active `try`
+    /// handlers, run the `finally` blocks, and close the iterators of `for...of` loops, from the
+    /// innermost one to the target. `targetLoopIdx` is -1 for `return`.
+    func emitAbruptTryCleanup(targetLoopIdx: Int, isContinue: Bool = false, fb: FuncBuilder) throws {
         let savedTryStack = fb.tryStack
-        var idx = savedTryStack.count - 1
-        while idx >= 0 {
-            let ctx = savedTryStack[idx]
-            if targetLoopIdx >= 0 && ctx.loopDepth <= targetLoopIdx {
-                break
-            }
-            if ctx.hasTryHandler {
-                fb.emit(Insn.abc(CH_OP_LEAVE_TRY))
-            }
-            if let fin = ctx.finallyBody {
-                fb.tryStack = Array(savedTryStack[0..<idx])
-                fb.scopeDepth += 1
-                let preFin = fb.locals.count
-                for s in fin { try emitStmt(s, fb: fb) }
-                fb.popLocals(to: preFin)
-                fb.scopeDepth -= 1
-            }
-            idx -= 1
-        }
-        fb.tryStack = savedTryStack
-
-        // Close any active for-of iterators being exited by break/return/labelled-continue
+        // `continue` does not close the iterator of its own loop.
         let minCloseIdx = targetLoopIdx < 0 ? 0 : (isContinue ? targetLoopIdx + 1 : targetLoopIdx)
-        if minCloseIdx < fb.loopStack.count {
-            var li = fb.loopStack.count - 1
-            while li >= minCloseIdx {
-                if let iterReg = fb.loopStack[li].iterReg {
-                    let saved = fb.nextReg
-                    let fnReg = try fb.allocReg()
-                    try emitExpr(.identifier("__ch_iter_close"), into: fnReg, fb: fb)
-                    let base = try fb.allocContiguous(2)
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base, b: fnReg))
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: iterReg))
-                    let tmp = try fb.allocReg()
-                    fb.emit(Insn.abc(CH_OP_CALL, a: tmp, b: base, c: 1))
-                    fb.nextReg = saved
+        var loopIdx = fb.loopStack.count - 1
+        func closeIterators(downTo minIdx: Int) throws {
+            while loopIdx >= max(minIdx, minCloseIdx) {
+                let loop = fb.loopStack[loopIdx]
+                if let iterReg = loop.iterReg {
+                    if loop.isAsyncIter {
+                        try emitAsyncIterClose(iterReg: iterReg, fb: fb)
+                    } else {
+                        try emitIterClose(iterReg: iterReg, fb: fb)
+                    }
                 }
-                li -= 1
+                loopIdx -= 1
             }
         }
+        for idx in savedTryStack.indices.reversed() {
+            let ctx = savedTryStack[idx]
+            if targetLoopIdx >= 0 && ctx.loopDepth <= targetLoopIdx { break }
+            // The loops inside this `try` come first.
+            fb.tryStack = Array(savedTryStack[...idx])
+            try closeIterators(downTo: ctx.loopDepth)
+            fb.tryStack.removeLast()
+            fb.emit(Insn.abc(CH_OP_LEAVE_TRY))
+            if let (iterReg, doneReg) = ctx.pendingIter {
+                let jmpDone = fb.emit(Insn.asbx(CH_OP_JMP_TRUE, a: doneReg, sbx: 0))
+                try emitIterClose(iterReg: iterReg, fb: fb)
+                fb.patchJump(at: jmpDone, target: fb.code.count)
+            }
+            if let fin = ctx.finallyBody { try emitFinallyCopy(fin, scope: ctx, fb: fb) }
+        }
+        try closeIterators(downTo: minCloseIdx)
+        fb.tryStack = savedTryStack
+    }
+
+    /// Emits a copy of the `finally` block of `scope` for a jump out of its `try`. The code sees
+    /// the variables, loops, and labels of the `try` statement.
+    private func emitFinallyCopy(_ body: [Stmt], scope: FuncBuilder.TryContext, fb: FuncBuilder) throws {
+        let saved = (locals: fb.locals, loops: fb.loopStack, scopeDepth: fb.scopeDepth, withDepth: fb.localWithDepth, labels: fb.activeLabels)
+        fb.locals.removeSubrange(min(scope.localsCount, fb.locals.count)...)
+        fb.loopStack.removeSubrange(scope.loopDepth...)
+        fb.scopeDepth = scope.scopeDepth
+        fb.localWithDepth = scope.localWithDepth
+        fb.activeLabels = scope.activeLabels
+        try emitFinallyBlock(body, completionReg: nil, fb: fb)
+        fb.locals = saved.locals
+        // Jumps in the `finally` block to the loops around the `try` need their targets later.
+        fb.loopStack += saved.loops[scope.loopDepth...]
+        fb.scopeDepth = saved.scopeDepth
+        fb.localWithDepth = saved.withDepth
+        fb.activeLabels = saved.labels
+    }
+
+    private func emitFinallyBlock(_ body: [Stmt], completionReg: UInt8?, fb: FuncBuilder) throws {
+        fb.scopeDepth += 1
+        let localsBefore = fb.locals.count
+        var innerCompletion: UInt8? = nil
+        if let completionReg {
+            let r = try fb.allocReg()
+            fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: r, b: 0))
+            fb.finallyCompStack.append((outer: completionReg, inner: r))
+            innerCompletion = r
+        }
+        try preRegisterLexDecls(in: body, fb: fb)
+        try hoistBlockFuncDecls(in: body, fb: fb)
+        for s in body {
+            if case .funcDecl = s { continue }
+            try emitStmt(s, fb: fb, completionReg: innerCompletion)
+        }
+        if innerCompletion != nil { fb.finallyCompStack.removeLast() }
+        fb.popLocals(to: localsBefore)
+        fb.scopeDepth -= 1
+    }
+
+    private func emitIterClose(iterReg: UInt8, fb: FuncBuilder) throws {
+        let saved = fb.nextReg
+        try emitHelperCall("__ch_iter_close", [.reg(iterReg)], into: try fb.allocReg(), fb: fb)
+        fb.nextReg = saved
     }
 
     @inline(never)
@@ -4059,7 +4162,7 @@ public final class JSCompiler {
                 try emitStmt(body, fb: fb, completionReg: completionReg)
                 fb.pendingLabel = prevPending
             default:
-                fb.loopStack.append(.init(isSwitch: false, isBlock: true, label: label))
+                fb.pushLoop(.init(isSwitch: false, isBlock: true, label: label))
                 try emitStmt(body, fb: fb, completionReg: completionReg)
                 let exitTarget = fb.code.count
                 let patch = fb.loopStack.removeLast()
@@ -4141,7 +4244,7 @@ public final class JSCompiler {
                 fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: cr, b: 0))
             }
             let loopStart = fb.code.count
-            fb.loopStack.append(.init(isSwitch: false, isBlock: false, label: lbl))
+            fb.pushLoop(.init(isSwitch: false, isBlock: false, label: lbl))
             let exitJumps = try emitBranchIf(cond, jumpIfTrue: false, fb: fb)
             fb.nextReg = savedReg
             try emitStmt(body, fb: fb, completionReg: completionReg)
@@ -4160,7 +4263,7 @@ public final class JSCompiler {
                 fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: cr, b: 0))
             }
             let loopStart = fb.code.count
-            fb.loopStack.append(.init(isSwitch: false, isBlock: false, label: lbl))
+            fb.pushLoop(.init(isSwitch: false, isBlock: false, label: lbl))
             try emitStmt(body, fb: fb, completionReg: completionReg)
             let continueTarget = fb.code.count
             let backJumps = try emitBranchIf(cond, jumpIfTrue: true, fb: fb)
@@ -4204,7 +4307,7 @@ public final class JSCompiler {
             let initCaptures = Set(fb.capturedLocalRegs[initCaptureStart...])
             try emitPerIterationCopy(fb.forceBoxAllLocals ? perIterationCells : perIterationCells.filter { initCaptures.contains($0) })
             let loopStart = fb.code.count
-            fb.loopStack.append(.init(isSwitch: false, isBlock: false, label: lbl))
+            fb.pushLoop(.init(isSwitch: false, isBlock: false, label: lbl))
             var exitJumps: [Int] = []
             if let cond {
                 exitJumps = try emitBranchIf(cond, jumpIfTrue: false, fb: fb)
@@ -4232,8 +4335,11 @@ public final class JSCompiler {
         case .forOfStmt(let isDecl, let declKind, let target, let iterable, let body):
             try emitIterLoop(isForIn: false, isDecl: isDecl, declKind: declKind, target: target, iterable: iterable, body: body, fb: fb, savedReg: savedReg, completionReg: completionReg)
 
-        case .forAwaitOfStmt:
-            throw CompileError.codegenError("SyntaxError: for await is only valid in async functions")
+        case .forAwaitOfStmt(let isDecl, let declKind, let target, let iterable, let body):
+            guard let kind = fb.step?.kind, kind != .generator else {
+                throw CompileError.codegenError("SyntaxError: for await is only valid in async functions")
+            }
+            try emitIterLoop(isForIn: false, isAwait: true, isDecl: isDecl, declKind: declKind, target: target, iterable: iterable, body: body, fb: fb, savedReg: savedReg, completionReg: completionReg)
 
         case .breakStmt(let label):
             let targetIdx: Int
@@ -4275,6 +4381,9 @@ public final class JSCompiler {
             let j = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
             fb.loopStack[targetIdx].continueJumps.append(j)
 
+        case .returnStmt(let expr) where fb.step != nil:
+            try emitStepReturn(expr, fb: fb)
+
         case .returnStmt(let expr):
             if fb.tryStack.isEmpty && fb.derivedThisReg == nil, let expr {
                 if fb.isStrict && !fb.isTopLevel && !fb.isDirectEval && Self.hasTailCallCandidate(expr) {
@@ -4296,6 +4405,9 @@ public final class JSCompiler {
             // Run `finally` blocks and `for-of` IteratorClose BEFORE checking derived constructor `this`
             // so `finally { super(); }`, `finally { return {}; }`, or iterator return() can initialize/override `this`.
             try emitAbruptTryCleanup(targetLoopIdx: -1, fb: fb)
+            if fb.returnsPromise {
+                try emitHelperCall("__ch_promise_resolve", [.reg(r)], into: r, fb: fb)
+            }
             if let tr = fb.derivedThisReg {
                 if expr != nil {
                     let undefR = try fb.allocReg()
@@ -4386,6 +4498,8 @@ public final class JSCompiler {
                 } else {
                     fb.emit(Insn.abc(CH_OP_MOVE, a: local.reg, b: clReg))
                 }
+            } else if fb.sharedParams.contains(name) {
+                try emitStore(target: .identifier(name), valueReg: clReg, fb: fb)
             }
             fb.nextReg = savedReg
 
@@ -4408,7 +4522,7 @@ public final class JSCompiler {
             } else if let idx = fb.lookupLocalIndexAtCurrentDepth(name), fb.locals[idx].isUninitialized {
                 let local = fb.locals[idx]
                 if local.isBoxed {
-                    fb.emit(Insn.abc(CH_OP_STORE_CELL, a: local.reg, b: ctorReg))
+                    try emitStoreBoxedLocal(local, from: ctorReg, fb: fb)
                 } else if local.reg != ctorReg {
                     fb.emit(Insn.abc(CH_OP_MOVE, a: local.reg, b: ctorReg))
                 }
@@ -4520,17 +4634,30 @@ public final class JSCompiler {
         privateScopes.append(privMap)
         pushedPrivScope = true
 
-        // Pre-evaluate computed keys for instance/static fields (and convert via ToPropertyKey per ES2022)
+        // The computed names of fields run before the constructor function is created, because that
+        // function captures them. The computed names of methods that come before such a field in the
+        // source text run here too, so that all computed names run in source order (ES 15.7.14).
         var computedFieldKeyNames: [Int: String] = [:]
+        var methodKeyRegs: [Int: UInt8] = [:]
+        func emitComputedKey(_ ke: Expr) throws -> UInt8 {
+            let kReg = try fb.allocReg()
+            try emitExpr(ke, into: kReg, fb: fb)
+            try emitToPropKey(from: kReg, expr: ke, into: kReg, fb: fb)
+            return kReg
+        }
+        var methodsWithKeys = 0
         for (idx, f) in fields.enumerated() {
-            if let ke = f.keyExpr {
-                let kReg = try fb.allocReg()
-                try emitExpr(ke, into: kReg, fb: fb)
-                try emitToPropKey(from: kReg, expr: ke, into: kReg, fb: fb)
-                let kName = "__ch_fk_\(classId)_\(idx)"
-                fb.addLocal(.init(name: kName, reg: kReg, isBoxed: false, isConst: true, declKind: .constKind, depth: fb.scopeDepth))
-                computedFieldKeyNames[idx] = kName
+            guard let ke = f.keyExpr else { continue }
+            while methodsWithKeys < min(f.methodsBefore, methods.count) {
+                if let mke = methods[methodsWithKeys].keyExpr {
+                    methodKeyRegs[methodsWithKeys] = try emitComputedKey(mke)
+                }
+                methodsWithKeys += 1
             }
+            let kReg = try emitComputedKey(ke)
+            let kName = "__ch_fk_\(classId)_\(idx)"
+            fb.addLocal(.init(name: kName, reg: kReg, isBoxed: false, isConst: true, declKind: .constKind, depth: fb.scopeDepth))
+            computedFieldKeyNames[idx] = kName
         }
 
         // Prepare instance initialization statements (private instance methods/accessors + instance fields).
@@ -4640,7 +4767,7 @@ public final class JSCompiler {
         }
 
         // Install public methods/accessors (non-enumerable) and static private methods/accessors
-        for m in methods {
+        for (mIdx, m) in methods.enumerated() {
             if m.isPrivate && !m.isStatic { continue }
             let targetReg = m.isStatic ? ctorReg : protoReg
             let homeObj = m.isStatic ? staticHomeObj : instHomeObj
@@ -4707,7 +4834,9 @@ public final class JSCompiler {
                 fb.nextReg = mReg
             } else {
                 let keyReg = try fb.allocReg()
-                if let ke = m.keyExpr {
+                if let evaluated = methodKeyRegs[mIdx] {
+                    fb.emit(Insn.abc(CH_OP_MOVE, a: keyReg, b: evaluated))
+                } else if let ke = m.keyExpr {
                     try emitExpr(ke, into: keyReg, fb: fb)
                 } else {
                     try emitExpr(.string(m.name ?? ""), into: keyReg, fb: fb)
@@ -4799,6 +4928,7 @@ public final class JSCompiler {
 
     private func emitIterLoop(
         isForIn: Bool,
+        isAwait: Bool = false,
         isDecl: Bool,
         declKind: VarDeclKind = .varKind,
         target: Expr,
@@ -4824,28 +4954,32 @@ public final class JSCompiler {
         if !isForIn {
             // ES6 for-of iterator protocol: GetIterator -> cached next() -> IteratorClose on break/return/throw
             let iterReg = try fb.allocReg()
-            try emitExpr(.call(.identifier("__ch_get_iter"), [iterable]), into: iterReg, fb: fb)
+            try emitExpr(.call(.identifier(isAwait ? "__ch_get_async_iter" : "__ch_get_iter"), [iterable]), into: iterReg, fb: fb)
             let nextFnReg = try fb.allocReg()
             let nextAtom = internAtom("next")
             let icNext = fb.allocIC()
             fb.emit(Insn.abc(CH_OP_GET_PROP, a: nextFnReg, b: iterReg))
             fb.emit(Insn.propExt(atomId: nextAtom, icIdx: icNext))
             let stepHelperReg = try fb.allocReg()
-            try emitExpr(.identifier("__ch_iter_step"), into: stepHelperReg, fb: fb)
+            if !isAwait { try emitExpr(.identifier("__ch_iter_step"), into: stepHelperReg, fb: fb) }
 
             if isDecl, case .identifier(let name) = target {
                 try emitStmt(.varDecl(kind: declKind, name: name, initExpr: nil), fb: fb)
             }
 
             let loopStart = fb.code.count
-            fb.loopStack.append(.init(isSwitch: false, isBlock: false, label: lbl, iterReg: iterReg))
+            fb.pushLoop(.init(isSwitch: false, isBlock: false, label: lbl, iterReg: iterReg, isAsyncIter: isAwait))
 
             let stepReg = try fb.allocReg()
-            let callBase = try fb.allocContiguous(3)
-            fb.emit(Insn.abc(CH_OP_MOVE, a: callBase, b: stepHelperReg))
-            fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 1, b: iterReg))
-            fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 2, b: nextFnReg))
-            fb.emit(Insn.abc(CH_OP_CALL, a: stepReg, b: callBase, c: 2))
+            if isAwait {
+                try emitAsyncIterStep(iterReg: iterReg, nextReg: nextFnReg, into: stepReg, fb: fb)
+            } else {
+                let callBase = try fb.allocContiguous(3)
+                fb.emit(Insn.abc(CH_OP_MOVE, a: callBase, b: stepHelperReg))
+                fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 1, b: iterReg))
+                fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 2, b: nextFnReg))
+                fb.emit(Insn.abc(CH_OP_CALL, a: stepReg, b: callBase, c: 2))
+            }
             fb.nextReg = stepReg &+ 1
 
             let doneReg = try fb.allocReg()
@@ -4864,7 +4998,7 @@ public final class JSCompiler {
 
             let excReg = try fb.allocReg()
             let enterTryPc = fb.emit(Insn.asbx(CH_OP_ENTER_TRY, a: excReg, sbx: 0))
-            fb.tryStack.append(.init(loopDepth: fb.loopStack.count, hasTryHandler: true, finallyBody: nil))
+            fb.pushTry()
 
             if isDecl && declKind.isLexical,
                case .identifier(let name) = target,
@@ -4885,15 +5019,13 @@ public final class JSCompiler {
             // Exception handler: close iterator quietly and rethrow original error
             let catchTarget = fb.code.count
             fb.patchJump(at: enterTryPc, target: catchTarget)
-            let closeSaved = fb.nextReg
-            let closeFnReg = try fb.allocReg()
-            try emitExpr(.identifier("__ch_iter_close_quiet"), into: closeFnReg, fb: fb)
-            let closeBase = try fb.allocContiguous(2)
-            fb.emit(Insn.abc(CH_OP_MOVE, a: closeBase, b: closeFnReg))
-            fb.emit(Insn.abc(CH_OP_MOVE, a: closeBase &+ 1, b: iterReg))
-            let closeTmp = try fb.allocReg()
-            fb.emit(Insn.abc(CH_OP_CALL, a: closeTmp, b: closeBase, c: 1))
-            fb.nextReg = closeSaved
+            if isAwait {
+                try emitAsyncIterCloseQuiet(iterReg: iterReg, fb: fb)
+            } else {
+                let closeSaved = fb.nextReg
+                try emitHelperCall("__ch_iter_close_quiet", [.reg(iterReg)], into: try fb.allocReg(), fb: fb)
+                fb.nextReg = closeSaved
+            }
             fb.emit(Insn.abc(CH_OP_THROW, a: excReg))
 
             let exitTarget = fb.code.count
@@ -4930,7 +5062,7 @@ public final class JSCompiler {
         }
 
         let loopStart = fb.code.count
-        fb.loopStack.append(.init(isSwitch: false, isBlock: false, label: lbl))
+        fb.pushLoop(.init(isSwitch: false, isBlock: false, label: lbl))
         let cmpReg = try fb.allocReg()
         fb.emit(Insn.abc(CH_OP_LT, a: cmpReg, b: idxReg, c: lenReg))
         let jmpExit = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: cmpReg, sbx: 0))
@@ -5275,7 +5407,7 @@ public final class JSCompiler {
         case .classExpr:
             return false
         default:
-            return !GeneratorLowering.usesIdentifier(name, in: rhs)
+            return !ResumableFunctions.usesIdentifier(name, in: rhs)
         }
     }
 
@@ -5798,6 +5930,10 @@ public final class JSCompiler {
             if p >= 0 && p < codeLen { pinned[p] = true }
         }
 
+        // The jump at a suspension point also returns the value in its result register.
+        var suspensionResults: [Int: UInt8] = [:]
+        for s in fb.step?.suspensions ?? [] { suspensionResults[s.jumpPc] = s.result }
+
         func isDeadInBlock(from startPc: Int, reg: UInt32) -> Bool {
             var p = startPc
             var steps = 0
@@ -5811,6 +5947,7 @@ public final class JSCompiler {
                 }
                 if op == UInt32(CH_OP_RET.rawValue) { return true }
                 if op == UInt32(CH_OP_JMP.rawValue) {
+                    if let result = suspensionResults[p], UInt32(result) == reg { return false }
                     let sbx = Int(Int16(bitPattern: UInt16(w >> 16)))
                     let target = p + 1 + sbx
                     if target <= p || target >= codeLen { return false }
@@ -5971,6 +6108,11 @@ public final class JSCompiler {
                     fb.debugLocals[j].endPc = UInt32(clamping: oldToNew[eIdx])
                 }
             }
+            if var step = fb.step {
+                step.bodyStart = oldToNew[step.bodyStart]
+                for i in step.suspensions.indices { step.suspensions[i].jumpPc = oldToNew[step.suspensions[i].jumpPc] }
+                fb.step = step
+            }
             fb.code = newCode
         }
 
@@ -6034,7 +6176,7 @@ public final class JSCompiler {
     }
 
     private func emitExprRead(_ expr: Expr, fb: FuncBuilder, allowDirectLocal: Bool) throws -> UInt8 {
-        if case .this = expr, let tr = fb.cachedThisReg, fb.synthThisExpr == nil, !fb.isEvalDerivedCtorInScope() {
+        if case .this = expr, let tr = fb.cachedThisReg, !fb.isEvalDerivedCtorInScope() {
             return tr
         }
         if allowDirectLocal, case .identifier(let name) = expr,
@@ -6150,7 +6292,7 @@ public final class JSCompiler {
         try emitExpr(expr, into: dst, fb: fb)
     }
 
-    private func emitExpr(_ expr: Expr, into dst: UInt8, fb: FuncBuilder) throws {
+    func emitExpr(_ expr: Expr, into dst: UInt8, fb: FuncBuilder) throws {
         try stackGuard.check()
         let savedReg = fb.nextReg
         switch expr {
@@ -6204,9 +6346,7 @@ public final class JSCompiler {
             }
 
         case .this:
-            if let synthThis = fb.synthThisExpr {
-                try emitExpr(synthThis, into: dst, fb: fb)
-            } else if fb.isEvalDerivedCtorInScope() {
+            if fb.isEvalDerivedCtorInScope() {
                 try emitExpr(.call(.identifier("__ch_eval_get_this"), [.identifier("__ch_eval_env")]), into: dst, fb: fb)
             } else if let localThis = fb.lookupLocal("__ch_this"), localThis.isBoxed {
                 fb.emit(Insn.abc(CH_OP_LOAD_CELL, a: dst, b: localThis.reg))
@@ -6303,11 +6443,11 @@ public final class JSCompiler {
         case .spread(let inner):
             try emitExpr(inner, into: dst, fb: fb)
 
-        case .awaitExpr:
-            throw CompileError.codegenError("SyntaxError: 'await' is only valid in async functions")
+        case .awaitExpr(let operand):
+            try emitAwaitExpr(operand, into: dst, fb: fb)
 
-        case .yieldExpr:
-            throw CompileError.codegenError("SyntaxError: 'yield' is only valid in generator functions")
+        case .yieldExpr(let operand, let delegate):
+            try emitYieldExpr(operand, delegate: delegate, into: dst, fb: fb)
 
         case .unary(let op, let inner):
             try emitUnaryExpr(op: op, inner: inner, into: dst, fb: fb, savedReg: savedReg)
@@ -6465,6 +6605,7 @@ public final class JSCompiler {
             try emitExpr(expr, into: dst, fb: fb)
             return
         }
+        let savedReg = fb.nextReg
         let isSynthLower = (name?.hasPrefix("$ch_") == true) || (params.first?.hasPrefix("$ch_") == true)
         let selfName: String? = overrideSelfBindingName ?? ((!isMethod && !isArrow && hasExplicitName) ? name : nil)
         let fnId = try compileFunction(
@@ -6489,6 +6630,8 @@ public final class JSCompiler {
             typeHints: typeHints
         )
         try emitNewClosure(fnId: fnId, into: dst, fb: fb)
+        // `finishStep` puts the cells of a step function in temporaries.
+        fb.nextReg = savedReg
     }
 
     private func emitExprForLocalBinding(name: String, expr: Expr, into dst: UInt8, fb: FuncBuilder) throws {
@@ -6542,7 +6685,14 @@ public final class JSCompiler {
                     return
                 }
             }
-            if let local = fb.lookupLocal(name) {
+            if fb.sharedParams.contains(name), fb.lookupLocal(name) == nil {
+                if let initExpr {
+                    let tmp = try fb.allocReg()
+                    try emitExprForLocalBinding(name: name, expr: initExpr, into: tmp, fb: fb)
+                    try emitStore(target: .identifier(name), valueReg: tmp, fb: fb)
+                    fb.nextReg = savedReg
+                }
+            } else if let local = fb.lookupLocal(name) {
                 if let initExpr {
                     if local.isBoxed || !Self.canEmitIntoLocal(name, initExpr) {
                         let tmp = try fb.allocReg()
@@ -6600,7 +6750,7 @@ public final class JSCompiler {
                 fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: valReg, b: 0))
             }
             if local.isBoxed {
-                fb.emit(Insn.abc(CH_OP_STORE_CELL, a: local.reg, b: valReg))
+                try emitStoreBoxedLocal(local, from: valReg, fb: fb)
             }
             fb.locals[idx].isUninitialized = false
             if kind == .constKind && !local.isBoxed {
@@ -6658,10 +6808,12 @@ public final class JSCompiler {
         fb.scopeDepth += 1
         let switchLocalCount = fb.locals.count
         let allCaseStmts = cases.flatMap(\.body)
-        try preRegisterLexDecls(in: allCaseStmts, fb: fb)
+        // A register that can hold the TDZ value cannot stay live across an `await`: cells hold it.
+        let suspends = fb.step != nil && ResumableFunctions.containsSuspension([.switchStmt(discriminant: .undefined, cases: cases)])
+        try preRegisterLexDecls(in: allCaseStmts, fb: fb, boxesAll: suspends)
         try hoistBlockFuncDecls(in: allCaseStmts, fb: fb)
         let postLexReg = fb.nextReg
-        fb.loopStack.append(.init(isSwitch: true, isBlock: false, label: lbl))
+        fb.pushLoop(.init(isSwitch: true, isBlock: false, label: lbl))
 
         // Classify whether all non-default case expressions are pure Int32 or String literals.
         var defaultIdx: Int? = nil
@@ -6839,36 +6991,13 @@ public final class JSCompiler {
             )
             return
         }
-        func emitFinallyBlock(_ fin: [Stmt]) throws {
-            fb.scopeDepth += 1
-            let preFin = fb.locals.count
-            let finCompReg: UInt8?
-            if let outerCR = completionReg {
-                let r = try fb.allocReg()
-                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: r, b: 0))
-                fb.finallyCompStack.append((outer: outerCR, inner: r))
-                finCompReg = r
-            } else {
-                finCompReg = nil
-            }
-            try preRegisterLexDecls(in: fin, fb: fb)
-            try hoistBlockFuncDecls(in: fin, fb: fb)
-            for s in fin {
-                if case .funcDecl = s { continue }
-                try emitStmt(s, fb: fb, completionReg: finCompReg)
-            }
-            if finCompReg != nil {
-                fb.finallyCompStack.removeLast()
-            }
-            fb.popLocals(to: preFin)
-            fb.scopeDepth -= 1
-        }
         let localsAtStart = fb.locals.count
         if let catchBody {
             let excReg = try fb.allocReg()
             let enterPc = fb.emit(Insn.asbx(CH_OP_ENTER_TRY, a: excReg, sbx: 0))
-            fb.tryStack.append(.init(loopDepth: fb.loopStack.count, hasTryHandler: true, finallyBody: nil))
+            fb.pushTry()
             if !keepOuterScope { fb.scopeDepth += 1 }
+            fb.returnsPromise = fb.returnsPromise || catchVar == ResumableFunctions.promiseBodyCatchName
             let preTryLocals = fb.locals.count
             if !keepOuterScope, let cr = completionReg {
                 fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: cr, b: 0))
@@ -6885,6 +7014,7 @@ public final class JSCompiler {
                 fb.popLocals(to: preTryLocals)
                 fb.scopeDepth -= 1
             }
+            if catchVar == ResumableFunctions.promiseBodyCatchName { fb.returnsPromise = false }
             fb.tryStack.removeLast()
             fb.emit(Insn.abc(CH_OP_LEAVE_TRY))
             let jmpAfter = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
@@ -6921,7 +7051,7 @@ public final class JSCompiler {
         } else if let finallyBody {
             let excReg = try fb.allocReg()
             let enterPc = fb.emit(Insn.asbx(CH_OP_ENTER_TRY, a: excReg, sbx: 0))
-            fb.tryStack.append(.init(loopDepth: fb.loopStack.count, hasTryHandler: true, finallyBody: finallyBody))
+            fb.pushTry(finallyBody: finallyBody)
             if !keepOuterScope { fb.scopeDepth += 1 }
             let preTry = fb.locals.count
             if !keepOuterScope, let cr = completionReg {
@@ -6942,11 +7072,11 @@ public final class JSCompiler {
             fb.tryStack.removeLast()
             fb.emit(Insn.abc(CH_OP_LEAVE_TRY))
             // Normal path: run finally
-            try emitFinallyBlock(finallyBody)
+            try emitFinallyBlock(finallyBody, completionReg: completionReg, fb: fb)
             let jmpEnd = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
             // Exception path: run finally then rethrow
             fb.patchJump(at: enterPc, target: fb.code.count)
-            try emitFinallyBlock(finallyBody)
+            try emitFinallyBlock(finallyBody, completionReg: completionReg, fb: fb)
             fb.emit(Insn.abc(CH_OP_THROW, a: excReg))
             fb.patchJump(at: jmpEnd, target: fb.code.count)
         }
@@ -8308,8 +8438,8 @@ public final class JSCompiler {
                     ownVarSet.insert(l.name)
                 }
             }
-            // Generator state-machine step function shares body lexical scope with its outer generator wrapper
-            if fb.locals.contains(where: { $0.name == "$ch_g_cmd" }), let genOuter = fb.parent {
+            // A step function and its outer function are one function for the code in `eval`.
+            if fb.step != nil, let genOuter = fb.parent {
                 let outerVarDepth = genOuter.hasParamBodySplit ? 1 : 0
                 for l in genOuter.locals where !l.name.hasPrefix("__ch_") && !l.name.hasPrefix("$ch_") && l.depth >= outerVarDepth {
                     if l.declKind.isLexical && !l.isSelfFnName && !l.isSimpleCatchParam {
@@ -9053,7 +9183,7 @@ public final class JSCompiler {
             let excReg = try fb.allocReg()
 
             let enterTryPc = fb.emit(Insn.asbx(CH_OP_ENTER_TRY, a: excReg, sbx: 0))
-            fb.tryStack.append(.init(loopDepth: fb.loopStack.count, hasTryHandler: true, finallyBody: nil))
+            fb.pushTry(pendingIter: (iterReg, doneReg))
 
             let doneAtom = internAtom("done")
             let valAtom = internAtom("value")

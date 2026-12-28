@@ -10211,7 +10211,7 @@ static __attribute__((noinline)) int32_t ch_interp_coll_for_each(
 }
 
 /* C fast path for AsyncGenerator step execution (shared by AsyncGenerator.prototype.next and
- * agResumeNative). Runs $ch_g_step directly in the C interpreter and handles await suspension and
+ * agResumeNative). Runs the step function directly in the C interpreter and handles await suspension and
  * yield/return settlement without bouncing to Swift; falls back to agFinishNative for edge cases
  * (thenables, thrown errors, cold absentCache, or queued concurrent requests). */
 static __attribute__((noinline)) int32_t ch_interp_async_gen_step_common(
@@ -10502,7 +10502,7 @@ static __attribute__((noinline)) int32_t ch_interp_async_gen_resume(
     uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
     if (fp + 1 >= vm->frameEnd || base + extra + stepRegs > vm->regEnd) return CH_DISPATCH_FALLBACK;
     const uint64_t pVal = CH_PTAG_OBJECT | (uint64_t)(gSlots[4] & ~7u);
-    const int32_t stepCmd = (argc >= 3u && args[2] == CH_ETAG_TRUE) ? 4 : 3;
+    const int32_t stepCmd = (argc >= 3u && args[2] == CH_ETAG_TRUE) ? 4 : 0;
     return ch_interp_async_gen_step_common(
         vm, fp, ip, genVal, pVal, stepOff, stepFnId, stepCmd, args[1], 0, out
     );

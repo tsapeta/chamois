@@ -739,7 +739,7 @@ extension JSVM {
         }, name: "__ch_const_err", length: 1)
         try defineBuiltin(.object(globalObject), name: "__ch_const_err", value: constErrFn, attrs: .builtinMethod)
 
-        // Internal TDZ sentinel for AsyncLowering hoisted lexical variables
+        // TDZ sentinel in the code of async functions and generators from earlier compilers (.chbc files)
         let tdzSentinelPtr = try allocObjectCell(inlineCap: 1, proto: .null, oldGen: true)
         let tdzSentinelRoot = pinOldIntrinsicRoot(.object(tdzSentinelPtr))
         try defineBuiltin(.object(globalObject), name: "__ch_tdz_sentinel", value: .object(tdzSentinelPtr), attrs: .builtinMethod)

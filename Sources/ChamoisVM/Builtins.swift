@@ -6032,7 +6032,7 @@ extension JSVM {
             defer { vm.popTempRoots(to: genIdx) }
             let mode = Int(args[1].asNumber ?? 3)
             if mode == 3 || mode == 4 {
-                try stepAsyncGen(vm, genIdx: genIdx, stepCmd: mode, stepArgIdx: valIdx)
+                try stepAsyncGen(vm, genIdx: genIdx, stepCmd: mode == 4 ? 4 : 0, stepArgIdx: valIdx)
             } else if mode == 5 || mode == 6 {
                 try vm.setProperty(vm.tempRoot(at: genIdx), atomId: genStateAtom, value: .number(3))
                 if let req = peekRequest(vm, genIdx: genIdx) {
@@ -6059,7 +6059,7 @@ extension JSVM {
             let valIdx = vm.pushTempRoot(args[1])
             defer { vm.popTempRoots(to: genIdx) }
             let isRej = args.count >= 3 && vm.isTruthy(args[2])
-            try stepAsyncGen(vm, genIdx: genIdx, stepCmd: isRej ? 4 : 3, stepArgIdx: valIdx)
+            try stepAsyncGen(vm, genIdx: genIdx, stepCmd: isRej ? 4 : 0, stepArgIdx: valIdx)
             return .undefined
         }
         setNativeFastKind(agResumeNative, CH_NATIVE_FAST_ASYNC_GEN_RESUME)

@@ -13,7 +13,7 @@ import Foundation
 /// The program gives the same results because nothing can observe the object:
 ///   - the binding is declared once in the function, it is not a parameter, no nested function or
 ///     class mentions its name, and the function has no `with` (the caller also excludes direct
-///     eval, generators and async functions, and top-level code, where bindings are global);
+///     eval, and top-level code, where bindings are global);
 ///   - the initializer does not mention the name, and every use comes after the declaration in
 ///     the same statement list, so no use can reach the binding before it is initialized or see
 ///     another binding of the same name;
@@ -285,7 +285,7 @@ private func srMentions(_ name: String, inStmt s: Stmt) -> Bool {
 }
 
 /// Adds every identifier and declared name in `e`, including those of nested functions and classes.
-private func srDeepNames(_ e: Expr, into names: inout Set<String>) {
+func srDeepNames(_ e: Expr, into names: inout Set<String>) {
     var acc = names
     srVisitExpr(e, intoFunctions: true, onExpr: { x in
         switch x {
@@ -312,7 +312,7 @@ private func srDeepNames(_ e: Expr, into names: inout Set<String>) {
     names = acc
 }
 
-private func srDeepNamesStmt(_ s: Stmt, into names: inout Set<String>) {
+func srDeepNamesStmt(_ s: Stmt, into names: inout Set<String>) {
     var acc = names
     srVisitStmt(s, intoFunctions: true, onExpr: { x in
         var inner: Set<String> = []
@@ -359,7 +359,7 @@ private func srAddDeclaredNames(_ st: Stmt, into acc: inout Set<String>) {
 /// Visits `e` and its subexpressions and statements in source order. A callback returns false to
 /// skip the children of that node. Function and class bodies (and class heritage, keys, and
 /// fields) are visited only when `intoFunctions` is true.
-private func srVisitExpr(_ e: Expr, intoFunctions: Bool, onExpr: (Expr) -> Bool, onStmt: (Stmt) -> Bool) {
+func srVisitExpr(_ e: Expr, intoFunctions: Bool, onExpr: (Expr) -> Bool, onStmt: (Stmt) -> Bool) {
     guard onExpr(e) else { return }
     func v(_ x: Expr) { srVisitExpr(x, intoFunctions: intoFunctions, onExpr: onExpr, onStmt: onStmt) }
     func vs(_ s: Stmt) { srVisitStmt(s, intoFunctions: intoFunctions, onExpr: onExpr, onStmt: onStmt) }
@@ -421,7 +421,7 @@ private func srVisitClass(_ sup: Expr?, _ ctor: ClassMethod?, _ methods: [ClassM
     for b in blocks { b.forEach(vs) }
 }
 
-private func srVisitStmt(_ s: Stmt, intoFunctions: Bool, onExpr: (Expr) -> Bool, onStmt: (Stmt) -> Bool) {
+func srVisitStmt(_ s: Stmt, intoFunctions: Bool, onExpr: (Expr) -> Bool, onStmt: (Stmt) -> Bool) {
     guard onStmt(s) else { return }
     func v(_ x: Expr) { srVisitExpr(x, intoFunctions: intoFunctions, onExpr: onExpr, onStmt: onStmt) }
     func vs(_ x: Stmt) { srVisitStmt(x, intoFunctions: intoFunctions, onExpr: onExpr, onStmt: onStmt) }

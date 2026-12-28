@@ -1943,9 +1943,9 @@ public struct Parser {
         )
         let body: [Stmt]
         if isGen {
-            body = GeneratorLowering.lower(preamble: paramRes.preamble, body: blockBody, isAsync: isAsync)
+            body = ResumableFunctions.lowerGenerator(preamble: paramRes.preamble, body: blockBody, isAsync: isAsync)
         } else if isAsync {
-            body = AsyncLowering.lower(preamble: paramRes.preamble, body: blockBody, isArrow: false)
+            body = ResumableFunctions.lowerAsync(preamble: paramRes.preamble, body: blockBody)
         } else if !paramRes.preamble.isEmpty {
             body = paramRes.preamble + [.varDecl(kind: .varKind, name: "__ch_param_body_split", initExpr: nil)] + blockBody
         } else {
@@ -2368,9 +2368,9 @@ public struct Parser {
 
                 let body: [Stmt]
                 if isMethodGen {
-                    body = GeneratorLowering.lower(preamble: paramRes.preamble, body: blockBody, isAsync: isMethodAsync)
+                    body = ResumableFunctions.lowerGenerator(preamble: paramRes.preamble, body: blockBody, isAsync: isMethodAsync)
                 } else if isMethodAsync {
-                    body = AsyncLowering.lower(preamble: paramRes.preamble, body: blockBody, isArrow: false)
+                    body = ResumableFunctions.lowerAsync(preamble: paramRes.preamble, body: blockBody)
                 } else if !paramRes.preamble.isEmpty {
                     body = paramRes.preamble + [.varDecl(kind: .varKind, name: "__ch_param_body_split", initExpr: nil)] + blockBody
                 } else {
@@ -2557,7 +2557,7 @@ public struct Parser {
                         isStatic: isStatic
                     ))
                 } else {
-                    fields.append(ClassField(name: staticName, keyExpr: effKeyExpr, isPrivate: isPrivate, isStatic: isStatic, initExpr: effInitExpr))
+                    fields.append(ClassField(name: staticName, keyExpr: effKeyExpr, isPrivate: isPrivate, isStatic: isStatic, initExpr: effInitExpr, methodsBefore: methods.count))
                 }
             }
         }
@@ -3616,7 +3616,7 @@ public struct Parser {
         }
         let body: [Stmt]
         if isAsync {
-            body = AsyncLowering.lower(preamble: paramRes.preamble, body: bodyStmts, isArrow: true)
+            body = ResumableFunctions.lowerAsync(preamble: paramRes.preamble, body: bodyStmts)
         } else if !paramRes.preamble.isEmpty {
             body = paramRes.preamble + [.varDecl(kind: .varKind, name: "__ch_param_body_split", initExpr: nil)] + bodyStmts
         } else {
@@ -4596,9 +4596,9 @@ public struct Parser {
         )
         let body: [Stmt]
         if isGen {
-            body = GeneratorLowering.lower(preamble: paramRes.preamble, body: blockBody, isAsync: isAsync)
+            body = ResumableFunctions.lowerGenerator(preamble: paramRes.preamble, body: blockBody, isAsync: isAsync)
         } else if isAsync {
-            body = AsyncLowering.lower(preamble: paramRes.preamble, body: blockBody, isArrow: false)
+            body = ResumableFunctions.lowerAsync(preamble: paramRes.preamble, body: blockBody)
         } else if !paramRes.preamble.isEmpty {
             body = paramRes.preamble + [.varDecl(kind: .varKind, name: "__ch_param_body_split", initExpr: nil)] + blockBody
         } else {
@@ -4936,9 +4936,9 @@ public struct Parser {
         )
         let body: [Stmt]
         if isGen {
-            body = GeneratorLowering.lower(preamble: paramRes.preamble, body: blockBody, isAsync: isAsync)
+            body = ResumableFunctions.lowerGenerator(preamble: paramRes.preamble, body: blockBody, isAsync: isAsync)
         } else if isAsync {
-            body = AsyncLowering.lower(preamble: paramRes.preamble, body: blockBody, isArrow: false)
+            body = ResumableFunctions.lowerAsync(preamble: paramRes.preamble, body: blockBody)
         } else if !paramRes.preamble.isEmpty {
             body = paramRes.preamble + [.varDecl(kind: .varKind, name: "__ch_param_body_split", initExpr: nil)] + blockBody
         } else {

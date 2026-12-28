@@ -984,7 +984,7 @@ extension JSCompiler {
                 let rwCtor = ctor.map { rwMethod($0, shadowed: nextSh) }
                 let rwMethods = methods.map { rwMethod($0, shadowed: nextSh) }
                 let rwFields = fields.map { f in
-                    ClassField(name: f.name, keyExpr: f.keyExpr.map { rwExpr($0, shadowed: nextSh) }, isPrivate: f.isPrivate, isStatic: f.isStatic, initExpr: f.initExpr.map { rwExpr($0, shadowed: nextSh) }, staticBlockIndex: f.staticBlockIndex)
+                    ClassField(name: f.name, keyExpr: f.keyExpr.map { rwExpr($0, shadowed: nextSh) }, isPrivate: f.isPrivate, isStatic: f.isStatic, initExpr: f.initExpr.map { rwExpr($0, shadowed: nextSh) }, staticBlockIndex: f.staticBlockIndex, methodsBefore: f.methodsBefore)
                 }
                 let rwSbs = sbs.map { b -> [Stmt] in
                     var sbSh = nextSh; collectBlockDecls(b, into: &sbSh)
@@ -1078,7 +1078,7 @@ extension JSCompiler {
                 return .funcDecl(name: n, params: ps, formalLength: fl, restParam: rp, body: body.map { rwStmt($0, shadowed: fSh) }, isNonConstructor: isNC, hasNonSimpleParams: nonSimple, generatorKind: genK, typeHints: hints)
             case .classDecl(let n, let sc, let ctor, let methods, let fields, let sbs):
                 var cSh = shadowed; cSh.insert(n)
-                return .classDecl(name: n, superClass: sc.map { rwExpr($0, shadowed: shadowed) }, constructor: ctor.map { rwMethod($0, shadowed: cSh) }, methods: methods.map { rwMethod($0, shadowed: cSh) }, fields: fields.map { ClassField(name: $0.name, keyExpr: $0.keyExpr.map { rwExpr($0, shadowed: cSh) }, isPrivate: $0.isPrivate, isStatic: $0.isStatic, initExpr: $0.initExpr.map { rwExpr($0, shadowed: cSh) }, staticBlockIndex: $0.staticBlockIndex) }, staticBlocks: sbs.map { b in var sbSh = cSh; collectBlockDecls(b, into: &sbSh); return b.map { rwStmt($0, shadowed: sbSh) } })
+                return .classDecl(name: n, superClass: sc.map { rwExpr($0, shadowed: shadowed) }, constructor: ctor.map { rwMethod($0, shadowed: cSh) }, methods: methods.map { rwMethod($0, shadowed: cSh) }, fields: fields.map { ClassField(name: $0.name, keyExpr: $0.keyExpr.map { rwExpr($0, shadowed: cSh) }, isPrivate: $0.isPrivate, isStatic: $0.isStatic, initExpr: $0.initExpr.map { rwExpr($0, shadowed: cSh) }, staticBlockIndex: $0.staticBlockIndex, methodsBefore: $0.methodsBefore) }, staticBlocks: sbs.map { b in var sbSh = cSh; collectBlockDecls(b, into: &sbSh); return b.map { rwStmt($0, shadowed: sbSh) } })
             default:
                 return s
             }
@@ -1104,7 +1104,7 @@ extension JSCompiler {
         }
 
         let rewrittenBody = parsed.stmts.map { rwStmt($0, shadowed: []) }
-        let hasTLA = forceAsync || AsyncLowering.containsAwait(stmts: rewrittenBody)
+        let hasTLA = forceAsync || ResumableFunctions.containsSuspension(rewrittenBody)
         let evalDepsStmt: Stmt
         if hasTLA {
             evalDepsStmt = .seq([
@@ -1119,7 +1119,7 @@ extension JSCompiler {
             evalDepsStmt = .expr(.call(.identifier("__ch_mod_eval_deps"), []))
         }
         let fullBody = [.expr(.string("use strict"))] + exportPreamble + [evalDepsStmt] + rewrittenBody
-        let execBody: [Stmt] = hasTLA ? AsyncLowering.lower(body: fullBody, isArrow: false) : fullBody
+        let execBody: [Stmt] = hasTLA ? ResumableFunctions.lowerAsync(body: fullBody) : fullBody
 
         let wrapperFn = Expr.functionExpr(
             name: moduleName,

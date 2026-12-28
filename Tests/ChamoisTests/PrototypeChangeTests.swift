@@ -121,7 +121,7 @@ struct PrototypeChangeTests {
                 let same = 0;
                 for (let j = 0; j < 40; j++) if (read() === values[i] && value === values[i]) same++;
                 log.push(i + ":" + same);
-              } catch (e) { log.push(i + ":" + e.name + ":" + e.message.includes("value")); }
+              } catch (e) { log.push(i + ":" + e.name + ":" + e.message.includes("before initialization")); }
             }
             for (let i = 0; i < values.length; i++) { run(i, false); run(i, i % 3 === 0); }
             """#

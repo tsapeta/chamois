@@ -148,14 +148,18 @@ public struct ClassField: Sendable {
     public let isStatic: Bool
     public let initExpr: Expr?
     public let staticBlockIndex: Int?
+    /// The number of methods that come before this field in the class body. Computed names of
+    /// fields and methods run in the order of the source text.
+    public let methodsBefore: Int
 
-    public init(name: String?, keyExpr: Expr? = nil, isPrivate: Bool = false, isStatic: Bool = false, initExpr: Expr?, staticBlockIndex: Int? = nil) {
+    public init(name: String?, keyExpr: Expr? = nil, isPrivate: Bool = false, isStatic: Bool = false, initExpr: Expr?, staticBlockIndex: Int? = nil, methodsBefore: Int = 0) {
         self.name = name
         self.keyExpr = keyExpr
         self.isPrivate = isPrivate
         self.isStatic = isStatic
         self.initExpr = initExpr
         self.staticBlockIndex = staticBlockIndex
+        self.methodsBefore = methodsBefore
     }
 }
 
