@@ -828,7 +828,7 @@ extension JSVM {
     }
 
     @inline(__always)
-    private static func toLengthFromNumber(_ n: Double) -> Double {
+    static func toLengthFromNumber(_ n: Double) -> Double {
         if n.isNaN || n <= 0.0 { return 0.0 }
         if !n.isFinite || n >= 9007199254740991.0 { return 9007199254740991.0 }
         return trunc(n)
@@ -2106,6 +2106,9 @@ extension JSVM {
             // (handling $$, $&, $`, $', $n, $nn directly on raw cage bytes), falling back to ICU.
             let rxCur = vm.tempRoot(at: mark)
             if vm.isPristineRegExp(rxCur), let rxPtr = rxCur.asPtr {
+                if isFunctional, let result = try vm.replaceRegExpMatches(strIdx: strIdx, rxIdx: mark, replacementIdx: a1) {
+                    return result
+                }
                 let (srcVal, flgVal, liVal) = vm.pristineRegExpSlots(rxPtr)
                 let compiled = try vm.compileRegExpFromValues(patternVal: srcVal, flagsVal: flgVal, resolveNative: true)
                 let isGlobal = compiled.flags.contains(.global)
@@ -2188,174 +2191,9 @@ extension JSVM {
                             }
                         }
                     }
-                    if isFunctional,
-                       let nativeRe = compiled.resolvedNativeRegex(),
-                       vm.isAsciiString(vm.tempRoot(at: strIdx)),
-                       let sBuf = vm.readStringBytes(vm.tempRoot(at: strIdx)) {
-                        let sBytes = Array(sBuf)
-                        let sLen = sBytes.count
-                        let numRanges = Int(ch_re_capture_count(nativeRe))
-                        let capSlots = numRanges * 2
-                        struct NativeFuncMatch {
-                            let start: Int
-                            let end: Int
-                            let caps: [Int32]
-                        }
-                        var nativeMatches: [NativeFuncMatch] = []
-                        var nativeCaps = [Int32](repeating: -1, count: capSlots)
-                        var nativeOk = true
-                        if isGlobal {
-                            try vm.writePristineRegExpLastIndex(rxPtr, 0)
-                            var searchPos = 0
-                            while searchPos <= sLen {
-                                if vm.statePtr.pointee.hasFuelLimit != 0 {
-                                    vm.statePtr.pointee.fuelBudgetLeft -= 1
-                                    if vm.statePtr.pointee.fuelBudgetLeft <= 0 { throw VMError.outOfFuel }
-                                }
-                                let rc: Int32 = sBytes.withUnsafeBufferPointer { sb in
-                                    nativeCaps.withUnsafeMutableBufferPointer { cb in
-                                        ch_re_exec_ascii(
-                                            nativeRe, sb.baseAddress, sLen, searchPos,
-                                            isSticky ? 1 : 0, cb.baseAddress, Int32(capSlots), 0
-                                        )
-                                    }
-                                }
-                                if rc < 0 { nativeOk = false; break }
-                                if rc == 0 { break }
-                                let mStart = Int(nativeCaps[0])
-                                let mEnd = Int(nativeCaps[1])
-                                let extraCaps: [Int32] = numRanges > 1 ? Array(nativeCaps[2..<capSlots]) : []
-                                nativeMatches.append(NativeFuncMatch(start: mStart, end: mEnd, caps: extraCaps))
-                                searchPos = (mEnd == mStart) ? (mStart + 1) : mEnd
-                            }
-                            if nativeOk {
-                                try vm.writePristineRegExpLastIndex(vm.tempRoot(at: mark).asPtr!, 0)
-                            }
-                        } else {
-                            if vm.statePtr.pointee.hasFuelLimit != 0 {
-                                vm.statePtr.pointee.fuelBudgetLeft -= 1
-                                if vm.statePtr.pointee.fuelBudgetLeft <= 0 { throw VMError.outOfFuel }
-                            }
-                            let liNum = JSVM.toLengthFromNumber(liVal.asNumber ?? 0)
-                            var startIdx = 0
-                            var outOfBounds = false
-                            if isSticky {
-                                if liNum > Double(sLen) {
-                                    try vm.writePristineRegExpLastIndex(vm.tempRoot(at: mark).asPtr!, 0)
-                                    outOfBounds = true
-                                } else {
-                                    startIdx = Int(liNum)
-                                }
-                            }
-                            if !outOfBounds {
-                                let rc: Int32 = sBytes.withUnsafeBufferPointer { sb in
-                                    nativeCaps.withUnsafeMutableBufferPointer { cb in
-                                        ch_re_exec_ascii(
-                                            nativeRe, sb.baseAddress, sLen, startIdx,
-                                            isSticky ? 1 : 0, cb.baseAddress, Int32(capSlots), 0
-                                        )
-                                    }
-                                }
-                                if rc < 0 {
-                                    nativeOk = false
-                                } else if rc == 1 {
-                                    let mStart = Int(nativeCaps[0])
-                                    let mEnd = Int(nativeCaps[1])
-                                    let extraCaps: [Int32] = numRanges > 1 ? Array(nativeCaps[2..<capSlots]) : []
-                                    nativeMatches.append(NativeFuncMatch(start: mStart, end: mEnd, caps: extraCaps))
-                                    if isSticky {
-                                        try vm.writePristineRegExpLastIndex(vm.tempRoot(at: mark).asPtr!, mEnd)
-                                    }
-                                } else if isSticky {
-                                    try vm.writePristineRegExpLastIndex(vm.tempRoot(at: mark).asPtr!, 0)
-                                }
-                            }
-                        }
-                        if nativeOk {
-                            if nativeMatches.isEmpty {
-                                return vm.tempRoot(at: strIdx)
-                            }
-                            let nCaps = max(numRanges - 1, 0)
-                            var outAscii: [UInt8] = []
-                            outAscii.reserveCapacity(sLen + 16)
-                            var outUtf16: [UInt16]? = nil
-                            var nextPos = 0
-                            for m in nativeMatches {
-                                let loopMark = vm.tempRoots.count
-                                let mLen = m.end - m.start
-                                let mVal: JSValue
-                                if mLen == 1, let ch = vm.asciiCharString(sBytes[m.start]) {
-                                    mVal = ch
-                                } else {
-                                    mVal = try vm.allocAsciiSubstring(rootIdx: strIdx, start: m.start, len: mLen)
-                                }
-                                let mIdx = vm.pushTempRoot(mVal)
-                                let repOut: JSValue
-                                if nCaps == 0 {
-                                    var callArgs = (vm.tempRoot(at: mIdx), JSValue.number(Double(m.start)), vm.tempRoot(at: strIdx))
-                                    repOut = try withUnsafeBytes(of: &callArgs) { raw in
-                                        let buf = raw.bindMemory(to: JSValue.self)
-                                        return try vm.call(vm.tempRoot(at: a1), thisVal: .undefined, argsBuf: buf)
-                                    }
-                                } else {
-                                    var capRoots: [Int] = []
-                                    capRoots.reserveCapacity(nCaps)
-                                    for k in 0..<nCaps {
-                                        let cs = Int(m.caps[k * 2])
-                                        let ce = Int(m.caps[k * 2 + 1])
-                                        if cs < 0 || ce < cs {
-                                            capRoots.append(vm.pushTempRoot(.undefined))
-                                        } else if ce - cs == 1, let ch = vm.asciiCharString(sBytes[cs]) {
-                                            capRoots.append(vm.pushTempRoot(ch))
-                                        } else {
-                                            let cv = try vm.allocAsciiSubstring(rootIdx: strIdx, start: cs, len: ce - cs)
-                                            capRoots.append(vm.pushTempRoot(cv))
-                                        }
-                                    }
-                                    var callArgs: [JSValue] = []
-                                    callArgs.reserveCapacity(nCaps + 3)
-                                    callArgs.append(vm.tempRoot(at: mIdx))
-                                    for cIdx in capRoots { callArgs.append(vm.tempRoot(at: cIdx)) }
-                                    callArgs.append(.number(Double(m.start)))
-                                    callArgs.append(vm.tempRoot(at: strIdx))
-                                    repOut = try vm.call(vm.tempRoot(at: a1), thisVal: .undefined, args: callArgs)
-                                }
-                                let repStrVal = repOut.isString ? repOut : try vm.toJSStringValue(repOut)
-                                if outUtf16 == nil && vm.isAsciiString(repStrVal), let rBytes = vm.readStringBytes(repStrVal) {
-                                    if m.start >= nextPos {
-                                        if m.start > nextPos { outAscii.append(contentsOf: sBytes[nextPos..<m.start]) }
-                                        if rBytes.count > 0 { outAscii.append(contentsOf: rBytes) }
-                                        nextPos = m.end
-                                    }
-                                } else {
-                                    let replUnits = vm.readStringUTF16(repStrVal)
-                                    if outUtf16 == nil {
-                                        outUtf16 = outAscii.map { UInt16($0) }
-                                    }
-                                    if m.start >= nextPos {
-                                        if m.start > nextPos {
-                                            for idx in nextPos..<m.start { outUtf16!.append(UInt16(sBytes[idx])) }
-                                        }
-                                        outUtf16!.append(contentsOf: replUnits)
-                                        nextPos = m.end
-                                    }
-                                }
-                                vm.popTempRoots(to: loopMark)
-                            }
-                            if var u16 = outUtf16 {
-                                if nextPos < sLen {
-                                    for idx in nextPos..<sLen { u16.append(UInt16(sBytes[idx])) }
-                                }
-                                return try vm.allocStringFromUTF16Slice(u16, start: 0, end: u16.count)
-                            }
-                            if nextPos < sLen {
-                                outAscii.append(contentsOf: sBytes[nextPos..<sLen])
-                            }
-                            if outAscii.isEmpty { return try vm.allocString("") }
-                            return try outAscii.withUnsafeBufferPointer { buf in
-                                try vm.allocAsciiStringFromBytes(buf.baseAddress!, len: buf.count, isAscii: true)
-                            }
-                        }
+                    if !isFunctional,
+                       let result = try vm.replaceRegExpMatches(strIdx: strIdx, rxIdx: mark, replacementIdx: repValIdx) {
+                        return result
                     }
                     let regex: NSRegularExpression
                     do {
@@ -3258,16 +3096,19 @@ extension JSVM {
             let isSticky = reFlags.contains(.sticky)
             let sIsAscii = isAsciiString(strVal)
             let rIsAscii = isAsciiString(repVal)
-            guard (isGlobal || liVal.isNumber),
-                  (sIsAscii || ch_re_is_utf8_safe(nativeRe) != 0),
-                  let sBuf = readStringBytesLocked(strVal),
+            guard (isGlobal || liVal.isNumber), let sBuf = readStringBytesLocked(strVal),
                   let rBuf = readStringBytesLocked(repVal) else { return nil }
+            if !sIsAscii && ch_re_is_utf8_safe(nativeRe) == 0 {
+                return try replaceRegExpMatches(strIdx: strIdx, rxIdx: rxIdx, replacementIdx: repIdx)
+            }
             var startIdx = 0
             if isGlobal {
                 try writePristineRegExpLastIndex(rxPtr, 0)
             } else if isSticky {
                 let liNum = JSVM.toLengthFromNumber(liVal.asNumber ?? 0)
-                if !sIsAscii && liNum > 0 { return nil }
+                if !sIsAscii && liNum > 0 {
+                    return try replaceRegExpMatches(strIdx: strIdx, rxIdx: rxIdx, replacementIdx: repIdx)
+                }
                 if liNum > Double(sBuf.count) {
                     try writePristineRegExpLastIndex(rxPtr, 0)
                     return strVal
@@ -3301,7 +3142,7 @@ extension JSVM {
                 defer {
                     if outHeap != 0, let p = outBuf { free(p) }
                 }
-                if rc != 0 { return nil }
+                if rc != 0 { return try replaceRegExpMatches(strIdx: strIdx, rxIdx: rxIdx, replacementIdx: repIdx) }
                 if outMatched == 0 {
                     if isGlobal || isSticky {
                         try writePristineRegExpLastIndex(tempRoot(at: rxIdx).asPtr!, 0)

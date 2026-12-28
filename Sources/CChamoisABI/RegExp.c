@@ -1258,9 +1258,13 @@ static int ast_first_mask(const ReParser *p, int32_t id, uint64_t out[2]) {
     case NODE_DOT:
         mask_add_dot(out, (n->flags & CH_RE_FLAG_DOTALL) != 0);
         return 0;
-    case NODE_CLASS:
-        mask_or(out, p->masks[n->val].m);
+    case NODE_CLASS: {
+        const ReMask *rm = &p->masks[n->val];
+        /* One ASCII character and non-ASCII characters: no filter for the first byte. */
+        if (rm->non_ascii_mode != 0 && mask_single_byte(rm->m) >= 0) mask_set_all(out);
+        else mask_or(out, rm->m);
         return 0;
+    }
     case NODE_CAPTURE:
         return ast_first_mask(p, n->child, out);
     case NODE_LOOKAHEAD:
@@ -1415,7 +1419,8 @@ typedef struct {
     uint8_t anchored_start;
     uint8_t exact_end;
     uint8_t has_non_empty_accept;
-    uint8_t pad_[4];
+    uint8_t ascii_only; /* no character of a match is non-ASCII: the DFA also runs on WTF-8 bytes */
+    uint8_t pad_[3];
     uint8_t trans[][128];
 } ChRegexDfa;
 
@@ -1474,6 +1479,7 @@ typedef struct {
     int has_alt;
     int has_bol;
     int has_eol;
+    int has_non_ascii;
 } DfaBuilder;
 
 static int32_t dfa_add_node(DfaBuilder *b, NfaKind k, int32_t o1, int32_t o2) {
@@ -1524,6 +1530,7 @@ static int32_t dfa_lower(DfaBuilder *b, const ReParser *p, int32_t id, int32_t n
     case NODE_DOT: {
         int32_t nid = dfa_add_node(b, NFA_MASK, next_id, -1);
         if (nid >= 0) mask_add_dot(b->nodes[nid].mask, dotall);
+        b->has_non_ascii = 1;
         return nid;
     }
     case NODE_CLASS: {
@@ -1532,6 +1539,7 @@ static int32_t dfa_lower(DfaBuilder *b, const ReParser *p, int32_t id, int32_t n
             b->nodes[nid].mask[0] = p->masks[n->val].m[0];
             b->nodes[nid].mask[1] = p->masks[n->val].m[1];
         }
+        if (p->masks[n->val].non_ascii_mode != 0) b->has_non_ascii = 1;
         return nid;
     }
     case NODE_CAPTURE:
@@ -1641,7 +1649,7 @@ static ChRegexDfa *dfa_build(const ReParser *p, int32_t root) {
     DfaBuilder b; /* dfa_add_node initializes each node */
     b.count = 0;
     b.ok = 1;
-    b.has_alt = b.has_bol = b.has_eol = 0;
+    b.has_alt = b.has_bol = b.has_eol = b.has_non_ascii = 0;
     int32_t match_node = dfa_add_node(&b, NFA_MATCH, -1, -1);
     int32_t start_node = dfa_lower(&b, p, root, match_node, 1);
     if (!b.ok || start_node < 0) return NULL;
@@ -1727,6 +1735,7 @@ static ChRegexDfa *dfa_build(const ReParser *p, int32_t root) {
     dfa->anchored_start = b.has_bol ? 1u : 0u;
     int any_accept = ((accept[0] | accept[1] | accept[2] | accept[3]) != 0);
     dfa->has_non_empty_accept = any_accept ? 1u : 0u;
+    dfa->ascii_only = b.has_non_ascii ? 0u : 1u;
     memset(dfa->pad_, 0, sizeof(dfa->pad_));
 
     /* exact_end is provably true if there is no alternation (pure greedy chain),
@@ -1738,14 +1747,15 @@ static ChRegexDfa *dfa_build(const ReParser *p, int32_t root) {
     return dfa;
 }
 
-/* Run DFA starting at exact offset pos. Returns match end (>= pos) or -1. */
+/* Run DFA starting at exact offset pos. Returns match end (>= pos) or -1. A non-ASCII byte ends the
+ * match, so only a DFA with ascii_only can run on a subject that is not ASCII. */
 static inline int32_t dfa_match_at(const ChRegexDfa *dfa, const uint8_t *s, size_t len, size_t pos) {
     uint8_t st = 0;
     int32_t last_acc = dfa_bit_test(dfa->accept, 0) ? (int32_t)pos : -1;
     size_t i = pos;
     while (i < len) {
         uint8_t c = s[i];
-        if (c >= 128) return -2; /* non-ASCII */
+        if (c >= 128) return last_acc;
         st = dfa->trans[st][c];
         if (st == CH_RE_DFA_DEAD) return last_acc;
         i++;
@@ -1755,7 +1765,7 @@ static inline int32_t dfa_match_at(const ChRegexDfa *dfa, const uint8_t *s, size
     return last_acc;
 }
 
-/* Search using DFA from start_pos. Writes [out_start, out_end) and returns 1/0/-1. */
+/* Search using DFA from start_pos. Writes [out_start, out_end) and returns 1/0. */
 static int32_t dfa_search(
     const ChRegexDfa *dfa,
     const uint8_t *s,
@@ -1768,7 +1778,6 @@ static int32_t dfa_search(
     if (dfa->anchored_start) {
         if (start_pos > 0) return 0;
         int32_t end = dfa_match_at(dfa, s, len, 0);
-        if (end == -2) return -1;
         if (end >= 0) {
             if (out_start) *out_start = 0;
             if (out_end) *out_end = end;
@@ -1778,7 +1787,6 @@ static int32_t dfa_search(
     }
     if (sticky) {
         int32_t end = dfa_match_at(dfa, s, len, start_pos);
-        if (end == -2) return -1;
         if (end >= 0) {
             if (out_start) *out_start = (int32_t)start_pos;
             if (out_end) *out_end = end;
@@ -1801,7 +1809,6 @@ static int32_t dfa_search(
             if (pos >= len) return 0;
         }
         int32_t end = dfa_match_at(dfa, s, len, pos);
-        if (end == -2) return -1;
         if (end >= 0) {
             if (out_start) *out_start = (int32_t)pos;
             if (out_end) *out_end = end;
@@ -2292,7 +2299,8 @@ static void classify_fast_path(ChRegex *re, const ReParser *p, int32_t root) {
                     int32_t m0 = p->nodes[q0->child].val;
                     int32_t m1 = p->nodes[q1->child].val;
                     if (p->masks[m0].m[0] == p->masks[m1].m[0] &&
-                        p->masks[m0].m[1] == p->masks[m1].m[1]) {
+                        p->masks[m0].m[1] == p->masks[m1].m[1] &&
+                        p->masks[m0].non_ascii_mode == p->masks[m1].non_ascii_mode) {
                         re->fast_kind = CH_RE_FAST_TRIM;
                         re->fast_class_idx = (uint32_t)m0;
                         re->fast_class_min = q0->min_rep;
@@ -5278,6 +5286,32 @@ static inline uint32_t ch_re_step_back_utf8(const uint8_t *s, uint32_t pos, uint
     return pos;
 }
 
+/* Moves *lead and *tail to the first and the last character that the class does not have, for
+ * /^c+|c+$/g on a WTF-8 subject. Returns 0 for a class that needs ICU. */
+static int ch_re_trim_wtf8(const ReMask *rm, const uint8_t *s, size_t len, size_t *lead, size_t *tail) {
+    if (rm->non_ascii_mode > 3u) return 0;
+    /* A code point of 4 bytes is not a space character. */
+    const int has_astral = rm->non_ascii_mode == 1u || rm->non_ascii_mode == 3u;
+    size_t from = 0u, to = len;
+    while ((from = ch_re_skip_mask(rm->m, s, len, from)) < len && s[from] >= 0x80u) {
+        uint32_t cp = 0;
+        const int size = ch_re_decode_bmp_wtf8(s, len, from, &cp);
+        if (size < 0 ? !has_astral : !ch_re_mask_test_non_ascii(rm, cp)) break;
+        from += size < 0 ? 4u : (size_t)size;
+    }
+    for (;;) {
+        while (to > from && mask_test(rm->m, s[to - 1u])) to--;
+        if (to == from || s[to - 1u] < 0x80u) break;
+        uint32_t cp = 0;
+        const int size = ch_re_prev_bmp_wtf8(s, to, &cp);
+        if (size < 0 ? !has_astral : !ch_re_mask_test_non_ascii(rm, cp)) break;
+        to -= size < 0 ? 4u : (size_t)size;
+    }
+    *lead = from;
+    *tail = to;
+    return 1;
+}
+
 static int32_t vm_run_utf8(
     const ChRegex *re,
     ChReVm *vm,
@@ -5846,9 +5880,10 @@ static int32_t ch_re_exec_utf8(
     if (start_pos > input_len) return 0;
     if (input_len > (size_t)INT32_MAX) return -1;
 
-    /* Pure ASCII literal Tier-0 works identically on UTF-8 byte streams */
+    /* An ASCII literal, and a class without non-ASCII characters, match the same bytes in WTF-8. */
     if (re->fast_kind == CH_RE_FAST_NEVER) return 0;
-    if (re->fast_kind == CH_RE_FAST_LITERAL || re->fast_kind == CH_RE_FAST_LITERAL_ICASE) {
+    if (re->fast_kind == CH_RE_FAST_LITERAL || re->fast_kind == CH_RE_FAST_LITERAL_ICASE ||
+        (re->fast_kind == CH_RE_FAST_CLASS_PLUS && re->masks[re->fast_class_idx].non_ascii_mode == 0u)) {
         int32_t ms = 0, me = 0;
         int32_t r = ch_re_exec_fast_tier0(re, input, input_len, start_pos, sticky, &ms, &me);
         if (r == 1 && out_caps && out_caps_len >= 2) {
@@ -5856,6 +5891,26 @@ static int32_t ch_re_exec_utf8(
             out_caps[1] = me;
         }
         return r;
+    }
+
+    size_t dfa_start = 0;
+    int has_dfa_start = 0;
+    if (re->dfa && re->dfa->ascii_only) {
+        if (re->dfa->exact_end && re->num_captures == 1) {
+            int32_t ms = 0, me = 0;
+            const int32_t r = dfa_search(re->dfa, input, input_len, start_pos, sticky, &ms, &me);
+            if (r == 1 && out_caps && out_caps_len >= 2) {
+                out_caps[0] = ms;
+                out_caps[1] = me;
+            }
+            return r;
+        }
+        if (!sticky) {
+            int32_t ms = 0;
+            if (dfa_search(re->dfa, input, input_len, start_pos, 0, &ms, NULL) == 0) return 0;
+            dfa_start = (size_t)ms;
+            has_dfa_start = 1;
+        }
     }
 
     /* Quick required-literal pre-check on raw UTF-8 bytes */
@@ -5869,7 +5924,10 @@ static int32_t ch_re_exec_utf8(
     if (!vm_init(&vm, re->num_captures, max_steps)) return -1;
     int32_t result = 0;
 
-    if (re->anchored_start) {
+    if (has_dfa_start) {
+        vm_reset_caps(vm.caps, re->num_captures);
+        result = vm_run_utf8(re, &vm, input, input_len, 0, (uint32_t)dfa_start, 0);
+    } else if (re->anchored_start) {
         if (start_pos == 0) {
             result = vm_run_utf8(re, &vm, input, input_len, 0, 0, 0);
         }
@@ -5966,10 +6024,8 @@ int32_t ch_re_replace_utf8(
     /* Tier-0 / Tier-1 direct ASCII /g replace loops when replacement has no '$' substitutions. */
     if (!has_dollar && global && !sticky) {
         if (re->fast_kind == CH_RE_FAST_TRIM && replacement_len == 0u) {
-            const uint64_t *m = re->masks[re->fast_class_idx].m;
-            size_t lead = ch_re_skip_mask(m, input, input_len, 0u);
-            size_t tail = input_len;
-            while (tail > lead && mask_test(m, input[tail - 1u])) tail--;
+            size_t lead = 0u, tail = 0u;
+            if (!ch_re_trim_wtf8(&re->masks[re->fast_class_idx], input, input_len, &lead, &tail)) return -1;
             if (re->fast_class_min >= 1u && lead == 0u && tail == input_len) {
                 return 0;
             }
@@ -6025,7 +6081,7 @@ int32_t ch_re_replace_utf8(
             *out_matched = 1;
             return 0;
         }
-        if (re->fast_kind == CH_RE_FAST_NONE && re->dfa && re->dfa->exact_end) {
+        if (re->fast_kind == CH_RE_FAST_NONE && re->dfa && re->dfa->exact_end && re->dfa->ascii_only) {
             const ChRegexDfa *dfa = re->dfa;
             int32_t m0 = 0, m1 = 0;
             int32_t r = dfa_search(dfa, input, input_len, 0u, 0, &m0, &m1);
@@ -6048,6 +6104,15 @@ int32_t ch_re_replace_utf8(
                 }
                 size_t next_pos = (s1 == s0) ? (s0 + 1u) : s1;
                 if (next_pos > input_len) break;
+                if (s1 == s0 && input[s0] >= 0x80u) {
+                    uint32_t cp = 0;
+                    const int size = ch_re_decode_bmp_wtf8(input, input_len, s0, &cp);
+                    if (size < 0) {
+                        if (dout.is_heap) free(dout.buf);
+                        return -1;
+                    }
+                    next_pos = s0 + (size_t)size;
+                }
                 r = dfa_search(dfa, input, input_len, next_pos, 0, &m0, &m1);
                 if (r < 0) {
                     if (dout.is_heap) free(dout.buf);
@@ -6806,4 +6871,91 @@ int32_t ch_re_exec_utf16(
     }
     vm_destroy(&vm);
     return result;
+}
+
+int32_t ch_re_has_match(
+    const ChRegex *re,
+    const uint8_t *input,
+    size_t len,
+    int32_t encoding,
+    size_t start_pos,
+    int32_t sticky,
+    int32_t max_steps
+) {
+    if (encoding == CH_RE_SUBJECT_ASCII) {
+        return ch_re_test_ascii(re, input, len, start_pos, sticky, NULL, NULL, max_steps);
+    }
+    if (re && re->utf8_safe && re->dfa && re->dfa->ascii_only && start_pos <= len && len <= (size_t)INT32_MAX) {
+        return dfa_search(re->dfa, input, len, start_pos, sticky, NULL, NULL);
+    }
+    return ch_re_exec_utf8(re, input, len, start_pos, sticky, NULL, 0, max_steps);
+}
+
+int32_t ch_re_find_matches(
+    const ChRegex *re,
+    const void *input,
+    size_t len,
+    int32_t encoding,
+    size_t start_pos,
+    int32_t global,
+    int32_t sticky,
+    int32_t *inline_buf,
+    int32_t inline_cap,
+    int32_t **out,
+    int32_t max_steps
+) {
+    *out = inline_buf;
+    if (!re) return -1;
+    const int32_t stride = re->num_captures * 2;
+    int32_t *buf = inline_buf;
+    size_t cap = inline_cap > 0 ? (size_t)inline_cap : 0u;
+    size_t used = 0u;
+    int32_t count = 0;
+    size_t pos = global ? 0u : start_pos;
+    while (pos <= len) {
+        if (cap - used < (size_t)stride) {
+            const size_t new_cap = (cap < 128u ? 256u : cap * 2u) + (size_t)stride;
+            int32_t *grown = (int32_t *)malloc(new_cap * sizeof(int32_t));
+            if (!grown) goto bail;
+            if (used > 0u) memcpy(grown, buf, used * sizeof(int32_t));
+            if (buf != inline_buf) free(buf);
+            buf = grown;
+            cap = new_cap;
+        }
+        int32_t *caps = buf + used;
+        for (int32_t i = 0; i < stride; i++) caps[i] = -1;
+        int32_t r;
+        switch (encoding) {
+        case CH_RE_SUBJECT_ASCII:
+            r = ch_re_exec_ascii(re, (const uint8_t *)input, len, pos, sticky, caps, stride, max_steps);
+            break;
+        case CH_RE_SUBJECT_WTF8:
+            r = ch_re_exec_utf8(re, (const uint8_t *)input, len, pos, sticky, caps, stride, max_steps);
+            break;
+        default:
+            r = ch_re_exec_utf16(re, (const uint16_t *)input, len, pos, sticky, caps, stride, max_steps);
+            break;
+        }
+        if (r < 0 || count == INT32_MAX) goto bail;
+        if (r == 0) break;
+        used += (size_t)stride;
+        count++;
+        if (!global) break;
+        const size_t m0 = (size_t)caps[0], m1 = (size_t)caps[1];
+        if (m1 != m0) {
+            pos = m1;
+        } else if (encoding == CH_RE_SUBJECT_WTF8 && m0 < len && ((const uint8_t *)input)[m0] >= 0x80u) {
+            uint32_t cp = 0;
+            const int size = ch_re_decode_bmp_wtf8((const uint8_t *)input, len, m0, &cp);
+            if (size < 0) goto bail;
+            pos = m0 + (size_t)size;
+        } else {
+            pos = m0 + 1u;
+        }
+    }
+    *out = buf;
+    return count;
+bail:
+    if (buf != inline_buf) free(buf);
+    return -1;
 }

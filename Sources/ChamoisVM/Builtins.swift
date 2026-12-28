@@ -2242,6 +2242,12 @@ extension JSVM {
                     if a1 >= 0, let fast = try vm.tryPristineStringReplaceRegExp(strIdx: mark, rxIdx: a0, repIdx: a1) {
                         return fast
                     }
+                    if a1 >= 0, vm.isCallable(vm.tempRoot(at: a1)),
+                       vm.tempRoot(at: mark).isString, !vm.isSymbolValue(vm.tempRoot(at: mark)),
+                       vm.isPristineRegExpWithMethod(sv, slot: vm.pristineRegExpProtoReplaceSlot, nativeId: vm.defaultRegExpReplaceNativeId),
+                       let fast = try vm.replaceRegExpMatches(strIdx: mark, rxIdx: a0, replacementIdx: a1) {
+                        return fast
+                    }
                     if let replacer = try vm.getMethodThrowing(sv, atomId: vm.internAtom(JSVM.symReplace)) {
                         let rIdx = vm.pushTempRoot(replacer)
                         let repArg = a1 >= 0 ? vm.tempRoot(at: a1) : .undefined

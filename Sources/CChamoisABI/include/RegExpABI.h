@@ -160,6 +160,43 @@ int32_t ch_re_replace_utf8(
     int32_t max_steps
 );
 
+/* The encoding of the subject of ch_re_find_matches. */
+#define CH_RE_SUBJECT_ASCII 0
+#define CH_RE_SUBJECT_WTF8  1 /* requires ch_re_is_utf8_safe(re) != 0 */
+#define CH_RE_SUBJECT_UTF16 2 /* requires ch_re_is_utf16_safe(re) != 0 */
+
+/* Finds the matches of a replace: with `global` all matches from the start of the subject, else the
+ * first match at or after start_pos. `len` and all offsets count bytes, or code units for UTF-16.
+ * Each match takes 2 * ch_re_capture_count(re) values: the [start, end) pairs of group 0 and of the
+ * capture groups (-1 for a group without a match). *out is inline_buf when the matches fit there,
+ * else a malloc() block that the caller frees.
+ * Returns: the number of matches, or -1 = bailout/OOM (fall back to ICU, *out is then inline_buf). */
+int32_t ch_re_find_matches(
+    const ChRegex *re,
+    const void *input,
+    size_t len,
+    int32_t encoding,
+    size_t start_pos,
+    int32_t global,
+    int32_t sticky,
+    int32_t *inline_buf,
+    int32_t inline_cap,
+    int32_t **out,
+    int32_t max_steps
+);
+
+/* 1 when the subject has a match at or after start_pos (with sticky: at start_pos), 0 when it has
+ * none, -1 = bailout. `encoding` is CH_RE_SUBJECT_ASCII or CH_RE_SUBJECT_WTF8. */
+int32_t ch_re_has_match(
+    const ChRegex *re,
+    const uint8_t *input,
+    size_t len,
+    int32_t encoding,
+    size_t start_pos,
+    int32_t sticky,
+    int32_t max_steps
+);
+
 #ifdef __cplusplus
 }
 #endif

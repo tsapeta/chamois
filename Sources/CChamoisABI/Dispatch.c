@@ -6524,6 +6524,48 @@ static __attribute__((noinline)) int ch_interp_regexp_exec_materialize(
     return 1;
 }
 
+static __attribute__((always_inline)) inline void ch_regexp_reset_last_index(ChVmState *vm, uint32_t rxOff) {
+    const uint32_t zeroSv = CH_STAG_SMI;
+    memcpy(vm->cageBase + rxOff + sizeof(ChObjectCell) + 8u, &zeroSv, 4);
+}
+
+/* The bytes of a string cell, or 0 when the cell is not a string cell. */
+static __attribute__((always_inline)) inline int ch_string_cell_bytes(
+    const uint8_t *cage, uint32_t off, const ChCellHeader *h, const uint8_t **out
+) {
+    if (h->kind == CH_CELL_STRING_INLINE) {
+        *out = cage + off + sizeof(ChStringInlineCell);
+        return 1;
+    }
+    if (h->kind != CH_CELL_STRING_EXT) return 0;
+    ChStringExternalCell ext;
+    memcpy(&ext, cage + off, sizeof(ext));
+    *out = ext.ptr;
+    return ext.ptr != NULL || h->extra == 0u;
+}
+
+/* `test` and `exec` on a string that is not ASCII. The caller has checked the RegExp and the string
+ * cell. C does the cases that need no code unit offsets and no result array: `exec` without a match,
+ * and `test` when the RegExp does not use lastIndex. */
+static CH_NOINLINE int ch_interp_regexp_test_exec_wtf8(
+    ChVmState *vm, int isExec, uint32_t rxOff, const ChRegExpFastEntry *entry, uint32_t strOff,
+    int32_t lastIndex, uint64_t *out
+) {
+    const ChRegex *re = (const ChRegex *)entry->nativeRegex;
+    const int usesLastIndex = (entry->flagsRaw & (CH_RE_FLAG_GLOBAL | CH_RE_FLAG_STICKY)) != 0;
+    if ((usesLastIndex && lastIndex != 0) || ch_re_is_utf8_safe(re) == 0) return 0;
+    ChCellHeader sh;
+    memcpy(&sh, vm->cageBase + strOff, sizeof(sh));
+    const uint8_t *s = NULL;
+    if (!ch_string_cell_bytes(vm->cageBase, strOff, &sh, &s)) return 0;
+    const int32_t rc = ch_re_has_match(re, s, (size_t)sh.extra, CH_RE_SUBJECT_WTF8, 0u,
+                                       (entry->flagsRaw & CH_RE_FLAG_STICKY) != 0, 0);
+    if (rc < 0 || (rc == 1 && (isExec || usesLastIndex))) return 0;
+    if (usesLastIndex) ch_regexp_reset_last_index(vm, rxOff);
+    *out = rc == 1 ? CH_ETAG_TRUE : isExec ? CH_ETAG_NULL : CH_ETAG_FALSE;
+    return 1;
+}
+
 static __attribute__((always_inline)) inline int ch_interp_regexp_test_exec_core(
     ChVmState *vm, int isExec, int discardResult, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out
 ) {
@@ -6561,7 +6603,9 @@ static __attribute__((always_inline)) inline int ch_interp_regexp_test_exec_core
     /* Read ASCII input string bytes */
     ChCellHeader sh;
     memcpy(&sh, cage + strOff, sizeof(sh));
-    if ((sh.flags & CH_FLAG_ASCII) == 0) return 0;
+    if (__builtin_expect((sh.flags & CH_FLAG_ASCII) == 0, 0)) {
+        return ch_interp_regexp_test_exec_wtf8(vm, isExec, rxOff, reEntry, strOff, liVal, out);
+    }
     const uint32_t sLen = sh.extra;
     if (sLen > 0x0fffffffu) return 0;
     const uint8_t *sPtr = NULL;
@@ -6855,8 +6899,23 @@ static __attribute__((noinline)) int ch_interp_str_replace_regexp_materialize(
     return 1;
 }
 
-static __attribute__((always_inline)) inline int ch_interp_str_replace_regexp_ex(
-    ChVmState *vm, int discardResult, uint64_t thisVal, uint64_t rxArg, uint64_t repArg, uint64_t *out
+/* The receiver and the RegExp of `str.replace(regexp, x)`. */
+typedef struct {
+    const ChRegExpFastEntry *entry;
+    const ChRegex *re;
+    const uint8_t *s;
+    size_t start;
+    uint32_t rxOff;
+    uint32_t sLen;
+    uint8_t sIsAscii;
+    uint8_t isGlobal;
+    uint8_t isSticky;
+    uint8_t startPastEnd; /* sticky and lastIndex > length: no match */
+} ChReplaceSubject;
+
+/* 1 when `rxArg` is a RegExp without changes that C can run on the string `thisVal`. */
+static __attribute__((always_inline)) inline int ch_replace_prepare(
+    ChVmState *vm, uint64_t thisVal, uint64_t rxArg, ChReplaceSubject *q
 ) {
     const uint8_t *cage = vm->cageBase;
     if (__builtin_expect(vm->regExpPristineEpoch != ((vm->picEpoch << 2) | 3u) ||
@@ -6866,8 +6925,7 @@ static __attribute__((always_inline)) inline int ch_interp_str_replace_regexp_ex
     }
     const uint32_t rxOff = ch_as_ptr(rxArg);
     const uint32_t strOff = ch_as_ptr(thisVal);
-    const uint32_t repOff = ch_as_ptr(repArg);
-    if (rxOff == 0 || strOff == 0 || repOff == 0) return 0;
+    if (rxOff == 0 || strOff == 0) return 0;
     ChObjectCell oc;
     memcpy(&oc, cage + rxOff, sizeof(oc));
     if (oc.header.kind != CH_CELL_OBJECT || oc.header.extra != vm->regExpShapeId ||
@@ -6882,52 +6940,72 @@ static __attribute__((always_inline)) inline int ch_interp_str_replace_regexp_ex
     const uint32_t flgOff = ((rxSlots[1] & CH_STAG_MASK) == CH_STAG_STRING) ? (rxSlots[1] & ~7u) : 0u;
     const ChRegExpFastEntry *reEntry = ch_regexp_fast_lookup_rx(vm, rxOff, rxSlots, patOff, flgOff);
     if (reEntry == NULL) return 0;
-    const ChRegex *nre = (const ChRegex *)reEntry->nativeRegex;
-    const uint32_t flagsRaw = reEntry->flagsRaw;
-    const int isGlobal = (flagsRaw & CH_RE_FLAG_GLOBAL) != 0;
-    const int isSticky = (flagsRaw & CH_RE_FLAG_STICKY) != 0;
-    if (!isGlobal && (rxSlots[2] & CH_STAG_MASK) != CH_STAG_SMI) return 0;
-    ChCellHeader sh, rh;
+    q->entry = reEntry;
+    q->re = (const ChRegex *)reEntry->nativeRegex;
+    q->rxOff = rxOff;
+    q->isGlobal = (reEntry->flagsRaw & CH_RE_FLAG_GLOBAL) != 0;
+    q->isSticky = (reEntry->flagsRaw & CH_RE_FLAG_STICKY) != 0;
+    if (!q->isGlobal && (rxSlots[2] & CH_STAG_MASK) != CH_STAG_SMI) return 0;
+    ChCellHeader sh;
     memcpy(&sh, cage + strOff, sizeof(sh));
-    memcpy(&rh, cage + repOff, sizeof(rh));
-    const int sIsAscii = (sh.flags & CH_FLAG_ASCII) != 0;
-    const int rIsAscii = (rh.flags & CH_FLAG_ASCII) != 0;
-    if (!sIsAscii && ch_re_is_utf8_safe(nre) == 0) return 0;
-    const uint32_t sLen = sh.extra;
-    const uint32_t rLen = rh.extra;
-    const uint8_t *sPtr = NULL;
-    const uint8_t *rPtr = NULL;
-    if (sh.kind == CH_CELL_STRING_INLINE) {
-        sPtr = cage + strOff + sizeof(ChStringInlineCell);
-    } else if (sh.kind == CH_CELL_STRING_EXT) {
-        ChStringExternalCell ext;
-        memcpy(&ext, cage + strOff, sizeof(ext));
-        sPtr = ext.ptr;
-    } else {
-        return 0;
-    }
-    if (rh.kind == CH_CELL_STRING_INLINE) {
-        rPtr = cage + repOff + sizeof(ChStringInlineCell);
-    } else if (rh.kind == CH_CELL_STRING_EXT) {
-        ChStringExternalCell ext;
-        memcpy(&ext, cage + repOff, sizeof(ext));
-        rPtr = ext.ptr;
-    } else {
-        return 0;
-    }
-    if ((sLen > 0 && sPtr == NULL) || (rLen > 0 && rPtr == NULL)) return 0;
-    size_t startIdx = 0;
-    if (!isGlobal && isSticky) {
+    q->sIsAscii = (sh.flags & CH_FLAG_ASCII) != 0;
+    q->sLen = sh.extra;
+    if (!q->sIsAscii && ch_re_is_utf8_safe(q->re) == 0) return 0;
+    if (!ch_string_cell_bytes(cage, strOff, &sh, &q->s)) return 0;
+    q->start = 0;
+    q->startPastEnd = 0;
+    if (!q->isGlobal && q->isSticky) {
         int32_t liVal = (int32_t)rxSlots[2] >> 3;
         if (liVal < 0) liVal = 0;
-        if (!sIsAscii && liVal > 0) return 0;
-        if ((uint32_t)liVal > sLen) {
-            const uint32_t zeroSv = CH_STAG_SMI;
-            memcpy(vm->cageBase + rxOff + sizeof(ChObjectCell) + 8u, &zeroSv, 4);
-            *out = thisVal;
-            return 1;
-        }
-        startIdx = (size_t)(uint32_t)liVal;
+        if (!q->sIsAscii && liVal > 0) return 0;
+        q->start = (size_t)(uint32_t)liVal;
+        q->startPastEnd = (uint32_t)liVal > q->sLen;
+    }
+    return 1;
+}
+
+/* `str.replace(regexp, fn)` when the string has no match: the function does not run. */
+static __attribute__((noinline)) int ch_interp_str_replace_regexp_fn(
+    ChVmState *vm, uint64_t thisVal, uint64_t rxArg, uint64_t *out
+) {
+    ChReplaceSubject q;
+    if (!ch_replace_prepare(vm, thisVal, rxArg, &q)) return 0;
+    if (!q.startPastEnd &&
+        ch_re_has_match(q.re, q.s, (size_t)q.sLen, q.sIsAscii ? CH_RE_SUBJECT_ASCII : CH_RE_SUBJECT_WTF8,
+                        q.start, q.isSticky, 0) != 0) {
+        return 0;
+    }
+    if (q.isGlobal || q.isSticky) ch_regexp_reset_last_index(vm, q.rxOff);
+    *out = thisVal;
+    return 1;
+}
+
+static __attribute__((always_inline)) inline int ch_interp_str_replace_regexp_ex(
+    ChVmState *vm, int discardResult, uint64_t thisVal, uint64_t rxArg, uint64_t repArg, uint64_t *out
+) {
+    ChReplaceSubject q;
+    if (!ch_replace_prepare(vm, thisVal, rxArg, &q)) return 0;
+    const uint32_t repOff = ch_as_ptr(repArg);
+    if (repOff == 0) return 0;
+    ChCellHeader rh;
+    memcpy(&rh, vm->cageBase + repOff, sizeof(rh));
+    const int rIsAscii = (rh.flags & CH_FLAG_ASCII) != 0;
+    const uint32_t rLen = rh.extra;
+    const uint8_t *rPtr = NULL;
+    if (!ch_string_cell_bytes(vm->cageBase, repOff, &rh, &rPtr)) return 0;
+    const ChRegExpFastEntry *reEntry = q.entry;
+    const ChRegex *nre = q.re;
+    const uint32_t rxOff = q.rxOff;
+    const int isGlobal = q.isGlobal;
+    const int isSticky = q.isSticky;
+    const int sIsAscii = q.sIsAscii;
+    const uint32_t sLen = q.sLen;
+    const uint8_t *sPtr = q.s;
+    const size_t startIdx = q.start;
+    if (q.startPastEnd) {
+        ch_regexp_reset_last_index(vm, rxOff);
+        *out = thisVal;
+        return 1;
     }
     if (discardResult && sIsAscii && rIsAscii && (rLen == 0u || memchr(rPtr, '$', (size_t)rLen) == NULL)) {
         const uint32_t avail = vm->nurseryEnd >= vm->nurseryPtr ? (vm->nurseryEnd - vm->nurseryPtr) : 0u;
@@ -7293,8 +7371,9 @@ static __attribute__((noinline)) int ch_interp_str_replace_fast_ex(
     ChVmState *vm, int discardResult, uint64_t thisVal, uint64_t arg0, uint64_t arg1, uint64_t *out
 ) {
     CH_MARK_DIRECT_UNSTAMPED(vm);
-    if (vm->gcStress != 0 || !ch_is_string(thisVal) || !ch_is_string(arg1)) {
-        return 0;
+    if (vm->gcStress != 0 || !ch_is_string(thisVal)) return 0;
+    if (!ch_is_string(arg1)) {
+        return ch_is_closure(arg1) && ch_is_object(arg0) && ch_interp_str_replace_regexp_fn(vm, thisVal, arg0, out);
     }
     const uint8_t *cage = vm->cageBase;
     /* Fast ASCII string-search replace (no '$' substitution): memchr / ch_memmem + single bump. */
