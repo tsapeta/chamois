@@ -671,6 +671,9 @@ typedef struct {
 #define CH_NATIVE_FAST_MATH_IMUL             174u
 #define CH_NATIVE_FAST_MATH_CLZ32            175u
 #define CH_NATIVE_FAST_TDZ_GET               176u /* __ch_tdz_get(value, name) */
+/* The constructors Map and Set (ch_coll_construct_empty). A call without `new` goes to Swift. */
+#define CH_NATIVE_FAST_MAP_CTOR              177u
+#define CH_NATIVE_FAST_SET_CTOR              178u
 
 #define CH_FREEZE_CACHE_SIZE                 256u
 #define CH_FREEZE_CACHE_MASK                 255u
@@ -1274,7 +1277,7 @@ typedef struct {
     uint16_t pad;
 } ChCollEntry;
 
-/* The entries and hash index of a Map or Set (JSMapBacking / JSSetBacking own it). slots holds
+/* The entries and hash index of a Map, Set, WeakMap, or WeakSet (collCache owns it). slots holds
  * entry position + 1 per slot, CH_COLL_EMPTY_SLOT, or CH_COLL_DELETED_SLOT; slotCount is 0 or a power
  * of two with at most half of the slots in use. Address hashes go stale when the GC moves their keys:
  * validEpoch is the ChVmState.gcEpoch at which Swift last knew them to be current
@@ -1313,13 +1316,23 @@ typedef struct ChCollTable {
 
 #define CH_COLL_EMPTY_SLOT   0u
 #define CH_COLL_DELETED_SLOT 0xffffffffu
-/* The first size of ChVmState.collCache, and the largest one (JSVM.growCollCache). Powers of two. */
+/* The first size of ChVmState.collCache, a power of two. */
 #define CH_COLL_CACHE_SIZE     64u
-#define CH_COLL_CACHE_MAX_SIZE 16384u
+/* The largest id of a Map, Set, WeakMap, or WeakSet: it must be a positive SMI. WeakRef and
+ * FinalizationRegistry objects have larger ids (JSVM.nextWeakBackingId). */
+#define CH_COLL_MAX_ID         0x0fffffffu
+/* The largest number of free tables that ChVmState.collPool keeps, and the largest entries capacity
+ * that such a table keeps (its index has at most two times that many slots). */
+#define CH_COLL_POOL_MAX       1024u
+#define CH_COLL_POOL_MAX_CAP   8u
+/* Inline slots of new Map and Set objects. Slot 0 has the id. */
+#define CH_COLL_MAP_INLINE_CAP 4u
+#define CH_COLL_SET_INLINE_CAP 2u
 /* The C heap bytes that ChVmState.collYoungBytes counts for one entry of new capacity: the entry
  * (24 bytes) and its share of the slots (2 slots of 4 bytes at the largest load). An estimate. */
 #define CH_COLL_BYTES_PER_ENTRY 32u
 
+/* The entry of an id that no collection has now has id 0, and pad is the next free id (0 = last). */
 typedef struct {
     uint32_t id;
     uint32_t pad;
@@ -1944,9 +1957,8 @@ struct ChVmState {
      * the prototype chain. */
     ChByValEntry *byValDefine;
     ChDataDescShape dataDescShapes[CH_DATA_DESC_SHAPES];
-    /* Map and Set tables (ChCollTable) by collection id: a direct-mapped cache (id & collCacheMask)
-     * that JSVM fills when Swift looks up a backing. The GC removes the entry of a dead collection
-     * before it frees the table. collShape is the shape of Map, Set,
+    /* The directory of the Map, Set, WeakMap, and WeakSet tables: entry `id` has the table of
+     * collection `id`, and it owns the table (Collections.c). collShape is the shape of Map, Set,
      * WeakMap, WeakSet, WeakRef, and FinalizationRegistry objects without other own properties
      * (JSVM.collectionShape): inline slot 0 holds the collection id. 0 until JSVM installs them. */
     ChCollCacheEntry *collCache;
@@ -2072,7 +2084,7 @@ struct ChVmState {
     uint32_t exceptionPauseMode;
     uint32_t exceptionPauseReported;
     /* Bytes of Map and Set table memory (ChCollTable, C heap) that tables got since the last GC:
-     * CH_COLL_BYTES_PER_ENTRY for each entry of new capacity. The GC does not see this memory, and
+     * the new tables, and CH_COLL_BYTES_PER_ENTRY for each entry of new capacity. The GC does not see this memory, and
      * it frees the table of a dead Map or Set only when it runs. So JSVM starts a GC when a new Map
      * or Set finds this count above its budget (JSVM.collectForCollectionTablePressure). */
     uint64_t collYoungBytes;
@@ -2144,6 +2156,19 @@ struct ChVmState {
     /* Like safeArrayProtoShape, for String.prototype. 0 until the first read past the end of a string. */
     uint32_t safeStringProtoShape;
     ChIntAtomEntry *intAtomCache;
+    /* The smallest id that no collection had until now, and the first id that is free again (a list
+     * through ChCollCacheEntry.pad, 0 = empty). The live collections by CH_COLL_KIND_*. */
+    uint32_t collNextId;
+    uint32_t collFreeId;
+    uint32_t collLive[4];
+    /* Free tables, linked by ChCollTable.nextYoung. */
+    ChCollTable *collPool;
+    uint32_t collPoolCount;
+    /* 1 when C code can make a Map or Set (ch_coll_construct_empty): HeapCage knows that there are
+     * collections. The Swift constructor sets it, and a GC that leaves no collection clears it. */
+    uint32_t collCtorReady;
+    /* The value of collYoungBytes above which a new Map or Set starts a GC. */
+    uint64_t collYoungLimit;
 };
 
 static inline ChTryHandler *ch_frame_try_stack(const ChVmState *vm, const ChCallFrame *fp) {
@@ -2378,6 +2403,27 @@ int32_t chamois_dispatch_resume(
 void chamois_interp_classify_leaf(ChFuncMeta *fm);
 int32_t chamois_cached_length(const ChVmState *vm, uint64_t obj, uint64_t *outVal);
 void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, uint32_t valueAtom);
+
+/* Collections.c: the storage of Maps, Sets, WeakMaps, and WeakSets. */
+/* A new table that no VM owns, or NULL when there is no memory. */
+ChCollTable *ch_coll_table_new(uint32_t kind);
+void ch_coll_table_free(ChCollTable *t);
+/* Gives a new collection an id and an empty table, and puts it in the list of the next minor GC.
+ * `owner` is the cage offset of its object. NULL when there is no memory or no id. */
+ChCollTable *ch_coll_create(ChVmState *vm, uint32_t kind, uint32_t owner);
+/* Puts a filled table in the directory under `id` (after a restore). The VM owns the table then.
+ * Returns 0 when the id is not possible or not free. Call ch_coll_rebuild_free_ids after the last one. */
+int ch_coll_install(ChVmState *vm, uint32_t id, ChCollTable *t);
+/* Frees the id and the table of a dead collection. The table must not be in the young list. */
+void ch_coll_release(ChVmState *vm, ChCollTable *t);
+/* Makes the list of free ids again, in ascending order, and gives back memory of the directory. */
+void ch_coll_rebuild_free_ids(ChVmState *vm);
+void ch_coll_trim_pool(ChVmState *vm);
+/* Frees all tables and the directory. */
+void ch_coll_destroy_all(ChVmState *vm);
+/* `new Map()` and `new Set()` (`kind` is the CH_NATIVE_FAST_* kind of the constructor at cage offset
+ * ctorOff) without an iterable. Returns 0 when Swift must do it. */
+int ch_coll_construct_empty(ChVmState *vm, uint32_t kind, uint32_t ctorOff, const uint64_t *args, uint32_t argc, uint64_t *outRet);
 void chamois_interp_unfuse_copy(const uint32_t *src, uint32_t *dst, uint32_t codeLen);
 
 /* Opt-in runtime native JIT (ARM64 on macOS/Linux when CH_ENABLE_JIT=1; stubs elsewhere). */

@@ -14,28 +14,6 @@ struct JSMapEntry {
     var byAddress: Bool = false
 }
 
-/// The entries and index of a Map live in `table` (see CollectionIndex.swift).
-final class JSMapBacking {
-    let table: UnsafeMutablePointer<ChCollTable>
-
-    convenience init(ownerPtr: HeapPtr32) {
-        self.init(ownerPtr: ownerPtr, table: JSCollTables.make(isSet: false))
-    }
-
-    init(ownerPtr: HeapPtr32, table: UnsafeMutablePointer<ChCollTable>) {
-        self.table = table
-        table.pointee.owner = ownerPtr.raw
-    }
-
-    func clone() -> JSMapBacking {
-        JSMapBacking(ownerPtr: ownerPtr, table: JSCollTables.clone(table))
-    }
-
-    deinit { JSCollTables.destroy(table) }
-
-    @inline(__always) var entries: JSCollEntries<JSMapEntry> { JSCollEntries(table: table) }
-}
-
 struct JSSetEntry {
     var value: JSValue
     var alive: Bool
@@ -43,71 +21,6 @@ struct JSSetEntry {
     var hash: UInt32 = 0
     /// True when `hash` is the value's address (objects, functions, symbols).
     var byAddress: Bool = false
-}
-
-/// The entries and index of a Set live in `table` (see CollectionIndex.swift); the element is the
-/// entry's key.
-final class JSSetBacking {
-    let table: UnsafeMutablePointer<ChCollTable>
-
-    convenience init(ownerPtr: HeapPtr32) {
-        self.init(ownerPtr: ownerPtr, table: JSCollTables.make(isSet: true))
-    }
-
-    init(ownerPtr: HeapPtr32, table: UnsafeMutablePointer<ChCollTable>) {
-        self.table = table
-        table.pointee.owner = ownerPtr.raw
-    }
-
-    func clone() -> JSSetBacking {
-        JSSetBacking(ownerPtr: ownerPtr, table: JSCollTables.clone(table))
-    }
-
-    deinit { JSCollTables.destroy(table) }
-
-    @inline(__always) var entries: JSCollEntries<JSSetEntry> { JSCollEntries(table: table) }
-}
-
-/// The entries and hash index of a WeakMap live in `table` (isSet == CH_COLL_KIND_WEAKMAP) so the
-/// interpreter can run WeakMap.prototype.get/has/set/delete directly in C (ch_interp_coll_op).
-final class JSWeakMapBacking {
-    let table: UnsafeMutablePointer<ChCollTable>
-
-    convenience init(ownerPtr: HeapPtr32) {
-        self.init(ownerPtr: ownerPtr, table: JSCollTables.make(kind: CH_COLL_KIND_WEAKMAP))
-    }
-
-    init(ownerPtr: HeapPtr32, table: UnsafeMutablePointer<ChCollTable>) {
-        self.table = table
-        table.pointee.owner = ownerPtr.raw
-    }
-
-    func clone() -> JSWeakMapBacking {
-        JSWeakMapBacking(ownerPtr: ownerPtr, table: JSCollTables.clone(table))
-    }
-
-    deinit { JSCollTables.destroy(table) }
-}
-
-/// The entries and hash index of a WeakSet live in `table` (isSet == CH_COLL_KIND_WEAKSET) so the
-/// interpreter and AOT can run WeakSet.prototype.has/add/delete directly in C.
-final class JSWeakSetBacking {
-    let table: UnsafeMutablePointer<ChCollTable>
-
-    convenience init(ownerPtr: HeapPtr32) {
-        self.init(ownerPtr: ownerPtr, table: JSCollTables.make(kind: CH_COLL_KIND_WEAKSET))
-    }
-
-    init(ownerPtr: HeapPtr32, table: UnsafeMutablePointer<ChCollTable>) {
-        self.table = table
-        table.pointee.owner = ownerPtr.raw
-    }
-
-    func clone() -> JSWeakSetBacking {
-        JSWeakSetBacking(ownerPtr: ownerPtr, table: JSCollTables.clone(table))
-    }
-
-    deinit { JSCollTables.destroy(table) }
 }
 
 struct JSWeakRefBacking {
@@ -138,7 +51,7 @@ extension JSVM {
         resolveAlive: (UInt32) -> UInt32?,
         visitValue: (inout JSValue) -> Void
     ) -> Bool {
-        if mapBackings.isEmpty && setBackings.isEmpty && weakMapBackings.isEmpty && arrayExpandos.isEmpty && finalizationRegistryBackings.isEmpty {
+        if !hasEphemeronCollections && arrayExpandos.isEmpty && finalizationRegistryBackings.isEmpty {
             return false
         }
         var visitedAny = false
@@ -161,14 +74,10 @@ extension JSVM {
                 }
             }
         } else {
-            for (_, b) in mapBackings where visitCollectionTable(b.table, from: 0, gc: gc, resolveAlive: resolveAlive, visitValue: visitValue) {
-                visitedAny = true
-            }
-            for (_, b) in setBackings where visitCollectionTable(b.table, from: 0, gc: gc, resolveAlive: resolveAlive, visitValue: visitValue) {
-                visitedAny = true
-            }
-            for (_, b) in weakMapBackings where visitCollectionTable(b.table, from: 0, gc: gc, resolveAlive: resolveAlive, visitValue: visitValue) {
-                visitedAny = true
+            forEachCollectionTable { t in
+                if visitCollectionTable(t, from: 0, gc: gc, resolveAlive: resolveAlive, visitValue: visitValue) {
+                    visitedAny = true
+                }
             }
         }
         if !finalizationRegistryBackings.isEmpty {
@@ -260,39 +169,6 @@ extension JSVM {
         statePtr.pointee.collYoungBytes = 0
     }
 
-    /// Gives a new collection its table: the interpreter finds the table by `id`, and the next minor
-    /// GC looks at the owner, which can be in the nursery.
-    // @ref LLP 0002#collections-in-minor-gcs -- a new collection that is not in the list keeps a stale owner
-    func registerNewCollection(id: UInt32, table t: UnsafeMutablePointer<ChCollTable>) {
-        t.pointee.id = id
-        if t.pointee.inYoungList == 0 {
-            t.pointee.inYoungList = 1
-            t.pointee.nextYoung = statePtr.pointee.collYoungHead
-            statePtr.pointee.collYoungHead = t
-        }
-        publishCollTable(id: id, table: t)
-    }
-
-    /// Starts the GC lists again after the backing dictionaries got new tables from a checkpoint or
-    /// a snapshot. The next GC looks at all of them.
-    func resetCollectionTracking() {
-        statePtr.pointee.collYoungHead = nil
-        collectionTableLiveBytes = 0
-        clearCollCache()
-        func add(_ id: UInt32, _ t: UnsafeMutablePointer<ChCollTable>) {
-            t.pointee.id = id
-            t.pointee.countedCap = 0
-            t.pointee.youngFrom = t.pointee.count > 0 ? 1 : 0
-            t.pointee.inYoungList = 1
-            t.pointee.nextYoung = statePtr.pointee.collYoungHead
-            statePtr.pointee.collYoungHead = t
-        }
-        for (id, b) in mapBackings { add(id, b.table) }
-        for (id, b) in setBackings { add(id, b.table) }
-        for (id, b) in weakMapBackings { add(id, b.table) }
-        for (id, b) in weakSetBackings { add(id, b.table) }
-    }
-
     /// After a GC no entry points into the nursery, so the table leaves the list of the minor GC.
     private func noteCollectionSurvived(_ t: UnsafeMutablePointer<ChCollTable>, owner: UInt32) {
         t.pointee.owner = owner
@@ -302,20 +178,6 @@ extension JSVM {
         if t.pointee.isSet <= CH_COLL_KIND_SET {
             collectionTableLiveBytes += (Int(t.pointee.cap) - Int(t.pointee.countedCap)) * Int(CH_COLL_BYTES_PER_ENTRY)
             t.pointee.countedCap = t.pointee.cap
-        }
-    }
-
-    /// Frees the table of a dead collection. The cache of the interpreter must not keep it.
-    private func removeDeadCollection(id: UInt32, kind: UInt32) {
-        if let buf = collCacheBuf {
-            let i = Int(id & statePtr.pointee.collCacheMask)
-            if buf[i].id == id { buf[i] = ChCollCacheEntry() }
-        }
-        switch kind {
-        case CH_COLL_KIND_MAP: mapBackings[id] = nil
-        case CH_COLL_KIND_SET: setBackings[id] = nil
-        case CH_COLL_KIND_WEAKMAP: weakMapBackings[id] = nil
-        default: weakSetBackings[id] = nil
         }
     }
 
@@ -382,7 +244,7 @@ extension JSVM {
             while let t = next {
                 next = t.pointee.nextYoung
                 guard let newOwner = resolveAlive(t.pointee.owner) else {
-                    removeDeadCollection(id: t.pointee.id, kind: t.pointee.isSet)
+                    ch_coll_release(statePtr, t)
                     continue
                 }
                 let youngFrom = Int(t.pointee.youngFrom)
@@ -395,25 +257,19 @@ extension JSVM {
         } else {
             statePtr.pointee.collYoungHead = nil
             collectionTableLiveBytes = 0
-            var dead: [(id: UInt32, kind: UInt32)] = []
-            func update<B: JSIndexedCollection>(_ backings: [UInt32: B]) {
-                for (id, b) in backings {
-                    guard let newOwner = resolveAlive(b.table.pointee.owner) else {
-                        dead.append((id, b.table.pointee.isSet))
-                        continue
-                    }
-                    b.table.pointee.countedCap = 0
-                    noteCollectionSurvived(b.table, owner: newOwner)
-                    if b.table.pointee.isSet >= CH_COLL_KIND_WEAKMAP {
-                        updateWeakCollectionKeys(b.table, from: 0, resolveAlive: resolveAlive)
-                    }
+            forEachCollectionTable { t in
+                guard let newOwner = resolveAlive(t.pointee.owner) else {
+                    ch_coll_release(statePtr, t)
+                    return
+                }
+                t.pointee.countedCap = 0
+                noteCollectionSurvived(t, owner: newOwner)
+                if t.pointee.isSet >= CH_COLL_KIND_WEAKMAP {
+                    updateWeakCollectionKeys(t, from: 0, resolveAlive: resolveAlive)
                 }
             }
-            update(mapBackings)
-            update(setBackings)
-            update(weakMapBackings)
-            update(weakSetBackings)
-            for d in dead { removeDeadCollection(id: d.id, kind: d.kind) }
+            ch_coll_rebuild_free_ids(statePtr)
+            ch_coll_trim_pool(statePtr)
         }
         if !lazyErrorStacks.isEmpty {
             var next: [UInt32: LazyErrorStack] = [:]
@@ -2842,25 +2698,6 @@ extension JSVM {
 
     // MARK: - Map & Set
 
-    /// Stores collection id `id` in the new, property-less object at temp root `objIdx`: inline slot 0
-    /// under `collectionShape` (as for Sets), which lets the interpreter find the Map's ChCollTable.
-    func setCollectionId(objIdx: Int, id: UInt32, cidAtom: UInt32) throws {
-        let shape = collectionShape
-        if shape == 0 {
-            try defineOwnProperty(tempRoot(at: objIdx), atomId: cidAtom, value: .number(Double(id)), attrs: [])
-            return
-        }
-        syncFromC()
-        let idSv = try heap.packSmallValue(.number(Double(id)), roots: self)
-        let objPtr = tempRoot(at: objIdx).asPtr!
-        let rawObj = heap.rawPtr(objPtr)
-        precondition(rawObj.load(as: ChCellHeader.self).aux >= 1, "collection object without an inline slot")
-        rawObj.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = shape
-        rawObj.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)[0] = idSv.raw
-        heap.writeBarrier(container: objPtr.raw, stored: idSv)
-        syncToC()
-    }
-
     func collectionIdOf(_ val: JSValue) -> UInt32? {
         guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return nil }
         let raw = heap.rawPtr(ptr)
@@ -3092,15 +2929,7 @@ extension JSVM {
             let mark = vm.tempRoots.count
             let iterIdx = (args.count > 0 && !args[0].isUndefined && !args[0].isNull) ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
-            try vm.collectForCollectionTablePressure()
-            let objPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.mapProto)
-            let objIdx = vm.pushTempRoot(.object(objPtr))
-            let id = vm.nextCollectionId
-            vm.nextCollectionId &+= 1
-            try vm.setCollectionId(objIdx: objIdx, id: id, cidAtom: cidAtom)
-            let backing = JSMapBacking(ownerPtr: vm.tempRoot(at: objIdx).asPtr!)
-            vm.mapBackings[id] = backing
-            vm.registerNewCollection(id: id, table: backing.table)
+            let objIdx = vm.pushTempRoot(try vm.allocCollection(kind: CH_COLL_KIND_MAP).object)
             if iterIdx >= 0 {
                 let setFn = try vm.getPropertyThrowing(vm.tempRoot(at: objIdx), atomId: vm.internAtom("set"))
                 guard vm.isCallable(setFn) else {
@@ -3151,6 +2980,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: objIdx)
         }, prototype: mapProto)
+        setNativeFastKind(mapCtor, CH_NATIVE_FAST_MAP_CTOR)
 
         let mapSpeciesGetter: NativeFunction = { _, thisVal, _ in thisVal }
         try defineAccessorValue(
@@ -3188,14 +3018,9 @@ extension JSVM {
                 throw VMError.jsException("TypeError: Iterator next is not a function")
             }
             let nextIdx = vm.pushTempRoot(nextFn)
-            let mapPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.mapProto)
-            let mapIdx = vm.pushTempRoot(.object(mapPtr))
-            let id = vm.nextCollectionId
-            vm.nextCollectionId &+= 1
-            try vm.setCollectionId(objIdx: mapIdx, id: id, cidAtom: cidAtom)
-            let groupBacking = JSMapBacking(ownerPtr: vm.tempRoot(at: mapIdx).asPtr!)
-            vm.mapBackings[id] = groupBacking
-            vm.registerNewCollection(id: id, table: groupBacking.table)
+            let (mapObj, mapTable) = try vm.allocCollection(kind: CH_COLL_KIND_MAP)
+            let mapIdx = vm.pushTempRoot(mapObj)
+            let id = mapTable.pointee.id
             var k = 0
             while true {
                 let step = try vm.call(vm.tempRoot(at: nextIdx), thisVal: vm.tempRoot(at: itIdx), args: [])
@@ -3410,34 +3235,8 @@ extension JSVM {
         let symIterAtom = internAtom(JSVM.symIterator)
 
         func allocFreshSet(_ vm: JSVM) throws -> (obj: JSValue, id: UInt32, backing: JSSetBacking) {
-            try vm.collectForCollectionTablePressure()
-            let id = vm.nextCollectionId
-            vm.nextCollectionId &+= 1
-            if id <= 0x0FFF_FFFF {
-                let objPtr = try vm.allocObjectCell(inlineCap: 2, proto: vm.setProto)
-                let rawObj = vm.heap.rawPtr(objPtr)
-                rawObj.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = collectionShapeId
-                rawObj.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)[0] = (id << 3) | CH_STAG_SMI
-                let backing = JSSetBacking(ownerPtr: objPtr)
-                vm.setBackings[id] = backing
-                vm.registerNewCollection(id: id, table: backing.table)
-                return (.object(objPtr), id, backing)
-            }
-            let objPtr = try vm.allocObjectCell(inlineCap: 2, proto: vm.setProto)
-            let objIdx = vm.pushTempRoot(.object(objPtr))
-            defer { vm.popTempRoots(to: objIdx) }
-            vm.syncFromC()
-            let idSv = try vm.heap.packSmallValue(.number(Double(id)), roots: vm)
-            let curObjPtr = vm.tempRoot(at: objIdx).asPtr!
-            let rawObj = vm.heap.rawPtr(curObjPtr)
-            rawObj.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = collectionShapeId
-            rawObj.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)[0] = idSv.raw
-            vm.heap.writeBarrier(container: curObjPtr.raw, stored: idSv)
-            vm.syncToC()
-            let backing = JSSetBacking(ownerPtr: curObjPtr)
-            vm.setBackings[id] = backing
-            vm.registerNewCollection(id: id, table: backing.table)
-            return (vm.tempRoot(at: objIdx), id, backing)
+            let (obj, table) = try vm.allocCollection(kind: CH_COLL_KIND_SET)
+            return (obj, table.pointee.id, JSSetBacking(table: table))
         }
 
         func cloneSetBacking(_ vm: JSVM, from srcId: UInt32) throws -> (obj: JSValue, id: UInt32, backing: JSSetBacking) {
@@ -3692,6 +3491,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: objIdx)
         }, prototype: setProto)
+        setNativeFastKind(setCtor, CH_NATIVE_FAST_SET_CTOR)
 
         let setSpeciesGetter: NativeFunction = { _, thisVal, _ in thisVal }
         try defineAccessorValue(
@@ -4014,14 +3814,7 @@ extension JSVM {
             let mark = vm.tempRoots.count
             let iterIdx = (args.count > 0 && !args[0].isUndefined && !args[0].isNull) ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let objPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.weakMapProto)
-            let objIdx = vm.pushTempRoot(.object(objPtr))
-            let id = vm.nextCollectionId
-            vm.nextCollectionId &+= 1
-            try vm.setCollectionId(objIdx: objIdx, id: id, cidAtom: cidAtom)
-            let backing = JSWeakMapBacking(ownerPtr: vm.tempRoot(at: objIdx).asPtr!)
-            vm.weakMapBackings[id] = backing
-            vm.registerNewCollection(id: id, table: backing.table)
+            let objIdx = vm.pushTempRoot(try vm.allocCollection(kind: CH_COLL_KIND_WEAKMAP).object)
             if iterIdx >= 0 {
                 let setFn = try vm.getPropertyThrowing(vm.tempRoot(at: objIdx), atomId: vm.internAtom("set"))
                 guard vm.isCallable(setFn) else {
@@ -4173,14 +3966,7 @@ extension JSVM {
             let mark = vm.tempRoots.count
             let iterIdx = (args.count > 0 && !args[0].isUndefined && !args[0].isNull) ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let objPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.weakSetProto)
-            let objIdx = vm.pushTempRoot(.object(objPtr))
-            let id = vm.nextCollectionId
-            vm.nextCollectionId &+= 1
-            try vm.setCollectionId(objIdx: objIdx, id: id, cidAtom: cidAtom)
-            let backing = JSWeakSetBacking(ownerPtr: vm.tempRoot(at: objIdx).asPtr!)
-            vm.weakSetBackings[id] = backing
-            vm.registerNewCollection(id: id, table: backing.table)
+            let objIdx = vm.pushTempRoot(try vm.allocCollection(kind: CH_COLL_KIND_WEAKSET).object)
             if iterIdx >= 0 {
                 let addFn = try vm.getPropertyThrowing(vm.tempRoot(at: objIdx), atomId: vm.internAtom("add"))
                 guard vm.isCallable(addFn) else {

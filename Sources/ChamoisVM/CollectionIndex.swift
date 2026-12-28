@@ -13,22 +13,10 @@ import Foundation
 /// and symbols hash by their cage offset, which the moving GC changes, so `collectionIndexRefresh`
 /// rebuilds the table after a GC that may have moved one of those keys.
 enum JSCollTables {
+    /// A new table that no VM owns (see `ch_coll_install`).
     static func make(kind: UInt32) -> UnsafeMutablePointer<ChCollTable> {
-        let t = UnsafeMutablePointer<ChCollTable>.allocate(capacity: 1)
-        t.initialize(to: ChCollTable())
-        t.pointee.isSet = kind
+        guard let t = ch_coll_table_new(kind) else { fatalError("Map or Set allocation failed") }
         return t
-    }
-
-    static func make(isSet: Bool) -> UnsafeMutablePointer<ChCollTable> {
-        make(kind: isSet ? CH_COLL_KIND_SET : CH_COLL_KIND_MAP)
-    }
-
-    static func destroy(_ t: UnsafeMutablePointer<ChCollTable>) {
-        free(t.pointee.entries)
-        free(t.pointee.slots)
-        t.deinitialize(count: 1)
-        t.deallocate()
     }
 
     static func clone(_ src: UnsafeMutablePointer<ChCollTable>) -> UnsafeMutablePointer<ChCollTable> {
@@ -151,8 +139,8 @@ struct JSCollEntries<Element: JSCollEntryConvertible>: RandomAccessCollection {
     }
 }
 
-/// A Map or Set backing with a `ChCollTable`.
-protocol JSIndexedCollection: AnyObject {
+/// A view of a collection with a `ChCollTable`.
+protocol JSIndexedCollection {
     var table: UnsafeMutablePointer<ChCollTable> { get }
 }
 
@@ -161,17 +149,13 @@ extension JSIndexedCollection {
     @inline(__always) var ownerPtr: HeapPtr32 { HeapPtr32(unchecked: table.pointee.owner) }
     @inline(__always) var liveCount: Int {
         get { Int(table.pointee.liveCount) }
-        set { table.pointee.liveCount = UInt32(newValue) }
+        nonmutating set { table.pointee.liveCount = UInt32(newValue) }
     }
     @inline(__always) func entryKey(at i: Int) -> JSValue { JSValue(raw: table.pointee.entries[i].key) }
     @inline(__always) func entryHash(at i: Int) -> UInt32 { table.pointee.entries[i].hash }
     @inline(__always) func entryHashedByAddress(at i: Int) -> Bool { table.pointee.entries[i].byAddress != 0 }
 }
 
-extension JSMapBacking: JSIndexedCollection {}
-extension JSSetBacking: JSIndexedCollection {}
-extension JSWeakMapBacking: JSIndexedCollection {}
-extension JSWeakSetBacking: JSIndexedCollection {}
 
 /// A key prepared for an index operation: normalized (-0 becomes +0) and hashed.
 struct JSCollectionKey {

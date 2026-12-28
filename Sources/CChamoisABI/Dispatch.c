@@ -3284,7 +3284,7 @@ static inline uint32_t ch_coll_mix(uint64_t x) {
 
 /* The table of a Map (isSet 0) or Set (isSet 1) receiver without other own properties: an object
  * with vm->collShape, whose inline slot 0 holds its collection id as an SMI, and whose table is in
- * vm->collCache. NULL otherwise; the Swift builtin then throws or fills the cache. */
+ * vm->collCache. NULL otherwise; the Swift builtin then runs (own properties) or throws. */
 static inline __attribute__((always_inline)) ChCollTable *ch_interp_coll_table(const ChVmState *vm, uint64_t recv, uint32_t isSet) {
     if (!ch_is_object(recv) || vm->collShape == 0 || vm->collCache == NULL) return NULL;
     const uint8_t *cage = vm->cageBase;

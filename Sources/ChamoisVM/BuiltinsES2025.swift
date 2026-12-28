@@ -2240,8 +2240,8 @@ extension JSVM {
             defer { vm.popTempRoots(to: tIdx) }
             let obj = try vm.allocObjectCell(inlineCap: 2, proto: vm.weakRefProto)
             let oIdx = vm.pushTempRoot(.object(obj))
-            let id = vm.nextCollectionId
-            vm.nextCollectionId &+= 1
+            let id = vm.nextWeakBackingId
+            vm.nextWeakBackingId &+= 1
             try vm.defineOwnProperty(vm.tempRoot(at: oIdx), atomId: cidAtom, value: .number(Double(id)), attrs: [])
             guard let (tp, tt) = canBeHeldWeakly(vm, vm.tempRoot(at: tIdx)),
                   let op = vm.tempRoot(at: oIdx).asPtr else {
@@ -2283,8 +2283,8 @@ extension JSVM {
             defer { vm.popTempRoots(to: cbIdx) }
             let obj = try vm.allocObjectCell(inlineCap: 2, proto: vm.finalizationRegistryProto)
             let oIdx = vm.pushTempRoot(.object(obj))
-            let id = vm.nextCollectionId
-            vm.nextCollectionId &+= 1
+            let id = vm.nextWeakBackingId
+            vm.nextWeakBackingId &+= 1
             try vm.defineOwnProperty(vm.tempRoot(at: oIdx), atomId: cidAtom, value: .number(Double(id)), attrs: [])
             guard let op = vm.tempRoot(at: oIdx).asPtr else { return vm.tempRoot(at: oIdx) }
             vm.finalizationRegistryBackings[id] = JSFinalizationRegistryBacking(

@@ -113,20 +113,35 @@ private let collectionGCExpected = #"""
 
 @Suite("Collections in Minor GCs")
 struct CollectionGCTests {
-    /// The number of live backings, and the number of tables in the list of the next minor GC.
+    /// The number of live collections, and the number of tables in the list of the next minor GC.
     private func counts(_ vm: JSVM) -> (live: Int, listed: Int) {
         var listed = 0
         var next = vm.statePtr.pointee.collYoungHead
         while let t = next { listed += 1; next = t.pointee.nextYoung }
-        return (vm.mapBackings.count + vm.setBackings.count + vm.weakMapBackings.count + vm.weakSetBackings.count, listed)
+        return (vm.collectionCount, listed)
+    }
+
+    /// The ids that the next new collections use, in this order.
+    private func freeIds(_ vm: JSVM) -> [UInt32] {
+        var ids: [UInt32] = []
+        var id = vm.statePtr.pointee.collFreeId
+        while id != 0, ids.count <= Int(vm.statePtr.pointee.collNextId) {
+            ids.append(id)
+            #expect(vm.statePtr.pointee.collCache[Int(id)].id == 0 && vm.statePtr.pointee.collCache[Int(id)].table == nil)
+            id = vm.statePtr.pointee.collCache[Int(id)].pad
+        }
+        return ids
     }
 
     /// The counters that the GC keeps must be equal to a new count over all tables, and no table
     /// outside the list may point into the nursery.
     private func checkTables(_ vm: JSVM, _ label: String) {
         var bytes = 0
-        func check(_ id: UInt32, _ t: UnsafeMutablePointer<ChCollTable>) {
-            #expect(t.pointee.id == id, "\(label)")
+        var live: [UInt32] = [0, 0, 0, 0]
+        vm.forEachCollectionTable { t in
+            let entry = vm.statePtr.pointee.collCache[Int(t.pointee.id)]
+            #expect(entry.id == t.pointee.id && entry.table == t, "\(label)")
+            live[Int(t.pointee.isSet)] += 1
             if t.pointee.isSet <= CH_COLL_KIND_SET { bytes += Int(t.pointee.countedCap) * Int(CH_COLL_BYTES_PER_ENTRY) }
             if t.pointee.inYoungList == 0 { #expect(!vm.heap.isInNursery(t.pointee.owner), "\(label)") }
             let from = t.pointee.youngFrom == 0 ? Int(t.pointee.count) : Int(t.pointee.youngFrom) - 1
@@ -136,11 +151,13 @@ struct CollectionGCTests {
                 }
             }
         }
-        for (id, b) in vm.mapBackings { check(id, b.table) }
-        for (id, b) in vm.setBackings { check(id, b.table) }
-        for (id, b) in vm.weakMapBackings { check(id, b.table) }
-        for (id, b) in vm.weakSetBackings { check(id, b.table) }
         #expect(bytes == vm.collectionTableLiveBytes, "\(label)")
+        let counted = vm.statePtr.pointee.collLive
+        #expect(live == [counted.0, counted.1, counted.2, counted.3], "\(label)")
+        // Each id is in use or in the list of the free ids, and the list has each id one time.
+        let ids = freeIds(vm)
+        #expect(Set(ids).count == ids.count, "\(label)")
+        #expect(ids.count + vm.collectionCount + 1 == Int(max(vm.statePtr.pointee.collNextId, 1)), "\(label)")
     }
 
     @Test("collections of all ages keep their contents (interpreter, mapped image, JIT, AOT with UBSan, GC stress)")
@@ -182,8 +199,9 @@ struct CollectionGCTests {
         #expect(counts(vm).listed == 0)
         checkTables(vm, "first GC")
         // Every WeakMap and WeakSet had one dead key.
-        #expect(vm.weakMapBackings.values.allSatisfy { $0.table.pointee.liveCount == 1 })
-        #expect(vm.weakSetBackings.values.allSatisfy { $0.table.pointee.liveCount == 1 })
+        vm.forEachCollectionTable { t in
+            #expect(t.pointee.isSet < CH_COLL_KIND_WEAKMAP || t.pointee.liveCount == 1)
+        }
 
         // Only stores of values that can be in the nursery put an old table in the list.
         _ = try vm.evaluate("kept[0].set(1, 5); kept[4].set('n', 1.5); kept[8].get(5); kept[12].delete(7);")
@@ -196,35 +214,75 @@ struct CollectionGCTests {
         checkTables(vm, "second GC")
         #expect(try vm.evaluate("kept[16].get('o').a + kept[17].size").asNumber == 3)
 
-        // Old collections die in a major GC. The cache of the interpreter must not find them.
+        // Old collections die in a major GC.
         _ = try vm.evaluate("kept.length = 40; m = null;")
         try vm.collectMinorGC()
         #expect(counts(vm).live == 800)
         try vm.collectMajorGC()
         #expect(counts(vm).live == 40)
         checkTables(vm, "major GC")
-        if let cache = vm.collCacheBuf {
-            for i in 0...Int(vm.statePtr.pointee.collCacheMask) where cache[i].id != 0 {
-                let id = cache[i].id
-                let table = vm.mapBackings[id]?.table ?? vm.setBackings[id]?.table ?? vm.weakMapBackings[id]?.table ?? vm.weakSetBackings[id]?.table
-                #expect(table == cache[i].table)
-            }
-        }
     }
 
-    @Test("the table cache of the interpreter grows with the live collections")
-    func cacheGrows() throws {
-        let vm = JSVM(nurseryBytes: 256 * 1024, oldSemiSpaceBytes: 16 * 1024 * 1024)
-        _ = try vm.evaluate("var maps = []; for (var i = 0; i < 20; i++) maps.push(new Map([[1, i]]));")
-        try vm.collectMinorGC()
-        let use = "(function () { var s = 0; for (var r = 0; r < 3; r++) for (var i = 0; i < maps.length; i++) s += maps[i].get(1); return s; })()"
-        #expect(try vm.evaluate(use).asNumber == 570)
+    @Test("the directory uses the ids of dead collections again, and grows and shrinks with the live collections")
+    func directory() throws {
+        let vm = JSVM(nurseryBytes: 1024 * 1024, oldSemiSpaceBytes: 16 * 1024 * 1024)
+        let use = "(function () { var s = 0; for (var i = 0; i < maps.length; i++) s += maps[i].get('i'); return s; })()"
+        // Short lives: the ids and the tables of the first round serve all later rounds.
+        _ = try vm.evaluate("var maps = []; for (var i = 0; i < 20; i++) maps.push(new Map([['i', i]]));")
         #expect(vm.statePtr.pointee.collCacheMask == CH_COLL_CACHE_SIZE - 1)
-        _ = try vm.evaluate("for (var i = 20; i < 1000; i++) maps.push(new Map([[1, i]]));")
+        for round in 0..<20 {
+            _ = try vm.evaluate("(function () { for (var i = 0; i < 100; i++) { var m = new Map(), s = new Set(); m.set(i, s); s.add(m); } })()")
+            try vm.collectMinorGC()
+            checkTables(vm, "round \(round)")
+            #expect(vm.collectionCount == 20)
+            #expect(vm.statePtr.pointee.collNextId <= 221)
+            #expect(vm.statePtr.pointee.collPoolCount >= 200)
+        }
+        #expect(try vm.evaluate(use).asNumber == 190)
+
+        _ = try vm.evaluate("for (var i = 20; i < 3000; i++) maps.push(new Map([['i', i]]));")
         try vm.collectMinorGC()
-        #expect(try vm.evaluate(use).asNumber == 1_498_500)
-        #expect(vm.statePtr.pointee.collCacheMask == 2047)
-        #expect(try vm.evaluate(use).asNumber == 1_498_500)
+        checkTables(vm, "many")
+        #expect(vm.statePtr.pointee.collCacheMask == 4095)
+        #expect(try vm.evaluate(use).asNumber == 4_498_500)
+
+        // A major GC gives the memory back. The lowest free id is the next one.
+        _ = try vm.evaluate("maps = maps.filter(function (m) { return m.get('i') < 100 && m.get('i') % 2 === 1; });")
+        try vm.collectMajorGC()
+        checkTables(vm, "few")
+        #expect(vm.collectionCount == 50)
+        #expect(vm.statePtr.pointee.collPoolCount == 0)
+        #expect(vm.statePtr.pointee.collCacheMask < 1024)
+        #expect(freeIds(vm) == freeIds(vm).sorted())
+        #expect(try vm.evaluate(use).asNumber == 2500)
+    }
+
+    @Test("a table of the pool is empty for the next collection, also after a collection of a different kind")
+    func tablePool() throws {
+        for gcStress in [false, true] {
+            let vm = JSVM(nurseryBytes: 1024 * 1024, oldSemiSpaceBytes: 16 * 1024 * 1024)
+            vm.heap.gcStress = gcStress
+            _ = try vm.evaluate(#"""
+                var key = {}, bad = 0;
+                function use(n) {
+                    for (var i = 0; i < 50; i++) {
+                        var all = [new Map(), new Set(), new WeakMap(), new WeakSet()];
+                        for (var c of all) if (c.has(key) || c.has("k")) bad++;
+                        if (all[0].size || all[1].size || [...all[0], ...all[1]].length || all[0].get(key) !== undefined || all[2].get(key) !== undefined) bad++;
+                        all[0].set(key, i); all[1].add(key); all[2].set(key, i); all[3].add(key);
+                        for (var j = 0; j < n; j++) { all[0].set("k" + j, j); all[1].add("k" + j); }
+                        all[0].delete("k0"); all[1].delete("k0");
+                        if (all[0].size !== Math.max(n, 1) || all[1].size !== Math.max(n, 1) || all[2].get(key) !== i) bad++;
+                    }
+                }
+                """#)
+            for n in [0, 3, 20, 1, 0, 9, 2] {
+                _ = try vm.evaluate("use(\(n))")
+                try vm.collectMinorGC()
+                checkTables(vm, "\(n) keys, GC stress: \(gcStress)")
+            }
+            #expect(try vm.evaluate("bad").asNumber == 0)
+        }
     }
 
     @Test("rollback and fork give each VM its own tables, and later GCs keep the contents")
@@ -253,6 +311,36 @@ struct CollectionGCTests {
                 #expect(fork.readString(try fork.evaluate("text()")) == "199,true,202,true,201,199,true")
                 #expect(vm.readString(try vm.evaluate("text()")) == "1,true,2,true,1,2,true")
             }
+        }
+    }
+    @Test("a rollback, a fork, and a snapshot with free ids")
+    func freeIdsInCheckpoints() throws {
+        let vm = JSVM(nurseryBytes: 256 * 1024, oldSemiSpaceBytes: 4 * 1024 * 1024)
+        _ = try vm.evaluate(#"""
+            var all = [];
+            for (var i = 0; i < 300; i++) { new Set([i]); all.push(i % 3 ? new Map([["i", i]]) : new Set(["i", i])); }
+            all = all.filter(function (c, i) { return i % 5 === 0; });
+            var ref = new WeakRef(all[0]);
+            function text() { return all.map(function (c, i) { return c instanceof Map ? c.get("i") : [...c][1]; }).join() + "|" + (ref.deref() === all[0]); }
+            function more(n) { for (var i = 0; i < n; i++) all.push(new Map([["i", -i]])); }
+            """#)
+        try vm.collectMajorGC()
+        let expected = vm.readString(try vm.evaluate("text()"))
+        #expect(expected == (0..<60).map { String($0 * 5) }.joined(separator: ",") + "|true")
+        let checkpoint = try vm.checkpoint()
+        let snapshot = try vm.serializeSnapshot()
+        _ = try vm.evaluate("more(200)")
+        checkTables(vm, "after the checkpoint")
+        try vm.rollback(to: checkpoint)
+        for (label, other) in [("rollback", vm), ("fork", try checkpoint.fork()), ("snapshot", try JSVM(snapshotData: snapshot))] {
+            checkTables(other, label)
+            #expect(other.collectionCount == 60, "\(label)")
+            #expect(other.readString(try other.evaluate("text()")) == expected, "\(label)")
+            _ = try other.evaluate("more(400)")
+            checkTables(other, label)
+            #expect(try other.evaluate("all.length + all[459].get('i') + new Set(all).size").asNumber == 521, "\(label)")
+            try other.collectMajorGC()
+            checkTables(other, label)
         }
     }
 }

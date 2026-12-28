@@ -1020,25 +1020,6 @@ public final class JSVM: GCRootVisitor {
         didSet { if activeWeakObjectCount > 0 { heap.hasActiveWeakRefs = true } }
     }
 
-    // ES6 Collections backing tables (Map, Set, WeakMap, WeakSet) — GC-tracked & ephemeron-safe
-    var mapBackings: [UInt32: JSMapBacking] = [:] {
-        didSet {
-            for i in mapBackingCache.indices { mapBackingCache[i] = (0, nil) }
-            if !mapBackings.isEmpty {
-                heap.hasActiveEphemerons = true
-                heap.hasActiveWeakRefs = true
-            }
-        }
-    }
-    var setBackings: [UInt32: JSSetBacking] = [:] {
-        didSet {
-            for i in setBackingCache.indices { setBackingCache[i] = (0, nil) }
-            if !setBackings.isEmpty {
-                heap.hasActiveEphemerons = true
-                heap.hasActiveWeakRefs = true
-            }
-        }
-    }
     /// The strings that `readStringUTF16` decoded last, newest first: the raw value of the string
     /// and its UTF-16 code units. Key 0 marks an empty entry (no string has the raw value 0).
     var utf16DecodeCache: ((key: UInt64, units: [UInt16]), (key: UInt64, units: [UInt16])) = ((0, []), (0, []))
@@ -1051,81 +1032,6 @@ public final class JSVM: GCRootVisitor {
     /// `collectForCollectionTablePressure` runs a major GC (not less than `heap.initialOldBytes`).
     var collectionTableLiveBytes = 0
     var collectionTableSoftLimitBytes = 0
-    /// Direct-mapped caches of mapBackings / setBackings lookups (collection id & 7), cleared on
-    /// every change of the dictionary. Collection ids start at 1, so id 0 marks an empty entry.
-    var mapBackingCache = ContiguousArray<(UInt32, JSMapBacking?)>(repeating: (0, nil), count: 8)
-    var setBackingCache = ContiguousArray<(UInt32, JSSetBacking?)>(repeating: (0, nil), count: 8)
-
-    /// mapBackings[id] through a small cache (Swift dictionary lookups dominate Map method calls).
-    @inline(__always)
-    func mapBacking(_ id: UInt32) -> JSMapBacking? {
-        let slot = Int(id & 7)
-        let e = mapBackingCache[slot]
-        if e.0 == id, let b = e.1 {
-            publishCollTable(id: id, table: b.table)
-            return b
-        }
-        guard let b = mapBackings[id] else { return nil }
-        mapBackingCache[slot] = (id, b)
-        publishCollTable(id: id, table: b.table)
-        return b
-    }
-
-    /// setBackings[id] through a small cache (see mapBacking).
-    @inline(__always)
-    func setBacking(_ id: UInt32) -> JSSetBacking? {
-        let slot = Int(id & 7)
-        let e = setBackingCache[slot]
-        if e.0 == id, let b = e.1 {
-            publishCollTable(id: id, table: b.table)
-            return b
-        }
-        guard let b = setBackings[id] else { return nil }
-        setBackingCache[slot] = (id, b)
-        publishCollTable(id: id, table: b.table)
-        return b
-    }
-
-    /// Puts the table of collection `id` in ChVmState.collCache. Collection ids are never reused, and
-    /// `removeDeadCollection` clears the entry before it frees the table, so the C side never sees a
-    /// freed table.
-    @inline(__always)
-    func publishCollTable(id: UInt32, table: UnsafeMutablePointer<ChCollTable>) {
-        let buf = ensureCollCache()
-        let i = Int(id & statePtr.pointee.collCacheMask)
-        if buf[i].id == id { return }
-        if buf[i].id != 0 && collectionsAfterLastGC > statePtr.pointee.collCacheMask {
-            growCollCache()
-            publishCollTable(id: id, table: table)
-            return
-        }
-        buf[i] = ChCollCacheEntry(id: id, pad: 0, table: table)
-    }
-    var weakMapBackings: [UInt32: JSWeakMapBacking] = [:] {
-        didSet {
-            for i in weakMapBackingCache.indices { weakMapBackingCache[i] = (0, nil) }
-            if !weakMapBackings.isEmpty {
-                heap.hasActiveEphemerons = true
-                heap.hasActiveWeakRefs = true
-            }
-        }
-    }
-    var weakMapBackingCache = ContiguousArray<(UInt32, JSWeakMapBacking?)>(repeating: (0, nil), count: 8)
-
-    /// weakMapBackings[id] through a small cache (also publishes into ChVmState.collCache).
-    @inline(__always)
-    func weakMapBacking(_ id: UInt32) -> JSWeakMapBacking? {
-        let slot = Int(id & 7)
-        let e = weakMapBackingCache[slot]
-        if e.0 == id, let b = e.1 {
-            publishCollTable(id: id, table: b.table)
-            return b
-        }
-        guard let b = weakMapBackings[id] else { return nil }
-        weakMapBackingCache[slot] = (id, b)
-        publishCollTable(id: id, table: b.table)
-        return b
-    }
     struct LazyErrorStackFrame {
         let fnId: UInt32
         let pc: Int32
@@ -1140,27 +1046,6 @@ public final class JSVM: GCRootVisitor {
     }
     var nextLazyErrorStackId: UInt32 = 1
 
-    var weakSetBackings: [UInt32: JSWeakSetBacking] = [:] {
-        didSet {
-            for i in weakSetBackingCache.indices { weakSetBackingCache[i] = (0, nil) }
-            if !weakSetBackings.isEmpty { heap.hasActiveWeakRefs = true }
-        }
-    }
-    var weakSetBackingCache = ContiguousArray<(UInt32, JSWeakSetBacking?)>(repeating: (0, nil), count: 8)
-
-    @inline(__always)
-    func weakSetBacking(_ id: UInt32) -> JSWeakSetBacking? {
-        let slot = Int(id & 7)
-        let e = weakSetBackingCache[slot]
-        if e.0 == id, let b = e.1 {
-            publishCollTable(id: id, table: b.table)
-            return b
-        }
-        guard let b = weakSetBackings[id] else { return nil }
-        weakSetBackingCache[slot] = (id, b)
-        publishCollTable(id: id, table: b.table)
-        return b
-    }
     var weakRefBackings: [UInt32: JSWeakRefBacking] = [:] {
         didSet { if !weakRefBackings.isEmpty { heap.hasActiveWeakRefs = true } }
     }
@@ -1220,7 +1105,9 @@ public final class JSVM: GCRootVisitor {
     }
     var moduleImportMetas: [String: JSValue] = [:]
     var moduleNamespaceCache: [String: JSValue] = [:]
-    var nextCollectionId: UInt32 = 1
+    /// The id of the next WeakRef or FinalizationRegistry. Collections have ids up to CH_COLL_MAX_ID,
+    /// so no id is the id of two objects.
+    var nextWeakBackingId: UInt32 = CH_COLL_MAX_ID + 1
     /// Atom of the hidden collection-id property of Map and Set objects (JSVM.collectionIdAtomName), or .max until interned.
     var collectionIdAtomCached: UInt32 = .max
     /// Shape of a Map or Set object with only its collection id (slot 0), or 0 before the builtins exist.
@@ -1398,12 +1285,6 @@ public final class JSVM: GCRootVisitor {
     internal var regExpFastCacheBuf: UnsafeMutablePointer<ChRegExpFastEntry>? = nil
     /// Dense function ids whose ChFuncMeta.nameVal holds an old-gen cached `.name` string (major-GC roots).
     var cachedFuncNameIds: [Int] = []
-    /// ChVmState.collCache (allocated lazily, `collCacheMask` + 1 entries).
-    var collCacheBuf: UnsafeMutablePointer<ChCollCacheEntry>? = nil
-    /// The number of Maps, Sets, WeakMaps, and WeakSets that stayed after the last GC. `collCache` grows
-    /// when it has fewer entries and an entry must make room. 0 when the cache has its largest size.
-    var collectionsAfterLastGC: UInt32 = 0
-
     @inline(never)
     static func allocZeroedCache<T>(_ type: T.Type, count: Int) -> UnsafeMutablePointer<T> {
         guard let raw = calloc(count, MemoryLayout<T>.stride) else {
@@ -1580,42 +1461,6 @@ public final class JSVM: GCRootVisitor {
     @inline(__always)
     internal func ensureFreezeCache() -> UnsafeMutablePointer<ChFreezeCacheEntry> {
         freezeCacheBuf ?? allocFreezeCache()
-    }
-
-    @inline(never)
-    private func allocCollCache() -> UnsafeMutablePointer<ChCollCacheEntry> {
-        let buf = Self.allocZeroedCache(ChCollCacheEntry.self, count: Int(CH_COLL_CACHE_SIZE))
-        collCacheBuf = buf
-        statePtr.pointee.collCacheMask = CH_COLL_CACHE_SIZE - 1
-        statePtr.pointee.collCache = buf
-        return buf
-    }
-
-    /// Makes `collCache` large enough for two times the live collections, up to the largest size.
-    @inline(never)
-    private func growCollCache() {
-        guard let old = collCacheBuf else { return }
-        let oldSize = statePtr.pointee.collCacheMask + 1
-        var size = oldSize
-        while size < CH_COLL_CACHE_MAX_SIZE && size < collectionsAfterLastGC * 2 { size *= 2 }
-        collectionsAfterLastGC = 0
-        guard size > oldSize else { return }
-        let buf = Self.allocZeroedCache(ChCollCacheEntry.self, count: Int(size))
-        for i in 0..<Int(oldSize) where old[i].id != 0 { buf[Int(old[i].id & (size - 1))] = old[i] }
-        collCacheBuf = buf
-        statePtr.pointee.collCache = buf
-        statePtr.pointee.collCacheMask = size - 1
-        free(old)
-    }
-
-    func clearCollCache() {
-        guard let buf = collCacheBuf else { return }
-        memset(buf, 0, Int(statePtr.pointee.collCacheMask + 1) * MemoryLayout<ChCollCacheEntry>.stride)
-    }
-
-    @inline(__always)
-    func ensureCollCache() -> UnsafeMutablePointer<ChCollCacheEntry> {
-        collCacheBuf ?? allocCollCache()
     }
 
     /// Returns `true` when the native runtime JIT is compiled into this build (macOS/Linux arm64).
@@ -2009,10 +1854,10 @@ public final class JSVM: GCRootVisitor {
             }
             self.updateCollectionWeakRefs(resolveAlive: resolveAlive)
             self.updateLazyPropertyWeakRefs(resolveAlive: resolveAlive)
-            let hasEph = !self.mapBackings.isEmpty || !self.setBackings.isEmpty || !self.weakMapBackings.isEmpty || !self.arrayExpandos.isEmpty || !self.finalizationRegistryBackings.isEmpty
-            self.collectionsAfterLastGC = UInt32(truncatingIfNeeded: self.mapBackings.count + self.setBackings.count + self.weakMapBackings.count + self.weakSetBackings.count)
+            let hasEph = self.hasEphemeronCollections || !self.arrayExpandos.isEmpty || !self.finalizationRegistryBackings.isEmpty
             self.heap.hasActiveEphemerons = hasEph
-            self.heap.hasActiveWeakRefs = hasEph || !self.weakSetBackings.isEmpty || !self.weakRefBackings.isEmpty || !self.lazyErrorStacks.isEmpty || !self.hostIdentityMap.isEmpty || self.activeWeakObjectCount > 0 || self.activeLazyTableCount > 0
+            self.heap.hasActiveWeakRefs = hasEph || self.hasWeakSets || !self.weakRefBackings.isEmpty || !self.lazyErrorStacks.isEmpty || !self.hostIdentityMap.isEmpty || self.activeWeakObjectCount > 0 || self.activeLazyTableCount > 0
+            self.updateCollectionConstructorState()
         }
 
         guard bootstrapBuiltins else {
@@ -2211,8 +2056,7 @@ public final class JSVM: GCRootVisitor {
         if let buf = freezeCacheBuf { free(buf) }
         statePtr.pointee.regExpFastCache = nil
         if let buf = regExpFastCacheBuf { free(buf) }
-        statePtr.pointee.collCache = nil
-        if let buf = collCacheBuf { free(buf) }
+        ch_coll_destroy_all(statePtr)
         statePtr.pointee.microtasks = nil
         statePtr.pointee.microtaskHead = 0
         statePtr.pointee.microtaskTail = 0

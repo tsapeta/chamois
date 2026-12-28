@@ -1916,7 +1916,7 @@ private extension JSVM {
 
     func encodeCollectionsSection() -> Data {
         var w = SnapWriter()
-        w.writeU32(nextCollectionId)
+        w.writeU32(nextWeakBackingId)
 
         func writeCollTable(_ t: UnsafeMutablePointer<ChCollTable>) {
             let count = Int(t.pointee.count)
@@ -1942,54 +1942,38 @@ private extension JSVM {
             }
         }
 
-        w.writeU32(UInt32(mapBackings.count))
-        for id in mapBackings.keys.sorted() {
-            let b = mapBackings[id]!
-            w.writeU32(id)
-            w.writePtr(b.ownerPtr)
-            writeCollTable(b.table)
-        }
-
-        w.writeU32(UInt32(setBackings.count))
-        for id in setBackings.keys.sorted() {
-            let b = setBackings[id]!
-            w.writeU32(id)
-            w.writePtr(b.ownerPtr)
-            writeCollTable(b.table)
-        }
-
-        w.writeU32(UInt32(weakMapBackings.count))
-        for id in weakMapBackings.keys.sorted() {
-            let b = weakMapBackings[id]!
-            let t = b.table
-            let n = Int(t.pointee.count)
-            w.writeU32(id)
-            w.writePtr(b.ownerPtr)
-            w.writeU32(t.pointee.liveCount)
-            if n > 0, let ents = t.pointee.entries {
-                for i in 0..<n where ents[i].alive != 0 {
-                    let rawKey = ents[i].key
-                    w.writePtr(HeapPtr32(unchecked: UInt32(truncatingIfNeeded: rawKey)))
-                    w.writeU64(rawKey & CH_PTAG_MASK)
-                    w.writeJSValue(JSValue(raw: ents[i].value))
-                }
+        /// Writes the collections of one kind in the order of their ids: `write` writes the contents.
+        func writeCollections(_ kind: UInt32, _ write: (UnsafeMutablePointer<ChCollTable>) -> Void) {
+            let n = statePtr.pointee.collLive
+            let counts = [n.0, n.1, n.2, n.3]
+            w.writeU32(counts[Int(kind)])
+            forEachCollectionTable { t in
+                guard t.pointee.isSet == kind else { return }
+                w.writeU32(t.pointee.id)
+                w.writePtr(HeapPtr32(unchecked: t.pointee.owner))
+                write(t)
             }
         }
 
-        w.writeU32(UInt32(weakSetBackings.count))
-        for id in weakSetBackings.keys.sorted() {
-            let b = weakSetBackings[id]!
-            w.writeU32(id)
-            w.writePtr(b.ownerPtr)
-            let t = b.table
-            let n = Int(t.pointee.count)
+        writeCollections(CH_COLL_KIND_MAP, writeCollTable)
+        writeCollections(CH_COLL_KIND_SET, writeCollTable)
+        writeCollections(CH_COLL_KIND_WEAKMAP) { t in
             w.writeU32(t.pointee.liveCount)
-            if n > 0, let ents = t.pointee.entries {
-                for i in 0..<n where ents[i].alive != 0 {
-                    let raw = ents[i].key
-                    w.writePtr(HeapPtr32(unchecked: UInt32(truncatingIfNeeded: raw)))
-                    w.writeU64(raw & CH_PTAG_MASK)
-                }
+            guard let ents = t.pointee.entries else { return }
+            for i in 0..<Int(t.pointee.count) where ents[i].alive != 0 {
+                let rawKey = ents[i].key
+                w.writePtr(HeapPtr32(unchecked: UInt32(truncatingIfNeeded: rawKey)))
+                w.writeU64(rawKey & CH_PTAG_MASK)
+                w.writeJSValue(JSValue(raw: ents[i].value))
+            }
+        }
+        writeCollections(CH_COLL_KIND_WEAKSET) { t in
+            w.writeU32(t.pointee.liveCount)
+            guard let ents = t.pointee.entries else { return }
+            for i in 0..<Int(t.pointee.count) where ents[i].alive != 0 {
+                let raw = ents[i].key
+                w.writePtr(HeapPtr32(unchecked: UInt32(truncatingIfNeeded: raw)))
+                w.writeU64(raw & CH_PTAG_MASK)
             }
         }
 
@@ -2302,11 +2286,11 @@ private extension JSVM {
         // 7. Restore Intl Backings
         try restoreIntlSection(secIntl)
 
-        let hasEph = !mapBackings.isEmpty || !setBackings.isEmpty || !weakMapBackings.isEmpty
-            || !arrayExpandos.isEmpty || !finalizationRegistryBackings.isEmpty
+        let hasEph = hasEphemeronCollections || !arrayExpandos.isEmpty || !finalizationRegistryBackings.isEmpty
         heap.hasActiveEphemerons = hasEph
-        heap.hasActiveWeakRefs = hasEph || !weakSetBackings.isEmpty || !weakRefBackings.isEmpty
+        heap.hasActiveWeakRefs = hasEph || hasWeakSets || !weakRefBackings.isEmpty
             || !hostIdentityMap.isEmpty || activeWeakObjectCount > 0
+        updateCollectionConstructorState()
 
         let _ = rawBytes
         invalidatePICs()
@@ -3233,7 +3217,7 @@ private extension JSVM {
 
     func restoreCollectionsSection(_ sec: UnsafeRawBufferPointer) throws {
         var r = SnapReader(sec)
-        nextCollectionId = try r.readU32()
+        nextWeakBackingId = try r.readU32()
 
         func readCollTable() throws -> UnsafeMutablePointer<ChCollTable> {
             let count = Int(try r.readU32())
@@ -3242,7 +3226,7 @@ private extension JSVM {
             let liveCount = try r.readU32()
             let addressKeys = try r.readU32()
             let isSet = try r.readU8()
-            let t = JSCollTables.make(isSet: isSet != 0)
+            let t = JSCollTables.make(kind: isSet != 0 ? CH_COLL_KIND_SET : CH_COLL_KIND_MAP)
             if count > 0 {
                 JSCollTables.reserve(t, count)
                 for i in 0..<count {
@@ -3274,34 +3258,39 @@ private extension JSVM {
             return t
         }
 
-        statePtr.pointee.collYoungHead = nil
-        mapBackings.removeAll(keepingCapacity: true)
+        /// Gives a table from the file to the directory. The ids of the file can be wrong.
+        func install(_ t: UnsafeMutablePointer<ChCollTable>, id: UInt32, owner: HeapPtr32) throws {
+            t.pointee.owner = owner.raw
+            guard ch_coll_install(statePtr, id, t) != 0 else {
+                ch_coll_table_free(t)
+                throw SnapshotError.corruptHeader("invalid collection id \(id)")
+            }
+        }
+
+        ch_coll_destroy_all(statePtr)
         let mCount = Int(try r.readU32())
         for _ in 0..<mCount {
             let id = try r.readU32()
             let owner = try r.readPtr()
             let t = try readCollTable()
-            mapBackings[id] = JSMapBacking(ownerPtr: owner, table: t)
+            try install(t, id: id, owner: owner)
         }
 
-        setBackings.removeAll(keepingCapacity: true)
         let sCount = Int(try r.readU32())
         for _ in 0..<sCount {
             let id = try r.readU32()
             let owner = try r.readPtr()
             let t = try readCollTable()
-            setBackings[id] = JSSetBacking(ownerPtr: owner, table: t)
+            try install(t, id: id, owner: owner)
         }
 
-        weakMapBackings.removeAll(keepingCapacity: true)
         let wmCount = Int(try r.readU32())
         for _ in 0..<wmCount {
             let id = try r.readU32()
             let owner = try r.readPtr()
             let ec = Int(try r.readU32())
-            let backing = JSWeakMapBacking(ownerPtr: owner)
+            let t = JSCollTables.make(kind: CH_COLL_KIND_WEAKMAP)
             if ec > 0 {
-                let t = backing.table
                 JSCollTables.reserve(t, ec)
                 let ents = t.pointee.entries!
                 for i in 0..<ec {
@@ -3319,10 +3308,9 @@ private extension JSVM {
                 t.pointee.majorGCs = UInt32.max
                 t.pointee.validEpoch = 0
             }
-            weakMapBackings[id] = backing
+            try install(t, id: id, owner: owner)
         }
 
-        weakSetBackings.removeAll(keepingCapacity: true)
         lazyErrorStacks.removeAll(keepingCapacity: true)
         nextLazyErrorStackId = 1
         let wsCount = Int(try r.readU32())
@@ -3330,9 +3318,8 @@ private extension JSVM {
             let id = try r.readU32()
             let owner = try r.readPtr()
             let ec = Int(try r.readU32())
-            let backing = JSWeakSetBacking(ownerPtr: owner)
+            let t = JSCollTables.make(kind: CH_COLL_KIND_WEAKSET)
             if ec > 0 {
-                let t = backing.table
                 JSCollTables.reserve(t, ec)
                 for i in 0..<ec {
                     let kp = try r.readPtr()
@@ -3353,9 +3340,9 @@ private extension JSVM {
                 t.pointee.minorGCs = UInt32.max
                 t.pointee.majorGCs = UInt32.max
             }
-            weakSetBackings[id] = backing
+            try install(t, id: id, owner: owner)
         }
-        resetCollectionTracking()
+        finishCollectionRestore()
 
         weakRefBackings.removeAll(keepingCapacity: true)
         let wrCount = Int(try r.readU32())

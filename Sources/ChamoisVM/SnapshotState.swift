@@ -85,16 +85,13 @@ public final class VMCheckpoint: @unchecked Sendable {
     let hasEventLoop: Bool
 
     // Collections
-    let mapBackings: [UInt32: JSMapBacking]
-    let setBackings: [UInt32: JSSetBacking]
-    let weakMapBackings: [UInt32: JSWeakMapBacking]
-    let weakSetBackings: [UInt32: JSWeakSetBacking]
+    let collectionTables: JSCollectionTablesCopy
     let weakRefBackings: [UInt32: JSWeakRefBacking]
     let lazyErrorStacks: [UInt32: JSVM.LazyErrorStack]
     let nextLazyErrorStackId: UInt32
     let finalizationRegistryBackings: [UInt32: JSFinalizationRegistryBacking]
     let arrayExpandos: [UInt32: JSValue]
-    let nextCollectionId: UInt32
+    let nextWeakBackingId: UInt32
     let collectionIdAtomCached: UInt32
     let collectionShape: UInt32
     let dataPropDescShape: UInt32
@@ -340,30 +337,13 @@ public final class VMCheckpoint: @unchecked Sendable {
         self.pendingFinalizerJobs = vm.pendingFinalizerJobs
         self.hasEventLoop = vm._eventLoop != nil
 
-        var mapsCopy: [UInt32: JSMapBacking] = [:]
-        mapsCopy.reserveCapacity(vm.mapBackings.count)
-        for (id, b) in vm.mapBackings { mapsCopy[id] = b.clone() }
-        self.mapBackings = mapsCopy
-
-        var setsCopy: [UInt32: JSSetBacking] = [:]
-        setsCopy.reserveCapacity(vm.setBackings.count)
-        for (id, b) in vm.setBackings { setsCopy[id] = b.clone() }
-        self.setBackings = setsCopy
-
-        var weakMapsCopy: [UInt32: JSWeakMapBacking] = [:]
-        weakMapsCopy.reserveCapacity(vm.weakMapBackings.count)
-        for (id, b) in vm.weakMapBackings { weakMapsCopy[id] = b.clone() }
-        self.weakMapBackings = weakMapsCopy
-        var weakSetsCopy: [UInt32: JSWeakSetBacking] = [:]
-        weakSetsCopy.reserveCapacity(vm.weakSetBackings.count)
-        for (id, b) in vm.weakSetBackings { weakSetsCopy[id] = b.clone() }
-        self.weakSetBackings = weakSetsCopy
+        self.collectionTables = JSCollectionTablesCopy(of: vm)
         self.weakRefBackings = vm.weakRefBackings
         self.lazyErrorStacks = vm.lazyErrorStacks
         self.nextLazyErrorStackId = vm.nextLazyErrorStackId
         self.finalizationRegistryBackings = vm.finalizationRegistryBackings
         self.arrayExpandos = vm.arrayExpandos
-        self.nextCollectionId = vm.nextCollectionId
+        self.nextWeakBackingId = vm.nextWeakBackingId
         self.collectionIdAtomCached = vm.collectionIdAtomCached
         self.collectionShape = vm.collectionShape
         self.dataPropDescShape = vm.dataPropDescShape
@@ -795,31 +775,13 @@ extension JSVM {
         }
 
         // 7. Restore independent clones of ES6 collections.
-        var restoredMaps: [UInt32: JSMapBacking] = [:]
-        restoredMaps.reserveCapacity(cp.mapBackings.count)
-        for (id, b) in cp.mapBackings { restoredMaps[id] = b.clone() }
-        mapBackings = restoredMaps
-
-        var restoredSets: [UInt32: JSSetBacking] = [:]
-        restoredSets.reserveCapacity(cp.setBackings.count)
-        for (id, b) in cp.setBackings { restoredSets[id] = b.clone() }
-        setBackings = restoredSets
-
-        var restoredWeakMaps: [UInt32: JSWeakMapBacking] = [:]
-        restoredWeakMaps.reserveCapacity(cp.weakMapBackings.count)
-        for (id, b) in cp.weakMapBackings { restoredWeakMaps[id] = b.clone() }
-        weakMapBackings = restoredWeakMaps
-        var restoredWeakSets: [UInt32: JSWeakSetBacking] = [:]
-        restoredWeakSets.reserveCapacity(cp.weakSetBackings.count)
-        for (id, b) in cp.weakSetBackings { restoredWeakSets[id] = b.clone() }
-        weakSetBackings = restoredWeakSets
-        resetCollectionTracking()
+        restoreCollections(from: cp.collectionTables)
         weakRefBackings = cp.weakRefBackings
         lazyErrorStacks = cp.lazyErrorStacks
         nextLazyErrorStackId = cp.nextLazyErrorStackId
         finalizationRegistryBackings = cp.finalizationRegistryBackings
         arrayExpandos = cp.arrayExpandos
-        nextCollectionId = cp.nextCollectionId
+        nextWeakBackingId = cp.nextWeakBackingId
         collectionIdAtomCached = cp.collectionIdAtomCached
         collectionShape = cp.collectionShape
         dataPropDescShape = cp.dataPropDescShape
@@ -996,11 +958,11 @@ extension JSVM {
             statePtr.pointee.fuelSpent = cp.fuelSpent
         }
 
-        let hasEph = !mapBackings.isEmpty || !setBackings.isEmpty || !weakMapBackings.isEmpty
-            || !arrayExpandos.isEmpty || !finalizationRegistryBackings.isEmpty
+        let hasEph = hasEphemeronCollections || !arrayExpandos.isEmpty || !finalizationRegistryBackings.isEmpty
         heap.hasActiveEphemerons = hasEph
-        heap.hasActiveWeakRefs = hasEph || !weakSetBackings.isEmpty || !weakRefBackings.isEmpty
+        heap.hasActiveWeakRefs = hasEph || hasWeakSets || !weakRefBackings.isEmpty
             || !lazyErrorStacks.isEmpty || !hostIdentityMap.isEmpty || activeWeakObjectCount > 0
+        updateCollectionConstructorState()
 
         invalidatePICs()
         syncToC()
@@ -1012,12 +974,6 @@ extension JSVM {
         clearObjectKeysCache()
         clearSymbolForCache()
         clearUTF16DecodeCache()
-
-        clearCollCache()
-        for i in mapBackingCache.indices { mapBackingCache[i] = (0, nil) }
-        for i in weakSetBackingCache.indices { weakSetBackingCache[i] = (0, nil) }
-        for i in setBackingCache.indices { setBackingCache[i] = (0, nil) }
-        for i in weakMapBackingCache.indices { weakMapBackingCache[i] = (0, nil) }
 
         if let buf = byValGetBuf {
             memset(buf, 0, Int(CH_BYVAL_CACHE_SIZE) * MemoryLayout<ChByValEntry>.stride)

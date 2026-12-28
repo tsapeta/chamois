@@ -215,15 +215,17 @@ static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_construct_generic_impl(
                 }
             }
         }
-    } else if (ch_is_object(ctor) && vm->hasFuelLimit == 0 && vm->gcStress == 0 &&
-               vm->arrayProto != 0 && vm->arrayCtorNativeId != UINT32_MAX && argc <= 1u) {
+    } else if (ch_is_object(ctor) && vm->hasFuelLimit == 0 && vm->gcStress == 0) {
         uint32_t cOff = ch_as_ptr(ctor);
         if (cOff != 0) {
             uint8_t *cage = vm->cageBase;
             ChCellHeader hdr;
             memcpy(&hdr, cage + cOff, sizeof(hdr));
-            if (hdr.kind == CH_CELL_NATIVE_FN && (hdr.flags & CH_FLAG_JSI_HOST_FN) == 0 &&
-                hdr.extra == vm->arrayCtorNativeId) {
+            const int isNative = hdr.kind == CH_CELL_NATIVE_FN && (hdr.flags & CH_FLAG_JSI_HOST_FN) == 0;
+            if (isNative && hdr.aux != CH_NATIVE_FAST_NONE && ch_coll_construct_empty(vm, hdr.aux, cOff, args, argc, outRet)) {
+                return CH_DISPATCH_OK;
+            }
+            if (isNative && hdr.extra == vm->arrayCtorNativeId && vm->arrayProto != 0 && vm->arrayCtorNativeId != UINT32_MAX && argc <= 1u) {
                 uint32_t initLen = 0u, cap = 4u;
                 int ok = 1;
                 if (argc == 1u) {
