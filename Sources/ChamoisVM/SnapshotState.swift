@@ -745,6 +745,7 @@ extension JSVM {
         oldSymbolByAtomId = cp.oldSymbolByAtomId
         localSymbolByAtomId.removeAll(keepingCapacity: true)
 
+        statePtr.pointee.promiseResolveFnId = 0
         statePtr.pointee.microtaskHead = 0
         statePtr.pointee.microtaskTail = 0
         if !cp.microtaskQueue.isEmpty {

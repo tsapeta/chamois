@@ -243,7 +243,7 @@ private final class BuiltinNativeTable: @unchecked Sendable {
             h ^= v
             h &*= 0x100000001b3
         }
-        mix(3) // format ABI epoch
+        mix(4) // format ABI epoch
         mix(UInt64(MemoryLayout<ChVmState>.stride))
         mix(UInt64(MemoryLayout<ChCellHeader>.stride))
         mix(UInt64(MemoryLayout<ChObjectCell>.stride))

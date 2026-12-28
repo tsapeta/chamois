@@ -22,6 +22,10 @@ struct BuiltinFacts {
     var pristinePromiseProtoCtorSlot: UInt32 = .max
     var pristinePromiseCtorShape: UInt32 = 0
     var pristinePromiseCtorResolveSlot: UInt32 = .max
+    var promiseBoxShapeId: UInt32 = 0
+    var pristinePromiseProtoThenSlot: UInt32 = .max
+    var pristinePromiseCtorSpeciesSlot: UInt32 = .max
+    var pristinePromiseCtorSpeciesGetterId: UInt32 = CH_NO_ACCESSOR_FN
     var asyncGenShapeId: UInt32 = 0
     var asyncAwaitMarkerShapeId: UInt32 = 0
     var agFinishNativeId: UInt32 = .max
@@ -43,6 +47,7 @@ struct BuiltinFacts {
     var regExpCtorSpeciesSlot: UInt32 = .max
     var regExpCtorSpeciesGetterId: UInt32 = CH_NO_ACCESSOR_FN
     var defaultPromiseCtor: JSValue = .undefined
+    var promiseSettleFn: JSValue = .undefined
     var defaultMapEntriesFn: JSValue = .undefined
     var defaultFnApplyFn: JSValue = .undefined
 
@@ -66,6 +71,10 @@ struct BuiltinFacts {
         pristinePromiseProtoCtorSlot = vm.pristinePromiseProtoCtorSlot
         pristinePromiseCtorShape = vm.pristinePromiseCtorShape
         pristinePromiseCtorResolveSlot = vm.pristinePromiseCtorResolveSlot
+        promiseBoxShapeId = vm.promiseBoxShapeId
+        pristinePromiseProtoThenSlot = vm.pristinePromiseProtoThenSlot
+        pristinePromiseCtorSpeciesSlot = vm.pristinePromiseCtorSpeciesSlot
+        pristinePromiseCtorSpeciesGetterId = vm.pristinePromiseCtorSpeciesGetterId
         asyncGenShapeId = vm.asyncGenShapeId
         asyncAwaitMarkerShapeId = vm.asyncAwaitMarkerShapeId
         agFinishNativeId = vm.agFinishNativeId
@@ -87,6 +96,7 @@ struct BuiltinFacts {
         regExpCtorSpeciesSlot = vm.regExpCtorSpeciesSlot
         regExpCtorSpeciesGetterId = vm.regExpCtorSpeciesGetterId
         defaultPromiseCtor = vm.defaultPromiseCtor
+        promiseSettleFn = vm.promiseSettleFn
         defaultMapEntriesFn = vm.defaultMapEntriesFn
         defaultFnApplyFn = vm.defaultFnApplyFn
         let st = vm.statePtr
@@ -109,6 +119,10 @@ struct BuiltinFacts {
         vm.pristinePromiseProtoCtorSlot = pristinePromiseProtoCtorSlot
         vm.pristinePromiseCtorShape = pristinePromiseCtorShape
         vm.pristinePromiseCtorResolveSlot = pristinePromiseCtorResolveSlot
+        vm.promiseBoxShapeId = promiseBoxShapeId
+        vm.pristinePromiseProtoThenSlot = pristinePromiseProtoThenSlot
+        vm.pristinePromiseCtorSpeciesSlot = pristinePromiseCtorSpeciesSlot
+        vm.pristinePromiseCtorSpeciesGetterId = pristinePromiseCtorSpeciesGetterId
         vm.asyncGenShapeId = asyncGenShapeId
         vm.asyncAwaitMarkerShapeId = asyncAwaitMarkerShapeId
         vm.agFinishNativeId = agFinishNativeId
@@ -130,6 +144,7 @@ struct BuiltinFacts {
         vm.regExpCtorSpeciesSlot = regExpCtorSpeciesSlot
         vm.regExpCtorSpeciesGetterId = regExpCtorSpeciesGetterId
         vm.defaultPromiseCtor = defaultPromiseCtor
+        vm.promiseSettleFn = promiseSettleFn
         vm.defaultMapEntriesFn = defaultMapEntriesFn
         vm.defaultFnApplyFn = defaultFnApplyFn
         let st = vm.statePtr
@@ -155,6 +170,10 @@ struct BuiltinFacts {
         try u32(&pristinePromiseProtoCtorSlot)
         try u32(&pristinePromiseCtorShape)
         try u32(&pristinePromiseCtorResolveSlot)
+        try u32(&promiseBoxShapeId)
+        try u32(&pristinePromiseProtoThenSlot)
+        try u32(&pristinePromiseCtorSpeciesSlot)
+        try u32(&pristinePromiseCtorSpeciesGetterId)
         try u32(&asyncGenShapeId)
         try u32(&asyncAwaitMarkerShapeId)
         try u32(&agFinishNativeId)
@@ -176,6 +195,7 @@ struct BuiltinFacts {
         try u32(&regExpCtorSpeciesSlot)
         try u32(&regExpCtorSpeciesGetterId)
         try value(&defaultPromiseCtor)
+        try value(&promiseSettleFn)
         try value(&defaultMapEntriesFn)
         try value(&defaultFnApplyFn)
         try u32(&iteratorAtom)
@@ -193,16 +213,22 @@ struct PromiseHooks {
     let settle: ((JSVM, JSValue, Int, JSValue) throws -> Void)?
     let alloc: ((JSVM) throws -> JSValue)?
     let awaitDirect: ((JSVM, JSValue, JSValue) throws -> Void)?
+    let runReaction: ((JSVM, JSValue, Int, JSValue) throws -> Void)?
+    let adopt: ((JSVM, JSValue, JSValue) throws -> Void)?
 
     init(of vm: JSVM) {
         settle = vm.settlePromiseHook
         alloc = vm.allocPromiseHook
         awaitDirect = vm.awaitDirectHook
+        runReaction = vm.runReactionHook
+        adopt = vm.adoptPromiseHook
     }
 
     func apply(to vm: JSVM) {
         vm.settlePromiseHook = settle
         vm.allocPromiseHook = alloc
         vm.awaitDirectHook = awaitDirect
+        vm.runReactionHook = runReaction
+        vm.adoptPromiseHook = adopt
     }
 }

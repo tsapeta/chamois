@@ -820,8 +820,15 @@ public final class JSVM: GCRootVisitor {
     var pristinePromiseProtoCtorSlot: UInt32 = .max
     var pristinePromiseCtorShape: UInt32 = 0
     var pristinePromiseCtorResolveSlot: UInt32 = .max
+    var promiseBoxShapeId: UInt32 = 0
+    var pristinePromiseProtoThenSlot: UInt32 = .max
+    var pristinePromiseCtorSpeciesSlot: UInt32 = .max
+    var pristinePromiseCtorSpeciesGetterId: UInt32 = CH_NO_ACCESSOR_FN
+    var promiseSettleFn: JSValue = .undefined
     var settlePromiseHook: ((JSVM, JSValue, Int, JSValue) throws -> Void)? = nil
     var allocPromiseHook: ((JSVM) throws -> JSValue)? = nil
+    var runReactionHook: ((JSVM, JSValue, Int, JSValue) throws -> Void)? = nil
+    var adoptPromiseHook: ((JSVM, JSValue, JSValue) throws -> Void)? = nil
     var awaitDirectHook: ((JSVM, JSValue, JSValue) throws -> Void)? = nil
     var thenAtomCached: UInt32 = 0
     var lengthAtomCached: UInt32 = 0
@@ -2262,6 +2269,11 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.promiseCtor = (activeRealmId == 0 && !defaultPromiseCtor.isUndefined) ? defaultPromiseCtor.raw : 0
         statePtr.pointee.promiseCtorPristineShape = activeRealmId == 0 ? pristinePromiseCtorShape : 0
         statePtr.pointee.promiseCtorResolveSlot = activeRealmId == 0 ? pristinePromiseCtorResolveSlot : .max
+        statePtr.pointee.promiseProtoThenSlot = pristinePromiseProtoThenSlot
+        statePtr.pointee.promiseCtorSpeciesSlot = pristinePromiseCtorSpeciesSlot
+        statePtr.pointee.promiseCtorSpeciesGetterId = pristinePromiseCtorSpeciesGetterId
+        statePtr.pointee.promiseBoxShapeId = promiseBoxShapeId
+        statePtr.pointee.promiseSettleFn = promiseSettleFn.isUndefined ? 0 : promiseSettleFn.raw
         statePtr.pointee.stringIterShape = activeRealmId == 0 ? stringIterShapeId : 0
         statePtr.pointee.stringIterProto = activeRealmId == 0 ? stringIterProto.raw : 0
         statePtr.pointee.mapIterShape = activeRealmId == 0 ? mapIterShapeId : 0
@@ -2979,6 +2991,7 @@ public final class JSVM: GCRootVisitor {
         visitValue(&defaultRegExpCtor)
         visitValue(&defaultDateCtor)
         visitValue(&defaultPromiseCtor)
+        visitValue(&promiseSettleFn)
         for key in regExpFlagsStrings.keys {
             if var v = regExpFlagsStrings[key] {
                 visitValue(&v)

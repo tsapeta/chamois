@@ -222,7 +222,10 @@ static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_construct_generic_impl(
             ChCellHeader hdr;
             memcpy(&hdr, cage + cOff, sizeof(hdr));
             const int isNative = hdr.kind == CH_CELL_NATIVE_FN && (hdr.flags & CH_FLAG_JSI_HOST_FN) == 0;
-            if (isNative && hdr.aux != CH_NATIVE_FAST_NONE && ch_coll_construct(vm, hdr.aux, cOff, args, argc, outRet)) {
+            if (isNative && hdr.aux == CH_NATIVE_FAST_PROMISE_CTOR) {
+                const int32_t st = ch_promise_construct(vm, fp, cOff, args, argc, outRet);
+                if (st != CH_DISPATCH_FALLBACK) return st;
+            } else if (isNative && hdr.aux != CH_NATIVE_FAST_NONE && ch_coll_construct(vm, hdr.aux, cOff, args, argc, outRet)) {
                 return CH_DISPATCH_OK;
             }
             if (isNative && hdr.extra == vm->arrayCtorNativeId && vm->arrayProto != 0 && vm->arrayCtorNativeId != UINT32_MAX && argc <= 1u) {

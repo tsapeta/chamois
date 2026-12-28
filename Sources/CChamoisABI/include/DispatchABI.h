@@ -680,6 +680,12 @@ typedef struct {
 #define CH_NATIVE_FAST_MAKE_GENERATOR    182u /* the __ch_make_generator helper */
 #define CH_NATIVE_FAST_MAP_CLEAR         183u
 #define CH_NATIVE_FAST_SET_CLEAR         184u
+#define CH_NATIVE_FAST_PROMISE_THEN      185u
+#define CH_NATIVE_FAST_PROMISE_CATCH     186u
+#define CH_NATIVE_FAST_PROMISE_SETTLE    187u /* (box, state, value): the body of the resolve and reject functions */
+/* The constructor Promise (ch_promise_construct). A call without `new` goes to Swift. */
+#define CH_NATIVE_FAST_PROMISE_CTOR      188u
+#define CH_NATIVE_FAST_ASYNC_REJECT      189u /* the __ch_async_reject helper */
 
 #define CH_FREEZE_CACHE_SIZE                 256u
 #define CH_FREEZE_CACHE_MASK                 255u
@@ -735,6 +741,15 @@ static inline uint32_t ch_obj_rest_hash(uint32_t srcShapeId, const uint32_t *exc
 /* FIFO microtask queue entry shared by Swift queueMicrotask and C async/await fast paths. */
 #define CH_MICROTASK_FLAG_ARG1_TRUE       1u /* pass CH_ETAG_TRUE as 2nd arg (direct async rejection) */
 #define CH_MICROTASK_FLAG_RESOLVE_PROMISE 2u /* entry.callback is pending Promise, entry.arg0 is fulfillment value */
+/* Promise jobs (main realm). With REACTION, `callback` is a reaction record (promiseRecShapeId: onFulfilled,
+ * onRejected, derived promise) and `arg0` the result of its promise. With ADOPT, `callback` is a
+ * pending promise that takes the state of the promise `arg0` (NewPromiseResolveThenableJob for a
+ * promise with the built-in `then`). REACTION | ARG1_TRUE is a reaction to a rejection, and
+ * RESOLVE_PROMISE | ARG1_TRUE rejects the promise. */
+// @ref LLP 0007#promise-jobs -- both microtask loops in C and the one in Swift run these entries
+#define CH_MICROTASK_FLAG_REACTION        4u
+#define CH_MICROTASK_FLAG_ADOPT           8u
+#define CH_MICROTASK_PROMISE_JOB          14u /* one of the three flags above */
 typedef struct {
     uint64_t callback;
     uint64_t arg0;              /* CH_ETAG_EMPTY = 0 args */
@@ -2217,7 +2232,30 @@ struct ChVmState {
     uint32_t valueAtom;
     /* The rare parts of the iteration protocol (CH_ITER_OP_*). Returns a CH_DISPATCH_* status. */
     int32_t (*iterOp)(ChVmState *vm, uint32_t op, uint64_t a, uint64_t b, uint64_t *out);
+    /* Facts for `then`, `catch`, and `new Promise` in C (main realm): the slot of `then` in
+     * promiseProtoPristineShape, the slot of @@species in promiseCtorPristineShape and the native
+     * id of its built-in getter, and the shape of the {promise, done} box of resolve and reject. */
+    uint32_t promiseProtoThenSlot;
+    uint32_t promiseCtorSpeciesSlot;
+    uint32_t promiseCtorSpeciesGetterId;
+    uint32_t promiseBoxShapeId;
+    /* The native function behind resolve and reject (CH_NATIVE_FAST_PROMISE_SETTLE). */
+    uint64_t promiseSettleFn;
+    /* header.extra + 1 and header.flags of the last resolve and reject closures that Swift made. 0 until
+     * then, and after a restore, which can drop functions. */
+    uint32_t promiseResolveFnId;
+    uint32_t promiseRejectFnId;
+    uint32_t promiseResolveFlags;
+    uint32_t promiseFnPad;
+    /* Two roots of the active chamois_drain_c_microtasks_tail: the derived promise of the reaction that
+     * runs now (microtaskCurSwallow == CH_MICROTASK_CUR_REACTION), and the result that Swift must
+     * give to that promise (CH_DISPATCH_MICROTASK_REST). */
+    uint64_t *microtaskReactionRoots;
 };
+
+/* ChVmState.microtaskCurSwallow: the running closure is the handler of a reaction. Its result or its
+ * exception settles the derived promise. (0 = an exception ends the loop, 1 = it is ignored.) */
+#define CH_MICROTASK_CUR_REACTION 2u
 
 /* ChVmState.iterOp: a[atom b]; a.call(b) with no arguments; IteratorClose(a) that keeps the current
  * exception; and the TypeError for an iterator (result) `a` that is not an object. */
@@ -2480,6 +2518,9 @@ void ch_coll_destroy_all(ChVmState *vm);
  * offset ctorOff) without items, with an array, or with a collection of the same kind. Returns 0 when
  * Swift must do it. */
 int ch_coll_construct(ChVmState *vm, uint32_t kind, uint32_t ctorOff, const uint64_t *args, uint32_t argc, uint64_t *outRet);
+/* `new Promise(executor)` for the constructor at cage offset ctorOff. `fp` is the frame of the caller.
+ * CH_DISPATCH_FALLBACK = Swift must do it (the executor did not run). */
+int32_t ch_promise_construct(ChVmState *vm, ChCallFrame *fp, uint32_t ctorOff, const uint64_t *args, uint32_t argc, uint64_t *outRet);
 /* Adds the elements of the array at cage offset arrOff to a table, from the index `from` on: the
  * elements, or for a Map or WeakMap the [key, value] arrays. Returns the index of the first element that
  * needs Swift (a hole, a getter, a BigInt key, an entry that is no array), or the length of the array.

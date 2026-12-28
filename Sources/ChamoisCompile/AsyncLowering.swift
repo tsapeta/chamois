@@ -3,7 +3,7 @@ import Foundation
 /// Pure-AST lowering pass for `async` functions and arrow functions.
 ///
 /// - When an `async` body contains no `await` expressions, lowers directly to a zero-overhead
-///   `try { ... return Promise.resolve(...); } catch (e) { return Promise.reject(e); }` wrapper.
+///   `try { ... return __ch_promise_resolve(...); } catch (e) { return __ch_promise_reject(e); }` wrapper.
 /// - When `await` is present, lowers the function body into a flat `switch ($ch_a_st)` state
 ///   machine driven by `__ch_await_then(v, $ch_a_step)` so `await` loops execute with O(1)
 ///   native stack depth and zero per-call wrapper closures.
@@ -649,6 +649,7 @@ enum AsyncLowering {
 
     // MARK: - Helpers
 
+    /// A new promise that is resolved with `expr`. (`Promise.resolve` returns a promise argument itself.)
     private static func promiseResolve(_ expr: Expr) -> Expr {
         .call(.identifier("__ch_promise_resolve"), [expr])
     }

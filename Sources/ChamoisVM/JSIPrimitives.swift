@@ -1302,46 +1302,19 @@ extension JSVM {
                         hasPendingJSException = true
                         throw VMError.jsException(safeExceptionSummary(exc))
                     }
-                    if cStatus == CH_DISPATCH_OOM {
-                        throw VMError.outOfMemory
-                    }
-                    if cStatus == CH_DISPATCH_BUDGET {
-                        throw VMError.outOfFuel
-                    }
-                    if cStatus == CH_DISPATCH_FALLBACK {
-                        executed += 1
-                        let mark = tempRoots.count
-                        let cbIdx = pushTempRoot(JSValue(raw: fallbackEntry.callback))
-                        let argVal = JSValue(raw: fallbackEntry.arg0)
-                        let argIdx = argVal.isEmpty ? -1 : pushTempRoot(argVal)
+                    if cStatus == CH_DISPATCH_OOM || cStatus == CH_DISPATCH_BUDGET {
+                        let error: VMError = cStatus == CH_DISPATCH_OOM ? .outOfMemory : .outOfFuel
+                        guard fallbackEntry.callback != CH_ETAG_EMPTY else { throw error }
+                        // The handler of a reaction failed: reject its derived promise, as callPreservingException does.
+                        let mark = pushTempRoot(JSValue(raw: fallbackEntry.callback))
                         defer { popTempRoots(to: mark) }
-                        do {
-                            if (fallbackEntry.pad & CH_MICROTASK_FLAG_RESOLVE_PROMISE) != 0 {
-                                try settlePromiseHook?(self, tempRoot(at: cbIdx), 1, argIdx >= 0 ? tempRoot(at: argIdx) : .undefined)
-                            } else if argIdx >= 0 {
-                                if (fallbackEntry.pad & CH_MICROTASK_FLAG_ARG1_TRUE) != 0 {
-                                    let args2: (JSValue, JSValue) = (tempRoot(at: argIdx), .bool(true))
-                                    _ = try withUnsafeBytes(of: args2) { raw in
-                                        let buf = raw.bindMemory(to: JSValue.self)
-                                        return try callLocked(tempRoot(at: cbIdx), thisVal: .undefined, args: buf)
-                                    }
-                                } else {
-                                    var a0 = tempRoot(at: argIdx)
-                                    _ = try withUnsafePointer(to: &a0) { ptr in
-                                        try callLocked(tempRoot(at: cbIdx), thisVal: .undefined, args: UnsafeBufferPointer(start: ptr, count: 1))
-                                    }
-                                }
-                            } else {
-                                _ = try callLocked(tempRoot(at: cbIdx), thisVal: .undefined, args: UnsafeBufferPointer(start: nil, count: 0))
-                            }
-                        } catch VMError.jsException(let msg) {
-                            if fallbackEntry.swallowJSException != 0 {
-                                hasPendingJSException = false
-                                statePtr.pointee.exception = CH_ETAG_UNDEFINED
-                            } else {
-                                throw VMError.jsException(msg)
-                            }
-                        }
+                        let reason = (try? makeError(name: "Error", message: String(describing: error))) ?? .undefined
+                        fallbackEntry.callback = tempRoot(at: mark).raw
+                        fallbackEntry.arg0 = reason.raw
+                    }
+                    if cStatus != CH_DISPATCH_OK {
+                        executed += 1
+                        try runMicrotask(fallbackEntry)
                         continue
                     }
                     if maxTasks >= 0 && executed >= maxTasks {
@@ -1366,40 +1339,52 @@ extension JSVM {
                     statePtr.pointee.microtaskTail = live
                 }
                 executed += 1
-                let mark = tempRoots.count
-                let cbIdx = pushTempRoot(JSValue(raw: entry.callback))
-                let argVal = JSValue(raw: entry.arg0)
-                let argIdx = argVal.isEmpty ? -1 : pushTempRoot(argVal)
-                defer { popTempRoots(to: mark) }
-                do {
-                    if (entry.pad & CH_MICROTASK_FLAG_RESOLVE_PROMISE) != 0 {
-                        try settlePromiseHook?(self, tempRoot(at: cbIdx), 1, argIdx >= 0 ? tempRoot(at: argIdx) : .undefined)
-                    } else if argIdx >= 0 {
-                        if (entry.pad & CH_MICROTASK_FLAG_ARG1_TRUE) != 0 {
-                            let args2: (JSValue, JSValue) = (tempRoot(at: argIdx), .bool(true))
-                            _ = try withUnsafeBytes(of: args2) { raw in
-                                let buf = raw.bindMemory(to: JSValue.self)
-                                return try callLocked(tempRoot(at: cbIdx), thisVal: .undefined, args: buf)
-                            }
-                        } else {
-                            var a0 = tempRoot(at: argIdx)
-                            _ = try withUnsafePointer(to: &a0) { ptr in
-                                try callLocked(tempRoot(at: cbIdx), thisVal: .undefined, args: UnsafeBufferPointer(start: ptr, count: 1))
-                            }
-                        }
-                    } else {
-                        _ = try callLocked(tempRoot(at: cbIdx), thisVal: .undefined, args: UnsafeBufferPointer(start: nil, count: 0))
-                    }
-                } catch VMError.jsException(let msg) {
-                    if entry.swallowJSException != 0 {
-                        hasPendingJSException = false
-                        statePtr.pointee.exception = CH_ETAG_UNDEFINED
-                    } else {
-                        throw VMError.jsException(msg)
-                    }
-                }
+                try runMicrotask(entry)
             }
             return true
+        }
+    }
+
+    /// Runs one microtask that is not in the queue now.
+    // @ref LLP 0007#promise-jobs -- the C loops run the same entries
+    private func runMicrotask(_ entry: ChMicrotaskEntry) throws {
+        let mark = tempRoots.count
+        let cbIdx = pushTempRoot(JSValue(raw: entry.callback))
+        let argVal = JSValue(raw: entry.arg0)
+        let argIdx = argVal.isEmpty ? -1 : pushTempRoot(argVal)
+        defer { popTempRoots(to: mark) }
+        let hasFlag1 = (entry.pad & CH_MICROTASK_FLAG_ARG1_TRUE) != 0
+        do {
+            if (entry.pad & CH_MICROTASK_PROMISE_JOB) != 0 {
+                let state = hasFlag1 ? 2 : 1
+                let arg = argIdx >= 0 ? tempRoot(at: argIdx) : .undefined
+                if (entry.pad & CH_MICROTASK_FLAG_RESOLVE_PROMISE) != 0 {
+                    try settlePromiseHook?(self, tempRoot(at: cbIdx), state, arg)
+                } else if (entry.pad & CH_MICROTASK_FLAG_ADOPT) != 0 {
+                    try adoptPromiseHook?(self, tempRoot(at: cbIdx), arg)
+                } else {
+                    try runReactionHook?(self, tempRoot(at: cbIdx), state, arg)
+                }
+            } else if argIdx >= 0 {
+                if hasFlag1 {
+                    let args2: (JSValue, JSValue) = (tempRoot(at: argIdx), .bool(true))
+                    _ = try withUnsafeBytes(of: args2) { raw in
+                        let buf = raw.bindMemory(to: JSValue.self)
+                        return try callLocked(tempRoot(at: cbIdx), thisVal: .undefined, args: buf)
+                    }
+                } else {
+                    var a0 = tempRoot(at: argIdx)
+                    _ = try withUnsafePointer(to: &a0) { ptr in
+                        try callLocked(tempRoot(at: cbIdx), thisVal: .undefined, args: UnsafeBufferPointer(start: ptr, count: 1))
+                    }
+                }
+            } else {
+                _ = try callLocked(tempRoot(at: cbIdx), thisVal: .undefined, args: UnsafeBufferPointer(start: nil, count: 0))
+            }
+        } catch VMError.jsException(let msg) {
+            guard entry.swallowJSException != 0 else { throw VMError.jsException(msg) }
+            hasPendingJSException = false
+            statePtr.pointee.exception = CH_ETAG_UNDEFINED
         }
     }
 
@@ -1627,19 +1612,13 @@ extension JSVM {
             return vm.tempRoot(at: clIdx)
         }
 
-        // Pre-built shapes for fast zero-transition Promise / settle-box / reaction-job allocations
+        // Pre-built shapes for fast zero-transition Promise / settle-box / reaction-record allocations
         let pS1 = shapes.transitionAdd(from: shapes.rootShapeId, atomId: stateAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
         let pS2 = shapes.transitionAdd(from: pS1, atomId: resultAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
         let promiseShapeId = shapes.transitionAdd(from: pS2, atomId: reactionsAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
 
         let bS1 = shapes.transitionAdd(from: shapes.rootShapeId, atomId: atomP, inlineCap: ShapeTable.allInline).nextShape
         let boxShapeId = shapes.transitionAdd(from: bS1, atomId: atomDone, inlineCap: ShapeTable.allInline).nextShape
-
-        let jS1 = shapes.transitionAdd(from: shapes.rootShapeId, atomId: atomS, inlineCap: ShapeTable.allInline).nextShape
-        let jS2 = shapes.transitionAdd(from: jS1, atomId: atomV, inlineCap: ShapeTable.allInline).nextShape
-        let jS3 = shapes.transitionAdd(from: jS2, atomId: atomF, inlineCap: ShapeTable.allInline).nextShape
-        let jS4 = shapes.transitionAdd(from: jS3, atomId: atomR, inlineCap: ShapeTable.allInline).nextShape
-        let jobShapeId = shapes.transitionAdd(from: jS4, atomId: atomChild, inlineCap: ShapeTable.allInline).nextShape
 
         let recS1 = shapes.transitionAdd(from: shapes.rootShapeId, atomId: atomF, inlineCap: ShapeTable.allInline).nextShape
         let recS2 = shapes.transitionAdd(from: recS1, atomId: atomR, inlineCap: ShapeTable.allInline).nextShape
@@ -1694,6 +1673,73 @@ extension JSVM {
             return vm.tempRoot(at: clIdx)
         }
 
+        // The Promise of the main realm can use the paths in C (Dispatch.c, "Promise reactions in C"),
+        // which make and read the same objects.
+        let isMainRealm = activeRealmId == 0
+        var promiseCtorRoot: Int! = nil
+        var realmPristinePromiseProtoShape: UInt32 = 0
+        var realmPromiseProtoCtorSlot: UInt32 = .max
+        var realmPromiseProtoThenSlot: UInt32 = .max
+        var realmPristinePromiseCtorShape: UInt32 = 0
+        var realmPromiseCtorSpeciesSlot: UInt32 = .max
+        var realmPromiseCtorSpeciesGetterId: UInt32 = CH_NO_ACCESSOR_FN
+        var defaultThenFnRoot: Int? = nil
+
+        func readObjSlotRaw(_ vm: JSVM, objPtr: HeapPtr32, slot: UInt32) -> UInt32? {
+            let raw = vm.heap.rawPtr(objPtr)
+            let oc = raw.load(as: ChObjectCell.self)
+            if slot < UInt32(oc.header.aux) {
+                return raw.advanced(by: MemoryLayout<ChObjectCell>.stride + Int(slot) * 4).load(as: UInt32.self)
+            }
+            guard oc.overflow != 0 else { return nil }
+            let ovfRaw = vm.heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
+            let ovfLen = ovfRaw.load(as: ChSmallValueArrayCell.self).len
+            let oi = slot - UInt32(oc.header.aux)
+            guard oi < ovfLen else { return nil }
+            return ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + Int(oi) * 4).load(as: UInt32.self)
+        }
+
+        func isPristineIntrinsicPromise(_ vm: JSVM, _ val: JSValue, defaultCtor: JSValue) -> Bool {
+            guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return false }
+            let oc = vm.heap.rawPtr(ptr).load(as: ChObjectCell.self)
+            guard UInt32(oc.header.kind) == CH_CELL_OBJECT,
+                  oc.header.extra == promiseShapeId,
+                  oc.proto == vm.promiseProto.raw,
+                  !vm.promiseProto.isNull,
+                  realmPristinePromiseProtoShape != 0,
+                  realmPromiseProtoCtorSlot != .max else { return false }
+            let ppRaw = vm.heap.rawPtr(vm.promiseProto)
+            let ppHdr = ppRaw.load(as: ChCellHeader.self)
+            guard ppHdr.extra == realmPristinePromiseProtoShape,
+                  let ctorSv = readObjSlotRaw(vm, objPtr: vm.promiseProto, slot: realmPromiseProtoCtorSlot) else { return false }
+            return vm.heap.unpackSmallValue(SmallValue(raw: ctorSv)) == defaultCtor
+        }
+
+        func isPristinePromiseWithDefaultThen(_ vm: JSVM, _ val: JSValue, defaultCtor: JSValue) -> Bool {
+            guard isPristineIntrinsicPromise(vm, val, defaultCtor: defaultCtor),
+                  let thenRoot = defaultThenFnRoot,
+                  realmPromiseProtoThenSlot != .max,
+                  realmPristinePromiseCtorShape != 0,
+                  realmPromiseCtorSpeciesSlot != .max,
+                  realmPromiseCtorSpeciesGetterId != CH_NO_ACCESSOR_FN,
+                  let thenSv = readObjSlotRaw(vm, objPtr: vm.promiseProto, slot: realmPromiseProtoThenSlot),
+                  vm.heap.unpackSmallValue(SmallValue(raw: thenSv)) == vm.getOldIntrinsicRoot(thenRoot),
+                  let ctorPtr = defaultCtor.asPtr, !ctorPtr.isNull else { return false }
+            let nf = vm.heap.rawPtr(ctorPtr).load(as: ChNativeFnCell.self)
+            guard nf.hostId != 0 else { return false }
+            let propsPtr = HeapPtr32(unchecked: nf.hostId)
+            let propsHdr = vm.heap.rawPtr(propsPtr).load(as: ChCellHeader.self)
+            guard propsHdr.extra == realmPristinePromiseCtorShape,
+                  let spSv = readObjSlotRaw(vm, objPtr: propsPtr, slot: realmPromiseCtorSpeciesSlot),
+                  (spSv & CH_STAG_MASK) == CH_STAG_OBJECT else { return false }
+            let accOff = spSv & ~UInt32(7)
+            guard accOff != 0 else { return false }
+            let acc = vm.heap.rawPtr(HeapPtr32(unchecked: accOff)).load(as: ChAccessorCell.self)
+            return UInt32(acc.header.kind) == CH_CELL_ACCESSOR &&
+                (acc.header.aux & UInt16(CH_ACC_AUX_JS_GETTER)) == 0 &&
+                acc.getterFnId == realmPromiseCtorSpeciesGetterId
+        }
+
         // Promise states: 0 = pending, 1 = fulfilled, 2 = rejected (reactions lazily allocated on pending .then)
         func allocPromiseObject(_ vm: JSVM, proto: HeapPtr32? = nil) throws -> JSValue {
             let p = try vm.allocObjectCell(inlineCap: 4, proto: proto ?? vm.promiseProto)
@@ -1706,7 +1752,7 @@ extension JSVM {
             return .object(p)
         }
 
-        // Fixed VM-scoped pinned root IDs (4 slots total for the VM's lifetime)
+        // Fixed VM-scoped pinned root IDs
         // @ref LLP 0006#stateless-snapshot-keys-and-module-namespaces -- no `HostRoot` here: forks and restored VMs use the same closures
         var settleBoxRoot: Int! = nil
         var reactionRunnerRoot: Int! = nil
@@ -1714,52 +1760,40 @@ extension JSVM {
         let atomCapRes = internAtom("\(JSVM.internalPrefix)capRes")
         let atomCapRej = internAtom("\(JSVM.internalPrefix)capRej")
 
-        func scheduleReaction(
-            _ vm: JSVM,
-            state: Int,
-            result: JSValue,
-            onFulfilled: JSValue,
-            onRejected: JSValue,
-            child: JSValue
-        ) throws {
-            if child.isUndefined {
-                let handler = (state == 1) ? onFulfilled : onRejected
+        func reactionSlot(_ vm: JSVM, _ rec: JSValue, _ slot: Int, _ atomId: UInt32) -> JSValue {
+            readInlineSlot(vm, rec, expectedShape: recShapeId, slot: slot) ?? vm.getProperty(rec, atomId: atomId)
+        }
+
+        /// Queues the job for the reaction `rec` of a promise that has the state `state` (1 or 2) and the
+        /// result `result`. A reaction is a closure of `await`, or a record {onFulfilled, onRejected, child}.
+        // @ref LLP 0007#promise-jobs -- the record itself is the job in the main realm
+        func queueReaction(_ vm: JSVM, rec: JSValue, state: Int, result: JSValue) throws {
+            let rejectedFlag = state == 2 ? CH_MICROTASK_FLAG_ARG1_TRUE : 0
+            if rec.isClosure {
+                vm.queueMicrotaskWithFlags(rec, arg0: result, swallowJSException: true, flags: rejectedFlag)
+                return
+            }
+            if reactionSlot(vm, rec, 2, atomChild).isUndefined {
+                let handler = state == 1 ? reactionSlot(vm, rec, 0, atomF) : reactionSlot(vm, rec, 1, atomR)
                 if vm.isCallable(handler) {
                     vm.queueMicrotask(handler, arg0: result, swallowJSException: true)
                 }
                 return
             }
-            let mark = vm.tempRoots.count
+            if isMainRealm {
+                vm.queueMicrotaskWithFlags(rec, arg0: result, flags: CH_MICROTASK_FLAG_REACTION | rejectedFlag)
+                return
+            }
+            // A function of the realm runs the job, so that the job sees the built-in objects of the realm.
+            let recIdx = vm.pushTempRoot(rec)
             let resIdx = vm.pushTempRoot(result)
-            let onFIdx = vm.pushTempRoot(onFulfilled)
-            let onRIdx = vm.pushTempRoot(onRejected)
-            let childIdx = vm.pushTempRoot(child)
-            defer { vm.popTempRoots(to: mark) }
-
-            let jobBox = try vm.allocObjectCell(inlineCap: 6, proto: .null)
+            defer { vm.popTempRoots(to: recIdx) }
+            let jobBox = try vm.allocObjectCell(inlineCap: 4, proto: .null)
             let boxIdx = vm.pushTempRoot(.object(jobBox))
-            vm.syncFromC()
-            let svV = try vm.heap.packSmallValue(vm.tempRoot(at: resIdx), roots: vm)
-            let svF = try vm.heap.packSmallValue(vm.tempRoot(at: onFIdx), roots: vm)
-            let svR = try vm.heap.packSmallValue(vm.tempRoot(at: onRIdx), roots: vm)
-            let svC = try vm.heap.packSmallValue(vm.tempRoot(at: childIdx), roots: vm)
-            let curPtr = vm.tempRoot(at: boxIdx).asPtr!
-            let raw = vm.heap.rawPtr(curPtr)
-            raw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = jobShapeId
-            let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
-            slots[0] = SmallValue.smi(Int32(state))!.raw
-            slots[1] = svV.raw
-            slots[2] = svF.raw
-            slots[3] = svR.raw
-            slots[4] = svC.raw
-            vm.heap.writeBarrier(container: curPtr.raw, stored: svV)
-            vm.heap.writeBarrier(container: curPtr.raw, stored: svF)
-            vm.heap.writeBarrier(container: curPtr.raw, stored: svR)
-            vm.heap.writeBarrier(container: curPtr.raw, stored: svC)
-            vm.syncToC()
-
-            let runner = vm.getOldIntrinsicRoot(reactionRunnerRoot)
-            vm.queueMicrotask(runner, arg0: vm.tempRoot(at: boxIdx))
+            try vm.defineOwnProperty(vm.tempRoot(at: boxIdx), atomId: atomS, value: .number(Double(state)), attrs: .defaultData)
+            try vm.defineOwnProperty(vm.tempRoot(at: boxIdx), atomId: atomV, value: vm.tempRoot(at: resIdx), attrs: .defaultData)
+            try vm.defineOwnProperty(vm.tempRoot(at: boxIdx), atomId: atomR, value: vm.tempRoot(at: recIdx), attrs: .defaultData)
+            vm.queueMicrotask(vm.getOldIntrinsicRoot(reactionRunnerRoot), arg0: vm.tempRoot(at: boxIdx))
         }
 
         func isSingleReactionRecord(_ vm: JSVM, _ val: JSValue) -> Bool {
@@ -1813,6 +1847,14 @@ extension JSVM {
             let resFn = try allocClosure2(vm, fnId: resolveFnId, uv0: vm.tempRoot(at: boxIdx), uv1: vm.getOldIntrinsicRoot(settleBoxRoot))
             let rIdx = vm.pushTempRoot(resFn)
             let rejFn = try allocClosure2(vm, fnId: rejectFnId, uv0: vm.tempRoot(at: boxIdx), uv1: vm.getOldIntrinsicRoot(settleBoxRoot))
+            if isMainRealm, vm.statePtr.pointee.promiseResolveFnId == 0 {
+                // ch_promise_construct makes copies of these closures.
+                let res = vm.heap.rawPtr(vm.tempRoot(at: rIdx).asPtr!).load(as: ChCellHeader.self)
+                let rej = vm.heap.rawPtr(rejFn.asPtr!).load(as: ChCellHeader.self)
+                vm.statePtr.pointee.promiseResolveFnId = res.extra &+ 1
+                vm.statePtr.pointee.promiseRejectFnId = rej.extra &+ 1
+                vm.statePtr.pointee.promiseResolveFlags = UInt32(res.flags) & UInt32(CH_FLAG_NON_CTOR)
+            }
             return (vm.tempRoot(at: rIdx), rejFn)
         }
 
@@ -1831,6 +1873,10 @@ extension JSVM {
                 if curVal == vm.tempRoot(at: mark) {
                     let err = try vm.makeError(name: "TypeError", message: "Chaining cycle detected for promise")
                     try settlePromise(vm, promise: vm.tempRoot(at: mark), newState: 2, value: err)
+                    return
+                }
+                if isMainRealm, isPristinePromiseWithDefaultThen(vm, curVal, defaultCtor: vm.getOldIntrinsicRoot(promiseCtorRoot)) {
+                    vm.queueMicrotaskWithFlags(vm.tempRoot(at: mark), arg0: curVal, flags: CH_MICROTASK_FLAG_ADOPT)
                     return
                 }
                 if curVal.isObject || curVal.isClosure {
@@ -1875,6 +1921,14 @@ extension JSVM {
                                !vm.shapes.hasLazyProps(oc.header.extra),
                                vm.shapes.lookupSlot(shapeId: oc.header.extra, atomId: thenAtom) == nil {
                                 _ = vm.recordProtoAbsentPIC(ic: nil, receiverShape: oc.header.extra, proto: oc.proto, atomId: thenAtom)
+                            } else if UInt32(oc.header.kind) == CH_CELL_ARRAY, !vm.arrayProto.isNull {
+                                // ch_interp_then_is_absent: arrays use the entry of Array.prototype.
+                                let ap = vm.heap.rawPtr(vm.arrayProto).load(as: ChObjectCell.self)
+                                if UInt32(ap.header.kind) == CH_CELL_OBJECT, ap.proto != 0,
+                                   !vm.shapes.hasLazyProps(ap.header.extra),
+                                   vm.shapes.lookupSlot(shapeId: ap.header.extra, atomId: thenAtom) == nil {
+                                    _ = vm.recordProtoAbsentPIC(ic: nil, receiverShape: ap.header.extra, proto: ap.proto, atomId: thenAtom)
+                                }
                             }
                         }
                     }
@@ -1899,42 +1953,13 @@ extension JSVM {
 
             if reactions.isUndefined { return }
             let rxIdx = vm.pushTempRoot(reactions)
-            let curRx = vm.tempRoot(at: rxIdx)
-            if curRx.isClosure {
-                vm.queueMicrotaskWithFlags(
-                    curRx,
-                    arg0: vm.tempRoot(at: valIdx),
-                    swallowJSException: true,
-                    flags: newState == 2 ? CH_MICROTASK_FLAG_ARG1_TRUE : 0
-                )
+            if reactions.isClosure || isSingleReactionRecord(vm, reactions) {
+                try queueReaction(vm, rec: reactions, state: newState, result: vm.tempRoot(at: valIdx))
                 return
             }
-            if isSingleReactionRecord(vm, curRx) {
-                let onF = readInlineSlot(vm, curRx, expectedShape: recShapeId, slot: 0) ?? vm.getProperty(curRx, atomId: atomF)
-                let onR = readInlineSlot(vm, curRx, expectedShape: recShapeId, slot: 1) ?? vm.getProperty(curRx, atomId: atomR)
-                let child = readInlineSlot(vm, curRx, expectedShape: recShapeId, slot: 2) ?? vm.getProperty(curRx, atomId: atomChild)
-                try scheduleReaction(vm, state: newState, result: vm.tempRoot(at: valIdx), onFulfilled: onF, onRejected: onR, child: child)
-                return
-            }
-            let len = vm.getArrayLikeLength(vm.tempRoot(at: rxIdx))
-            for i in 0..<len {
+            for i in 0..<vm.getArrayLikeLength(reactions) {
                 let rec = vm.getIndexedElement(vm.tempRoot(at: rxIdx), index: i)
-                if rec.isClosure {
-                    vm.queueMicrotaskWithFlags(
-                        rec,
-                        arg0: vm.tempRoot(at: valIdx),
-                        swallowJSException: true,
-                        flags: newState == 2 ? CH_MICROTASK_FLAG_ARG1_TRUE : 0
-                    )
-                    continue
-                }
-                let recIdx = vm.pushTempRoot(rec)
-                let curRec = vm.tempRoot(at: recIdx)
-                let onF = readInlineSlot(vm, curRec, expectedShape: recShapeId, slot: 0) ?? vm.getProperty(curRec, atomId: atomF)
-                let onR = readInlineSlot(vm, curRec, expectedShape: recShapeId, slot: 1) ?? vm.getProperty(curRec, atomId: atomR)
-                let child = readInlineSlot(vm, curRec, expectedShape: recShapeId, slot: 2) ?? vm.getProperty(curRec, atomId: atomChild)
-                try scheduleReaction(vm, state: newState, result: vm.tempRoot(at: valIdx), onFulfilled: onF, onRejected: onR, child: child)
-                vm.popTempRoots(to: recIdx)
+                try queueReaction(vm, rec: rec, state: newState, result: vm.tempRoot(at: valIdx))
             }
         }
 
@@ -1968,64 +1993,63 @@ extension JSVM {
             return .undefined
         }, name: "", length: 3)
         settleBoxRoot = pinOldIntrinsicRoot(settleBoxNative)
+        if isMainRealm { setNativeFastKind(settleBoxNative, CH_NATIVE_FAST_PROMISE_SETTLE) }
 
-        // Single VM-scoped reaction microtask runner (no per-then closure allocation)
+        /// PromiseReactionJob: runs the handler of the reaction record `rec` for the state `state` and settles
+        /// the derived promise.
+        func runReaction(_ vm: JSVM, rec: JSValue, state: Int, value: JSValue) throws {
+            let mark = vm.pushTempRoot(rec)
+            let valIdx = vm.pushTempRoot(value)
+            defer { vm.popTempRoots(to: mark) }
+            let handler = state == 1 ? reactionSlot(vm, rec, 0, atomF) : reactionSlot(vm, rec, 1, atomR)
+            let childIdx = vm.pushTempRoot(reactionSlot(vm, rec, 2, atomChild))
+            var outState = state
+            var outIdx = valIdx
+            if vm.isCallable(handler) {
+                let (ok, out) = vm.callPreservingException(handler, thisVal: .undefined, args: [vm.tempRoot(at: valIdx)])
+                outState = ok ? 1 : 2
+                outIdx = vm.pushTempRoot(out)
+            }
+            if isNativePromise(vm, vm.tempRoot(at: childIdx)) {
+                try settlePromise(vm, promise: vm.tempRoot(at: childIdx), newState: outState, value: vm.tempRoot(at: outIdx))
+                return
+            }
+            // Custom PromiseCapability record { __ch_capRes, __ch_capRej }
+            let cb = vm.getProperty(vm.tempRoot(at: childIdx), atomId: outState == 1 ? atomCapRes : atomCapRej)
+            if vm.isCallable(cb) {
+                _ = try vm.call(cb, thisVal: .undefined, args: [vm.tempRoot(at: outIdx)])
+            }
+        }
+
+        // Single VM-scoped reaction microtask runner for the other realms (see queueReaction)
         let reactionRunnerNative = try registerNativeFunction({ vm, _, args in
             guard let box = args.first else { return .undefined }
             let mark = vm.pushTempRoot(box)
             defer { vm.popTempRoots(to: mark) }
-            let b = vm.tempRoot(at: mark)
-            let st: Int
-            let val: JSValue
-            let handler: JSValue
-            let child: JSValue
-            if let sVal = readInlineSlot(vm, b, expectedShape: jobShapeId, slot: 0) {
-                st = Int(sVal.asNumber ?? 0)
-                val = readInlineSlot(vm, b, expectedShape: jobShapeId, slot: 1) ?? .undefined
-                handler = readInlineSlot(vm, b, expectedShape: jobShapeId, slot: st == 1 ? 2 : 3) ?? .undefined
-                child = readInlineSlot(vm, b, expectedShape: jobShapeId, slot: 4) ?? .undefined
-            } else {
-                st = Int(vm.getProperty(b, atomId: atomS).asNumber ?? 0)
-                val = vm.getProperty(b, atomId: atomV)
-                handler = vm.getProperty(b, atomId: st == 1 ? atomF : atomR)
-                child = vm.getProperty(b, atomId: atomChild)
-            }
-            let valIdx = vm.pushTempRoot(val)
-            let hIdx = vm.pushTempRoot(handler)
-            let childIdx = vm.pushTempRoot(child)
-
-            let h = vm.tempRoot(at: hIdx)
-            let curChild = vm.tempRoot(at: childIdx)
-            if curChild.isUndefined {
-                if vm.isCallable(h) {
-                    _ = vm.callPreservingException(h, thisVal: .undefined, args: [vm.tempRoot(at: valIdx)])
-                }
-            } else if isNativePromise(vm, curChild) {
-                if vm.isCallable(h) {
-                    let (ok, out) = vm.callPreservingException(h, thisVal: .undefined, args: [vm.tempRoot(at: valIdx)])
-                    try settlePromise(vm, promise: vm.tempRoot(at: childIdx), newState: ok ? 1 : 2, value: out)
-                } else {
-                    try settlePromise(vm, promise: vm.tempRoot(at: childIdx), newState: st == 1 ? 1 : 2, value: vm.tempRoot(at: valIdx))
-                }
-            } else {
-                // Custom PromiseCapability record { __ch_capRes, __ch_capRej }
-                if vm.isCallable(h) {
-                    let (ok, out) = vm.callPreservingException(h, thisVal: .undefined, args: [vm.tempRoot(at: valIdx)])
-                    let outIdx = vm.pushTempRoot(out)
-                    let cb = vm.getProperty(vm.tempRoot(at: childIdx), atomId: ok ? atomCapRes : atomCapRej)
-                    if vm.isCallable(cb) {
-                        _ = try vm.call(cb, thisVal: .undefined, args: [vm.tempRoot(at: outIdx)])
-                    }
-                } else {
-                    let cb = vm.getProperty(vm.tempRoot(at: childIdx), atomId: st == 1 ? atomCapRes : atomCapRej)
-                    if vm.isCallable(cb) {
-                        _ = try vm.call(cb, thisVal: .undefined, args: [vm.tempRoot(at: valIdx)])
-                    }
-                }
-            }
+            let state = Int(vm.getProperty(box, atomId: atomS).asNumber ?? 0)
+            let value = vm.getProperty(vm.tempRoot(at: mark), atomId: atomV)
+            try runReaction(vm, rec: vm.getProperty(vm.tempRoot(at: mark), atomId: atomR), state: state, value: value)
             return .undefined
         }, name: "", length: 1)
         reactionRunnerRoot = pinOldIntrinsicRoot(reactionRunnerNative)
+
+        /// thenable.then(resolve, reject) with new functions that settle the promise at `promiseIdx`.
+        func callThen(_ vm: JSVM, then: JSValue, thenableIdx: Int, promiseIdx: Int) throws {
+            let fIdx = vm.pushTempRoot(then)
+            defer { vm.popTempRoots(to: fIdx) }
+            let (resFn, rejFn) = try makeResolveRejectPair(vm, promise: vm.tempRoot(at: promiseIdx))
+            let r1 = vm.pushTempRoot(resFn)
+            let r2 = vm.pushTempRoot(rejFn)
+            let (okCall, callErr) = vm.callPreservingException(
+                vm.tempRoot(at: fIdx),
+                thisVal: vm.tempRoot(at: thenableIdx),
+                args: [vm.tempRoot(at: r1), vm.tempRoot(at: r2)]
+            )
+            if !okCall {
+                let errIdx = vm.pushTempRoot(callErr)
+                _ = try vm.call(vm.tempRoot(at: r2), thisVal: .undefined, args: [vm.tempRoot(at: errIdx)])
+            }
+        }
 
         // Single VM-scoped NewPromiseResolveThenableJob microtask runner
         let thenableRunnerNative = try registerNativeFunction({ vm, _, args in
@@ -2038,19 +2062,7 @@ extension JSVM {
             let thenFn = vm.getProperty(b, atomId: atomF)
             let pIdx = vm.pushTempRoot(p)
             let tIdx = vm.pushTempRoot(thenable)
-            let fIdx = vm.pushTempRoot(thenFn)
-            let (resFn, rejFn) = try makeResolveRejectPair(vm, promise: vm.tempRoot(at: pIdx))
-            let r1 = vm.pushTempRoot(resFn)
-            let r2 = vm.pushTempRoot(rejFn)
-            let (okCall, callErr) = vm.callPreservingException(
-                vm.tempRoot(at: fIdx),
-                thisVal: vm.tempRoot(at: tIdx),
-                args: [vm.tempRoot(at: r1), vm.tempRoot(at: r2)]
-            )
-            if !okCall {
-                let errIdx = vm.pushTempRoot(callErr)
-                _ = try vm.call(vm.tempRoot(at: r2), thisVal: .undefined, args: [vm.tempRoot(at: errIdx)])
-            }
+            try callThen(vm, then: thenFn, thenableIdx: tIdx, promiseIdx: pIdx)
             return .undefined
         }, name: "", length: 1)
         thenableRunnerRoot = pinOldIntrinsicRoot(thenableRunnerNative)
@@ -2211,6 +2223,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: pIdx)
         }, prototype: promiseProto)
+        if isMainRealm { setNativeFastKind(promiseCtor, CH_NATIVE_FAST_PROMISE_CTOR) }
 
         let promiseSpeciesGetter: NativeFunction = { _, thisVal, _ in thisVal }
         try defineAccessorValue(
@@ -2264,70 +2277,40 @@ extension JSVM {
         }
 
         let pProtoVal = JSValue.object(promiseProto)
-        let promiseCtorRoot = pinOldIntrinsicRoot(promiseCtor)
+        promiseCtorRoot = pinOldIntrinsicRoot(promiseCtor)
         try defineBuiltin(pProtoVal, name: "constructor", value: promiseCtor, attrs: .builtinMethod)
         try defineBuiltin(pProtoVal, name: JSVM.symToStringTag, value: try allocString("Promise", oldGen: true), attrs: .builtinMeta)
-        var realmPristinePromiseProtoShape: UInt32 = 0
-        var realmPromiseProtoCtorSlot: UInt32 = .max
-        var realmPromiseProtoThenSlot: UInt32 = .max
-        var realmPristinePromiseCtorShape: UInt32 = 0
-        var realmPromiseCtorSpeciesSlot: UInt32 = .max
-        var realmPromiseCtorSpeciesGetterId: UInt32 = CH_NO_ACCESSOR_FN
-        var defaultThenFnRoot: Int? = nil
+        /// Adds a reaction with the derived promise (or capability) at `childIdx` to the promise at `promiseIdx`.
+        func addReaction(_ vm: JSVM, promiseIdx: Int, onFIdx: Int, onRIdx: Int, childIdx: Int) throws {
+            let recPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
+            let recIdx = vm.pushTempRoot(.object(recPtr))
+            defer { vm.popTempRoots(to: recIdx) }
+            vm.syncFromC()
+            let svF = try vm.heap.packSmallValue(vm.tempRoot(at: onFIdx), roots: vm)
+            let svR = try vm.heap.packSmallValue(vm.tempRoot(at: onRIdx), roots: vm)
+            let svC = try vm.heap.packSmallValue(vm.tempRoot(at: childIdx), roots: vm)
+            let curRecPtr = vm.tempRoot(at: recIdx).asPtr!
+            let rawRec = vm.heap.rawPtr(curRecPtr)
+            rawRec.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = recShapeId
+            let slots = rawRec.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+            slots[0] = svF.raw
+            slots[1] = svR.raw
+            slots[2] = svC.raw
+            vm.heap.writeBarrier(container: curRecPtr.raw, stored: svF)
+            vm.heap.writeBarrier(container: curRecPtr.raw, stored: svR)
+            vm.heap.writeBarrier(container: curRecPtr.raw, stored: svC)
+            vm.syncToC()
 
-        func readObjSlotRaw(_ vm: JSVM, objPtr: HeapPtr32, slot: UInt32) -> UInt32? {
-            let raw = vm.heap.rawPtr(objPtr)
-            let oc = raw.load(as: ChObjectCell.self)
-            if slot < UInt32(oc.header.aux) {
-                return raw.advanced(by: MemoryLayout<ChObjectCell>.stride + Int(slot) * 4).load(as: UInt32.self)
+            let stVal = readInlineSlot(vm, vm.tempRoot(at: promiseIdx), expectedShape: promiseShapeId, slot: 0)
+                ?? vm.getProperty(vm.tempRoot(at: promiseIdx), atomId: stateAtom)
+            let st = Int(stVal.asNumber ?? 0)
+            if st == 0 {
+                try appendReaction(vm, promiseIdx: promiseIdx, recIdx: recIdx)
+            } else {
+                let result = readInlineSlot(vm, vm.tempRoot(at: promiseIdx), expectedShape: promiseShapeId, slot: 1)
+                    ?? vm.getProperty(vm.tempRoot(at: promiseIdx), atomId: resultAtom)
+                try queueReaction(vm, rec: vm.tempRoot(at: recIdx), state: st, result: result)
             }
-            guard oc.overflow != 0 else { return nil }
-            let ovfRaw = vm.heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
-            let ovfLen = ovfRaw.load(as: ChSmallValueArrayCell.self).len
-            let oi = slot - UInt32(oc.header.aux)
-            guard oi < ovfLen else { return nil }
-            return ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + Int(oi) * 4).load(as: UInt32.self)
-        }
-
-        func isPristineIntrinsicPromise(_ vm: JSVM, _ val: JSValue, defaultCtor: JSValue) -> Bool {
-            guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return false }
-            let oc = vm.heap.rawPtr(ptr).load(as: ChObjectCell.self)
-            guard UInt32(oc.header.kind) == CH_CELL_OBJECT,
-                  oc.header.extra == promiseShapeId,
-                  oc.proto == vm.promiseProto.raw,
-                  !vm.promiseProto.isNull,
-                  realmPristinePromiseProtoShape != 0,
-                  realmPromiseProtoCtorSlot != .max else { return false }
-            let ppRaw = vm.heap.rawPtr(vm.promiseProto)
-            let ppHdr = ppRaw.load(as: ChCellHeader.self)
-            guard ppHdr.extra == realmPristinePromiseProtoShape,
-                  let ctorSv = readObjSlotRaw(vm, objPtr: vm.promiseProto, slot: realmPromiseProtoCtorSlot) else { return false }
-            return vm.heap.unpackSmallValue(SmallValue(raw: ctorSv)) == defaultCtor
-        }
-
-        func isPristinePromiseWithDefaultThen(_ vm: JSVM, _ val: JSValue, defaultCtor: JSValue) -> Bool {
-            guard isPristineIntrinsicPromise(vm, val, defaultCtor: defaultCtor),
-                  let thenRoot = defaultThenFnRoot,
-                  realmPromiseProtoThenSlot != .max,
-                  realmPristinePromiseCtorShape != 0,
-                  realmPromiseCtorSpeciesSlot != .max,
-                  realmPromiseCtorSpeciesGetterId != CH_NO_ACCESSOR_FN,
-                  let thenSv = readObjSlotRaw(vm, objPtr: vm.promiseProto, slot: realmPromiseProtoThenSlot),
-                  vm.heap.unpackSmallValue(SmallValue(raw: thenSv)) == vm.getOldIntrinsicRoot(thenRoot),
-                  let ctorPtr = defaultCtor.asPtr, !ctorPtr.isNull else { return false }
-            let nf = vm.heap.rawPtr(ctorPtr).load(as: ChNativeFnCell.self)
-            guard nf.hostId != 0 else { return false }
-            let propsPtr = HeapPtr32(unchecked: nf.hostId)
-            let propsHdr = vm.heap.rawPtr(propsPtr).load(as: ChCellHeader.self)
-            guard propsHdr.extra == realmPristinePromiseCtorShape,
-                  let spSv = readObjSlotRaw(vm, objPtr: propsPtr, slot: realmPromiseCtorSpeciesSlot),
-                  (spSv & CH_STAG_MASK) == CH_STAG_OBJECT else { return false }
-            let accOff = spSv & ~UInt32(7)
-            guard accOff != 0 else { return false }
-            let acc = vm.heap.rawPtr(HeapPtr32(unchecked: accOff)).load(as: ChAccessorCell.self)
-            return UInt32(acc.header.kind) == CH_CELL_ACCESSOR &&
-                (acc.header.aux & UInt16(CH_ACC_AUX_JS_GETTER)) == 0 &&
-                acc.getterFnId == realmPromiseCtorSpeciesGetterId
         }
 
         func performOrdinaryPromiseThen(
@@ -2336,45 +2319,25 @@ extension JSVM {
             onFIdx: Int,
             onRIdx: Int
         ) throws -> JSValue {
-            let child = try allocPromiseObject(vm)
-            let childIdx = vm.pushTempRoot(child)
+            let childIdx = vm.pushTempRoot(try allocPromiseObject(vm))
             defer { vm.popTempRoots(to: childIdx) }
-            let stVal = readInlineSlot(vm, vm.tempRoot(at: promiseIdx), expectedShape: promiseShapeId, slot: 0)
-                ?? vm.getProperty(vm.tempRoot(at: promiseIdx), atomId: stateAtom)
-            let st = Int(stVal.asNumber ?? 0)
-            if st == 0 {
-                let recPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
-                let recIdx = vm.pushTempRoot(.object(recPtr))
-                vm.syncFromC()
-                let svF = try vm.heap.packSmallValue(vm.tempRoot(at: onFIdx), roots: vm)
-                let svR = try vm.heap.packSmallValue(vm.tempRoot(at: onRIdx), roots: vm)
-                let svC = try vm.heap.packSmallValue(vm.tempRoot(at: childIdx), roots: vm)
-                let curRecPtr = vm.tempRoot(at: recIdx).asPtr!
-                let rawRec = vm.heap.rawPtr(curRecPtr)
-                rawRec.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = recShapeId
-                let slots = rawRec.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
-                slots[0] = svF.raw
-                slots[1] = svR.raw
-                slots[2] = svC.raw
-                vm.heap.writeBarrier(container: curRecPtr.raw, stored: svF)
-                vm.heap.writeBarrier(container: curRecPtr.raw, stored: svR)
-                vm.heap.writeBarrier(container: curRecPtr.raw, stored: svC)
-                vm.syncToC()
-
-                try appendReaction(vm, promiseIdx: promiseIdx, recIdx: recIdx)
-            } else {
-                let resVal = readInlineSlot(vm, vm.tempRoot(at: promiseIdx), expectedShape: promiseShapeId, slot: 1)
-                    ?? vm.getProperty(vm.tempRoot(at: promiseIdx), atomId: resultAtom)
-                try scheduleReaction(
-                    vm,
-                    state: st,
-                    result: resVal,
-                    onFulfilled: vm.tempRoot(at: onFIdx),
-                    onRejected: vm.tempRoot(at: onRIdx),
-                    child: vm.tempRoot(at: childIdx)
-                )
-            }
+            try addReaction(vm, promiseIdx: promiseIdx, onFIdx: onFIdx, onRIdx: onRIdx, childIdx: childIdx)
             return vm.tempRoot(at: childIdx)
+        }
+
+        /// The job of `queueMicrotask(child, promise, CH_MICROTASK_FLAG_ADOPT)`: NewPromiseResolveThenableJob for a
+        /// promise that had the built-in `then` when the pending promise `child` was resolved with it.
+        func adoptPromise(_ vm: JSVM, child: JSValue, promise: JSValue) throws {
+            let childIdx = vm.pushTempRoot(child)
+            let pIdx = vm.pushTempRoot(promise)
+            defer { vm.popTempRoots(to: childIdx) }
+            if isPristinePromiseWithDefaultThen(vm, promise, defaultCtor: vm.getOldIntrinsicRoot(promiseCtorRoot)) {
+                let undefIdx = vm.pushTempRoot(.undefined)
+                try addReaction(vm, promiseIdx: pIdx, onFIdx: undefIdx, onRIdx: undefIdx, childIdx: childIdx)
+                return
+            }
+            // Script code changed `then`, `constructor`, or @@species after that.
+            try callThen(vm, then: vm.getOldIntrinsicRoot(defaultThenFnRoot!), thenableIdx: pIdx, promiseIdx: childIdx)
         }
 
         func allocFulfilledPrimitivePromise(_ vm: JSVM, value: JSValue) throws -> JSValue {
@@ -2505,44 +2468,11 @@ extension JSVM {
                 returnPromiseIdx = cap.pIdx
             }
 
-            let stVal = readInlineSlot(vm, vm.tempRoot(at: mark), expectedShape: promiseShapeId, slot: 0)
-                ?? vm.getProperty(vm.tempRoot(at: mark), atomId: stateAtom)
-            let st = Int(stVal.asNumber ?? 0)
-            if st == 0 {
-                let recPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
-                let recIdx = vm.pushTempRoot(.object(recPtr))
-                vm.syncFromC()
-                let svF = try vm.heap.packSmallValue(vm.tempRoot(at: onFIdx), roots: vm)
-                let svR = try vm.heap.packSmallValue(vm.tempRoot(at: onRIdx), roots: vm)
-                let svC = try vm.heap.packSmallValue(vm.tempRoot(at: childIdx), roots: vm)
-                let curRecPtr = vm.tempRoot(at: recIdx).asPtr!
-                let rawRec = vm.heap.rawPtr(curRecPtr)
-                rawRec.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = recShapeId
-                let slots = rawRec.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
-                slots[0] = svF.raw
-                slots[1] = svR.raw
-                slots[2] = svC.raw
-                vm.heap.writeBarrier(container: curRecPtr.raw, stored: svF)
-                vm.heap.writeBarrier(container: curRecPtr.raw, stored: svR)
-                vm.heap.writeBarrier(container: curRecPtr.raw, stored: svC)
-                vm.syncToC()
-
-                try appendReaction(vm, promiseIdx: mark, recIdx: recIdx)
-            } else {
-                let resVal = readInlineSlot(vm, vm.tempRoot(at: mark), expectedShape: promiseShapeId, slot: 1)
-                    ?? vm.getProperty(vm.tempRoot(at: mark), atomId: resultAtom)
-                try scheduleReaction(
-                    vm,
-                    state: st,
-                    result: resVal,
-                    onFulfilled: vm.tempRoot(at: onFIdx),
-                    onRejected: vm.tempRoot(at: onRIdx),
-                    child: vm.tempRoot(at: childIdx)
-                )
-            }
+            try addReaction(vm, promiseIdx: mark, onFIdx: onFIdx, onRIdx: onRIdx, childIdx: childIdx)
             return vm.tempRoot(at: returnPromiseIdx)
         }, name: "then", length: 2)
         defaultThenFnRoot = pinOldIntrinsicRoot(promiseThenFn)
+        if isMainRealm { setNativeFastKind(promiseThenFn, CH_NATIVE_FAST_PROMISE_THEN) }
         try defineBuiltin(pProtoVal, name: "then", value: promiseThenFn, attrs: .builtinMethod)
 
         try defineBuiltin(pProtoVal, name: "catch", value: try registerNativeFunction({ vm, thisVal, args in
@@ -2558,6 +2488,7 @@ extension JSVM {
             let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: thenAtom)
             return try vm.call(thenFn, thisVal: vm.tempRoot(at: mark), args: [.undefined, vm.tempRoot(at: rIdx)])
         }, name: "catch", length: 1), attrs: .builtinMethod)
+        if isMainRealm { setNativeFastKind(getProperty(pProtoVal, atomId: internAtom("catch")), CH_NATIVE_FAST_PROMISE_CATCH) }
 
         try defineBuiltin(pProtoVal, name: "finally", value: try registerNativeFunction({ vm, thisVal, args in
             guard thisVal.isObject || thisVal.isClosure else {
@@ -2677,6 +2608,12 @@ extension JSVM {
             self.allocPromiseHook = { vm in
                 try allocPromiseObject(vm)
             }
+            self.runReactionHook = { vm, rec, st, v in
+                try runReaction(vm, rec: rec, state: st, value: v)
+            }
+            self.adoptPromiseHook = { vm, child, p in
+                try adoptPromise(vm, child: child, promise: p)
+            }
             self.awaitDirectHook = { vm, awaited, resumeCl in
                 if !awaited.isObject && !awaited.isClosure {
                     vm.queueMicrotask(resumeCl, arg0: awaited, swallowJSException: true)
@@ -2738,17 +2675,26 @@ extension JSVM {
             }
         }
 
-        try setGlobal("__ch_async_reject", try registerNativeFunction({ vm, _, args in
+        let asyncRejectFn = try registerNativeFunction({ vm, _, args in
             guard let p = args.first else { return .undefined }
             let val = args.count > 1 ? args[1] : .undefined
             try settlePromise(vm, promise: p, newState: 2, value: val)
             return .undefined
-        }, name: "", length: 2))
+        }, name: "", length: 2)
+        setNativeFastKind(asyncRejectFn, CH_NATIVE_FAST_ASYNC_REJECT)
+        try setGlobal("__ch_async_reject", asyncRejectFn)
 
+        // `return val` in an async function without `await`: always a new promise, also when `val` is a promise.
         let asyncPromiseResolveFn = try registerNativeFunction({ vm, _, args in
             let val = args.isEmpty ? .undefined : args[0]
-            let pCtor = vm.getOldIntrinsicRoot(promiseCtorRoot)
-            return try promiseResolveHelper(vm, ctor: pCtor, value: val)
+            if !val.isObject && !val.isClosure {
+                return try allocFulfilledPrimitivePromise(vm, value: val)
+            }
+            let vIdx = vm.pushTempRoot(val)
+            defer { vm.popTempRoots(to: vIdx) }
+            let pIdx = vm.pushTempRoot(try allocPromiseObject(vm))
+            try settlePromise(vm, promise: vm.tempRoot(at: pIdx), newState: 1, value: vm.tempRoot(at: vIdx))
+            return vm.tempRoot(at: pIdx)
         }, name: "", length: 1)
         setNativeFastKind(asyncPromiseResolveFn, CH_NATIVE_FAST_ASYNC_PROMISE_RESOLVE)
         try setGlobal("__ch_promise_resolve", asyncPromiseResolveFn)
@@ -2840,14 +2786,10 @@ extension JSVM {
                         flags: st == 2 ? CH_MICROTASK_FLAG_ARG1_TRUE : 0
                     )
                 } else {
-                    try scheduleReaction(
-                        vm,
-                        state: st,
-                        result: resVal,
-                        onFulfilled: vm.tempRoot(at: onFIdx),
-                        onRejected: vm.tempRoot(at: onRIdx),
-                        child: .undefined
-                    )
+                    let handler = st == 1 ? vm.tempRoot(at: onFIdx) : vm.tempRoot(at: onRIdx)
+                    if vm.isCallable(handler) {
+                        vm.queueMicrotask(handler, arg0: resVal, swallowJSException: true)
+                    }
                 }
             }
             return .undefined
@@ -2864,44 +2806,7 @@ extension JSVM {
             let onFIdx = vm.pushTempRoot(onFulfilled)
             let onRIdx = vm.pushTempRoot(onRejected)
             defer { vm.popTempRoots(to: mark) }
-            let child = try allocPromiseObject(vm)
-            let childIdx = vm.pushTempRoot(child)
-            let stVal = readInlineSlot(vm, vm.tempRoot(at: mark), expectedShape: promiseShapeId, slot: 0)
-                ?? vm.getProperty(vm.tempRoot(at: mark), atomId: stateAtom)
-            let st = Int(stVal.asNumber ?? 0)
-            if st == 0 {
-                let recPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
-                let recIdx = vm.pushTempRoot(.object(recPtr))
-                vm.syncFromC()
-                let svF = try vm.heap.packSmallValue(vm.tempRoot(at: onFIdx), roots: vm)
-                let svR = try vm.heap.packSmallValue(vm.tempRoot(at: onRIdx), roots: vm)
-                let svC = try vm.heap.packSmallValue(vm.tempRoot(at: childIdx), roots: vm)
-                let curRecPtr = vm.tempRoot(at: recIdx).asPtr!
-                let rawRec = vm.heap.rawPtr(curRecPtr)
-                rawRec.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = recShapeId
-                let slots = rawRec.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
-                slots[0] = svF.raw
-                slots[1] = svR.raw
-                slots[2] = svC.raw
-                vm.heap.writeBarrier(container: curRecPtr.raw, stored: svF)
-                vm.heap.writeBarrier(container: curRecPtr.raw, stored: svR)
-                vm.heap.writeBarrier(container: curRecPtr.raw, stored: svC)
-                vm.syncToC()
-
-                try appendReaction(vm, promiseIdx: mark, recIdx: recIdx)
-            } else {
-                let resVal = readInlineSlot(vm, vm.tempRoot(at: mark), expectedShape: promiseShapeId, slot: 1)
-                    ?? vm.getProperty(vm.tempRoot(at: mark), atomId: resultAtom)
-                try scheduleReaction(
-                    vm,
-                    state: st,
-                    result: resVal,
-                    onFulfilled: vm.tempRoot(at: onFIdx),
-                    onRejected: vm.tempRoot(at: onRIdx),
-                    child: vm.tempRoot(at: childIdx)
-                )
-            }
-            return vm.tempRoot(at: childIdx)
+            return try performOrdinaryPromiseThen(vm, promiseIdx: mark, onFIdx: onFIdx, onRIdx: onRIdx)
         }, name: "", length: 3))
 
         try defineBuiltin(promiseCtor, name: "withResolvers", value: try registerNativeFunction({ vm, thisVal, _ in
@@ -3277,6 +3182,11 @@ extension JSVM {
             self.defaultPromiseCtor = promiseCtor
             self.promiseShapeId = promiseShapeId
             self.promiseRecShapeId = recShapeId
+            self.promiseBoxShapeId = boxShapeId
+            self.promiseSettleFn = settleBoxNative
+            self.pristinePromiseProtoThenSlot = finalThenSlot
+            self.pristinePromiseCtorSpeciesSlot = realmPromiseCtorSpeciesSlot
+            self.pristinePromiseCtorSpeciesGetterId = realmPromiseCtorSpeciesGetterId
             self.pristinePromiseProtoShape = finalProtoShape
             self.pristinePromiseProtoCtorSlot = finalCtorSlot
             if let ctorPtr = promiseCtor.asPtr, !ctorPtr.isNull {
