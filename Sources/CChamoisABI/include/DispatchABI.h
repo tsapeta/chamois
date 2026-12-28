@@ -5339,7 +5339,7 @@ static inline int ch_get_elem_fast(const ChVmState *vm, const uint8_t *cage, uin
     if (off == 0) return 0;
     if (__builtin_expect(ch_is_number(keyVal), 1)) {
         double kd = ch_u64_to_f64(keyVal);
-        if (kd < 0.0 || kd >= 2147483647.0) return 0;
+        if (!(kd >= 0.0 && kd < 2147483647.0)) return 0;
         uint32_t idx = (uint32_t)kd;
         if ((double)idx != kd) return 0;
         ChCellHeader hdr;
@@ -5501,7 +5501,7 @@ static inline int ch_set_elem_fast(ChVmState *vm, uint64_t objVal, uint64_t keyV
     uint8_t *cage = vm->cageBase;
     if (__builtin_expect(ch_is_number(keyVal), 1)) {
         double kd = ch_u64_to_f64(keyVal);
-        if (kd < 0.0 || kd >= 2147483647.0) return 0;
+        if (!(kd >= 0.0 && kd < 2147483647.0)) return 0;
         uint32_t idx = (uint32_t)kd;
         if ((double)idx != kd) return 0;
         ChCellHeader hdr;
@@ -9456,7 +9456,7 @@ CH_AOT_INLINE int ch_aot_array_index(double kd, uint32_t *outIdx) {
     *outIdx = (uint32_t)i;
     return 1;
 #else
-    if (kd < 0.0 || kd >= 2147483647.0) return 0;
+    if (!(kd >= 0.0 && kd < 2147483647.0)) return 0;
     uint32_t i = (uint32_t)kd;
     if ((double)i != kd) return 0;
     *outIdx = i;

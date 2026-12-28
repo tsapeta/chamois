@@ -191,7 +191,7 @@ static inline __attribute__((always_inline)) int ch_interp_array_index(double kd
     *outIdx = (uint32_t)i;
     return 1;
 #else
-    if (kd < 0.0 || kd >= 2147483647.0) return 0;
+    if (!(kd >= 0.0 && kd < 2147483647.0)) return 0;
     uint32_t i = (uint32_t)kd;
     if ((double)i != kd) return 0;
     *outIdx = i;
