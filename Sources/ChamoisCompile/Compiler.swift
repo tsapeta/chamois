@@ -527,6 +527,8 @@ public final class JSCompiler {
             let scopeDepth: Int
             let localWithDepth: Int
             let activeLabels: Set<String>
+            /// The handler is a `catch` or `finally` block, so script code runs after an exception.
+            let hasScriptHandler: Bool
         }
 
         let name: String
@@ -605,11 +607,11 @@ public final class JSCompiler {
         }
 
         /// Call it right after the ENTER_TRY instruction.
-        func pushTry(finallyBody: [Stmt]? = nil, pendingIter: (iterReg: UInt8, doneReg: UInt8)? = nil) {
+        func pushTry(finallyBody: [Stmt]? = nil, pendingIter: (iterReg: UInt8, doneReg: UInt8)? = nil, hasScriptHandler: Bool = false) {
             tryStack.append(TryContext(
                 id: nextContextId, finallyBody: finallyBody, pendingIter: pendingIter,
                 loopDepth: loopStack.count, localsCount: locals.count, scopeDepth: scopeDepth,
-                localWithDepth: localWithDepth, activeLabels: activeLabels
+                localWithDepth: localWithDepth, activeLabels: activeLabels, hasScriptHandler: hasScriptHandler
             ))
             nextContextId += 1
             // The VM ignores a handler above this limit, so the code would not catch the error.
@@ -4023,7 +4025,7 @@ public final class JSCompiler {
            let local = fb.lookupLocal(name), !local.isBoxed, !local.isConst, !local.isUninitialized,
            !(fb.isStrict && (name == "eval" || name == "arguments")),
            op != .andAssign && op != .orAssign && op != .nullishAssign {
-            if op == .assign && Self.canEmitIntoLocal(name, rhs) {
+            if op == .assign && canEmitIntoLocal(name, rhs, fb: fb) {
                 try emitExprForLocalBinding(name: name, expr: rhs, into: local.reg, fb: fb)
                 fb.nextReg = savedReg
                 return
@@ -5368,7 +5370,13 @@ public final class JSCompiler {
     /// destination last. Object and array literals, `&&`, `||`, `??`, conditionals and sequences
     /// write the destination before they evaluate every operand, so `x = { type: x.type }` would
     /// read `type` from the new object.
-    private static func canEmitIntoLocal(_ name: String, _ rhs: Expr) -> Bool {
+    /// The value of `rhs` can go directly into the register of the variable `name`.
+    private func canEmitIntoLocal(_ name: String, _ rhs: Expr, fb: FuncBuilder) -> Bool {
+        // `try { x = [f(), g()] } catch {}`: when `g` throws, `x` must keep its old value.
+        if !Self.writesTargetLast(rhs), let index = fb.locals.index(of: name),
+           fb.tryStack.contains(where: { $0.hasScriptHandler && index < $0.localsCount }) {
+            return false
+        }
         switch rhs {
         case .number, .bigInt, .string, .bool, .null, .undefined, .this, .identifier, .member, .index,
              .call, .functionExpr:
@@ -5379,6 +5387,34 @@ public final class JSCompiler {
             return false
         default:
             return !ResumableFunctions.usesIdentifier(name, in: rhs)
+        }
+    }
+
+    /// The code of `expr` writes its target register only after the last operation that can throw.
+    /// @ref LLP 0007#assignments-in-try-blocks -- a wrong entry shows incomplete values after an exception
+    private static func writesTargetLast(_ expr: Expr) -> Bool {
+        switch expr {
+        case .number, .bigInt, .string, .bool, .null, .undefined, .this, .identifier, .member, .index,
+             .functionExpr, .unary, .newExpr:
+            return true
+        case .call(.identifier("__ch_require_obj"), _):
+            return false
+        case .call(.identifier("__ch_tpl_prim"), let args):
+            return args.allSatisfy(writesTargetLast)
+        case .call:
+            return true
+        case .binary(let op, _, _):
+            return op != .logicalAnd && op != .logicalOr && op != .nullish
+        case .ternary(_, let then, let otherwise):
+            return writesTargetLast(then) && writesTargetLast(otherwise)
+        case .sequence(let list):
+            return list.last.map(writesTargetLast) ?? true
+        case .array(let items):
+            return items.allSatisfy(isConstantLiteralExpr)
+        case .object(let props):
+            return props.allSatisfy { isConstantLiteralExpr($0.1) }
+        default:
+            return false
         }
     }
 
@@ -6685,7 +6721,7 @@ public final class JSCompiler {
                 }
             } else if let local = fb.lookupLocal(name) {
                 if let initExpr {
-                    if local.isBoxed || !Self.canEmitIntoLocal(name, initExpr) {
+                    if local.isBoxed || !canEmitIntoLocal(name, initExpr, fb: fb) {
                         let tmp = try fb.allocReg()
                         try emitExprForLocalBinding(name: name, expr: initExpr, into: tmp, fb: fb)
                         try emitStoreLocal(local, from: tmp, fb: fb)
@@ -6986,7 +7022,7 @@ public final class JSCompiler {
         if let catchBody {
             let excReg = try fb.allocReg()
             let enterPc = fb.emit(Insn.asbx(CH_OP_ENTER_TRY, a: excReg, sbx: 0))
-            fb.pushTry()
+            fb.pushTry(hasScriptHandler: true)
             if !keepOuterScope { fb.scopeDepth += 1 }
             fb.returnsPromise = fb.returnsPromise || catchVar == ResumableFunctions.promiseBodyCatchName
             let preTryLocals = fb.locals.count
@@ -7042,7 +7078,7 @@ public final class JSCompiler {
         } else if let finallyBody {
             let excReg = try fb.allocReg()
             let enterPc = fb.emit(Insn.asbx(CH_OP_ENTER_TRY, a: excReg, sbx: 0))
-            fb.pushTry(finallyBody: finallyBody)
+            fb.pushTry(finallyBody: finallyBody, hasScriptHandler: true)
             if !keepOuterScope { fb.scopeDepth += 1 }
             let preTry = fb.locals.count
             if !keepOuterScope, let cr = completionReg {

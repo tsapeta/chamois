@@ -36,6 +36,10 @@
 - **Commands of a generator step function `(cmd, value)`:** 0 is `next` or a fulfilled `await`, 1 is `return`, 2 is `throw`, and 4 is a rejected `await`. The step function of an `async` function gets `(value, isThrow)`.
 - **No suspension point, no step function:** An `async` function without `await` runs its body in place, in a `try` block that gives a rejected promise.
 
+## Assignments in Try Blocks
+
+The compiler evaluates `x = <expr>` directly into the register of the local variable `x` when it can (`canEmitIntoLocal`). Some expressions write their target before their last operation: an array literal makes the array first, and `a && b` writes `a`. In a `try` block, a `catch` or `finally` block, or the code after it, can then see the incomplete value (`let r = null; try { r = [f(), g()] } catch {} return r`). So a variable from outside of the `try` gets such a value through a temporary register. `writesTargetLast` lists the expressions that do not need this. Add an expression to that list only when its code cannot throw after the first write of the target.
+
 ## Async Generators and Async Iteration
 
 `Sources/ChamoisCompile/ResumableFunctions.swift` and `Sources/ChamoisVM/JSIPrimitives.swift` implement ES2025 async generator tick ordering:
