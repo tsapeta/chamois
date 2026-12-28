@@ -18159,10 +18159,14 @@ static void ch_interp_fuse_lazy_args(ChFuncMeta *fm) {
                 readCount[B_OF(w)]++;
                 readCount[C_OF(w)]++;
                 break;
-            case CH_OP_SET_PROP: case CH_OP_ARRAY_PUSH: case CH_OP_SET_CL_UPVAL:
+            case CH_OP_SET_PROP: case CH_OP_ARRAY_PUSH:
             case CH_OP_STORE_CELL: case CH_OP_SET_PROTO:
                 readCount[A_OF(w)]++;
                 readCount[B_OF(w)]++;
+                break;
+            case CH_OP_SET_CL_UPVAL: /* B is the index of the captured variable */
+                readCount[A_OF(w)]++;
+                readCount[C_OF(w)]++;
                 break;
             case CH_OP_SET_ELEM:
                 readCount[A_OF(w)]++;
@@ -18311,9 +18315,12 @@ static void ch_interp_fuse_lazy_args(ChFuncMeta *fm) {
                 break;
             case CH_OP_MOVE: case CH_OP_NEG: case CH_OP_NOT: case CH_OP_BIT_NOT:
             case CH_OP_GET_PROP: case CH_OP_GET_LENGTH: case CH_OP_LOAD_CELL: case CH_OP_TYPEOF:
-            case CH_OP_SET_PROP: case CH_OP_ARRAY_PUSH: case CH_OP_SET_CL_UPVAL:
+            case CH_OP_SET_PROP: case CH_OP_ARRAY_PUSH:
             case CH_OP_STORE_CELL: case CH_OP_SET_PROTO:
                 if (aIn || bIn) return;
+                break;
+            case CH_OP_SET_CL_UPVAL: /* B is the index of the captured variable */
+                if (aIn || cIn) return;
                 break;
             case CH_OP_JMP_FALSE: case CH_OP_JMP_TRUE: case CH_OP_SET_GLOBAL:
             case CH_OP_RET: case CH_OP_THROW: case CH_OP_INC_REG: case CH_OP_DEC_REG:

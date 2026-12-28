@@ -3668,4 +3668,29 @@ struct RuntimeOptimizationTests {
         let got = try runAcrossModes(js, moduleName: "aot_leaf_alias")
         #expect(got == expected)
     }
+    @Test("an `arguments` object that a closure captures through a variable stays alive")
+    func capturedArgumentsAlias() throws {
+        // The pass that removes `arguments` objects at load time looked at the wrong operand of
+        // SET_CL_UPVAL, so the closure captured `undefined`. TypeScript writes this pattern.
+        let js = """
+        (function () {
+          "use strict";
+          const out = [];
+          function alias(a) { var A = arguments; const g = () => A; return typeof g() + g().length + g()[0]; }
+          function none() { var A = arguments; return (() => A.length)() + ":" + (() => A[1])(); }
+          function typescript(list) { var _this = this, arguments_1 = arguments; return list.map(function (x) { return x + arguments_1.length + _this.k; }); }
+          function read(a, b) { var A = arguments; let s = 0; for (let i = 0; i < A.length; i++) s += A[i]; const g = () => s; return g() + ":" + a + b; }
+          function both(a) { var A = arguments, n = A.length, g = () => n; const h = () => A; return [g(), h().length, h() === A]; }
+          function later(a) { var A = arguments, g = () => A; a = 9; junk(); return [g()[0], A[0], a]; }
+          function store(a) { var A = arguments, o = {}; o.f = function () { return A; }; return Array.from(o.f()); }
+          const junk = () => { let s = []; for (let i = 0; i < 40; i++) s.push({ i }); return s; };
+          for (let i = 0; i < 3; i++) out.push(alias(i, 2), none(1, i), typescript.call({ k: "k" }, [i, 5], 7), read(i, 2, 3), both(i, 1), later(i), store(i, "x", {}).length);
+          return JSON.stringify(out);
+        })()
+        """
+        // The expected string comes from Node.js.
+        let expected = #"["object20","2:0",["2k","7k"],"5:02",[2,2,true],[0,0,9],3,"object21","2:1",["3k","7k"],"6:12",[2,2,true],[1,1,9],3,"object22","2:2",["4k","7k"],"7:22",[2,2,true],[2,2,9],3]"#
+        let got = try runAcrossModes(js, moduleName: "arguments_alias")
+        #expect(got == expected)
+    }
 }
