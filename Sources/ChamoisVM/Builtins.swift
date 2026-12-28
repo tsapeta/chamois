@@ -1126,8 +1126,9 @@ extension JSVM {
                 let ac0 = vm.heap.rawPtr(p0).load(as: ChArrayCell.self)
                 let fastOk = ac0.storage != 0
                     && ac0.proto == vm.arrayProto.raw
-                    && (ac0.header.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) == 0
-                    && (argCount == 0 || vm.arrayStoresDensely(ac0, index: Int(ac0.header.extra) + argCount - 1))
+                    && (ac0.header.flags & UInt8(CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) == 0
+                    && vm.isArrayLengthWritable(p0)
+                    && (argCount == 0 || vm.arrayStoresDensely(p0, index: Int(ac0.header.extra) + argCount - 1))
                     && !vm.arrayProtoChainHasIndex(Int(ac0.header.extra))
                 if fastOk {
                     for i in 0..<argCount {

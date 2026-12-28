@@ -1084,6 +1084,10 @@ static inline uint32_t ch_insn_word_count(uint32_t w) {
  * shapeId = receiver shape, aux = direct prototype offset,
  * slot = ((hops - 1) << 16) | logical slot on the holder, holderShape = the holder's shape. */
 #define CH_PIC_PROTO_DEEP_ACCESSOR   32u
+/* The expando object of an array has no property with this name, so the read continues at the
+ * prototype of the array (`match.map`). Only in megaGetCache, never in a ChPic4, and read only by
+ * ch_mega_get_array_expando. shapeId = the shape of the expando object. */
+#define CH_PIC_EXPANDO_ABSENT        33u
 
 typedef struct {
     uint32_t shapeId;
@@ -4212,6 +4216,31 @@ static inline int ch_mega_read_getter(const uint8_t *cage, uint64_t accVal, uint
     return 1;
 }
 
+/* A read of the named property `atom` of an array with an expando object (`match.index`): 1 = the
+ * value in *outVal, -1 = the expando object does not have it, 0 = unknown, or an accessor. */
+static inline int ch_mega_get_array_expando(const ChVmState *vm, const uint8_t *cage, uint32_t storage, uint32_t atom, uint64_t *outVal) {
+    if (storage == 0u) return 0;
+    uint32_t expOff;
+    memcpy(&expOff, cage + storage + offsetof(ChSmallValueArrayCell, pad), 4);
+    if (expOff == 0u) return 0;
+    ChCellHeader eh;
+    memcpy(&eh, cage + expOff, sizeof(eh));
+    const ChMegaGetEntry *e = &vm->megaGetCache[CH_MEGA_GET_INDEX(eh.extra, atom)];
+    if (e->shapeId != eh.extra || e->atomId != atom || (e->kindEpoch >> 8) != vm->picEpoch) return 0;
+    const uint32_t kind = e->kindEpoch & 0xffu;
+    if (kind == CH_PIC_EXPANDO_ABSENT) return -1;
+    if (kind != CH_PIC_OWN_INLINE && kind != CH_PIC_OWN_OVERFLOW) return 0;
+    uint64_t v;
+    if (!ch_mega_read_obj_slot(cage, expOff, eh.aux, kind == CH_PIC_OWN_INLINE ? e->slot : (uint32_t)eh.aux + e->slot, &v)) return 0;
+    if (ch_is_object(v) && ch_as_ptr(v) != 0u) {
+        ChCellHeader vh;
+        memcpy(&vh, cage + ch_as_ptr(v), sizeof(vh));
+        if (vh.kind == CH_CELL_ACCESSOR) return 0;
+    }
+    *outVal = v;
+    return 1;
+}
+
 static inline void ch_mega_backfill_pic(ChPic4 *ic, uint32_t epoch, uint32_t shapeId, uint32_t ke, uint32_t slot, uint32_t aux) {
     if (ic == NULL || ((ic->entries[3].kindEpoch & 0xffu) != CH_PIC_EMPTY && (ic->entries[3].kindEpoch >> 8) == epoch)) {
         return;
@@ -4430,19 +4459,27 @@ static inline int ch_mega_get_fast(const ChVmState *vm, const uint8_t *cage, uin
             }
             return 0;
         }
-        if (hdr.kind == CH_CELL_ARRAY && (hdr.flags & CH_FLAG_ARRAY_HAS_PROPS) == 0) {
+        if (hdr.kind == CH_CELL_ARRAY) {
+            ChArrayCell arr;
+            memcpy(&arr, cage + off, sizeof(arr));
+            const int hasExpando = (hdr.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0;
+            if (hasExpando) {
+                const int own = ch_mega_get_array_expando(vm, cage, arr.storage, globalAtom, outVal);
+                if (own >= 0) return own;
+            }
             const ChMegaGetEntry *e = &vm->megaGetCache[CH_MEGA_GET_INDEX(CH_MEGA_SHAPE_ARRAY_PROTO, globalAtom)];
             const uint32_t ke = e->kindEpoch;
             if (e->shapeId != CH_MEGA_SHAPE_ARRAY_PROTO || e->atomId != globalAtom || (ke >> 8) != vm->picEpoch ||
                 (ke & 0xffu) != CH_PIC_PROTO_INLINE || e->aux == 0) return 0;
-            uint32_t arrProto;
-            memcpy(&arrProto, cage + off + offsetof(ChArrayCell, proto), 4);
-            if (arrProto != e->aux) return 0;
+            if (arr.proto != e->aux) return 0;
             ChCellHeader hh;
-            memcpy(&hh, cage + arrProto, sizeof(hh));
+            memcpy(&hh, cage + arr.proto, sizeof(hh));
             if (hh.kind != CH_CELL_OBJECT || hh.extra != e->holderShape) return 0;
-            if (!ch_mega_read_obj_slot(cage, arrProto, hh.aux, e->slot, outVal)) return 0;
-            ch_mega_backfill_pic(ic, vm->picEpoch, e->holderShape, (vm->picEpoch << 8) | CH_PIC_ARRAY_PROTO_INLINE, e->slot, arrProto);
+            if (!ch_mega_read_obj_slot(cage, arr.proto, hh.aux, e->slot, outVal)) return 0;
+            /* A ChPic4 entry for arrays is only for arrays without an expando object. */
+            if (!hasExpando) {
+                ch_mega_backfill_pic(ic, vm->picEpoch, e->holderShape, (vm->picEpoch << 8) | CH_PIC_ARRAY_PROTO_INLINE, e->slot, arr.proto);
+            }
             return 1;
         }
         return 0;
@@ -5097,8 +5134,10 @@ static inline int ch_ownkey_has_property(const ChVmState *vm, uint64_t keyVal, u
     return 0;
 }
 
+/* Element `idx` of a CH_CELL_ARRAY when it is in dense storage. This needs no look at the expando
+ * object (CH_FLAG_ARRAY_HAS_PROPS): a slot that is not CH_SV_EMPTY always has the current element.
+ * @ref LLP 0001#array-element-storage -- a slot with a value is always the current element */
 static inline __attribute__((always_inline)) int ch_get_array_elem_idx(const uint8_t *cage, uint32_t off, ChCellHeader hdr, uint32_t idx, uint64_t *outVal) {
-    if ((hdr.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0) return 0;
     if (idx >= hdr.extra) return 0;
     uint32_t stOff;
     memcpy(&stOff, cage + off + offsetof(ChArrayCell, storage), 4);
@@ -5214,7 +5253,7 @@ static inline int ch_get_elem_fast(const ChVmState *vm, const uint8_t *cage, uin
     if (ch_is_string(keyVal)) {
         ChCellHeader hdr;
         memcpy(&hdr, cage + off, sizeof(hdr));
-        if (hdr.kind == CH_CELL_ARRAY && (hdr.flags & CH_FLAG_ARRAY_HAS_PROPS) == 0) {
+        if (hdr.kind == CH_CELL_ARRAY) {
             uint32_t kOff = ch_as_ptr(keyVal);
             if (kOff != 0) {
                 ChCellHeader kh;
@@ -9359,7 +9398,7 @@ CH_AOT_INLINE int ch_aot_get_elem(
                 if (__builtin_expect(ch_aot_array_index(ch_u64_to_f64(keyVal), &idx), 1)) {
                     ChArrayCell ac;
                     memcpy(&ac, cage + off, sizeof(ac));
-                    if (__builtin_expect(ac.header.kind == CH_CELL_ARRAY && (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) == 0 && idx < ac.header.extra && ac.storage != 0, 1)) {
+                    if (__builtin_expect(ac.header.kind == CH_CELL_ARRAY && idx < ac.header.extra && ac.storage != 0, 1)) {
                         if (__builtin_expect(ac.header.aux == CH_ELEM_PACKED_SV, 1)) {
                             uint32_t slen;
                             memcpy(&slen, cage + ac.storage + offsetof(ChSmallValueArrayCell, len), 4);
@@ -9454,7 +9493,7 @@ CH_AOT_INLINE int ch_aot_get_elem_idx(
         if (__builtin_expect(off != 0 && ch_aot_array_index(ch_u64_to_f64(keyVal), &idx), 1)) {
             ChArrayCell ac;
             memcpy(&ac, cage + off, sizeof(ac));
-            if (__builtin_expect(ac.header.kind == CH_CELL_ARRAY && (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) == 0 && idx < ac.header.extra && ac.storage != 0, 1)) {
+            if (__builtin_expect(ac.header.kind == CH_CELL_ARRAY && idx < ac.header.extra && ac.storage != 0, 1)) {
                 if (__builtin_expect(ac.header.aux == CH_ELEM_PACKED_SV, 1)) {
                     uint32_t slen;
                     memcpy(&slen, cage + ac.storage + offsetof(ChSmallValueArrayCell, len), 4);
@@ -9930,8 +9969,7 @@ CH_AOT_INLINE int ch_aot_leaf_get_elem_idx(
     if (__builtin_expect(off == 0u || !ch_aot_array_index(ch_u64_to_f64(keyVal), &idx), 0)) return 0;
     ChArrayCell ac;
     memcpy(&ac, cage + off, sizeof(ac));
-    if (__builtin_expect(ac.header.kind != CH_CELL_ARRAY || (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0u ||
-                         idx >= ac.header.extra || ac.storage == 0u, 0)) {
+    if (__builtin_expect(ac.header.kind != CH_CELL_ARRAY || idx >= ac.header.extra || ac.storage == 0u, 0)) {
         return 0;
     }
     if (__builtin_expect(ac.header.aux == CH_ELEM_PACKED_SV, 1)) {

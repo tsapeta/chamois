@@ -1497,11 +1497,24 @@ static inline void ch_sync_before_slow(ChVmState *vm, ChCallFrame *fp, const uin
 /* C versions of the builtins tagged with CH_NATIVE_FAST_* (see JSVM.setNativeFastKind). Each case
  * handles only arguments that need no conversion (no valueOf / toString calls, no allocation) and
  * gives the same result as the Swift builtin. Returns 1 = handled (*out set), 0 = call Swift. */
+/* 1 when `ac` has an expando object with the shape of a new RegExp match (`index`, `input`,
+ * `groups`): no @@iterator, and no elements that are missing in the dense storage. */
+static inline int ch_interp_array_is_match_result(const ChVmState *vm, const uint8_t *cage, const ChArrayCell *ac) {
+    if (ac->storage == 0u || vm->regExpResultExpandoShapeId == 0u) return 0;
+    uint32_t expOff;
+    memcpy(&expOff, cage + ac->storage + offsetof(ChSmallValueArrayCell, pad), 4);
+    if (expOff == 0u) return 0;
+    ChCellHeader eh;
+    memcpy(&eh, cage + expOff, sizeof(eh));
+    return eh.extra == vm->regExpResultExpandoShapeId;
+}
+
 /* 1 when the default iteration of the CH_CELL_ARRAY `ac` starts with %Array.prototype.values%:
- * the array has no own named properties and its prototype is the main realm's pristine
- * Array.prototype, whose @@iterator is still %Array.prototype.values%. */
+ * the array has no own named properties, or only those of a RegExp match, and its prototype is the
+ * main realm's pristine Array.prototype, whose @@iterator is still %Array.prototype.values%. */
 static int ch_interp_array_has_intrinsic_iter(const ChVmState *vm, const uint8_t *cage, const ChArrayCell *ac) {
-    if (ac->header.kind != CH_CELL_ARRAY || (ac->header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0 ||
+    if (ac->header.kind != CH_CELL_ARRAY ||
+        ((ac->header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0 && !ch_interp_array_is_match_result(vm, cage, ac)) ||
         ac->proto != vm->arrayProto || vm->arrayProto == 0 || vm->pristineArrayProtoIterSlot == UINT32_MAX) {
         return 0;
     }
@@ -5904,16 +5917,25 @@ static __attribute__((noinline)) int ch_interp_object_freeze(
         *out = arg0;
         return 1;
     }
-    if (!ch_is_object(arg0) || vm->freezeCache == NULL) return 0;
+    if (!ch_is_object(arg0)) return 0;
     const uint32_t off = ch_as_ptr(arg0);
     if (off == 0u) return 0;
     uint8_t *cage = vm->cageBase;
     ChObjectCell oc;
-    memcpy(&oc, cage + off, sizeof(oc));
+    memcpy(&oc, cage + off, sizeof(oc.header));
     if (oc.header.kind != CH_CELL_PROXY && (oc.header.flags & CH_FLAG_FROZEN) != 0u) {
         *out = arg0;
         return 1;
     }
+    if (oc.header.kind == CH_CELL_ARRAY && (oc.header.flags & CH_FLAG_ARRAY_HAS_PROPS) == 0u) {
+        /* The flags alone make the elements and `length` read-only, see JSVM.freezeObject. No
+         * property cache depends on them: the write paths test the flags of the array. */
+        cage[off + offsetof(ChCellHeader, flags)] = oc.header.flags | (uint8_t)(CH_FLAG_NON_EXTENSIBLE | CH_FLAG_FROZEN);
+        *out = arg0;
+        return 1;
+    }
+    if (vm->freezeCache == NULL) return 0;
+    memcpy(&oc, cage + off, sizeof(oc));
     if (oc.header.kind != CH_CELL_OBJECT || oc.overflow != 0u ||
         (oc.header.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_PROTO_HOLDER | CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) != 0u ||
         oc.header.extra == 0u || CH_SHAPE_IS_DICT(oc.header.extra)) {
@@ -9134,13 +9156,12 @@ static int32_t ch_interp_call_closure_nested(ChVmState *vm, uint32_t clOff, uint
     return st;
 }
 
-/* Element k of the CH_CELL_ARRAY at `off` when it is an own data element in dense storage (the
- * array has no own named properties or accessors): 1 with *v set, else 0, and the caller asks
- * ops.iterElement (HasProperty, then Get). */
+/* Element k of the CH_CELL_ARRAY at `off` when it is an own data element in dense storage: 1 with
+ * *v set, else 0, and the caller asks ops.iterElement (HasProperty, then Get). */
 static inline int ch_interp_iter_own_element(const uint8_t *cage, uint32_t off, uint32_t k, uint64_t *v) {
     ChArrayCell ac;
     memcpy(&ac, cage + off, sizeof(ac));
-    if ((ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0 || k >= ac.header.extra || ac.storage == 0) return 0;
+    if (k >= ac.header.extra || ac.storage == 0) return 0;
     if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
         uint32_t dlen;
         memcpy(&dlen, cage + ac.storage + offsetof(ChDoubleArrayCell, len), 4);
@@ -10544,7 +10565,6 @@ static inline __attribute__((always_inline)) int ch_interp_get_elem_array_idx(co
         if (hdr.kind == CH_CELL_TYPED_ARRAY) return ch_interp_get_typed_elem(cage, off, hdr, idx, outVal);
         return 0;
     }
-    if (__builtin_expect((hdr.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0, 0)) return 0;
     if (__builtin_expect(idx >= hdr.extra, 0)) return 0;
     uint32_t stOff;
     memcpy(&stOff, cage + off + offsetof(ChArrayCell, storage), 4);

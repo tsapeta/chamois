@@ -192,29 +192,48 @@ public final class AtomTable {
         bucketCap = newCap
     }
 
-    /// Interns a valid UTF-8 byte slice with zero Swift `String` allocations.
-    @discardableResult
-    public func internUTF8(_ buf: UnsafeBufferPointer<UInt8>) -> UInt32 {
-        let len = buf.count
-        let ptr = buf.baseAddress
-        let (hash, isAscii) = Self.hashBytesAndAscii(ptr, len)
+    /// The atom with these bytes, or the first empty bucket of its probe sequence.
+    @inline(__always)
+    private func probe(_ ptr: UnsafePointer<UInt8>?, _ len: Int, hash: UInt32) -> (id: UInt32?, bucket: Int) {
         let mask = bucketCap - 1
         let tag = hash & ~UInt32(truncatingIfNeeded: mask)
         var h = Int(hash) & mask
         let bPtr = buckets
         while true {
             let entry = bPtr[h]
-            if entry == 0 { break }
+            if entry == 0 { return (nil, h) }
             if entry & ~UInt32(truncatingIfNeeded: mask) == tag {
                 let id = (Int(entry) & mask) &- 1
                 let m = metaBase[id]
                 if m.hash == hash && m.len == len &&
                     (len == 0 || memcmp(byteBase.advanced(by: Int(m.off)), ptr!, len) == 0) {
-                    return UInt32(truncatingIfNeeded: id)
+                    return (UInt32(truncatingIfNeeded: id), h)
                 }
             }
             h = (h &+ 1) & mask
         }
+    }
+
+    /// The atom of a valid UTF-8 byte slice, or nil when no such atom exists. It makes no atom.
+    func existingAtom(_ buf: UnsafeBufferPointer<UInt8>) -> UInt32? {
+        let (hash, _) = Self.hashBytesAndAscii(buf.baseAddress, buf.count)
+        return probe(buf.baseAddress, buf.count, hash: hash).id
+    }
+
+    /// The atom of the canonical array index `index`, or nil when no such atom exists.
+    func existingAtom(index: UInt32) -> UInt32? {
+        var digits = String(index)
+        return digits.withUTF8 { existingAtom($0) }
+    }
+
+    /// Interns a valid UTF-8 byte slice with zero Swift `String` allocations.
+    @discardableResult
+    public func internUTF8(_ buf: UnsafeBufferPointer<UInt8>) -> UInt32 {
+        let len = buf.count
+        let ptr = buf.baseAddress
+        let (hash, isAscii) = Self.hashBytesAndAscii(ptr, len)
+        let (found, h) = probe(ptr, len, hash: hash)
+        if let found { return found }
         let id = UInt32(metaCount)
         let off = UInt32(byteCount)
         if len > 0, let ptr {
@@ -233,7 +252,7 @@ public final class AtomTable {
         if metaCount * 10 >= bucketCap * 7 {
             rehash(newCap: bucketCap << 1)
         } else {
-            buckets[h] = Self.bucket(hash, id: Int(id), mask: mask)
+            buckets[h] = Self.bucket(hash, id: Int(id), mask: bucketCap - 1)
         }
         return id
     }

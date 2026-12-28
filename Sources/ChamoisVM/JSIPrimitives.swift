@@ -4709,7 +4709,8 @@ extension JSVM {
             // Fast path for plain non-proxy ChArrayCell without overflow past 2^32 - 1
             if curArr.isObject, let ptr = curArr.asPtr, !ptr.isNull {
                 let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
-                if UInt32(hdr.kind) == CH_CELL_ARRAY && (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) == 0 {
+                if UInt32(hdr.kind) == CH_CELL_ARRAY &&
+                    (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) == 0 {
                     let curLen = Int(hdr.extra)
                     let addCount = elemRoots.count
                     let newLen = curLen + addCount

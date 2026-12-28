@@ -6,7 +6,11 @@ import ChamoisCore
 // (a property for each index). The rules in this file decide that for each store, so that an
 // array filled from index 0 stays dense at all sizes, and a store far past the dense elements
 // does not allocate storage for the gap.
-// @ref LLP 0001#array-element-storage -- `length` can be larger than the dense storage
+//
+// A slot of the dense storage that is not `CH_SV_EMPTY` always has the current value of the
+// element. So C code reads it without a look at the expando object, also when the array has one
+// (named properties, a frozen template object, the result of a RegExp match).
+// @ref LLP 0001#array-element-storage -- a slot with a value is always the current element
 extension JSVM {
     /// The largest number of elements in dense storage (`CH_ARRAY_DENSE_LIMIT`).
     static let denseArrayLimit = Int(CH_ARRAY_DENSE_LIMIT)
@@ -36,10 +40,14 @@ extension JSVM {
 
     /// True when a store of element `index` goes to the dense storage of the array, and not to
     /// its expando object. `arraySetDenseElement` is safe exactly when this is true: it then adds
-    /// a bounded number of holes.
-    func arrayStoresDensely(_ ac: ChArrayCell, index: Int) -> Bool {
+    /// a bounded number of holes, and the element is not a property of the expando object.
+    func arrayStoresDensely(_ arrPtr: HeapPtr32, index: Int) -> Bool {
         if index < 0 || index >= JSVM.denseArrayLimit { return false }
-        if (ac.header.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0 { return false }
+        let ac = heap.rawPtr(arrPtr).load(as: ChArrayCell.self)
+        if (ac.header.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0 &&
+            arrayExpandoHasElement(arrPtr, index: UInt32(index)) {
+            return false
+        }
         if index < JSVM.denseArraySmallLimit && ac.storage != 0 &&
             index - Int(ac.header.extra) <= JSVM.denseArrayMaxGap {
             return true
@@ -47,12 +55,73 @@ extension JSVM {
         return index - denseElementCount(ac) <= JSVM.denseArrayMaxGap
     }
 
+    /// True when element `index` is a property of the expando object of the array.
+    func arrayExpandoHasElement(_ arrPtr: HeapPtr32, index: UInt32) -> Bool {
+        guard let expPtr = readArrayExpando(arrPtr)?.asPtr,
+              let atomId = atomTable.existingAtom(index: index) else { return false }
+        return shapes.lookupSlot(shapeId: heap.rawPtr(expPtr).load(as: ChCellHeader.self).extra, atomId: atomId) != nil
+    }
+
+    /// Makes element `index` of the dense storage a hole, after a delete, or because the element is
+    /// now a property of the expando object. `arrIdx` is the temp root of the array. An index past
+    /// the end of the dense storage needs no work.
+    func clearDenseElement(arrIdx: Int, index: Int) throws {
+        let arr0 = heap.rawPtr(tempRoot(at: arrIdx).asPtr!).load(as: ChArrayCell.self)
+        guard index < denseElementCount(arr0) else { return }
+        if arr0.header.aux == UInt16(CH_ELEM_PACKED_DOUBLE) {
+            try convertDoubleStorage(arrIdx: arrIdx)
+        }
+        let storage = heap.rawPtr(tempRoot(at: arrIdx).asPtr!).load(as: ChArrayCell.self).storage
+        heap.rawPtr(HeapPtr32(unchecked: storage))
+            .storeBytes(of: CH_SV_EMPTY, toByteOffset: MemoryLayout<ChSmallValueArrayCell>.stride + index * 4, as: UInt32.self)
+    }
+
+    /// Changes `PACKED_DOUBLE` storage, which has no holes, to `PACKED_SV` storage with the same elements.
+    private func convertDoubleStorage(arrIdx: Int) throws {
+        syncFromC()
+        let old = heap.rawPtr(HeapPtr32(unchecked: heap.rawPtr(tempRoot(at: arrIdx).asPtr!).load(as: ChArrayCell.self).storage))
+        let count = Int(old.load(as: ChDoubleArrayCell.self).len)
+        let doubles = Array(UnsafeBufferPointer(
+            start: old.advanced(by: MemoryLayout<ChDoubleArrayCell>.stride).assumingMemoryBound(to: Double.self), count: count
+        ))
+        let cap = max(count, 8)
+        let newSt = try heap.alloc(bytes: MemoryLayout<ChSmallValueArrayCell>.stride + cap * 4, roots: self)
+        let newIdx = pushTempRoot(.object(newSt))
+        defer { popTempRoots(to: newIdx) }
+        let cell = heap.rawPtr(newSt).assumingMemoryBound(to: ChSmallValueArrayCell.self)
+        cell.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_SV_ARRAY),
+            flags: !heap.isInNursery(newSt.raw) ? UInt8(CH_FLAG_OLD_GEN) : 0,
+            aux: 0,
+            extra: UInt32(cap)
+        )
+        cell.pointee.len = 0
+        cell.pointee.pad = 0
+        for i in 0..<count {
+            // A large number gets its own cell, so each step can move the new storage.
+            let sv = try heap.packSmallValue(.number(doubles[i]), roots: self)
+            let cur = tempRoot(at: newIdx).asPtr!
+            heap.rawPtr(cur).storeBytes(of: sv.raw, toByteOffset: MemoryLayout<ChSmallValueArrayCell>.stride + i * 4, as: UInt32.self)
+            heap.rawPtr(cur).assumingMemoryBound(to: ChSmallValueArrayCell.self).pointee.len = UInt32(i + 1)
+            heap.writeBarrier(container: cur.raw, stored: sv)
+        }
+        let arrPtr = tempRoot(at: arrIdx).asPtr!
+        let finalSt = tempRoot(at: newIdx).asPtr!
+        let arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+        transferArrayStorageExpando(from: arrCell.pointee.storage, to: finalSt.raw)
+        arrCell.pointee.header.aux = UInt16(CH_ELEM_PACKED_SV)
+        arrCell.pointee.header.flags |= UInt8(CH_FLAG_ARRAY_NO_DOUBLE_PROMO)
+        arrCell.pointee.storage = finalSt.raw
+        heap.writeBarrier(container: arrPtr.raw, stored: .object(finalSt))
+        syncToC()
+    }
+
     /// `arrayStoresDensely` for an array value. False for all other values.
     func arrayStoresDensely(_ arr: JSValue, index: Int64) -> Bool {
         guard index >= 0, index < Int64(JSVM.denseArrayLimit),
               arr.isObject, let ptr = arr.asPtr, !ptr.isNull else { return false }
-        let ac = heap.rawPtr(ptr).load(as: ChArrayCell.self)
-        return UInt32(ac.header.kind) == CH_CELL_ARRAY && arrayStoresDensely(ac, index: Int(index))
+        return UInt32(heap.rawPtr(ptr).load(as: ChCellHeader.self).kind) == CH_CELL_ARRAY
+            && arrayStoresDensely(ptr, index: Int(index))
     }
 
     /// Stores element `index` of a plain array that a builtin made (`arraySpeciesCreate` with

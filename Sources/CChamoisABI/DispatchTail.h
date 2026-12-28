@@ -6392,7 +6392,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_inc_get_elem_add(CH_TC_PARAM
                 if (__builtin_expect(off != 0u, 1)) {
                     ChCellHeader hdr;
                     memcpy(&hdr, cage + off, sizeof(hdr));
-                    if (__builtin_expect(hdr.kind == CH_CELL_ARRAY && (hdr.flags & CH_FLAG_ARRAY_HAS_PROPS) == 0u && idx < hdr.extra, 1)) {
+                    if (__builtin_expect(hdr.kind == CH_CELL_ARRAY && idx < hdr.extra, 1)) {
                         uint32_t stOff;
                         memcpy(&stOff, cage + off + offsetof(ChArrayCell, storage), 4u);
                         if (__builtin_expect(stOff != 0u, 1)) {

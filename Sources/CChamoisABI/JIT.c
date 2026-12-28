@@ -13233,10 +13233,8 @@ static void jit_emit_inlined_leaf(
                 e_cmp32_imm(b, 9, CH_CELL_ARRAY);
                 uint32_t brNotArr = e_bcond_raw(b, A64_NE, 0);
                 jc_add_fixup(jc, 0, brNotArr, FIX_BC19, TGT_COLD, bailColdIdx);
-                e_ldr8(b, 12, 10, (uint32_t)offsetof(ChCellHeader, flags));
-                e_tst32_0x80(b, 12); /* CH_FLAG_ARRAY_HAS_PROPS */
-                uint32_t brHp = e_bcond_raw(b, A64_NE, 0);
-                jc_add_fixup(jc, 0, brHp, FIX_BC19, TGT_COLD, bailColdIdx);
+                /* No test of CH_FLAG_ARRAY_HAS_PROPS: a dense slot with a value is always the
+                 * current element. @ref LLP 0001#array-element-storage -- no expando check on reads */
                 e_ldr32(b, 12, 10, (uint32_t)offsetof(ChCellHeader, extra));
                 e_cmp32(b, 12, R_ZR);
                 uint32_t brBigL = e_bcond_raw(b, A64_LT, 0);
@@ -18218,10 +18216,8 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 e_cmp32_imm(b, 9, CH_CELL_ARRAY);
                 uint32_t brNotArr = e_bcond_raw(b, A64_NE, 0);
 
-                e_ldr8(b, 12, 10, (uint32_t)offsetof(ChCellHeader, flags));
-                e_tst32_0x80(b, 12); /* CH_FLAG_ARRAY_HAS_PROPS */
-                uint32_t brHasProps = e_bcond_raw(b, A64_NE, 0);
-                jc_add_fixup(&jc, 0, brHasProps, FIX_BC19, TGT_COLD, coldIdx);
+                /* No test of CH_FLAG_ARRAY_HAS_PROPS: a dense slot with a value is always the
+                 * current element. @ref LLP 0001#array-element-storage -- no expando check on reads */
                 e_ldr32(b, 12, 10, (uint32_t)offsetof(ChCellHeader, extra));
                 e_cmp64(b, 11, 12);
                 uint32_t brOob = e_bcond_raw(b, A64_HS, 0);

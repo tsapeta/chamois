@@ -434,8 +434,9 @@ extension JSVM {
                     let arrCell = vm.heap.rawPtr(ptr).load(as: ChArrayCell.self)
                     let hdr = arrCell.header
                     if UInt32(hdr.kind) == CH_CELL_ARRAY &&
-                       vm.arrayStoresDensely(arrCell, index: idx) &&
                        (hdr.flags & UInt8(CH_FLAG_NON_EXTENSIBLE)) == 0 &&
+                       vm.arrayStoresDensely(ptr, index: idx) &&
+                       (idx < Int(hdr.extra) || vm.isArrayLengthWritable(ptr)) &&
                        arrCell.proto == vm.arrayProto.raw &&
                        !vm.arrayProtoChainHasIndex(idx) {
                         if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 {
