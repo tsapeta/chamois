@@ -686,6 +686,13 @@ typedef struct {
 /* The constructor Promise (ch_promise_construct). A call without `new` goes to Swift. */
 #define CH_NATIVE_FAST_PROMISE_CTOR      188u
 #define CH_NATIVE_FAST_ASYNC_REJECT      189u /* the __ch_async_reject helper */
+#define CH_NATIVE_FAST_ARRAY_WITH        190u
+#define CH_NATIVE_FAST_ARRAY_TO_REVERSED 191u
+#define CH_NATIVE_FAST_ARRAY_TO_SPLICED  192u
+#define CH_NATIVE_FAST_STR_SUBSTR        193u
+#define CH_NATIVE_FAST_STR_CONCAT        194u
+#define CH_NATIVE_FAST_OBJECT_TO_STRING  195u /* Object.prototype.toString */
+#define CH_NATIVE_FAST_MATH_RANDOM       196u
 
 #define CH_FREEZE_CACHE_SIZE                 256u
 #define CH_FREEZE_CACHE_MASK                 255u
@@ -1209,8 +1216,31 @@ typedef struct {
     uint32_t protoOff;
     uint32_t protoShape;
     uint32_t epoch;
-    uint32_t pad;
+    uint32_t pad;       /* CH_OBJECT_TAG_* in an entry of Object.prototype.toString */
 } ChAbsentCacheEntry;
+
+/* Object.prototype.toString in C also uses ChVmState.absentCache. An entry with one of these two atom ids
+ * (no real atom has them) says: Symbol.toStringTag is absent, and the result has the tag `pad`. The
+ * receiver of a CH_ATOM_OBJECT_TAG entry is a plain object with shape `shapeId`. A CH_ATOM_ARRAY_TAG
+ * entry is for all arrays without named properties: `shapeId` is the shape of Array.prototype. Swift
+ * makes the entries (JSVM.recordObjectTag). */
+#define CH_ATOM_OBJECT_TAG    0xFFFFFFFEu
+#define CH_ATOM_ARRAY_TAG     0xFFFFFFFDu
+#define CH_OBJECT_TAG_OBJECT  1u
+#define CH_OBJECT_TAG_ARRAY   2u
+#define CH_OBJECT_TAG_DATE    3u
+#define CH_OBJECT_TAG_REGEXP  4u
+#define CH_OBJECT_TAG_ERROR   5u
+#define CH_OBJECT_TAG_UNDEFINED 6u
+#define CH_OBJECT_TAG_NULL    7u
+
+/* Random bits for Math.random, from ch_random_bytes. Each VM has its own numbers: a fork and a
+ * restored VM start with an empty pool. */
+#define CH_RANDOM_POOL_COUNT  64u
+typedef struct {
+    uint64_t left;
+    uint64_t bits[CH_RANDOM_POOL_COUNT];
+} ChRandomPool;
 
 /* Direct-mapped cache from an integer key to the global atom of its string (`obj[7]` on a plain
  * object). atom is 0 in an empty entry. Swift owns the buffer (JSVM.intAtomCacheBuf) and fills it. */
@@ -2251,6 +2281,8 @@ struct ChVmState {
      * runs now (microtaskCurSwallow == CH_MICROTASK_CUR_REACTION), and the result that Swift must
      * give to that promise (CH_DISPATCH_MICROTASK_REST). */
     uint64_t *microtaskReactionRoots;
+    /* The pool of Math.random. C allocates it at the first call, and JSVM frees it. */
+    ChRandomPool *randomPool;
 };
 
 /* ChVmState.microtaskCurSwallow: the running closure is the handler of a reaction. Its result or its

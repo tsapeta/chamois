@@ -1139,6 +1139,7 @@ public final class JSVM: GCRootVisitor {
         var protoClean: Bool
     }
     var descriptorFieldAtomsCache: DescriptorFieldAtoms?
+    let knownAtoms = KnownAtomTable()
     /// Direct-mapped cache mapping a plain descriptor object's `shapeId` to its 6 field slot
     /// indices (`.max` = absent). A shape id is one layout, so an entry stays valid until
     /// `dropDictionaryShapeIdsFromCaches` resets the cache.
@@ -2099,6 +2100,9 @@ public final class JSVM: GCRootVisitor {
         if let buf = ownKeyCacheBuf { free(buf) }
         statePtr.pointee.absentCache = nil
         if let buf = absentCacheBuf { free(buf) }
+        if let pool = statePtr.pointee.randomPool { free(pool) }
+        statePtr.pointee.randomPool = nil
+        knownAtoms.deallocate()
         statePtr.pointee.intAtomCache = nil
         if let buf = intAtomCacheBuf { free(buf) }
         tempRoots.deallocate()
@@ -10924,7 +10928,11 @@ public final class JSVM: GCRootVisitor {
     /// Records a CH_PIC_PROTO_ABSENT entry (and updates absentCacheBuf) and returns true when the
     /// property is on neither a plain object receiver (the caller's own lookup missed) nor its
     /// prototype `proto`, which must be a plain object with no prototype.
-    func recordProtoAbsentPIC(ic: UnsafeMutablePointer<ChPic4>?, receiverShape: UInt32, proto: UInt32, atomId: UInt32) -> Bool {
+    /// `entryAtom` and `entryPad` replace the atom and the pad of the entry (see `recordObjectTag`).
+    func recordProtoAbsentPIC(
+        ic: UnsafeMutablePointer<ChPic4>?, receiverShape: UInt32, proto: UInt32, atomId: UInt32,
+        entryAtom: UInt32? = nil, entryPad: UInt32 = 0
+    ) -> Bool {
         if isBootstrappingBuiltins { return false }
         var cur = proto
         var hops = 0
@@ -10944,10 +10952,11 @@ public final class JSVM: GCRootVisitor {
         if let ic {
             recordPIC(ic: ic, shapeId: receiverShape, kind: CH_PIC_PROTO_ABSENT, slot: firstShape, aux: proto)
         }
-        let idx = Int((((receiverShape &* 2_654_435_761) ^ (atomId &* 2_246_822_519)) >> 23) & (CH_ABSENT_CACHE_SIZE - 1))
+        let key = entryAtom ?? atomId
+        let idx = Int((((receiverShape &* 2_654_435_761) ^ (key &* 2_246_822_519)) >> 23) & (CH_ABSENT_CACHE_SIZE - 1))
         ensureAbsentCache()[idx] = ChAbsentCacheEntry(
-            shapeId: receiverShape, atomId: atomId, protoOff: proto, protoShape: firstShape,
-            epoch: statePtr.pointee.picEpoch, pad: 0)
+            shapeId: receiverShape, atomId: key, protoOff: proto, protoShape: firstShape,
+            epoch: statePtr.pointee.picEpoch, pad: entryPad)
         return true
     }
 

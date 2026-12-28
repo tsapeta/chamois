@@ -1865,6 +1865,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: outIdx)
         }, name: "toReversed", length: 0), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("toReversed")), CH_NATIVE_FAST_ARRAY_TO_REVERSED)
 
         try defineBuiltin(arrProtoVal, name: "toSorted", value: try registerNativeFunction({ vm, thisVal, args in
             let cmp = args.count > 0 ? args[0] : .undefined
@@ -1958,6 +1959,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: outIdx)
         }, name: "toSpliced", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("toSpliced")), CH_NATIVE_FAST_ARRAY_TO_SPLICED)
 
         try defineBuiltin(arrProtoVal, name: "with", value: try registerNativeFunction({ vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
@@ -1991,6 +1993,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: outIdx)
         }, name: "with", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("with")), CH_NATIVE_FAST_ARRAY_WITH)
 
         try defineBuiltin(arrProtoVal, name: "toLocaleString", value: try registerNativeFunction({ vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
@@ -2436,6 +2439,7 @@ extension JSVM {
             if count <= 0 || start >= size { return try vm.allocString("") }
             return try vm.allocStringFromUTF16Slice(units, start: start, end: start + count)
         }, name: "substr", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("substr")), CH_NATIVE_FAST_STR_SUBSTR)
 
         try defineBuiltin(strProtoVal, name: "toLocaleLowerCase", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.toLocaleLowerCase called on null or undefined") }

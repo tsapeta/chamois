@@ -1037,6 +1037,7 @@ extension JSVM {
         chamois_jit_reset(statePtr)
         collectionSlotCache = (.max, 0)
         descriptorFieldAtomsCache = nil
+        knownAtoms.reset()
         for i in descShapeCache.indices { descShapeCache[i] = DescShapeLayout() }
         for i in boundNameCache.indices { boundNameCache[i] = (UInt32.max, JSValue.undefined) }
     }

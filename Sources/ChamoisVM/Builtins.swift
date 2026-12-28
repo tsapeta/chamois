@@ -19,6 +19,68 @@ extension JSVM {
         return shapes.lookupSlot(shapeId: hdr.extra, atomId: internAtom(JSVM.dateValueAtomName)) != nil
     }
 
+    /// The builtinTag of Object.prototype.toString for a value that is not undefined or null.
+    /// `cacheTag` (CH_OBJECT_TAG_*) is not 0 when all plain objects with the same shape, or all arrays,
+    /// have this tag.
+    func builtinObjectTag(_ value: JSValue) throws -> (name: String, cacheTag: UInt32) {
+        if value.isBool { return ("Boolean", 0) }
+        if value.isNumber { return ("Number", 0) }
+        if value.isString && !isSymbolValue(value) { return ("String", 0) }
+        if value.isClosure { return ("Function", 0) }
+        guard value.isObject, let ptr = value.asPtr, !ptr.isNull else { return ("Object", 0) }
+        if try isArrayThrowing(value) { return ("Array", isArrayValue(value) ? CH_OBJECT_TAG_ARRAY : 0) }
+        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        let isPlain = UInt32(hdr.kind) == CH_CELL_OBJECT
+        if isPlain {
+            if shapes.lookupSlot(shapeId: hdr.extra, atomId: atom(.dateValue)) != nil { return ("Date", CH_OBJECT_TAG_DATE) }
+            if isRegExpObject(value) { return ("RegExp", CH_OBJECT_TAG_REGEXP) }
+            if (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) != 0 { return ("Arguments", 0) }
+        }
+        if isCallable(value) { return ("Function", 0) }
+        guard isPlain else {
+            // Values of a different kind have no internal slots, but script code can read `symPrim` of a host object.
+            return (try primitiveObjectTag(value) ?? "Object", 0)
+        }
+        if shapes.lookupSlot(shapeId: hdr.extra, atomId: atom(.primitiveValue)) != nil {
+            return (try primitiveObjectTag(value) ?? "Object", 0)
+        }
+        if shapes.lookupSlot(shapeId: hdr.extra, atomId: atom(.errorData)) != nil, hasErrorDataSlot(value) {
+            return ("Error", CH_OBJECT_TAG_ERROR)
+        }
+        return ("Object", CH_OBJECT_TAG_OBJECT)
+    }
+
+    /// The tag of a Boolean, Number, or String object, or nil.
+    private func primitiveObjectTag(_ value: JSValue) throws -> String? {
+        guard hasOwnProperty(value, key: JSVM.symPrim) else { return nil }
+        let prim = getProperty(value, atomId: atom(.primitiveValue))
+        if prim.isBool { return "Boolean" }
+        if prim.isNumber { return "Number" }
+        return prim.isString && !isSymbolValue(prim) ? "String" : nil
+    }
+
+    /// Puts an entry for `ch_interp_object_to_string` into `absentCache`. `value` is a plain object or an
+    /// array for which `value[Symbol.toStringTag]` gave undefined.
+    // @ref LLP 0003#pic-invalidation-and-epochs -- the entry has the rules of CH_PIC_PROTO_ABSENT
+    func recordObjectTag(_ value: JSValue, tag: UInt32) {
+        guard value.isObject, var ptr = value.asPtr, !ptr.isNull else { return }
+        let isArray = tag == CH_OBJECT_TAG_ARRAY
+        if isArray {
+            let array = heap.rawPtr(ptr).load(as: ChArrayCell.self)
+            guard (array.header.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) == 0, array.proto == arrayProto.raw else { return }
+            ptr = arrayProto
+        }
+        let holder = heap.rawPtr(ptr).load(as: ChObjectCell.self)
+        guard UInt32(holder.header.kind) == CH_CELL_OBJECT, holder.proto != 0,
+              (holder.header.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0,
+              !shapes.hasLazyProps(holder.header.extra),
+              shapes.lookupSlot(shapeId: holder.header.extra, atomId: atom(.toStringTag)) == nil else { return }
+        _ = recordProtoAbsentPIC(
+            ic: nil, receiverShape: holder.header.extra, proto: holder.proto, atomId: atom(.toStringTag),
+            entryAtom: isArray ? CH_ATOM_ARRAY_TAG : CH_ATOM_OBJECT_TAG, entryPad: tag
+        )
+    }
+
     func isArrayThrowing(_ val: JSValue) throws -> Bool {
         var cur = val
         var depth = 0
@@ -599,6 +661,7 @@ extension JSVM {
             "cos": CH_NATIVE_FAST_MATH_COS, "log": CH_NATIVE_FAST_MATH_LOG,
             "exp": CH_NATIVE_FAST_MATH_EXP, "atan2": CH_NATIVE_FAST_MATH_ATAN2,
             "imul": CH_NATIVE_FAST_MATH_IMUL, "clz32": CH_NATIVE_FAST_MATH_CLZ32,
+            "random": CH_NATIVE_FAST_MATH_RANDOM,
         ]
         func addMathFn(_ name: String, length: Int, _ fn: @escaping NativeFunction) throws {
             let f = try registerNativeFunction(fn, name: name, length: length)
@@ -1044,50 +1107,21 @@ extension JSVM {
         try defineJSAccessor(on: arrCtor, name: "\(JSVM.symPrefix)species", getter: arrSpeciesGetter, setter: nil, mergeExisting: false, attrs: [.configurable])
         try defineBuiltin(.object(globalObject), name: "Array", value: arrCtor, attrs: .builtinMethod)
 
+        // C does the common cases (ch_interp_object_to_string) with the entries of `recordObjectTag`.
         let objToStringImpl: NativeFunction = { vm, thisVal, _ in
             if thisVal.isUndefined { return try vm.allocString("[object Undefined]") }
             if thisVal.isNull { return try vm.allocString("[object Null]") }
             let mark = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: mark) }
-            let cur0 = vm.tempRoot(at: mark)
-            let builtinTag: String
-            if cur0.isBool {
-                builtinTag = "Boolean"
-            } else if cur0.isNumber {
-                builtinTag = "Number"
-            } else if cur0.isString && !vm.isSymbolValue(cur0) {
-                builtinTag = "String"
-            } else if try vm.isArrayThrowing(cur0) {
-                builtinTag = "Array"
-            } else {
-                let cur = vm.tempRoot(at: mark)
-                if vm.isDateObject(cur) {
-                    builtinTag = "Date"
-                } else if vm.isRegExpObject(cur) {
-                    builtinTag = "RegExp"
-                } else if cur.isObject, let ptr = cur.asPtr, !ptr.isNull,
-                          UInt32(vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).kind) == CH_CELL_OBJECT,
-                          (vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).flags & UInt8(CH_FLAG_ARGUMENTS)) != 0 {
-                    builtinTag = "Arguments"
-                } else if vm.isCallable(cur) {
-                    builtinTag = "Function"
-                } else if cur.isObject && vm.hasOwnProperty(cur, key: JSVM.symPrim) {
-                    let pv = vm.getProperty(cur, atomId: vm.internAtom(JSVM.symPrim))
-                    if pv.isBool { builtinTag = "Boolean" }
-                    else if pv.isNumber { builtinTag = "Number" }
-                    else if pv.isString && !vm.isSymbolValue(pv) { builtinTag = "String" }
-                    else { builtinTag = "Object" }
-                } else if vm.hasErrorDataSlot(cur) {
-                    builtinTag = "Error"
-                } else {
-                    builtinTag = "Object"
-                }
-            }
-            let tagVal = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(JSVM.symToStringTag))
+            let builtin = try vm.builtinObjectTag(thisVal)
+            let tagVal = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.atom(.toStringTag))
             if tagVal.isString && !vm.isSymbolValue(tagVal), let tagStr = vm.readString(tagVal) {
                 return try vm.allocString("[object \(tagStr)]")
             }
-            return try vm.allocString("[object \(builtinTag)]")
+            if builtin.cacheTag != 0 && tagVal.isUndefined {
+                vm.recordObjectTag(vm.tempRoot(at: mark), tag: builtin.cacheTag)
+            }
+            return try vm.allocString("[object \(builtin.name)]")
         }
 
         let arrProtoVal = JSValue.object(arrayProto)
@@ -2220,6 +2254,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: accIdx)
         }, name: "concat", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("concat")), CH_NATIVE_FAST_STR_CONCAT)
         let strReplaceFnVal = try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.replace called on null or undefined") }
             let mark = vm.pushTempRoot(thisVal)
@@ -2540,6 +2575,7 @@ extension JSVM {
             return try vm.toObjectThrowing(thisVal)
         }, name: "valueOf", length: 0), attrs: .builtinMethod)
         try defineBuiltin(objProtoVal, name: "toString", value: try registerNativeFunction(objToStringImpl, name: "toString", length: 0), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(objProtoVal, atomId: internAtom("toString")), CH_NATIVE_FAST_OBJECT_TO_STRING)
         try defineBuiltin(objProtoVal, name: "toLocaleString", value: try registerNativeFunction({ vm, thisVal, _ in
             if thisVal.isNull || thisVal.isUndefined {
                 throw VMError.jsException("TypeError: Cannot convert undefined or null to object")

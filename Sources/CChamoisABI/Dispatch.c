@@ -4173,7 +4173,7 @@ static __attribute__((noinline)) int ch_interp_string_split(ChVmState *vm, uint6
     return 1;
 }
 
-/* ASCII fast path for String.prototype.substring (isSubstring = 1) / slice (isSubstring = 0). */
+/* ASCII fast path for String.prototype.slice, substring, and substr (`kind`). */
 static inline uint32_t ch_resolve_rel_index(double d, uint32_t len) {
     if (isnan(d)) return 0u;
     if (isinf(d)) return d < 0.0 ? 0u : len;
@@ -4185,7 +4185,7 @@ static inline uint32_t ch_resolve_rel_index(double d, uint32_t len) {
     return t >= (double)len ? len : (uint32_t)t;
 }
 
-static __attribute__((noinline)) int ch_interp_string_slice_ascii(ChVmState *vm, int isSubstring, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
+static __attribute__((noinline)) int ch_interp_string_slice_ascii(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
     uint8_t *cage = vm->cageBase;
     const uint8_t *src;
     uint32_t len;
@@ -4193,7 +4193,18 @@ static __attribute__((noinline)) int ch_interp_string_slice_ascii(ChVmState *vm,
     if (argc >= 1u && args[0] != CH_ETAG_UNDEFINED && !ch_is_number(args[0])) return 0;
     if (argc >= 2u && args[1] != CH_ETAG_UNDEFINED && !ch_is_number(args[1])) return 0;
     uint32_t s, e;
-    if (isSubstring) {
+    if (kind == CH_NATIVE_FAST_STR_SUBSTR) {
+        s = (argc >= 1u && args[0] != CH_ETAG_UNDEFINED) ? ch_resolve_rel_index(ch_u64_to_f64(args[0]), len) : 0u;
+        e = len;
+        if (argc >= 2u && args[1] != CH_ETAG_UNDEFINED) {
+            const double d = ch_u64_to_f64(args[1]);
+            if (isnan(d) || d <= 0.0) {
+                e = s;
+            } else if (d < (double)(len - s)) {
+                e = s + (uint32_t)trunc(d);
+            }
+        }
+    } else if (kind == CH_NATIVE_FAST_STR_SUBSTRING) {
         s = 0u;
         if (argc >= 1u && args[0] != CH_ETAG_UNDEFINED) {
             const double d = ch_u64_to_f64(args[0]);
@@ -8486,6 +8497,153 @@ static __attribute__((noinline)) int ch_interp_array_concat(
     return 1;
 }
 
+/* `arr.with(index, value)`, `arr.toReversed()`, and `arr.toSpliced(start, skipCount, ...items)` on a packed
+ * array without named properties. These methods read only `length` and the elements, and always make a
+ * plain array of the realm of the function, so VMs with extra realms return 0. */
+static CH_NOINLINE int ch_interp_array_changed_copy(
+    ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out
+) {
+    const uint8_t *cage = vm->cageBase;
+    if (vm->gcStress != 0 || vm->allFunctionProtoCount != 0 || argc > 10u || !ch_is_object(thisVal)) return 0;
+    const uint32_t off = ch_as_ptr(thisVal);
+    if (off == 0) return 0;
+    ChArrayCell ac;
+    memcpy(&ac, cage + off, sizeof(ac));
+    ChInterpDense src;
+    if (ac.header.kind != CH_CELL_ARRAY || (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0 || !ch_interp_dense(cage, &ac, &src)) {
+        return 0;
+    }
+    /* The result is src[0 ..< start], the new items, and src[start + skip ..< len]. */
+    uint32_t start = 0u, skip = 0u, itemCount = 0u;
+    const uint64_t undef = CH_ETAG_UNDEFINED;
+    const uint64_t *items = &undef;
+    if (kind != CH_NATIVE_FAST_ARRAY_TO_REVERSED) {
+        double d = 0.0;
+        if (argc >= 1u && args[0] != CH_ETAG_UNDEFINED) {
+            if (!ch_is_number(args[0])) return 0;
+            d = ch_u64_to_f64(args[0]);
+        }
+        if (kind == CH_NATIVE_FAST_ARRAY_WITH) {
+            /* An index outside the array throws (in Swift). */
+            const double t = isnan(d) ? 0.0 : trunc(d);
+            const double at = t < 0.0 ? (double)src.len + t : t;
+            if (!(at >= 0.0 && at < (double)src.len)) return 0;
+            start = (uint32_t)at;
+            skip = 1u;
+            itemCount = 1u;
+            if (argc >= 2u) items = args + 1;
+        } else {
+            start = ch_interp_rel_index(d, src.len);
+            const uint32_t maxSkip = src.len - start;
+            if (argc == 1u) {
+                skip = maxSkip;
+            } else if (argc >= 2u && args[1] != CH_ETAG_UNDEFINED) {
+                if (!ch_is_number(args[1])) return 0;
+                const double n = ch_u64_to_f64(args[1]);
+                skip = isnan(n) || n <= 0.0 ? 0u : n >= (double)maxSkip ? maxSkip : (uint32_t)trunc(n);
+            }
+            if (argc > 2u) {
+                items = args + 2;
+                itemCount = argc - 2u;
+            }
+        }
+    }
+    const uint32_t tail = src.len - start - skip;
+    const uint64_t total = (uint64_t)start + itemCount + tail;
+    if (total > 0xffffffu) return 0;
+    const uint32_t savedNursery = vm->nurseryPtr;
+    uint32_t itemSvs[8];
+    if (src.isDouble) {
+        for (uint32_t i = 0; i < itemCount; i++) {
+            if (!ch_is_number(items[i])) return 0;
+        }
+    } else {
+        /* A hole reads as the value of the prototype (in Swift). */
+        if (!ch_interp_svs_packed(src.el, 0u, start) || !ch_interp_svs_packed(src.el, start + skip, tail)) return 0;
+        for (uint32_t i = 0; i < itemCount; i++) {
+            if (!ch_try_pack_sv_fast(vm, items[i], &itemSvs[i])) {
+                vm->nurseryPtr = savedNursery;
+                return 0;
+            }
+        }
+    }
+    uint8_t *dst;
+    if (!ch_interp_new_dense(vm, (uint32_t)total, src.isDouble, out, &dst)) {
+        vm->nurseryPtr = savedNursery;
+        return 0;
+    }
+    const size_t w = src.isDouble ? 8u : 4u;
+    if (kind == CH_NATIVE_FAST_ARRAY_TO_REVERSED) {
+        for (uint32_t i = 0; i < src.len; i++) {
+            memcpy(dst + (size_t)i * w, src.el + (size_t)(src.len - 1u - i) * w, w);
+        }
+        return 1;
+    }
+    if (start > 0u) memcpy(dst, src.el, (size_t)start * w);
+    if (itemCount > 0u) memcpy(dst + (size_t)start * w, src.isDouble ? (const void *)items : (const void *)itemSvs, (size_t)itemCount * w);
+    if (tail > 0u) memcpy(dst + (size_t)(start + itemCount) * w, src.el + (size_t)(start + skip) * w, (size_t)tail * w);
+    return 1;
+}
+
+/* Object.prototype.toString for undefined, null, and the objects that vm->absentCache knows (see
+ * CH_ATOM_OBJECT_TAG): plain objects, arrays, dates, RegExps, and errors without Symbol.toStringTag. */
+static CH_NOINLINE int ch_interp_object_to_string(ChVmState *vm, uint64_t thisVal, uint64_t *out) {
+    static const char *const names[] = { "", "Object", "Array", "Date", "RegExp", "Error", "Undefined", "Null" };
+    uint8_t *cage = vm->cageBase;
+    uint32_t tag = 0u;
+    if (vm->gcStress != 0) return 0;
+    if (thisVal == CH_ETAG_UNDEFINED) {
+        tag = CH_OBJECT_TAG_UNDEFINED;
+    } else if (thisVal == CH_ETAG_NULL) {
+        tag = CH_OBJECT_TAG_NULL;
+    } else {
+        if (!ch_is_object(thisVal) || vm->absentCache == NULL || vm->allFunctionProtoCount != 0) return 0;
+        uint32_t off = ch_as_ptr(thisVal);
+        if (off == 0u || off == vm->arrayProto || off == vm->functionProto) return 0;
+        uint32_t atom = CH_ATOM_OBJECT_TAG;
+        ChObjectCell oc;
+        memcpy(&oc.header, cage + off, sizeof(oc.header));
+        if (oc.header.kind == CH_CELL_ARRAY) {
+            ChArrayCell ac;
+            memcpy(&ac, cage + off, sizeof(ac));
+            if ((ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0 || ac.proto != vm->arrayProto || ac.proto == 0u) return 0;
+            off = ac.proto;
+            atom = CH_ATOM_ARRAY_TAG;
+        }
+        memcpy(&oc, cage + off, sizeof(oc));
+        if (oc.header.kind != CH_CELL_OBJECT || (oc.header.flags & (CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) != 0 || oc.proto == 0u) return 0;
+        const ChAbsentCacheEntry *e = &vm->absentCache[CH_ABSENT_CACHE_INDEX(oc.header.extra, atom)];
+        if (e->shapeId != oc.header.extra || e->atomId != atom || e->protoOff != oc.proto || e->epoch != vm->picEpoch) return 0;
+        ChCellHeader ph;
+        memcpy(&ph, cage + oc.proto, sizeof(ph));
+        if (ph.kind != CH_CELL_OBJECT || ph.extra != e->protoShape) return 0;
+        tag = e->pad;
+    }
+    if (tag == 0u || tag >= sizeof(names) / sizeof(names[0])) return 0;
+    char text[24] = "[object ";
+    const uint32_t n = (uint32_t)strlen(names[tag]);
+    memcpy(text + 8, names[tag], n);
+    text[8u + n] = ']';
+    const uint32_t len = n + 9u;
+    const uint32_t dst = vm->nurseryPtr;
+    const uint32_t next = dst + (uint32_t)((sizeof(ChStringInlineCell) + len + 7u) & ~(size_t)7u);
+    if (next > vm->nurseryEnd || next < dst) return 0;
+    vm->nurseryPtr = next;
+    const ChStringInlineCell cell = { { CH_CELL_STRING_INLINE, (uint8_t)(CH_FLAG_ASCII | vm->allocFlags), 0, len }, 0, 0 };
+    memcpy(cage + dst, &cell, sizeof(cell));
+    memcpy(cage + dst + sizeof(cell), text, len);
+    *out = CH_PTAG_STRING | (uint64_t)dst;
+    return 1;
+}
+
+static CH_NOINLINE int ch_random_pool_fill(ChVmState *vm, ChRandomPool **pool) {
+    if (vm->randomPool == NULL) vm->randomPool = (ChRandomPool *)calloc(1u, sizeof(ChRandomPool));
+    *pool = vm->randomPool;
+    if (*pool == NULL || ch_random_bytes((*pool)->bits, sizeof((*pool)->bits)) == 0) return 0;
+    (*pool)->left = CH_RANDOM_POOL_COUNT;
+    return 1;
+}
+
 /* Call-free inline microtask queue push for preserve_none tail-call handlers (falls back when full). */
 CH_HOT_INLINE int ch_interp_queue_microtask_noalloc(ChVmState *vm, uint64_t cb, uint64_t arg0, uint32_t swallow, uint32_t flags) {
     if (__builtin_expect(vm->microtasks == NULL || vm->microtaskTail >= vm->microtaskCap, 0)) return 0;
@@ -8865,7 +9023,18 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
         return ch_interp_string_match_ascii(cage, kind, thisVal, args, argc, out);
     case CH_NATIVE_FAST_STR_SUBSTRING:
     case CH_NATIVE_FAST_STR_SLICE:
-        return ch_interp_string_slice_ascii(vm, kind == CH_NATIVE_FAST_STR_SUBSTRING, thisVal, args, argc, out);
+    case CH_NATIVE_FAST_STR_SUBSTR:
+        return ch_interp_string_slice_ascii(vm, kind, thisVal, args, argc, out);
+    case CH_NATIVE_FAST_STR_CONCAT: {
+        /* The same path as `a + b + c` */
+        if (!ch_is_string(thisVal)) return 0;
+        uint64_t acc = thisVal;
+        for (uint32_t i = 0; i < argc; i++) {
+            if (!ch_concat_str_fast(vm, acc, args[i], &acc)) return 0;
+        }
+        *out = acc;
+        return 1;
+    }
     case CH_NATIVE_FAST_HAS_OWN_PROPERTY:
         return argc >= 1 && ch_ownkey_has_own(vm, thisVal, args[0], out);
     case CH_NATIVE_FAST_OBJECT_HAS_OWN:
@@ -9596,6 +9765,18 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
     }
     case CH_NATIVE_FAST_PROMISE_ALL:
         return ch_interp_promise_all(vm, thisVal, args, argc, out);
+    case CH_NATIVE_FAST_ARRAY_WITH:
+    case CH_NATIVE_FAST_ARRAY_TO_REVERSED:
+    case CH_NATIVE_FAST_ARRAY_TO_SPLICED:
+        return ch_interp_array_changed_copy(vm, kind, thisVal, args, argc, out);
+    case CH_NATIVE_FAST_OBJECT_TO_STRING:
+        return ch_interp_object_to_string(vm, thisVal, out);
+    case CH_NATIVE_FAST_MATH_RANDOM: {
+        ChRandomPool *pool = vm->randomPool;
+        if (__builtin_expect(pool == NULL || pool->left == 0u, 0) && !ch_random_pool_fill(vm, &pool)) return 0;
+        *out = ch_f64_to_u64((double)(pool->bits[--pool->left] >> 11) * 0x1.0p-53);
+        return 1;
+    }
     default:
         return 0;
     }
