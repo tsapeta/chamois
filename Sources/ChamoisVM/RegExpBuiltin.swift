@@ -39,16 +39,16 @@ extension JSVM {
         return readStringUTF16(sv)
     }
 
-    func readStringAsNSString(_ val: JSValue) -> NSString {
-        if isAsciiString(val) {
-            return (readString(val) ?? "") as NSString
-        }
+    /// The UTF-16 units of a string that is not ASCII, and the string for `NSRegularExpression`.
+    /// On Linux and Windows, `string` has U+FFFD for each lone surrogate, so take the text of a match
+    /// from `units`. The positions are the same in both.
+    func readStringForICU(_ val: JSValue) -> (units: [UInt16], string: String) {
         let units = readStringUTF16(val)
-        if units.isEmpty { return "" }
-        return units.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return "" }
-            return NSString(characters: base, length: buf.count)
+        let string = units.withUnsafeBufferPointer { buf -> String in
+            guard let base = buf.baseAddress, !buf.isEmpty else { return "" }
+            return NSString(characters: base, length: buf.count) as String
         }
+        return (units, string)
     }
 
     func allocStringFromUTF16Slice(_ units: [UInt16], start: Int, end: Int) throws -> JSValue {
@@ -245,13 +245,8 @@ extension JSVM {
         return .string(cellPtr)
     }
 
-    func allocStringFromNSString(_ ns: NSString, range: NSRange) throws -> JSValue {
-        if range.length <= 0 { return try allocString("") }
-        var buf = [UInt16](repeating: 0, count: range.length)
-        ns.getCharacters(&buf, range: range)
-        return try buf.withUnsafeBufferPointer { ptr in
-            try allocStringFromUTF16(ptr.baseAddress, count: range.length)
-        }
+    func allocStringFromUTF16(_ units: [UInt16], range: NSRange) throws -> JSValue {
+        try allocStringFromUTF16Slice(units, start: range.location, end: range.location + range.length)
     }
 
     func isRegExpObject(_ val: JSValue) -> Bool {
@@ -1268,17 +1263,15 @@ extension JSVM {
         }
 
         let asciiStr: String
-        let nsStrOpt: NSString?
+        let strUnits: [UInt16]
         let strLen: Int
         if strIsAscii {
             asciiStr = readString(tempRoot(at: strIdx)) ?? ""
-            nsStrOpt = nil
+            strUnits = []
             strLen = asciiStr.utf8.count
         } else {
-            let ns = readStringAsNSString(tempRoot(at: strIdx))
-            nsStrOpt = ns
-            asciiStr = ns as String
-            strLen = ns.length
+            (strUnits, asciiStr) = readStringForICU(tempRoot(at: strIdx))
+            strLen = strUnits.count
         }
 
         var startIdx = 0
@@ -1323,7 +1316,7 @@ extension JSVM {
             } else {
                 let s = strIsAscii
                     ? try allocAsciiSubstring(rootIdx: strIdx, start: r.location, len: r.length)
-                    : try allocStringFromNSString(nsStrOpt!, range: r)
+                    : try allocStringFromUTF16(strUnits, range: r)
                 try arrayPush(arrayVal: tempRoot(at: arrIdx), element: s)
             }
         }
@@ -1342,7 +1335,7 @@ extension JSVM {
                     if r.location != NSNotFound {
                         capturedVal = strIsAscii
                             ? try allocAsciiSubstring(rootIdx: strIdx, start: r.location, len: r.length)
-                            : try allocStringFromNSString(nsStrOpt!, range: r)
+                            : try allocStringFromUTF16(strUnits, range: r)
                         break
                     }
                 }
@@ -1752,9 +1745,9 @@ extension JSVM {
                         targetStr = vm.readString(curStr) ?? ""
                         strLen = targetStr.utf8.count
                     } else {
-                        let ns = vm.readStringAsNSString(curStr)
-                        targetStr = ns as String
-                        strLen = ns.length
+                        let (units, string) = vm.readStringForICU(curStr)
+                        targetStr = string
+                        strLen = units.count
                     }
                     var startIdx = 0
                     if isGlobal || isSticky {
@@ -1903,18 +1896,15 @@ extension JSVM {
                         throw VMError.jsException("SyntaxError: \(error)")
                     }
                     let targetStr: String
-                    let nsStrOpt: NSString?
+                    let strUnits: [UInt16]
                     let sLen: Int
-                    var sUnitsCache: [UInt16]? = nil
                     if strIsAscii {
                         targetStr = vm.readString(curStr) ?? ""
-                        nsStrOpt = nil
+                        strUnits = []
                         sLen = targetStr.utf8.count
                     } else {
-                        let ns = vm.readStringAsNSString(curStr)
-                        nsStrOpt = ns
-                        targetStr = ns as String
-                        sLen = ns.length
+                        (strUnits, targetStr) = vm.readStringForICU(curStr)
+                        sLen = strUnits.count
                     }
                     let matchOpts: NSRegularExpression.MatchingOptions = isSticky
                         ? [.withTransparentBounds, .withoutAnchoringBounds, .anchored]
@@ -1936,8 +1926,7 @@ extension JSVM {
                             if strIsAscii || !fullUnicode {
                                 searchPos = r.location + 1
                             } else {
-                                if sUnitsCache == nil { sUnitsCache = vm.readStringUTF16(vm.tempRoot(at: strIdx)) }
-                                searchPos = JSVM.advanceStringIndex(sUnitsCache!, index: r.location, unicode: true)
+                                searchPos = JSVM.advanceStringIndex(strUnits, index: r.location, unicode: true)
                             }
                         } else {
                             searchPos = r.location + r.length
@@ -1949,7 +1938,7 @@ extension JSVM {
                     for r in ranges {
                         let s = strIsAscii
                             ? try vm.allocAsciiSubstring(rootIdx: strIdx, start: r.location, len: r.length)
-                            : try vm.allocStringFromNSString(nsStrOpt!, range: r)
+                            : try vm.allocStringFromUTF16(strUnits, range: r)
                         try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: s)
                     }
                     return vm.tempRoot(at: arrIdx)
@@ -2207,18 +2196,15 @@ extension JSVM {
                     let curStr = vm.tempRoot(at: strIdx)
                     let strIsAscii = vm.isAsciiString(curStr)
                     let targetStr: String
-                    let nsStrOpt: NSString?
+                    let strUnits: [UInt16]
                     let sLen: Int
-                    var sUnitsCache: [UInt16]? = nil
                     if strIsAscii {
                         targetStr = vm.readString(curStr) ?? ""
-                        nsStrOpt = nil
+                        strUnits = []
                         sLen = targetStr.utf8.count
                     } else {
-                        let ns = vm.readStringAsNSString(curStr)
-                        nsStrOpt = ns
-                        targetStr = ns as String
-                        sLen = ns.length
+                        (strUnits, targetStr) = vm.readStringForICU(curStr)
+                        sLen = strUnits.count
                     }
                     let matchOpts: NSRegularExpression.MatchingOptions = isSticky
                         ? [.withTransparentBounds, .withoutAnchoringBounds, .anchored]
@@ -2241,8 +2227,7 @@ extension JSVM {
                                 if strIsAscii || !fullUnicode {
                                     searchPos = r.location + 1
                                 } else {
-                                    if sUnitsCache == nil { sUnitsCache = vm.readStringUTF16(vm.tempRoot(at: strIdx)) }
-                                    searchPos = JSVM.advanceStringIndex(sUnitsCache!, index: r.location, unicode: true)
+                                    searchPos = JSVM.advanceStringIndex(strUnits, index: r.location, unicode: true)
                                 }
                             } else {
                                 searchPos = r.location + r.length
@@ -2346,7 +2331,7 @@ extension JSVM {
                             }
                         }
                         // General string replacement (with `$` or non-ASCII) directly from NSTextCheckingResult ranges.
-                        let sUnits = sUnitsCache ?? vm.readStringUTF16(vm.tempRoot(at: strIdx))
+                        let sUnits = strIsAscii ? vm.readStringUTF16(vm.tempRoot(at: strIdx)) : strUnits
                         let repUnits = vm.readStringUTF16(repVal)
                         var acc: [UInt16] = []
                         acc.reserveCapacity(sUnits.count + 16)
@@ -2388,7 +2373,7 @@ extension JSVM {
                         return try vm.allocStringFromUTF16Slice(acc, start: 0, end: acc.count)
                     } else {
                         // Functional replacement on pristine RegExp: all matches already collected above.
-                        let sUnits = sUnitsCache ?? vm.readStringUTF16(vm.tempRoot(at: strIdx))
+                        let sUnits = strIsAscii ? vm.readStringUTF16(vm.tempRoot(at: strIdx)) : strUnits
                         var acc: [UInt16] = []
                         acc.reserveCapacity(sUnits.count + 16)
                         var nextPos = 0
@@ -2399,7 +2384,7 @@ extension JSVM {
                             let loopMark = vm.tempRoots.count
                             let mVal = strIsAscii
                                 ? try vm.allocAsciiSubstring(rootIdx: strIdx, start: r0.location, len: r0.length)
-                                : try vm.allocStringFromNSString(nsStrOpt!, range: r0)
+                                : try vm.allocStringFromUTF16(strUnits, range: r0)
                             let mIdx = vm.pushTempRoot(mVal)
                             var capRoots: [Int] = []
                             if nCaps > 0 {
@@ -2411,7 +2396,7 @@ extension JSVM {
                                     } else {
                                         let cv = strIsAscii
                                             ? try vm.allocAsciiSubstring(rootIdx: strIdx, start: cr.location, len: cr.length)
-                                            : try vm.allocStringFromNSString(nsStrOpt!, range: cr)
+                                            : try vm.allocStringFromUTF16(strUnits, range: cr)
                                         capRoots.append(vm.pushTempRoot(cv))
                                     }
                                 }
