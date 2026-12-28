@@ -87,6 +87,26 @@ final class StackGuard {
         if isExhausted { throw Self.error }
     }
 
+    /// True when functions that recurse once for each level of a syntax tree have enough stack for it.
+    /// A loop of the parser can make a deep tree without recursion of its own (`a + b + c + ...`),
+    /// and most functions that visit a tree have no check. This looks at the stack every 256 levels.
+    @inline(__always)
+    func hasRoom(treeDepth: Int) -> Bool {
+        treeDepth & 255 != 0 || hasRoom(bytes: UInt(treeDepth) * Self.bytesPerTreeLevel)
+    }
+
+    #if DEBUG
+    private static let bytesPerTreeLevel: UInt = 8 << 10
+    #else
+    private static let bytesPerTreeLevel: UInt = 1 << 10
+    #endif
+
+    private func hasRoom(bytes: UInt) -> Bool {
+        let address = Self.currentAddress()
+        if address < limit || address - limit < bytes { tripped = true }
+        return !tripped
+    }
+
     static func stackSize() -> UInt { stackBounds().size }
 
     private static func stackBounds() -> (low: UInt, size: UInt) {

@@ -177,6 +177,55 @@ struct CompilerFrontendTests {
         try check(bytecode, objectLiteralExpected, "object literals", aot: aotLib.modulePointer)
     }
 
+    // The parser reads `a + b + c + ...` in a loop, but the tree is one level deeper for each operator.
+    private static let chains: [(name: String, source: @Sendable (Int) -> String, result: @Sendable (Int) -> String)] = [
+        ("+", { "result = (function (y) { return y\(String(repeating: " + y", count: $0)); })(1)" }, { "\($0 + 1)" }),
+        ("+ of strings", { "result = ('a'\(String(repeating: " + 'b'", count: $0))).length" }, { "\($0 + 1)" }),
+        ("- and *", { "result = (function (y) { return y\(String(repeating: " - y * 2", count: $0)); })(1)" }, { "\(1 - 2 * $0)" }),
+        ("||", { "result = (function (y) { return y\(String(repeating: " || y", count: $0)) || 5; })(0)" }, { _ in "5" }),
+        ("&&", { "result = (function (y) { return y\(String(repeating: " && y", count: $0)) && 5; })(1)" }, { _ in "5" }),
+        ("&& and ||", { "result = (function (y) { return y\(String(repeating: " && y || y", count: $0 / 2)) || 5; })(0)" }, { _ in "5" }),
+        ("&& after ||", { "result = (function (y) { return y || y\(String(repeating: " && y", count: min($0, 5000))) || 5; })(0)" }, { _ in "5" }),
+        ("??", { "result = (function (y) { return y\(String(repeating: " ?? y", count: $0)) ?? 5; })(null)" }, { _ in "5" }),
+        ("+ after await", { "(async function (y) { result = await y\(String(repeating: " + y", count: $0)); })(1)" }, { "\($0 + 1)" }),
+        ("**", { "result = (function (y) { return y\(String(repeating: " ** y", count: min($0, 1000))); })(1)" }, { _ in "1" }),
+        ("calls", { "result = (function (y) { return y\(String(repeating: ".m()", count: min($0, 1000))).n; })({ n: 5, m() { return this; } })" }, { _ in "5" }),
+    ]
+
+    @Test("very long chains of operators and calls", arguments: chains.indices)
+    func longChains(index: Int) throws {
+        let (name, source, result) = Self.chains[index]
+        for count in [255, 256, 3000, 20_000] {
+            let vm = JSVM()
+            _ = try vm.evaluate("var result; " + source(count))
+            #expect(try vm.drainMicrotasks())
+            #expect(vm.readString(try vm.evaluate("String(result)")) == result(count), "\(name), \(count)")
+        }
+    }
+
+    @Test("long chains compile on a thread with a small stack")
+    func longChainsOnSmallStack() {
+        final class Results: @unchecked Sendable { var errors: [String] = [] }
+        let results = Results()
+        let ran = ChamoisPlatform.runOnLargeStack(stackBytes: 256 << 10) {
+            for (name, source, _) in Self.chains {
+                do { _ = try JSCompiler.compile(source(3000)) } catch { results.errors.append("\(name): \(error)") }
+            }
+        }
+        #expect(ran)
+        #expect(results.errors == [])
+    }
+
+    @Test("a chain that is too long for the stack gives a compile error", arguments: [" + 1", " || 1", " && 1", " ?? 1", ".a"])
+    func chainsWithoutLimit(link: String) {
+        do {
+            _ = try JSCompiler.compile("var x = {}; x\(String(repeating: link, count: 300_000));")
+            Issue.record("the chain compiled")
+        } catch {
+            #expect("\(error)".contains("nested too deeply"))
+        }
+    }
+
     @Test("Function.prototype.toString of methods gives their source text")
     func methodSourceText() throws {
         for lineEnd in ["\n", "\r\n", "\r", "\u{2028}", "\u{2029}"] {
