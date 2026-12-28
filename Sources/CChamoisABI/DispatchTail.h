@@ -4823,6 +4823,10 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_ret_construct(CH_TC_PARAMS) {
     CH_TC_DISPATCH();
 }
 
+/* ch_tc_microtask_next leaves a queue with this head position to ch_tc_microtask_next_slow, which
+ * must then move the queue to the start of the buffer. Else the two call each other forever. */
+#define CH_MICROTASK_COMPACT_HEAD 255u
+
 static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_microtask_next_slow(CH_TC_PARAMS) {
     for (;;) {
         if (vm->microtaskDrainLimit >= 0 && vm->microtaskDrainCount >= vm->microtaskDrainLimit) {
@@ -4850,7 +4854,7 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_microtask_next_slow(CH
             vm->microtaskDrainCount++;
             continue;
         }
-        if (vm->microtaskHead >= 256u) {
+        if (vm->microtaskHead >= CH_MICROTASK_COMPACT_HEAD) {
             const uint32_t live = vm->microtaskTail - vm->microtaskHead;
             memmove(vm->microtasks, vm->microtasks + vm->microtaskHead, (size_t)live * sizeof(ChMicrotaskEntry));
             vm->microtaskHead = 0u;
@@ -4873,7 +4877,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_microtask_next(CH_TC_PARAMS) {
         return CH_DISPATCH_OK;
     }
     const ChMicrotaskEntry entry = vm->microtasks[vm->microtaskHead];
-    if (__builtin_expect((entry.pad & CH_MICROTASK_FLAG_RESOLVE_PROMISE) != 0u || vm->microtaskHead >= 255u, 0)) {
+    if (__builtin_expect((entry.pad & CH_MICROTASK_FLAG_RESOLVE_PROMISE) != 0u || vm->microtaskHead >= CH_MICROTASK_COMPACT_HEAD, 0)) {
         CH_TC_TAIL(ch_tc_microtask_next_slow);
     }
     if (__builtin_expect(!ch_is_closure(entry.callback), 0)) {
