@@ -3221,7 +3221,6 @@ extension JSVM {
                                let tPtr0 = vm.tempRoot(at: mark).asPtr, !tPtr0.isNull, tPtr0 != fPtr {
                                 let tOc0 = vm.heap.rawPtr(tPtr0).load(as: ChObjectCell.self)
                                 if UInt32(tOc0.header.kind) == CH_CELL_OBJECT,
-                                   tOc0.header.extra != 0,
                                    tOc0.proto == vm.objectProto.raw,
                                    (tOc0.header.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE | CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE | CH_FLAG_PROTO_HOLDER)) == 0 {
                                     mergeTargetShape = tOc0.header.extra

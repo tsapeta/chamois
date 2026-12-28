@@ -1893,7 +1893,8 @@ static int ch_interp_object_assign(ChVmState *vm, uint64_t target, uint64_t src)
 
 /* Multi-source and non-empty-target Object.assign(target, s1, ..., sN) fast path for up to 8
  * plain sources. Pre-validates all sources via assignShapes (for an initially empty target) and
- * assignMergeCache (for non-empty target merges) before mutating target or allocating overflow. */
+ * assignMergeCache (for non-empty target merges, and for an empty target with a different number of
+ * inline slots than the source) before mutating target or allocating overflow. */
 static __attribute__((noinline)) int ch_interp_object_assign_multi(
     ChVmState *vm,
     uint64_t target,
@@ -1971,11 +1972,22 @@ static __attribute__((noinline)) int ch_interp_object_assign_multi(
             const ChAssignShapeEntry *ae = &vm->assignShapes[CH_ASSIGN_SHAPE_INDEX(srcShape)];
             if (ae->shape != srcShape || ae->count == 0u) return 0;
             n = ae->count;
-            if (tInline != sInline && (n > tInline || n > sInline)) return 0;
             if (n > sInline && (sc.overflow == 0u || n - sInline > sOvLen)) return 0;
             stepKind[k] = 1u;
             stepMerge[k] = NULL;
             curShape = srcShape;
+            if (tInline != sInline && (n > tInline || n > sInline)) {
+                /* The source keeps other slots inline than the target, so the target gets a different
+                 * shape with the same properties in the same slots. Swift found it for `{}`. */
+                // @ref LLP 0003#inline-slot-invariance -- two objects with one shape must keep the same slots inline
+                if (vm->assignMergeCache == NULL) return 0;
+                const ChAssignMergeEntry *me = &vm->assignMergeCache[ch_assign_merge_hash(0u, srcShape, (uint16_t)tInline)];
+                if (me->valid == 0u || me->epoch != epoch || me->targetShape != 0u || me->srcShape != srcShape ||
+                    me->targetInlineCap != tInline || me->srcCount != n) {
+                    return 0;
+                }
+                curShape = me->resultShape;
+            }
             if (n > tInline && (n - tInline) > maxOvNeeded) {
                 maxOvNeeded = n - tInline;
             }

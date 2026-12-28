@@ -6429,7 +6429,7 @@ public final class JSVM: GCRootVisitor {
         srcShape: UInt32,
         resultShape: UInt32
     ) {
-        guard targetShape != 0, srcShape != 0, resultShape != 0 else { return }
+        guard srcShape != 0, resultShape != 0 else { return }
         // @ref LLP 0003#dictionary-shapes -- no cache gives a dictionary shape to a second object
         guard !ShapeTable.isDictionary(targetShape),
               !ShapeTable.isDictionary(srcShape),
@@ -6444,9 +6444,11 @@ public final class JSVM: GCRootVisitor {
             srcCount = plainAssignCount(shapeId: srcShape)
             assignShapeCounts[srcShape] = srcCount
         }
-        guard srcCount > 0, srcCount <= CH_ASSIGN_MERGE_MAX_PROPS else { return }
+        // C copies the slots in their order into an empty target, so that entry needs no list of slots.
+        let isEmptyTarget = targetShape == shapes.rootShapeId
+        guard srcCount > 0, isEmptyTarget || srcCount <= CH_ASSIGN_MERGE_MAX_PROPS else { return }
         let propSlots = Int(shapes.propCount(of: resultShape))
-        guard propSlots > 0, propSlots <= 255 else { return }
+        guard propSlots > 0, propSlots <= 255, !isEmptyTarget || propSlots == Int(srcCount) else { return }
         let srcEntries = shapes.orderedEntries(of: srcShape)
         guard srcEntries.count == Int(srcCount) else { return }
 
@@ -6473,6 +6475,13 @@ public final class JSVM: GCRootVisitor {
                       dstSlot < 255, dstAttrs.contains(.writable) else {
                     ok = false
                     break
+                }
+                if isEmptyTarget {
+                    guard Int(dstSlot) == i else {
+                        ok = false
+                        break
+                    }
+                    continue
                 }
                 rawDst[i] = UInt8(dstSlot)
                 if Int(dstSlot) + 1 > maxSlotEnd {

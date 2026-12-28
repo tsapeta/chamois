@@ -745,6 +745,8 @@ typedef struct {
 /* Direct-mapped merge cache for Object.assign(target, src) when target is already non-empty
  * (e.g. Object.assign({}, s1, s2, s3) or Object.assign({ a: 1 }, patch)). Keyed by
  * (targetShape, srcShape, targetInlineCap); stores final resultShape and destination slot indices.
+ * targetShape 0 is an empty target with a different number of inline slots than the source: the slots
+ * are the same as in the source, so dstSlots is not used and srcCount can be up to 255.
  * Zero GC pointers; invalidated via picEpoch. Never caches dictionary shapes. */
 #define CH_ASSIGN_MERGE_CACHE_SIZE 256u
 #define CH_ASSIGN_MERGE_CACHE_MASK 255u
