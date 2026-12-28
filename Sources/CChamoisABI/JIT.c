@@ -398,8 +398,10 @@ static int32_t jit_h_op_binary(ChVmState *vm, uint32_t op, uint64_t lhs, uint64_
     return CH_DISPATCH_OK;
 }
 
+/* `op` CH_OP_MOVE is ToNumeric(val). */
 static int32_t jit_h_op_unary_num(ChVmState *vm, uint32_t op, uint64_t val, uint64_t *outVal) {
     double d = 0.0;
+    if (op == CH_OP_MOVE) return ch_slow_to_numeric(vm, val, outVal);
     if (ch_is_number(val)) {
         d = ch_u64_to_f64(val);
     } else if (ch_may_be_bigint(val)) {
@@ -17433,9 +17435,22 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 uint32_t coldIdx = jc.coldB.len;
                 uint32_t brBack = 0;
                 if (!knS) {
+                    uint32_t valReg = srcReg;
+                    if (srcReg == a && op != CH_OP_NEG && op != CH_OP_BIT_NOT && (w >> 24) == CH_UPDATE_KEEP_OLD) {
+                        /* A postfix update: B gets ToNumeric(old), and the update uses that value. */
+                        e_mov64(&jc.coldB, 0, R_VM);
+                        e_imm32(&jc.coldB, 1, CH_OP_MOVE);
+                        e_load_reg(&jc.coldB, 2, srcReg);
+                        e_add64_imm(&jc.coldB, 3, R_SP, jc.scratch0Off);
+                        e_call_helper(&jc.coldB, (uint32_t)offsetof(ChJitHelpers, opUnaryNum));
+                        e_check_status_cold(&jc, &jc.coldB, 1);
+                        e_ldr64(&jc.coldB, 0, R_SP, jc.scratch0Off);
+                        e_store_reg(&jc.coldB, 0, rb);
+                        valReg = rb;
+                    }
                     e_mov64(&jc.coldB, 0, R_VM);
                     e_imm32(&jc.coldB, 1, op);
-                    e_load_reg(&jc.coldB, 2, srcReg);
+                    e_load_reg(&jc.coldB, 2, valReg);
                     e_add64_imm(&jc.coldB, 3, R_SP, jc.scratch0Off);
                     e_call_helper(&jc.coldB, (uint32_t)offsetof(ChJitHelpers, opUnaryNum));
                     e_check_status_cold(&jc, &jc.coldB, 1);

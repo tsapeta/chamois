@@ -4774,6 +4774,14 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_throw(CH_TC_PARAMS) {
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_inc_reg_slow(CH_TC_PARAMS) {
     uint8_t a = A_OF(w);
     uint64_t v = regs[a];
+    if (CH_KEEPS_OLD(w)) {
+        uint64_t old = CH_ETAG_UNDEFINED;
+        ch_sync_before_slow(vm, fp, ip);
+        CH_TC_HANDLE_STATUS(ch_slow_to_numeric(vm, v, &old));
+        CH_TC_RELOAD_SLOW();
+        regs[B_OF(w)] = old;
+        v = old;
+    }
     if (__builtin_expect(ch_may_be_bigint(v), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
         ch_sync_before_slow(vm, fp, ip);
@@ -4803,6 +4811,14 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_inc_reg(CH_TC_PARAMS) {
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_dec_reg_slow(CH_TC_PARAMS) {
     uint8_t a = A_OF(w);
     uint64_t v = regs[a];
+    if (CH_KEEPS_OLD(w)) {
+        uint64_t old = CH_ETAG_UNDEFINED;
+        ch_sync_before_slow(vm, fp, ip);
+        CH_TC_HANDLE_STATUS(ch_slow_to_numeric(vm, v, &old));
+        CH_TC_RELOAD_SLOW();
+        regs[B_OF(w)] = old;
+        v = old;
+    }
     if (__builtin_expect(ch_may_be_bigint(v), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
         ch_sync_before_slow(vm, fp, ip);

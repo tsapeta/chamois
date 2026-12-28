@@ -166,9 +166,10 @@ enum REPLBytecodeDisassembler {
                 case UInt32(CH_OP_GET_UPVAL.rawValue):
                     operand = "r\(a), up[\(b)]"
                 case UInt32(CH_OP_RET.rawValue), UInt32(CH_OP_THROW.rawValue),
-                     UInt32(CH_OP_INC_REG.rawValue), UInt32(CH_OP_DEC_REG.rawValue),
                      UInt32(CH_OP_LOAD_THIS.rawValue):
                     operand = "r\(a)"
+                case UInt32(CH_OP_INC_REG.rawValue), UInt32(CH_OP_DEC_REG.rawValue):
+                    operand = cOp == Int(CH_UPDATE_KEEP_OLD) ? "r\(a), old=r\(b)" : "r\(a)"
                 case UInt32(CH_OP_LOAD_ARGUMENTS.rawValue):
                     operand = bx == 0xffff ? "r\(a), arguments" : "r\(a), rest[\(bx)..]"
                 case UInt32(CH_OP_NEW_OBJ_BUF.rawValue), UInt32(CH_OP_NEW_ARR_BUF.rawValue):

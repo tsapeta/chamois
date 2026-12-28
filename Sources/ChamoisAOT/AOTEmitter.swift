@@ -3732,6 +3732,29 @@ public enum AOTEmitter {
                     out += "    if (__builtin_expect(ch_is_number(r\(a)), 1)) {\n"
                     out += "        r\(a) = ch_box_arith_result(ch_u64_to_f64(r\(a)) + 1.0);\n"
                     out += "    } else {\n"
+                    if c == Int(CH_UPDATE_KEEP_OLD) {
+                        // The slow path also writes ToNumeric(old value) to B.
+                        out += "        {\n"
+                        emitSpillMask(spillMask, "            ")
+                        out += "            uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                        out += "            int32_t _st = ch_slow_to_numeric(vm, r\(a), &_out);\n"
+                        emitReloadMask(reloadEndMask, "            ")
+                        emitCheckStatus("_st", indent: "            ")
+                        out += "            r\(b) = _out;\n"
+                        out += "        }\n"
+                        out += "        if (__builtin_expect(ch_is_number(r\(b)), 1)) {\n"
+                        out += "            r\(a) = ch_f64_to_u64(ch_u64_to_f64(r\(b)) + 1.0);\n"
+                        out += "        } else {\n"
+                        emitSpillMask(spillMask, "            ")
+                        out += "            uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                        out += "            int32_t _st = ch_slow_binary_op(vm, CH_OP_INC_REG, r\(b), CH_ETAG_UNDEFINED, &_out);\n"
+                        emitReloadMask(reloadEndMask, "            ")
+                        emitCheckStatus("_st", indent: "            ")
+                        out += "            r\(a) = _out;\n"
+                        out += "        }\n"
+                        out += "    }\n"
+                        break
+                    }
                     out += "        double _n = 0.0;\n"
                     out += "        if (__builtin_expect(ch_try_prim_to_number(r\(a), &_n), 1)) {\n"
                     out += "            r\(a) = ch_f64_to_u64(_n + 1.0);\n"
@@ -3859,6 +3882,29 @@ public enum AOTEmitter {
                     out += "    if (__builtin_expect(ch_is_number(r\(a)), 1)) {\n"
                     out += "        r\(a) = ch_box_arith_result(ch_u64_to_f64(r\(a)) - 1.0);\n"
                     out += "    } else {\n"
+                    if c == Int(CH_UPDATE_KEEP_OLD) {
+                        // The slow path also writes ToNumeric(old value) to B.
+                        out += "        {\n"
+                        emitSpillMask(spillMask, "            ")
+                        out += "            uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                        out += "            int32_t _st = ch_slow_to_numeric(vm, r\(a), &_out);\n"
+                        emitReloadMask(reloadEndMask, "            ")
+                        emitCheckStatus("_st", indent: "            ")
+                        out += "            r\(b) = _out;\n"
+                        out += "        }\n"
+                        out += "        if (__builtin_expect(ch_is_number(r\(b)), 1)) {\n"
+                        out += "            r\(a) = ch_f64_to_u64(ch_u64_to_f64(r\(b)) - 1.0);\n"
+                        out += "        } else {\n"
+                        emitSpillMask(spillMask, "            ")
+                        out += "            uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                        out += "            int32_t _st = ch_slow_binary_op(vm, CH_OP_DEC_REG, r\(b), CH_ETAG_UNDEFINED, &_out);\n"
+                        emitReloadMask(reloadEndMask, "            ")
+                        emitCheckStatus("_st", indent: "            ")
+                        out += "            r\(a) = _out;\n"
+                        out += "        }\n"
+                        out += "    }\n"
+                        break
+                    }
                     out += "        double _n = 0.0;\n"
                     out += "        if (__builtin_expect(ch_try_prim_to_number(r\(a), &_n), 1)) {\n"
                     out += "            r\(a) = ch_f64_to_u64(_n - 1.0);\n"
@@ -7236,6 +7282,14 @@ public enum AOTEmitter {
                 case UInt32(CH_OP_INC_REG.rawValue):
                     out += "            if (__builtin_expect(ch_is_number(r\(ba)), 1)) { r\(ba) = ch_f64_to_u64_nonan(ch_u64_to_f64(r\(ba)) + 1.0); }\n"
                     out += "            else {\n"
+                    if bIns.c == Int(CH_UPDATE_KEEP_OLD) {
+                        out += spillCode(scalarRegs: scalarRegs, indent: "                ")
+                        out += "                uint64_t _old = CH_ETAG_UNDEFINED;\n"
+                        out += "                int32_t _stOld = ch_slow_to_numeric(vm, r\(ba), &_old);\n"
+                        out += reloadCode(scalarRegs: scalarRegs, indent: "                ")
+                        out += checkStatusCode("_stOld", indent: "                ")
+                        out += "                r\(bIns.b) = r\(ba) = _old;\n"
+                    }
                     out += spillCode(scalarRegs: scalarRegs, indent: "                ")
                     out += "                uint64_t _out = CH_ETAG_UNDEFINED;\n"
                     out += "                int32_t _st = ch_slow_binary_op(vm, CH_OP_INC_REG, r\(ba), CH_ETAG_UNDEFINED, &_out);\n"
@@ -7246,6 +7300,14 @@ public enum AOTEmitter {
                 case UInt32(CH_OP_DEC_REG.rawValue):
                     out += "            if (__builtin_expect(ch_is_number(r\(ba)), 1)) { r\(ba) = ch_f64_to_u64_nonan(ch_u64_to_f64(r\(ba)) - 1.0); }\n"
                     out += "            else {\n"
+                    if bIns.c == Int(CH_UPDATE_KEEP_OLD) {
+                        out += spillCode(scalarRegs: scalarRegs, indent: "                ")
+                        out += "                uint64_t _old = CH_ETAG_UNDEFINED;\n"
+                        out += "                int32_t _stOld = ch_slow_to_numeric(vm, r\(ba), &_old);\n"
+                        out += reloadCode(scalarRegs: scalarRegs, indent: "                ")
+                        out += checkStatusCode("_stOld", indent: "                ")
+                        out += "                r\(bIns.b) = r\(ba) = _old;\n"
+                    }
                     out += spillCode(scalarRegs: scalarRegs, indent: "                ")
                     out += "                uint64_t _out = CH_ETAG_UNDEFINED;\n"
                     out += "                int32_t _st = ch_slow_binary_op(vm, CH_OP_DEC_REG, r\(ba), CH_ETAG_UNDEFINED, &_out);\n"

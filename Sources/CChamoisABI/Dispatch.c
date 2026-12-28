@@ -11940,6 +11940,11 @@ uint32_t ch_string_utf16_len(uint8_t *cage, uint32_t strOff) {
 #define A_OF(w)    ((uint8_t)(((w) >> 8) & 0xffu))
 #define B_OF(w)    ((uint8_t)(((w) >> 16) & 0xffu))
 #define C_OF(w)    ((uint8_t)(((w) >> 24) & 0xffu))
+/* The word `w` of a slow path is an update that keeps the old value. The B and C fields of a fused
+ * word can hold a jump offset, and the compiler sets CH_UPDATE_KEEP_OLD only in words that the fusion
+ * pass leaves alone. */
+#define CH_KEEPS_OLD(w) \
+    ((OP_OF(w) == CH_OP_INC_REG || OP_OF(w) == CH_OP_DEC_REG) && C_OF(w) == CH_UPDATE_KEEP_OLD)
 #define BX_OF(w)   ((uint16_t)((w) >> 16))
 #define SBX_OF(w)  ((int16_t)((uint16_t)((w) >> 16)))
 
@@ -11949,7 +11954,8 @@ uint32_t ch_string_utf16_len(uint8_t *cage, uint32_t strOff) {
  * jumps into the second instruction still work, and a fused handler can fall back to the canonical
  * handler of its first instruction at any time. Canonical bytecode and AOT input never contain them.
  * One exception: an INC_REG fused with the JMP after it also stores the JMP's offset in its B and C
- * fields, which INC_REG does not use, so the handler finds the jump target without loading the JMP. */
+ * fields, so the handler finds the jump target without loading the JMP. An INC_REG or DEC_REG that uses
+ * these fields itself (CH_UPDATE_KEEP_OLD) stays canonical. */
 enum {
     /* Compare (LT ... STRICT_NEQ, in canonical order) + JMP_FALSE on the compare's result register. */
     CH_XOP_LT_JF = CH_OP_COUNT,
@@ -15746,6 +15752,14 @@ L_inc_reg: {
     CH_SLOW_PATH_BARRIER();
     uint8_t a = A_OF(w);
     uint64_t v = regs[a];
+    if (CH_KEEPS_OLD(w)) {
+        uint64_t old = CH_ETAG_UNDEFINED;
+        ch_sync_before_slow(vm, fp, ip);
+        HANDLE_STATUS(ch_slow_to_numeric(vm, v, &old));
+        cage = vm->cageBase;
+        regs[B_OF(w)] = old;
+        v = old;
+    }
     if (__builtin_expect(ch_may_be_bigint(v), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
         ch_sync_before_slow(vm, fp, ip);
@@ -15898,6 +15912,14 @@ L_dec_reg: {
     CH_SLOW_PATH_BARRIER();
     uint8_t a = A_OF(w);
     uint64_t v = regs[a];
+    if (CH_KEEPS_OLD(w)) {
+        uint64_t old = CH_ETAG_UNDEFINED;
+        ch_sync_before_slow(vm, fp, ip);
+        HANDLE_STATUS(ch_slow_to_numeric(vm, v, &old));
+        cage = vm->cageBase;
+        regs[B_OF(w)] = old;
+        v = old;
+    }
     if (__builtin_expect(ch_may_be_bigint(v), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
         ch_sync_before_slow(vm, fp, ip);
@@ -17586,12 +17608,14 @@ int32_t chamois_verify_and_scan_atoms(
             case CH_OP_LOAD_INT:
             case CH_OP_LOAD_IMM:
             case CH_OP_LOAD_THIS:
-            case CH_OP_INC_REG:
-            case CH_OP_DEC_REG:
             case CH_OP_RET:
             case CH_OP_THROW:
             case CH_OP_LOAD_ARGUMENTS:
                 if (__builtin_expect(a >= nr, 0)) return 5;
+                break;
+            case CH_OP_INC_REG:
+            case CH_OP_DEC_REG:
+                if (__builtin_expect(a >= nr || b >= nr, 0)) return 5;
                 break;
             case CH_OP_LOAD_STR:
                 if (__builtin_expect(a >= nr || bx >= stringCount, 0)) return 6;
@@ -18619,6 +18643,7 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
             break;
         }
         case CH_OP_INC_REG:
+            if (C_OF(w1) != 0u) break; /* CH_UPDATE_KEEP_OLD */
             if (op2 == CH_OP_GET_ELEM && C_OF(w2) == A_OF(w1) && B_OF(w2) != A_OF(w1)) {
                 const uint32_t pc3 = pc2 + len2;
                 if (pc3 < codeLen && OP_OF(code[pc3]) == CH_OP_ADD &&
@@ -18676,6 +18701,7 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
             }
             break;
         case CH_OP_DEC_REG:
+            if (C_OF(w1) != 0u) break; /* CH_UPDATE_KEEP_OLD */
             if (op2 == CH_OP_LOAD_INT && A_OF(w2) != A_OF(w1) && pc2 + 2u < codeLen) {
                 const uint32_t w3 = code[pc2 + 1u];
                 const uint32_t op3 = OP_OF(w3);
@@ -18999,8 +19025,8 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
         }
 
         if (fused != 0) {
-            if (op1 == CH_OP_INC_REG) {
-                /* INC_REG + JMP: B and C (unused by INC_REG) carry the JMP's offset. */
+            if (op1 == CH_OP_INC_REG && op2 == CH_OP_JMP) {
+                /* INC_REG + JMP: B and C (unused by this INC_REG) carry the JMP's offset. */
                 code[pc] = ((uint32_t)(uint16_t)SBX_OF(w2) << 16) | (w1 & 0xff00u) | fused;
             } else {
                 code[pc] = (w1 & ~0xffu) | fused;

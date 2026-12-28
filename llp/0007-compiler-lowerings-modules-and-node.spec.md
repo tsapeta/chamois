@@ -36,6 +36,14 @@
 - **Commands of a generator step function `(cmd, value)`:** 0 is `next` or a fulfilled `await`, 1 is `return`, 2 is `throw`, and 4 is a rejected `await`. The step function of an `async` function gets `(value, isThrow)`.
 - **No suspension point, no step function:** An `async` function without `await` runs its body in place, in a `try` block that gives a rejected promise.
 
+## Postfix Updates
+
+The value of `x++` and `x--` is ToNumeric of the old value, not the old value. `JSCompiler.emitUpdateExpr` emits two instructions for all targets: `MOVE old, x` and `INC_REG x, old` (or `DEC_REG`) with operand C = `CH_UPDATE_KEEP_OLD`.
+- **Operand B is an output of the slow path only.** For a number, the copy that `MOVE` made is already correct, so the fast path of `INC_REG` ignores B and C. For each other type, the slow path converts the old value one time, writes it to B, and then writes the new value to A. A second conversion would call `valueOf` twice.
+- **C = 0** is the form without a used old value (`++x`, `x++;`). Older `.chbc` files have only this form.
+- Passes that find the registers that an instruction uses must treat B as read and written when C is `CH_UPDATE_KEEP_OLD`. The interpreter fuses only the form with C = 0, because a fused `INC_REG` + `JMP` keeps its jump offset in B and C.
+- `ch_slow_to_numeric` calls `binaryOp` with `CH_OP_MOVE`, which means ToNumeric for this callback.
+
 ## Assignments in Try Blocks
 
 The compiler evaluates `x = <expr>` directly into the register of the local variable `x` when it can (`canEmitIntoLocal`). Some expressions write their target before their last operation: an array literal makes the array first, and `a && b` writes `a`. In a `try` block, a `catch` or `finally` block, or the code after it, can then see the incomplete value (`let r = null; try { r = [f(), g()] } catch {} return r`). So a variable from outside of the `try` gets such a value through a temporary register. `writesTargetLast` lists the expressions that do not need this. Add an expression to that list only when its code cannot throw after the first write of the target.

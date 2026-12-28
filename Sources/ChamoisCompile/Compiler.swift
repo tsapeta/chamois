@@ -6167,13 +6167,13 @@ public final class JSCompiler {
                  UInt32(CH_OP_NEW_ARR_BUF.rawValue), UInt32(CH_OP_NEW_CLOSURE.rawValue),
                  UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_GET_GLOBAL.rawValue),
                  UInt32(CH_OP_SET_GLOBAL.rawValue), UInt32(CH_OP_RET.rawValue),
-                 UInt32(CH_OP_THROW.rawValue), UInt32(CH_OP_INC_REG.rawValue),
-                 UInt32(CH_OP_DEC_REG.rawValue), UInt32(CH_OP_LOAD_THIS.rawValue),
+                 UInt32(CH_OP_THROW.rawValue), UInt32(CH_OP_LOAD_THIS.rawValue),
                  UInt32(CH_OP_LOAD_ARGUMENTS.rawValue),
                  UInt32(CH_OP_SWITCH_INT.rawValue), UInt32(CH_OP_SWITCH_STR.rawValue):
                 if a + 1 > maxUsed { maxUsed = a + 1 }
             case UInt32(CH_OP_MOVE.rawValue), UInt32(CH_OP_NEG.rawValue),
                  UInt32(CH_OP_NOT.rawValue), UInt32(CH_OP_BIT_NOT.rawValue),
+                 UInt32(CH_OP_INC_REG.rawValue), UInt32(CH_OP_DEC_REG.rawValue),
                  UInt32(CH_OP_GET_PROP.rawValue), UInt32(CH_OP_SET_PROP.rawValue),
                  UInt32(CH_OP_GET_LENGTH.rawValue), UInt32(CH_OP_ARRAY_PUSH.rawValue),
                  UInt32(CH_OP_NEW_CELL.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue),
@@ -8903,17 +8903,30 @@ public final class JSCompiler {
         if case .identifier(let name) = target, fb.isStrict && (name == "eval" || name == "arguments") {
             throw CompileError.codegenError("SyntaxError: Assignment to eval or arguments is not allowed in strict mode")
         }
-        // Fast path for `i++` / `++i` / `--i` (and unused `i--`) on unboxed non-const local register
+        let op = isIncrement ? CH_OP_INC_REG : CH_OP_DEC_REG
+        /// The update of a postfix expression whose value is in `old`, a copy of `reg`.
+        /// @ref LLP 0007#postfix-updates -- the value is ToNumeric(old)
+        func emitPostfixUpdate(_ reg: UInt8, old: UInt8) {
+            fb.emit(Insn.abc(op, a: reg, b: old, c: UInt8(CH_UPDATE_KEEP_OLD)))
+        }
+        // Fast path for an unboxed non-const local register.
         if case .identifier(let name) = target,
            !fb.needsWithLookup(name), !fb.needsEvarLookup(name),
-           let local = fb.lookupLocal(name), !local.isBoxed, !local.isConst, !local.isUninitialized,
-           (isIncrement || isPrefix || resultUnused) {
-            if !isPrefix && !resultUnused && dst != local.reg {
+           let local = fb.lookupLocal(name), !local.isBoxed, !local.isConst, !local.isUninitialized {
+            if isPrefix || resultUnused {
+                fb.emit(Insn.abc(op, a: local.reg))
+                if !resultUnused && dst != local.reg {
+                    fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: local.reg))
+                }
+            } else if dst != local.reg {
                 fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: local.reg))
-            }
-            fb.emit(Insn.abc(isIncrement ? CH_OP_INC_REG : CH_OP_DEC_REG, a: local.reg))
-            if isPrefix && !resultUnused && dst != local.reg {
-                fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: local.reg))
+                emitPostfixUpdate(local.reg, old: dst)
+            } else {
+                // `x = x++`: the variable keeps the old value (as a number or BigInt).
+                let newReg = try fb.allocReg()
+                fb.emit(Insn.abc(CH_OP_MOVE, a: newReg, b: dst))
+                emitPostfixUpdate(newReg, old: dst)
+                fb.nextReg = savedReg
             }
             return
         }
@@ -8921,17 +8934,12 @@ public final class JSCompiler {
         // incremented in place.
         let oldReg = try fb.allocReg()
         let newReg = isPrefix ? oldReg : try fb.allocReg()
-        func emitCopyOldToNew() {
-            if newReg != oldReg { fb.emit(Insn.abc(CH_OP_MOVE, a: newReg, b: oldReg)) }
-        }
-        func emitNumericCoerceIfPostfix() throws {
-            if !isPrefix {
-                let cSaved = fb.nextReg
-                let base = try fb.allocContiguous(2)
-                try emitExpr(.identifier("__ch_to_numeric"), into: base, fb: fb)
-                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: oldReg))
-                fb.emit(Insn.abc(CH_OP_CALL, a: oldReg, b: base, c: 1))
-                fb.nextReg = cSaved
+        func emitUpdate() {
+            if isPrefix {
+                fb.emit(Insn.abc(op, a: newReg))
+            } else {
+                fb.emit(Insn.abc(CH_OP_MOVE, a: newReg, b: oldReg))
+                emitPostfixUpdate(newReg, old: oldReg)
             }
         }
         switch target {
@@ -8945,9 +8953,7 @@ public final class JSCompiler {
                 fb.emit(Insn.abc(CH_OP_GET_PROP, a: oldReg, b: objReg))
                 fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
             }
-            try emitNumericCoerceIfPostfix()
-            emitCopyOldToNew()
-            fb.emit(Insn.abc(isIncrement ? CH_OP_INC_REG : CH_OP_DEC_REG, a: newReg))
+            emitUpdate()
             let atom = internAtom(prop)
             let ic = fb.allocIC()
             fb.emit(Insn.abc(CH_OP_SET_PROP, a: objReg, b: newReg))
@@ -8959,9 +8965,7 @@ public final class JSCompiler {
             try emitExpr(idx, into: keyReg, fb: fb)
             try emitToPropKey(from: keyReg, expr: idx, into: keyReg, fb: fb, requireObjReg: objReg)
             fb.emit(Insn.abc(CH_OP_GET_ELEM, a: oldReg, b: objReg, c: keyReg))
-            try emitNumericCoerceIfPostfix()
-            emitCopyOldToNew()
-            fb.emit(Insn.abc(isIncrement ? CH_OP_INC_REG : CH_OP_DEC_REG, a: newReg))
+            emitUpdate()
             fb.emit(Insn.abc(CH_OP_SET_ELEM, a: objReg, b: keyReg, c: newReg))
         case .privateMember(let obj, let pName):
             let mKeyExpr = try resolvePrivateKey(pName)
@@ -8973,9 +8977,7 @@ public final class JSCompiler {
             try emitExpr(mKeyExpr, into: gBase &+ 2, fb: fb)
             fb.emit(Insn.abc(CH_OP_CALL, a: oldReg, b: gBase, c: 2))
             fb.nextReg = objReg &+ 1
-            try emitNumericCoerceIfPostfix()
-            emitCopyOldToNew()
-            fb.emit(Insn.abc(isIncrement ? CH_OP_INC_REG : CH_OP_DEC_REG, a: newReg))
+            emitUpdate()
             let tmpRet = try fb.allocReg()
             let sBase = try fb.allocContiguous(4)
             try emitExpr(.identifier("__ch_priv_set"), into: sBase, fb: fb)
@@ -9001,9 +9003,7 @@ public final class JSCompiler {
             fb.emit(Insn.abc(CH_OP_MOVE, a: gBase &+ 3, b: keyReg))
             fb.emit(Insn.abc(CH_OP_CALL, a: oldReg, b: gBase, c: 3))
             fb.nextReg = superBaseReg &+ 1
-            try emitNumericCoerceIfPostfix()
-            emitCopyOldToNew()
-            fb.emit(Insn.abc(isIncrement ? CH_OP_INC_REG : CH_OP_DEC_REG, a: newReg))
+            emitUpdate()
             let tmpRet = try fb.allocReg()
             let sBase = try fb.allocContiguous(6)
             try emitExpr(.identifier("__ch_super_set_base"), into: sBase, fb: fb)
@@ -9023,9 +9023,7 @@ public final class JSCompiler {
             fb.patchJump(at: jFallback1, target: fb.code.count)
             try emitPlainIdentifierLoad(name, into: oldReg, fb: fb, savedReg: fb.nextReg)
             fb.patchJump(at: jAfterGet, target: fb.code.count)
-            try emitNumericCoerceIfPostfix()
-            emitCopyOldToNew()
-            fb.emit(Insn.abc(isIncrement ? CH_OP_INC_REG : CH_OP_DEC_REG, a: newReg))
+            emitUpdate()
             let jFallback2 = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: objReg, sbx: 0))
             try emitWithSet(objReg: objReg, name: name, valReg: newReg, fb: fb)
             let jAfterSet = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
@@ -9034,9 +9032,7 @@ public final class JSCompiler {
             fb.patchJump(at: jAfterSet, target: fb.code.count)
         default:
             try emitExpr(target, into: oldReg, fb: fb)
-            try emitNumericCoerceIfPostfix()
-            emitCopyOldToNew()
-            fb.emit(Insn.abc(isIncrement ? CH_OP_INC_REG : CH_OP_DEC_REG, a: newReg))
+            emitUpdate()
             try emitStore(target: target, valueReg: newReg, fb: fb)
         }
         let resultReg = isPrefix ? newReg : oldReg

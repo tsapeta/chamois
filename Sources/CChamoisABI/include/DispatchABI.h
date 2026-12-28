@@ -964,7 +964,7 @@ enum ChOpcode {
     CH_OP_ENTER_TRY = 52,     /* push handler: a = excReg, sbx = relative offset to catch */
     CH_OP_LEAVE_TRY = 53,     /* pop handler */
 
-    CH_OP_INC_REG = 54,       /* a = a + 1.0 */
+    CH_OP_INC_REG = 54,       /* a = ToNumeric(a) + 1 (see CH_UPDATE_KEEP_OLD) */
     CH_OP_LOAD_THIS = 55,     /* a = fp->thisVal */
     CH_OP_INSTANCEOF = 56,    /* a = (b instanceof c) */
     CH_OP_SET_PROTO = 57,     /* set [[Prototype]] of obj(a) to proto(b) */
@@ -980,6 +980,12 @@ enum ChOpcode {
     CH_OP_TAIL_CALL = 67,      /* proper tail call (callee=b, this=b+1, argc=c, fallback dst=a); always followed by CH_OP_RET a */
     CH_OP_COUNT = 68
 };
+
+/* Operand C of INC_REG and DEC_REG: the value of a postfix update (`x++`) is ToNumeric of the old value.
+ * The compiler copies the old value to register B before the update. For a number, that copy is the
+ * result. For each other value, the update also writes ToNumeric(old) to B. Fast paths for numbers
+ * ignore B and C. @ref LLP 0007#postfix-updates -- slow paths must write B */
+#define CH_UPDATE_KEEP_OLD 1u
 
 /* Total 32-bit word length of a canonical bytecode instruction from word 0 alone. */
 static inline uint32_t ch_insn_word_count(uint32_t w) {
@@ -3013,6 +3019,18 @@ static inline int ch_is_cell(uint64_t v) {
 
 static inline int ch_may_be_bigint(uint64_t v) {
     return ch_is_cell(v) || ch_is_object(v) || ch_is_closure(v);
+}
+
+/* ToNumeric(v): the old value of a postfix update (see CH_UPDATE_KEEP_OLD). */
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_to_numeric(ChVmState *vm, uint64_t v, uint64_t *outVal) {
+    double n = 0.0;
+    if (!ch_try_prim_to_number(v, &n)) {
+        if (ch_may_be_bigint(v)) return vm->ops.binaryOp(vm, CH_OP_MOVE, v, CH_ETAG_UNDEFINED, outVal);
+        const int32_t st = vm->ops.toNumber(vm, v, &n);
+        if (st != CH_DISPATCH_OK) return st;
+    }
+    *outVal = ch_f64_to_u64(n);
+    return CH_DISPATCH_OK;
 }
 
 static inline uint32_t ch_as_ptr(uint64_t v) {

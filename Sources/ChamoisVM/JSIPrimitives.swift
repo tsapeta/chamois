@@ -681,13 +681,18 @@ extension JSVM {
         let rIdx = pushTempRoot(rhs)
         defer { popTempRoots(to: mark) }
 
-        // Unary BigInt ops (apply ToPrimitive(hint: number) first for wrapped BigInt objects)
+        // Unary BigInt ops (apply ToPrimitive(hint: number) first for wrapped BigInt objects).
+        // CH_OP_MOVE is ToNumeric (`ch_slow_to_numeric`).
         if op == UInt32(CH_OP_NEG.rawValue) || op == UInt32(CH_OP_BIT_NOT.rawValue) ||
+           op == UInt32(CH_OP_MOVE.rawValue) ||
            op == UInt32(CH_OP_INC_REG.rawValue) || op == UInt32(CH_OP_DEC_REG.rawValue) {
             var v = tempRoot(at: lIdx)
             if v.isObject || v.isClosure {
                 v = try toPrimitiveThrowing(v, hint: .number)
                 tempRoots[lIdx] = v
+            }
+            if op == UInt32(CH_OP_MOVE.rawValue) {
+                return isBigIntValue(v) ? v : .number(try toNumberThrowing(v))
             }
             if op == UInt32(CH_OP_NEG.rawValue) {
                 guard var p = readBigIntParts(v) else {
