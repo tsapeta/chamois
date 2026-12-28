@@ -115,9 +115,10 @@ private let iterationProtocolScript = #"""
       () => Object.getPrototypeOf(""[Symbol.iterator]()).next.call({}), () => { const n = ""[Symbol.iterator]().next; return [n.call("ab"[Symbol.iterator]()), t(() => n.call([].values()))]; }, () => { const it = "ab"[Symbol.iterator](); return [Object.keys(it), Object.prototype.toString.call(it), JSON.stringify(it), it[Symbol.iterator]() === it]; }, () => String.prototype[Symbol.iterator].call(12).next(), () => String.prototype[Symbol.iterator].call(null), () => [...String.prototype[Symbol.iterator].call({ toString: () => "ts" })],
     ]);
 
-    // Deep nesting and long lives of iterators.
+    // Deep nesting and long lives of iterators. Each level of `yield*` needs up to 29 KiB of native stack in
+    // debug builds with the fallback interpreter, and threads on Windows have 1 MiB.
     section("nested", [
-      () => { const f = (n) => n === 0 ? [0] : [...f(n - 1).values(), n]; return f(30); }, () => { const deep = { [Symbol.iterator]() { return [...deep][Symbol.iterator](); } }; return [...deep]; }, () => { const f = (n) => ({ *[Symbol.iterator]() { if (n) yield* f(n - 1); yield n; } }); return [...f(40)].length; },
+      () => { const f = (n) => n === 0 ? [0] : [...f(n - 1).values(), n]; return f(30); }, () => { const deep = { [Symbol.iterator]() { return [...deep][Symbol.iterator](); } }; return [...deep]; }, () => { const f = (n) => ({ *[Symbol.iterator]() { if (n) yield* f(n - 1); yield n; } }); return [...f(15)].length; },
       () => { const its = []; for (let i = 0; i < 60; i++) { its.push(("k" + i + "é😀")[Symbol.iterator](), new Map([[i, i + 0.5]]).entries(), [i + 0.25, "v" + i].entries()); its[i].next(); } junk(200); return sum(its.map((it) => [...it].flat().join())); },
       () => { const all = []; for (let r = 0; r < 40; r++) { const x = big(20, (i) => "r" + r + "i" + i); all.push(...x.keys(), ...Array.from(x.values(), (v) => ({ v }).v), ...("s" + r + "é").split(""), ...[..."t" + r + "ü"]); } return [all.length, sum(all)]; },
     ]);
@@ -136,7 +137,7 @@ private let iterationProtocolExpected = #"""
     builtins {3:"three",a:1,b:{x:2},4.5:null} | {x:2,__proto__:3} | {1:2} | TypeError | {a:"b"} | 199.25 | {a:"b",c:undefined} | {odd:[1,3,5],even:[2,4]} | {1:["a","é","a"],2:["😀"]} | {0:[1.5],1:[2]} | [null,["toString","__proto__"],[1,3]] | [1,2] | {undefined:[1],null:[2],1.5:[3]} | [1,"é"] | [1,1] | [1,undefined,2] | ["a","b","c"] | [] | 4 | ["a","b"] | [[5,"b","c","d"],["a","b","c"]] | {0:1,1:2,2:44} | {0:0.5,1:1} | {0:7,1:7,2:7,3:7} | 4 | 3 | "helo" | [1,2]
     iterator helpers ["a!","b!","3!","4.5!"] | [1,"two",3.5] | ["a","é","😀"] | [6,7] | [1,10,2,20] | 6 | [1,2] | [1,2] | TypeError | true
     changed prototypes [["a","b",3,4.5],["a","b",3,4.5],10] | [["a!","é!"],["a!","b!"],["a","b"]] | [0,0,0] | [[3],[2],1] | [["a","b",3,4.5],["a","b",3,4.5]] | [] | [] | [7] | [0,1,2] | [4,["a","b"],[1,2]] | TypeError | [{value:"a",done:false},"TypeError"] | [[],"[object String Iterator]","{}",true] | {value:"1",done:false} | TypeError | ["t","s"]
-    nested [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30] | RangeError | 41 | 241453 | [1900,177453]
+    nested [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30] | RangeError | 16 | 241453 | [1900,177453]
     """#
 
 @Suite("Iteration Protocol")
