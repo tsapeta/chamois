@@ -2423,7 +2423,10 @@ public enum AOTEmitter {
                 out += "        vm->fp = fp;\n"
                 out += "        uint64_t _ao = CH_ETAG_UNDEFINED;\n"
                 out += "        int32_t _stA0 = ch_slow_new_arguments(vm, fp, 0xffffu, &_ao);\n"
+                // The allocation can move the closure, `this`, and the arguments.
                 out += "        cage = vm->cageBase;\n"
+                out += "        _curClOff = fp->closure;\n"
+                out += "        CH_RELOAD_THIS();\n"
                 for p in 0..<Int(fn.numParams) where scalarRegs.contains(p) {
                     out += "        r\(p) = fregs[\(p)];\n"
                 }

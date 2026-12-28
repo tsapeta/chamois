@@ -213,6 +213,34 @@ struct JITHelperRootingTests {
         #expect(aot.readString(value) == expected)
     }
 
+    /// AOT code makes the `arguments` object at the start of the function when the arguments are not in
+    /// the register stack (calls from Swift). A GC at that point moves the closure, and then the code
+    /// must read the captured variables from the new address.
+    @Test func aotReadsTheClosureAgainAfterArgumentsObject() throws {
+        let script = #"""
+            (function () {
+                const make = (log) => function () { return typeof log + arguments.length; };
+                const out = [];
+                for (let i = 0; i < 20; i++) {
+                    out.push(...Object.keys(Object.groupBy([1.5], make([i]))), [1, 2].reduceRight(make([i])));
+                    out.push(Reflect.apply(make([i]), null, ["x", { i }]));
+                }
+                return [...new Set(out)].join();
+            })()
+            """#
+        let bytecode = try JSCompiler.compile(script, moduleName: "aot_arguments")
+        let lib = try ClangAOTDriver.compileAndLoad(bytecode, ubsan: true)
+        try withExtendedLifetime(lib) {
+            for (nurseryBytes, gcStress) in [(4 * 1024 * 1024, false), (4096, false), (32_768, true)] {
+                let vm = JSVM(nurseryBytes: nurseryBytes, oldSemiSpaceBytes: 4 * 1024 * 1024)
+                vm.heap.gcStress = gcStress
+                let loaded = try vm.loadModule(bytecode)
+                try vm.registerAOTModule(lib.modulePointer, for: loaded)
+                #expect(vm.readString(try vm.run(loaded)) == "object2,object4")
+            }
+        }
+    }
+
     @Test func aotMatchesNode() throws {
         let bytecode = try JSCompiler.compile(rootingChecksScript, moduleName: "rooting_checks")
         let lib = try ClangAOTDriver.compileAndLoad(bytecode, ubsan: true)
