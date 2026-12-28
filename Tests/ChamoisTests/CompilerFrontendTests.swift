@@ -204,13 +204,18 @@ struct CompilerFrontendTests {
         }
     }
 
-    @Test("long chains compile on a thread with a small stack")
-    func longChainsOnSmallStack() {
+    // The compiler first tries the stack of the thread, and then a thread with a stack of 256 MiB. The first
+    // try must stop before the stack overflows, for all sizes (threads of GitHub runners have 16 MiB).
+    @Test("long chains compile on threads with all stack sizes", arguments: [256, 1024, 3 << 10, 8 << 10, 16 << 10, 24 << 10, 48 << 10])
+    func longChainsOnThreads(stackKiB: Int) {
         final class Results: @unchecked Sendable { var errors: [String] = [] }
         let results = Results()
-        let ran = ChamoisPlatform.runOnLargeStack(stackBytes: 256 << 10) {
+        let ran = ChamoisPlatform.runOnLargeStack(stackBytes: stackKiB << 10) {
             for (name, source, _) in Self.chains {
                 do { _ = try JSCompiler.compile(source(3000)) } catch { results.errors.append("\(name): \(error)") }
+            }
+            for depth in [40, 200, 320] {
+                do { _ = try JSCompiler.compile("var f = \(String(repeating: "a => ", count: depth))1") } catch { results.errors.append("\(depth) functions: \(error)") }
             }
         }
         #expect(ran)

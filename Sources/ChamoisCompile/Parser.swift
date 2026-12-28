@@ -93,12 +93,18 @@ public struct Parser {
     let stackGuard: StackGuard
 
     func checkStack() throws {
-        if stackGuard.isExhausted { throw CompileError.parseError(StackGuard.message, current.line, current.col) }
+        if stackGuard.isExhaustedForParser { throw CompileError.parseError(StackGuard.message, current.line, current.col) }
     }
 
     /// For loops that nest the syntax tree one level deeper in each round.
-    func checkStack(treeDepth: Int) throws {
-        if !stackGuard.hasRoom(treeDepth: treeDepth) {
+    func checkStack(operators: Int) throws {
+        if !stackGuard.hasRoom(operators: operators) {
+            throw CompileError.parseError(StackGuard.message, current.line, current.col)
+        }
+    }
+
+    func checkStack(links: Int) throws {
+        if !stackGuard.hasRoom(links: links) {
             throw CompileError.parseError(StackGuard.message, current.line, current.col)
         }
     }
@@ -3631,7 +3637,7 @@ public struct Parser {
         if current.kind == .nullish {
             while match(.nullish) {
                 operators += 1
-                try checkStack(treeDepth: operators)
+                try checkStack(operators: operators)
                 let rhs = try parseBinaryExpr(minPrec: 1)
                 if current.kind == .orOr || current.kind == .andAnd {
                     throw CompileError.parseError("Cannot mix '??' with '||' or '&&' without parentheses", current.line, current.col)
@@ -3641,16 +3647,16 @@ public struct Parser {
         } else if current.kind == .andAnd || current.kind == .orOr {
             while match(.andAnd) {
                 operators += 1
-                try checkStack(treeDepth: operators)
+                try checkStack(operators: operators)
                 expr = .binary(.logicalAnd, expr, try parseBinaryExpr(minPrec: 1))
             }
             while match(.orOr) {
                 operators += 1
-                try checkStack(treeDepth: operators)
+                try checkStack(operators: operators)
                 var rhs = try parseBinaryExpr(minPrec: 1)
                 while match(.andAnd) {
                     operators += 1
-                    try checkStack(treeDepth: operators)
+                    try checkStack(operators: operators)
                     rhs = .binary(.logicalAnd, rhs, try parseBinaryExpr(minPrec: 1))
                 }
                 expr = .binary(.logicalOr, expr, rhs)
@@ -3758,7 +3764,7 @@ public struct Parser {
             let rhs = try parseBinaryExpr(minPrec: info.prec + 1)
             expr = .binary(info.op, expr, rhs)
             operators += 1
-            try checkStack(treeDepth: operators)
+            try checkStack(operators: operators)
         }
         return expr
     }
@@ -3960,7 +3966,7 @@ public struct Parser {
 
         while true {
             links += 1
-            try checkStack(treeDepth: links)
+            try checkStack(links: links)
             if match(.questionDot) {
                 if optOps == nil { optOps = [] }
                 if match(.lBracket) {

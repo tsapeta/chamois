@@ -53,6 +53,11 @@ final class StackGuard {
 
     /// The lowest stack address that a check accepts.
     private let limit: UInt
+    /// The lowest stack address that a check of the parser accepts. Most passes that visit the tree
+    /// after the parser have no check, so they rely on the depth that the parser accepted. In debug
+    /// builds they can use more stack for one nesting level than the parser (about 20 KiB against
+    /// 14 KiB for `a ** b ** c`, and more for nested arrow functions).
+    private let parserLimit: UInt
     /// Set by the first check that fails. All later checks fail too.
     private(set) var tripped = false
 
@@ -70,11 +75,24 @@ final class StackGuard {
         #endif
         let (sum, overflow) = low.addingReportingOverflow(reserve)
         limit = overflow ? UInt.max : sum
+        #if DEBUG
+        let address = Self.currentAddress()
+        parserLimit = address > limit ? address - (address - limit) / 4 : limit
+        #else
+        parserLimit = limit
+        #endif
     }
 
     /// True when less than the reserve is left, or when an earlier check failed.
     @inline(__always)
-    var isExhausted: Bool {
+    var isExhausted: Bool { isBelow(limit) }
+
+    /// The same check for the functions of the parser.
+    @inline(__always)
+    var isExhaustedForParser: Bool { isBelow(parserLimit) }
+
+    @inline(__always)
+    private func isBelow(_ limit: UInt) -> Bool {
         if tripped || Self.currentAddress() < limit {
             tripped = true
             return true
@@ -91,14 +109,23 @@ final class StackGuard {
     /// A loop of the parser can make a deep tree without recursion of its own (`a + b + c + ...`),
     /// and most functions that visit a tree have no check. This looks at the stack every 256 levels.
     @inline(__always)
-    func hasRoom(treeDepth: Int) -> Bool {
-        treeDepth & 255 != 0 || hasRoom(bytes: UInt(treeDepth) * Self.bytesPerTreeLevel)
+    func hasRoom(operators: Int) -> Bool {
+        operators & 255 != 0 || hasRoom(bytes: UInt(operators) * Self.bytesPerOperator)
+    }
+
+    /// The same check for a chain of property reads and calls (`a.b().c()`), which needs more stack
+    /// for each link in debug builds (up to 22 KiB for a method call).
+    @inline(__always)
+    func hasRoom(links: Int) -> Bool {
+        links & 63 != 0 || hasRoom(bytes: UInt(links) * Self.bytesPerLink)
     }
 
     #if DEBUG
-    private static let bytesPerTreeLevel: UInt = 8 << 10
+    private static let bytesPerOperator: UInt = 8 << 10
+    private static let bytesPerLink: UInt = 24 << 10
     #else
-    private static let bytesPerTreeLevel: UInt = 1 << 10
+    private static let bytesPerOperator: UInt = 1 << 10
+    private static let bytesPerLink: UInt = 1 << 10
     #endif
 
     private func hasRoom(bytes: UInt) -> Bool {
