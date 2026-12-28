@@ -3695,18 +3695,54 @@ extension JSVM {
         return (targetVal, handlerVal)
     }
 
-    private func getProxyTrap(_ handler: JSValue, name: String) throws -> JSValue? {
-        let trap = try getPropertyThrowing(handler, atomId: internAtom(name))
+    private func getProxyTrap(_ handler: JSValue, name: KnownAtom) throws -> JSValue? {
+        let trap = try cachedPropertyValue(handler, atomId: atom(name)) ?? getPropertyThrowing(handler, atomId: atom(name))
         if trap.isUndefined || trap.isNull { return nil }
         guard isCallable(trap) else {
-            throw VMError.jsException("TypeError: '\(name)' on proxy handler is not a function")
+            throw VMError.jsException("TypeError: '\(name.name)' on proxy handler is not a function")
         }
         return trap
     }
 
+    /// Calls the trap at temp root `trapIdx` with the values of the temp roots `args`.
+    private func callProxyTrap(_ trapIdx: Int, handler hIdx: Int, _ args: Int...) throws -> JSValue {
+        try withUnsafeTemporaryAllocation(of: JSValue.self, capacity: args.count) { buf in
+            for (i, root) in args.enumerated() { buf.initializeElement(at: i, to: tempRoot(at: root)) }
+            return try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), argsBuf: UnsafeBufferPointer(buf))
+        }
+    }
+
+    /// The header of `val` when it is an extensible object whose shape has all its own properties.
+    private func extensiblePlainObjectHeader(_ val: JSValue) -> ChCellHeader? {
+        guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return nil }
+        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        guard UInt32(hdr.kind) == CH_CELL_OBJECT,
+              (hdr.flags & UInt8(CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE | CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0,
+              !shapes.hasLazyProps(hdr.extra) else { return nil }
+        return hdr
+    }
+
+    /// The element at `index` of an array when it is in dense storage. Nil for all other cases.
+    private func denseArrayElement(_ val: JSValue, index: Int) -> JSValue? {
+        var out: UInt64 = 0
+        guard val.isObject, let ptr = val.asPtr, !ptr.isNull,
+              UInt32(heap.rawPtr(ptr).load(as: ChCellHeader.self).kind) == CH_CELL_ARRAY,
+              ch_get_elem_fast(statePtr, statePtr.pointee.cageBase, val.raw, JSValue.number(Double(index)).raw, &out) != 0 else { return nil }
+        return JSValue(raw: out)
+    }
+
+    /// True when `target` is an extensible plain object that has no property `atomId`, or a configurable one.
+    /// Then the `get`, `set`, `has`, and `deleteProperty` traps can give all results. False means that the
+    /// caller must look at the descriptor.
+    private func proxyTargetAllowsAllResults(_ target: JSValue, atomId: UInt32) -> Bool {
+        guard let hdr = extensiblePlainObjectHeader(target) else { return false }
+        return shapes.lookupSlot(shapeId: hdr.extra, atomId: atomId) == nil
+            || shapes.attrs(of: hdr.extra, atomId: atomId).contains(.configurable)
+    }
+
     func atomToJSPropertyKey(_ atomId: UInt32) throws -> JSValue {
-        if let sym = lookupSymbolByAtomId(atomId) { return sym }
-        return try allocString(atomName(atomId))
+        if atomTable.isSymbolAtom(atomId), let sym = lookupSymbolByAtomId(atomId) { return sym }
+        return try allocStringFromAtom(atomId)
     }
 
     private func descriptorAttrs(_ info: OwnPropertyInfo) -> PropAttrs {
@@ -3757,17 +3793,19 @@ extension JSVM {
         let hIdx = pushTempRoot(handler)
         let recvIdx = pushTempRoot(receiver)
         defer { popTempRoots(to: mark) }
-        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "get") else {
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: .get) else {
             let curT = tempRoot(at: mark)
             let curR = tempRoot(at: recvIdx)
+            if let val = cachedPropertyValue(curT, atomId: atomId) { return val }
             if curT == curR {
                 return try getPropertyThrowing(curT, atomId: atomId)
             }
             return try lookupPropertyWithReceiver(on: curT, receiver: curR, atomId: atomId)
         }
         let trapIdx = pushTempRoot(trap)
-        let keyVal = try atomToJSPropertyKey(atomId)
-        let trapResult = try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark), keyVal, tempRoot(at: recvIdx)])
+        let keyIdx = pushTempRoot(try atomToJSPropertyKey(atomId))
+        let trapResult = try callProxyTrap(trapIdx, handler: hIdx, mark, keyIdx, recvIdx)
+        if proxyTargetAllowsAllResults(tempRoot(at: mark), atomId: atomId) { return trapResult }
         let resIdx = pushTempRoot(trapResult)
         let keyStr = atomName(atomId)
         if let targetDesc = try getOwnPropertyDescriptorInfo(tempRoot(at: mark), key: keyStr) {
@@ -3794,7 +3832,7 @@ extension JSVM {
         let valIdx = pushTempRoot(value)
         let recvIdx = pushTempRoot(receiver)
         defer { popTempRoots(to: mark) }
-        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "set") else {
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: .set) else {
             return try setPropertyWithReceiver(
                 target: tempRoot(at: mark),
                 atomId: atomId,
@@ -3803,9 +3841,10 @@ extension JSVM {
             )
         }
         let trapIdx = pushTempRoot(trap)
-        let keyVal = try atomToJSPropertyKey(atomId)
-        let res = try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark), keyVal, tempRoot(at: valIdx), tempRoot(at: recvIdx)])
+        let keyIdx = pushTempRoot(try atomToJSPropertyKey(atomId))
+        let res = try callProxyTrap(trapIdx, handler: hIdx, mark, keyIdx, valIdx, recvIdx)
         if !isTruthy(res) { return false }
+        if proxyTargetAllowsAllResults(tempRoot(at: mark), atomId: atomId) { return true }
         let keyStr = atomName(atomId)
         if let targetDesc = try getOwnPropertyDescriptorInfo(tempRoot(at: mark), key: keyStr) {
             switch targetDesc {
@@ -3822,19 +3861,20 @@ extension JSVM {
         return true
     }
 
-    func proxyHas(proxy: JSValue, key: String) throws -> Bool {
+    func proxyHas(proxy: JSValue, atomId: UInt32) throws -> Bool {
         let (target, handler) = try unpackProxy(proxy, trapOp: "has")
         let mark = pushTempRoot(target)
         let hIdx = pushTempRoot(handler)
         defer { popTempRoots(to: mark) }
-        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "has") else {
-            return try hasPropertyInThrowing(tempRoot(at: mark), key: key)
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: .has) else {
+            return try hasPropertyInThrowing(tempRoot(at: mark), atomId: atomId)
         }
         let trapIdx = pushTempRoot(trap)
-        let keyVal = try atomToJSPropertyKey(internAtom(key))
-        let res = try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark), keyVal])
+        let keyIdx = pushTempRoot(try atomToJSPropertyKey(atomId))
+        let res = try callProxyTrap(trapIdx, handler: hIdx, mark, keyIdx)
         let boolRes = isTruthy(res)
-        if !boolRes {
+        if !boolRes && !proxyTargetAllowsAllResults(tempRoot(at: mark), atomId: atomId) {
+            let key = atomName(atomId)
             if let targetDesc = try getOwnPropertyDescriptorInfo(tempRoot(at: mark), key: key) {
                 if !descriptorAttrs(targetDesc).contains(.configurable) {
                     throw VMError.jsException("TypeError: 'has' on proxy: trap returned falsish for property '\(key)' which exists in the proxy target as non-configurable")
@@ -3852,13 +3892,14 @@ extension JSVM {
         let mark = pushTempRoot(target)
         let hIdx = pushTempRoot(handler)
         defer { popTempRoots(to: mark) }
-        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "deleteProperty") else {
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: .deleteProperty) else {
             return try deletePropertyThrowing(tempRoot(at: mark), atomId: atomId)
         }
         let trapIdx = pushTempRoot(trap)
-        let keyVal = try atomToJSPropertyKey(atomId)
-        let res = try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark), keyVal])
+        let keyIdx = pushTempRoot(try atomToJSPropertyKey(atomId))
+        let res = try callProxyTrap(trapIdx, handler: hIdx, mark, keyIdx)
         if !isTruthy(res) { return false }
+        if proxyTargetAllowsAllResults(tempRoot(at: mark), atomId: atomId) { return true }
         let keyStr = atomName(atomId)
         if let targetDesc = try getOwnPropertyDescriptorInfo(tempRoot(at: mark), key: keyStr) {
             if !descriptorAttrs(targetDesc).contains(.configurable) {
@@ -3876,7 +3917,7 @@ extension JSVM {
         let mark = pushTempRoot(target)
         let hIdx = pushTempRoot(handler)
         defer { popTempRoots(to: mark) }
-        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "getPrototypeOf") else {
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: .getPrototypeOf) else {
             return try getPrototypeOfThrowing(tempRoot(at: mark))
         }
         let trapIdx = pushTempRoot(trap)
@@ -3900,7 +3941,7 @@ extension JSVM {
         let hIdx = pushTempRoot(handler)
         let pIdx = pushTempRoot(proto)
         defer { popTempRoots(to: mark) }
-        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "setPrototypeOf") else {
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: .setPrototypeOf) else {
             return try setPrototypeOfThrowing(tempRoot(at: mark), tempRoot(at: pIdx))
         }
         let trapIdx = pushTempRoot(trap)
@@ -3920,7 +3961,7 @@ extension JSVM {
         let mark = pushTempRoot(target)
         let hIdx = pushTempRoot(handler)
         defer { popTempRoots(to: mark) }
-        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "isExtensible") else {
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: .isExtensible) else {
             return try isObjectExtensibleThrowing(tempRoot(at: mark))
         }
         let trapIdx = pushTempRoot(trap)
@@ -3938,7 +3979,7 @@ extension JSVM {
         let mark = pushTempRoot(target)
         let hIdx = pushTempRoot(handler)
         defer { popTempRoots(to: mark) }
-        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "preventExtensions") else {
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: .preventExtensions) else {
             return try preventObjectExtensionsThrowing(tempRoot(at: mark))
         }
         let trapIdx = pushTempRoot(trap)
@@ -3963,7 +4004,7 @@ extension JSVM {
         var argRoots: [Int] = []
         for a in args { argRoots.append(pushTempRoot(a)) }
         defer { popTempRoots(to: mark) }
-        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "apply") else {
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: .apply) else {
             let argVals = argRoots.map { tempRoot(at: $0) }
             return try call(tempRoot(at: mark), thisVal: tempRoot(at: thisIdx), args: argVals)
         }
@@ -3987,7 +4028,7 @@ extension JSVM {
         var argRoots: [Int] = []
         for a in args { argRoots.append(pushTempRoot(a)) }
         defer { popTempRoots(to: mark) }
-        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "construct") else {
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: .construct) else {
             let argVals = argRoots.map { tempRoot(at: $0) }
             return try argVals.withUnsafeBufferPointer { buf in
                 try constructValue(tempRoot(at: mark), args: buf, newTarget: tempRoot(at: ntIdx))
@@ -4011,7 +4052,7 @@ extension JSVM {
         let mark = pushTempRoot(target)
         let hIdx = pushTempRoot(handler)
         defer { popTempRoots(to: mark) }
-        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "ownKeys") else {
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: .ownKeys) else {
             let curT = tempRoot(at: mark)
             if isProxyValue(curT) {
                 return try proxyOwnKeys(proxy: curT)
@@ -4036,20 +4077,26 @@ extension JSVM {
         let len = try getArrayLikeLengthThrowing(tempRoot(at: trIdx))
         let outArr = try allocArray(capacity: len, elementsKind: UInt16(CH_ELEM_PACKED_SV))
         let outIdx = pushTempRoot(outArr)
-        var trapKeySet = Set<String>()
-        trapKeySet.reserveCapacity(len)
+        var trapKeys: [UInt32] = []
+        trapKeys.reserveCapacity(len)
+        var trapKeySet = Set<UInt32>()
         for i in 0..<len {
-            let el = try getPropertyThrowing(tempRoot(at: trIdx), atomId: internAtom(String(i)))
+            let el = try denseArrayElement(tempRoot(at: trIdx), index: i)
+                ?? getPropertyThrowing(tempRoot(at: trIdx), atomId: internAtom(String(i)))
             let isStr = el.isString && !isSymbolValue(el)
             let isSym = isSymbolValue(el)
             guard isStr || isSym else {
                 throw VMError.jsException("TypeError: 'ownKeys' on proxy: trap returned non-string/non-symbol key")
             }
-            let keyStr = try toPropertyKey(el)
-            if !trapKeySet.insert(keyStr).inserted {
+            let atom = try toPropertyAtom(el)
+            if len <= 32 ? trapKeys.contains(atom) : !trapKeySet.insert(atom).inserted {
                 throw VMError.jsException("TypeError: 'ownKeys' on proxy: trap returned duplicate entries")
             }
+            trapKeys.append(atom)
             try arrayPush(arrayVal: tempRoot(at: outIdx), element: el)
+        }
+        if let hdr = extensiblePlainObjectHeader(tempRoot(at: mark)), shapes.hasDefaultAttrsOnly(hdr.extra) {
+            return tempRoot(at: outIdx)
         }
 
         let extensibleTarget = try isObjectExtensibleThrowing(tempRoot(at: mark))
@@ -4084,7 +4131,7 @@ extension JSVM {
         if extensibleTarget && targetNonConfig.isEmpty {
             return tempRoot(at: outIdx)
         }
-        var unchecked = trapKeySet
+        var unchecked = Set(trapKeys.map(atomName))
         for nk in targetNonConfig {
             if unchecked.remove(nk) == nil {
                 throw VMError.jsException("TypeError: 'ownKeys' on proxy: trap result did not include non-configurable key '\(nk)'")
@@ -4109,7 +4156,7 @@ extension JSVM {
         let mark = pushTempRoot(target)
         let hIdx = pushTempRoot(handler)
         defer { popTempRoots(to: mark) }
-        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "getOwnPropertyDescriptor") else {
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: .getOwnPropertyDescriptor) else {
             return try getOwnPropertyDescriptorInfo(tempRoot(at: mark), key: key)
         }
         let trapIdx = pushTempRoot(trap)
@@ -4204,7 +4251,7 @@ extension JSVM {
         let hIdx = pushTempRoot(handler)
         let dIdx = pushTempRoot(desc)
         defer { popTempRoots(to: mark) }
-        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "defineProperty") else {
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: .defineProperty) else {
             return try definePropertyWithDescriptor(target: tempRoot(at: mark), key: key, desc: tempRoot(at: dIdx), throwOnReject: throwOnReject)
         }
         let trapIdx = pushTempRoot(trap)

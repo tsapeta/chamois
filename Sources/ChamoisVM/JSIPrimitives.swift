@@ -4304,7 +4304,7 @@ extension JSVM {
             if objVal.isObject, let ptr = objVal.asPtr, !ptr.isNull {
                 let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
                 if UInt32(hdr.kind) == CH_CELL_PROXY {
-                    return try proxyHas(proxy: objVal, key: atomName(atomId))
+                    return try proxyHas(proxy: objVal, atomId: atomId)
                 }
             }
             return hasPropertyAtom(objVal, atomId: atomId)
@@ -4323,7 +4323,7 @@ extension JSVM {
             if curObj.isObject, let ptr = curObj.asPtr, !ptr.isNull {
                 let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
                 if UInt32(hdr.kind) == CH_CELL_PROXY {
-                    return try proxyHas(proxy: curObj, key: atomName(atom))
+                    return try proxyHas(proxy: curObj, atomId: atom)
                 }
             }
             return hasPropertyAtom(curObj, atomId: atom)

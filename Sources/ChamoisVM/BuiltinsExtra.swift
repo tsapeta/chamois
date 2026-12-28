@@ -956,8 +956,8 @@ extension JSVM {
             }
             let mark = vm.pushTempRoot(target)
             defer { vm.popTempRoots(to: mark) }
-            let keyStr = args.count > 1 ? try vm.toPropertyKey(args[1]) : "undefined"
-            return .bool(try vm.deletePropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr)))
+            let atom = try vm.toPropertyAtom(args.count > 1 ? args[1] : .undefined)
+            return .bool(try vm.deletePropertyThrowing(vm.tempRoot(at: mark), atomId: atom))
         }, name: "deleteProperty", length: 2), attrs: .builtinMethod)
 
         try defineBuiltin(reflectObj, name: "get", value: try registerNativeFunction({ vm, _, args in
@@ -965,18 +965,19 @@ extension JSVM {
             guard target.isObject || target.isClosure else {
                 throw VMError.jsException("TypeError: Reflect.get called on non-object")
             }
-            let receiver = args.count > 3 ? args[2] : (args.count > 2 ? args[2] : target)
+            let receiver = args.count > 2 ? args[2] : target
             let mark = vm.pushTempRoot(target)
             let recvIdx = vm.pushTempRoot(receiver)
             defer { vm.popTempRoots(to: mark) }
-            let keyStr = args.count > 1 ? try vm.toPropertyKey(args[1]) : "undefined"
+            let atom = try vm.toPropertyAtom(args.count > 1 ? args[1] : .undefined)
             let curTarget = vm.tempRoot(at: mark)
             let curRecv = vm.tempRoot(at: recvIdx)
             if curRecv == curTarget {
-                return try vm.getPropertyThrowing(curTarget, atomId: vm.internAtom(keyStr))
+                return try vm.getPropertyThrowing(curTarget, atomId: atom)
             }
-            return try vm.lookupPropertyWithReceiver(on: curTarget, receiver: curRecv, atomId: vm.internAtom(keyStr))
+            return try vm.lookupPropertyWithReceiver(on: curTarget, receiver: curRecv, atomId: atom)
         }, name: "get", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(reflectObj, atomId: internAtom("get")), CH_NATIVE_FAST_REFLECT_GET)
 
         try defineBuiltin(reflectObj, name: "getOwnPropertyDescriptor", value: try registerNativeFunction({ vm, _, args in
             let target = args.count > 0 ? args[0] : .undefined
@@ -1004,9 +1005,10 @@ extension JSVM {
             }
             let mark = vm.pushTempRoot(target)
             defer { vm.popTempRoots(to: mark) }
-            let keyStr = args.count > 1 ? try vm.toPropertyKey(args[1]) : "undefined"
-            return .bool(try vm.hasPropertyInThrowing(vm.tempRoot(at: mark), key: keyStr))
+            let atom = try vm.toPropertyAtom(args.count > 1 ? args[1] : .undefined)
+            return .bool(try vm.hasPropertyInThrowing(vm.tempRoot(at: mark), atomId: atom))
         }, name: "has", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(reflectObj, atomId: internAtom("has")), CH_NATIVE_FAST_REFLECT_HAS)
 
         try defineBuiltin(reflectObj, name: "isExtensible", value: try registerNativeFunction({ vm, _, args in
             let target = args.count > 0 ? args[0] : .undefined
@@ -1057,8 +1059,7 @@ extension JSVM {
             let valIdx = vm.pushTempRoot(val)
             let recvIdx = vm.pushTempRoot(receiver)
             defer { vm.popTempRoots(to: mark) }
-            let keyStr = args.count > 1 ? try vm.toPropertyKey(args[1]) : "undefined"
-            let atom = vm.internAtom(keyStr)
+            let atom = try vm.toPropertyAtom(args.count > 1 ? args[1] : .undefined)
             let ok = try vm.setPropertyWithReceiver(
                 target: vm.tempRoot(at: mark),
                 atomId: atom,

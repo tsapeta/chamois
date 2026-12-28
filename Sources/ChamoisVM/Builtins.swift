@@ -328,7 +328,7 @@ extension JSVM {
                 }
                 return false
             case CH_CELL_PROXY:
-                return try proxyHas(proxy: obj, key: String(index))
+                return try proxyHas(proxy: obj, atomId: internAtom(String(index)))
             default:
                 break
             }
@@ -3426,8 +3426,8 @@ extension JSVM {
             }
             let mark = vm.pushTempRoot(obj)
             defer { vm.popTempRoots(to: mark) }
-            let key = try vm.toPropertyKey(args[0])
-            return .bool(try vm.hasPropertyInThrowing(vm.tempRoot(at: mark), key: key))
+            let atom = try vm.toPropertyAtom(args[0])
+            return .bool(try vm.hasPropertyInThrowing(vm.tempRoot(at: mark), atomId: atom))
         })
         setNativeFastKind(getGlobal("__ch_in"), CH_NATIVE_FAST_IN)
         try setGlobal("__ch_typeof_global", try registerNativeFunction { vm, _, args in

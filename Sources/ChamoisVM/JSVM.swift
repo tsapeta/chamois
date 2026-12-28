@@ -7473,7 +7473,16 @@ public final class JSVM: GCRootVisitor {
         }
     }
 
+    /// The value of a data property, or `undefined` for a property that does not exist, when the shared
+    /// property caches know it. Nil for all other cases. The value does not depend on the receiver.
+    @inline(__always)
+    func cachedPropertyValue(_ obj: JSValue, atomId: UInt32) -> JSValue? {
+        var out: UInt64 = 0
+        return chamois_cached_get(statePtr, obj.raw, atomId, &out) == 1 ? JSValue(raw: out) : nil
+    }
+
     private func getPropertyThrowingLocked(_ objVal: JSValue, atomId: UInt32, ic: UnsafeMutablePointer<ChPic4>? = nil) throws -> JSValue {
+        if ic == nil, let val = cachedPropertyValue(objVal, atomId: atomId) { return val }
         if objVal.isNull || objVal.isUndefined {
             throw VMError.jsException("TypeError: Cannot read properties of \(objVal.isNull ? "null" : "undefined") (reading '\(atomName(atomId))')")
         }
@@ -11892,6 +11901,13 @@ public final class JSVM: GCRootVisitor {
         (try? hasPropertyInThrowing(objVal, key: key)) ?? false
     }
 
+    func hasPropertyInThrowing(_ objVal: JSValue, atomId: UInt32) throws -> Bool {
+        if isProxyValue(objVal), !validateForeignValues || isValidValue(objVal) {
+            return try withBoundary { try proxyHas(proxy: objVal, atomId: atomId) }
+        }
+        return try hasPropertyInThrowing(objVal, key: atomName(atomId))
+    }
+
     func hasPropertyInThrowing(_ objVal: JSValue, key: String) throws -> Bool {
         try withBoundary {
             if validateForeignValues && !isValidValue(objVal) { return false }
@@ -11901,7 +11917,7 @@ public final class JSVM: GCRootVisitor {
                 if cur.isObject, let ptr = cur.asPtr, !ptr.isNull {
                     let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
                     if UInt32(hdr.kind) == CH_CELL_PROXY {
-                        return try proxyHas(proxy: cur, key: key)
+                        return try proxyHas(proxy: cur, atomId: internAtom(key))
                     }
                     if UInt32(hdr.kind) == CH_CELL_JSI_HOST_OBJ {
                         return jsiHostObjectHas(cur, key: key)
@@ -11966,7 +11982,7 @@ public final class JSVM: GCRootVisitor {
 
     @inline(__always)
     func toPropertyAtom(_ val: JSValue) throws -> UInt32 {
-        if let symAtom = symbolAtomId(val) { return symAtom }
+        if let atom = internAtomFromAsciiString(val) ?? symbolAtomId(val) { return atom }
         return internAtom(try toPropertyKey(val))
     }
 

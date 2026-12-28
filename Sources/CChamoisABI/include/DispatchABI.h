@@ -693,6 +693,8 @@ typedef struct {
 #define CH_NATIVE_FAST_STR_CONCAT        194u
 #define CH_NATIVE_FAST_OBJECT_TO_STRING  195u /* Object.prototype.toString */
 #define CH_NATIVE_FAST_MATH_RANDOM       196u
+#define CH_NATIVE_FAST_REFLECT_GET       197u
+#define CH_NATIVE_FAST_REFLECT_HAS       198u
 
 #define CH_FREEZE_CACHE_SIZE                 256u
 #define CH_FREEZE_CACHE_MASK                 255u
@@ -2526,6 +2528,7 @@ int32_t chamois_dispatch_resume(
  * module-local atom ids of `done` and `value` (UINT32_MAX when the module has none), for the
  * iterator-step superinstructions. */
 void chamois_interp_classify_leaf(ChFuncMeta *fm);
+int32_t chamois_cached_get(const ChVmState *vm, uint64_t obj, uint32_t atom, uint64_t *outVal);
 int32_t chamois_cached_length(const ChVmState *vm, uint64_t obj, uint64_t *outVal);
 void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, uint32_t valueAtom);
 

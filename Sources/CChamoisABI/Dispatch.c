@@ -1481,15 +1481,21 @@ CH_HOT_INLINE int ch_interp_absent_cache_hit(const ChVmState *vm, const uint8_t 
     return ch_absent_cache_hit(vm, cage, obj, globalAtom);
 }
 
-/* `.length` of an object that is no array through the caches of property reads (GET_LENGTH has no
- * atom and no ChPic4): 1 = the value is in *outVal, 3 = a JS getter is in *outVal, 0 = miss. */
-int32_t chamois_cached_length(const ChVmState *vm, uint64_t obj, uint64_t *outVal) {
+/* Reads the property `atom` of an object through megaGetCache and absentCache, for code that has no
+ * ChPic4: 1 = the value is in *outVal, 0 = miss, and the other results of ch_mega_get_fast (3 = a JS
+ * getter is in *outVal). A value (1) does not depend on the receiver. */
+int32_t chamois_cached_get(const ChVmState *vm, uint64_t obj, uint32_t atom, uint64_t *outVal) {
     if (!ch_is_object(obj)) return 0;
-    const int hit = ch_mega_get_fast(vm, vm->cageBase, obj, vm->lengthAtom, outVal, NULL);
+    const int hit = ch_mega_get_fast(vm, vm->cageBase, obj, atom, outVal, NULL);
     if (hit != 0) return hit;
-    if (!ch_absent_cache_hit(vm, vm->cageBase, obj, vm->lengthAtom)) return 0;
+    if (!ch_absent_cache_hit(vm, vm->cageBase, obj, atom)) return 0;
     *outVal = CH_ETAG_UNDEFINED;
     return 1;
+}
+
+/* The same for `.length` (GET_LENGTH has no atom and no ChPic4). */
+int32_t chamois_cached_length(const ChVmState *vm, uint64_t obj, uint64_t *outVal) {
+    return chamois_cached_get(vm, obj, vm->lengthAtom, outVal);
 }
 
 static inline void ch_sync_before_slow(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip);
@@ -9041,6 +9047,17 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
         return argc >= 2 && ch_ownkey_has_own(vm, args[0], args[1], out);
     case CH_NATIVE_FAST_IN:
         return argc >= 2 && ch_ownkey_has_property(vm, args[0], args[1], out);
+    case CH_NATIVE_FAST_REFLECT_HAS:
+        return argc >= 2 && ch_ownkey_has_property(vm, args[1], args[0], out);
+    case CH_NATIVE_FAST_REFLECT_GET: {
+        /* Data properties only: a getter needs the receiver. */
+        if (argc < 2) return 0;
+        const uint32_t atom = ch_elem_key_atom(vm, vm->cageBase, args[0], args[1]);
+        uint64_t val;
+        if (atom == 0u || chamois_cached_get(vm, args[0], atom, &val) != 1) return 0;
+        *out = val;
+        return 1;
+    }
     case CH_NATIVE_FAST_OBJECT_IS: {
         /* SameValue (JSVM.sameValue). Distinct strings and distinct cells (BigInts) can still be
          * equal by content, so they take the Swift path. */
