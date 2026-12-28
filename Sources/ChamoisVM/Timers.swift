@@ -1,6 +1,18 @@
 import ChamoisCore
 import Dispatch
 
+/// A reference to a VM that does not keep it alive and that is nil after the VM ends. Use it and not a
+/// `weak` reference: the first `weak` reference to an object gives the object a side table, and then
+/// each retain and release of it is slow. The VM is retained and released in all calls of builtins.
+final class JSVMReference {
+    fileprivate(set) unowned(unsafe) var vm: JSVM?
+
+    init(_ vm: JSVM) { self.vm = vm }
+
+    /// Called at the start of `JSVM.deinit`.
+    func clear() { vm = nil }
+}
+
 /// Opt-in host timer scheduler providing standard `setTimeout`, `clearTimeout`, `setInterval`,
 /// and `clearInterval` globals for a `JSVM`.
 ///
@@ -20,16 +32,14 @@ public final class JSTimerScheduler {
 
     private static let maxDelayMs: Double = 2_147_483_647.0
 
-    private weak var vm: JSVM?
+    private var owner: JSVMReference?
     private var nextId: Int = 1
     private var entries: [Entry] = []
 
     public init() {}
 
     deinit {
-        if let vm {
-            clearAll(on: vm)
-        }
+        if !entries.isEmpty { clearAll() }
     }
 
     /// True while at least one timeout or interval is scheduled.
@@ -53,7 +63,7 @@ public final class JSTimerScheduler {
 
     /// Installs `setTimeout`, `clearTimeout`, `setInterval`, and `clearInterval` on `vm.globalObject`.
     public func install(on vm: JSVM) throws {
-        self.vm = vm
+        owner = vm.reference
         if vm._eventLoop == nil {
             vm._eventLoop = JSEventLoop(timers: self)
         }
@@ -164,7 +174,7 @@ public final class JSTimerScheduler {
 
     /// Cancels all pending timers and releases their pinned `HostRoot`s.
     public func clearAll(on vm: JSVM? = nil) {
-        let targetVm = vm ?? self.vm
+        let targetVm = vm ?? owner?.vm
         let old = entries
         entries.removeAll(keepingCapacity: false)
         if let targetVm {

@@ -946,6 +946,15 @@ public final class JSVM: GCRootVisitor {
     // FIFO microtask queue backed by ChVmState.microtasks (lazily allocated on first push so cold JSVM pays 0 B).
     var microtasksBuf: UnsafeMutablePointer<ChMicrotaskEntry>? = nil
     var _eventLoop: JSEventLoop?
+    private var cachedReference: JSVMReference?
+
+    /// A reference to this VM for objects that can live longer than it.
+    var reference: JSVMReference {
+        if let cachedReference { return cachedReference }
+        let reference = JSVMReference(self)
+        cachedReference = reference
+        return reference
+    }
 
     @inline(__always)
     func appendMicrotaskEntry(_ entry: ChMicrotaskEntry) {
@@ -2015,6 +2024,7 @@ public final class JSVM: GCRootVisitor {
     deinit {
         _eventLoop?.clearAll(on: self, markStopped: true)
         _eventLoop = nil
+        cachedReference?.clear()
         GlobalAtomicWaiterRegistry.shared.cleanup(vmId: vmId)
         heap.onReleaseHostObject = nil
         heap.onReleaseJsiHostObject = nil
