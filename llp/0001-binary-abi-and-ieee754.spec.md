@@ -58,7 +58,7 @@ All C11 code (`Dispatch.c`, `GC.c`, `JSON.c`, `RegExp.c`, `Platform.c`, and `AOT
 
 `ch_dtoa_ecma` (`NumberText.h`) is the only code that writes the digits of a number that is not an integer, for `String(x)`, templates, `JSON.stringify`, and compiled code. The result is the shortest decimal that reads as the same double, and of all shortest decimals the nearest one (ECMA-262 Number::toString). Two algorithms give these digits, and both must give the same result for each number that both can do:
 
-- **Short decimals:** `d * 10^k` is rounded to an integer `m` with at most 15 digits, and `m / 10^k` must be exactly `d`. Both operations have at most one rounding, because `10^k` is exact for `k <= 22`. Two different decimals with at most 15 digits never read as the same double, so `m` without its trailing zeros is the shortest decimal.
+- **Short decimals:** `d * 10^k` is rounded to an integer `m` with at most 15 digits, and `m / 10^k` must be exactly `d`. Both operations have at most one rounding, because `10^k` is exact for `k <= 22`. Two different decimals with at most 15 digits never read as the same double, so `m` without its trailing zeros is the shortest decimal. The most frequent case, a number below `10^8` with at most 6 decimals, is a separate first step with `k = 6` that writes the parts before and after the point directly.
 - **All other numbers:** Schubfach, with a table of 128-bit powers of ten.
 
 `ch_js_math_pow` is the only power function (`**`, `Math.pow`, constant arguments in compiled code). It computes squares as `x * x` and square roots with `sqrt`, as fdlibm does. The `pow` of a C library can differ from these exact results in the last bit.

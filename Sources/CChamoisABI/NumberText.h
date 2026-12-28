@@ -2,7 +2,7 @@
  * Shortest decimal text of a double (NumberText.h)
  *
  * `ch_dtoa_ecma` writes a finite number that is not 0 as ECMA-262 Number::toString does.
- * It finds the decimal digits in one of two ways:
+ * It finds the decimal digits in one of two ways (and writes numbers with at most 6 decimals first):
  *
  * 1. Most numbers in programs are short decimals such as 0.1, 12.5, or -122.41942. For these numbers one
  *    multiplication and one division are sufficient (`ch_decimal_short`).
@@ -743,12 +743,39 @@ static inline uint64_t ch_digits8(uint32_t v) {
  * The text has at most 25 bytes, but the function can write 36 bytes to `out`.
  */
 static inline uint32_t ch_dtoa_ecma(double d, uint8_t *out) {
+    const uint64_t zeros = 0x3030303030303030ULL;
     uint64_t bits;
     memcpy(&bits, &d, sizeof(bits));
     uint8_t *p = out;
     *p = '-';
     p += bits >> 63;
     bits &= ~(1ULL << 63);
+
+    /* Most frequent: at most 8 digits before the point and at most 6 after it, such as prices and coordinates.
+     * This is the rule of `ch_decimal_short` for k = 6. A number that passes is not below 10^-6. */
+    double magnitude;
+    memcpy(&magnitude, &bits, sizeof(magnitude));
+    if (__builtin_expect(magnitude < 1e8, 1)) {
+        const uint64_t m = (uint64_t)(int64_t)(magnitude * 1e6 + 0.5);
+        const uint32_t whole = (uint32_t)(m / 1000000u);
+        const uint32_t fraction = (uint32_t)(m - (uint64_t)whole * 1000000u);
+        if ((double)(int64_t)m / 1e6 == magnitude && fraction != 0) {
+            if (whole < 10u) {
+                *p++ = (uint8_t)('0' + whole);
+            } else {
+                const uint64_t digits = ch_digits8(whole);
+                const uint32_t leadingBits = (uint32_t)__builtin_ctzll(digits) & 56u;
+                const uint64_t text = (digits | zeros) >> leadingBits;
+                memcpy(p, &text, 8);
+                p += 8u - (leadingBits >> 3);
+            }
+            const uint64_t digits = ch_digits8(fraction * 100u);
+            const uint64_t text = digits | zeros;
+            *p = '.';
+            memcpy(p + 1, &text, 8);
+            return (uint32_t)(p - out) + 9u - ((uint32_t)__builtin_clzll(digits) >> 3);
+        }
+    }
 
     ChDecimal v;
     if (__builtin_expect(!ch_decimal_short(bits, &v), 0)) v = ch_decimal_shortest(bits);
@@ -759,7 +786,6 @@ static inline uint32_t ch_dtoa_ecma(double d, uint8_t *out) {
     const uint32_t first = (uint32_t)(top9 / 100000000u);
     const uint64_t mid = ch_digits8((uint32_t)top9 - first * 100000000u);
     const uint64_t low = ch_digits8((uint32_t)(v.mantissa - top9 * 100000000u));
-    const uint64_t zeros = 0x3030303030303030ULL;
     const uint64_t midText = mid | zeros;
     const uint64_t lowText = low | zeros;
     buffer[0] = (uint8_t)('0' + first);

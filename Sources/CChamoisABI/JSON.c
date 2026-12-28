@@ -2052,6 +2052,9 @@ static const char CH_DIGITS2[201] =
 
 static const char CH_HEX_LOWER[17] = "0123456789abcdef";
 
+/* js_push_stack compares a new object with this number of stack entries at once. */
+#define CH_JSON_NEAR_DEPTH 8u
+
 typedef struct {
     ChVmState *vm;
     const ChJsonHostOps *host;
@@ -2655,7 +2658,8 @@ static __attribute__((noinline)) int js_native_stack_is_low(void) {
     return (uintptr_t)(void *)&marker < low + reserve;
 }
 
-static inline int js_push_stack(JsonStringifier *s, uint64_t objVal) {
+/* js_push_stack for more than CH_JSON_NEAR_DEPTH objects, and for a possible cycle. */
+static __attribute__((noinline)) int js_push_stack_general(JsonStringifier *s, uint64_t objVal) {
     /* Cycle detection: compare heap pointer offsets */
     uint32_t off = (uint32_t)objVal;
     for (uint32_t i = 0; i < s->stackCount; i++) {
@@ -2683,6 +2687,16 @@ static inline int js_push_stack(JsonStringifier *s, uint64_t objVal) {
         s->stack = next;
         s->stackCap = newCap;
     }
+    s->stack[s->stackCount++] = objVal;
+    return 1;
+}
+
+static __attribute__((always_inline)) inline int js_push_stack(JsonStringifier *s, uint64_t objVal) {
+    /* Compares with all near entries, also with entries of objects that are complete: a loop with a constant
+     * count has no branches. An equal entry can be old, so the general function looks again. */
+    uint64_t equal = 0;
+    for (uint32_t i = 0; i < CH_JSON_NEAR_DEPTH; i++) equal |= (uint64_t)(s->stack[i] == objVal);
+    if (__builtin_expect(equal != 0 || s->stackCount >= CH_JSON_NEAR_DEPTH, 0)) return js_push_stack_general(s, objVal);
     s->stack[s->stackCount++] = objVal;
     return 1;
 }
@@ -3027,7 +3041,13 @@ static const uint32_t *js_dense_elements(JsonStringifier *s, uint32_t arrOff, ui
     return (const uint32_t *)(cage + arr.storage + sizeof(ChSmallValueArrayCell));
 }
 
-static __attribute__((always_inline)) inline int js_write_array_elements(JsonStringifier *s, uint32_t stackIdx, uint32_t len) {
+/* 1 when the hole at `index` of an array reads as undefined: no prototype has an element there. */
+static __attribute__((noinline)) int js_hole_is_undefined(const JsonStringifier *s, uint32_t arrOff, uint32_t index) {
+    return ch_number_key_absent(s->vm, s->vm->cageBase, CH_PTAG_OBJECT | (uint64_t)arrOff, ch_f64_to_u64((double)index));
+}
+
+/* Writes the elements [start, len) of an array, with and without indentation, also after a host call. */
+static __attribute__((noinline)) int js_write_array_elements(JsonStringifier *s, uint32_t stackIdx, uint32_t start, uint32_t len) {
     const uint8_t *cage = s->vm->cageBase;
     uint32_t arrOff = (uint32_t)s->stack[stackIdx];
     ChArrayCell arr;
@@ -3042,26 +3062,9 @@ static __attribute__((always_inline)) inline int js_write_array_elements(JsonStr
 
     if (arr.header.aux == CH_ELEM_PACKED_DOUBLE && stLen >= len && (arr.header.flags & CH_FLAG_ARRAY_HAS_PROPS) == 0) {
         const double *elems = (const double *)(cage + arr.storage + sizeof(ChDoubleArrayCell));
-        if (__builtin_expect(s->spaceLen == 0, 1)) {
-            if (!js_reserve(s, (size_t)len * 28u + 4u)) return 0;
-            uint8_t * __restrict dst = s->buf + s->len;
-            uint8_t *limit = s->buf + s->cap - 40u;
-            for (uint32_t i = 0; i < len; i++) {
-                if (__builtin_expect(dst >= limit, 0)) {
-                    s->len = (size_t)(dst - s->buf);
-                    if (!js_reserve(s, (size_t)(len - i) * 32u + 64u)) return 0;
-                    dst = s->buf + s->len;
-                    limit = s->buf + s->cap - 40u;
-                }
-                if (i > 0) *dst++ = ',';
-                dst = js_emit_double_unchecked(dst, elems[i]);
-            }
-            s->len = (size_t)(dst - s->buf);
-            return 1;
-        }
-        for (uint32_t i = 0; i < len; i++) {
+        for (uint32_t i = start; i < len; i++) {
             if (i > 0 && !js_putc(s, ',')) return 0;
-            if (!js_write_indent(s, s->depth)) return 0;
+            if (s->spaceLen > 0 && !js_write_indent(s, s->depth)) return 0;
             if (!js_write_double(s, elems[i])) return 0;
         }
         return 1;
@@ -3069,7 +3072,7 @@ static __attribute__((always_inline)) inline int js_write_array_elements(JsonStr
 
     const uint32_t *slots = js_dense_elements(s, arrOff, len);
     uint32_t seenHostCalls = s->hostCalls;
-    for (uint32_t i = 0; i < len; i++) {
+    for (uint32_t i = start; i < len; i++) {
         if (i > 0) {
             if (__builtin_expect(s->len < s->cap, 1)) {
                 s->buf[s->len++] = ',';
@@ -3125,14 +3128,24 @@ static __attribute__((always_inline)) inline int js_write_array_elements(JsonStr
             }
             uint8_t wroteAny = 0;
             if (!js_write_general(s, ch_unpack_sv(cage, sv), i, CH_JSON_KEY_INDEX, NULL, &wroteAny)) return 0;
-        } else if (!js_write_sv(s, sv)) { /* a number, a boolean, null, or undefined and a hole ("null") */
+        } else if (__builtin_expect(sv == CH_SV_EMPTY, 0) && !js_hole_is_undefined(s, (uint32_t)s->stack[stackIdx], i)) {
+            if (!js_write_indexed(s, stackIdx, i)) return 0;
+        } else if (!js_write_sv(s, sv)) { /* a number, a boolean, null, or undefined ("null") */
             return 0;
         }
     }
     return 1;
 }
 
+static uint8_t *js_write_array_compact(JsonStringifier *s, uint8_t *dst, uint32_t off);
+
 static int js_write_array(JsonStringifier *s, uint64_t arrVal) {
+    if (__builtin_expect(s->spaceLen == 0, 1)) {
+        uint8_t *const end = js_write_array_compact(s, s->buf + s->len, (uint32_t)arrVal);
+        if (__builtin_expect(end == NULL, 0)) return 0;
+        s->len = (size_t)(end - s->buf);
+        return 1;
+    }
     uint32_t len;
     memcpy(&len, s->vm->cageBase + (uint32_t)arrVal + offsetof(ChCellHeader, extra), sizeof(len));
     if (!js_push_stack(s, arrVal)) return 0;
@@ -3144,10 +3157,10 @@ static int js_write_array(JsonStringifier *s, uint64_t arrVal) {
         ok = js_putc(s, '[');
         if (ok) {
             s->depth++;
-            ok = js_write_array_elements(s, stackIdx, len);
+            ok = js_write_array_elements(s, stackIdx, 0, len);
             s->depth--;
         }
-        ok = ok && (s->spaceLen == 0 || js_write_indent(s, s->depth)) && js_putc(s, ']');
+        ok = ok && js_write_indent(s, s->depth) && js_putc(s, ']');
     }
     js_pop_stack(s);
     return ok;
@@ -3367,8 +3380,7 @@ static __attribute__((noinline)) uint8_t *js_write_object_compact(
             dst = js_write_object_compact(s, dst, sv & ~7u, childDesc);
             goto afterChild;
         } else if (tag == CH_STAG_OBJECT) {
-            s->len = (size_t)(dst - s->buf);
-            dst = js_write_array(s, CH_PTAG_OBJECT | (uint64_t)(sv & ~7u)) ? s->buf + s->len : NULL;
+            dst = js_write_array_compact(s, dst, sv & ~7u);
             goto afterChild;
         } else if (sv == CH_SV_TRUE) {
             memcpy(dst, "true", 4u);
@@ -3394,6 +3406,105 @@ static __attribute__((noinline)) uint8_t *js_write_object_compact(
     js_pop_stack(s);
     if (__builtin_expect(dst == s->buf + s->cap, 0) && (dst = js_make_room(s, dst, 1u)) == NULL) return NULL;
     *dst = '}';
+    return dst + 1u;
+}
+
+/* Writes a plain array without indentation at `dst`, as js_write_object_compact writes an object. An element
+ * that needs the host, and a host call in an element, go on in js_write_array_elements. */
+static __attribute__((noinline)) uint8_t *js_write_array_compact(JsonStringifier *s, uint8_t *dst, uint32_t off) {
+    if (__builtin_expect(!js_push_stack(s, CH_PTAG_OBJECT | (uint64_t)off), 0)) return NULL;
+    const uint32_t stackIdx = s->stackCount - 1u, hostCalls = s->hostCalls;
+    const uint8_t *const cage = s->vm->cageBase;
+    if (__builtin_expect((size_t)(s->buf + s->cap - dst) < CH_JSON_PROP_ROOM, 0) &&
+        (dst = js_make_room(s, dst, CH_JSON_PROP_ROOM)) == NULL) {
+        return NULL;
+    }
+    *dst++ = '[';
+    ChArrayCell arr;
+    memcpy(&arr, cage + off, sizeof(arr));
+    const uint32_t len = arr.header.extra;
+    uint32_t i = 0;
+    const uint32_t *const slots = js_dense_elements(s, off, len);
+    const double *doubles = NULL;
+    if (slots == NULL && arr.storage != 0 && arr.header.aux == CH_ELEM_PACKED_DOUBLE && (arr.header.flags & CH_FLAG_ARRAY_HAS_PROPS) == 0) {
+        uint32_t stLen;
+        memcpy(&stLen, cage + arr.storage + offsetof(ChDoubleArrayCell, len), sizeof(stLen));
+        if (stLen >= len) doubles = (const double *)(cage + arr.storage + sizeof(ChDoubleArrayCell));
+    }
+    const uint32_t direct = slots != NULL || doubles != NULL ? len : 0u;
+    for (; i < direct; i++) {
+        if (__builtin_expect((size_t)(s->buf + s->cap - dst) < CH_JSON_PROP_ROOM, 0) &&
+            (dst = js_make_room(s, dst, CH_JSON_PROP_ROOM)) == NULL) {
+            return NULL;
+        }
+        uint8_t *const start = dst;
+        *dst = ',';
+        dst += i != 0u;
+        if (doubles != NULL) {
+            dst = js_emit_double_unchecked(dst, doubles[i]);
+            continue;
+        }
+        const uint32_t sv = slots[i], tag = sv & CH_STAG_MASK;
+        if (tag == CH_STAG_SMI) {
+            dst = js_emit_i64_unchecked(dst, (int64_t)(((int32_t)sv) >> 3));
+        } else if (tag == CH_STAG_OBJECT || tag == CH_STAG_CLOSURE || tag == CH_STAG_CELL) {
+            const uint32_t childOff = sv & ~7u;
+            ChCellHeader ch;
+            memcpy(&ch, cage + childOff, sizeof(ch));
+            ChJsonShapeDesc *childDesc = NULL;
+            if (ch.kind == CH_CELL_OBJECT) childDesc = js_plain_object_desc(s, childOff, ch.extra);
+            if (__builtin_expect(childDesc != NULL, 1)) {
+                dst = js_write_object_compact(s, dst, childOff, childDesc);
+            } else if (ch.kind == CH_CELL_ARRAY && js_is_plain_array(s, childOff, ch.flags)) {
+                dst = js_write_array_compact(s, dst, childOff);
+            } else {
+                dst = start;
+                break;
+            }
+            if (__builtin_expect(dst == NULL, 0)) return NULL;
+            if (__builtin_expect(s->hostCalls != hostCalls, 0)) {
+                i++;
+                break;
+            }
+        } else if (tag == CH_STAG_STRING) {
+            ChStringInlineCell str;
+            const uint8_t *const at = cage + (sv & ~7u);
+            memcpy(&str, at, sizeof(str));
+            const uint32_t strLen = str.header.extra;
+            uint32_t escPos;
+            uint8_t *next = NULL;
+            /* CH_JSON_PROP_ROOM has room for a string of 32 bytes. */
+            if (__builtin_expect(str.header.kind == CH_CELL_STRING_INLINE && (str.header.flags & CH_FLAG_ASCII) != 0 && strLen <= 32u, 1)) {
+                next = js_emit_quoted_ascii_unchecked(dst, at + sizeof(str), strLen, &escPos);
+            }
+            if (__builtin_expect(next == NULL, 0) && (next = js_write_string_at(s, dst, sv)) == NULL) return NULL;
+            dst = next;
+        } else if (tag == CH_STAG_BOXED_DOUBLE) {
+            double d;
+            memcpy(&d, cage + (sv & ~7u) + 8u, sizeof(d));
+            dst = js_emit_double_unchecked(dst, d);
+        } else if (sv == CH_SV_TRUE) {
+            memcpy(dst, "true", 4u);
+            dst += 4u;
+        } else if (sv == CH_SV_FALSE) {
+            memcpy(dst, "false", 5u);
+            dst += 5u;
+        } else if (__builtin_expect(sv == CH_SV_EMPTY, 0) && !js_hole_is_undefined(s, off, i)) {
+            dst = start;
+            break;
+        } else { /* null or undefined */
+            memcpy(dst, "null", 4u);
+            dst += 4u;
+        }
+    }
+    if (__builtin_expect(i < len, 0)) {
+        s->len = (size_t)(dst - s->buf);
+        if (!js_write_array_elements(s, stackIdx, i, len)) return NULL;
+        dst = s->buf + s->len;
+    }
+    js_pop_stack(s);
+    if (__builtin_expect(dst == s->buf + s->cap, 0) && (dst = js_make_room(s, dst, 1u)) == NULL) return NULL;
+    *dst = ']';
     return dst + 1u;
 }
 
@@ -3552,6 +3663,7 @@ int32_t ch_json_stringify(
     s.hostCalls = 0;
     memset(s.cleanProtos, 0, sizeof(s.cleanProtos));
     s.stack = s.inlineStack;
+    memset(s.inlineStack, 0, CH_JSON_NEAR_DEPTH * sizeof(uint64_t));
     s.stackCount = 0;
     s.stackCap = 64u;
     s.errBuf = errBuf;
@@ -3591,6 +3703,9 @@ int32_t ch_json_stringify(
         if (desc) {
             wroteRoot = 1;
             (void)js_write_object_desc(&s, rootVal, desc);
+        } else if (hdr.kind == CH_CELL_ARRAY && js_is_plain_array(&s, (uint32_t)rootVal, hdr.flags)) {
+            wroteRoot = 1;
+            (void)js_write_array(&s, rootVal);
         } else if (s.status == CH_JSON_OK) {
             (void)js_write_general(&s, rootVal, 0u, CH_JSON_KEY_EMPTY, NULL, &wroteRoot);
         }

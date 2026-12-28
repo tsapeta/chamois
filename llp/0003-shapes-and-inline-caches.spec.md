@@ -72,6 +72,10 @@ For all other values, `js_write_general` calls the host (`ChJsonHostOps`): `getP
 
 Script code in a host call can change each object that a writer is in the middle of, and a GC can move it. After a host call, a writer reads its object again from the rooted stack. When the shape of the object is different, the slots of the descriptor are not correct (a dictionary shape uses the slot of a deleted property again), so the writer reads the other properties by name. When an array is not dense now, the writer reads its other elements by index.
 
+Two functions write the text without indentation: `js_write_object_compact` and `js_write_array_compact`. They keep the end of the text in a register, and they write numbers, strings, and plain objects and arrays without a call for each value. `js_write_array_compact` stops at the first element that needs the host, and after an element whose text needed a host call. Then `js_write_array_elements` writes the other elements, because it reads the array again after each host call. A hole is `null` only when no prototype has an element with that index (`ch_number_key_absent`), else the host reads it.
+
+Each object and array that a writer is in is on the stack `JsonStringifier.stack`, for the search for cycles and as a GC root. `js_push_stack` compares a new object with the first 8 entries at once, also with entries that are not in use now. So an equal entry is not always a cycle, and `js_push_stack_general` looks at the used entries again.
+
 ## JSON in C
 
 The interpreter runs `JSON.parse(text)` and `JSON.stringify(value)` without the call of the Swift function (`ch_interp_json_builtin` in `Dispatch.c`, native kinds `CH_NATIVE_FAST_JSON_PARSE` and `CH_NATIVE_FAST_JSON_STRINGIFY`). `ChVmState.jsonHost` points to the same callbacks that the Swift function uses. The rules are:
