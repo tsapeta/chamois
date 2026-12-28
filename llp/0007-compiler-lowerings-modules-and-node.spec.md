@@ -55,6 +55,13 @@ In sloppy code, a function in a block is a variable of the block and also a `var
 - The copy runs at the place of the declaration. The block variable has its value from the start of the block.
 - V8 is different from the standard for two nested blocks with functions of the same name, and it also copies functions with a label. Test262 (`annexB/language`) decides.
 
+## Links of Arguments
+
+In a sloppy function with simple parameters, `arguments[i]` and parameter `i` are one variable. The compiler makes this link with a cell for each parameter and the helper `__ch_bind_mapped_arg`. The helper needs a real `arguments` object, so these functions cannot use the lazy `arguments` of the interpreter (`ch_interp_fuse_lazy_args`), the JIT, and AOT code.
+- **`ArgumentsLinkAnalysis.needsLinks`** finds the functions where no code can see a link: the function writes no parameter while it reads elements or lets the object escape, it writes no element, and it reads no parameter after the object escapes. Then `arguments` can stay lazy as in strict code. Each doubt means "links". Direct `eval`, resumable functions, and debug builds always have links.
+- **The order of the code counts.** `f.apply(this, arguments)` lets the object escape. A parameter that the code reads only before this call needs no link. In a loop, the code before the call also runs after it.
+- **Known limit:** without links, a getter on `Object.prototype` with an index name that a read of `arguments[i]` outside of the range calls can change the object, and the parameters do not see this change.
+
 ## Async Generators and Async Iteration
 
 `Sources/ChamoisCompile/ResumableFunctions.swift` and `Sources/ChamoisVM/JSIPrimitives.swift` implement ES2025 async generator tick ordering:

@@ -16131,7 +16131,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
             p += jit_insn_words(w);
         }
     }
-    if (!hasTry && (fm->numParams == 0u || (fm->pad0 & CH_FUNC_FLAG_STRICT) != 0u) && codeLen >= 3u) {
+    if (!hasTry && codeLen >= 3u) { /* a function that links `arguments` to its parameters passes the object to a call */
         uint32_t defPc = 0xFFFFFFFFu, argsReg = 0;
         int ok = 1;
         for (uint32_t p = 0; p < codeLen; ) {

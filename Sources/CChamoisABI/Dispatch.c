@@ -18234,14 +18234,15 @@ void chamois_interp_classify_leaf(ChFuncMeta *fm) {
 }
 
 /* Static non-escaping `arguments` pass on canonical bytecode (called from chamois_interp_classify_leaf
- * before chamois_interp_fuse). Rewrites `LOAD_ARGUMENTS r, 0xFFFF` in 0-param or unmapped-args
- * functions without try/catch when `arguments` and its aliases are only read by GET_LENGTH,
- * GET_ELEM (as object), or as the 2nd argument of a CALL_METHOD (e.g. `fn.apply(this, arguments)`). */
+ * before chamois_interp_fuse). Rewrites `LOAD_ARGUMENTS r, 0xFFFF` in functions
+ * without try/catch when `arguments` and its aliases are only read by GET_LENGTH,
+ * GET_ELEM (as object), or as the 2nd argument of a CALL_METHOD (e.g. `fn.apply(this, arguments)`).
+ * A function that links `arguments` to its parameters gives the object to `__ch_bind_mapped_arg`, so
+ * it never matches. @ref LLP 0007#links-of-arguments -- the compiler decides which functions need links */
 static void ch_interp_fuse_lazy_args(ChFuncMeta *fm) {
     uint32_t *code = (uint32_t *)(uintptr_t)fm->code;
     const uint32_t len = fm->codeLen;
     if (code == NULL || len < 2u || len > 4096u) return;
-    if (fm->numParams != 0u && (fm->pad0 & CH_FUNC_FLAG_UNMAPPED_ARGS) == 0u) return;
 
     uint32_t loadPc = UINT32_MAX;
     uint8_t rootReg = 0u;

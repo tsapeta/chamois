@@ -3839,11 +3839,17 @@ public enum AOTEmitter {
                 out += "    }\n"
 
             case UInt32(CH_OP_LOAD_ARGUMENTS.rawValue):
+                // `fp->argPtr` can point to `fregs`, so the arguments after the last parameter can be in
+                // the registers of local variables. The compiler emits this instruction first. No local
+                // variable has a value yet, and a spill of one would overwrite an argument.
+                // @ref LLP 0004#arguments-in-registers -- spill only the parameters here
+                var parameterMask = RegSet()
+                for p in 0..<min(Int(fn.numParams), nregs) { parameterMask.insert(p) }
                 out += "    {\n"
-                emitSpillMask(spillMask)
+                emitSpillMask(pc == 0 ? spillMask.intersection(parameterMask) : spillMask)
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                 out += "        int32_t _st = ch_slow_new_arguments(vm, fp, \(bx)u, &_out);\n"
-                emitReloadMask(reloadEndMask)
+                emitReloadMask(pc == 0 ? reloadEndMask.intersection(parameterMask) : reloadEndMask)
                 emitCheckStatus("_st")
                 out += "        r\(a) = _out;\n"
                 out += "    }\n"

@@ -2365,7 +2365,7 @@ public final class JSCompiler {
         return bad
     }
 
-    private static func usesArguments(in stmts: [Stmt]) -> Bool {
+    static func usesArguments(in stmts: [Stmt]) -> Bool {
         func scanExpr(_ e: Expr) -> Bool {
             switch e {
             case .identifier(let s): return s == "arguments"
@@ -3144,7 +3144,10 @@ public final class JSCompiler {
         var allParamNames = Set(params + outerParams)
         if let restParam { allParamNames.insert(restParam) }
         let needsArguments = !isTopLevel && evalContext == nil && !debugEvalWriteback && !isArrow && !params.contains("arguments") && restParam != "arguments" && Self.usesArguments(in: body)
+        // @ref LLP 0007#links-of-arguments -- without links, the parameters need no cells and `arguments` can stay lazy
         let mapsArguments = needsArguments && !isStrict && !hasNonSimpleParams && restParam == nil && !params.isEmpty
+            && (hasDescendantEval || generatorKind != 0 || emitDebugLocals || ResumableFunctions.stepStatement(in: body) != nil
+                || ArgumentsLinkAnalysis.needsLinks(params: params, body: body))
         // An async function or generator gives the values of its parameters to its step function when
         // no other code can see them. Then the step function does not capture them as variables.
         var bodyWithoutStep = body
