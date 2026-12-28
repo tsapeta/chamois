@@ -210,6 +210,7 @@ extension JSVM {
         }
         t.pointee.count = UInt32(w)
         t.pointee.liveCount = UInt32(w)
+        t.pointee.firstLive = 0
         t.pointee.addressKeys = UInt32(w)
         t.pointee.youngAddressKeys = 0
         if w == 0 {
@@ -2758,30 +2759,77 @@ extension JSVM {
         hasPendingJSException = savedPend
     }
 
+    private struct CollectionIteratorAtoms {
+        var target, orderLow, kind, orderHigh: UInt32
+    }
+
+    /// One step of a Map or Set iterator that C does not do (`ch_interp_coll_iter_step_raw`): the
+    /// `{ value, done }` object.
+    private func stepCollectionIterator(
+        _ iterator: JSValue, atoms: CollectionIteratorAtoms, collectionKind: UInt32
+    ) throws -> JSValue {
+        let mark = pushTempRoot(iterator)
+        defer { popTempRoots(to: mark) }
+        func slot(_ atom: UInt32) -> JSValue { getProperty(tempRoot(at: mark), atomId: atom) }
+        func setSlot(_ atom: UInt32, _ value: JSValue) throws {
+            try defineOwnProperty(tempRoot(at: mark), atomId: atom, value: value, attrs: [.writable])
+        }
+        let valueIdx = pushTempRoot(.undefined)
+        var done = true
+        let target = slot(atoms.target)
+        if !target.isUndefined, let id = collectionIdOf(target), let table = collectionTable(id, kind: collectionKind) {
+            let order = UInt64(slot(atoms.orderLow).asNumber ?? 0) | UInt64(slot(atoms.orderHigh).asNumber ?? 0) << 28
+            let pos = ch_coll_seek(table, order)
+            if pos < table.pointee.count {
+                done = false
+                let entry = table.pointee.entries[Int(pos)]
+                let next = ch_coll_order(table, pos + 1)
+                let keyIdx = pushTempRoot(JSValue(raw: entry.key))
+                let entryValueIdx = pushTempRoot(JSValue(raw: collectionKind == CH_COLL_KIND_MAP ? entry.value : entry.key))
+                let kind = Int(slot(atoms.kind).asNumber ?? 1)
+                try setSlot(atoms.orderLow, .number(Double(next & 0x0fff_ffff)))
+                try setSlot(atoms.orderHigh, .number(Double(next >> 28)))
+                if kind == 2 {
+                    tempRoots[valueIdx] = try allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                    try arrayPush(arrayVal: tempRoot(at: valueIdx), element: tempRoot(at: keyIdx))
+                    try arrayPush(arrayVal: tempRoot(at: valueIdx), element: tempRoot(at: entryValueIdx))
+                } else {
+                    tempRoots[valueIdx] = tempRoot(at: kind == 0 ? keyIdx : entryValueIdx)
+                }
+            } else {
+                try setSlot(atoms.target, .undefined)
+                ch_coll_close_walk(table)
+            }
+        }
+        let resultIdx = pushTempRoot(.object(try allocObjectCell(inlineCap: 4, proto: objectProto)))
+        try setProperty(tempRoot(at: resultIdx), atomId: internAtom("value"), value: tempRoot(at: valueIdx))
+        try setProperty(tempRoot(at: resultIdx), atomId: internAtom("done"), value: .bool(done))
+        return tempRoot(at: resultIdx)
+    }
+
     private func installMapAndSetBuiltins() throws {
         let cidAtom = internAtom(JSVM.collectionIdAtomName)
 
-        // Shared live Map/Set iterator state slots (GC-safe: no HostRoot leaks)
-        let iterTargetAtom = internAtom("\(JSVM.internalPrefix)collIterTgt")
-        let iterIndexAtom = internAtom("\(JSVM.internalPrefix)collIterIdx")
-        let mapIterKindAtom = internAtom("\(JSVM.internalPrefix)collMapIterKind") // 0=keys, 1=values, 2=entries
-        let setIterKindAtom = internAtom("\(JSVM.internalPrefix)collSetIterKind") // 1=values, 2=entries
-        let doneAtom = internAtom("done")
-        let valueAtom = internAtom("value")
-
-        // Pre-built unique shapes for Map and Set iterators (inline slots 0=target, 1=index, 2=kind).
-        var mIterShape = shapes.rootShapeId
-        mIterShape = shapes.transitionAdd(from: mIterShape, atomId: iterTargetAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
-        mIterShape = shapes.transitionAdd(from: mIterShape, atomId: iterIndexAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
-        mIterShape = shapes.transitionAdd(from: mIterShape, atomId: mapIterKindAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
-        let finalMapIterShape = mIterShape
+        // The internal properties of Map and Set iterators, in the order of their inline slots. C reads the
+        // slots (`ch_interp_coll_iter_order`). The kind is 0 = keys, 1 = values, 2 = entries.
+        func iteratorAtoms(kindName: String) -> CollectionIteratorAtoms {
+            CollectionIteratorAtoms(
+                target: internAtom("\(JSVM.internalPrefix)collIterTgt"),
+                orderLow: internAtom("\(JSVM.internalPrefix)collIterIdx"),
+                kind: internAtom("\(JSVM.internalPrefix)\(kindName)"),
+                orderHigh: internAtom("\(JSVM.internalPrefix)collIterIdxHigh")
+            )
+        }
+        func iteratorShape(_ atoms: CollectionIteratorAtoms) -> UInt32 {
+            [atoms.target, atoms.orderLow, atoms.kind, atoms.orderHigh].reduce(shapes.rootShapeId) { shape, atom in
+                shapes.transitionAdd(from: shape, atomId: atom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
+            }
+        }
+        let mapIterAtoms = iteratorAtoms(kindName: "collMapIterKind")
+        let setIterAtoms = iteratorAtoms(kindName: "collSetIterKind")
+        let finalMapIterShape = iteratorShape(mapIterAtoms)
         if activeRealmId == 0 { self.mapIterShapeId = finalMapIterShape }
-
-        var sIterShape = shapes.rootShapeId
-        sIterShape = shapes.transitionAdd(from: sIterShape, atomId: iterTargetAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
-        sIterShape = shapes.transitionAdd(from: sIterShape, atomId: iterIndexAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
-        sIterShape = shapes.transitionAdd(from: sIterShape, atomId: setIterKindAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
-        let finalSetIterShape = sIterShape
+        let finalSetIterShape = iteratorShape(setIterAtoms)
         if activeRealmId == 0 { self.setIterShapeId = finalSetIterShape }
 
         let mapIterProtoPtr = try allocObjectCell(inlineCap: 4, proto: iteratorProto, oldGen: true)
@@ -2794,49 +2842,10 @@ extension JSVM {
             }
             let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
             guard UInt32(hdr.kind) == CH_CELL_OBJECT,
-                  hdr.extra == finalMapIterShape || vm.shapes.lookupSlot(shapeId: hdr.extra, atomId: mapIterKindAtom) != nil else {
+                  hdr.extra == finalMapIterShape || vm.shapes.lookupSlot(shapeId: hdr.extra, atomId: mapIterAtoms.kind) != nil else {
                 throw VMError.jsException("TypeError: Method %MapIteratorPrototype%.next called on incompatible receiver")
             }
-            let mark = vm.pushTempRoot(thisVal)
-            defer { vm.popTempRoots(to: mark) }
-            let tgt = vm.getProperty(vm.tempRoot(at: mark), atomId: iterTargetAtom)
-            var idx = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: iterIndexAtom).asNumber ?? 0)
-            let kind = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: mapIterKindAtom).asNumber ?? 0)
-            if !tgt.isUndefined, let id = vm.collectionIdOf(tgt), let b = vm.mapBacking(id) {
-                while idx < b.entries.count {
-                    let e = b.entries[idx]
-                    idx += 1
-                    if !e.alive { continue }
-                    try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: iterIndexAtom, value: .number(Double(idx)), attrs: [.writable])
-                    let outVal: JSValue
-                    if kind == 0 {
-                        outVal = e.key
-                    } else if kind == 1 {
-                        outVal = e.value
-                    } else {
-                        let kIdx = vm.pushTempRoot(e.key)
-                        let vIdx = vm.pushTempRoot(e.value)
-                        let pair = try vm.allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-                        let pIdx = vm.pushTempRoot(pair)
-                        try vm.arrayPush(arrayVal: vm.tempRoot(at: pIdx), element: vm.tempRoot(at: kIdx))
-                        try vm.arrayPush(arrayVal: vm.tempRoot(at: pIdx), element: vm.tempRoot(at: vIdx))
-                        outVal = vm.tempRoot(at: pIdx)
-                        vm.popTempRoots(to: kIdx)
-                    }
-                    let vRoot = vm.pushTempRoot(outVal)
-                    let resPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
-                    let rIdx = vm.pushTempRoot(.object(resPtr))
-                    try vm.setProperty(vm.tempRoot(at: rIdx), atomId: valueAtom, value: vm.tempRoot(at: vRoot))
-                    try vm.setProperty(vm.tempRoot(at: rIdx), atomId: doneAtom, value: .bool(false))
-                    return vm.tempRoot(at: rIdx)
-                }
-                try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: iterTargetAtom, value: .undefined, attrs: [.writable])
-            }
-            let resPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
-            let rIdx = vm.pushTempRoot(.object(resPtr))
-            try vm.setProperty(vm.tempRoot(at: rIdx), atomId: valueAtom, value: .undefined)
-            try vm.setProperty(vm.tempRoot(at: rIdx), atomId: doneAtom, value: .bool(true))
-            return vm.tempRoot(at: rIdx)
+            return try vm.stepCollectionIterator(thisVal, atoms: mapIterAtoms, collectionKind: CH_COLL_KIND_MAP)
         }, name: "next", length: 0)
         try defineBuiltin(mapIterProtoVal, name: "next", value: mapIterNextFn, attrs: .builtinMethod)
         setNativeFastKind(mapIterNextFn, CH_NATIVE_FAST_MAP_ITER_NEXT)
@@ -2856,46 +2865,10 @@ extension JSVM {
             }
             let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
             guard UInt32(hdr.kind) == CH_CELL_OBJECT,
-                  hdr.extra == finalSetIterShape || vm.shapes.lookupSlot(shapeId: hdr.extra, atomId: setIterKindAtom) != nil else {
+                  hdr.extra == finalSetIterShape || vm.shapes.lookupSlot(shapeId: hdr.extra, atomId: setIterAtoms.kind) != nil else {
                 throw VMError.jsException("TypeError: Method %SetIteratorPrototype%.next called on incompatible receiver")
             }
-            let mark = vm.pushTempRoot(thisVal)
-            defer { vm.popTempRoots(to: mark) }
-            let tgt = vm.getProperty(vm.tempRoot(at: mark), atomId: iterTargetAtom)
-            var idx = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: iterIndexAtom).asNumber ?? 0)
-            let kind = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: setIterKindAtom).asNumber ?? 1)
-            if !tgt.isUndefined, let id = vm.collectionIdOf(tgt), let b = vm.setBacking(id) {
-                while idx < b.entries.count {
-                    let e = b.entries[idx]
-                    idx += 1
-                    if !e.alive { continue }
-                    try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: iterIndexAtom, value: .number(Double(idx)), attrs: [.writable])
-                    let outVal: JSValue
-                    if kind == 2 {
-                        let vIdx = vm.pushTempRoot(e.value)
-                        let pair = try vm.allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-                        let pIdx = vm.pushTempRoot(pair)
-                        try vm.arrayPush(arrayVal: vm.tempRoot(at: pIdx), element: vm.tempRoot(at: vIdx))
-                        try vm.arrayPush(arrayVal: vm.tempRoot(at: pIdx), element: vm.tempRoot(at: vIdx))
-                        outVal = vm.tempRoot(at: pIdx)
-                        vm.popTempRoots(to: vIdx)
-                    } else {
-                        outVal = e.value
-                    }
-                    let vRoot = vm.pushTempRoot(outVal)
-                    let resPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
-                    let rIdx = vm.pushTempRoot(.object(resPtr))
-                    try vm.setProperty(vm.tempRoot(at: rIdx), atomId: valueAtom, value: vm.tempRoot(at: vRoot))
-                    try vm.setProperty(vm.tempRoot(at: rIdx), atomId: doneAtom, value: .bool(false))
-                    return vm.tempRoot(at: rIdx)
-                }
-                try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: iterTargetAtom, value: .undefined, attrs: [.writable])
-            }
-            let resPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
-            let rIdx = vm.pushTempRoot(.object(resPtr))
-            try vm.setProperty(vm.tempRoot(at: rIdx), atomId: valueAtom, value: .undefined)
-            try vm.setProperty(vm.tempRoot(at: rIdx), atomId: doneAtom, value: .bool(true))
-            return vm.tempRoot(at: rIdx)
+            return try vm.stepCollectionIterator(thisVal, atoms: setIterAtoms, collectionKind: CH_COLL_KIND_SET)
         }, name: "next", length: 0)
         try defineBuiltin(setIterProtoVal, name: "next", value: setIterNextFn, attrs: .builtinMethod)
         setNativeFastKind(setIterNextFn, CH_NATIVE_FAST_SET_ITER_NEXT)
@@ -2918,7 +2891,12 @@ extension JSVM {
             slots[0] = tgtSv.raw
             slots[1] = CH_STAG_SMI
             slots[2] = (UInt32(kind) << 3) | CH_STAG_SMI
+            slots[3] = CH_STAG_SMI
             vm.heap.writeBarrier(container: curItPtr.raw, stored: tgtSv)
+            let collectionKind = proto == vm.setIterProto ? CH_COLL_KIND_SET : CH_COLL_KIND_MAP
+            if let id = vm.collectionIdOf(vm.tempRoot(at: mark)), let table = vm.collectionTable(id, kind: collectionKind) {
+                ch_coll_open_walk(table)
+            }
             return vm.tempRoot(at: itIdx)
         }
 
@@ -2987,7 +2965,7 @@ extension JSVM {
                             if let bNow = vm.mapBacking(id) {
                                 // The allocations above can run a GC: refresh the index, then append.
                                 vm.collectionIndexRefresh(bNow)
-                                vm.mapAppend(bNow, key: vm.collectionKey(vm.tempRoot(at: keyIdx)), value: vm.tempRoot(at: bIdx))
+                                vm.collectionAppend(bNow, key: vm.collectionKey(vm.tempRoot(at: keyIdx)), value: vm.tempRoot(at: bIdx))
                             }
                         }
                     }
@@ -3051,9 +3029,10 @@ extension JSVM {
             guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBacking(id) else {
                 throw VMError.jsException("TypeError: Method Map.prototype.clear called on incompatible receiver")
             }
-            vm.mapClear(b)
+            ch_coll_clear(b.table)
             return .undefined
         }, name: "clear", length: 0), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(mapProtoVal, atomId: internAtom("clear")), CH_NATIVE_FAST_MAP_CLEAR)
 
         try defineBuiltin(mapProtoVal, name: "getOrInsert", value: try registerNativeFunction({ vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBacking(id) else {
@@ -3063,7 +3042,7 @@ extension JSVM {
             vm.collectionIndexRefresh(b)
             let key = vm.collectionKey(args.count > 0 ? args[0] : .undefined)
             if let pos = vm.collectionIndexFind(b, key) { return b.entries[pos].value }
-            vm.mapAppend(b, key: key, value: defaultVal)
+            vm.collectionAppend(b, key: key, value: defaultVal)
             return defaultVal
         }, name: "getOrInsert", length: 2), attrs: .builtinMethod)
 
@@ -3103,13 +3082,12 @@ extension JSVM {
             let cbIdx = vm.pushTempRoot(cb)
             let tArgIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            var i = 0
-            while let b = vm.mapBacking(id), i < b.entries.count {
-                let entry = b.entries[i]
-                i += 1
-                if !entry.alive { continue }
+            var walk = JSCollectionWalk(vm, id: id, kind: CH_COLL_KIND_MAP)
+            defer { walk.end() }
+            while let entry = walk.next() {
                 let thisArg = tArgIdx >= 0 ? vm.tempRoot(at: tArgIdx) : .undefined
-                _ = try vm.call(vm.tempRoot(at: cbIdx), thisVal: thisArg, args: [entry.value, entry.key, vm.tempRoot(at: mark)])
+                let args = [JSValue(raw: entry.value), JSValue(raw: entry.key), vm.tempRoot(at: mark)]
+                _ = try vm.call(vm.tempRoot(at: cbIdx), thisVal: thisArg, args: args)
             }
             return .undefined
         }, name: "forEach", length: 1), attrs: .builtinMethod)
@@ -3305,9 +3283,10 @@ extension JSVM {
             guard let id = vm.collectionIdOf(thisVal), let b = vm.setBacking(id) else {
                 throw VMError.jsException("TypeError: Method Set.prototype.clear called on incompatible receiver")
             }
-            vm.setClear(b)
+            ch_coll_clear(b.table)
             return .undefined
         }, name: "clear", length: 0), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(setProtoVal, atomId: internAtom("clear")), CH_NATIVE_FAST_SET_CLEAR)
 
         try defineBuiltin(setProtoVal, name: "forEach", value: try registerNativeFunction({ vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {
@@ -3320,12 +3299,12 @@ extension JSVM {
             let cbIdx = vm.pushTempRoot(cb)
             let tArgIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            var i = 0
-            while let b = vm.setBacking(id), i < b.entries.count {
-                let e = b.entries[i]; i += 1
-                if !e.alive { continue }
+            var walk = JSCollectionWalk(vm, id: id, kind: CH_COLL_KIND_SET)
+            defer { walk.end() }
+            while let entry = walk.next() {
                 let thisArg = tArgIdx >= 0 ? vm.tempRoot(at: tArgIdx) : .undefined
-                _ = try vm.call(vm.tempRoot(at: cbIdx), thisVal: thisArg, args: [e.value, e.value, vm.tempRoot(at: mark)])
+                let args = [JSValue(raw: entry.key), JSValue(raw: entry.key), vm.tempRoot(at: mark)]
+                _ = try vm.call(vm.tempRoot(at: cbIdx), thisVal: thisArg, args: args)
             }
             return .undefined
         }, name: "forEach", length: 1), attrs: .builtinMethod)
@@ -3384,11 +3363,10 @@ extension JSVM {
             let resIdx = vm.pushTempRoot(resObj)
             let thisCount = Double(vm.setBacking(id)?.liveCount ?? 0)
             if thisCount <= rec.size {
-                var i = 0
-                while let curB = vm.setBacking(id), i < curB.entries.count {
-                    let e = curB.entries[i]; i += 1
-                    if !e.alive { continue }
-                    let eIdx = vm.pushTempRoot(e.value)
+                var walk = JSCollectionWalk(vm, id: id, kind: CH_COLL_KIND_SET)
+                defer { walk.end() }
+                while let entry = walk.next() {
+                    let eIdx = vm.pushTempRoot(JSValue(raw: entry.key))
                     let inOther = vm.isTruthy(try vm.call(vm.tempRoot(at: rec.hasIdx), thisVal: vm.tempRoot(at: rec.objIdx), args: [vm.tempRoot(at: eIdx)]))
                     if inOther, let resB = vm.setBacking(resId) {
                         setAddFast(vm, backing: resB, rawVal: vm.tempRoot(at: eIdx))
@@ -3419,11 +3397,10 @@ extension JSVM {
             let resIdx = vm.pushTempRoot(resObj)
             let thisCount = Double(vm.setBacking(id)?.liveCount ?? 0)
             if thisCount <= rec.size {
-                var i = 0
-                while let resB = vm.setBacking(resId), i < resB.entries.count {
-                    let e = resB.entries[i]; i += 1
-                    if !e.alive { continue }
-                    let eIdx = vm.pushTempRoot(e.value)
+                var walk = JSCollectionWalk(vm, id: resId, kind: CH_COLL_KIND_SET)
+                defer { walk.end() }
+                while let entry = walk.next() {
+                    let eIdx = vm.pushTempRoot(JSValue(raw: entry.key))
                     let inOther = vm.isTruthy(try vm.call(vm.tempRoot(at: rec.hasIdx), thisVal: vm.tempRoot(at: rec.objIdx), args: [vm.tempRoot(at: eIdx)]))
                     if inOther, let curResB = vm.setBacking(resId) {
                         _ = setDeleteFast(vm, backing: curResB, rawVal: vm.tempRoot(at: eIdx))
@@ -3475,11 +3452,10 @@ extension JSVM {
             let rec = try getSetRecord(vm, other)
             let thisCount = Double(vm.setBacking(id)?.liveCount ?? 0)
             if thisCount > rec.size { return .bool(false) }
-            var i = 0
-            while let curB = vm.setBacking(id), i < curB.entries.count {
-                let e = curB.entries[i]; i += 1
-                if !e.alive { continue }
-                let inOther = vm.isTruthy(try vm.call(vm.tempRoot(at: rec.hasIdx), thisVal: vm.tempRoot(at: rec.objIdx), args: [e.value]))
+            var walk = JSCollectionWalk(vm, id: id, kind: CH_COLL_KIND_SET)
+            defer { walk.end() }
+            while let entry = walk.next() {
+                let inOther = vm.isTruthy(try vm.call(vm.tempRoot(at: rec.hasIdx), thisVal: vm.tempRoot(at: rec.objIdx), args: [JSValue(raw: entry.key)]))
                 if !inOther { return .bool(false) }
             }
             return .bool(true)
@@ -3515,11 +3491,10 @@ extension JSVM {
             let rec = try getSetRecord(vm, other)
             let thisCount = Double(vm.setBacking(id)?.liveCount ?? 0)
             if thisCount <= rec.size {
-                var i = 0
-                while let curB = vm.setBacking(id), i < curB.entries.count {
-                    let e = curB.entries[i]; i += 1
-                    if !e.alive { continue }
-                    let inOther = vm.isTruthy(try vm.call(vm.tempRoot(at: rec.hasIdx), thisVal: vm.tempRoot(at: rec.objIdx), args: [e.value]))
+                var walk = JSCollectionWalk(vm, id: id, kind: CH_COLL_KIND_SET)
+                defer { walk.end() }
+                while let entry = walk.next() {
+                    let inOther = vm.isTruthy(try vm.call(vm.tempRoot(at: rec.hasIdx), thisVal: vm.tempRoot(at: rec.objIdx), args: [JSValue(raw: entry.key)]))
                     if inOther { return .bool(false) }
                 }
             } else {
@@ -3623,7 +3598,7 @@ extension JSVM {
                 return JSValue(raw: b.table.pointee.entries[pos].value)
             }
             let val = args.count > 1 ? args[1] : .undefined
-            vm.weakMapAppend(b, key: vm.weakMapKey(first), value: val)
+            vm.collectionAppend(b, key: vm.weakMapKey(first), value: val)
             return val
         }, name: "getOrInsert", length: 2), attrs: .builtinMethod)
 

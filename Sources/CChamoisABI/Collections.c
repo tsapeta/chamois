@@ -20,7 +20,241 @@ void ch_coll_table_free(ChCollTable *t) {
     if (t == NULL) return;
     free(t->entries);
     free(t->slots);
+    free(t->orders);
     free(t);
+}
+
+/* ---- Deleted entries (LLP 0002#deleted-entries-of-maps-and-sets) ---- */
+
+static ChCollOrders *ch_coll_orders_new(uint32_t packed, uint64_t tail) {
+    ChCollOrders *o = (ChCollOrders *)calloc(1u, sizeof(ChCollOrders) + (size_t)packed * sizeof(uint64_t));
+    if (o == NULL) return NULL;
+    o->packed = packed;
+    o->tail = tail;
+    return o;
+}
+
+int ch_coll_set_orders(ChCollTable *t, uint32_t packed, uint64_t tail) {
+    ChCollOrders *o = NULL;
+    if (packed != 0u || tail != 0u) {
+        o = ch_coll_orders_new(packed, tail);
+        if (o == NULL) return 0;
+    }
+    free(t->orders);
+    t->orders = o;
+    return 1;
+}
+
+void ch_coll_forget_orders(ChCollTable *t) {
+    free(t->orders);
+    t->orders = NULL;
+}
+
+/* The first position with an order number >= `order`, for a table with `orders`. */
+static uint32_t ch_coll_packed_position(ChCollTable *t, uint64_t order) {
+    ChCollOrders *o = t->orders;
+    if (order >= o->tail) {
+        const uint64_t pos = (uint64_t)o->packed + (order - o->tail);
+        return pos < t->count ? (uint32_t)pos : t->count;
+    }
+    /* The first of the packed entries whose number is not below `order`. A walk asks for the entry after
+     * the last one, and a new walk for the first one. */
+    const uint64_t *numbers = o->numbers;
+    uint32_t from = o->lastFound, to = o->packed;
+    if (to == 0u || order <= numbers[0]) return 0u;
+    if (from + 1u < to && numbers[from] < order && order <= numbers[from + 1u]) {
+        o->lastFound = from + 1u;
+        return from + 1u;
+    }
+    from = 1u;
+    while (from < to) {
+        const uint32_t mid = from + (to - from) / 2u;
+        if (numbers[mid] < order) {
+            from = mid + 1u;
+        } else {
+            to = mid;
+        }
+    }
+    if (from < o->packed) o->lastFound = from;
+    return from;
+}
+
+uint32_t ch_coll_seek_general(ChCollTable *t, uint64_t order) {
+    const uint32_t count = t->count;
+    uint32_t pos;
+    if (t->orders != NULL) {
+        pos = ch_coll_packed_position(t, order);
+    } else {
+        pos = order < count ? (uint32_t)order : count;
+    }
+    if (pos < t->firstLive) pos = t->firstLive;
+    while (pos < count && t->entries[pos].alive == 0u) pos++;
+    return pos;
+}
+
+/* Moves the live entries to the start of the table. The index is wrong then: only
+ * ch_coll_rebuild_index calls this. Returns 0, with nothing changed, when there is no memory. */
+static int ch_coll_compact(ChCollTable *t) {
+    const uint32_t count = t->count, live = t->liveCount;
+    ChCollOrders *orders = NULL;
+    if (t->openWalks != 0u) {
+        /* A walk can be at each of the entries, so they keep their order numbers. */
+        orders = ch_coll_orders_new(live, ch_coll_order(t, count));
+        if (orders == NULL) return 0;
+    }
+    uint32_t n = 0u;
+    for (uint32_t pos = t->firstLive; pos < count && n < live; pos++) {
+        if (t->entries[pos].alive == 0u) continue;
+        if (orders != NULL) orders->numbers[n] = ch_coll_order(t, pos);
+        if (n != pos) t->entries[n] = t->entries[pos];
+        n++;
+    }
+    free(t->orders);
+    t->orders = orders;
+    t->count = n;
+    t->liveCount = n;
+    t->firstLive = 0u;
+    if (t->youngFrom != 0u) t->youngFrom = 1u; /* the entries moved to lower positions */
+
+    /* Give back the memory of a table that is almost empty now. */
+    uint32_t cap = t->cap;
+    while (cap > CH_COLL_COMPACT_MIN && n < cap / 8u) cap /= 2u;
+    if (cap < t->cap) {
+        ChCollEntry *entries = (ChCollEntry *)realloc(t->entries, (size_t)cap * sizeof(ChCollEntry));
+        if (entries != NULL) {
+            t->entries = entries;
+            t->cap = cap;
+        }
+    }
+    return 1;
+}
+
+int ch_coll_rebuild_index(const ChVmState *vm, ChCollTable *t) {
+    /* Room for half as many new entries as there are live ones: with less, a table with a constant
+     * number of entries that change would come here often. */
+    const uint64_t need = ((uint64_t)t->liveCount + t->liveCount / 2u + 1u) * 2u;
+    if (need > (1u << 30)) return 0;
+    uint32_t cap = 8u;
+    while ((uint64_t)cap < need) cap <<= 1;
+    uint32_t *slots = t->slots;
+    if (cap != t->slotCount) {
+        slots = (uint32_t *)calloc((size_t)cap, sizeof(uint32_t));
+        if (slots == NULL) return 0;
+    }
+    if (t->liveCount < t->count && !ch_coll_compact(t)) {
+        if (slots != t->slots) free(slots);
+        return 0;
+    }
+    if (slots != t->slots) {
+        free(t->slots);
+        t->slots = slots;
+        t->slotCount = cap;
+    } else {
+        memset(slots, 0, (size_t)cap * sizeof(uint32_t));
+    }
+    const uint32_t mask = cap - 1u;
+    const uint32_t n = t->count;
+    ChCollEntry *ents = t->entries;
+    t->used = n;
+    if (t->addressKeys == 0u ||
+        (t->validEpoch == vm->gcEpoch && t->majorGCs == vm->majorGCs &&
+         (t->youngAddressKeys == 0u || t->minorGCs == vm->minorGCs))) {
+        /* No GC moved a key since the last time: all hashes are correct. */
+        for (uint32_t pos = 0; pos < n; pos++) {
+            uint32_t i = ents[pos].hash & mask;
+            while (slots[i] != CH_COLL_EMPTY_SLOT) i = (i + 1u) & mask;
+            slots[i] = pos + 1u;
+        }
+        return 1;
+    }
+    uint32_t addressKeys = 0u;
+    uint32_t young = 0u;
+    for (uint32_t pos = 0; pos < n; pos++) {
+        uint32_t h = ents[pos].hash;
+        if (ents[pos].byAddress != 0) {
+            const uint64_t k = ents[pos].key;
+            h = ch_aot_coll_mix(k);
+            ents[pos].hash = h;
+            addressKeys++;
+            const uint32_t off = (uint32_t)k;
+            if (off >= vm->nurseryStart && off < vm->nurseryEnd) young = 1u;
+        }
+        uint32_t i = h & mask;
+        while (slots[i] != CH_COLL_EMPTY_SLOT) i = (i + 1u) & mask;
+        slots[i] = pos + 1u;
+    }
+    t->addressKeys = addressKeys;
+    t->youngAddressKeys = young;
+    t->minorGCs = vm->minorGCs;
+    t->majorGCs = vm->majorGCs;
+    t->validEpoch = vm->gcEpoch;
+    return 1;
+}
+
+/* Makes a table whose entries are all dead start again at position 0. The index stays as it is. Without
+ * memory for the order numbers of the open walks it returns 0, and the dead entries stay. */
+static int ch_coll_restart(ChCollTable *t) {
+    const uint64_t tail = t->openWalks != 0u ? ch_coll_order(t, t->count) : 0u;
+    if (tail != 0u && t->orders != NULL) {
+        t->orders->tail = tail;
+        t->orders->packed = 0u;
+        t->orders->lastFound = 0u;
+    } else if ((tail != 0u || t->orders != NULL) && !ch_coll_set_orders(t, 0u, tail)) {
+        t->firstLive = t->count;
+        return 0;
+    }
+    t->count = 0u;
+    t->firstLive = 0u;
+    return 1;
+}
+
+void ch_coll_remove(ChVmState *vm, ChCollTable *t, uint32_t pos, uint32_t slot) {
+    t->slots[slot] = CH_COLL_DELETED_SLOT;
+    ChCollEntry *e = &t->entries[pos];
+    if (e->byAddress != 0u && t->addressKeys > 0u) t->addressKeys--;
+    e->alive = 0u;
+    e->key = CH_ETAG_UNDEFINED;
+    e->value = CH_ETAG_UNDEFINED;
+    if (--t->liveCount == 0u) {
+        (void)ch_coll_restart(t);
+        return;
+    }
+    if (pos == t->firstLive) {
+        /* Queues and LRU caches delete the oldest entry, and then ask for the next one. */
+        do pos++; while (pos < t->count && t->entries[pos].alive == 0u);
+        t->firstLive = pos;
+    }
+    if (t->count >= CH_COLL_COMPACT_MIN && t->liveCount < t->count / 8u) (void)ch_coll_rebuild_index(vm, t);
+}
+
+void ch_coll_remove_at(ChVmState *vm, ChCollTable *t, uint32_t pos) {
+    const uint32_t mask = t->slotCount - 1u;
+    uint32_t i = t->entries[pos].hash & mask;
+    while (t->slots[i] != pos + 1u) i = (i + 1u) & mask;
+    ch_coll_remove(vm, t, pos, i);
+}
+
+void ch_coll_clear(ChCollTable *t) {
+    t->liveCount = 0u;
+    if (!ch_coll_restart(t)) {
+        const ChCollEntry dead = { CH_ETAG_UNDEFINED, CH_ETAG_UNDEFINED, 0u, 0u, 0u, 0u };
+        for (uint32_t pos = 0; pos < t->count; pos++) t->entries[pos] = dead;
+    } else if (t->cap > CH_COLL_CLEAR_MAX_CAP) {
+        free(t->entries);
+        t->entries = NULL;
+        t->cap = 0u;
+    }
+    if (t->slotCount > CH_COLL_CLEAR_MAX_CAP) {
+        free(t->slots);
+        t->slots = NULL;
+        t->slotCount = 0u;
+    } else if (t->used != 0u) {
+        memset(t->slots, 0, (size_t)t->slotCount * sizeof(uint32_t));
+    }
+    t->used = 0u;
+    t->addressKeys = 0u;
+    t->youngAddressKeys = 0u;
+    t->validEpoch = 0u;
 }
 
 /* Makes the directory large enough for `id`. */
@@ -97,6 +331,7 @@ int ch_coll_install(ChVmState *vm, uint32_t id, ChCollTable *t) {
 }
 
 void ch_coll_release(ChVmState *vm, ChCollTable *t) {
+    if (t->orders != NULL) ch_coll_forget_orders(t);
     ChCollCacheEntry *e = &vm->collCache[t->id];
     e->id = 0u;
     e->table = NULL;
@@ -298,7 +533,7 @@ int ch_coll_copy_entries(ChVmState *vm, ChCollTable *dst, const ChCollTable *src
         memcpy(dst->entries, src->entries, (size_t)live * sizeof(ChCollEntry));
     } else {
         uint32_t n = 0u;
-        for (uint32_t i = 0; i < src->count; i++) {
+        for (uint32_t i = src->firstLive; i < src->count; i++) {
             if (src->entries[i].alive != 0u) dst->entries[n++] = src->entries[i];
         }
     }

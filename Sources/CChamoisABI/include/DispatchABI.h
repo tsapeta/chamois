@@ -678,6 +678,8 @@ typedef struct {
 #define CH_NATIVE_FAST_STRING_ITER_NEXT  180u /* %StringIteratorPrototype%.next */
 #define CH_NATIVE_FAST_ITER_STEP_ARG     181u /* the __ch_iter_step_arg helper (yield*) */
 #define CH_NATIVE_FAST_MAKE_GENERATOR    182u /* the __ch_make_generator helper */
+#define CH_NATIVE_FAST_MAP_CLEAR         183u
+#define CH_NATIVE_FAST_SET_CLEAR         184u
 
 #define CH_FREEZE_CACHE_SIZE                 256u
 #define CH_FREEZE_CACHE_MASK                 255u
@@ -1274,8 +1276,8 @@ typedef struct {
 
 /* One Map or Set entry. key is the SameValueZero-normalized key (the element, for a Set) and value
  * the Map value, as raw JSValues. Entries live outside the cage, so the write barrier of cells does not
- * see stores into them: each store of a key or a value calls ch_coll_note_store. A deleted entry stays dead in place (alive = 0, key and value
- * undefined), so live iterators keep their positions. */
+ * see stores into them: each store of a key or a value calls ch_coll_note_store. A deleted entry stays
+ * as a dead entry (alive = 0, key and value undefined) until ch_coll_rebuild_index removes it. */
 typedef struct {
     uint64_t key;
     uint64_t value;
@@ -1284,6 +1286,18 @@ typedef struct {
     uint8_t byAddress; /* hash is the key's address (objects, functions, symbols) */
     uint16_t pad;
 } ChCollEntry;
+
+/* Order numbers. The entries of a Map or Set have the numbers 0, 1, 2, ... in the order of their
+ * insertion, and an entry keeps its number when it moves. A walk keeps the number of the next entry, not
+ * its position (ch_coll_order, ch_coll_seek). A table has this block only when entries moved while a walk
+ * was open. The entry at position p has the number numbers[p] when p < packed, and tail + (p - packed)
+ * if not. */
+typedef struct {
+    uint64_t tail;
+    uint32_t packed;
+    uint32_t lastFound; /* the last result of the search in ch_coll_packed_position */
+    uint64_t numbers[];
+} ChCollOrders;
 
 /* The entries and hash index of a Map, Set, WeakMap, or WeakSet (collCache owns it). slots holds
  * entry position + 1 per slot, CH_COLL_EMPTY_SLOT, or CH_COLL_DELETED_SLOT; slotCount is 0 or a power
@@ -1315,6 +1329,11 @@ typedef struct ChCollTable {
     struct ChCollTable *nextYoung;
     uint32_t countedCap; /* the capacity that JSVM.collectionTableLiveBytes counts for this table */
     uint32_t visitedGC;  /* the GC that visited all entries of this table (JSVM.visitCollectionEphemerons) */
+    uint32_t firstLive;  /* all entries at lower positions are dead */
+    /* The number of walks (iterators, forEach, methods of Set) that did not end. UINT32_MAX: too many
+     * to count. */
+    uint32_t openWalks;
+    ChCollOrders *orders; /* NULL: the order number of each entry is its position */
 } ChCollTable;
 
 #define CH_COLL_KIND_MAP     0u
@@ -1333,6 +1352,11 @@ typedef struct ChCollTable {
  * that such a table keeps (its index has at most two times that many slots). */
 #define CH_COLL_POOL_MAX       1024u
 #define CH_COLL_POOL_MAX_CAP   8u
+/* A delete removes the dead entries of a table with at least this many entries when less than 1/8 of
+ * them are alive. */
+#define CH_COLL_COMPACT_MIN    32u
+/* The largest entries capacity, and the largest number of slots, that clear() keeps. */
+#define CH_COLL_CLEAR_MAX_CAP  512u
 /* Inline slots of new Map and Set objects. Slot 0 has the id. */
 #define CH_COLL_MAP_INLINE_CAP 4u
 #define CH_COLL_SET_INLINE_CAP 2u
@@ -2466,8 +2490,25 @@ int ch_coll_copy_entries(ChVmState *vm, ChCollTable *dst, const ChCollTable *src
 /* Map.prototype.set, Set.prototype.add, ... on a table (a Set and a WeakSet have no value). Returns 0,
  * with nothing changed, for a BigInt key, a key that a weak collection cannot hold, and no memory. */
 int ch_coll_add(ChVmState *vm, ChCollTable *t, uint64_t rawKey, uint64_t value);
-/* Makes the hash index of a table again, for its live entries. */
+/* Appends an entry with a key that is not in the table: normalized, with its hash. Returns 0, with
+ * nothing changed, when there is no memory. */
+int ch_coll_append(ChVmState *vm, ChCollTable *t, uint64_t key, uint32_t hash, int byAddress, uint64_t value);
+/* Collections.c: the entries can move in each of these, except in ch_coll_clear, so a caller must not
+ * use a position after them.
+ * Removes the dead entries, and makes the hash index again. Returns 0, with nothing changed, when there
+ * is no memory. */
 int ch_coll_rebuild_index(const ChVmState *vm, ChCollTable *t);
+/* Deletes the live entry at `pos`; `slot` is its index slot. */
+void ch_coll_remove(ChVmState *vm, ChCollTable *t, uint32_t pos, uint32_t slot);
+void ch_coll_remove_at(ChVmState *vm, ChCollTable *t, uint32_t pos);
+/* Map.prototype.clear and Set.prototype.clear. */
+void ch_coll_clear(ChCollTable *t);
+/* Gives a table a block for `packed` order numbers, with 0 for each, or no block when both values are 0.
+ * Returns 0, with nothing changed, when there is no memory. */
+int ch_coll_set_orders(ChCollTable *t, uint32_t packed, uint64_t tail);
+void ch_coll_forget_orders(ChCollTable *t);
+/* ch_coll_seek for a table whose entries moved, for dead entries, and for the end of the table. */
+uint32_t ch_coll_seek_general(ChCollTable *t, uint64_t order);
 /* 1 when Map.prototype.set or Set.prototype.add of the main realm is the builtin. */
 int ch_coll_adder_is_intrinsic(const ChVmState *vm, uint32_t isSet);
 /* 1 when no script code runs in an iteration of the array, or of the Map or Set. */
@@ -3057,6 +3098,39 @@ CH_HOT_INLINE void ch_coll_note_store(ChVmState *vm, ChCollTable *t, uint32_t po
         t->nextYoung = vm->collYoungHead;
         vm->collYoungHead = t;
     }
+}
+
+/* A walk over the live entries of a Map or Set, while script code can change it:
+ *
+ *   ch_coll_open_walk(t);
+ *   for (uint64_t order = 0; (pos = ch_coll_seek(t, order)) < t->count;) {
+ *       order = ch_coll_order(t, pos + 1);  ... entries[pos] ...
+ *   }
+ *   ch_coll_close_walk(t);
+ *
+ * An iterator opens a walk when it is made and closes it when it is done. An iterator that nobody uses
+ * to the end leaves its walk open: the table then keeps the order numbers for it. */
+// @ref LLP 0002#deleted-entries-of-maps-and-sets -- a walk that is not counted reads wrong entries after a compaction
+CH_HOT_INLINE void ch_coll_open_walk(ChCollTable *t) {
+    if (t->openWalks == 0u && t->orders != NULL) ch_coll_forget_orders(t);
+    if (t->openWalks != UINT32_MAX) t->openWalks++;
+}
+
+CH_HOT_INLINE void ch_coll_close_walk(ChCollTable *t) {
+    if (t->openWalks != 0u && t->openWalks != UINT32_MAX) t->openWalks--;
+}
+
+/* The order number of the entry at `pos`, or of the next new entry when `pos` is t->count. */
+CH_HOT_INLINE uint64_t ch_coll_order(const ChCollTable *t, uint32_t pos) {
+    const ChCollOrders *o = t->orders;
+    if (__builtin_expect(o == NULL, 1)) return pos;
+    return pos < o->packed ? o->numbers[pos] : o->tail + (pos - o->packed);
+}
+
+/* The position of the first live entry with an order number >= `order`, or t->count. */
+CH_HOT_INLINE uint32_t ch_coll_seek(ChCollTable *t, uint64_t order) {
+    if (__builtin_expect(t->orders == NULL && order < t->count && t->entries[order].alive != 0u, 1)) return (uint32_t)order;
+    return ch_coll_seek_general(t, order);
 }
 
 CH_HOT_INLINE void ch_check_write_barrier(ChVmState *vm, uint32_t objOff, uint32_t sv) {

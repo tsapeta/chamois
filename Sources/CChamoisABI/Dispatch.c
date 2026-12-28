@@ -2472,22 +2472,57 @@ static int ch_interp_new_pair(ChVmState *vm, uint64_t v0, uint64_t v1, uint64_t 
     return 1;
 }
 
-/* The next entry of an entries iterator, from table index `idx`, as a new [key, value] array. It is a
- * separate function, so that the loops over keys and values need no stack frame. */
-static __attribute__((noinline)) int ch_interp_coll_entries_step(ChVmState *vm, uint32_t itOff, const ChCollTable *t, uint32_t idx, uint32_t isSet, uint64_t *outVal) {
+/* A Map or Set iterator has four slots: the collection (undefined when the iterator is done), the low
+ * 28 bits of the order number of the next entry, the kind (0 = keys, 1 = values, 2 = entries), and the
+ * high 28 bits of the order number. The two numbers are positive SMIs. */
+// @ref LLP 0002#deleted-entries-of-maps-and-sets -- an iterator must not keep a position: entries move
+static inline int ch_interp_coll_iter_is_valid(const uint32_t *it) {
+    return (it[1] & (0x80000000u | CH_STAG_MASK)) == CH_STAG_SMI && (it[3] & (0x80000000u | CH_STAG_MASK)) == CH_STAG_SMI;
+}
+
+static inline uint64_t ch_interp_coll_iter_order(const uint32_t *it) {
+    return (uint64_t)(it[1] >> 3) | (uint64_t)(it[3] >> 3) << 28;
+}
+
+static inline void ch_interp_coll_iter_set_order(uint8_t *cage, uint32_t itOff, uint64_t order) {
+    const uint32_t low = ((uint32_t)(order & 0x0fffffffu) << 3) | CH_STAG_SMI;
+    const uint32_t high = ((uint32_t)(order >> 28) << 3) | CH_STAG_SMI;
+    memcpy(cage + itOff + sizeof(ChObjectCell) + 4u, &low, 4);
+    memcpy(cage + itOff + sizeof(ChObjectCell) + 12u, &high, 4);
+}
+
+/* The entry `e` as the new [key, value] array of an entries iterator. `low` is the new slot with the low
+ * bits of the order number. It is a separate function, so that the loops over keys and values need no
+ * stack frame. */
+static __attribute__((noinline)) int ch_interp_coll_entries_step(ChVmState *vm, uint32_t itOff, const ChCollEntry *e, uint32_t isSet, uint32_t low, uint64_t *outVal) {
+    if (!ch_interp_new_pair(vm, e->key, isSet ? e->key : e->value, outVal)) return -1;
+    memcpy(vm->cageBase + itOff + sizeof(ChObjectCell) + 4u, &low, 4);
+    return 0;
+}
+
+/* ch_interp_coll_iter_step_raw for a table with entries that moved, for dead entries, and for the end of
+ * the iteration. A separate function for the same reason. */
+static __attribute__((noinline)) int ch_interp_coll_iter_step_general(ChVmState *vm, uint32_t itOff, ChCollTable *t, uint32_t kind, uint32_t isSet, uint64_t *outVal) {
     uint8_t *cage = vm->cageBase;
-    while (idx < t->count) {
-        const ChCollEntry *e = &t->entries[idx];
-        idx++;
-        if (!e->alive) continue;
-        if (idx >= 268435455u || !ch_interp_new_pair(vm, e->key, isSet ? e->key : e->value, outVal)) return -1;
-        const uint32_t nextIdx = (idx << 3) | CH_STAG_SMI;
-        memcpy(cage + itOff + sizeof(ChObjectCell) + 4u, &nextIdx, 4);
-        return 0;
+    uint32_t it[4];
+    memcpy(it, cage + itOff + sizeof(ChObjectCell), sizeof(it));
+    if (!ch_interp_coll_iter_is_valid(it)) return -1;
+    const uint32_t pos = ch_coll_seek(t, ch_interp_coll_iter_order(it));
+    if (pos >= t->count) {
+        const uint32_t undef = CH_SV_UNDEFINED;
+        memcpy(cage + itOff + sizeof(ChObjectCell), &undef, 4);
+        ch_coll_close_walk(t);
+        return 1;
     }
-    const uint32_t undef = CH_SV_UNDEFINED;
-    memcpy(cage + itOff + sizeof(ChObjectCell), &undef, 4);
-    return 1;
+    const ChCollEntry *e = &t->entries[pos];
+    const uint64_t value = isSet || kind == 0u ? e->key : e->value;
+    if (kind != 2u) {
+        *outVal = value;
+    } else if (!ch_interp_new_pair(vm, e->key, value, outVal)) {
+        return -1;
+    }
+    ch_interp_coll_iter_set_order(cage, itOff, ch_coll_order(t, pos + 1u));
+    return 0;
 }
 
 /* Steps a Map (isSet == 0) or Set (isSet == 1) iterator in C without allocating a { value, done }
@@ -2501,35 +2536,29 @@ static inline __attribute__((always_inline)) int ch_interp_coll_iter_step_raw(Ch
     if (itOff == 0u) return -1;
     ChCellHeader ih;
     memcpy(&ih, cage + itOff, sizeof(ih));
-    if (ih.kind != CH_CELL_OBJECT || ih.extra != wantShape || ih.aux < 3u) return -1;
-    uint32_t it[3];
+    if (ih.kind != CH_CELL_OBJECT || ih.extra != wantShape || ih.aux < 4u) return -1;
+    uint32_t it[4];
     memcpy(it, cage + itOff + sizeof(ChObjectCell), sizeof(it));
-    if ((it[1] & CH_STAG_MASK) != CH_STAG_SMI || (it[1] & 0x80000000u) != 0 ||
-        (it[2] & CH_STAG_MASK) != CH_STAG_SMI) {
-        return -1;
-    }
+    if ((it[1] & CH_STAG_MASK) != CH_STAG_SMI || (it[2] & CH_STAG_MASK) != CH_STAG_SMI) return -1;
     const uint32_t kind = it[2] >> 3;
     if (kind > 2u) return -1;
     if (it[0] == CH_SV_UNDEFINED) return 1;
     if ((it[0] & CH_STAG_MASK) != CH_STAG_OBJECT) return -1;
     const uint64_t tgt = CH_PTAG_OBJECT | (uint64_t)(it[0] & ~CH_STAG_MASK);
-    const ChCollTable *t = ch_interp_coll_table(vm, tgt, isSet);
+    ChCollTable *t = ch_interp_coll_table(vm, tgt, isSet);
     if (t == NULL) return -1;
-    uint32_t idx = it[1] >> 3;
-    if (kind == 2u) return ch_interp_coll_entries_step(vm, itOff, t, idx, isSet, outVal);
-    while (idx < t->count) {
-        const ChCollEntry *e = &t->entries[idx];
-        idx++;
-        if (!e->alive) continue;
-        if (idx >= 268435455u) return -1;
-        const uint32_t nextIdx = (idx << 3) | CH_STAG_SMI;
-        memcpy(cage + itOff + sizeof(ChObjectCell) + 4u, &nextIdx, 4);
-        *outVal = isSet || kind == 0u ? e->key : e->value;
-        return 0;
+    const uint32_t pos = it[1] >> 3;
+    if (__builtin_expect(t->orders != NULL || it[3] != CH_STAG_SMI || pos >= t->count || pos >= 0x0fffffffu, 0)) {
+        return ch_interp_coll_iter_step_general(vm, itOff, t, kind, isSet, outVal);
     }
-    const uint32_t undef = CH_SV_UNDEFINED;
-    memcpy(cage + itOff + sizeof(ChObjectCell), &undef, 4);
-    return 1;
+    /* No entry moved, so the number is the position, and its high bits stay 0. */
+    const ChCollEntry *e = &t->entries[pos];
+    if (__builtin_expect(e->alive == 0u, 0)) return ch_interp_coll_iter_step_general(vm, itOff, t, kind, isSet, outVal);
+    const uint32_t low = ((pos + 1u) << 3) | CH_STAG_SMI;
+    if (kind == 2u) return ch_interp_coll_entries_step(vm, itOff, e, isSet, low, outVal);
+    memcpy(cage + itOff + sizeof(ChObjectCell) + 4u, &low, 4);
+    *outVal = isSet || kind == 0u ? e->key : e->value;
+    return 0;
 }
 
 /* Makes the string iterator of the string `str` (String.prototype[Symbol.iterator]). Returns 0 when
@@ -2771,9 +2800,9 @@ static int ch_interp_coll_make_iter(ChVmState *vm, uint64_t thisVal, uint32_t is
     const uint32_t itShape = isSet ? vm->setIterShape : vm->mapIterShape;
     const uint32_t itProto = isSet ? vm->setIterProto : vm->mapIterProto;
     if (itShape == 0u || itProto == 0u) return 0;
-    if (ch_interp_coll_table(vm, thisVal, isSet) == NULL) return 0;
+    ChCollTable *t = ch_interp_coll_table(vm, thisVal, isSet);
+    if (t == NULL) return 0;
     const uint32_t tOff = ch_as_ptr(thisVal);
-    if (tOff == 0u) return 0;
     const uint32_t itSize = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~7u);
     const uint32_t itOff = vm->nurseryPtr;
     if (itOff + itSize > vm->nurseryEnd || itOff + itSize < itOff) return 0;
@@ -2781,8 +2810,9 @@ static int ch_interp_coll_make_iter(ChVmState *vm, uint64_t thisVal, uint32_t is
     uint8_t *cage = vm->cageBase;
     ChObjectCell ic = { { CH_CELL_OBJECT, 0u, 4u, itShape }, 0u, itProto };
     memcpy(cage + itOff, &ic, sizeof(ic));
-    const uint32_t slots[4] = { tOff | CH_STAG_OBJECT, CH_STAG_SMI, (itKind << 3) | CH_STAG_SMI, CH_SV_UNDEFINED };
+    const uint32_t slots[4] = { tOff | CH_STAG_OBJECT, CH_STAG_SMI, (itKind << 3) | CH_STAG_SMI, CH_STAG_SMI };
     memcpy(cage + itOff + sizeof(ChObjectCell), slots, sizeof(slots));
+    ch_coll_open_walk(t);
     *out = CH_PTAG_OBJECT | (uint64_t)itOff;
     return 1;
 }
@@ -2800,6 +2830,7 @@ static int ch_interp_get_array_iter(ChVmState *vm, uint64_t target, uint64_t *ou
     ChCellHeader th;
     memcpy(&th, cage + tOff, sizeof(th));
     uint32_t itShape = 0u, itProto = 0u, itKind = 1u;
+    ChCollTable *coll = NULL;
     if (th.kind == CH_CELL_ARRAY) {
         if (vm->arrayIterShape == 0 || vm->arrayIterProto == 0 || vm->arrayProto == 0 ||
             vm->pristineArrayProtoIterSlot == UINT32_MAX) {
@@ -2817,13 +2848,13 @@ static int ch_interp_get_array_iter(ChVmState *vm, uint64_t target, uint64_t *ou
         if (vm->collShape != 0u && th.extra == vm->collShape) {
             if (proto == vm->mapProto && vm->mapIterShape != 0u && vm->mapIterProto != 0u &&
                 ch_interp_coll_has_intrinsic_iter(vm, cage, target, 0u) &&
-                ch_interp_coll_table(vm, target, 0u) != NULL) {
+                (coll = ch_interp_coll_table(vm, target, 0u)) != NULL) {
                 itShape = vm->mapIterShape;
                 itProto = vm->mapIterProto;
                 itKind = 2u; /* Map[@@iterator] === Map.prototype.entries */
             } else if (proto == vm->setProto && vm->setIterShape != 0u && vm->setIterProto != 0u &&
                        ch_interp_coll_has_intrinsic_iter(vm, cage, target, 1u) &&
-                       ch_interp_coll_table(vm, target, 1u) != NULL) {
+                       (coll = ch_interp_coll_table(vm, target, 1u)) != NULL) {
                 itShape = vm->setIterShape;
                 itProto = vm->setIterProto;
                 itKind = 1u; /* Set[@@iterator] === Set.prototype.values */
@@ -2888,7 +2919,11 @@ static int ch_interp_get_array_iter(ChVmState *vm, uint64_t target, uint64_t *ou
     vm->nurseryPtr = itOff + itSize;
     ChObjectCell ic = { { CH_CELL_OBJECT, 0, 4u, itShape }, 0, itProto };
     memcpy(cage + itOff, &ic, sizeof(ic));
-    const uint32_t slots[4] = { tOff | CH_STAG_OBJECT, CH_STAG_SMI, (itKind << 3) | CH_STAG_SMI, CH_SV_UNDEFINED };
+    /* The fourth slot of a Map or Set iterator is a number (ch_interp_coll_iter_order). */
+    const uint32_t slots[4] = {
+        tOff | CH_STAG_OBJECT, CH_STAG_SMI, (itKind << 3) | CH_STAG_SMI, coll != NULL ? CH_STAG_SMI : CH_SV_UNDEFINED
+    };
+    if (coll != NULL) ch_coll_open_walk(coll);
     memcpy(cage + itOff + sizeof(ChObjectCell), slots, sizeof(slots));
     *out = CH_PTAG_OBJECT | (uint64_t)itOff;
     return 1;
@@ -3723,87 +3758,11 @@ static inline __attribute__((always_inline)) int ch_interp_coll_str_eq_inline(co
 }
 #endif
 
-/* JSVM.collectionIndexRebuild: rebuilds the open-addressing hash index from live entries with
- * fresh address hashes. Owns slots via C calloc/free, matching JSCollTables in CollectionIndex.swift.
- * For WeakMap (isSet == CH_COLL_KIND_WEAKMAP), compacts dead entries in place since WeakMap is not iterable. */
-static int ch_interp_coll_rebuild(const ChVmState *vm, ChCollTable *t) {
-    const uint64_t need = ((uint64_t)t->liveCount + 1u) * 2u;
-    if (need > (1u << 30)) return 0;
-    uint32_t cap = 8u;
-    while ((uint64_t)cap < need) cap <<= 1;
-    uint32_t *newSlots = (uint32_t *)calloc((size_t)cap, sizeof(uint32_t));
-    if (newSlots == NULL) return 0;
-    free(t->slots);
-    t->slots = newSlots;
-    t->slotCount = cap;
-    const uint32_t mask = cap - 1u;
-    uint32_t n = t->count;
-    ChCollEntry *ents = t->entries;
-    if ((t->isSet == CH_COLL_KIND_WEAKMAP || t->isSet == CH_COLL_KIND_WEAKSET) && t->liveCount < n) {
-        uint32_t w = 0u;
-        for (uint32_t pos = 0u; pos < n; pos++) {
-            if (ents[pos].alive != 0u) {
-                if (w != pos) ents[w] = ents[pos];
-                w++;
-            }
-        }
-        t->count = w;
-        t->liveCount = w;
-        n = w;
-        if (t->youngFrom != 0u) t->youngFrom = 1u; /* the entries moved to lower positions */
-    }
-    if (t->addressKeys == 0u ||
-        (t->validEpoch == vm->gcEpoch && t->majorGCs == vm->majorGCs &&
-         (t->youngAddressKeys == 0u || t->minorGCs == vm->minorGCs))) {
-        /* Growth/rehash without a moving GC: all stored entry hashes are already current. */
-        if (t->liveCount == n) {
-            for (uint32_t pos = 0; pos < n; pos++) {
-                uint32_t i = ents[pos].hash & mask;
-                while (newSlots[i] != CH_COLL_EMPTY_SLOT) i = (i + 1u) & mask;
-                newSlots[i] = pos + 1u;
-            }
-        } else {
-            for (uint32_t pos = 0; pos < n; pos++) {
-                if (ents[pos].alive == 0) continue;
-                uint32_t i = ents[pos].hash & mask;
-                while (newSlots[i] != CH_COLL_EMPTY_SLOT) i = (i + 1u) & mask;
-                newSlots[i] = pos + 1u;
-            }
-        }
-        t->used = t->liveCount;
-        return 1;
-    }
-    uint32_t addressKeys = 0u;
-    uint32_t young = 0u;
-    for (uint32_t pos = 0; pos < n; pos++) {
-        if (ents[pos].alive == 0) continue;
-        uint32_t h = ents[pos].hash;
-        if (ents[pos].byAddress != 0) {
-            const uint64_t k = ents[pos].key;
-            h = ch_coll_mix(k);
-            ents[pos].hash = h;
-            addressKeys++;
-            const uint32_t off = (uint32_t)k;
-            if (off >= vm->nurseryStart && off < vm->nurseryEnd) young = 1u;
-        }
-        uint32_t i = h & mask;
-        while (newSlots[i] != CH_COLL_EMPTY_SLOT) i = (i + 1u) & mask;
-        newSlots[i] = pos + 1u;
-    }
-    t->used = t->liveCount;
-    t->addressKeys = addressKeys;
-    t->youngAddressKeys = young;
-    t->minorGCs = vm->minorGCs;
-    t->majorGCs = vm->majorGCs;
-    t->validEpoch = vm->gcEpoch;
-    return 1;
-}
-
 /* JSVM.collectionIndexRefresh: ensures address hashes are current for vm->gcEpoch. */
 static inline int ch_interp_coll_refresh(const ChVmState *vm, ChCollTable *t) {
     if (t->addressKeys == 0u || t->validEpoch == vm->gcEpoch) return 1;
     if (t->majorGCs != vm->majorGCs || (t->youngAddressKeys != 0u && t->minorGCs != vm->minorGCs)) {
-        return ch_interp_coll_rebuild(vm, t);
+        return ch_coll_rebuild_index(vm, t);
     }
     t->minorGCs = vm->minorGCs;
     t->validEpoch = vm->gcEpoch;
@@ -3815,6 +3774,11 @@ static inline int ch_interp_coll_refresh(const ChVmState *vm, ChCollTable *t) {
  * When `insertSlot != UINT32_MAX` and no rebuild is needed, writes directly into `t->slots[insertSlot]`
  * (found during the preceding ch_interp_coll_find_slot probe) without scanning `t->slots` again. */
 static int ch_interp_coll_append(ChVmState *vm, ChCollTable *t, uint64_t key, uint32_t hash, int byAddress, uint64_t val, uint32_t insertSlot) {
+    /* A full table: remove the dead entries when they are a good part of it, or grow. */
+    if (t->count >= t->cap && t->liveCount < t->count && t->count - t->liveCount >= t->cap / 4u) {
+        if (!ch_coll_rebuild_index(vm, t)) return 0;
+        insertSlot = UINT32_MAX;
+    }
     if (t->count >= t->cap) {
         if (t->count >= (1u << 30) || t->cap >= (1u << 30)) return 0;
         uint32_t newCap = t->cap * 2u;
@@ -3853,7 +3817,7 @@ static int ch_interp_coll_append(ChVmState *vm, ChCollTable *t, uint64_t key, ui
         }
     }
     if (t->slotCount == 0u || ((uint64_t)t->used + 1u) * 2u > (uint64_t)t->slotCount) {
-        if (!ch_interp_coll_rebuild(vm, t)) {
+        if (!ch_coll_rebuild_index(vm, t)) {
             t->count = pos;
             t->liveCount--;
             t->addressKeys = prevAddrKeys;
@@ -3963,15 +3927,7 @@ static int ch_interp_coll_op(ChVmState *vm, uint32_t kind, uint64_t thisVal, con
                 *out = CH_ETAG_FALSE;
                 return 1;
             }
-            t->slots[slotIdx] = CH_COLL_DELETED_SLOT;
-            ChCollEntry *e = &t->entries[pos];
-            if (e->byAddress != 0u && t->addressKeys > 0u) {
-                t->addressKeys--;
-            }
-            e->alive = 0u;
-            e->key = CH_ETAG_UNDEFINED;
-            e->value = CH_ETAG_UNDEFINED;
-            t->liveCount--;
+            ch_coll_remove(vm, t, (uint32_t)pos, slotIdx);
             *out = CH_ETAG_TRUE;
             return 1;
         }
@@ -3979,9 +3935,15 @@ static int ch_interp_coll_op(ChVmState *vm, uint32_t kind, uint64_t thisVal, con
             return 0;
         }
     }
-    const uint32_t isSet = (kind == CH_NATIVE_FAST_SET_HAS || kind == CH_NATIVE_FAST_SET_ADD || kind == CH_NATIVE_FAST_SET_DELETE) ? 1u : 0u;
+    const uint32_t isSet = (kind == CH_NATIVE_FAST_SET_HAS || kind == CH_NATIVE_FAST_SET_ADD || kind == CH_NATIVE_FAST_SET_DELETE ||
+                            kind == CH_NATIVE_FAST_SET_CLEAR) ? 1u : 0u;
     ChCollTable *t = ch_interp_coll_table(vm, thisVal, isSet);
     if (t == NULL) return 0;
+    if (kind == CH_NATIVE_FAST_MAP_CLEAR || kind == CH_NATIVE_FAST_SET_CLEAR) {
+        ch_coll_clear(t);
+        *out = CH_ETAG_UNDEFINED;
+        return 1;
+    }
     uint8_t *cage = vm->cageBase;
     uint64_t key;
     uint32_t hash;
@@ -4019,15 +3981,7 @@ static int ch_interp_coll_op(ChVmState *vm, uint32_t kind, uint64_t thisVal, con
             *out = CH_ETAG_FALSE;
             return 1;
         }
-        t->slots[slotIdx] = CH_COLL_DELETED_SLOT;
-        ChCollEntry *e = &t->entries[pos];
-        if (e->byAddress != 0u && t->addressKeys > 0u) {
-            t->addressKeys--;
-        }
-        e->alive = 0u;
-        e->key = CH_ETAG_UNDEFINED;
-        e->value = CH_ETAG_UNDEFINED;
-        t->liveCount--;
+        ch_coll_remove(vm, t, (uint32_t)pos, slotIdx);
         *out = CH_ETAG_TRUE;
         return 1;
     }
@@ -4059,8 +4013,8 @@ int ch_coll_add(ChVmState *vm, ChCollTable *t, uint64_t rawKey, uint64_t value) 
     return 1;
 }
 
-int ch_coll_rebuild_index(const ChVmState *vm, ChCollTable *t) {
-    return ch_interp_coll_rebuild(vm, t);
+int ch_coll_append(ChVmState *vm, ChCollTable *t, uint64_t key, uint32_t hash, int byAddress, uint64_t value) {
+    return ch_interp_coll_append(vm, t, key, hash, byAddress, value, UINT32_MAX);
 }
 
 int ch_coll_adder_is_intrinsic(const ChVmState *vm, uint32_t isSet) {
@@ -8750,6 +8704,8 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
     case CH_NATIVE_FAST_SET_ADD:
     case CH_NATIVE_FAST_MAP_DELETE:
     case CH_NATIVE_FAST_SET_DELETE:
+    case CH_NATIVE_FAST_MAP_CLEAR:
+    case CH_NATIVE_FAST_SET_CLEAR:
     case CH_NATIVE_FAST_WEAKMAP_GET:
     case CH_NATIVE_FAST_WEAKMAP_HAS:
     case CH_NATIVE_FAST_WEAKMAP_SET:
@@ -9899,9 +9855,8 @@ static __attribute__((noinline)) int32_t ch_interp_gen_next(
 }
 
 /* Map.prototype.forEach and Set.prototype.forEach on a plain Map/Set receiver with a plain closure
- * callback of the active realm. Runs each live entry through ch_interp_call_closure_nested,
- * re-reading t->count and t->entries on every step so mutations (set/add/delete/clear) during
- * iteration observe ES spec semantics. */
+ * callback of the active realm. Runs each live entry through ch_interp_call_closure_nested. The
+ * callback can change the collection, so the loop keeps the order number of the next entry. */
 static __attribute__((noinline)) int32_t ch_interp_coll_for_each(
     ChVmState *vm,
     ChCallFrame *fp,
@@ -9940,15 +9895,18 @@ static __attribute__((noinline)) int32_t ch_interp_coll_for_each(
     ChRootBlock block = { vm->cRootChain, roots, R_COUNT, 0 };
     vm->cRootChain = &block;
     int32_t st = CH_DISPATCH_OK;
-    uint32_t i = 0u;
-    while (i < t->count && st == CH_DISPATCH_OK) {
-        const ChCollEntry e = t->entries[i];
-        i++;
-        if (e.alive == 0u) continue;
+    ch_coll_open_walk(t);
+    uint64_t order = 0u;
+    while (st == CH_DISPATCH_OK) {
+        const uint32_t pos = ch_coll_seek(t, order);
+        if (pos >= t->count) break;
+        const ChCollEntry e = t->entries[pos];
+        order = ch_coll_order(t, pos + 1u);
         const uint64_t cbArgs[3] = { isSet ? e.key : e.value, e.key, roots[R_O] };
         uint64_t ignored = CH_ETAG_UNDEFINED;
         st = ch_interp_call_closure_nested(vm, ch_as_ptr(roots[R_CB]), fnId, roots[R_THIS], cbArgs, 3u, &ignored);
     }
+    ch_coll_close_walk(t);
     vm->cRootChain = block.prev;
     if (st == CH_DISPATCH_OK) *out = CH_ETAG_UNDEFINED;
     return st;
@@ -10422,8 +10380,8 @@ static uint32_t ch_interp_iter_remaining(const ChVmState *vm, uint64_t iter) {
     const uint32_t off = ch_as_ptr(iter);
     ChCellHeader ih;
     memcpy(&ih, cage + off, sizeof(ih));
-    if (ih.kind != CH_CELL_OBJECT || ih.aux < 3u || ih.extra == 0u) return 0u;
-    uint32_t it[2];
+    if (ih.kind != CH_CELL_OBJECT || ih.aux < 4u || ih.extra == 0u) return 0u;
+    uint32_t it[4];
     memcpy(it, cage + off + sizeof(ChObjectCell), sizeof(it));
     const uint32_t tOff = it[0] & ~CH_STAG_MASK;
     if ((it[1] & CH_STAG_MASK) != CH_STAG_SMI || (it[1] & 0x80000000u) != 0u || tOff == 0u) return 0u;
@@ -10437,9 +10395,10 @@ static uint32_t ch_interp_iter_remaining(const ChVmState *vm, uint64_t iter) {
         len = th.extra;
     } else if (ih.extra == vm->mapIterShape || ih.extra == vm->setIterShape) {
         if ((it[0] & CH_STAG_MASK) != CH_STAG_OBJECT) return 0u;
-        const ChCollTable *t = ch_interp_coll_table(vm, CH_PTAG_OBJECT | (uint64_t)tOff, ih.extra == vm->setIterShape ? 1u : 0u);
-        if (t == NULL) return 0u;
-        len = t->liveCount < t->count - (pos < t->count ? pos : t->count) ? pos + t->liveCount : t->count;
+        ChCollTable *t = ch_interp_coll_table(vm, CH_PTAG_OBJECT | (uint64_t)tOff, ih.extra == vm->setIterShape ? 1u : 0u);
+        if (t == NULL || !ch_interp_coll_iter_is_valid(it)) return 0u;
+        const uint32_t left = t->count - ch_coll_seek(t, ch_interp_coll_iter_order(it));
+        return left < t->liveCount ? left : t->liveCount;
     }
     return len > pos ? len - pos : 0u;
 }
@@ -10451,23 +10410,22 @@ static void ch_interp_append_coll(ChVmState *vm, uint64_t arr, uint64_t iter, ui
     const uint32_t itOff = ch_as_ptr(iter), off = ch_as_ptr(arr);
     ChCellHeader ih;
     memcpy(&ih, cage + itOff, sizeof(ih));
-    if (ih.kind != CH_CELL_OBJECT || ih.extra != (isSet ? vm->setIterShape : vm->mapIterShape) || ih.extra == 0u || ih.aux < 3u) return;
-    uint32_t it[3];
+    if (ih.kind != CH_CELL_OBJECT || ih.extra != (isSet ? vm->setIterShape : vm->mapIterShape) || ih.extra == 0u || ih.aux < 4u) return;
+    uint32_t it[4];
     memcpy(it, cage + itOff + sizeof(ChObjectCell), sizeof(it));
-    if ((it[0] & CH_STAG_MASK) != CH_STAG_OBJECT || (it[1] & CH_STAG_MASK) != CH_STAG_SMI || (it[1] & 0x80000000u) != 0u ||
-        (it[2] != CH_STAG_SMI && it[2] != ((1u << 3) | CH_STAG_SMI))) {
+    if ((it[0] & CH_STAG_MASK) != CH_STAG_OBJECT || !ch_interp_coll_iter_is_valid(it) || (it[2] != CH_STAG_SMI && it[2] != ((1u << 3) | CH_STAG_SMI))) {
         return;
     }
-    const ChCollTable *t = ch_interp_coll_table(vm, CH_PTAG_OBJECT | (uint64_t)(it[0] & ~CH_STAG_MASK), isSet);
+    ChCollTable *t = ch_interp_coll_table(vm, CH_PTAG_OBJECT | (uint64_t)(it[0] & ~CH_STAG_MASK), isSet);
     ChArrayCell ac;
     memcpy(&ac, cage + off, sizeof(ac));
-    if (t == NULL || t->count >= 268435455u || ac.header.aux != CH_ELEM_PACKED_SV || ac.storage == 0u) return;
+    if (t == NULL || ac.header.aux != CH_ELEM_PACKED_SV || ac.storage == 0u) return;
     ChSmallValueArrayCell sa;
     memcpy(&sa, cage + ac.storage, sizeof(sa));
     if (sa.len != ac.header.extra) return;
     const int keys = isSet || it[2] == CH_STAG_SMI;
     uint8_t *el = cage + ac.storage + sizeof(ChSmallValueArrayCell);
-    uint32_t idx = it[1] >> 3, len = sa.len;
+    uint32_t idx = ch_coll_seek(t, ch_interp_coll_iter_order(it)), len = sa.len;
     for (; idx < t->count && len < sa.header.extra; idx++) {
         const ChCollEntry *e = &t->entries[idx];
         if (!e->alive) continue;
@@ -10479,8 +10437,7 @@ static void ch_interp_append_coll(ChVmState *vm, uint64_t arr, uint64_t iter, ui
     }
     memcpy(cage + ac.storage + offsetof(ChSmallValueArrayCell, len), &len, 4);
     memcpy(cage + off + offsetof(ChArrayCell, header.extra), &len, 4);
-    it[1] = (idx << 3) | CH_STAG_SMI;
-    memcpy(cage + itOff + sizeof(ChObjectCell) + 4u, &it[1], 4);
+    ch_interp_coll_iter_set_order(cage, itOff, ch_coll_order(t, idx));
 }
 
 /* The first characters of a string iterator, as long as they are ASCII and fit in the storage of the

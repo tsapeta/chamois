@@ -243,7 +243,7 @@ private final class BuiltinNativeTable: @unchecked Sendable {
             h ^= v
             h &*= 0x100000001b3
         }
-        mix(2) // format ABI epoch
+        mix(3) // format ABI epoch
         mix(UInt64(MemoryLayout<ChVmState>.stride))
         mix(UInt64(MemoryLayout<ChCellHeader>.stride))
         mix(UInt64(MemoryLayout<ChObjectCell>.stride))
@@ -371,6 +371,8 @@ private struct SnapWriter {
 private struct SnapReader {
     let buf: UnsafeRawBufferPointer
     var offset: Int = 0
+
+    var remaining: Int { buf.count - offset }
 
     init(_ buf: UnsafeRawBufferPointer) {
         self.buf = buf
@@ -1876,24 +1878,25 @@ private extension JSVM {
         func writeCollTable(_ t: UnsafeMutablePointer<ChCollTable>) {
             let count = Int(t.pointee.count)
             let slotCount = Int(t.pointee.slotCount)
+            let packed = Int(t.pointee.orders?.pointee.packed ?? 0)
             w.writeU32(UInt32(count))
             w.writeU32(UInt32(slotCount))
-            w.writeU32(t.pointee.used)
-            w.writeU32(t.pointee.liveCount)
-            w.writeU32(t.pointee.addressKeys)
+            // The iterators in the snapshot have order numbers of the entries.
+            w.writeU32(t.pointee.openWalks)
+            w.writeU32(UInt32(packed))
+            w.writeU64(t.pointee.orders?.pointee.tail ?? 0)
             w.writeU8(t.pointee.isSet != 0 ? 1 : 0)
-            if count > 0, let ents = t.pointee.entries {
-                for i in 0..<count {
-                    let e = ents[i]
-                    w.writeU64(e.key)
-                    w.writeU64(e.value)
-                    w.writeU32(e.hash)
-                    w.writeU8(e.alive)
-                    w.writeU8(e.byAddress)
-                }
+            for i in 0..<count {
+                let e = t.pointee.entries[i]
+                w.writeU64(e.key)
+                w.writeU64(e.value)
+                w.writeU32(e.hash)
+                w.writeU8(e.alive)
+                w.writeU8(e.byAddress)
             }
-            if slotCount > 0, let slots = t.pointee.slots {
-                for i in 0..<slotCount { w.writeU32(slots[i]) }
+            for i in 0..<slotCount { w.writeU32(t.pointee.slots[i]) }
+            if let numbers = JSCollTables.orderNumbers(t) {
+                for i in 0..<packed { w.writeU64(numbers[i]) }
             }
         }
 
@@ -3186,39 +3189,73 @@ private extension JSVM {
         func readCollTable() throws -> UnsafeMutablePointer<ChCollTable> {
             let count = Int(try r.readU32())
             let slotCount = Int(try r.readU32())
-            let used = try r.readU32()
-            let liveCount = try r.readU32()
-            let addressKeys = try r.readU32()
+            let openWalks = try r.readU32()
+            let packed = Int(try r.readU32())
+            let tailOrder = try r.readU64()
             let isSet = try r.readU8()
-            let t = JSCollTables.make(kind: isSet != 0 ? CH_COLL_KIND_SET : CH_COLL_KIND_MAP)
-            if count > 0 {
-                JSCollTables.reserve(t, count)
-                for i in 0..<count {
-                    t.pointee.entries[i] = ChCollEntry(
-                        key: try r.readU64(),
-                        value: try r.readU64(),
-                        hash: try r.readU32(),
-                        alive: try r.readU8(),
-                        byAddress: try r.readU8(),
-                        pad: 0
-                    )
-                }
+            // An index has a power of two of slots, and an empty one for the searches to end.
+            guard isSet <= 1, count <= r.remaining / 26, slotCount <= r.remaining / 4, slotCount & (slotCount - 1) == 0,
+                  packed <= min(count, r.remaining / 8) else {
+                throw SnapshotError.corruptHeader("invalid Map or Set table")
             }
+            let t = JSCollTables.make(kind: isSet != 0 ? CH_COLL_KIND_SET : CH_COLL_KIND_MAP)
+            var isComplete = false
+            defer { if !isComplete { ch_coll_table_free(t) } }
+            var liveCount: UInt32 = 0
+            var addressKeys: UInt32 = 0
+            var firstLive = count
+            if count > 0 { JSCollTables.reserve(t, count) }
+            for i in 0..<count {
+                let e = ChCollEntry(
+                    key: try r.readU64(),
+                    value: try r.readU64(),
+                    hash: try r.readU32(),
+                    alive: try r.readU8() != 0 ? 1 : 0,
+                    byAddress: try r.readU8() != 0 ? 1 : 0,
+                    pad: 0
+                )
+                t.pointee.entries[i] = e
+                guard e.alive != 0 else { continue }
+                firstLive = min(firstLive, i)
+                liveCount += 1
+                addressKeys += UInt32(e.byAddress)
+            }
+            var used = 0
             if slotCount > 0 {
                 JSCollTables.resetSlots(t, count: slotCount)
                 for i in 0..<slotCount {
-                    t.pointee.slots[i] = try r.readU32()
+                    let s = try r.readU32()
+                    guard s <= UInt32(count) || s == CH_COLL_DELETED_SLOT else {
+                        throw SnapshotError.corruptHeader("invalid Map or Set index")
+                    }
+                    t.pointee.slots[i] = s
+                    if s != CH_COLL_EMPTY_SLOT { used += 1 }
+                }
+            }
+            guard used < slotCount || (slotCount == 0 && liveCount == 0) else {
+                throw SnapshotError.corruptHeader("invalid Map or Set index")
+            }
+            JSCollTables.setOrders(t, count: UInt32(packed), tail: tailOrder)
+            if let numbers = JSCollTables.orderNumbers(t) {
+                for i in 0..<packed {
+                    let order = try r.readU64()
+                    guard order < tailOrder, i == 0 || order > numbers[i - 1] else {
+                        throw SnapshotError.corruptHeader("invalid Map or Set order")
+                    }
+                    numbers[i] = order
                 }
             }
             t.pointee.count = UInt32(count)
-            t.pointee.used = used
+            t.pointee.used = UInt32(used)
             t.pointee.liveCount = liveCount
+            t.pointee.firstLive = UInt32(firstLive)
+            t.pointee.openWalks = openWalks
             t.pointee.addressKeys = addressKeys
             t.pointee.youngAddressKeys = 0
             t.pointee.minorGCs = UInt32.max
             t.pointee.majorGCs = UInt32.max
             t.pointee.validEpoch = 0
-            t.pointee.isSet = UInt32(isSet)
+            isComplete = true
             return t
         }
 
