@@ -53,6 +53,15 @@ Two registers of a leaf can name one object, and one register can name two objec
 - A method call on a virtual receiver resolves the method with `ch_aot_sra_resolve_method` (the constructor's `.prototype` from `ChClosureCell.env` and a `CH_PIC_PROTO_METHOD` entry at the verified shape and epoch) and passes the tuple to an SRA-capable leaf.
 - Materialization: any escaping or non-field use, any read that is not an SRA field read, a loop back-edge, `RET`, `THROW`, or a slow path (`spillCode`) builds the real object first (`_sra_mat_fast` in the nursery with the verified shape and prototype, else `ch_aot_sra_mat_slow` through `constructGeneric`, which roots an extra C-local value such as a resolved `_callee` in a `ChRootBlock`). Materialization stores the one object into every `MOVE` alias of the slot, so `===` identity holds, and clears the `_sraRef_` of dead registers.
 
+## Inlined Result Objects
+
+A small function that returns `{ ok: true, value }` is a frequent form in validators. AOT code calls it without the result object when the caller reads only the two properties (`detectSunkCallSites`, `emitSunkCallSite` in `AOTEmitter.swift`; `analyzeSunkObjLoop` and the helpers `_inlsunk_*` and `_sunkloop_*` in `FastLeaf.swift`).
+
+- **The helper has no side effects before it succeeds.** It returns 0 for all other results (`ok` is not the constant `true`, a value of a different type, no space in the nursery), and the site then does the normal call from the start.
+- **The analysis depends on the instructions of an object literal** (`FastLeaf.literalReturn`): the compiler evaluates the values first, and then come `NEW_OBJECT`, the `SET_PROP`s, and `RET`. A change of this order in the compiler turns the optimization off without a wrong result. `ResultObjectTests` looks at the generated code to find this.
+- **A concatenation in an argument** (`path + "." + k`) is not done when the function reads it only for a failure. The site checks that the operands are short inline strings, so the concatenation has no side effect.
+- **The loop over the keys of a shape object** (`vObj`): the helper runs only for an object as the first argument. `prologueReaches` runs the instructions before the loop with this value and accepts them only if no decision depends on another value. The functions must be methods of the shape object, because the helper gives it as `this`. The property slots of a finished run are in a plan cache for the same shapes, keys, epoch, and GC.
+
 ## Static AOT and PGO
 
 - `chamois compile-aot` compiles C11 AOT into linkable `.o` / `.a` archives with `-DCH_AOT_STATIC_OBJECT=1` and a `__attribute__((constructor))` initializer calling `chamois_register_static_aot_module(&<prefix>_module)` (stored in a thread-safe linked registry in `AotHelpers.c`).

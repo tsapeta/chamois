@@ -26,7 +26,7 @@ struct SunkObjProp {
 }
 
 struct SunkObjReturn {
-    let startIdx: Int      // index of CH_OP_NEW_OBJECT in spec.insts
+    let startIdx: Int      // index of CH_OP_NEW_OBJECT in spec.insts, or of the first instruction of the block if prop0 is not `true`
     let retIdx: Int        // index of CH_OP_RET in spec.insts
     let prop0: SunkObjProp
     let prop1: SunkObjProp
@@ -1127,73 +1127,24 @@ enum FastLeaf {
             }
             guard hasFastRet else { return nil }
         }
-        // Detect 2-property sunk object returns: NEW_OBJECT rObj -> (val + SET_PROP) x2 -> RET rObj
+        // Detect 2-property sunk object returns: value instructions -> NEW_OBJECT rObj -> SET_PROP x2 -> RET rObj.
+        // The compiler evaluates the values of a literal before it makes the object.
         var sunkReturns: [SunkObjReturn] = []
         var sunkCoveredIndices: Set<Int> = []
         var coldReturnIndices: Set<Int> = []
-        var i = 0
-        while i < insts.count {
-            let ins = insts[i]
-            if ins.op == UInt32(CH_OP_NEW_OBJECT.rawValue), i + 5 < insts.count {
-                let objReg = ins.a
-                var props: [SunkObjProp] = []
-                var scan = i + 1
-                var ok = true
-                while props.count < 2 && scan + 1 < insts.count {
-                    let valIns = insts[scan]
-                    let setIns = insts[scan + 1]
-                    if jumpTargets.contains(valIns.pc) || jumpTargets.contains(setIns.pc) { ok = false; break }
-                    guard setIns.op == UInt32(CH_OP_SET_PROP.rawValue),
-                          setIns.a == objReg,
-                          setIns.b == valIns.a,
-                          valIns.a != objReg else { ok = false; break }
-                    if valIns.op == UInt32(CH_OP_LOAD_IMM.rawValue) {
-                        let expr = valIns.b == 1 ? "CH_ETAG_NULL" : (valIns.b == 2 ? "CH_ETAG_FALSE" : (valIns.b == 3 ? "CH_ETAG_TRUE" : (valIns.b == 4 ? "CH_ETAG_EMPTY" : "CH_ETAG_UNDEFINED")))
-                        props.append(SunkObjProp(atomId: setIns.extAtom, constExpr: expr, srcReg: nil))
-                        scan += 2
-                    } else if valIns.op == UInt32(CH_OP_LOAD_INT.rawValue) {
-                        props.append(SunkObjProp(atomId: setIns.extAtom, constExpr: "ch_f64_to_u64_nonan((double)\(valIns.sbx))", srcReg: nil))
-                        scan += 2
-                    } else if valIns.op == UInt32(CH_OP_MOVE.rawValue), valIns.b != objReg {
-                        props.append(SunkObjProp(atomId: setIns.extAtom, constExpr: nil, srcReg: valIns.b))
-                        scan += 2
-                    } else {
-                        ok = false; break
-                    }
-                }
-                if ok && props.count == 2 && scan < insts.count && !jumpTargets.contains(insts[scan].pc) {
-                    var retIdx = scan
-                    var retOk = false
-                    if insts[scan].op == UInt32(CH_OP_RET.rawValue) && insts[scan].a == objReg {
-                        retOk = true
-                    } else if scan + 1 < insts.count &&
-                              !jumpTargets.contains(insts[scan + 1].pc) &&
-                              insts[scan].op == UInt32(CH_OP_MOVE.rawValue) &&
-                              insts[scan].b == objReg &&
-                              insts[scan + 1].op == UInt32(CH_OP_RET.rawValue) &&
-                              insts[scan + 1].a == insts[scan].a {
-                        retIdx = scan + 1
-                        retOk = true
-                    }
-                    if retOk {
-                        let isTruthy0 = props[0].constExpr == "CH_ETAG_TRUE"
-                        sunkReturns.append(SunkObjReturn(
-                            startIdx: i,
-                            retIdx: retIdx,
-                            prop0: props[0],
-                            prop1: props[1],
-                            isTruthyProp0: isTruthy0
-                        ))
-                        for k in i...retIdx {
-                            sunkCoveredIndices.insert(k)
-                            if !isTruthy0 { coldReturnIndices.insert(k) }
-                        }
-                        i = retIdx + 1
-                        continue
-                    }
-                }
+        for i in insts.indices {
+            guard let lit = literalReturn(insts: insts, at: i, jumpTargets: jumpTargets) else { continue }
+            let isTruthy0 = lit.props[0].constExpr == "CH_ETAG_TRUE"
+            // A return that the helper does not accept needs no values: it starts at the first instruction of its block.
+            var start = i
+            if !isTruthy0 {
+                while start > 0 && !jumpTargets.contains(insts[start].pc) && !endsBlock(insts[start - 1].op) { start -= 1 }
             }
-            i += 1
+            sunkReturns.append(SunkObjReturn(startIdx: start, retIdx: lit.retIdx, prop0: lit.props[0], prop1: lit.props[1], isTruthyProp0: isTruthy0))
+            for k in start...lit.retIdx {
+                sunkCoveredIndices.insert(k)
+                if !isTruthy0 { coldReturnIndices.insert(k) }
+            }
         }
 
         // Check if EVERY allocating instruction is inside a sunk/cold object return AND there is >= 1 truthy sunk return
@@ -3211,6 +3162,56 @@ enum FastLeaf {
         flushThisShape()
     }
 
+    private static func endsBlock(_ op: UInt32) -> Bool {
+        op == UInt32(CH_OP_RET.rawValue) || op == UInt32(CH_OP_JMP.rawValue) ||
+            op == UInt32(CH_OP_JMP_FALSE.rawValue) || op == UInt32(CH_OP_JMP_TRUE.rawValue)
+    }
+
+    /// Matches `NEW_OBJECT rObj; SET_PROP rObj, v0; SET_PROP rObj, v1; RET rObj` at `idx`, without jumps into it.
+    /// A property gets a `constExpr` when a `LOAD_IMM` or `LOAD_INT` in the same block wrote its value.
+    // @ref LLP 0004#inlined-result-objects -- depends on the order in which the compiler emits an object literal
+    static func literalReturn(insts: [DecodedInst], at idx: Int, jumpTargets: Set<Int>) -> (props: [SunkObjProp], retIdx: Int)? {
+        guard insts[idx].op == UInt32(CH_OP_NEW_OBJECT.rawValue), idx + 3 < insts.count else { return nil }
+        let objReg = insts[idx].a
+        var props: [SunkObjProp] = []
+        for set in insts[(idx + 1)...(idx + 2)] {
+            guard set.op == UInt32(CH_OP_SET_PROP.rawValue), set.a == objReg, set.b != objReg, !jumpTargets.contains(set.pc) else { return nil }
+            props.append(SunkObjProp(atomId: set.extAtom, constExpr: constantValue(of: set.b, insts: insts, before: idx, jumpTargets: jumpTargets), srcReg: set.b))
+        }
+        var retIdx = idx + 3
+        var retReg = objReg
+        if insts[retIdx].op == UInt32(CH_OP_MOVE.rawValue), insts[retIdx].b == objReg, !jumpTargets.contains(insts[retIdx].pc), retIdx + 1 < insts.count {
+            retReg = insts[retIdx].a
+            retIdx += 1
+        }
+        guard insts[retIdx].op == UInt32(CH_OP_RET.rawValue), insts[retIdx].a == retReg, !jumpTargets.contains(insts[retIdx].pc) else { return nil }
+        return (props, retIdx)
+    }
+
+    /// The constant that `reg` has before instruction `idx`, when simple instructions of the same block show it.
+    private static func constantValue(of reg: Int, insts: [DecodedInst], before idx: Int, jumpTargets: Set<Int>) -> String? {
+        var j = idx
+        while j > 0 && !jumpTargets.contains(insts[j].pc) {
+            j -= 1
+            let ins = insts[j]
+            switch ins.op {
+            case UInt32(CH_OP_LOAD_IMM.rawValue):
+                guard ins.a == reg else { continue }
+                return ins.b == 1 ? "CH_ETAG_NULL" : (ins.b == 2 ? "CH_ETAG_FALSE" : (ins.b == 3 ? "CH_ETAG_TRUE" : (ins.b == 4 ? "CH_ETAG_EMPTY" : "CH_ETAG_UNDEFINED")))
+            case UInt32(CH_OP_LOAD_INT.rawValue):
+                guard ins.a == reg else { continue }
+                return "ch_f64_to_u64_nonan((double)\(ins.sbx))"
+            case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_STR.rawValue), UInt32(CH_OP_MOVE.rawValue),
+                 UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue), UInt32(CH_OP_GET_PROP.rawValue),
+                 UInt32(CH_OP_GET_LENGTH.rawValue), UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue), UInt32(CH_OP_MUL.rawValue):
+                if ins.a == reg { return nil }
+            default:
+                return nil
+            }
+        }
+        return nil
+    }
+
     /// Emit zero-allocation sunk-result helper `\(prefix)_inlsunk_\(spec.fnId)`.
     /// Returns 1 with `(*outV0, *outV1)` ONLY on a matching truthy 2-property sunk return
     /// (with ZERO nursery allocations and ZERO reads of unused params!). Returns 0 on any
@@ -3455,37 +3456,10 @@ enum FastLeaf {
         guard outInitIdx >= 0, insts[outInitIdx].op == UInt32(CH_OP_NEW_OBJECT.rawValue) else { return nil }
         outReg = insts[outInitIdx].a
 
-        // Verify prologue before outInitIdx: either empty (just LOAD_IMM declarations) or pure `typeof r0 !== "object" || r0 === null` guard
-        var prologueSawGuard = false
-        var freshPreObjs: Set<Int> = []
-        var pi = 0
-        while pi < outInitIdx {
-            let ins = insts[pi]
-            switch ins.op {
-            case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_MOVE.rawValue):
-                break
-            case UInt32(CH_OP_TYPEOF.rawValue):
-                // Must only inspect r0 (or a copy of r0)
-                prologueSawGuard = true
-            case UInt32(CH_OP_LOAD_STR.rawValue):
-                guard ins.bx < strings.count && strings[ins.bx] == "object" else { return nil }
-            case UInt32(CH_OP_STRICT_NEQ.rawValue), UInt32(CH_OP_STRICT_EQ.rawValue):
-                prologueSawGuard = true
-            case UInt32(CH_OP_JMP_TRUE.rawValue), UInt32(CH_OP_JMP_FALSE.rawValue):
-                let target = ins.pc + ins.len + ins.sbx
-                guard target <= insts[outInitIdx].pc else { return nil }
-            case UInt32(CH_OP_NEW_OBJECT.rawValue):
-                freshPreObjs.insert(ins.a)
-            case UInt32(CH_OP_SET_PROP.rawValue):
-                guard freshPreObjs.contains(ins.a) else { return nil }
-            case UInt32(CH_OP_RET.rawValue):
-                break
-            default:
-                return nil
-            }
-            pi += 1
-        }
-        _ = prologueSawGuard
+        // The helper runs only for an object, so the code before `out = {}` must reach it for each object in `r0`.
+        guard prologueReaches(outInitIdx, insts: insts, pcToIdx: pcToIdx, strings: strings),
+              !insts[(outInitIdx + 1)..<loopTopIdx].contains(where: { $0.a == outReg || $0.a == 0 }),
+              !insts[(initIdx + 1)..<loopTopIdx].contains(where: { $0.a == iReg }) else { return nil }
 
         // Parse loop body: [loopTopIdx + 4 ..< backIdx]
         guard insts[backIdx - 1].op == UInt32(CH_OP_INC_REG.rawValue),
@@ -3552,16 +3526,9 @@ enum FastLeaf {
         // 5. CALL_THIS or CALL: r = shape[k](v[k], path + "." + k)
         guard bi < bodyEnd else { return nil }
         let callIns = insts[bi]
-        let argBase: Int
-        if callIns.op == UInt32(CH_OP_CALL_THIS.rawValue) {
-            guard callIns.b == calleeReg, callIns.b + 1 == shapeReg else { return nil }
-            argBase = callIns.b + 2
-        } else if callIns.op == UInt32(CH_OP_CALL.rawValue) {
-            guard callIns.b == calleeReg else { return nil }
-            argBase = callIns.b + 1
-        } else {
-            return nil
-        }
+        // The helper gives `shape` as `this` to the called function.
+        guard callIns.op == UInt32(CH_OP_CALL_THIS.rawValue), callIns.b == calleeReg, callIns.b + 1 == shapeReg else { return nil }
+        let argBase = callIns.b + 2
         let callArgc = callIns.c
         guard callArgc >= 1 && callArgc <= 2, arg0Reg == argBase else { return nil }
         if callArgc == 2 {
@@ -3615,23 +3582,15 @@ enum FastLeaf {
         let valAtomId = insts[okTargetIdx].extAtom
 
         // 8. Epilogue at afterLoopIdx: return { [okAtomId]: true, [valAtomId]: out }
-        guard afterLoopIdx + 5 < insts.count,
-              insts[afterLoopIdx].op == UInt32(CH_OP_NEW_OBJECT.rawValue) else { return nil }
-        let retObjReg = insts[afterLoopIdx].a
-        guard insts[afterLoopIdx + 1].op == UInt32(CH_OP_LOAD_IMM.rawValue),
-              insts[afterLoopIdx + 1].b == 3, // true
-              insts[afterLoopIdx + 2].op == UInt32(CH_OP_SET_PROP.rawValue),
-              insts[afterLoopIdx + 2].a == retObjReg,
-              insts[afterLoopIdx + 2].b == insts[afterLoopIdx + 1].a,
-              insts[afterLoopIdx + 2].extAtom == okAtomId else { return nil }
-        guard insts[afterLoopIdx + 3].op == UInt32(CH_OP_MOVE.rawValue),
-              insts[afterLoopIdx + 3].b == outReg,
-              insts[afterLoopIdx + 4].op == UInt32(CH_OP_SET_PROP.rawValue),
-              insts[afterLoopIdx + 4].a == retObjReg,
-              insts[afterLoopIdx + 4].b == insts[afterLoopIdx + 3].a,
-              insts[afterLoopIdx + 4].extAtom == valAtomId,
-              insts[afterLoopIdx + 5].op == UInt32(CH_OP_RET.rawValue),
-              insts[afterLoopIdx + 5].a == retObjReg else { return nil }
+        var literalIdx = afterLoopIdx
+        while literalIdx < insts.count && (insts[literalIdx].op == UInt32(CH_OP_LOAD_IMM.rawValue) || insts[literalIdx].op == UInt32(CH_OP_MOVE.rawValue)) { literalIdx += 1 }
+        let jumpTargets = Set(insts.filter { $0.op != UInt32(CH_OP_RET.rawValue) && endsBlock($0.op) }.map { $0.pc + $0.len + $0.sbx })
+        guard literalIdx < insts.count, insts[literalIdx].a != outReg,
+              let lit = literalReturn(insts: insts, at: literalIdx, jumpTargets: jumpTargets),
+              lit.props[0].atomId == okAtomId, lit.props[0].constExpr == "CH_ETAG_TRUE",
+              lit.props[1].atomId == valAtomId, let valReg = lit.props[1].srcReg,
+              valReg == outReg || insts[afterLoopIdx..<literalIdx].last(where: { $0.a == valReg }).map({ $0.op == UInt32(CH_OP_MOVE.rawValue) && $0.b == outReg }) == true,
+              !insts[afterLoopIdx..<literalIdx].contains(where: { $0.a == outReg }) else { return nil }
 
         return SunkObjLoopSpec(
             fnId: fnId,
@@ -3643,6 +3602,54 @@ enum FastLeaf {
             callArgc: callArgc,
             lazyStringParam: lazyStringParam
         )
+    }
+
+    /// Runs the instructions before `end` with an object in `r0` and unknown values in the other registers.
+    /// Returns true when they reach `end` without a decision that depends on an unknown value, with the same `r0`.
+    private static func prologueReaches(_ end: Int, insts: [DecodedInst], pcToIdx: [Int: Int], strings: [String]) -> Bool {
+        enum Known: Equatable { case param, string(String), immediate(Int), bool(Bool) }
+        var regs: [Int: Known] = [0: .param]
+        var i = 0
+        for _ in 0...insts.count {
+            if i == end { return regs[0] == .param }
+            guard i < end else { return false }
+            let ins = insts[i]
+            var next = i + 1
+            switch ins.op {
+            case UInt32(CH_OP_NOP.rawValue):
+                break
+            case UInt32(CH_OP_LOAD_IMM.rawValue):
+                regs[ins.a] = ins.b == 2 ? .bool(false) : (ins.b == 3 ? .bool(true) : .immediate(ins.b))
+            case UInt32(CH_OP_LOAD_STR.rawValue):
+                guard ins.bx < strings.count else { return false }
+                regs[ins.a] = .string(strings[ins.bx])
+            case UInt32(CH_OP_MOVE.rawValue):
+                regs[ins.a] = regs[ins.b]
+            case UInt32(CH_OP_TYPEOF.rawValue):
+                regs[ins.a] = regs[ins.b] == .param ? .string("object") : nil
+            case UInt32(CH_OP_STRICT_EQ.rawValue), UInt32(CH_OP_STRICT_NEQ.rawValue):
+                guard let x = regs[ins.b], let y = regs[ins.c] else { return false }
+                // Values of two different kinds are never equal, and an object is not equal to a constant.
+                let equal: Bool = switch (x, y) {
+                case (.string(let l), .string(let r)): UTF8Key(l) == UTF8Key(r)
+                default: x == y
+                }
+                regs[ins.a] = .bool(equal == (ins.op == UInt32(CH_OP_STRICT_EQ.rawValue)))
+            case UInt32(CH_OP_NOT.rawValue):
+                guard case .bool(let v)? = regs[ins.b] else { return false }
+                regs[ins.a] = .bool(!v)
+            case UInt32(CH_OP_JMP_TRUE.rawValue), UInt32(CH_OP_JMP_FALSE.rawValue):
+                guard case .bool(let v)? = regs[ins.a], let target = pcToIdx[ins.pc + ins.len + ins.sbx] else { return false }
+                if v == (ins.op == UInt32(CH_OP_JMP_TRUE.rawValue)) { next = target }
+            case UInt32(CH_OP_JMP.rawValue):
+                guard let target = pcToIdx[ins.pc + ins.len + ins.sbx] else { return false }
+                next = target
+            default:
+                return false
+            }
+            i = next
+        }
+        return false
     }
 
     static func emitSunkObjLoopPlanTypes(prefix: String, into out: inout String) {
