@@ -370,6 +370,15 @@ public final class AtomTable {
         return val < UInt64(UInt32.max) ? UInt32(val) : nil
     }
 
+    /// Whether the name starts with a digit or `-`, as the name of each finite number key does.
+    @inline(__always)
+    public func startsLikeNumber(_ id: UInt32) -> Bool {
+        let i = Int(id)
+        guard i < metaCount, metaBase[i].len > 0 else { return false }
+        let first = byteBase[Int(metaBase[i].off)]
+        return (first >= 0x30 && first <= 0x39) || first == 0x2D
+    }
+
     /// Returns the raw UTF-8 pointer, byte count, and cached ASCII flag for `id`.
     @inline(__always)
     public func utf8Info(for id: UInt32) -> (ptr: UnsafePointer<UInt8>, len: Int, isAscii: Bool)? {
@@ -2193,21 +2202,18 @@ public final class ShapeTable {
         batchCache?.initialize(repeating: BatchCacheSlot(), count: Self.batchCacheSize)
     }
 
-    /// True if any own property on `shapeId` is a canonical array index (`0 <= idx < 2^32 - 1`).
-    public func shapeHasArrayIndexKey(_ shapeId: UInt32, atoms: AtomTable) -> Bool {
+    /// True if a finite number key can name an own property of `shapeId`: the name starts with a
+    /// digit or `-` (array indices, `-1`, `1.5`, and also some names that no number key has).
+    public func shapeHasNumberLikeKey(_ shapeId: UInt32, atoms: AtomTable) -> Bool {
         if Self.isDictionary(shapeId) {
             for e in dictionary(shapeId).entries where e.atom != DictionaryShape.deadAtom {
-                if atoms.parseCanonicalArrayIndex(e.atom) != nil { return true }
+                if atoms.startsLikeNumber(e.atom) { return true }
             }
             return false
         }
         let s = shapes[Int(shapeId)]
-        let count = Int(s.tableCount)
-        if count == 0 { return false }
-        for i in 0..<count {
-            if atoms.parseCanonicalArrayIndex(properties.entry(s.table, i).atom) != nil {
-                return true
-            }
+        for i in 0..<Int(s.tableCount) where atoms.startsLikeNumber(properties.entry(s.table, i).atom) {
+            return true
         }
         return false
     }

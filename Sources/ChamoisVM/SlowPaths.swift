@@ -332,11 +332,17 @@ extension JSVM {
                     outVal!.pointee = ch.raw
                     return CH_DISPATCH_OK
                 }
+                if vm.numberKeyIsAbsent(obj, key: key) {
+                    vm.syncToC()
+                    outVal!.pointee = JSValue.undefined.raw
+                    return CH_DISPATCH_OK
+                }
                 let mark = vm.tempRoots.count
                 let objIdx = vm.pushTempRoot(obj)
                 let keyIdx = vm.pushTempRoot(key)
                 defer { vm.popTempRoots(to: mark) }
                 let atom = try vm.toPropertyAtom(vm.tempRoot(at: keyIdx))
+                vm.recordIntKeyAtom(obj: vm.tempRoot(at: objIdx), key: vm.tempRoot(at: keyIdx), atomId: atom)
                 let curObj = vm.tempRoot(at: objIdx)
                 let keyStr = vm.atomName(atom)
                 if curObj.isString, let idx = Int(keyStr), idx >= 0, String(idx) == keyStr,
@@ -450,6 +456,7 @@ extension JSVM {
                 defer { vm.popTempRoots(to: mark) }
                 let keyStr = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
                 let atom = vm.internAtom(keyStr)
+                vm.recordIntKeyAtom(obj: vm.tempRoot(at: objIdx), key: vm.tempRoot(at: keyIdx), atomId: atom)
                 try vm.setProperty(vm.tempRoot(at: objIdx), atomId: atom, value: vm.tempRoot(at: valIdx), strict: strict)
                 vm.syncToC()
                 return CH_DISPATCH_OK
@@ -459,6 +466,8 @@ extension JSVM {
         }
 
         ops.getLength = { state, objRaw, outVal in
+            // Compiled code comes here directly. The interpreter did this lookup before.
+            if chamois_cached_length(state, objRaw, outVal) == 1 { return CH_DISPATCH_OK }
             let vm = recoverVM(state)
             vm.syncFromC()
             vm.hasPendingJSException = false
@@ -473,8 +482,7 @@ extension JSVM {
                     outVal!.pointee = JSValue.number(Double(len)).raw
                     return CH_DISPATCH_OK
                 }
-                let atom = vm.internAtom("length")
-                let val = try vm.getPropertyThrowing(obj, atomId: atom)
+                let val = try vm.getPropertyThrowing(obj, atomId: vm.lengthAtomCached)
                 vm.syncToC()
                 outVal!.pointee = val.raw
                 return CH_DISPATCH_OK

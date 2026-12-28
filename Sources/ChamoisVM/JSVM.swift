@@ -824,6 +824,7 @@ public final class JSVM: GCRootVisitor {
     var allocPromiseHook: ((JSVM) throws -> JSValue)? = nil
     var awaitDirectHook: ((JSVM, JSValue, JSValue) throws -> Void)? = nil
     var thenAtomCached: UInt32 = 0
+    var lengthAtomCached: UInt32 = 0
     var asyncGenShapeId: UInt32 = 0
     var asyncAwaitMarkerShapeId: UInt32 = 0
     var agFinishNativeId: UInt32 = .max
@@ -1007,6 +1008,8 @@ public final class JSVM: GCRootVisitor {
     var ownKeyCacheBuf: UnsafeMutablePointer<ChOwnKeyEntry>? = nil
     /// ChVmState.absentCache (see DispatchABI.h), filled by recordProtoAbsentPIC.
     var absentCacheBuf: UnsafeMutablePointer<ChAbsentCacheEntry>? = nil
+    /// ChVmState.intAtomCache (see DispatchABI.h), filled by recordIntKeyAtom.
+    var intAtomCacheBuf: UnsafeMutablePointer<ChIntAtomEntry>? = nil
     /// Shared fixed-size caches for Cold tier (ics == NULL), megamorphic sites, and Symbol keys.
     var globalCacheBuf: UnsafeMutablePointer<ChGlobalCacheEntry>? = nil
     var megaGetCacheBuf: UnsafeMutablePointer<ChMegaGetEntry>? = nil
@@ -1433,6 +1436,33 @@ public final class JSVM: GCRootVisitor {
     @inline(__always)
     func ensureAbsentCache() -> UnsafeMutablePointer<ChAbsentCacheEntry> {
         absentCacheBuf ?? allocAbsentCache()
+    }
+
+    /// Keeps the atom of an integer key that was used on a plain object, for ChVmState.intAtomCache.
+    func recordIntKeyAtom(obj: JSValue, key: JSValue, atomId: UInt32) {
+        guard let n = key.asNumber, let i = Int32(exactly: n), obj.isObject, let p = obj.asPtr, !p.isNull,
+              UInt32(heap.rawPtr(p).load(as: ChCellHeader.self).kind) == CH_CELL_OBJECT else { return }
+        if intAtomCacheBuf == nil {
+            intAtomCacheBuf = Self.allocZeroedCache(ChIntAtomEntry.self, count: Int(CH_INT_ATOM_CACHE_SIZE))
+            statePtr.pointee.intAtomCache = intAtomCacheBuf
+        }
+        intAtomCacheBuf![Int(UInt32(bitPattern: i) & (CH_INT_ATOM_CACHE_SIZE - 1))] = ChIntAtomEntry(key: i, atom: atomId)
+    }
+
+    /// Whether the read `obj[key]` with a number key gives undefined because `obj` is an array or a
+    /// string without that element, and no prototype has a property that a number key can name. The
+    /// caller has looked for a character of a string before.
+    func numberKeyIsAbsent(_ obj: JSValue, key: JSValue) -> Bool {
+        guard let n = key.asNumber, n.isFinite, let p = obj.asPtr, !p.isNull else { return false }
+        if obj.isString { return numberKeysAbsent(on: stringProto) }
+        guard obj.isObject else { return false }
+        let raw = heap.rawPtr(p)
+        let hdr = raw.load(as: ChCellHeader.self)
+        guard UInt32(hdr.kind) == CH_CELL_ARRAY, (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) == 0,
+              raw.load(as: ChArrayCell.self).proto == arrayProto.raw else { return false }
+        var out: UInt64 = 0
+        guard ch_get_elem_fast(statePtr, statePtr.pointee.cageBase, obj.raw, key.raw, &out) == 0 else { return false }
+        return numberKeysAbsent(on: arrayProto)
     }
 
     @inline(never)
@@ -2106,6 +2136,8 @@ public final class JSVM: GCRootVisitor {
             self.dataViewByteLengthAtom = self.internAtom("byteLength")
             self.dataViewByteOffsetAtom = self.internAtom("byteOffset")
             self.statePtr.pointee.thenAtom = self.thenAtomCached
+            self.lengthAtomCached = self.internAtom("length")
+            self.statePtr.pointee.lengthAtom = self.lengthAtomCached
             self.statePtr.pointee.asyncAwaitMarkerShapeId = awShape
             self.statePtr.pointee.arrayIterProto = self.arrayIterProto.raw
             self.statePtr.pointee.pristineArrayIterProtoShape = 0
@@ -2194,6 +2226,8 @@ public final class JSVM: GCRootVisitor {
         if let buf = ownKeyCacheBuf { free(buf) }
         statePtr.pointee.absentCache = nil
         if let buf = absentCacheBuf { free(buf) }
+        statePtr.pointee.intAtomCache = nil
+        if let buf = intAtomCacheBuf { free(buf) }
         tempRoots.deallocate()
         statePtr.pointee.globalCache = nil
         if let buf = globalCacheBuf { free(buf) }
@@ -2398,6 +2432,7 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.regExpCtor = (activeRealmId == 0 && !defaultRegExpCtor.isUndefined) ? defaultRegExpCtor.raw : 0
         statePtr.pointee.regExpProtoMutated = regExpProtoAccessorsMutated ? 1 : 0
         statePtr.pointee.thenAtom = thenAtomCached
+        statePtr.pointee.lengthAtom = lengthAtomCached
         statePtr.pointee.asyncGenShapeId = activeRealmId == 0 ? asyncGenShapeId : 0
         statePtr.pointee.asyncAwaitMarkerShapeId = activeRealmId == 0 ? asyncAwaitMarkerShapeId : 0
         statePtr.pointee.agFinishNativeId = activeRealmId == 0 ? agFinishNativeId : .max
@@ -8425,6 +8460,32 @@ public final class JSVM: GCRootVisitor {
         return try lookupProtoProperty(receiver: receiver, proto: ptr, atomId: atomId, receiverShape: nil, ic: nil)
     }
 
+    /// Caches a read of a JS getter that `holder`, the `steps`-th prototype of a plain object, has at
+    /// `slot`, when CH_PIC_PROTO_SLOT_ACCESSOR does not cover it. Each object before the holder on
+    /// the chain is a plain object.
+    private func recordDeepProtoGetter(
+        _ acc: ChAccessorCell,
+        receiver: JSValue,
+        receiverShape: UInt32?,
+        proto: HeapPtr32,
+        steps: Int,
+        slot: Int,
+        holder: ChCellHeader,
+        atomId: UInt32
+    ) {
+        guard let receiverShape, steps <= 15, slot < 65535,
+              acc.fastGetterId == CH_NO_ACCESSOR_FN,
+              (acc.header.aux & UInt16(CH_ACC_AUX_JS_GETTER)) != 0,
+              (holder.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0,
+              receiver.isObject, let rp = receiver.asPtr, !rp.isNull else { return }
+        let hdr = heap.rawPtr(rp).load(as: ChCellHeader.self)
+        guard UInt32(hdr.kind) == CH_CELL_OBJECT, (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 else { return }
+        recordMegaGet(
+            shapeId: receiverShape, atomId: atomId, kind: CH_PIC_PROTO_DEEP_ACCESSOR,
+            slot: (UInt32(steps - 1) << 16) | UInt32(slot), aux: proto.raw, holderShape: holder.extra
+        )
+    }
+
     private func lookupProtoProperty(
         receiver: JSValue,
         proto: HeapPtr32,
@@ -8657,6 +8718,9 @@ public final class JSVM: GCRootVisitor {
                         markProtoChainInPIC(curProto.raw)
                     }
                     if let acc = asAccessorCell(val) {
+                        if steps >= 2 && interPlain {
+                            recordDeepProtoGetter(acc, receiver: curReceiver, receiverShape: receiverShape, proto: curProto, steps: steps, slot: Int(slot), holder: curHdr, atomId: atomId)
+                        }
                         let directPlain = isPlainObjReceiver && steps == 1 && canCacheProto
                         let notArgs = directPlain && {
                             guard let rp = curReceiver.asPtr, !rp.isNull else { return false }
@@ -8705,6 +8769,9 @@ public final class JSVM: GCRootVisitor {
                             let canCacheProto = interPlain && (curHdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 && (!isPlainObjReceiver || steps == 1)
                             if canCacheProto && receiverShape != nil {
                                 markProtoChainInPIC(curProto.raw)
+                            }
+                            if interPlain {
+                                recordDeepProtoGetter(acc, receiver: curReceiver, receiverShape: receiverShape, proto: curProto, steps: steps, slot: Int(slot), holder: curHdr, atomId: atomId)
                             }
                             return try invokeGetter(
                                 acc,
@@ -9515,6 +9582,12 @@ public final class JSVM: GCRootVisitor {
                 noteConstructorOverflow(tempRoot(at: objIdx), slot: slot)
                 if isPICPrototypeHolder(ptr) || ptr.raw == regexpProto.raw {
                     invalidatePICs()
+                } else if !isArgsObj, !isAnyRealmArrayProto(ptr), ovfIdx < 0x10000,
+                          let protoGuard = addCacheProtoGuard(proto: raw.load(as: ChObjectCell.self).proto, atomId: atomId) {
+                    recordMegaSet(
+                        shapeId: oldShape, atomId: atomId, kind: CH_PIC_ADD_OVERFLOW,
+                        slot: (UInt32(hdr.aux) << 16) | UInt32(ovfIdx), aux: targetShape, protoGuard: protoGuard
+                    )
                 }
             } else if isPICPrototypeHolder(ptr) || ptr.raw == regexpProto.raw {
                 invalidatePICs()
@@ -10642,7 +10715,7 @@ public final class JSVM: GCRootVisitor {
             if asAccessorCell(v) != nil { return }
             if isNew {
                 // Dynamic overflow property addition (CH_PIC_ADD_OVERFLOW): packs expected inlineCap in upper 16 bits.
-                guard (hdr.flags & UInt8(CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN | CH_FLAG_PROTO_HOLDER)) == 0,
+                guard (hdr.flags & UInt8(CH_FLAG_NON_EXTENSIBLE | CH_FLAG_PROTO_HOLDER)) == 0,
                       ovIdx < 0x10000,
                       let pg = addCacheProtoGuard(proto: oc.proto, atomId: atomId) else { return }
                 var lo: UInt64 = 0, hi: UInt64 = 0, hi2: UInt64 = 0, hi3: UInt64 = 0, len: UInt32 = 0, cIdx: UInt32 = 0
@@ -10903,7 +10976,7 @@ public final class JSVM: GCRootVisitor {
     @inline(__always)
     func recordMegaGet(shapeId: UInt32, atomId: UInt32, kind: UInt32, slot: UInt32, aux: UInt32, holderShape: UInt32) {
         if isBootstrappingBuiltins { return }
-        let isProtoKind = (kind == CH_PIC_PROTO_INLINE || kind == CH_PIC_PROTO_DEEP_INLINE || kind == CH_PIC_PROTO_OVERFLOW || kind == CH_PIC_PROTO_SLOT_ACCESSOR)
+        let isProtoKind = (kind == CH_PIC_PROTO_INLINE || kind == CH_PIC_PROTO_DEEP_INLINE || kind == CH_PIC_PROTO_OVERFLOW || kind == CH_PIC_PROTO_SLOT_ACCESSOR || kind == CH_PIC_PROTO_DEEP_ACCESSOR)
         if aux != 0 && isProtoKind {
             markProtoChainInPIC(aux)
         }
@@ -10936,12 +11009,12 @@ public final class JSVM: GCRootVisitor {
     }
 
     @inline(__always)
-    func recordMegaSet(shapeId: UInt32, atomId: UInt32, kind: UInt32, slot: UInt32, aux: UInt32, defaultAttrs: Bool) {
+    func recordMegaSet(shapeId: UInt32, atomId: UInt32, kind: UInt32, slot: UInt32, aux: UInt32, defaultAttrs: Bool = false, protoGuard: UInt32 = 0) {
         if isBootstrappingBuiltins { return }
         // @ref LLP 0003#dictionary-shapes -- no cached transition starts or ends at a dictionary shape
-        if kind == CH_PIC_ADD_INLINE || kind == CH_PIC_ADD_INLINE_PROTO {
+        if kind == CH_PIC_ADD_INLINE || kind == CH_PIC_ADD_INLINE_PROTO || kind == CH_PIC_ADD_OVERFLOW {
             if ShapeTable.isDictionary(shapeId) || shapes.hasLazyProps(shapeId) { return }
-            if kind == CH_PIC_ADD_INLINE && ShapeTable.isDictionary(aux) { return }
+            if kind != CH_PIC_ADD_INLINE_PROTO && ShapeTable.isDictionary(aux) { return }
         }
         if aux != 0 && kind == CH_PIC_ADD_INLINE_PROTO {
             markProtoChainInPIC(aux)
@@ -10949,7 +11022,8 @@ public final class JSVM: GCRootVisitor {
         let idx = Int((((shapeId &* 2_654_435_761) ^ (atomId &* 2_246_822_519)) >> 21) & CH_MEGA_SET_MASK)
         let ke = (statePtr.pointee.picEpoch << 8) | (kind & 0xff)
         ensureMegaSetCache()[idx] = ChMegaSetEntry(
-            shapeId: shapeId, atomId: atomId, aux: aux, slot: slot, kindEpoch: ke, pad: defaultAttrs ? 1 : 0
+            shapeId: shapeId, atomId: atomId, aux: aux, slot: slot, kindEpoch: ke,
+            pad: kind == CH_PIC_ADD_OVERFLOW ? protoGuard : (defaultAttrs ? 1 : 0)
         )
     }
 

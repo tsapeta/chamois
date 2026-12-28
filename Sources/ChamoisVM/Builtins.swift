@@ -5131,28 +5131,40 @@ extension JSVM {
 
     /// Whether the prototype chain of a plain array may have a property named by the array index
     /// `idx` (a setter or a read-only property there changes `a[idx] = v` for a hole or a new
-    /// element). The pristine shapes of Array.prototype and Object.prototype
-    /// (ChVmState.pristineArrayProtoShape, pristineObjectProtoShape) have no index keys, so that case
-    /// needs no string key. Another chain counts as having one.
+    /// element). The usual chain has no such names (`numberKeysAbsent`), so that case needs no string
+    /// key. A chain that is not Array.prototype and Object.prototype counts as having one.
     func arrayProtoChainHasIndex(_ idx: Int) -> Bool {
+        if numberKeysAbsent(on: arrayProto) { return false }
         if arrayProto.isNull || objectProto.isNull { return true }
-        let ap = heap.rawPtr(arrayProto).load(as: ChObjectCell.self)
-        let op = heap.rawPtr(objectProto).load(as: ChObjectCell.self)
-        guard ap.proto == objectProto.raw && op.proto == 0 else { return true }
-        if ap.header.extra == statePtr.pointee.safeArrayProtoShape && op.header.extra == statePtr.pointee.safeObjectProtoShape {
-            return false
-        }
-        if !shapes.shapeHasArrayIndexKey(ap.header.extra, atoms: atomTable) &&
-           !shapes.shapeHasArrayIndexKey(op.header.extra, atoms: atomTable) {
-            // The VM state keeps these ids with no epoch, so they must not be dictionary shapes.
-            if !ShapeTable.isDictionary(ap.header.extra) && !ShapeTable.isDictionary(op.header.extra) {
-                statePtr.pointee.safeArrayProtoShape = ap.header.extra
-                statePtr.pointee.safeObjectProtoShape = op.header.extra
-            }
-            return false
-        }
+        guard heap.rawPtr(arrayProto).load(as: ChObjectCell.self).proto == objectProto.raw,
+              heap.rawPtr(objectProto).load(as: ChObjectCell.self).proto == 0 else { return true }
         let key = String(idx)
         return hasOwnProperty(.object(arrayProto), key: key) || hasOwnProperty(.object(objectProto), key: key)
+    }
+
+    /// Whether no finite number key names a property of `proto`, which is Array.prototype or
+    /// String.prototype, or of its prototype Object.prototype. Keeps the shapes that it checked in
+    /// ChVmState.safe...ProtoShape, where C code compares them.
+    // @ref LLP 0003#element-reads-without-a-property -- the kept shapes have no epoch, so no dictionary shapes
+    func numberKeysAbsent(on proto: HeapPtr32) -> Bool {
+        guard !proto.isNull, !objectProto.isNull else { return false }
+        let p = heap.rawPtr(proto).load(as: ChObjectCell.self)
+        let op = heap.rawPtr(objectProto).load(as: ChObjectCell.self)
+        guard UInt32(p.header.kind) == CH_CELL_OBJECT, p.proto == objectProto.raw, op.proto == 0 else { return false }
+        let isString = proto == stringProto
+        let safeShape = isString ? statePtr.pointee.safeStringProtoShape : statePtr.pointee.safeArrayProtoShape
+        if p.header.extra == safeShape && op.header.extra == statePtr.pointee.safeObjectProtoShape { return true }
+        guard !shapes.shapeHasNumberLikeKey(p.header.extra, atoms: atomTable),
+              !shapes.shapeHasNumberLikeKey(op.header.extra, atoms: atomTable) else { return false }
+        if !ShapeTable.isDictionary(p.header.extra) && !ShapeTable.isDictionary(op.header.extra) {
+            if isString {
+                statePtr.pointee.safeStringProtoShape = p.header.extra
+            } else {
+                statePtr.pointee.safeArrayProtoShape = p.header.extra
+            }
+            statePtr.pointee.safeObjectProtoShape = op.header.extra
+        }
+        return true
     }
 
     @inline(__always)

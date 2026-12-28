@@ -1034,6 +1034,10 @@ extension JSVM {
         if let buf = absentCacheBuf {
             memset(buf, 0, Int(CH_ABSENT_CACHE_SIZE) * MemoryLayout<ChAbsentCacheEntry>.stride)
         }
+        if let buf = intAtomCacheBuf {
+            memset(buf, 0, Int(CH_INT_ATOM_CACHE_SIZE) * MemoryLayout<ChIntAtomEntry>.stride)
+        }
+        statePtr.pointee.safeStringProtoShape = 0
         if let buf = globalCacheBuf {
             memset(buf, 0, Int(CH_GLOBAL_CACHE_SIZE) * MemoryLayout<ChGlobalCacheEntry>.stride)
         }

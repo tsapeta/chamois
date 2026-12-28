@@ -1390,75 +1390,33 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_elem_slow(CH_TC_PARAMS) {
         regs[A_OF(w)] = hitVal;
         CH_TC_DISPATCH();
     }
-    if (ch_is_string(key) && ch_is_object(obj)) {
-        const uint32_t oOff = ch_as_ptr(obj);
-        const uint32_t kOff = ch_as_ptr(key);
-        if (oOff != 0u && kOff != 0u && cage[oOff] == CH_CELL_OBJECT) {
-            ChStringInlineCell ksc;
-            memcpy(&ksc, cage + kOff, sizeof(ksc));
-            if (ksc.header.kind == CH_CELL_STRING_INLINE &&
-                (ksc.header.flags & CH_FLAG_ASCII) != 0u &&
-                ksc.header.extra > 0u && ksc.pad != 0u) {
-                const uint32_t cachedAtom = ksc.pad;
-                const int mhit = ch_mega_get_fast(vm, cage, obj, cachedAtom, &hitVal, NULL);
-                if (mhit == 1) {
-                    if ((fm->pad0 & CH_FUNC_FLAG_COLD) == 0 && OP_OF(ip[-1]) == CH_OP_GET_ELEM) {
-                        ch_interp_quicken(fm, ip - 1, CH_XOP_GET_ELEM_BYVAL);
-                    }
-                    regs[A_OF(w)] = hitVal;
-                    CH_TC_DISPATCH();
-                }
-                if (mhit == 3) {
-                    ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, hitVal, obj, NULL, A_OF(w));
-                    if (nxt != NULL) {
-                        fp = nxt;
-                        vm->fp = fp;
-                        fm = &vm->funcs[fp->fnId];
-                        ip = fm->code;
-                        regs = fp->regs;
-                        ics = fm->ics;
-                        CH_TC_DISPATCH();
-                    }
-                }
-                if (ch_interp_absent_cache_hit(vm, cage, obj, cachedAtom)) {
-                    if ((fm->pad0 & CH_FUNC_FLAG_COLD) == 0 && OP_OF(ip[-1]) == CH_OP_GET_ELEM) {
-                        ch_interp_quicken(fm, ip - 1, CH_XOP_GET_ELEM_BYVAL);
-                    }
-                    regs[A_OF(w)] = CH_ETAG_UNDEFINED;
-                    CH_TC_DISPATCH();
-                }
+    if (ch_number_key_absent(vm, cage, obj, key)) {
+        regs[A_OF(w)] = CH_ETAG_UNDEFINED;
+        CH_TC_DISPATCH();
+    }
+    const uint32_t atom = ch_elem_key_atom(vm, cage, obj, key);
+    if (atom != 0u) {
+        const int mhit = ch_mega_get_fast(vm, cage, obj, atom, &hitVal, NULL);
+        if (mhit == 1 || (mhit == 0 && ch_interp_absent_cache_hit(vm, cage, obj, atom))) {
+            if (ch_is_string(key) && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0 && OP_OF(ip[-1]) == CH_OP_GET_ELEM) {
+                ch_interp_quicken(fm, ip - 1, CH_XOP_GET_ELEM_BYVAL);
             }
+            regs[A_OF(w)] = mhit == 1 ? hitVal : CH_ETAG_UNDEFINED;
+            CH_TC_DISPATCH();
         }
-    } else if (ch_is_cell(key)) {
-        const uint32_t kOff = ch_as_ptr(key);
-        if (kOff != 0) {
-            ChCellHeader kh;
-            memcpy(&kh, cage + kOff, sizeof(kh));
-            if (kh.kind == CH_CELL_SYMBOL) {
-                uint32_t symAtom;
-                memcpy(&symAtom, cage + kOff + offsetof(ChSymbolCell, atomId), 4);
-                const int mhit = ch_mega_get_fast(vm, cage, obj, symAtom, &hitVal, NULL);
-                if (mhit == 1) {
-                    regs[A_OF(w)] = hitVal;
-                    CH_TC_DISPATCH();
-                }
-                if (mhit == 3) {
-                    ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, hitVal, obj, NULL, A_OF(w));
-                    if (nxt != NULL) {
-                        fp = nxt;
-                        vm->fp = fp;
-                        fm = &vm->funcs[fp->fnId];
-                        ip = fm->code;
-                        regs = fp->regs;
-                        ics = fm->ics;
-                        CH_TC_DISPATCH();
-                    }
-                }
-                if (ch_interp_absent_cache_hit(vm, cage, obj, symAtom)) {
-                    regs[A_OF(w)] = CH_ETAG_UNDEFINED;
-                    CH_TC_DISPATCH();
-                }
+        if (mhit == 3) {
+            ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, hitVal, obj, NULL, A_OF(w));
+            if (nxt != NULL) {
+                fp = nxt;
+                vm->fp = fp;
+                fm = &vm->funcs[fp->fnId];
+                ip = fm->code;
+                regs = fp->regs;
+                ics = fm->ics;
+                CH_TC_DISPATCH();
             }
+            obj = regs[B_OF(w)];
+            key = regs[C_OF(w)];
         }
     }
     uint64_t out = CH_ETAG_UNDEFINED;
@@ -1506,38 +1464,12 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_set_elem_slow(CH_TC_PARAMS) {
     if (ch_interp_set_elem_append(vm, obj, key, val)) {
         CH_TC_DISPATCH();
     }
-    if (ch_is_string(key)) {
-        const uint32_t kOff = ch_as_ptr(key);
-        if (kOff != 0u) {
-            ChStringInlineCell ksc;
-            memcpy(&ksc, cage + kOff, sizeof(ksc));
-            if (ksc.header.kind == CH_CELL_STRING_INLINE &&
-                (ksc.header.flags & CH_FLAG_ASCII) != 0u &&
-                ksc.header.extra > 0u && ksc.pad != 0u &&
-                ch_mega_set_fast(vm, obj, ksc.pad, val, 0, NULL)) {
-                if ((fm->pad0 & CH_FUNC_FLAG_COLD) == 0 && ch_is_object(obj) &&
-                    OP_OF(ip[-1]) == CH_OP_SET_ELEM) {
-                    const uint32_t _off = ch_as_ptr(obj);
-                    if (_off != 0u && cage[_off] == CH_CELL_OBJECT) {
-                        ch_interp_quicken(fm, ip - 1, CH_XOP_SET_ELEM_BYVAL);
-                    }
-                }
-                CH_TC_DISPATCH();
-            }
+    const uint32_t atom = ch_elem_key_atom(vm, cage, obj, key);
+    if (atom != 0u && ch_mega_set_fast(vm, obj, atom, val, 0, NULL)) {
+        if (ch_is_string(key) && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0 && OP_OF(ip[-1]) == CH_OP_SET_ELEM) {
+            ch_interp_quicken(fm, ip - 1, CH_XOP_SET_ELEM_BYVAL);
         }
-    } else if (ch_is_cell(key)) {
-        const uint32_t kOff = ch_as_ptr(key);
-        if (kOff != 0) {
-            ChCellHeader kh;
-            memcpy(&kh, cage + kOff, sizeof(kh));
-            if (kh.kind == CH_CELL_SYMBOL) {
-                uint32_t symAtom;
-                memcpy(&symAtom, cage + kOff + offsetof(ChSymbolCell, atomId), 4);
-                if (ch_mega_set_fast(vm, obj, symAtom, val, 0, NULL)) {
-                    CH_TC_DISPATCH();
-                }
-            }
-        }
+        CH_TC_DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
     CH_TC_HANDLE_STATUS(vm->ops.setElem(vm, obj, key, val));
@@ -1562,10 +1494,28 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_set_elem_byval(CH_TC_PARAMS)
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_length_slow(CH_TC_PARAMS) {
     uint64_t obj = regs[B_OF(w)];
     if (ch_is_object(obj)) {
-        uint64_t argsLen;
-        if (ch_interp_args_read(vm, obj, 1, 0, &argsLen)) {
-            regs[A_OF(w)] = argsLen;
+        uint64_t hitVal;
+        if (ch_interp_args_read(vm, obj, 1, 0, &hitVal)) {
+            regs[A_OF(w)] = hitVal;
             CH_TC_DISPATCH();
+        }
+        const int hit = chamois_cached_length(vm, obj, &hitVal);
+        if (hit == 1) {
+            regs[A_OF(w)] = hitVal;
+            CH_TC_DISPATCH();
+        }
+        if (hit == 3) {
+            ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, hitVal, obj, NULL, A_OF(w));
+            if (nxt != NULL) {
+                fp = nxt;
+                vm->fp = fp;
+                fm = &vm->funcs[fp->fnId];
+                ip = fm->code;
+                regs = fp->regs;
+                ics = fm->ics;
+                CH_TC_DISPATCH();
+            }
+            obj = regs[B_OF(w)];
         }
     } else if (ch_is_string(obj)) {
         uint32_t off = ch_as_ptr(obj);
