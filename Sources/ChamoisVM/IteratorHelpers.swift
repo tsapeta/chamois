@@ -115,8 +115,8 @@ extension JSVM {
 
     /// IteratorToList(GetIteratorFromMethod(items, method)) for the values at the temp roots
     /// `itemsIdx` and `methodIdx`: a new array with the values of the iterable. It has no holes,
-    /// and its elements are all in dense storage. Arrays without holes and strings do not use the
-    /// iterator protocol when no script code can see the difference.
+    /// and its elements are all in dense storage. Arrays without holes do not use the iterator protocol
+    /// when no script code can see the difference.
     func iterableToList(itemsIdx: Int, methodIdx: Int) throws -> JSValue {
         let mark = tempRoots.count
         defer { popTempRoots(to: mark) }
@@ -124,27 +124,8 @@ extension JSVM {
            let copy = try copyPackedArray(srcIdx: itemsIdx) {
             return copy
         }
-        if tempRoot(at: itemsIdx).isString, usesIntrinsicStringIteration(tempRoot(at: methodIdx)),
-           let source = readStringBytes(tempRoot(at: itemsIdx)) {
-            // An allocation can move the bytes of the string.
-            let bytes = Array(source)
-            let outIdx = pushTempRoot(try allocArray(capacity: min(bytes.count, 4096), elementsKind: UInt16(CH_ELEM_PACKED_SV)))
-            var pos = 0
-            while pos < bytes.count {
-                let cp = bytes.withUnsafeBufferPointer { StringCodePoint(in: $0, at: pos) }
-                pos += cp.step
-                // Read the root after `stringValue`, which can run a GC.
-                let value = try stringValue(of: cp)
-                try arrayPush(arrayVal: tempRoot(at: outIdx), element: value)
-            }
-            return tempRoot(at: outIdx)
-        }
         let outIdx = pushTempRoot(try allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV)))
-        let iterIdx = pushTempRoot(try call(tempRoot(at: methodIdx), thisVal: tempRoot(at: itemsIdx), args: []))
-        guard tempRoot(at: iterIdx).isObject || tempRoot(at: iterIdx).isClosure else {
-            throw VMError.jsException("TypeError: Result of the Symbol.iterator method is not an object")
-        }
-        let nextIdx = pushTempRoot(try getPropertyThrowing(tempRoot(at: iterIdx), atomId: internAtom("next")))
+        let (iterIdx, nextIdx) = try openIterator(itemsIdx: itemsIdx, methodIdx: methodIdx)
         while let value = try iteratorStepValue(iterIdx: iterIdx, nextIdx: nextIdx) {
             try arrayPush(arrayVal: tempRoot(at: outIdx), element: value)
         }
@@ -152,22 +133,58 @@ extension JSVM {
     }
 
     /// The next value of the iterator at the temp root `iterIdx`, or nil when the iterator is done.
-    /// `nextIdx` is the temp root of its `next` method. The value is not rooted.
+    /// `nextIdx` is the temp root of its `next` method. The value is not rooted. The C function
+    /// makes no `{ value, done }` object for the native iterators.
+    /// @ref LLP 0003#iteration-in-c -- the values and the order of calls are those of the general path
     func iteratorStepValue(iterIdx: Int, nextIdx: Int) throws -> JSValue? {
-        syncToC()
+        let iterAndNext = (tempRoot(at: iterIdx).raw, tempRoot(at: nextIdx).raw)
         var value: UInt64 = 0
-        let status = ch_iterator_step(statePtr, tempRoot(at: iterIdx).raw, tempRoot(at: nextIdx).raw, &value)
+        var done: Int32 = 0
+        syncToC()
+        let status = withUnsafeBytes(of: iterAndNext) {
+            ch_iterator_step_value(statePtr, $0.bindMemory(to: UInt64.self).baseAddress!, &done, &value)
+        }
         syncFromC()
-        if status >= 0 { return status == 0 ? JSValue(raw: value) : nil }
+        guard status == CH_DISPATCH_OK else { throw dispatchFailure(status) }
+        return done == 0 ? JSValue(raw: value) : nil
+    }
 
-        let step = try call(tempRoot(at: nextIdx), thisVal: tempRoot(at: iterIdx), args: [])
-        guard step.isObject || step.isClosure else {
+    /// GetIteratorFromMethod(items, method) for the values at the temp roots `itemsIdx` and
+    /// `methodIdx`. It pushes the iterator and its `next` method as temp roots.
+    func openIterator(itemsIdx: Int, methodIdx: Int) throws -> (iterIdx: Int, nextIdx: Int) {
+        let iter = try call(tempRoot(at: methodIdx), thisVal: tempRoot(at: itemsIdx), args: [])
+        guard iter.isObject || iter.isClosure else {
             throw VMError.jsException("TypeError: Iterator result is not an object")
         }
-        let stepIdx = pushTempRoot(step)
-        defer { popTempRoots(to: stepIdx) }
-        if isTruthy(try getPropertyThrowing(step, atomId: internAtom("done"))) { return nil }
-        return try getPropertyThrowing(tempRoot(at: stepIdx), atomId: internAtom("value"))
+        let iterIdx = pushTempRoot(iter)
+        let next = try getPropertyThrowing(iter, atomId: internAtom("next"))
+        return (iterIdx, pushTempRoot(next))
+    }
+
+    /// GetIterator(items) for the value at the temp root `itemsIdx`. `notIterable` is the message of
+    /// the TypeError for a value that is not iterable.
+    func openIterator(itemsIdx: Int, notIterable: @autoclosure () -> String) throws -> (iterIdx: Int, nextIdx: Int) {
+        let method = try getPropertyThrowing(tempRoot(at: itemsIdx), atomId: internAtom(JSVM.symIterator))
+        guard isCallable(method) else { throw VMError.jsException("TypeError: \(notIterable())") }
+        return try openIterator(itemsIdx: itemsIdx, methodIdx: pushTempRoot(method))
+    }
+
+    /// Appends the values of the iterable at the temp root `itemsIdx` to the new plain array at the
+    /// temp root `arrayIdx`.
+    func appendIterable(itemsIdx: Int, arrayIdx: Int, notIterable: @autoclosure () -> String) throws {
+        var out: UInt64 = 0
+        syncToC()
+        let status = ch_append_iterable(statePtr, tempRoot(at: arrayIdx).raw, tempRoot(at: itemsIdx).raw, &out)
+        syncFromC()
+        if status == CH_DISPATCH_OK { return }
+        guard status == CH_DISPATCH_FALLBACK else { throw dispatchFailure(status) }
+
+        let mark = tempRoots.count
+        defer { popTempRoots(to: mark) }
+        let (iterIdx, nextIdx) = try openIterator(itemsIdx: itemsIdx, notIterable: notIterable())
+        while let value = try iteratorStepValue(iterIdx: iterIdx, nextIdx: nextIdx) {
+            try arrayPush(arrayVal: tempRoot(at: arrayIdx), element: value)
+        }
     }
 
     /// A copy of the array at the temp root `srcIdx`, or nil when the array has a hole or can have
@@ -454,23 +471,7 @@ extension JSVM {
         }
 
         func iteratorStepValue(_ vm: JSVM, iterIdx: Int, nextIdx: Int) throws -> JSValue? {
-            let nextFn = vm.tempRoot(at: nextIdx)
-            guard vm.isCallable(nextFn) else {
-                throw VMError.jsException("TypeError: Iterator next is not a function")
-            }
-            let res = try vm.call(nextFn, thisVal: vm.tempRoot(at: iterIdx), args: [])
-            guard res.isObject || res.isClosure else {
-                throw VMError.jsException("TypeError: Iterator result is not an object")
-            }
-            let resIdx = vm.pushTempRoot(res)
-            let isDone = vm.isTruthy(try vm.getPropertyThrowing(vm.tempRoot(at: resIdx), atomId: doneAtom))
-            if isDone {
-                vm.popTempRoots(to: resIdx)
-                return nil
-            }
-            let val = try vm.getPropertyThrowing(vm.tempRoot(at: resIdx), atomId: valueAtom)
-            vm.popTempRoots(to: resIdx)
-            return val
+            try vm.iteratorStepValue(iterIdx: iterIdx, nextIdx: nextIdx)
         }
 
         func getIteratorFlattenable(_ vm: JSVM, objIdx: Int, rejectStrings: Bool) throws -> (iterIdx: Int, nextIdx: Int) {

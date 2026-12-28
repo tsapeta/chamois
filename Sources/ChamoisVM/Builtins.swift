@@ -561,8 +561,9 @@ extension JSVM {
             let stackToken = vm.captureLazyErrorStack(owner: vm.tempRoot(at: errIdx).asPtr!, header: stackHeader)
             try vm.defineOwnProperty(vm.tempRoot(at: errIdx), atomId: vm.internAtom(JSVM.errorDataAtomName), value: stackToken, attrs: [])
             try vm.installErrorCause(vm.tempRoot(at: errIdx), options: vm.tempRoot(at: optIdx))
-            let errList = try vm.collectIterableToArray(vm.tempRoot(at: mark))
-            try vm.defineOwnProperty(vm.tempRoot(at: errIdx), atomId: vm.internAtom("errors"), value: errList, attrs: .builtinMethod)
+            let listIdx = vm.pushTempRoot(try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV)))
+            try vm.appendIterable(itemsIdx: mark, arrayIdx: listIdx, notIterable: "The errors argument of AggregateError is not iterable")
+            try vm.defineOwnProperty(vm.tempRoot(at: errIdx), atomId: vm.internAtom("errors"), value: vm.tempRoot(at: listIdx), attrs: .builtinMethod)
             return vm.tempRoot(at: errIdx)
         }, name: "AggregateError", length: 2, isConstructor: true, prototype: aggErrProto)
         if let ap = aggErrCtor.asPtr {
@@ -800,22 +801,7 @@ extension JSVM {
             }
             let mark = vm.pushTempRoot(items)
             defer { vm.popTempRoots(to: mark) }
-            let iterMethod = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(JSVM.symIterator))
-            guard vm.isCallable(iterMethod) else {
-                throw VMError.jsException("TypeError: Math.sumPrecise argument is not iterable")
-            }
-            let iter = try vm.call(iterMethod, thisVal: vm.tempRoot(at: mark), args: [])
-            guard iter.isObject || iter.isClosure else {
-                throw VMError.jsException("TypeError: Iterator result is not an object")
-            }
-            let itIdx = vm.pushTempRoot(iter)
-            let nextFn = try vm.getPropertyThrowing(vm.tempRoot(at: itIdx), atomId: vm.internAtom("next"))
-            guard vm.isCallable(nextFn) else {
-                throw VMError.jsException("TypeError: Iterator next is not a function")
-            }
-            let nextIdx = vm.pushTempRoot(nextFn)
-            let doneAtom = vm.internAtom("done")
-            let valueAtom = vm.internAtom("value")
+            let (itIdx, nextIdx) = try vm.openIterator(itemsIdx: mark, notIterable: "Math.sumPrecise argument is not iterable")
             var state: Int = 0 // 0 = -0.0, 1 = finite, 2 = +inf, 3 = -inf, 4 = NaN
             // Exact 2176-bit (34 x UInt64) Kulisch superaccumulators for positive and negative finite doubles
             var posLimbs = [UInt64](repeating: 0, count: 34)
@@ -844,16 +830,7 @@ extension JSVM {
                     }
                 }
             }
-            while true {
-                let step = try vm.call(vm.tempRoot(at: nextIdx), thisVal: vm.tempRoot(at: itIdx), args: [])
-                guard step.isObject || step.isClosure else {
-                    throw VMError.jsException("TypeError: Iterator result is not an object")
-                }
-                let sIdx = vm.pushTempRoot(step)
-                let isDone = vm.isTruthy(try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: doneAtom))
-                if isDone { vm.popTempRoots(to: sIdx); break }
-                let elem = try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: valueAtom)
-                vm.popTempRoots(to: sIdx)
+            while let elem = try vm.iteratorStepValue(iterIdx: itIdx, nextIdx: nextIdx) {
                 guard let n = elem.asNumber else {
                     vm.iteratorCloseAbrupt(vm.tempRoot(at: itIdx))
                     throw VMError.jsException("TypeError: Math.sumPrecise element is not a number")
@@ -2150,6 +2127,15 @@ extension JSVM {
         let strIterProtoVal = JSValue.object(stringIterProto)
         let strIterStrAtom = internAtom("\(JSVM.internalPrefix)str")
         let strIterPosAtom = internAtom("\(JSVM.internalPrefix)pos")
+        // One shape for all string iterators, with the slots that Dispatch.c reads (0 = the string,
+        // 1 = the byte position).
+        let strIterShape = shapes.transitionAdd(
+            from: shapes.transitionAdd(
+                from: shapes.rootShapeId, atomId: strIterStrAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true
+            ).nextShape,
+            atomId: strIterPosAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true
+        ).nextShape
+        if activeRealmId == 0 { stringIterShapeId = strIterShape }
         try defineBuiltin(strIterProtoVal, name: JSVM.symToStringTag, value: try allocString("String Iterator", oldGen: true), attrs: .builtinMeta)
         let strIterNextFn = try registerNativeFunction({ vm, iterThis, _ in
             guard iterThis.isObject,
@@ -2182,15 +2168,21 @@ extension JSVM {
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype[Symbol.iterator] called on null or undefined") }
             let sVal = try vm.toJSStringValue(thisVal)
             let sIdx = vm.pushTempRoot(sVal)
-            let iterPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.stringIterProto)
-            let iterIdx = vm.pushTempRoot(.object(iterPtr))
             defer { vm.popTempRoots(to: sIdx) }
-            try vm.defineOwnProperty(vm.tempRoot(at: iterIdx), atomId: strIterStrAtom, value: vm.tempRoot(at: sIdx), attrs: [.writable])
-            try vm.defineOwnProperty(vm.tempRoot(at: iterIdx), atomId: strIterPosAtom, value: .number(0), attrs: [.writable])
-            return vm.tempRoot(at: iterIdx)
+            let iterPtr = try vm.allocObjectCell(inlineCap: 4, shapeId: strIterShape, proto: vm.stringIterProto)
+            let slots = vm.heap.rawPtr(iterPtr).advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+            let strSv = SmallValue.string(vm.tempRoot(at: sIdx).asPtr!)
+            slots[0] = strSv.raw
+            slots[1] = CH_STAG_SMI
+            vm.heap.writeBarrier(container: iterPtr.raw, stored: strSv)
+            return .object(iterPtr)
         }, name: "[Symbol.iterator]", length: 0)
         try defineBuiltin(strProtoVal, name: JSVM.symIterator, value: strIterFn, attrs: .builtinMethod)
         self.defaultStringIterFn = strIterFn
+        if activeRealmId == 0 {
+            setNativeFastKind(strIterFn, CH_NATIVE_FAST_STRING_ITER)
+            setNativeFastKind(strIterNextFn, CH_NATIVE_FAST_STRING_ITER_NEXT)
+        }
         try defineBuiltin(strProtoVal, name: "repeat", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.repeat called on null or undefined") }
             let mark = vm.tempRoots.count
@@ -3967,6 +3959,7 @@ extension JSVM {
             }
             return step
         })
+        setNativeFastKind(getGlobal("__ch_iter_step_arg"), CH_NATIVE_FAST_ITER_STEP_ARG)
         try setGlobal("__ch_iter_throw_or_close", try registerNativeFunction { vm, _, args in
             guard args.count >= 2 else {
                 throw VMError.jsException("TypeError: The iterator does not provide a 'throw' method")
@@ -4156,6 +4149,8 @@ extension JSVM {
             return vm.tempRoot(at: genIdx)
         })
 
+        setNativeFastKind(getGlobal("__ch_make_generator"), CH_NATIVE_FAST_MAKE_GENERATOR)
+
         try setGlobal("__ch_iter_close", try registerNativeFunction { vm, _, args in
             guard let iter = args.first, iter.isObject || iter.isClosure else { return .undefined }
             let mark = vm.pushTempRoot(iter)
@@ -4192,40 +4187,7 @@ extension JSVM {
             if src.isUndefined || src.isNull {
                 throw VMError.jsException("TypeError: Cannot spread null or undefined")
             }
-            if vm.isArrayValue(src) {
-                let iterFn = try vm.getPropertyThrowing(vm.tempRoot(at: srcIdx), atomId: vm.internAtom(JSVM.symIterator))
-                if vm.usesIntrinsicArrayIteration(iterFn) {
-                    let len = vm.getArrayLikeLength(vm.tempRoot(at: srcIdx))
-                    for i in 0..<len {
-                        let el = vm.getIndexedElement(vm.tempRoot(at: srcIdx), index: i)
-                        try vm.arrayPush(arrayVal: vm.tempRoot(at: mark), element: el)
-                    }
-                    return vm.tempRoot(at: mark)
-                }
-            }
-            let iterMethod = try vm.getPropertyThrowing(vm.tempRoot(at: srcIdx), atomId: vm.internAtom(JSVM.symIterator))
-            guard iterMethod.isClosure || vm.isNativeFunction(iterMethod) else {
-                throw VMError.jsException("TypeError: Spread syntax requires iterable")
-            }
-            let iter = try vm.call(iterMethod, thisVal: vm.tempRoot(at: srcIdx), args: [])
-            guard iter.isObject || iter.isClosure else {
-                throw VMError.jsException("TypeError: Iterator result is not an object")
-            }
-            let iterIdx = vm.pushTempRoot(iter)
-            let nextFn = try vm.getPropertyThrowing(vm.tempRoot(at: iterIdx), atomId: vm.internAtom("next"))
-            let nextIdx = vm.pushTempRoot(nextFn)
-            while true {
-                let step = try vm.call(vm.tempRoot(at: nextIdx), thisVal: vm.tempRoot(at: iterIdx), args: [])
-                guard step.isObject || step.isClosure else {
-                    throw VMError.jsException("TypeError: Iterator result is not an object")
-                }
-                let stepIdx = vm.pushTempRoot(step)
-                let done = try vm.getPropertyThrowing(vm.tempRoot(at: stepIdx), atomId: vm.internAtom("done"))
-                if vm.isTruthy(done) { vm.popTempRoots(to: stepIdx); break }
-                let val = try vm.getPropertyThrowing(vm.tempRoot(at: stepIdx), atomId: vm.internAtom("value"))
-                try vm.arrayPush(arrayVal: vm.tempRoot(at: mark), element: val)
-                vm.popTempRoots(to: stepIdx)
-            }
+            try vm.appendIterable(itemsIdx: srcIdx, arrayIdx: mark, notIterable: "Spread syntax requires iterable")
             return vm.tempRoot(at: mark)
         })
         setNativeFastKind(getGlobal("__ch_spread_into"), CH_NATIVE_FAST_SPREAD_INTO)

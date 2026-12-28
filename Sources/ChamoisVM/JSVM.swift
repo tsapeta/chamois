@@ -836,6 +836,7 @@ public final class JSVM: GCRootVisitor {
     var lastSyncedMinorGCs: Int = -1
     var lastSyncedMajorGCs: Int = -1
     var mapIterShapeId: UInt32 = 0
+    var stringIterShapeId: UInt32 = 0
     var setIterShapeId: UInt32 = 0
     var pristineMapProtoShape: UInt32 = 0
     var pristineSetProtoShape: UInt32 = 0
@@ -1793,6 +1794,7 @@ public final class JSVM: GCRootVisitor {
         self.statePtr.pointee.defaultRegExpExecNativeId = UInt32.max
         self.statePtr.pointee.defaultRegExpReplaceNativeId = UInt32.max
         self.statePtr.pointee.ops = Self.makeSlowOps()
+        Self.installIterationOp(self.statePtr)
         chamois_init_aot_helpers(self.statePtr)
 
         installDictionaryShapeSupport()
@@ -1994,6 +1996,10 @@ public final class JSVM: GCRootVisitor {
             self.statePtr.pointee.thenAtom = self.thenAtomCached
             self.lengthAtomCached = self.internAtom("length")
             self.statePtr.pointee.lengthAtom = self.lengthAtomCached
+            self.statePtr.pointee.iteratorAtom = self.internAtom(JSVM.symIterator)
+            self.statePtr.pointee.nextAtom = self.internAtom("next")
+            self.statePtr.pointee.doneAtom = self.internAtom("done")
+            self.statePtr.pointee.valueAtom = self.internAtom("value")
             self.statePtr.pointee.asyncAwaitMarkerShapeId = awShape
             self.statePtr.pointee.arrayIterProto = self.arrayIterProto.raw
             self.statePtr.pointee.pristineArrayIterProtoShape = 0
@@ -2252,6 +2258,8 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.promiseCtor = (activeRealmId == 0 && !defaultPromiseCtor.isUndefined) ? defaultPromiseCtor.raw : 0
         statePtr.pointee.promiseCtorPristineShape = activeRealmId == 0 ? pristinePromiseCtorShape : 0
         statePtr.pointee.promiseCtorResolveSlot = activeRealmId == 0 ? pristinePromiseCtorResolveSlot : .max
+        statePtr.pointee.stringIterShape = activeRealmId == 0 ? stringIterShapeId : 0
+        statePtr.pointee.stringIterProto = activeRealmId == 0 ? stringIterProto.raw : 0
         statePtr.pointee.mapIterShape = activeRealmId == 0 ? mapIterShapeId : 0
         statePtr.pointee.setIterShape = activeRealmId == 0 ? setIterShapeId : 0
         statePtr.pointee.mapIterProto = activeRealmId == 0 ? mapIterProto.raw : 0

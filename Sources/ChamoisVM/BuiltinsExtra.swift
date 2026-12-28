@@ -605,122 +605,6 @@ extension JSVM {
         }
     }
 
-    /// Collect items from an iterable (Symbol.iterator) or array-like object into a fresh JS Array.
-    func collectIterableToArray(_ src: JSValue) throws -> JSValue {
-        if src.isNull || src.isUndefined {
-            throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
-        }
-        let mark = pushTempRoot(src)
-        defer { popTempRoots(to: mark) }
-
-        if src.isString && !isSymbolValue(src) {
-            let s = readString(src) ?? ""
-            let scalars = Array(s.unicodeScalars)
-            let out = try allocArray(capacity: scalars.count, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-            let outIdx = pushTempRoot(out)
-            for sc in scalars {
-                let ch = try allocString(String(sc))
-                try arrayPush(arrayVal: tempRoot(at: outIdx), element: ch)
-            }
-            return tempRoot(at: outIdx)
-        }
-
-        // Fast path for native ES6 Set with unmodified [Symbol.iterator] (used by Array.from(set))
-        if let sid = collectionIdOf(tempRoot(at: mark)), let sb = setBacking(sid) {
-            let iterFn = try getPropertyThrowing(tempRoot(at: mark), atomId: internAtom(JSVM.symIterator))
-            let defaultIter = getProperty(.object(setProto), atomId: internAtom(JSVM.symIterator))
-            if iterFn.isUndefined || iterFn == defaultIter {
-                let count = sb.liveCount
-                let out = try allocArray(capacity: count, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-                let outIdx = pushTempRoot(out)
-                if count > 0, let curSb = setBacking(sid) {
-                    // Bulk-pack live entries directly into the pre-allocated ChSmallValueArrayCell
-                    syncFromC()
-                    var writeIdx = 0
-                    for i in 0..<curSb.entries.count {
-                        // Reload backing in case GC relocated entries
-                        guard let liveSb = setBacking(sid), i < liveSb.entries.count else { break }
-                        let e = liveSb.entries[i]
-                        if !e.alive { continue }
-                        let sv = try heap.packSmallValue(e.value, roots: self)
-                        let arrPtr = tempRoot(at: outIdx).asPtr!
-                        let arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
-                        let stPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
-                        let slots = heap.rawPtr(stPtr).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-                        slots[writeIdx] = sv.raw
-                        heap.writeBarrier(container: stPtr.raw, stored: sv)
-                        writeIdx += 1
-                    }
-                    let arrPtr = tempRoot(at: outIdx).asPtr!
-                    let arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
-                    let stPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
-                    heap.rawPtr(stPtr).assumingMemoryBound(to: ChSmallValueArrayCell.self).pointee.len = UInt32(writeIdx)
-                    arrCell.pointee.header.extra = UInt32(writeIdx)
-                    syncToC()
-                }
-                return tempRoot(at: outIdx)
-            }
-        }
-
-        if isArrayValue(src) {
-            // Check if custom [Symbol.iterator] was overridden
-            let iterFn = try getPropertyThrowing(tempRoot(at: mark), atomId: internAtom(JSVM.symIterator))
-            if usesIntrinsicArrayIteration(iterFn) {
-                let len = getArrayLikeLength(tempRoot(at: mark))
-                let out = try allocArray(capacity: min(len, 4096), elementsKind: UInt16(CH_ELEM_PACKED_SV))
-                let outIdx = pushTempRoot(out)
-                for i in 0..<len {
-                    let el = getIndexedElement(tempRoot(at: mark), index: i)
-                    try arrayPush(arrayVal: tempRoot(at: outIdx), element: el)
-                }
-                return tempRoot(at: outIdx)
-            }
-        }
-
-        let iterMethod = try getPropertyThrowing(tempRoot(at: mark), atomId: internAtom(JSVM.symIterator))
-        if !iterMethod.isUndefined && !iterMethod.isNull {
-            guard iterMethod.isClosure || isNativeFunction(iterMethod) else {
-                throw VMError.jsException("TypeError: Result of the Symbol.iterator method is not callable")
-            }
-            let iter = try call(iterMethod, thisVal: tempRoot(at: mark), args: [])
-            guard iter.isObject || iter.isClosure else {
-                throw VMError.jsException("TypeError: Iterator result is not an object")
-            }
-            let iterIdx = pushTempRoot(iter)
-            let nextFn = try getPropertyThrowing(tempRoot(at: iterIdx), atomId: internAtom("next"))
-            let nextIdx = pushTempRoot(nextFn)
-            let out = try allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-            let outIdx = pushTempRoot(out)
-            var count = 0
-            while count < (1 << 20) {
-                let step = try call(tempRoot(at: nextIdx), thisVal: tempRoot(at: iterIdx), args: [])
-                guard step.isObject || step.isClosure else {
-                    throw VMError.jsException("TypeError: Iterator result is not an object")
-                }
-                let stepIdx = pushTempRoot(step)
-                let done = try getPropertyThrowing(tempRoot(at: stepIdx), atomId: internAtom("done"))
-                if isTruthy(done) {
-                    popTempRoots(to: stepIdx)
-                    break
-                }
-                let val = try getPropertyThrowing(tempRoot(at: stepIdx), atomId: internAtom("value"))
-                try arrayPush(arrayVal: tempRoot(at: outIdx), element: val)
-                popTempRoots(to: stepIdx)
-                count += 1
-            }
-            return tempRoot(at: outIdx)
-        }
-
-        let len = try getArrayLikeLengthThrowing(tempRoot(at: mark))
-        let out = try allocArray(capacity: min(len, 4096), elementsKind: UInt16(CH_ELEM_PACKED_SV))
-        let outIdx = pushTempRoot(out)
-        for i in 0..<len {
-            let el = getIndexedElement(tempRoot(at: mark), index: i)
-            try arrayPush(arrayVal: tempRoot(at: outIdx), element: el)
-        }
-        return tempRoot(at: outIdx)
-    }
-
     func installExtraBuiltins() throws {
         try installExtraObjectBuiltins()
         try defineLazyGroup(
@@ -809,51 +693,11 @@ extension JSVM {
             let outIdx = vm.pushTempRoot(.object(outPtr))
             defer { vm.popTempRoots(to: mark) }
 
-            let iterMethod = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(JSVM.symIterator))
-            guard vm.isCallable(iterMethod) else {
-                throw VMError.jsException("TypeError: Object.fromEntries argument is not iterable")
-            }
-            let iter = try vm.call(iterMethod, thisVal: vm.tempRoot(at: mark), args: [])
-            guard iter.isObject || iter.isClosure else {
-                throw VMError.jsException("TypeError: Iterator result is not an object")
-            }
-            let itIdx = vm.pushTempRoot(iter)
-            let nextFn = try vm.getPropertyThrowing(vm.tempRoot(at: itIdx), atomId: vm.internAtom("next"))
-            guard vm.isCallable(nextFn) else {
-                throw VMError.jsException("TypeError: Iterator next is not a function")
-            }
-            let nextIdx = vm.pushTempRoot(nextFn)
-            let doneAtom = vm.internAtom("done")
-            let valAtom = vm.internAtom("value")
+            let (itIdx, nextIdx) = try vm.openIterator(itemsIdx: mark, notIterable: "Object.fromEntries argument is not iterable")
             let zeroAtom = vm.internAtom("0")
             let oneAtom = vm.internAtom("1")
-            let returnAtom = vm.internAtom("return")
 
-            func closeOnThrow() {
-                let hadExc = vm.hasPendingJSException
-                let savedExcIdx = hadExc ? vm.pushTempRoot(JSValue(raw: vm.statePtr.pointee.exception)) : -1
-                if let retFn = try? vm.getPropertyThrowing(vm.tempRoot(at: itIdx), atomId: returnAtom),
-                   !retFn.isUndefined && !retFn.isNull && vm.isCallable(retFn) {
-                    _ = try? vm.call(retFn, thisVal: vm.tempRoot(at: itIdx), args: [])
-                }
-                if hadExc {
-                    vm.statePtr.pointee.exception = vm.tempRoot(at: savedExcIdx).raw
-                    vm.hasPendingJSException = true
-                }
-            }
-
-            while true {
-                let step = try vm.call(vm.tempRoot(at: nextIdx), thisVal: vm.tempRoot(at: itIdx), args: [])
-                guard step.isObject || step.isClosure else {
-                    throw VMError.jsException("TypeError: Iterator result is not an object")
-                }
-                let sIdx = vm.pushTempRoot(step)
-                let doneVal = try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: doneAtom)
-                if vm.isTruthy(doneVal) {
-                    vm.popTempRoots(to: sIdx)
-                    break
-                }
-                let entry = try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: valAtom)
+            while let entry = try vm.iteratorStepValue(iterIdx: itIdx, nextIdx: nextIdx) {
                 let eIdx = vm.pushTempRoot(entry)
                 do {
                     guard entry.isObject || entry.isClosure else {
@@ -879,10 +723,10 @@ extension JSVM {
                         )
                     }
                 } catch {
-                    closeOnThrow()
+                    vm.iteratorCloseAbrupt(vm.tempRoot(at: itIdx))
                     throw error
                 }
-                vm.popTempRoots(to: sIdx)
+                vm.popTempRoots(to: eIdx)
             }
             return vm.tempRoot(at: outIdx)
         }, name: "fromEntries", length: 1)
@@ -917,44 +761,16 @@ extension JSVM {
             let outPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
             let outIdx = vm.pushTempRoot(.object(outPtr))
             defer { vm.popTempRoots(to: mark) }
-            let iterMethod = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(JSVM.symIterator))
-            guard vm.isCallable(iterMethod) else {
-                throw VMError.jsException("TypeError: Object.groupBy argument is not iterable")
-            }
-            let iter = try vm.call(iterMethod, thisVal: vm.tempRoot(at: mark), args: [])
-            guard iter.isObject || iter.isClosure else {
-                throw VMError.jsException("TypeError: Iterator result is not an object")
-            }
-            let itIdx = vm.pushTempRoot(iter)
-            let nextFn = try vm.getPropertyThrowing(vm.tempRoot(at: itIdx), atomId: vm.internAtom("next"))
-            guard vm.isCallable(nextFn) else {
-                throw VMError.jsException("TypeError: Iterator next is not a function")
-            }
-            let nextIdx = vm.pushTempRoot(nextFn)
-            let doneAtom = vm.internAtom("done")
-            let valAtom = vm.internAtom("value")
-            let returnAtom = vm.internAtom("return")
+            let (itIdx, nextIdx) = try vm.openIterator(itemsIdx: mark, notIterable: "Object.groupBy argument is not iterable")
             var k = 0
-            while true {
-                let step = try vm.call(vm.tempRoot(at: nextIdx), thisVal: vm.tempRoot(at: itIdx), args: [])
-                guard step.isObject || step.isClosure else {
-                    throw VMError.jsException("TypeError: Iterator result is not an object")
-                }
-                let sIdx = vm.pushTempRoot(step)
-                let doneVal = try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: doneAtom)
-                if vm.isTruthy(doneVal) {
-                    vm.popTempRoots(to: sIdx)
-                    break
-                }
-                let item = try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: valAtom)
+            while let item = try vm.iteratorStepValue(iterIdx: itIdx, nextIdx: nextIdx) {
                 let itemIdx = vm.pushTempRoot(item)
                 do {
                     let kVal = try vm.call(vm.tempRoot(at: cbIdx), thisVal: .undefined, args: [vm.tempRoot(at: itemIdx), .number(Double(k))])
-                    let keyStr = try vm.toPropertyKey(kVal)
-                    let atom = vm.internAtom(keyStr)
-                    let curOut = vm.tempRoot(at: outIdx)
-                    if vm.hasOwnProperty(curOut, key: keyStr) {
-                        let bucket = vm.getProperty(curOut, atomId: atom)
+                    let atom = try vm.internAtomFromAsciiString(kVal) ?? vm.internAtom(vm.toPropertyKey(kVal))
+                    // The object has no prototype, and only this loop adds properties: arrays.
+                    let bucket = vm.getProperty(vm.tempRoot(at: outIdx), atomId: atom)
+                    if !bucket.isUndefined {
                         try vm.arrayPush(arrayVal: bucket, element: vm.tempRoot(at: itemIdx))
                     } else {
                         let bucket = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
@@ -963,19 +779,10 @@ extension JSVM {
                         try vm.defineOwnProperty(vm.tempRoot(at: outIdx), atomId: atom, value: vm.tempRoot(at: bIdx), attrs: .defaultData)
                     }
                 } catch {
-                    let hadExc = vm.hasPendingJSException
-                    let savedExcIdx = hadExc ? vm.pushTempRoot(JSValue(raw: vm.statePtr.pointee.exception)) : -1
-                    if let retFn = try? vm.getPropertyThrowing(vm.tempRoot(at: itIdx), atomId: returnAtom),
-                       !retFn.isUndefined && !retFn.isNull && vm.isCallable(retFn) {
-                        _ = try? vm.call(retFn, thisVal: vm.tempRoot(at: itIdx), args: [])
-                    }
-                    if hadExc {
-                        vm.statePtr.pointee.exception = vm.tempRoot(at: savedExcIdx).raw
-                        vm.hasPendingJSException = true
-                    }
+                    vm.iteratorCloseAbrupt(vm.tempRoot(at: itIdx))
                     throw error
                 }
-                vm.popTempRoots(to: sIdx)
+                vm.popTempRoots(to: itemIdx)
                 k += 1
             }
             return vm.tempRoot(at: outIdx)
@@ -1341,212 +1148,35 @@ extension JSVM {
                 guard vm.isCallable(iterMethod) else {
                     throw VMError.jsException("TypeError: Symbol.iterator is not a function")
                 }
-                // Fast path: unmodified String with default Array constructor (with or without mapFn).
-                // Skips StringIterator allocation, per-char {value, done} boxes, and ASCII 1-char allocs.
-                let itemsNow = vm.tempRoot(at: itemsIdx)
-                if (!ctorIsCtor || isDefaultArr) && itemsNow.isString && vm.usesIntrinsicStringIteration(iterMethod),
-                   let rawBytes = vm.readStringBytes(itemsNow) {
-                    let isAscii = vm.isAsciiString(itemsNow)
-                    let byteLen = rawBytes.count
-                    let returnAtom = vm.internAtom("return")
-                    func closePristineStringIterOnError(_ error: Error) throws -> Never {
-                        let hadExc = vm.hasPendingJSException
-                        let savedExcIdx = hadExc ? vm.pushTempRoot(JSValue(raw: vm.statePtr.pointee.exception)) : -1
-                        if let retFn = try? vm.getPropertyThrowing(.object(vm.stringIterProto), atomId: returnAtom),
-                           !retFn.isUndefined && !retFn.isNull && vm.isCallable(retFn) {
-                            if let iterPtr = try? vm.allocObjectCell(inlineCap: 4, proto: vm.stringIterProto) {
-                                let itIdx = vm.pushTempRoot(.object(iterPtr))
-                                _ = try? vm.call(retFn, thisVal: vm.tempRoot(at: itIdx), args: [])
-                                vm.popTempRoots(to: itIdx)
-                            }
-                        }
-                        if hadExc {
-                            vm.statePtr.pointee.exception = vm.tempRoot(at: savedExcIdx).raw
-                            vm.hasPendingJSException = true
-                        }
-                        throw error
-                    }
-                    if isAscii {
-                        if !hasMap {
-                            let aVal = try vm.allocArray(capacity: max(byteLen, 4), elementsKind: UInt16(CH_ELEM_PACKED_SV))
-                            let aIdx = vm.pushTempRoot(aVal)
-                            if byteLen > 0, let curBytes = vm.readStringBytes(vm.tempRoot(at: itemsIdx)) {
-                                let curArrPtr = vm.tempRoot(at: aIdx).asPtr!
-                                let arrCell = vm.heap.rawPtr(curArrPtr).assumingMemoryBound(to: ChArrayCell.self)
-                                let stOff = arrCell.pointee.storage
-                                let stRaw = vm.heap.rawPtr(HeapPtr32(unchecked: stOff))
-                                let sa = stRaw.assumingMemoryBound(to: ChSmallValueArrayCell.self)
-                                if UInt32(byteLen) <= sa.pointee.header.extra {
-                                    let slots = stRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-                                    for i in 0..<byteLen {
-                                        let chVal = vm.asciiCharString(curBytes[i])!
-                                        slots[i] = SmallValue.string(chVal.asPtr!).raw
-                                    }
-                                    sa.pointee.len = UInt32(byteLen)
-                                    arrCell.pointee.header.extra = UInt32(byteLen)
-                                }
-                            }
-                            return vm.tempRoot(at: aIdx)
-                        } else {
-                            let bytesCopy = Array(rawBytes)
-                            let aVal = try vm.allocArray(capacity: max(byteLen, 4), elementsKind: UInt16(CH_ELEM_PACKED_SV))
-                            let aIdx = vm.pushTempRoot(aVal)
-                            var callArgs: (JSValue, JSValue) = (.undefined, .undefined)
-                            do {
-                                for k in 0..<byteLen {
-                                    let chVal = vm.asciiCharString(bytesCopy[k])!
-                                    callArgs = (chVal, .number(Double(k)))
-                                    let finalVal = try withUnsafeBytes(of: &callArgs) { raw in
-                                        let buf = raw.bindMemory(to: JSValue.self)
-                                        return try vm.call(vm.tempRoot(at: mapIdx), thisVal: vm.tempRoot(at: thisArgIdx), argsBuf: buf)
-                                    }
-                                    try vm.arrayPush(arrayVal: vm.tempRoot(at: aIdx), element: finalVal)
-                                }
-                            } catch {
-                                try closePristineStringIterOnError(error)
-                            }
-                            return vm.tempRoot(at: aIdx)
-                        }
-                    } else {
-                        let bytesCopy = Array(rawBytes)
-                        let aVal = try vm.allocArray(capacity: min(max(byteLen, 4), 4096), elementsKind: UInt16(CH_ELEM_PACKED_SV))
-                        let aIdx = vm.pushTempRoot(aVal)
-                        var callArgs: (JSValue, JSValue) = (.undefined, .undefined)
-                        var pos = 0
-                        var k = 0
-                        while pos < byteLen {
-                            let cp = bytesCopy.withUnsafeBufferPointer { StringCodePoint(in: $0, at: pos) }
-                            pos += cp.step
-                            let chVal = try vm.stringValue(of: cp)
-                            if hasMap {
-                                let chIdx = vm.pushTempRoot(chVal)
-                                do {
-                                    callArgs = (vm.tempRoot(at: chIdx), .number(Double(k)))
-                                    let finalVal = try withUnsafeBytes(of: &callArgs) { raw in
-                                        let buf = raw.bindMemory(to: JSValue.self)
-                                        return try vm.call(vm.tempRoot(at: mapIdx), thisVal: vm.tempRoot(at: thisArgIdx), argsBuf: buf)
-                                    }
-                                    try vm.arrayPush(arrayVal: vm.tempRoot(at: aIdx), element: finalVal)
-                                } catch {
-                                    vm.popTempRoots(to: chIdx)
-                                    try closePristineStringIterOnError(error)
-                                }
-                                vm.popTempRoots(to: chIdx)
-                            } else {
-                                try vm.arrayPush(arrayVal: vm.tempRoot(at: aIdx), element: chVal)
-                            }
-                            k += 1
-                        }
-                        return vm.tempRoot(at: aIdx)
-                    }
-                }
-                // Fast path: unmodified Set with default Array constructor and no mapFn
-                if !hasMap && (!ctorIsCtor || isDefaultArr) && iterMethod == vm.defaultSetValuesFn,
-                   !vm.setIterProto.isNull,
-                   vm.heap.rawPtr(vm.setIterProto).load(as: ChCellHeader.self).extra == vm.defaultSetIterProtoShape,
-                   vm.getProperty(.object(vm.setIterProto), atomId: vm.internAtom("next")) == vm.defaultSetIterNextFn,
-                   let setId = vm.collectionIdOf(vm.tempRoot(at: itemsIdx)),
-                   let initBacking = vm.setBacking(setId) {
-                    let liveCount = initBacking.liveCount
-                    let aVal = try vm.allocArray(capacity: max(liveCount, 4), elementsKind: UInt16(CH_ELEM_PACKED_SV))
-                    let aIdx = vm.pushTempRoot(aVal)
-                    if liveCount > 0 {
-                        vm.syncFromC()
-                        var idx = 0
-                        var outIdx: UInt32 = 0
-                        while let b = vm.setBacking(setId), idx < b.entries.count {
-                            let e = b.entries[idx]
-                            idx += 1
-                            if !e.alive { continue }
-                            let sv = try vm.heap.packSmallValue(e.value, roots: vm)
-                            let curArrPtr = vm.tempRoot(at: aIdx).asPtr!
-                            let arrCell = vm.heap.rawPtr(curArrPtr).assumingMemoryBound(to: ChArrayCell.self)
-                            let stOff = arrCell.pointee.storage
-                            let stRaw = vm.heap.rawPtr(HeapPtr32(unchecked: stOff))
-                            let sa = stRaw.assumingMemoryBound(to: ChSmallValueArrayCell.self)
-                            if outIdx < sa.pointee.header.extra {
-                                let slots = stRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-                                slots[Int(outIdx)] = sv.raw
-                                outIdx &+= 1
-                                sa.pointee.len = outIdx
-                                arrCell.pointee.header.extra = outIdx
-                                vm.heap.writeBarrier(container: stOff, stored: sv)
-                            }
-                        }
-                        vm.syncToC()
-                    }
-                    return vm.tempRoot(at: aIdx)
-                }
                 let imIdx = vm.pushTempRoot(iterMethod)
-                let aVal: JSValue
-                let isPlain: Bool
-                if ctorIsCtor && !isDefaultArr {
-                    let emptyArgs: [JSValue] = []
-                    aVal = try emptyArgs.withUnsafeBufferPointer { buf in
-                        try vm.constructValue(vm.tempRoot(at: mark), args: buf)
-                    }
-                    isPlain = false
-                } else {
-                    aVal = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-                    isPlain = true
-                }
-                let aIdx = vm.pushTempRoot(aVal)
-                let iter = try vm.call(vm.tempRoot(at: imIdx), thisVal: vm.tempRoot(at: itemsIdx), args: [])
-                guard iter.isObject || iter.isClosure else {
-                    throw VMError.jsException("TypeError: Iterator result is not an object")
-                }
-                let itIdx = vm.pushTempRoot(iter)
-                let nextFn = try vm.getPropertyThrowing(vm.tempRoot(at: itIdx), atomId: vm.internAtom("next"))
-                let nfIdx = vm.pushTempRoot(nextFn)
-                let doneAtom = vm.internAtom("done")
-                let valueAtom = vm.internAtom("value")
-                let returnAtom = vm.internAtom("return")
+                let isPlain = !ctorIsCtor || isDefaultArr
+                let aIdx = vm.pushTempRoot(
+                    isPlain
+                        ? try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                        : try vm.constructValue(vm.tempRoot(at: mark), args: UnsafeBufferPointer(start: nil, count: 0))
+                )
+                let (itIdx, nextIdx) = try vm.openIterator(itemsIdx: itemsIdx, methodIdx: imIdx)
                 var k = 0
-                while true {
-                    guard vm.isCallable(vm.tempRoot(at: nfIdx)) else {
-                        throw VMError.jsException("TypeError: Iterator next is not a function")
-                    }
-                    let step = try vm.call(vm.tempRoot(at: nfIdx), thisVal: vm.tempRoot(at: itIdx), args: [])
-                    guard step.isObject || step.isClosure else {
-                        throw VMError.jsException("TypeError: Iterator result is not an object")
-                    }
-                    let sIdx = vm.pushTempRoot(step)
-                    let doneVal = try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: doneAtom)
-                    if vm.isTruthy(doneVal) {
-                        vm.popTempRoots(to: sIdx)
-                        try vm.setProperty(vm.tempRoot(at: aIdx), atomId: lengthAtom, value: .number(Double(k)), strict: true)
-                        return vm.tempRoot(at: aIdx)
-                    }
-                    let nextVal = try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: valueAtom)
+                while let nextVal = try vm.iteratorStepValue(iterIdx: itIdx, nextIdx: nextIdx) {
                     let nvIdx = vm.pushTempRoot(nextVal)
                     do {
-                        let finalVal: JSValue
-                        if hasMap {
-                            finalVal = try vm.call(vm.tempRoot(at: mapIdx), thisVal: vm.tempRoot(at: thisArgIdx), args: [vm.tempRoot(at: nvIdx), .number(Double(k))])
-                        } else {
-                            finalVal = vm.tempRoot(at: nvIdx)
-                        }
+                        let finalVal = hasMap
+                            ? try vm.call(vm.tempRoot(at: mapIdx), thisVal: vm.tempRoot(at: thisArgIdx), args: [vm.tempRoot(at: nvIdx), .number(Double(k))])
+                            : nextVal
                         if isPlain {
                             try vm.arrayPush(arrayVal: vm.tempRoot(at: aIdx), element: finalVal)
                         } else {
                             try vm.createDataPropertyOrThrow(vm.tempRoot(at: aIdx), key: String(k), value: finalVal)
                         }
                     } catch {
-                        let hadExc = vm.hasPendingJSException
-                        let savedExcIdx = hadExc ? vm.pushTempRoot(JSValue(raw: vm.statePtr.pointee.exception)) : -1
-                        if let retFn = try? vm.getPropertyThrowing(vm.tempRoot(at: itIdx), atomId: returnAtom),
-                           !retFn.isUndefined && !retFn.isNull && vm.isCallable(retFn) {
-                            _ = try? vm.call(retFn, thisVal: vm.tempRoot(at: itIdx), args: [])
-                        }
-                        if hadExc {
-                            vm.statePtr.pointee.exception = vm.tempRoot(at: savedExcIdx).raw
-                            vm.hasPendingJSException = true
-                        }
+                        vm.iteratorCloseAbrupt(vm.tempRoot(at: itIdx))
                         throw error
                     }
-                    vm.popTempRoots(to: sIdx)
+                    vm.popTempRoots(to: nvIdx)
                     k += 1
                 }
+                try vm.setProperty(vm.tempRoot(at: aIdx), atomId: lengthAtom, value: .number(Double(k)), strict: true)
+                return vm.tempRoot(at: aIdx)
             }
 
             let arrayLike = try vm.toObjectThrowing(vm.tempRoot(at: itemsIdx))

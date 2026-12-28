@@ -43,6 +43,35 @@ private func handleSlowError(_ error: Error, vm: JSVM, state: UnsafeMutablePoint
 }
 
 extension JSVM {
+    /// `ChVmState.iterOp`: the parts of the iteration protocol that the C code does not do.
+    static func installIterationOp(_ state: UnsafeMutablePointer<ChVmState>) {
+        state.pointee.iterOp = { state, op, aRaw, bRaw, outVal in
+            let vm = recoverVM(state)
+            vm.syncFromC()
+            vm.hasPendingJSException = false
+            let value = JSValue(raw: aRaw)
+            do {
+                let result: JSValue
+                switch op {
+                case UInt32(CH_ITER_OP_GET):
+                    result = try vm.getPropertyThrowing(value, atomId: UInt32(truncatingIfNeeded: bRaw))
+                case UInt32(CH_ITER_OP_CALL):
+                    result = try vm.invokeNativeFunction(value, thisVal: JSValue(raw: bRaw), args: UnsafeBufferPointer(start: nil, count: 0))
+                case UInt32(CH_ITER_OP_CLOSE):
+                    vm.iteratorCloseAbrupt(value)
+                    result = .undefined
+                default:
+                    throw VMError.jsException("TypeError: Iterator result is not an object")
+                }
+                vm.syncToC()
+                outVal!.pointee = result.raw
+                return CH_DISPATCH_OK
+            } catch {
+                return handleSlowError(error, vm: vm, state: state)
+            }
+        }
+    }
+
     static func makeSlowOps() -> ChSlowOps {
         var ops = ChSlowOps()
 

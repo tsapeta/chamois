@@ -674,6 +674,10 @@ typedef struct {
 /* The constructors Map and Set (ch_coll_construct). A call without `new` goes to Swift. */
 #define CH_NATIVE_FAST_MAP_CTOR              177u
 #define CH_NATIVE_FAST_SET_CTOR              178u
+#define CH_NATIVE_FAST_STRING_ITER       179u /* String.prototype[Symbol.iterator] */
+#define CH_NATIVE_FAST_STRING_ITER_NEXT  180u /* %StringIteratorPrototype%.next */
+#define CH_NATIVE_FAST_ITER_STEP_ARG     181u /* the __ch_iter_step_arg helper (yield*) */
+#define CH_NATIVE_FAST_MAKE_GENERATOR    182u /* the __ch_make_generator helper */
 
 #define CH_FREEZE_CACHE_SIZE                 256u
 #define CH_FREEZE_CACHE_MASK                 255u
@@ -2176,7 +2180,25 @@ struct ChVmState {
     /* The slots of `set` in mapProtoPristineShape and of `add` in setProtoPristineShape, or UINT32_MAX. */
     uint32_t mapProtoSetSlot;
     uint32_t setProtoAddSlot;
+    /* The shape of string iterators (slot 0 = the string, or undefined at the end; slot 1 = the byte
+     * position) and %StringIteratorPrototype%. 0 outside the main realm. */
+    uint32_t stringIterShape;
+    uint32_t stringIterProto;
+    /* Global atom ids of Symbol.iterator, "next", "done", and "value". */
+    uint32_t iteratorAtom;
+    uint32_t nextAtom;
+    uint32_t doneAtom;
+    uint32_t valueAtom;
+    /* The rare parts of the iteration protocol (CH_ITER_OP_*). Returns a CH_DISPATCH_* status. */
+    int32_t (*iterOp)(ChVmState *vm, uint32_t op, uint64_t a, uint64_t b, uint64_t *out);
 };
+
+/* ChVmState.iterOp: a[atom b]; a.call(b) with no arguments; IteratorClose(a) that keeps the current
+ * exception; and the TypeError for an iterator (result) `a` that is not an object. */
+#define CH_ITER_OP_GET        0u
+#define CH_ITER_OP_CALL       1u
+#define CH_ITER_OP_CLOSE      2u
+#define CH_ITER_OP_BAD_RESULT 3u
 
 static inline ChTryHandler *ch_frame_try_stack(const ChVmState *vm, const ChCallFrame *fp) {
     return vm->tryStacks + (size_t)(fp - vm->frames) * CH_MAX_TRY_DEPTH;
@@ -2451,10 +2473,12 @@ int ch_coll_adder_is_intrinsic(const ChVmState *vm, uint32_t isSet);
 /* 1 when no script code runs in an iteration of the array, or of the Map or Set. */
 int ch_array_iterates_intrinsically(const ChVmState *vm, uint32_t arrOff);
 int ch_coll_iterates_intrinsically(const ChVmState *vm, uint64_t obj, uint32_t isSet);
-/* A step of an Array, Map, or Set iterator whose `next` is the builtin. Returns 1 when the iterator is
- * done, 0 with *outVal set for a value (which can be a new array in the nursery), or -1, with nothing
- * changed, when the caller must call `next`. */
-int ch_iterator_step(ChVmState *vm, uint64_t iter, uint64_t next, uint64_t *outVal);
+/* For Swift builtins, both return a CH_DISPATCH_* status.
+ * One step of the iterator iterAndNext[0] with the method iterAndNext[1]: *done, or the value. */
+int32_t ch_iterator_step_value(ChVmState *vm, const uint64_t *iterAndNext, int32_t *done, uint64_t *outVal);
+/* Appends the values of the iterable `items` to the new plain array `arr`; *out is the array, which
+ * can be at a new offset. CH_DISPATCH_FALLBACK = nothing is done, and Swift must do it. */
+int32_t ch_append_iterable(ChVmState *vm, uint64_t arr, uint64_t items, uint64_t *out);
 void chamois_interp_unfuse_copy(const uint32_t *src, uint32_t *dst, uint32_t codeLen);
 
 /* Opt-in runtime native JIT (ARM64 on macOS/Linux when CH_ENABLE_JIT=1; stubs elsewhere). */
