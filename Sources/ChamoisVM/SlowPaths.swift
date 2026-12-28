@@ -602,6 +602,7 @@ extension JSVM {
                 if !vm.hasPropertyAtom(.object(vm.globalObject), atomId: atomId) {
                     throw VMError.jsException("ReferenceError: \(vm.atomName(atomId)) is not defined")
                 }
+                if let ic { vm.dropStaleGlobalPIC(ic) }
                 let val = try vm.getPropertyThrowing(.object(vm.globalObject), atomId: atomId, ic: ic)
                 vm.recordGlobalCache(atomId: atomId, isLex: false)
                 vm.syncToC()
@@ -636,6 +637,7 @@ extension JSVM {
                 if strict && !vm.hasPropertyAtom(.object(vm.globalObject), atomId: atomId) {
                     throw VMError.jsException("ReferenceError: \(vm.atomName(atomId)) is not defined")
                 }
+                if let ic { vm.dropStaleGlobalPIC(ic) }
                 try vm.setProperty(
                     .object(vm.globalObject),
                     atomId: atomId,

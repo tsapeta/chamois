@@ -10853,6 +10853,15 @@ public final class JSVM: GCRootVisitor {
         }
     }
 
+    /// Empties the cache of a global site when its first entry has an old shape of the global object.
+    /// The general path calls it before it records a new entry, so the new entry gets the first place.
+    // @ref LLP 0003#pic-invalidation-and-epochs -- AOT and JIT code read only the first entry of a global site
+    @inline(__always)
+    func dropStaleGlobalPIC(_ ic: UnsafeMutablePointer<ChPic4>) {
+        let shapeId = heap.rawPtr(globalObject).load(as: ChCellHeader.self).extra
+        if ic.pointee.entries.0.shapeId != shapeId { ic.pointee = ChPic4() }
+    }
+
     func recordGlobalCache(atomId: UInt32, isLex: Bool) {
         if isBootstrappingBuiltins { return }
         let targetPtr = isLex ? globalLexEnv : globalObject
