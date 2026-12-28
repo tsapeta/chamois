@@ -177,6 +177,7 @@ private final class BuiltinNativeTable: @unchecked Sendable {
     let nativeCtorProtoKind: [UInt32: RealmProtoKind]
     let boundFnCallId: UInt32
     let boundFnCtorId: UInt32
+    let promiseHooks: PromiseHooks
     let abiFingerprint: UInt64
 
     static let shared: BuiltinNativeTable = {
@@ -205,60 +206,10 @@ private final class BuiltinNativeTable: @unchecked Sendable {
             nativeCtorProtoKind: protoKinds,
             boundFnCallId: vm.boundFnCallId,
             boundFnCtorId: vm.boundFnCtorId,
+            promiseHooks: PromiseHooks(of: vm),
             abiFingerprint: fp
         )
     }()
-
-    private final class WebBindingsTable: @unchecked Sendable {
-        let entries: [String: (fn: NativeFunction, ctor: NativeFunction?)]
-        init(_ entries: [String: (fn: NativeFunction, ctor: NativeFunction?)]) {
-            self.entries = entries
-        }
-    }
-
-    private static let webAndTimerTable: WebBindingsTable = {
-        let vm = JSVM(nurseryBytes: 64 * 1024, oldSemiSpaceBytes: 2 * 1024 * 1024)
-        _ = try? vm.installWebGlobals(options: .default)
-        var map: [String: (fn: NativeFunction, ctor: NativeFunction?)] = [:]
-        for (id, key) in vm.nativeFnSnapshotKeys {
-            let idx = Int(id)
-            guard idx < vm.nativeFunctions.count else { continue }
-            map[key] = (vm.nativeFunctions[idx], vm.nativeConstructors[id])
-        }
-        let boundStub: NativeFunction = { _, _, _ in
-            throw VMError.runtimeError("bound function called without its cell")
-        }
-        map["chamois.bound.call"] = (boundStub, nil)
-        map["chamois.bound.ctor"] = (boundStub, boundStub)
-        return WebBindingsTable(map)
-    }()
-
-    private final class LazyBuiltinBindingsTable: @unchecked Sendable {
-        let entries: [String: (fn: NativeFunction, ctor: NativeFunction?, protoKind: RealmProtoKind?)]
-        init(_ entries: [String: (fn: NativeFunction, ctor: NativeFunction?, protoKind: RealmProtoKind?)]) {
-            self.entries = entries
-        }
-    }
-
-    private static let lazyBuiltinTable: LazyBuiltinBindingsTable = {
-        let vm = JSVM(nurseryBytes: 64 * 1024, oldSemiSpaceBytes: 2 * 1024 * 1024)
-        try? vm.materializeAllLazyBuiltins()
-        var map: [String: (fn: NativeFunction, ctor: NativeFunction?, protoKind: RealmProtoKind?)] = [:]
-        for (id, key) in vm.nativeFnSnapshotKeys where key.hasPrefix("chamois.lazy.") {
-            let idx = Int(id)
-            guard idx < vm.nativeFunctions.count else { continue }
-            map[key] = (vm.nativeFunctions[idx], vm.nativeConstructors[id], vm.nativeCtorProtoKind[id])
-        }
-        return LazyBuiltinBindingsTable(map)
-    }()
-
-    static var lazyBuiltinBindings: [String: (fn: NativeFunction, ctor: NativeFunction?, protoKind: RealmProtoKind?)] {
-        lazyBuiltinTable.entries
-    }
-
-    static var webAndTimerBindings: [String: (fn: NativeFunction, ctor: NativeFunction?)] {
-        webAndTimerTable.entries
-    }
 
     private init(
         builtinNativeCount: Int,
@@ -268,6 +219,7 @@ private final class BuiltinNativeTable: @unchecked Sendable {
         nativeCtorProtoKind: [UInt32: RealmProtoKind],
         boundFnCallId: UInt32,
         boundFnCtorId: UInt32,
+        promiseHooks: PromiseHooks,
         abiFingerprint: UInt64
     ) {
         self.builtinNativeCount = builtinNativeCount
@@ -277,6 +229,7 @@ private final class BuiltinNativeTable: @unchecked Sendable {
         self.nativeCtorProtoKind = nativeCtorProtoKind
         self.boundFnCallId = boundFnCallId
         self.boundFnCtorId = boundFnCtorId
+        self.promiseHooks = promiseHooks
         self.abiFingerprint = abiFingerprint
     }
 
@@ -290,7 +243,7 @@ private final class BuiltinNativeTable: @unchecked Sendable {
             h ^= v
             h &*= 0x100000001b3
         }
-        mix(1) // format ABI epoch
+        mix(2) // format ABI epoch
         mix(UInt64(MemoryLayout<ChVmState>.stride))
         mix(UInt64(MemoryLayout<ChCellHeader>.stride))
         mix(UInt64(MemoryLayout<ChObjectCell>.stride))
@@ -1827,6 +1780,8 @@ private extension JSVM {
         w.writeU32(pristineRegExpCtorShape)
         w.writeU32(regExpResultExpandoShapeId)
         w.writeBool(regExpProtoAccessorsMutated)
+        var facts = BuiltinFacts(of: self)
+        facts.visit({ w.writeU32($0) }, { w.writeJSValue($0) })
 
         w.writeU32(symPrimAtom)
         w.writeI64(Int64(externalMemoryPressureBytes))
@@ -2061,6 +2016,16 @@ private extension JSVM {
         var w = SnapWriter()
         w.writeU32(UInt32(builtinNativeCount))
         w.writeU32(UInt32(nativeFunctions.count))
+        w.writeU32(UInt32(builtinInstallLog.count))
+        for run in builtinInstallLog {
+            w.writeString(run.key)
+            w.writeU32(run.firstRoot)
+        }
+        w.writeU32(UInt32(webShapeIds.count))
+        for (tag, shape) in webShapeIds.sorted(by: { $0.key < $1.key }) {
+            w.writeString(tag)
+            w.writeU32(shape)
+        }
         // Record every dynamic native ID (>= builtinNativeCount) that is live or registered with a snapshotKey.
         var stubs: [UInt32] = []
         for id in liveNativeIds where Int(id) >= builtinNativeCount {
@@ -2275,7 +2240,11 @@ private extension JSVM {
         }
 
         // 4. Restore Builtin & Symbolic Host Native Functions
-        try restoreHostStubsSection(secHostStubs, hostBinder: options.hostBinder)
+        var atomsHasher = Hasher()
+        atomsHasher.combine(bytes: secAtoms)
+        try restoreHostStubsSection(
+            secHostStubs, hostBinder: options.hostBinder, atomsHash: atomsHasher.finalize()
+        )
 
         // 5. Restore VM State, Realms, Registries, and ChVmState Scalars
         try restoreVMStateSection(secVMState, flags: hdr.flags)
@@ -2809,7 +2778,9 @@ private extension JSVM {
         }
     }
 
-    func restoreHostStubsSection(_ sec: UnsafeRawBufferPointer, hostBinder: (any SnapshotHostBinder)?) throws {
+    func restoreHostStubsSection(
+        _ sec: UnsafeRawBufferPointer, hostBinder: (any SnapshotHostBinder)?, atomsHash: Int
+    ) throws {
         var r = SnapReader(sec)
         let savedBuiltinCount = Int(try r.readU32())
         let totalNativeCount = Int(try r.readU32())
@@ -2822,6 +2793,7 @@ private extension JSVM {
         nativeFnMeta = builtins.nativeFnMeta
         nativeConstructors = builtins.nativeConstructors
         nativeCtorProtoKind = builtins.nativeCtorProtoKind
+        builtins.promiseHooks.apply(to: self)
         builtinNativeCount = savedBuiltinCount
         nativeFnSnapshotKeys.removeAll(keepingCapacity: true)
 
@@ -2838,11 +2810,18 @@ private extension JSVM {
             }
         }
 
+        builtinInstallLog = []
+        for _ in 0..<Int(try r.readU32()) {
+            builtinInstallLog.append(BuiltinInstallRun(key: try r.readString(), firstRoot: try r.readU32()))
+        }
+        webShapeIds = [:]
+        for _ in 0..<Int(try r.readU32()) {
+            let tag = try r.readString()
+            webShapeIds[tag] = try r.readU32()
+        }
+
         let stubCount = Int(try r.readU32())
-        var webBindingsLoaded = false
-        var webBindings: [String: (fn: NativeFunction, ctor: NativeFunction?)] = [:]
-        var lazyBindingsLoaded = false
-        var lazyBindings: [String: (fn: NativeFunction, ctor: NativeFunction?, protoKind: RealmProtoKind?)] = [:]
+        var bindings: BuiltinBindings?
 
         for _ in 0..<stubCount {
             let id = try r.readU32()
@@ -2860,28 +2839,17 @@ private extension JSVM {
             var resolvedCtor: NativeFunction? = hostBinder?.resolveNativeConstructor(forKey: key)
             var resolvedProtoKind: RealmProtoKind? = nil
 
-            if resolvedFn == nil && (key.hasPrefix("chamois.timer.") || key.hasPrefix("chamois.web.") || key.hasPrefix("chamois.bound.")) {
-                if !webBindingsLoaded {
-                    webBindings = BuiltinNativeTable.webAndTimerBindings
-                    webBindingsLoaded = true
-                }
-                if let entry = webBindings[key] {
-                    resolvedFn = entry.fn
-                    resolvedCtor = resolvedCtor ?? entry.ctor
-                }
-            }
-            if resolvedFn == nil && key.hasPrefix("chamois.lazy.") {
-                if !lazyBindingsLoaded {
-                    lazyBindings = BuiltinNativeTable.lazyBuiltinBindings
-                    lazyBindingsLoaded = true
-                }
-                if let entry = lazyBindings[key] {
+            if resolvedFn == nil, key.hasPrefix("chamois.") {
+                let builtBindings = try bindings ?? BuiltinBindings.make(
+                    atoms: atomTable, atomsHash: atomsHash, log: builtinInstallLog, webShapeIds: webShapeIds
+                )
+                bindings = builtBindings
+                if let entry = builtBindings.entries[key] {
                     resolvedFn = entry.fn
                     resolvedCtor = resolvedCtor ?? entry.ctor
                     resolvedProtoKind = entry.protoKind
                 }
             }
-
             if let fn = resolvedFn {
                 nativeFunctions[idx] = fn
                 nativeFnMeta[idx] = (name: name, length: length)
@@ -2970,7 +2938,8 @@ private extension JSVM {
                 urlBox.searchParamsBox = sp
             }
         }
-        for i in 0..<hostTableCount where hostObjects[i] == nil {
+        // Id 0 means "no host object" (`unwrapHostObject`).
+        for i in 0..<hostTableCount where i > 0 && hostObjects[i] == nil {
             freeHostIds.append(UInt32(i))
         }
         if hostTableCount > hostPtrCap {
@@ -3083,14 +3052,9 @@ private extension JSVM {
         pristineRegExpCtorShape = try r.readU32()
         regExpResultExpandoShapeId = try r.readU32()
         regExpProtoAccessorsMutated = try r.readBool()
-        regExpCtorSpeciesSlot = .max
-        regExpCtorSpeciesGetterId = CH_NO_ACCESSOR_FN
-        pristineIteratorProtoIterSlot = .max
-        asyncGenShapeId = 0
-        asyncAwaitMarkerShapeId = 0
-        agFinishNativeId = .max
-        dvByteLengthAccId = CH_NO_ACCESSOR_FN
-        dvByteOffsetAccId = CH_NO_ACCESSOR_FN
+        var facts = BuiltinFacts()
+        try facts.visit({ $0 = try r.readU32() }, { $0 = try r.readJSValue() })
+        facts.apply(to: self)
         cStateDirty = true
 
         symPrimAtom = try r.readU32()

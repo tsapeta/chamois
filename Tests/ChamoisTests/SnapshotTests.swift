@@ -1,5 +1,7 @@
 import CChamoisABI
-import Chamois
+@testable import Chamois
+@testable import ChamoisCore
+@testable import ChamoisVM
 import Dispatch
 import Foundation
 import Testing
@@ -208,6 +210,199 @@ struct SnapshotTests {
         #expect(try vm.evaluate("bigU8[0]").asNumber == 33)
         #expect(try vm.evaluate("bigU8[1023]").asNumber == 44)
         #expect(try vm.evaluate("re.lastIndex").asNumber == 0)
+    }
+
+    /// A program that uses the fast paths which compare with facts about the built-in objects.
+    /// `result()` returns the output after the microtasks ran. The expected string comes from Node.js.
+    private static let builtinFactsProgram = #"""
+        (() => {
+          const out = [];
+          class It { constructor(n) { this.i = 0; this.n = n; } [Symbol.iterator]() { return this; } next() { return this.i < this.n ? { value: this.i++, done: false } : { value: undefined, done: true }; } }
+          const m = new Map([[1, 'a'], [2, 'b']]), s = new Set([3, 4]);
+          out.push([...new It(3)], [...m], [...m.keys()], [...m.values()], [...m.entries()], [...s], [...s.entries()]);
+          out.push([...'a\u{1F600}b'], 'a,b;c'.split(/[,;]/), 'xAyB'.replace(/[A-Z]/g, (c) => c.toLowerCase()));
+          out.push(Array.from({ length: 2, 0: 5 }), Array.from(m.keys(), (x) => x * 2), Math.max(...s), Object.fromEntries(m));
+          for (const [k, v] of m) out.push(k + v);
+          m.forEach((v, k) => out.push(v + k));
+          const [x, ...rest] = new It(4); out.push(x, rest);
+          const dv = new DataView(new ArrayBuffer(12), 4); out.push(dv.byteLength, dv.byteOffset);
+          function* g() { const r = yield 1; yield r; return 3; }
+          const it = g(); out.push(it.next(), it.next('r'), it.next(), it.next(), [...g()]);
+          out.push(Math.max.apply(null, [1, 5, 2]), (function () { return arguments.length; }).apply(null, [1, 2, 3]));
+          out.push(new Map(new Map([[7, 8]])).get(7), new Set(new Set([1])).size, new Set(m.keys()).has(2));
+          const log = [];
+          globalThis.result = () => JSON.stringify([out, log]);
+          async function* ag() { yield 1; const r = await Promise.resolve(2); yield r; try { yield 3; } finally { log.push('fin'); } }
+          (async () => {
+            for await (const v of ag()) { log.push(v); if (v === 3) break; }
+            for await (const v of [Promise.resolve('p'), 'q']) log.push(v);
+            log.push(await Promise.all([1, Promise.resolve(2), { then(f) { f('thenable'); } }]));
+            log.push((await Promise.allSettled([Promise.reject(1), 2])).map((r) => r.status));
+            try { await Promise.reject(new Error('x')); } catch (e) { log.push(e.message); }
+            await null; log.push('end');
+          })();
+          Promise.resolve(1).then((v) => { log.push('then' + v); return new Promise((r) => r(9)); }).finally(() => log.push('finally')).then((v) => log.push(v));
+        })()
+        """#
+    private static let builtinFactsExpected = #"""
+        [[[0,1,2],[[1,"a"],[2,"b"]],[1,2],["a","b"],[[1,"a"],[2,"b"]],[3,4],[[3,3],[4,4]],["a","😀","b"],["a","b","c"],"xayb",[5,null],[2,4],4,{"1":"a","2":"b"},"1a","2b","a1","b2",0,[1,2,3],8,4,{"value":1,"done":false},{"value":"r","done":false},{"value":3,"done":true},{"done":true},[1,null],5,3,8,1,true],["then1",1,"finally",2,3,9,"fin","p","q",[1,2,"thenable"],["rejected","fulfilled"],"x","end"]]
+        """#
+
+    @Test("forked, restored, and rolled back VMs keep the facts about the built-in objects")
+    func forksKeepBuiltinFacts() throws {
+        func run(_ vm: JSVM) throws -> String? {
+            _ = try vm.evaluate(Self.builtinFactsProgram)
+            try vm.drainMicrotasks()
+            return vm.readString(try vm.evaluate("result()"))
+        }
+
+        /// The scalar fields of the VM and of its `ChVmState`. The fields that describe the heap, the
+        /// caches, and the identity of one VM are not part of the result.
+        func facts(_ vm: JSVM) -> [String: String] {
+            let ofOneVM: Set<String> = [
+                "vmId", "hostRootCount", "activeHostRootCount", "activeLazyTableCount", "vmStartUptimeNs",
+                "lastSyncedMinorGCs", "lastSyncedMajorGCs", "cStateDirty", "regCapacity", "frameCapacity",
+                "picEpoch", "gcEpoch", "minorGCs", "majorGCs", "collCacheMask", "collYoungLimit",
+                "nurseryStart", "nurseryPtr", "nurseryEnd", "barrierLimit", "oldPtr", "oldEnd",
+                "hasFuelLimit", "fuelBudgetLeft", "fuelSpent",
+            ]
+            vm.syncToC()
+            var result: [String: String] = [:]
+            for (prefix, subject) in [("JSVM", vm as Any), ("ChVmState", vm.statePtr.pointee as Any)] {
+                for (label, value) in Mirror(reflecting: subject).children {
+                    guard let label, !ofOneVM.contains(label) else { continue }
+                    switch value {
+                    case is UInt32, is UInt64, is Int, is Bool, is HeapPtr32, is JSValue:
+                        result["\(prefix).\(label)"] = "\(value)"
+                    case let hook as Any? where label.hasSuffix("Hook"):
+                        result["\(prefix).\(label)"] = "\(Mirror(reflecting: hook as Any).children.isEmpty ? "nil" : "set")"
+                    default:
+                        break
+                    }
+                }
+            }
+            return result
+        }
+        func expectSameFacts(_ a: JSVM, _ b: JSVM, _ kind: String) {
+            let fa = facts(a), fb = facts(b)
+            #expect(fa.count > 200)
+            for (key, value) in fa where fb[key] != value {
+                Issue.record("\(kind): \(key) is \(value) in the source VM and \(fb[key] ?? "missing") in the new VM")
+            }
+        }
+
+        let vm = JSVM()
+        let cp = try vm.checkpoint()
+        let fork = try cp.fork()
+        expectSameFacts(vm, fork, "fork")
+
+        // The functions of the built-in objects can move in the second checkpoint. After the rollback
+        // the VM must use the addresses of the first checkpoint.
+        _ = try vm.evaluate("Map = null; WeakMap = null; Promise.allSettled = null; Function.prototype.apply = null")
+        _ = try vm.checkpoint()
+        try vm.rollback(to: cp)
+        expectSameFacts(fork, vm, "rollback")
+
+        let data = try vm.serializeSnapshot()
+        let restored = try JSVM(snapshotData: data)
+        expectSameFacts(vm, restored, "snapshot")
+
+        for (kind, target) in [("fork", fork), ("rollback", vm), ("snapshot", restored)] {
+            #expect(try run(target) == Self.builtinFactsExpected, "\(kind)")
+            target.heap.gcStress = true
+            #expect(try run(target) == Self.builtinFactsExpected, "\(kind) with GC stress")
+        }
+    }
+
+    /// A program that uses the built-in groups that a VM installs at their first use, and the Web
+    /// globals. The expected string comes from Node.js.
+    private static let lazyBuiltinsProgram = #"""
+        (() => {
+          const out = [], log = [];
+          const t = (n, f) => { try { out.push([n, f()]); } catch (e) { out.push([n, 'ERR ' + e.message]); } };
+          globalThis.result = () => JSON.stringify([out, log.map(String).sort()]);
+          t('stack', () => { const l = []; const s = new DisposableStack(); s.use({ [Symbol.dispose]() { l.push(1); } }); s.adopt(2, (v) => l.push(v)); s.defer(() => l.push(3)); s.dispose(); return [l, s.disposed]; });
+          t('suppressed', () => { const e = new SuppressedError(1, 2, 'm'); return [e.error, e.suppressed, e.message, e.name]; });
+          t('async stack', () => { const s = new AsyncDisposableStack(); s.defer(() => { log.push('deferred'); }); s.disposeAsync().then(() => log.push('disposed')); return s.disposed; });
+          t('weakref', () => { const x = { a: 1 }; return new WeakRef(x).deref(); });
+          t('registry', () => { const f = new FinalizationRegistry(() => {}); const k = {}; f.register(k, 1, k); return f.unregister(k); });
+          t('atomics', () => { const a = new Int32Array(new SharedArrayBuffer(8)); Atomics.add(a, 0, 5); return [Atomics.load(a, 0), typeof Atomics.waitAsync(a, 0, 5, 1).value.then]; });
+          t('reflect', () => [Reflect.ownKeys({ a: 1, b: 2 }), Reflect.getOwnPropertyDescriptor({ q: 1 }, 'q'), Reflect.construct(Date, [0]).getTime()]);
+          t('number format', () => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(1234.5));
+          t('date format', () => new Intl.DateTimeFormat('en-US', { timeZone: 'UTC' }).format(0));
+          t('plural', () => new Intl.PluralRules('en').select(1));
+          t('list', () => new Intl.ListFormat('en').format(['a', 'b']));
+          t('collator', () => ['b', 'a'].sort(new Intl.Collator('en').compare));
+          t('segmenter', () => [...new Intl.Segmenter('en', { granularity: 'word' }).segment('hi you')].map((s) => s.segment));
+          t('iterator helpers', () => [1, 2, 3].values().map((x) => x * 2).filter((x) => x > 2).take(5).toArray());
+          t('Iterator.from', () => Iterator.from({ next() { return this.i > 2 ? { done: true } : { value: this.i++ }; }, i: 0 }).toArray());
+          t('uri', () => encodeURIComponent('a b&\u00e9') + decodeURIComponent('%20') + escape('a b') + unescape('%20'));
+          t('base64', () => [atob(btoa('xyz'))]);
+          t('typed arrays', () => [new Float32Array([1.5]).map((x) => x * 2)[0], new BigInt64Array(1).fill(3n)[0].toString(), [...new Uint16Array([3, 1, 2]).sort()]]);
+          t('data view', () => { const d = new DataView(new ArrayBuffer(8)); d.setFloat64(0, 1.5); return [d.getFloat64(0), d.byteLength]; });
+          t('bigint', () => [BigInt.asUintN(8, 257n).toString(), (2n ** 70n).toString()]);
+          t('url', () => { const u = new URL('http://a.b/c?d=1#e'); u.searchParams.append('x', '2'); return [u.href, [...u.searchParams], u.hash]; });
+          t('text', () => new TextDecoder().decode(new TextEncoder().encode('\u00e9')));
+          t('clone', () => { const c = structuredClone({ a: new Map([[1, { b: new Date(0) }]]), s: new Set([1]) }); return [c.a.get(1), c.s.size]; });
+          t('headers', () => [...new Headers({ A: '1', b: '2' })]);
+          t('response', () => { const r = new Response('hi', { status: 201 }); r.text().then((x) => log.push(x)); return [r.status, r.ok]; });
+          t('readable', () => { const r = new ReadableStream({ start(c) { c.enqueue('chunk'); c.close(); } }); (async () => { for await (const v of r) log.push(v); })(); return r.locked; });
+          t('transform', () => { const ts = new TransformStream({ transform(v, c) { c.enqueue(v * 2); } }); const w = ts.writable.getWriter(); w.write(4); w.close(); (async () => { for await (const v of ts.readable) log.push(v); })(); return 1; });
+          setTimeout((v) => log.push(v), 1, 'timer');
+        })()
+        """#
+    private static let lazyBuiltinsExpected = #"""
+        [[["stack",[[3,2,1],true]],["suppressed",[1,2,"m","SuppressedError"]],["async stack",true],["weakref",{"a":1}],["registry",true],["atomics",[5,"function"]],["reflect",[["a","b"],{"value":1,"writable":true,"enumerable":true,"configurable":true},0]],["number format","$1,234.50"],["date format","1/1/1970"],["plural","one"],["list","a and b"],["collator",["a","b"]],["segmenter",["hi"," ","you"]],["iterator helpers",[4,6]],["Iterator.from",[0,1,2]],["uri","a%20b%26%C3%A9 a%20b "],["base64",["xyz"]],["typed arrays",[3,"3",[1,2,3]]],["data view",[1.5,8]],["bigint",["1","1180591620717411303424"]],["url",["http://a.b/c?d=1&x=2#e",[["d","1"],["x","2"]],"#e"]],["text","é"],["clone",[{"b":"1970-01-01T00:00:00.000Z"},1]],["headers",[["a","1"],["b","2"]]],["response",[201,true]],["readable",true],["transform",1]],["8","chunk","deferred","disposed","hi","timer"]]
+        """#
+
+    @Test("restored VMs have the lazy built-in functions and the Web globals of the saved VM")
+    func diskSnapshotRebindsLazyBuiltins() throws {
+        func run(_ vm: JSVM) throws -> String? {
+            _ = try vm.evaluate(Self.lazyBuiltinsProgram)
+            try vm.drainEventLoop()
+            return vm.readString(try vm.evaluate("result()"))
+        }
+        // The closures of these functions capture atom ids and root indexes. Both depend on the
+        // scripts that ran before, and on the order of the first uses.
+        let warmups = [
+            "0",
+            "for (let i = 0; i < 300; i++) globalThis['warm' + i] = { ['name' + i]: i }; Iterator.from([]); 1",
+            "typeof Atomics.add + typeof WeakRef + typeof Intl.PluralRules + typeof SuppressedError + escape('x')",
+        ]
+        for (index, warmup) in warmups.enumerated() {
+            for webFirst in [true, false] {
+                let vm = JSVM()
+                if webFirst { _ = try vm.installWebGlobals() }
+                _ = try vm.evaluate(warmup)
+                if !webFirst { _ = try vm.installWebGlobals() }
+                let restored = try JSVM(snapshotData: try vm.serializeSnapshot())
+                #expect(try run(restored) == Self.lazyBuiltinsExpected, "warmup \(index), web first: \(webFirst)")
+
+                // A VM from the snapshot of a restored VM, and with a GC at each allocation.
+                let again = try JSVM(snapshotData: try restored.serializeSnapshot())
+                again.heap.gcStress = true
+                #expect(try run(again) == Self.lazyBuiltinsExpected, "again, warmup \(index), web first: \(webFirst)")
+
+                let fork = try vm.fork()
+                #expect(try run(fork) == Self.lazyBuiltinsExpected, "fork, warmup \(index), web first: \(webFirst)")
+            }
+        }
+    }
+
+    @Test("fetch and WebSocket in a forked VM use the event loop of the fork")
+    func forkedVMsUseTheirEventLoop() throws {
+        let vm = JSVM()
+        _ = try vm.installWebGlobals()
+        let fork = try vm.fork()
+        // Nothing listens on port 1, so both fail soon.
+        _ = try fork.evaluate("""
+            globalThis.log = [];
+            fetch("http://127.0.0.1:1/").then(() => log.push("response"), (e) => log.push("fetch " + e.name));
+            const socket = new WebSocket("ws://127.0.0.1:1/");
+            socket.onclose = () => log.push("closed");
+            """)
+        try fork.drainEventLoop()
+        #expect(fork.readString(try fork.evaluate("log.sort().join()")) == "closed,fetch TypeError")
     }
 
     @Test("large heap (> 512 KiB CoW remap) survives checkpoint deallocation and major GC")

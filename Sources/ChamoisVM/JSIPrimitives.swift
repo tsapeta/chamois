@@ -1707,9 +1707,10 @@ extension JSVM {
         }
 
         // Fixed VM-scoped pinned root IDs (4 slots total for the VM's lifetime)
-        var settleBoxRoot: HostRoot!
-        var reactionRunnerRoot: HostRoot!
-        var thenableRunnerRoot: HostRoot!
+        // @ref LLP 0006#stateless-snapshot-keys-and-module-namespaces -- no `HostRoot` here: forks and restored VMs use the same closures
+        var settleBoxRoot: Int! = nil
+        var reactionRunnerRoot: Int! = nil
+        var thenableRunnerRoot: Int! = nil
         let atomCapRes = internAtom("\(JSVM.internalPrefix)capRes")
         let atomCapRej = internAtom("\(JSVM.internalPrefix)capRej")
 
@@ -1757,7 +1758,7 @@ extension JSVM {
             vm.heap.writeBarrier(container: curPtr.raw, stored: svC)
             vm.syncToC()
 
-            let runner = vm.getRoot(reactionRunnerRoot)
+            let runner = vm.getOldIntrinsicRoot(reactionRunnerRoot)
             vm.queueMicrotask(runner, arg0: vm.tempRoot(at: boxIdx))
         }
 
@@ -1809,9 +1810,9 @@ extension JSVM {
             vm.heap.writeBarrier(container: curBoxPtr.raw, stored: svP)
             vm.syncToC()
 
-            let resFn = try allocClosure2(vm, fnId: resolveFnId, uv0: vm.tempRoot(at: boxIdx), uv1: vm.getRoot(settleBoxRoot))
+            let resFn = try allocClosure2(vm, fnId: resolveFnId, uv0: vm.tempRoot(at: boxIdx), uv1: vm.getOldIntrinsicRoot(settleBoxRoot))
             let rIdx = vm.pushTempRoot(resFn)
-            let rejFn = try allocClosure2(vm, fnId: rejectFnId, uv0: vm.tempRoot(at: boxIdx), uv1: vm.getRoot(settleBoxRoot))
+            let rejFn = try allocClosure2(vm, fnId: rejectFnId, uv0: vm.tempRoot(at: boxIdx), uv1: vm.getOldIntrinsicRoot(settleBoxRoot))
             return (vm.tempRoot(at: rIdx), rejFn)
         }
 
@@ -1863,7 +1864,7 @@ extension JSVM {
                             try vm.defineOwnProperty(vm.tempRoot(at: jobIdx), atomId: atomP, value: vm.tempRoot(at: mark), attrs: .defaultData)
                             try vm.defineOwnProperty(vm.tempRoot(at: jobIdx), atomId: atomV, value: vm.tempRoot(at: valIdx), attrs: .defaultData)
                             try vm.defineOwnProperty(vm.tempRoot(at: jobIdx), atomId: atomF, value: vm.tempRoot(at: thenIdx), attrs: .defaultData)
-                            vm.queueMicrotask(vm.getRoot(thenableRunnerRoot), arg0: vm.tempRoot(at: jobIdx))
+                            vm.queueMicrotask(vm.getOldIntrinsicRoot(thenableRunnerRoot), arg0: vm.tempRoot(at: jobIdx))
                             return
                         }
                         if thenVal.isUndefined, curVal.isObject, let ptr = curVal.asPtr, !ptr.isNull {
@@ -1966,7 +1967,7 @@ extension JSVM {
             try settlePromise(vm2, promise: vm2.tempRoot(at: pIdx), newState: st, value: vm2.tempRoot(at: valIdx))
             return .undefined
         }, name: "", length: 3)
-        settleBoxRoot = pinRoot(settleBoxNative)
+        settleBoxRoot = pinOldIntrinsicRoot(settleBoxNative)
 
         // Single VM-scoped reaction microtask runner (no per-then closure allocation)
         let reactionRunnerNative = try registerNativeFunction({ vm, _, args in
@@ -2024,7 +2025,7 @@ extension JSVM {
             }
             return .undefined
         }, name: "", length: 1)
-        reactionRunnerRoot = pinRoot(reactionRunnerNative)
+        reactionRunnerRoot = pinOldIntrinsicRoot(reactionRunnerNative)
 
         // Single VM-scoped NewPromiseResolveThenableJob microtask runner
         let thenableRunnerNative = try registerNativeFunction({ vm, _, args in
@@ -2052,7 +2053,7 @@ extension JSVM {
             }
             return .undefined
         }, name: "", length: 1)
-        thenableRunnerRoot = pinRoot(thenableRunnerNative)
+        thenableRunnerRoot = pinOldIntrinsicRoot(thenableRunnerNative)
 
         // Single VM-scoped NewPromiseCapability executor callback
         let atomCalled = internAtom("\(JSVM.internalPrefix)called")
@@ -2076,7 +2077,7 @@ extension JSVM {
             try vm2.setProperty(vm2.tempRoot(at: mark), atomId: atomCapRej, value: vm2.tempRoot(at: r2))
             return .undefined
         }, name: "", length: 2)
-        let capExecRoot = pinRoot(capExecNative)
+        let capExecRoot = pinOldIntrinsicRoot(capExecNative)
 
         func isNativePromise(_ vm: JSVM, _ val: JSValue) -> Bool {
             guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return false }
@@ -2188,7 +2189,7 @@ extension JSVM {
             }
             return .undefined
         }, name: "", length: 4)
-        let combItemRoot = pinRoot(combItemNative)
+        let combItemRoot = pinOldIntrinsicRoot(combItemNative)
         _ = allItemFnId
 
         let promiseCtor = try registerNativeFunction({ _, _, _ in
@@ -2238,7 +2239,7 @@ extension JSVM {
             let boxIdx = vm.pushTempRoot(.object(boxPtr))
             try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomCapRes, value: .undefined)
             try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomCapRej, value: .undefined)
-            let execFn = try allocClosureWithUpvalues(vm, fnId: capExecFnId, upvalues: [vm.tempRoot(at: boxIdx), vm.getRoot(capExecRoot)])
+            let execFn = try allocClosureWithUpvalues(vm, fnId: capExecFnId, upvalues: [vm.tempRoot(at: boxIdx), vm.getOldIntrinsicRoot(capExecRoot)])
             var execArg = execFn
             let p = try withUnsafePointer(to: &execArg) { ptr in
                 try vm.constructValue(vm.tempRoot(at: ctorIdx), args: UnsafeBufferPointer(start: ptr, count: 1))
@@ -3020,7 +3021,7 @@ extension JSVM {
                         let gIdx = vm.pushTempRoot(.object(gPtr))
                         try vm.setProperty(vm.tempRoot(at: gIdx), atomId: atomCalled, value: .bool(false))
                         try vm.setProperty(vm.tempRoot(at: gIdx), atomId: atomMode, value: .number(0.0))
-                        let onFul = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: boxIdx), .number(Double(index)), vm.tempRoot(at: gIdx), vm.getRoot(combItemRoot)])
+                        let onFul = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: boxIdx), .number(Double(index)), vm.tempRoot(at: gIdx), vm.getOldIntrinsicRoot(combItemRoot)])
                         let fIdx = vm.pushTempRoot(onFul)
                         let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: wIdx), atomId: thenAtom)
                         _ = try vm.call(thenFn, thisVal: vm.tempRoot(at: wIdx), args: [vm.tempRoot(at: fIdx), vm.tempRoot(at: cap.rejIdx)])
@@ -3030,9 +3031,9 @@ extension JSVM {
                         let gIdx = vm.pushTempRoot(.object(gPtr))
                         try vm.setProperty(vm.tempRoot(at: gIdx), atomId: atomCalled, value: .bool(false))
                         try vm.setProperty(vm.tempRoot(at: gIdx), atomId: atomMode, value: .number(1.0))
-                        let onFul = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: boxIdx), .number(Double(index)), vm.tempRoot(at: gIdx), vm.getRoot(combItemRoot)])
+                        let onFul = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: boxIdx), .number(Double(index)), vm.tempRoot(at: gIdx), vm.getOldIntrinsicRoot(combItemRoot)])
                         let fIdx = vm.pushTempRoot(onFul)
-                        let onRej = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: boxIdx), .number(Double(-index - 1)), vm.tempRoot(at: gIdx), vm.getRoot(combItemRoot)])
+                        let onRej = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: boxIdx), .number(Double(-index - 1)), vm.tempRoot(at: gIdx), vm.getOldIntrinsicRoot(combItemRoot)])
                         let rIdx = vm.pushTempRoot(onRej)
                         let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: wIdx), atomId: thenAtom)
                         _ = try vm.call(thenFn, thisVal: vm.tempRoot(at: wIdx), args: [vm.tempRoot(at: fIdx), vm.tempRoot(at: rIdx)])
@@ -3042,7 +3043,7 @@ extension JSVM {
                         let gIdx = vm.pushTempRoot(.object(gPtr))
                         try vm.setProperty(vm.tempRoot(at: gIdx), atomId: atomCalled, value: .bool(false))
                         try vm.setProperty(vm.tempRoot(at: gIdx), atomId: atomMode, value: .number(3.0))
-                        let onRej = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: boxIdx), .number(Double(index)), vm.tempRoot(at: gIdx), vm.getRoot(combItemRoot)])
+                        let onRej = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: boxIdx), .number(Double(index)), vm.tempRoot(at: gIdx), vm.getOldIntrinsicRoot(combItemRoot)])
                         let rIdx = vm.pushTempRoot(onRej)
                         let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: wIdx), atomId: thenAtom)
                         _ = try vm.call(thenFn, thisVal: vm.tempRoot(at: wIdx), args: [vm.tempRoot(at: cap.resIdx), vm.tempRoot(at: rIdx)])
@@ -3178,10 +3179,10 @@ extension JSVM {
                     let gIdx = vm.pushTempRoot(.object(gPtr))
                     try vm.setProperty(vm.tempRoot(at: gIdx), atomId: atomCalled, value: .bool(false))
                     try vm.setProperty(vm.tempRoot(at: gIdx), atomId: atomMode, value: .number(modeNum))
-                    let onFul = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: boxIdx), .number(Double(index)), vm.tempRoot(at: gIdx), vm.getRoot(combItemRoot)])
+                    let onFul = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: boxIdx), .number(Double(index)), vm.tempRoot(at: gIdx), vm.getOldIntrinsicRoot(combItemRoot)])
                     let fIdx = vm.pushTempRoot(onFul)
                     if settled {
-                        let onRej = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: boxIdx), .number(Double(-index - 1)), vm.tempRoot(at: gIdx), vm.getRoot(combItemRoot)])
+                        let onRej = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: boxIdx), .number(Double(-index - 1)), vm.tempRoot(at: gIdx), vm.getOldIntrinsicRoot(combItemRoot)])
                         let rIdx = vm.pushTempRoot(onRej)
                         let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: wIdx), atomId: thenAtom)
                         _ = try vm.call(thenFn, thisVal: vm.tempRoot(at: wIdx), args: [vm.tempRoot(at: fIdx), vm.tempRoot(at: rIdx)])

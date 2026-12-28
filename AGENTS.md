@@ -47,6 +47,8 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `RegExpReplace.swift`: `String.prototype.replace` with a RegExp and a function, and with a string for the subjects that `ch_re_replace_ascii` and `ch_re_replace_utf8` do not do (`ch_re_find_matches` finds all matches before the first call).
   - `StringBytes.swift`: `WTF8Builder` and the helpers for builtins that make a string from the WTF-8 bytes of other strings (`join`, templates, `trim`, `repeat`, case, `normalize`). Do not make such strings through a Swift `String`: it cannot hold a lone surrogate.
   - `VMSafety.swift`, `SnapshotState.swift`, `StructuredWire.swift`, `EventLoop.swift`, `Timers.swift`, `WebGlobals.swift`, `WebStreams.swift`, `WebSocket.swift`: Opt-in thread safety (`LockedJSVM`), cross-VM value isolation, microsecond `VMCheckpoint` / `rollback` / `fork`, cross-VM structured-clone wire format (`JSStructuredWireValue`, `MessagePort` / `BroadcastChannel` registries), Swift `async`/`await` <-> JS `Promise` event loop, timers, and opt-in Web/WinterCG globals (WHATWG Streams, streaming `fetch`, RFC 6455 `WebSocket`).
+  - `BuiltinFacts.swift`: The atoms, shapes, slots, and functions of the built-in objects that the fast paths compare with. Forks and VMs from `.chsnap` files get them from the source VM (`LLP 0006`).
+  - `BuiltinBindings.swift`: The Swift functions of the lazy built-in groups and the Web globals for VMs from `.chsnap` files.
   - `SlowPaths.swift`: C-to-Swift slow-path callbacks (`ChSlowOps`).
   - `SourceLocations.swift`: Source positions of running frames (`Error.stack`, profiler, debugger), `BreakpointLocation`, and `resolveBreakpointLocations`.
   - `DynamicCode.swift`: `eval` and the `Function` constructors (`JSVM.dynamicCodeCompiler`, gated by `JSVMConfiguration.allowsDynamicCode`).
@@ -85,7 +87,7 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `JsonBenchSuite.swift`: Standalone `JSON.parse` and `JSON.stringify` benchmark suite (`--json`).
   - `AppSeamSuite.swift`: Real-world Swift <-> JS timeline hydration and 1 MiB binary frame seam benchmarks (`--app-seam`).
   - `GcBenchSuite.swift`: GC pause and old-generation growth benchmark (`--gc`, optional `--filter`, `--nursery-mb`, `--old-mb`, `--max-old-mb`, `--jit`).
-- `Sources/ChamoisTest262/main.swift`: Parallel Test262 conformance runner (`--suite`, `--filter`, `--exclude`, `--failures`, `--samples`, `--aot`, `--jit`, `--fuel`, `--nursery-kb`, `--expect-failures`, `--write-failures`, `--debug-statements`, `--debug-hook`).
+- `Sources/ChamoisTest262/main.swift`: Parallel Test262 conformance runner (`--suite`, `--filter`, `--exclude`, `--failures`, `--samples`, `--aot`, `--jit`, `--fuel`, `--nursery-kb`, `--vm new|fork|snapshot`, `--expect-failures`, `--write-failures`, `--debug-statements`, `--debug-hook`).
 - `Tests/test262-expected-failures.txt`: The Test262 tests that fail now. The CI gate fails when a different test fails, or when a test of the list passes (then remove it from the list).
 - `scripts/fetch-test262.sh`: Clones pinned `tc39/test262` checkout into `.test262/` (git-ignored).
 - `Tests/ChamoisTests/ChamoisTests.swift`: Swift Testing suite covering interpreter, AOT parity, UBSan, `gcStress`, Swift classes, seam types, and JSON.
@@ -148,6 +150,9 @@ swift run -c release chamois-bench --gc
 # Test262 regression gate (CI runs the same command)
 swift run -c release chamois-test262 --suite built-ins --suite language --exclude built-ins/Temporal/ \
   --expect-failures Tests/test262-expected-failures.txt
+# The same gate with forked VMs and with VMs from .chsnap data (CI runs both)
+swift run -c release chamois-test262 --suite built-ins --suite language --exclude built-ins/Temporal/ \
+  --expect-failures Tests/test262-expected-failures.txt --vm fork
 # The same gate with a small nursery and no fuel limit (CI runs 4, 8, and 16 KiB, with and without --jit)
 swift run -c release chamois-test262 --suite built-ins --suite language --exclude built-ins/Temporal/ \
   --expect-failures Tests/test262-expected-failures.txt --nursery-kb 4 --fuel 0

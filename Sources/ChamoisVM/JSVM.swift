@@ -1269,6 +1269,10 @@ public final class JSVM: GCRootVisitor {
 
     /// Permanently old-gen intrinsic roots (visited only on major GC).
     var oldIntrinsicRoots: [JSValue] = []
+    /// The runs of code that installed built-in functions after the bootstrap, in order.
+    var builtinInstallLog: [BuiltinInstallRun] = []
+    /// The shapes that mark the kinds of Web objects (`makeUniqueWebShape`), by kind.
+    var webShapeIds: [String: UInt32] = [:]
     var tempRoots = RawRootStack()
 
     // Host object table (flat O(1) index-addressed ARC storage + raw C pointer mirror)

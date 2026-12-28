@@ -173,6 +173,19 @@ jobs:
             done
           done
 
+      # The same gate with VMs that come from a checkpoint and from .chsnap data. This finds state
+      # of a VM that they do not keep.
+      - name: Test262 with forked and restored VMs
+        timeout-minutes: 10
+        run: |
+          bin="$(swift build -c release --show-bin-path)/chamois-test262"
+          for source in fork snapshot; do
+            echo "== VMs: ${source}"
+            "$bin" --suite built-ins --suite language --exclude built-ins/Temporal/ \
+              --expect-failures Tests/test262-expected-failures.txt --failures 20 \
+              --vm "$source" --fuel 0
+          done
+
       # ChamoisJSI builds against ReactCommon/jsi of a pinned React Native commit. The tests run a
       # second time with a minor GC on every allocation.
       - name: JSI conformance tests

@@ -36,6 +36,56 @@ let nurseryKBOverride: Int? = {
     return kb
 }()
 
+/// `--vm fork`: fork each test VM from one checkpoint. `--vm snapshot`: restore each test VM from
+/// `.chsnap` data. The results must be the same as with new VMs (`--vm new`, the default). This
+/// finds state that a checkpoint or a snapshot does not keep.
+enum TestVMSource: String {
+    case new, fork, snapshot
+
+    static let current: TestVMSource = {
+        let args = CommandLine.arguments
+        guard let i = args.firstIndex(of: "--vm") else { return .new }
+        guard i + 1 < args.count, let source = TestVMSource(rawValue: args[i + 1]) else {
+            FileHandle.standardError.write(Data("Error: --vm needs new, fork, or snapshot\n".utf8))
+            exit(2)
+        }
+        return source
+    }()
+
+    private static let sharedCheckpoint = Result { try newVM().checkpoint() }
+    private static let sharedSnapshot = Result {
+        let vm = newVM()
+        // New property names, and built-in groups that are not in the usual order: the restored
+        // functions must use the atoms and the roots of this VM (`BuiltinBindings`).
+        let warmup = try JSCompiler.compile("""
+            (() => {
+                const o = {};
+                for (let i = 0; i < 300; i++) o["warmup" + i] = i;
+                return [typeof Atomics.add, typeof WeakRef, typeof Iterator.from, typeof Reflect.ownKeys, typeof Intl.PluralRules];
+            })();
+            """, moduleName: "<warmup>")
+        _ = try vm.run(vm.loadModule(warmup))
+        return try vm.serializeSnapshot()
+    }
+
+    private static func newVM() -> JSVM {
+        JSVM(nurseryBytes: testNurseryBytes(default: 4 * 1024 * 1024), oldSemiSpaceBytes: 32 * 1024 * 1024)
+    }
+
+    static func make() throws -> JSVM {
+        switch current {
+        case .new:
+            return newVM()
+        case .fork:
+            return try sharedCheckpoint.get().fork()
+        case .snapshot:
+            let vm = try JSVM(snapshotData: sharedSnapshot.get(), options: .init(verifyChecksum: false))
+            vm.dynamicCodeCompiler = .javaScript
+            return vm
+        }
+    }
+}
+
 /// The nursery size of a test VM whose default size is `defaultBytes`.
 func testNurseryBytes(default defaultBytes: Int) -> Int {
     nurseryKBOverride.map { $0 * 1024 } ?? defaultBytes
@@ -1439,7 +1489,12 @@ func runSingleTest(
         return .fail("Expected parse/early \(meta.negativeType ?? "Error"), but compiled cleanly")
     }
 
-    let vm = JSVM(nurseryBytes: testNurseryBytes(default: 4 * 1024 * 1024), oldSemiSpaceBytes: 32 * 1024 * 1024)
+    let vm: JSVM
+    do {
+        vm = try TestVMSource.make()
+    } catch {
+        return .fail("Cannot make the test VM: \(error)")
+    }
     if debugHookMode {
         vm.onDebugEvent = { _, _, _, _ in true }
         vm.setDebuggerEnabled(true)
@@ -1655,6 +1710,9 @@ while argIdx < args.count {
         break
     case "--nursery-kb":
         // Read by `nurseryKBOverride`.
+        argIdx += 1
+    case "--vm":
+        // Read by `TestVMSource.current`.
         argIdx += 1
     case "--exclude":
         // Skips the tests whose path (relative to `test/`) contains the text. Repeatable.

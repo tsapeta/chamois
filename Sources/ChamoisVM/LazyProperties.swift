@@ -397,6 +397,7 @@ extension JSVM {
         activeLazyGroupTargetRootIdx = targetIdx
         activeLazyGroupKeyPrefix = group.keyPrefix
         activeLazyGroupFnIndex = 0
+        if let prefix = group.keyPrefix { recordBuiltinInstall(prefix) }
         defer {
             cStateDirty = true
             activeLazyGroup = prevGroup

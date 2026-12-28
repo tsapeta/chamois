@@ -687,6 +687,7 @@ public extension JSVM {
     func installWebGlobals(options: WebGlobalsOptions = .default) throws -> JSEventLoop {
         try withBoundary {
             let loop = ensureEventLoop()
+            recordBuiltinInstall(options.enableFetch ? BuiltinInstallRun.web : BuiltinInstallRun.webWithoutFetch)
             if options.installTimers {
                 try loop.timers.install(on: self)
             }
@@ -700,11 +701,10 @@ public extension JSVM {
             if options.enableFetch {
                 try installFetchGlobals(
                     session: options.urlSession,
-                    eventLoop: loop,
                     urlParamsProtoRoot: urlParamsProtoRoot,
                     urlParamsShapeId: urlParamsShapeId
                 )
-                try installWebSocketGlobal(eventLoop: loop)
+                try installWebSocketGlobal()
             }
             for id in webStartId..<nativeFunctions.count {
                 let uid = UInt32(id)
@@ -851,13 +851,16 @@ extension JSVM {
     }
 
     func makeUniqueWebShape(tag: String) -> UInt32 {
+        if let known = webShapeIds[tag] { return known }
         let markerAtom = internAtom("\(JSVM.internalPrefix)web_\(tag)")
-        return shapes.transitionAdd(
+        let shape = shapes.transitionAdd(
             from: shapes.rootShapeId,
             atomId: markerAtom,
             inlineCap: ShapeTable.allInline,
             unique: true
         ).nextShape
+        webShapeIds[tag] = shape
+        return shape
     }
 }
 
@@ -2361,7 +2364,6 @@ extension JSVM {
 
     func installFetchGlobals(
         session customSession: URLSession?,
-        eventLoop: JSEventLoop,
         urlParamsProtoRoot: Int,
         urlParamsShapeId: UInt32
     ) throws {
@@ -3070,6 +3072,8 @@ extension JSVM {
                 }
                 task.resume()
             } else {
+                // The loop of the VM that calls `fetch`: a forked VM uses this function too.
+                let eventLoop = vm.ensureEventLoop()
                 eventLoop.beginAsyncOp()
                 let entry = StreamingFetchEntry(
                     eventLoop: eventLoop,

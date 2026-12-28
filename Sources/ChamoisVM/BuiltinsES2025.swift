@@ -1492,6 +1492,7 @@ extension JSVM {
             return vm.tempRoot(at: valIdx)
         }, name: "__ch_add_disposable", length: 3)
         try defineBuiltin(.object(globalObject), name: "__ch_add_disposable", value: addDispFn, attrs: .builtinMethod)
+        let addDispRoot = pinOldIntrinsicRoot(addDispFn)
 
         // __ch_dispose_sync(stack, hasErr, err)
         let disposeSyncFn = try registerNativeFunction({ vm, _, args in
@@ -1538,6 +1539,7 @@ extension JSVM {
             return .undefined
         }, name: "__ch_dispose_sync", length: 3)
         try defineBuiltin(.object(globalObject), name: "__ch_dispose_sync", value: disposeSyncFn, attrs: .builtinMethod)
+        let disposeSyncRoot = pinOldIntrinsicRoot(disposeSyncFn)
 
         // DisposableStack & AsyncDisposableStack
         let dsStackAtom = internAtom("\u{E002}@@ds_stack")
@@ -1583,7 +1585,7 @@ extension JSVM {
             defer { vm.popTempRoots(to: mark) }
             try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: dsStateAtom, value: .number(1), attrs: [.writable])
             let stack = vm.getProperty(vm.tempRoot(at: mark), atomId: dsStackAtom)
-            _ = try vm.call(disposeSyncFn, thisVal: .undefined, args: [stack, .bool(false), .undefined])
+            _ = try vm.call(vm.getOldIntrinsicRoot(disposeSyncRoot), thisVal: .undefined, args: [stack, .bool(false), .undefined])
             return .undefined
         }, name: "dispose", length: 0)
         try defineBuiltin(dsProtoVal, name: "dispose", value: dsDisposeFn, attrs: .builtinMethod)
@@ -1599,7 +1601,7 @@ extension JSVM {
             let vIdx = vm.pushTempRoot(val)
             defer { vm.popTempRoots(to: mark) }
             let stack = vm.getProperty(vm.tempRoot(at: mark), atomId: dsStackAtom)
-            return try vm.call(addDispFn, thisVal: .undefined, args: [stack, vm.tempRoot(at: vIdx), .bool(false)])
+            return try vm.call(vm.getOldIntrinsicRoot(addDispRoot), thisVal: .undefined, args: [stack, vm.tempRoot(at: vIdx), .bool(false)])
         }, name: "use", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(dsProtoVal, name: "adopt", value: try registerNativeFunction({ vm, thisVal, args in
@@ -1839,7 +1841,7 @@ extension JSVM {
             let vIdx = vm.pushTempRoot(val)
             defer { vm.popTempRoots(to: mark) }
             let stack = vm.getProperty(vm.tempRoot(at: mark), atomId: dsStackAtom)
-            return try vm.call(addDispFn, thisVal: .undefined, args: [stack, vm.tempRoot(at: vIdx), .bool(true)])
+            return try vm.call(vm.getOldIntrinsicRoot(addDispRoot), thisVal: .undefined, args: [stack, vm.tempRoot(at: vIdx), .bool(true)])
         }, name: "use", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(adsProtoVal, name: "adopt", value: try registerNativeFunction({ vm, thisVal, args in

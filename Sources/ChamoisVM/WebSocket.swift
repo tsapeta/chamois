@@ -237,7 +237,7 @@ private extension JSVM {
 // MARK: - Opt-in WebSocket Global Installation
 
 extension JSVM {
-    func installWebSocketGlobal(eventLoop: JSEventLoop) throws {
+    func installWebSocketGlobal() throws {
         if isCallable(getGlobal("WebSocket")) { return }
 
         let wsProtoPtr = try allocObjectCell(inlineCap: 16, proto: objectProto, oldGen: true)
@@ -617,6 +617,7 @@ extension JSVM {
 
             // Allocate host object first with a placeholder box? Allocate box after pinning the JS object!
             // Create temporary placeholder root, then replace immediately on the same VM thread before starting worker.
+            let eventLoop = vm.ensureEventLoop()
             let placeholderRoot = vm.pinRoot(.undefined)
             let listenersObjPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
             let listenersRoot = vm.pinRoot(.object(listenersObjPtr))

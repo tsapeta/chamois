@@ -68,11 +68,8 @@ public final class VMCheckpoint: @unchecked Sendable {
     let reFlagsAtomId: UInt32
     let lastIndexAtomId: UInt32
     let dateShapeId: UInt32
-    let defaultPromiseCtor: JSValue
-    let promiseShapeId: UInt32
-    let promiseRecShapeId: UInt32
-    let pristinePromiseProtoShape: UInt32
-    let pristinePromiseProtoCtorSlot: UInt32
+    let builtinFacts: BuiltinFacts
+    let promiseHooks: PromiseHooks
 
     let nextSymbolId: UInt32
     let globalSymbolRegistry: [String: JSValue]
@@ -120,6 +117,8 @@ public final class VMCheckpoint: @unchecked Sendable {
     let activeRealmTypedArraysGroup: LazyPropertyGroup?
     let externalMemoryPressureBytes: Int
     let oldIntrinsicRoots: [JSValue]
+    let builtinInstallLog: [BuiltinInstallRun]
+    let webShapeIds: [String: UInt32]
     let moduleImportMetas: [String: JSValue]
     let moduleNamespaceCache: [String: JSValue]
     let intlBackings: [UInt32: JSIntlBacking]
@@ -305,11 +304,8 @@ public final class VMCheckpoint: @unchecked Sendable {
         self.reFlagsAtomId = vm.reFlagsAtomId
         self.lastIndexAtomId = vm.lastIndexAtomId
         self.dateShapeId = vm.dateShapeId
-        self.defaultPromiseCtor = vm.defaultPromiseCtor
-        self.promiseShapeId = vm.promiseShapeId
-        self.promiseRecShapeId = vm.promiseRecShapeId
-        self.pristinePromiseProtoShape = vm.pristinePromiseProtoShape
-        self.pristinePromiseProtoCtorSlot = vm.pristinePromiseProtoCtorSlot
+        self.builtinFacts = BuiltinFacts(of: vm)
+        self.promiseHooks = PromiseHooks(of: vm)
 
         self.nextSymbolId = vm.nextSymbolId
         self.globalSymbolRegistry = vm.globalSymbolRegistry
@@ -391,6 +387,8 @@ public final class VMCheckpoint: @unchecked Sendable {
         }
         self.externalMemoryPressureBytes = vm.externalMemoryPressureBytes
         self.oldIntrinsicRoots = vm.oldIntrinsicRoots
+        self.builtinInstallLog = vm.builtinInstallLog
+        self.webShapeIds = vm.webShapeIds
         self.moduleImportMetas = vm.moduleImportMetas
         self.moduleNamespaceCache = vm.moduleNamespaceCache
         self.intlBackings = vm.intlBackings
@@ -737,11 +735,8 @@ extension JSVM {
         reFlagsAtomId = cp.reFlagsAtomId
         lastIndexAtomId = cp.lastIndexAtomId
         dateShapeId = cp.dateShapeId
-        defaultPromiseCtor = cp.defaultPromiseCtor
-        promiseShapeId = cp.promiseShapeId
-        promiseRecShapeId = cp.promiseRecShapeId
-        pristinePromiseProtoShape = cp.pristinePromiseProtoShape
-        pristinePromiseProtoCtorSlot = cp.pristinePromiseProtoCtorSlot
+        cp.builtinFacts.apply(to: self)
+        cp.promiseHooks.apply(to: self)
         hasPendingJSException = false
 
         nextSymbolId = cp.nextSymbolId
@@ -800,20 +795,13 @@ extension JSVM {
         pristineRegExpCtorShape = cp.pristineRegExpCtorShape
         regExpResultExpandoShapeId = cp.regExpResultExpandoShapeId
         regExpProtoAccessorsMutated = cp.regExpProtoAccessorsMutated
-        // Conservative reset of derived fast-path slots on cross-VM restore (recomputed below if needed).
-        regExpCtorSpeciesSlot = .max
-        regExpCtorSpeciesGetterId = CH_NO_ACCESSOR_FN
-        pristineIteratorProtoIterSlot = .max
-        asyncGenShapeId = 0
-        asyncAwaitMarkerShapeId = 0
-        agFinishNativeId = .max
-        dvByteLengthAccId = CH_NO_ACCESSOR_FN
-        dvByteOffsetAccId = CH_NO_ACCESSOR_FN
         cStateDirty = true
 
         // lazyPropertyTables and realms were restored together in step 5.
         externalMemoryPressureBytes = cp.externalMemoryPressureBytes
         oldIntrinsicRoots = cp.oldIntrinsicRoots
+        builtinInstallLog = cp.builtinInstallLog
+        webShapeIds = cp.webShapeIds
         moduleImportMetas = cp.moduleImportMetas
         moduleNamespaceCache = cp.moduleNamespaceCache
         intlBackings = cp.intlBackings
@@ -1016,7 +1004,6 @@ extension JSVM {
             memset(buf, 0, Int(CH_SHAPE_VIEW_CACHE_SIZE) * MemoryLayout<ChShapeViewEntry>.stride)
         }
         statePtr.pointee.nurserySettled = 0
-        statePtr.pointee.toPropKeyAtom = internAtom("__ch_to_prop_key")
 
         let zeroTuple: (UnsafeMutableRawPointer, Int) -> Void = { ptr, size in
             _ = memset(ptr, 0, size)
