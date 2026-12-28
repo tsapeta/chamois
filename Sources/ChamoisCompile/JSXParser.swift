@@ -150,6 +150,11 @@ final class JSXTokenStream {
         self.lexer.skipHashbangIfNeeded()
     }
 
+    /// A second stream over the source of `other`, without a copy of the source.
+    init(rescanning other: JSXTokenStream, isTypeScript: Bool) {
+        self.lexer = Lexer(utf8Bytes: other.lexer.bytes, isTypeScript: isTypeScript)
+    }
+
     func token(at index: Int) -> Token {
         ensure(through: index)
         if index < tokens.count {

@@ -3466,7 +3466,7 @@ public struct Parser {
                 isArrowHeader = tsIsArrowHeaderFromLParen()
             } else if isJSX {
                 if let info = jsxScanMatchingRParenInfo(from: pos) {
-                    let tailStream = JSXTokenStream(sourceText, isTypeScript: false)
+                    let tailStream = JSXTokenStream(rescanning: jsxStream!, isTypeScript: false)
                     tailStream.lexer.restore(info.afterClosePos)
                     let afterTok = tailStream.token(at: 0)
                     isArrowHeader = afterTok.kind == .arrow && afterTok.line == info.closeLine

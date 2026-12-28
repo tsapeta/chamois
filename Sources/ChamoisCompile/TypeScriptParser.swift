@@ -605,7 +605,7 @@ extension Parser {
         guard current.kind == .lParen else { return false }
         if isJSX {
             guard let info = jsxScanMatchingRParenInfo(from: pos) else { return false }
-            let tailStream = JSXTokenStream(sourceText, isTypeScript: true)
+            let tailStream = JSXTokenStream(rescanning: jsxStream!, isTypeScript: true)
             tailStream.lexer.restore(info.afterClosePos)
             let firstAfter = tailStream.token(at: 0)
             if firstAfter.kind == .arrow && firstAfter.line == info.closeLine {

@@ -26,6 +26,7 @@ import Foundation
 /// compiler declares `__ch_` lexical names where they are initialized, with no TDZ slot.
 extension JSCompiler {
     static func scalarReplaceObjectLiterals(in body: [Stmt], params: [String], restParam: String?) -> [Stmt] {
+        guard ScalarReplacementPass.hasObjectLiteralDeclaration(body) else { return body }
         var pass = ScalarReplacementPass()
         for p in params { pass.declCount[p, default: 0] += 1 }
         if let restParam { pass.declCount[restParam, default: 0] += 1 }
@@ -44,6 +45,8 @@ private struct ScalarReplacementPass {
     var declCount: [String: Int] = [:]
     /// Every name that appears anywhere inside a nested function or class.
     var nestedNames: Set<String> = []
+    /// Names with a use in the function that is not `name.key` (see `fieldAccessKeys`).
+    var escapingNames: Set<String> = []
     var hasWith = false
     var budget = maxBindings
     var nextId = 0
@@ -51,46 +54,64 @@ private struct ScalarReplacementPass {
 
     // MARK: - Function-wide facts
 
+    static func hasObjectLiteralDeclaration(_ body: [Stmt]) -> Bool {
+        var found = false
+        for s in body where !found {
+            srVisitStmt(s, intoFunctions: false, onExpr: { _ in false }, onStmt: { st in
+                if case .varDecl(let kind, _, let initExpr?) = st, kind == .constKind || kind == .letKind {
+                    switch initExpr {
+                    case .object, .objectRich: found = true
+                    default: break
+                    }
+                }
+                return !found
+            })
+        }
+        return found
+    }
+
     mutating func collect(_ s: Stmt) {
-        var counts = declCount
-        var nested = nestedNames
-        var with = hasWith
         srVisitStmt(s, intoFunctions: false, onExpr: { e in
             switch e {
             case .functionExpr, .classExpr:
-                srDeepNames(e, into: &nested)
+                srDeepNames(e, into: &nestedNames)
                 return false
+            case .member(.identifier, _):
+                return false
+            case .identifier(let name),
+                 .call(.member(.identifier(let name), _), _),
+                 .unary(.deleteOp, .member(.identifier(let name), _)),
+                 .optionalChain(.member(.identifier(let name), _), _):
+                escapingNames.insert(name)
+                return true
             default:
                 return true
             }
         }, onStmt: { st in
             switch st {
             case .varDecl(_, let name, _):
-                counts[name, default: 0] += 1
+                declCount[name, default: 0] += 1
             case .funcDecl(let name, _, _, _, _, _, _, _, _):
-                counts[name, default: 0] += 1
-                srDeepNamesStmt(st, into: &nested)
+                declCount[name, default: 0] += 1
+                srDeepNamesStmt(st, into: &nestedNames)
                 return false
             case .classDecl(let name, _, _, _, _, _):
-                counts[name, default: 0] += 1
-                srDeepNamesStmt(st, into: &nested)
+                declCount[name, default: 0] += 1
+                srDeepNamesStmt(st, into: &nestedNames)
                 return false
             case .tryCatch(_, let catchVar, _, _, _):
-                if let catchVar { counts[catchVar, default: 0] += 1 }
+                if let catchVar { declCount[catchVar, default: 0] += 1 }
             case .forInStmt(true, _, .identifier(let name), _, _),
                  .forOfStmt(true, _, .identifier(let name), _, _),
                  .forAwaitOfStmt(true, _, .identifier(let name), _, _):
-                counts[name, default: 0] += 1
+                declCount[name, default: 0] += 1
             case .withStmt:
-                with = true
+                hasWith = true
             default:
                 break
             }
             return true
         })
-        declCount = counts
-        nestedNames = nested
-        hasWith = with
     }
 
     // MARK: - Statement lists
@@ -112,13 +133,23 @@ private struct ScalarReplacementPass {
             }
         }
         var i = 0
+        // The names in `stmts[..<earlierCount]`.
+        var earlierNames: Set<String> = []
+        var earlierCount = 0
+        func isMentionedEarlier(_ name: String) -> Bool {
+            while earlierCount < i {
+                srDeepNamesStmt(stmts[earlierCount], into: &earlierNames)
+                earlierCount += 1
+            }
+            return earlierNames.contains(name)
+        }
         while i < stmts.count {
             if case .varDecl(let kind, let name, let initExpr?) = stmts[i],
                kind == .constKind || kind == .letKind,
                let entries = Self.staticEntries(initExpr),
                entries.count <= budget,
                isCandidateName(name),
-               !stmts[..<i].contains(where: { srMentions(name, inStmt: $0) }),
+               !isMentionedEarlier(name),
                !entries.contains(where: { srMentions(name, inExpr: $0.1) }),
                let usedKeys = Self.fieldAccessKeys(name, keys: Set(entries.map { $0.0 }), in: stmts[(i + 1)...]) {
                 let id = nextId
@@ -190,7 +221,7 @@ private struct ScalarReplacementPass {
     // MARK: - Checks
 
     func isCandidateName(_ name: String) -> Bool {
-        return declCount[name] == 1 && !nestedNames.contains(name) && !name.hasPrefix("__ch_") &&
+        return declCount[name] == 1 && !nestedNames.contains(name) && !escapingNames.contains(name) && !name.hasPrefix("__ch_") &&
             !name.hasPrefix("$ch_") && name != "arguments" && name != "eval"
     }
 
@@ -278,61 +309,34 @@ private func srMentions(_ name: String, inExpr e: Expr) -> Bool {
     return names.contains(name)
 }
 
-private func srMentions(_ name: String, inStmt s: Stmt) -> Bool {
-    var names: Set<String> = []
-    srDeepNamesStmt(s, into: &names)
-    return names.contains(name)
-}
-
 /// Adds every identifier and declared name in `e`, including those of nested functions and classes.
 func srDeepNames(_ e: Expr, into names: inout Set<String>) {
-    var acc = names
-    srVisitExpr(e, intoFunctions: true, onExpr: { x in
-        switch x {
-        case .identifier(let n):
-            acc.insert(n)
-        case .functionExpr(let name, let params, _, let rest, _, _, _, _, _, _, _, _, _):
-            if let name { acc.insert(name) }
-            for p in params { acc.insert(p) }
-            if let rest { acc.insert(rest) }
-        case .classExpr(let name, _, let ctor, let methods, _, _):
-            if let name { acc.insert(name) }
-            for m in (ctor.map { [$0] } ?? []) + methods {
-                for p in m.params { acc.insert(p) }
-                if let r = m.restParam { acc.insert(r) }
-            }
-        default:
-            break
-        }
-        return true
-    }, onStmt: { st in
-        srAddDeclaredNames(st, into: &acc)
-        return true
-    })
-    names = acc
+    srVisitExpr(e, intoFunctions: true, onExpr: { srAddNames($0, into: &names); return true },
+                onStmt: { srAddDeclaredNames($0, into: &names); return true })
 }
 
 func srDeepNamesStmt(_ s: Stmt, into names: inout Set<String>) {
-    var acc = names
-    srVisitStmt(s, intoFunctions: true, onExpr: { x in
-        var inner: Set<String> = []
-        switch x {
-        case .identifier(let n):
-            acc.insert(n)
-        case .functionExpr, .classExpr:
-            // srDeepNames visits the same node; collect its declared names there.
-            srDeepNames(x, into: &inner)
-            acc.formUnion(inner)
-            return false
-        default:
-            break
+    srVisitStmt(s, intoFunctions: true, onExpr: { srAddNames($0, into: &names); return true },
+                onStmt: { srAddDeclaredNames($0, into: &names); return true })
+}
+
+private func srAddNames(_ e: Expr, into names: inout Set<String>) {
+    switch e {
+    case .identifier(let n):
+        names.insert(n)
+    case .functionExpr(let name, let params, _, let rest, _, _, _, _, _, _, _, _, _):
+        if let name { names.insert(name) }
+        for p in params { names.insert(p) }
+        if let rest { names.insert(rest) }
+    case .classExpr(let name, _, let ctor, let methods, _, _):
+        if let name { names.insert(name) }
+        for m in (ctor.map { [$0] } ?? []) + methods {
+            for p in m.params { names.insert(p) }
+            if let r = m.restParam { names.insert(r) }
         }
-        return true
-    }, onStmt: { st in
-        srAddDeclaredNames(st, into: &acc)
-        return true
-    })
-    names = acc
+    default:
+        break
+    }
 }
 
 private func srAddDeclaredNames(_ st: Stmt, into acc: inout Set<String>) {

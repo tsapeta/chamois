@@ -219,7 +219,7 @@ public struct Lexer {
         var braceFrames: [BraceFrame]
     }
 
-    private let bytes: [UInt8]
+    let bytes: [UInt8]
     private let isTypeScript: Bool
     private let lazySkipFunctions: Bool
     private let stackGuard: StackGuard?

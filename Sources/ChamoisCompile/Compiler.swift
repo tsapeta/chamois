@@ -583,7 +583,7 @@ public final class JSCompiler {
         var closureTargets: [Int] = []
         var closureIndex: [Int: Int] = [:]
         var numICs: UInt16 = 0
-        var locals: [Local] = []
+        var locals = LocalTable()
         var upvalues: [UpvalueRef] = []
         var trackDebugLocals: Bool = false
         var debugLocals: [DebugScopeTable.LocalEntry] = []
@@ -784,7 +784,7 @@ public final class JSCompiler {
                     }
                 }
             }
-            locals.removeLast(locals.count - count)
+            locals.truncate(to: count)
         }
 
         func isTopLevelConst(_ name: String) -> Bool {
@@ -872,20 +872,12 @@ public final class JSCompiler {
         }
 
         func lookupLocal(_ name: String) -> Local? {
-            for l in locals.reversed() where l.name == name {
-                return l
-            }
-            return nil
+            locals.index(of: name).map { locals[$0] }
         }
 
         func lookupLocalIndexAtCurrentDepth(_ name: String) -> Int? {
-            for i in stride(from: locals.count - 1, through: 0, by: -1) {
-                if locals[i].depth < scopeDepth { return nil }
-                if locals[i].depth == scopeDepth && locals[i].name == name {
-                    return i
-                }
-            }
-            return nil
+            // Variables of inner scopes are gone, so the innermost one is the only candidate.
+            locals.index(of: name).flatMap { locals[$0].depth == scopeDepth ? $0 : nil }
         }
 
         private func nextUpvalueIndex() -> UInt8 {
@@ -1330,7 +1322,6 @@ public final class JSCompiler {
         var nestedIdents: Set<String> = []
         var mutatedIdents: Set<String> = []
         var nestedMutated: Set<String> = []
-        var hoistedFuncReferenced: Set<String> = []
         var hasWithOrLazy = false
         // Loop head bindings whose writes in the loop head do not count as mutations (see the
         // `.forStmt` and `.forInStmt` / `.forOfStmt` cases).
@@ -1612,9 +1603,7 @@ public final class JSCompiler {
         // already initialized before every closure that captures it, so it needs no UpvalCell.
         for s in stmts {
             if case .funcDecl(let fname, _, _, _, let body, _, _, _, _) = s {
-                let before = nestedIdents
                 body.forEach { scanStmt($0, inNested: true) }
-                hoistedFuncReferenced.formUnion(nestedIdents.subtracting(before))
                 let canUnbox = !hasParamSplit
                     && !paramNames.contains(fname)
                     && seenTopFuncDecls.insert(fname).inserted
@@ -1632,9 +1621,7 @@ public final class JSCompiler {
                 case .funcDecl(let fname, _, _, _, let body, _, _, _, _):
                     if skipTopFuncDecls { return }
                     mutatedIdents.insert(fname)
-                    let before = nestedIdents
                     body.forEach { scanStmt($0, inNested: true) }
-                    hoistedFuncReferenced.formUnion(nestedIdents.subtracting(before))
                 case .block(let sub), .seq(let sub):
                     prescanHoistedFuncs(sub, skipTopFuncDecls: false)
                 case .labeled(_, let body), .withStmt(_, let body):
@@ -1660,6 +1647,8 @@ public final class JSCompiler {
             for s in list { visit(s) }
         }
         prescanHoistedFuncs(stmts, skipTopFuncDecls: true)
+        // Only the bodies of hoisted functions were scanned until here.
+        let hoistedFuncReferenced = nestedIdents
         for s in stmts {
             if case .funcDecl = s { continue }
             scanStmt(s, inNested: false)
@@ -3972,7 +3961,7 @@ public final class JSCompiler {
     /// the variables, loops, and labels of the `try` statement.
     private func emitFinallyCopy(_ body: [Stmt], scope: FuncBuilder.TryContext, fb: FuncBuilder) throws {
         let saved = (locals: fb.locals, loops: fb.loopStack, scopeDepth: fb.scopeDepth, withDepth: fb.localWithDepth, labels: fb.activeLabels)
-        fb.locals.removeSubrange(min(scope.localsCount, fb.locals.count)...)
+        fb.locals.truncate(to: scope.localsCount)
         fb.loopStack.removeSubrange(scope.loopDepth...)
         fb.scopeDepth = scope.scopeDepth
         fb.localWithDepth = scope.localWithDepth
