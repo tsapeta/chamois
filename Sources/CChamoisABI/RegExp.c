@@ -3,7 +3,8 @@
  *
  * Three-tier execution on ASCII inputs (with automatic fallback to ICU for
  * non-ASCII inputs or unsupported Unicode/lookbehind patterns):
- *   Tier 0: Literal / icase-literal / class+ / never-match fast paths (memchr/memmem).
+ *   Tier 0: Literal / icase-literal / class+ / never-match fast paths (memchr/memmem),
+ *           and linear patterns, which need no backtracking (`ChReLinear`).
  *   Tier 1: Bounded 64-state pre-compiled ASCII DFA (O(N) table lookup).
  *   Tier 2: Compact bytecode backtracking VM with fused repeat loops,
  *           required-literal / first-byte pre-filters, and exact ECMA-262
@@ -1876,6 +1877,36 @@ typedef enum {
     CH_RE_FAST_TRIM,
 } ChReFastKind;
 
+/*
+ * A linear pattern: a sequence of steps, where each step matches from `min` to `max` characters of one set.
+ * `linear_compile` accepts a pattern only when each step can match in one way: after a loop, no shorter
+ * match of the loop lets the next steps match, because they do not accept a character of the loop. So a
+ * match needs one pass and no backtracking.
+ * @ref LLP 0001#regexp-tiers -- the result is always the one of the backtracking machine
+ * Examples: `\?.*$`, `\/\d+$`, `^(\w+)=(.*)$`, `<[^>]+>`.
+ */
+#define CH_RE_LINEAR_STEPS 16
+#define CH_RE_LINEAR_CAPTURES 8
+
+typedef struct {
+    uint64_t set[2];
+    uint32_t min;
+    uint32_t max; /* CH_RE_INF: no limit */
+} ChReLinearStep;
+
+typedef struct {
+    uint8_t count;
+    uint8_t bol;      /* `^` before the first step */
+    uint8_t eol;      /* `$` after the last step */
+    uint8_t backward; /* With `$` and without `^`: the match is found from the end of the text. */
+    uint8_t ascii_only; /* No step accepts a non-ASCII character: the pattern also runs on WTF-8 bytes. */
+    uint8_t edge[CH_RE_LINEAR_STEPS + 1]; /* CH_RE_EDGE_... before step i, and after the last step */
+    /* Capture c + 1 is the text from the start of step first[c] to the start of step last[c]. */
+    uint8_t first[CH_RE_LINEAR_CAPTURES];
+    uint8_t last[CH_RE_LINEAR_CAPTURES];
+    ChReLinearStep steps[CH_RE_LINEAR_STEPS];
+} ChReLinear;
+
 struct ChRegex {
     uint64_t id;           /* monotonic unique id for ABA-safe short-subject cache keys */
     uint8_t flags;
@@ -1907,6 +1938,9 @@ struct ChRegex {
     uint32_t fast_class_idx;
     uint32_t fast_class_min;
     uint32_t fast_class_max;
+
+    /* Tier 0: the steps of a linear pattern (optional) */
+    ChReLinear *linear;
 
     /* Tier-1 DFA (optional) */
     ChRegexDfa *dfa;
@@ -2413,10 +2447,293 @@ static void classify_fast_path(ChRegex *re, const ReParser *p, int32_t root) {
     re->fast_wb_end = has_wb_e;
 }
 
+/* ============================================================================
+ * Linear Patterns (Tier 0)
+ * ============================================================================ */
+
+enum { CH_RE_EDGE_NONE = 0, CH_RE_EDGE_WORD, CH_RE_EDGE_NOT_WORD };
+
+static inline int linear_sets_overlap(const ChReLinearStep *a, const ChReLinearStep *b) {
+    return ((a->set[0] & b->set[0]) | (a->set[1] & b->set[1])) != 0;
+}
+
+/* The set of a node that matches one character. Returns 0 for other nodes. */
+static int linear_char_set(const ReParser *p, const ReNode *n, uint64_t set[2], uint8_t *asciiOnly) {
+    set[0] = set[1] = 0;
+    switch (n->kind) {
+    case NODE_CHAR:
+        if (n->val < 0 || n->val >= 128) return 0;
+        mask_add_char(set, (uint32_t)n->val, (n->flags & CH_RE_FLAG_ICASE) != 0);
+        return 1;
+    case NODE_DOT:
+        mask_add_dot(set, (n->flags & CH_RE_FLAG_DOTALL) != 0);
+        *asciiOnly = 0;
+        return 1;
+    case NODE_CLASS:
+        set[0] = p->masks[n->val].m[0];
+        set[1] = p->masks[n->val].m[1];
+        if (p->masks[n->val].non_ascii_mode != 0) *asciiOnly = 0;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Adds the steps of a node. `lazy` has one bit for each step with a lazy loop. Returns 0 when the pattern is
+ * not a sequence of steps. */
+static int linear_add(ChReLinear *l, uint32_t *lazy, const ReParser *p, int32_t id) {
+    const ReNode *n = &p->nodes[id];
+    switch (n->kind) {
+    case NODE_EMPTY:
+        return 1;
+    case NODE_SEQ:
+        for (int32_t c = n->child; c >= 0; c = p->nodes[c].next) {
+            if (!linear_add(l, lazy, p, c)) return 0;
+        }
+        return 1;
+    case NODE_CAPTURE:
+        if (n->val < 1 || n->val > CH_RE_LINEAR_CAPTURES) return 0;
+        l->first[n->val - 1] = l->count;
+        if (!linear_add(l, lazy, p, n->child)) return 0;
+        l->last[n->val - 1] = l->count;
+        return 1;
+    case NODE_BOL:
+        if ((n->flags & CH_RE_FLAG_MULTILINE) != 0 || l->count != 0 || l->edge[0] != CH_RE_EDGE_NONE) return 0;
+        l->bol = 1;
+        return 1;
+    case NODE_EOL:
+        if ((n->flags & CH_RE_FLAG_MULTILINE) != 0) return 0;
+        l->eol = 1;
+        return 1;
+    case NODE_WB:
+    case NODE_NWB:
+        if (l->eol || l->edge[l->count] != CH_RE_EDGE_NONE) return 0;
+        l->edge[l->count] = n->kind == NODE_WB ? CH_RE_EDGE_WORD : CH_RE_EDGE_NOT_WORD;
+        return 1;
+    default:
+        break;
+    }
+    if (l->eol || l->count == CH_RE_LINEAR_STEPS) return 0;
+    ChReLinearStep *step = &l->steps[l->count];
+    step->min = 1;
+    step->max = 1;
+    if (n->kind == NODE_QUANT) {
+        step->min = n->min_rep;
+        step->max = n->max_rep;
+        if (!n->greedy && n->min_rep != n->max_rep) *lazy |= 1u << l->count;
+        if (n->child < 0) return 0;
+        n = &p->nodes[n->child];
+    }
+    if (!linear_char_set(p, n, step->set, &l->ascii_only)) return 0;
+    if ((step->set[0] | step->set[1]) == 0) return 0;
+    l->count++;
+    return 1;
+}
+
+/* A shorter match of loop `i` never lets the steps after it match. */
+static int linear_loop_is_exact(const ChReLinear *l, uint32_t i) {
+    const ChReLinearStep *loop = &l->steps[i];
+    int canFail = l->eol;
+    for (uint32_t j = i + 1; j <= l->count; j++) {
+        if (l->edge[j] != CH_RE_EDGE_NONE || (j < l->count && l->steps[j].min > 0)) canFail = 1;
+    }
+    if (!canFail) return 1;
+    for (uint32_t j = i + 1; j < l->count; j++) {
+        if (linear_sets_overlap(loop, &l->steps[j])) return 0;
+        if (l->steps[j].min > 0) return 1;
+    }
+    if (l->eol) return 1;
+    /* Only `\b` and `\B` follow. No place between two characters of the loop is a word edge when all its
+     * characters are word characters, or none is. The place before its first character can be an edge. */
+    if (loop->min == 0) return 0;
+    uint64_t word[2] = {0, 0};
+    mask_add_word(word);
+    const int allWord = ((loop->set[0] & ~word[0]) | (loop->set[1] & ~word[1])) == 0;
+    const int noWord = ((loop->set[0] & word[0]) | (loop->set[1] & word[1])) == 0;
+    if (!allWord && !noWord) return 0;
+    for (uint32_t j = i + 1; j <= l->count; j++) {
+        if (l->edge[j] == CH_RE_EDGE_NOT_WORD) return 0;
+    }
+    return 1;
+}
+
+/* Fills `out` when the pattern is linear. */
+static int linear_compile(ChReLinear *out, const ReParser *p, int32_t root) {
+    if (p->has_modifiers || p->has_non_ascii_char || p->has_lookbehind) return 0;
+    if (p->total_captures > CH_RE_LINEAR_CAPTURES) return 0;
+    ChReLinear l;
+    memset(&l, 0, sizeof(l));
+    l.ascii_only = 1;
+    uint32_t lazy = 0;
+    if (!linear_add(&l, &lazy, p, root) || l.count == 0) return 0;
+    /* The DFA reports "always matches" for these patterns (`ch_re_inline_fast_info`). */
+    if (p->nodes[root].can_empty && !l.eol) return 0;
+
+    for (uint32_t i = 0; i < l.count; i++) {
+        ChReLinearStep *step = &l.steps[i];
+        if ((lazy & (1u << i)) == 0) continue;
+        if (i + 1u == l.count) {
+            /* The last lazy loop stops as soon as possible, or it must reach the end of the text. */
+            if (l.edge[l.count] != CH_RE_EDGE_NONE) return 0;
+            if (!l.eol) step->max = step->min;
+            continue;
+        }
+        const ChReLinearStep *next = &l.steps[i + 1u];
+        if (next->min == 0) return 0;
+        if (!linear_sets_overlap(step, next)) continue;
+        /* `.*?x` at the end: the loop stops at the first `x`. */
+        if (i + 2u != l.count || step->min != 0 || next->max != 1 || l.eol ||
+            l.edge[i + 1u] != CH_RE_EDGE_NONE || l.edge[i + 2u] != CH_RE_EDGE_NONE) {
+            return 0;
+        }
+        step->set[0] &= ~next->set[0];
+        step->set[1] &= ~next->set[1];
+    }
+    for (uint32_t i = 0; i < l.count; i++) {
+        if (l.steps[i].min != l.steps[i].max && !linear_loop_is_exact(&l, i)) return 0;
+    }
+
+    /* The same rule in the other direction, for all steps but the first: it takes as many characters as
+     * possible, which gives the first start of a match. */
+    l.backward = l.eol && !l.bol && l.edge[0] == CH_RE_EDGE_NONE;
+    for (uint32_t i = 1; l.backward && i < l.count; i++) {
+        if (l.steps[i].min == l.steps[i].max) continue;
+        uint32_t j = i;
+        while (j-- > 0) {
+            if (linear_sets_overlap(&l.steps[i], &l.steps[j])) l.backward = 0;
+            if (l.steps[j].min > 0) break;
+            /* A match can start inside the loop when all steps before it are optional. It is a longer
+             * match that decides the start, but `\b` or `\B` can refuse the longer match. */
+            if (l.edge[j + 1u] != CH_RE_EDGE_NONE) l.backward = 0;
+        }
+    }
+    *out = l;
+    return 1;
+}
+
+static inline int linear_edge_matches(uint8_t edge, const uint8_t *s, size_t len, size_t pos) {
+    const int before = pos > 0 && ch_re_is_word(s[pos - 1u]);
+    const int after = pos < len && ch_re_is_word(s[pos]);
+    return (before != after) == (edge == CH_RE_EDGE_WORD);
+}
+
+/* Matches all steps from `pos`. marks[i] is the start of step i, and marks[count] the end of the match.
+ * After a failure, `*retry` is the next start that can match. */
+static inline int linear_match_at(
+    const ChReLinear *l, const uint8_t *s, size_t len, size_t pos, uint32_t *marks, size_t *retry
+) {
+    const size_t start = pos;
+    size_t next = pos + 1u;
+    const uint32_t count = l->count;
+    for (uint32_t i = 0; i < count; i++) {
+        const ChReLinearStep *step = &l->steps[i];
+        marks[i] = (uint32_t)pos;
+        if (__builtin_expect(l->edge[i] != CH_RE_EDGE_NONE, 0) && !linear_edge_matches(l->edge[i], s, len, pos)) {
+            goto fail;
+        }
+        if (step->max == 1u) {
+            if (pos < len && mask_test(step->set, s[pos])) pos++;
+            else if (step->min != 0) goto fail;
+            continue;
+        }
+        const size_t limit = step->max < len - pos ? pos + step->max : len;
+        const size_t end = ch_re_skip_mask(step->set, s, limit, pos);
+        /* Each start inside an unlimited first loop gives the same end of the loop, and fails there too. */
+        if (i == 0 && step->max == CH_RE_INF && end > next) next = end;
+        if (end - pos < step->min) goto fail;
+        pos = end;
+    }
+    if (__builtin_expect(l->edge[count] != CH_RE_EDGE_NONE, 0) && !linear_edge_matches(l->edge[count], s, len, pos)) {
+        goto fail;
+    }
+    if (l->eol && pos != len) goto fail;
+    marks[count] = (uint32_t)pos;
+    return 1;
+fail:
+    *retry = next > start ? next : start + 1u;
+    return 0;
+}
+
+/* The search for a pattern that ends with `$`, from the end of the text to its start. */
+static inline int linear_match_from_end(
+    const ChReLinear *l, const uint8_t *s, size_t len, size_t start_pos, uint32_t *marks
+) {
+    size_t pos = len;
+    marks[l->count] = (uint32_t)len;
+    for (uint32_t i = l->count; i-- > 0;) {
+        const ChReLinearStep *step = &l->steps[i];
+        if (__builtin_expect(l->edge[i + 1u] != CH_RE_EDGE_NONE, 0) &&
+            !linear_edge_matches(l->edge[i + 1u], s, len, pos)) {
+            return 0;
+        }
+        const size_t limit = step->max < pos - start_pos ? pos - step->max : start_pos;
+        const size_t end = pos;
+        while (pos > limit && mask_test(step->set, s[pos - 1u])) pos--;
+        if (end - pos < step->min) return 0;
+        marks[i] = (uint32_t)pos;
+    }
+    return 1;
+}
+
+/* The next start that can match: a character of `first_mask`. Returns `len` when there is none. */
+static inline size_t linear_next_start(const ChRegex *re, const uint8_t *s, size_t len, size_t pos) {
+    if (re->first_single_byte < 0) return ch_re_find_mask(re->first_mask, s, len, pos);
+    const uint8_t byte = (uint8_t)re->first_single_byte;
+    if (len - pos > 32u) {
+        const uint8_t *hit = (const uint8_t *)memchr(s + pos, byte, len - pos);
+        return hit ? (size_t)(hit - s) : len;
+    }
+    while (pos < len && s[pos] != byte) pos++;
+    return pos;
+}
+
+/* Runs a linear pattern on ASCII text (or on WTF-8 text when `ascii_only` is set). */
+static int32_t ch_re_exec_linear(
+    const ChRegex *re,
+    const uint8_t *s,
+    size_t len,
+    size_t start_pos,
+    int32_t sticky,
+    int32_t *out_caps,
+    int32_t out_caps_len
+) {
+    const ChReLinear *l = re->linear;
+    uint32_t marks[CH_RE_LINEAR_STEPS + 1];
+    size_t retry = 0;
+    if (l->backward) {
+        if (!linear_match_from_end(l, s, len, start_pos, marks)) return 0;
+        if (sticky && marks[0] != start_pos) return 0;
+    } else if (l->bol || sticky) {
+        if (l->bol && start_pos != 0) return 0;
+        if (!linear_match_at(l, s, len, start_pos, marks, &retry)) return 0;
+    } else {
+        size_t pos = start_pos;
+        for (;;) {
+            if (re->has_first_mask) {
+                pos = linear_next_start(re, s, len, pos);
+                if (pos >= len) return 0;
+            } else if (pos > len) {
+                return 0;
+            }
+            if (linear_match_at(l, s, len, pos, marks, &retry)) break;
+            pos = retry;
+        }
+    }
+    if (out_caps && out_caps_len >= 2) {
+        out_caps[0] = (int32_t)marks[0];
+        out_caps[1] = (int32_t)marks[l->count];
+        for (int32_t c = 1; c < re->num_captures && c * 2 + 1 < out_caps_len; c++) {
+            out_caps[c * 2] = (int32_t)marks[l->first[c - 1]];
+            out_caps[c * 2 + 1] = (int32_t)marks[l->last[c - 1]];
+        }
+    }
+    return 1;
+}
+
 /* Partition ASCII [0..127] into equivalence classes so structurally identical short subjects
  * share cached match spans/captures without losing exact literal, boundary, or class semantics. */
 static void build_alphabet(ChRegex *re, const ReParser *p) {
-    if (re->fast_kind != CH_RE_FAST_NONE) return;
+    if (re->fast_kind != CH_RE_FAST_NONE || re->linear) return;
     if ((re->flags & CH_RE_FLAG_ICASE) != 0) return;
     if (p->has_modifiers || p->has_non_ascii_char || p->has_lookbehind) return;
     if (re->num_captures > 12 || re->code_len < 8 || re->code_len > 1024 || re->mask_count > 64) return;
@@ -2605,9 +2922,17 @@ ChRegex *ch_re_compile(const uint8_t *pattern, size_t pattern_len, uint8_t flags
 
     /* Tier 0 fast-path classification */
     classify_fast_path(re, &p, root);
+    if (re->fast_kind == CH_RE_FAST_NONE) {
+        ChReLinear linear;
+        if (linear_compile(&linear, &p, root)) {
+            re->linear = (ChReLinear *)malloc(sizeof(ChReLinear));
+            if (re->linear) *re->linear = linear;
+        }
+    }
 
     /* Tier 1 DFA (when Tier 0 didn't already specialize it) */
-    if (re->fast_kind == CH_RE_FAST_NONE && !p.has_modifiers && !p.has_non_ascii_char && !p.has_lookbehind) {
+    if (re->fast_kind == CH_RE_FAST_NONE && !re->linear && !p.has_modifiers && !p.has_non_ascii_char &&
+        !p.has_lookbehind) {
         re->dfa = dfa_build(&p, root);
     }
 
@@ -2631,6 +2956,7 @@ ChRegex *ch_re_compile(const uint8_t *pattern, size_t pattern_len, uint8_t flags
 
 void ch_re_free(ChRegex *re) {
     if (!re) return;
+    free(re->linear);
     free(re->dfa);
     free(re->alphabet);
     free(re->code);
@@ -4384,6 +4710,7 @@ int32_t ch_re_exec_ascii(
         }
         return r;
     }
+    if (re->linear) return ch_re_exec_linear(re, input, input_len, start_pos, sticky, out_caps, out_caps_len);
 
     /* Short-subject equivalence-class match cache (covers both Tier-1 DFA and Tier-2 VM) */
     int short_cache_active = 0;
@@ -4598,6 +4925,15 @@ int32_t ch_re_test_ascii(
         if (r == 1) {
             if (out_start) *out_start = ms;
             if (out_end) *out_end = me;
+        }
+        return r;
+    }
+    if (re->linear) {
+        int32_t span[2];
+        const int32_t r = ch_re_exec_linear(re, input, input_len, start_pos, sticky, span, 2);
+        if (r == 1) {
+            if (out_start) *out_start = span[0];
+            if (out_end) *out_end = span[1];
         }
         return r;
     }
@@ -5891,6 +6227,9 @@ static int32_t ch_re_exec_utf8(
             out_caps[1] = me;
         }
         return r;
+    }
+    if (re->linear && re->linear->ascii_only) {
+        return ch_re_exec_linear(re, input, input_len, start_pos, sticky, out_caps, out_caps_len);
     }
 
     size_t dfa_start = 0;

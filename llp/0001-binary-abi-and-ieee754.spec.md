@@ -63,6 +63,14 @@ All C11 code (`Dispatch.c`, `GC.c`, `JSON.c`, `RegExp.c`, `Platform.c`, and `AOT
 
 `ch_js_math_pow` is the only power function (`**`, `Math.pow`, constant arguments in compiled code). It computes squares as `x * x` and square roots with `sqrt`, as fdlibm does. The `pow` of a C library can differ from these exact results in the last bit.
 
+## RegExp Tiers
+
+`RegExp.c` runs a pattern in the first tier that accepts it. Each tier must give the same match and the same captures as the backtracking machine (tier 2), which is the reference:
+
+- **Tier 0:** literals, one character class, and linear patterns (`ChReLinear`). A pattern is linear when it is a sequence of character sets with repeat counts and when no loop can stop early: the next steps, up to the first step that must match, do not accept a character of the loop. Then one pass finds the match, and there is no backtracking. A linear pattern that ends with `$` runs from the end of the text when the same rule is true in that direction. `linear_compile` has the rules for lazy loops, `\b`, and `\B`.
+- **Tier 1:** a DFA for patterns without captures, or as a filter that finds the start of a match.
+- **Tier 2:** the backtracking machine.
+
 ## Source Positions and Debugger Markers
 
 - **Position tables:** The compiler emits one `Stmt.sourcePos` marker for each statement, and `SourcePositionTable` records `(pc, line, column)` for the first instruction of the statement. A function declaration is hoisted, so it gets no table entry and no debugger marker: a breakpoint on its line moves to the next statement, and a step does not stop on it. Compiler passes that move, insert, or remove instructions must keep `pc` values of the table correct.
