@@ -5120,10 +5120,10 @@ public final class JSVM: GCRootVisitor {
         let curArr = tempRoot(at: arrIdx)
         let curVal = tempRoot(at: valIdx)
         syncToC()
-        if ch_set_elem_fast(statePtr, curArr.raw, JSValue.number(Double(index)).raw, curVal.raw) != 0 {
-            return
-        }
+        let stored = ch_set_elem_fast(statePtr, curArr.raw, JSValue.number(Double(index)).raw, curVal.raw) != 0
+        // Also after a store: C can put a boxed double into the nursery.
         syncFromC()
+        if stored { return }
         arrPtr = tempRoot(at: arrIdx).asPtr!
         arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
         var kind = arrCell.pointee.header.aux

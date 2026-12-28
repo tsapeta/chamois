@@ -497,4 +497,30 @@ struct ArrayElementStorageTests {
             }
         }
     }
+
+    @Test("fill puts fractions into arrays of integers, and later allocations keep them", arguments: [false, true])
+    func fillWithFractions(gcStress: Bool) throws {
+        let source = """
+            const fill = () => {
+              const before = ["x", 0.5], list = [1, 2, "s"].fill(2.5, 1), ints = [1, 2].fill(7.75);
+              const after = [{ v: 7.25 }, 8.125, "é"];
+              return [list, ints, before, after[0].v, after[1]].join();
+            };
+            const seen = new Set();
+            for (let i = 0; i < 500; i++) seen.add(fill());
+            [...seen].join("|");
+            """
+        let expected = "1,2.5,2.5,7.75,7.75,x,0.5,7.25,8.125"
+        let bytecode = try JSCompiler.compile(source, moduleName: "fill.js")
+        let aotLib = try ClangAOTDriver.compileAndLoad(bytecode, ubsan: true)
+        defer { withExtendedLifetime(aotLib) {} }
+        for mode in ["interpreter", "JIT", "AOT"] {
+            let vm = JSVM(nurseryBytes: 64 * 1024, oldSemiSpaceBytes: 8 * 1024 * 1024)
+            vm.jitEnabled = mode == "JIT"
+            vm.heap.gcStress = gcStress
+            let loaded = try vm.loadModule(bytecode, sourceURL: "fill.js")
+            if mode == "AOT" { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
+            #expect(vm.readString(try vm.run(loaded)) == expected, "\(mode)")
+        }
+    }
 }
