@@ -9805,6 +9805,13 @@ static inline int ch_interp_native_stack_low(void) {
     return cur < low + margin;
 }
 
+/* True when the native stack has no room for one more call from C into script code. The first levels
+ * need no check. The limit is the same as in JSVM.callLocked: without optimization, one level of the
+ * fallback interpreter uses about 25 KiB, and a thread can have a stack of only 256 KiB. */
+static inline int ch_interp_nested_call_overflows(const ChVmState *vm) {
+    return vm->hostCallDepth >= 4u && ch_interp_native_stack_low();
+}
+
 static int32_t ch_interp_call_closure_nested(ChVmState *vm, uint32_t clOff, uint32_t fnId, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet) {
     const ChFuncMeta *fm = &vm->funcs[fnId];
     const uint32_t numRegs = fm->numRegs;
@@ -9941,7 +9948,7 @@ static int32_t ch_interp_iter_new_result(ChVmState *vm, uint32_t cap, int holes,
 static __attribute__((noinline)) int32_t ch_interp_array_iter(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
     CH_MARK_DIRECT_UNSTAMPED(vm);
     if (argc < 1u || vm->hasFuelLimit != 0 || vm->hostCallDepth >= vm->hostCallDepthMax ||
-        (vm->hostCallDepth >= 16u && ch_interp_native_stack_low()) || !ch_is_object(thisVal)) {
+        ch_interp_nested_call_overflows(vm) || !ch_is_object(thisVal)) {
         return CH_DISPATCH_FALLBACK;
     }
     uint8_t *cage = vm->cageBase;
@@ -10112,7 +10119,7 @@ static __attribute__((noinline)) int32_t ch_interp_gen_next(
     CH_MARK_DIRECT_UNSTAMPED(vm);
     if (fp == NULL || vm->genShapeId == 0 || vm->iterResultShape == 0 ||
         vm->hasFuelLimit != 0 || vm->hostCallDepth >= vm->hostCallDepthMax ||
-        (vm->hostCallDepth >= 16u && ch_interp_native_stack_low()) ||
+        ch_interp_nested_call_overflows(vm) ||
         !ch_is_object(thisVal)) {
         return CH_DISPATCH_FALLBACK;
     }
@@ -10296,7 +10303,7 @@ static __attribute__((noinline)) int32_t ch_interp_coll_for_each(
 ) {
     CH_MARK_DIRECT_UNSTAMPED(vm);
     if (argc < 1u || vm->hasFuelLimit != 0 || vm->hostCallDepth >= vm->hostCallDepthMax ||
-        (vm->hostCallDepth >= 16u && ch_interp_native_stack_low())) {
+        ch_interp_nested_call_overflows(vm)) {
         return CH_DISPATCH_FALLBACK;
     }
     const uint32_t isSet = (kind == CH_NATIVE_FAST_SET_FOR_EACH) ? 1u : 0u;
@@ -10509,7 +10516,7 @@ static __attribute__((noinline)) int32_t ch_interp_async_gen_next(
         vm->promiseShapeId == 0u || vm->promiseProto == 0u || vm->objectProto == 0u ||
         vm->agFinishNativeId == UINT32_MAX ||
         vm->hostCallDepth >= vm->hostCallDepthMax ||
-        (vm->hostCallDepth >= 16u && ch_interp_native_stack_low()) ||
+        ch_interp_nested_call_overflows(vm) ||
         !ch_is_object(thisVal)) {
         return CH_DISPATCH_FALLBACK;
     }
@@ -10594,7 +10601,7 @@ static __attribute__((noinline)) int32_t ch_interp_async_gen_resume(
         vm->asyncGenShapeId == 0u || vm->iterResultShape == 0u ||
         vm->agFinishNativeId == UINT32_MAX ||
         vm->hostCallDepth >= vm->hostCallDepthMax ||
-        (vm->hostCallDepth >= 16u && ch_interp_native_stack_low()) ||
+        ch_interp_nested_call_overflows(vm) ||
         !ch_is_object(args[0])) {
         return CH_DISPATCH_FALLBACK;
     }
@@ -10668,7 +10675,7 @@ static int32_t ch_interp_call_fn(
         return CH_DISPATCH_FALLBACK;
     }
     if (!ch_is_closure(fn) || ch_as_ptr(fn) == 0u || argc > UINT16_MAX || vm->hostCallDepth >= vm->hostCallDepthMax ||
-        (vm->hostCallDepth >= 16u && ch_interp_native_stack_low())) {
+        ch_interp_nested_call_overflows(vm)) {
         return CH_DISPATCH_FALLBACK;
     }
     const uint32_t clOff = ch_as_ptr(fn);

@@ -424,15 +424,23 @@ int ch_thread_stack_bounds(uintptr_t *outLow, size_t *outSize) {
     *outSize = (size_t)(high - low);
     return 1;
 #elif defined(__linux__)
-    pthread_attr_t attr;
-    if (pthread_getattr_np(pthread_self(), &attr) != 0) return 0;
-    void *addr = NULL;
-    size_t sz = 0;
-    int ok = (pthread_attr_getstack(&attr, &addr, &sz) == 0 && addr != NULL && sz > 0);
-    pthread_attr_destroy(&attr);
-    if (!ok) return 0;
-    *outLow = (uintptr_t)addr;
-    *outSize = sz;
+    /* pthread_getattr_np makes system calls, and it reads /proc/self/maps for the main thread. The
+     * stack of a thread does not move, so one call for each thread is sufficient. */
+    static _Thread_local uintptr_t low;
+    static _Thread_local size_t size;
+    if (size == 0) {
+        pthread_attr_t attr;
+        if (pthread_getattr_np(pthread_self(), &attr) != 0) return 0;
+        void *addr = NULL;
+        size_t sz = 0;
+        int ok = (pthread_attr_getstack(&attr, &addr, &sz) == 0 && addr != NULL && sz > 0);
+        pthread_attr_destroy(&attr);
+        if (!ok) return 0;
+        low = (uintptr_t)addr;
+        size = sz;
+    }
+    *outLow = low;
+    *outSize = size;
     return 1;
 #else
     return 0;

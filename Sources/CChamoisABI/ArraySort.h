@@ -376,7 +376,7 @@ static __attribute__((noinline)) int32_t ch_interp_array_sort(ChVmState *vm, ChC
     uint32_t fnId = 0u;
     if (cmp != CH_ETAG_UNDEFINED) {
         if (!ch_is_closure(cmp) || ch_as_ptr(cmp) == 0u || vm->hostCallDepth >= vm->hostCallDepthMax ||
-            (vm->hostCallDepth >= 16u && ch_interp_native_stack_low())) {
+            ch_interp_nested_call_overflows(vm)) {
             return CH_DISPATCH_FALLBACK;
         }
         fnId = ch_interp_prepare_closure_target(vm, fp, ip, ch_as_ptr(cmp), CH_FLAG_CLASS_CTOR, 1);
