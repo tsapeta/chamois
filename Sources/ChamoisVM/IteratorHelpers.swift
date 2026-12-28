@@ -144,20 +144,30 @@ extension JSVM {
         guard tempRoot(at: iterIdx).isObject || tempRoot(at: iterIdx).isClosure else {
             throw VMError.jsException("TypeError: Result of the Symbol.iterator method is not an object")
         }
-        let doneAtom = internAtom("done"), valueAtom = internAtom("value")
         let nextIdx = pushTempRoot(try getPropertyThrowing(tempRoot(at: iterIdx), atomId: internAtom("next")))
-        while true {
-            let step = try call(tempRoot(at: nextIdx), thisVal: tempRoot(at: iterIdx), args: [])
-            guard step.isObject || step.isClosure else {
-                throw VMError.jsException("TypeError: Iterator result is not an object")
-            }
-            let stepIdx = pushTempRoot(step)
-            if isTruthy(try getPropertyThrowing(tempRoot(at: stepIdx), atomId: doneAtom)) { break }
-            let value = try getPropertyThrowing(tempRoot(at: stepIdx), atomId: valueAtom)
+        while let value = try iteratorStepValue(iterIdx: iterIdx, nextIdx: nextIdx) {
             try arrayPush(arrayVal: tempRoot(at: outIdx), element: value)
-            popTempRoots(to: stepIdx)
         }
         return tempRoot(at: outIdx)
+    }
+
+    /// The next value of the iterator at the temp root `iterIdx`, or nil when the iterator is done.
+    /// `nextIdx` is the temp root of its `next` method. The value is not rooted.
+    func iteratorStepValue(iterIdx: Int, nextIdx: Int) throws -> JSValue? {
+        syncToC()
+        var value: UInt64 = 0
+        let status = ch_iterator_step(statePtr, tempRoot(at: iterIdx).raw, tempRoot(at: nextIdx).raw, &value)
+        syncFromC()
+        if status >= 0 { return status == 0 ? JSValue(raw: value) : nil }
+
+        let step = try call(tempRoot(at: nextIdx), thisVal: tempRoot(at: iterIdx), args: [])
+        guard step.isObject || step.isClosure else {
+            throw VMError.jsException("TypeError: Iterator result is not an object")
+        }
+        let stepIdx = pushTempRoot(step)
+        defer { popTempRoots(to: stepIdx) }
+        if isTruthy(try getPropertyThrowing(step, atomId: internAtom("done"))) { return nil }
+        return try getPropertyThrowing(tempRoot(at: stepIdx), atomId: internAtom("value"))
     }
 
     /// A copy of the array at the temp root `srcIdx`, or nil when the array has a hole or can have

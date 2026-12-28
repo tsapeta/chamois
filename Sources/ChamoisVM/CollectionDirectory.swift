@@ -51,7 +51,7 @@ final class JSCollectionTablesCopy {
 extension JSVM {
     /// The table of collection `id` when it has the kind `kind` (CH_COLL_KIND_*).
     @inline(__always)
-    private func collectionTable(_ id: UInt32, kind: UInt32) -> UnsafeMutablePointer<ChCollTable>? {
+    func collectionTable(_ id: UInt32, kind: UInt32) -> UnsafeMutablePointer<ChCollTable>? {
         guard let directory = statePtr.pointee.collCache, id <= statePtr.pointee.collCacheMask else { return nil }
         guard let t = directory[Int(id)].table, t.pointee.isSet == kind else { return nil }
         return t
@@ -103,17 +103,19 @@ extension JSVM {
     }
 
     /// Makes a new empty collection of the kind `kind`: its object (with the id in slot 0) and its
-    /// table. The caller must root the object.
-    func allocCollection(kind: UInt32) throws -> (object: JSValue, table: UnsafeMutablePointer<ChCollTable>) {
+    /// table. The prototype is at the temp root `protoIdx`, or it is the default one when `protoIdx`
+    /// is negative. The caller must root the object.
+    func allocCollection(kind: UInt32, protoIdx: Int = -1) throws -> (object: JSValue, table: UnsafeMutablePointer<ChCollTable>) {
         try collectForCollectionTablePressure()
         precondition(collectionShape != 0, "collection before the builtins")
         // The GC above can move the prototypes, so read the prototype after it.
-        let (proto, inlineCap) = switch kind {
+        let (defaultProto, inlineCap) = switch kind {
         case CH_COLL_KIND_MAP: (mapProto, CH_COLL_MAP_INLINE_CAP)
         case CH_COLL_KIND_SET: (setProto, CH_COLL_SET_INLINE_CAP)
         case CH_COLL_KIND_WEAKMAP: (weakMapProto, UInt32(4))
         default: (weakSetProto, UInt32(4))
         }
+        let proto = protoIdx >= 0 ? tempRoot(at: protoIdx).asPtr! : defaultProto
         let ptr = try allocObjectCell(inlineCap: UInt16(inlineCap), proto: proto)
         guard let t = ch_coll_create(statePtr, kind, ptr.raw) else {
             fatalError("Map or Set allocation failed")
@@ -127,7 +129,7 @@ extension JSVM {
         return (.object(ptr), t)
     }
 
-    /// Tells the C constructors whether they can make collections (`ch_coll_construct_empty`): the
+    /// Tells the C constructors whether they can make collections (`ch_coll_construct`): the
     /// next GC must look at the list of the new tables.
     func updateCollectionConstructorState() {
         statePtr.pointee.collYoungLimit = UInt64(heap.nurseryCapacityBytes)

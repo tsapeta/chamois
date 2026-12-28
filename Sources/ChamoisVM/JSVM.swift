@@ -841,6 +841,8 @@ public final class JSVM: GCRootVisitor {
     var pristineSetProtoShape: UInt32 = 0
     var pristineMapProtoIterSlot: UInt32 = .max
     var pristineSetProtoIterSlot: UInt32 = .max
+    var pristineMapProtoSetSlot: UInt32 = .max
+    var pristineSetProtoAddSlot: UInt32 = .max
     var pristineMapIterProtoShape: UInt32 = 0
     var pristineMapIterProtoNextSlot: UInt32 = .max
     var pristineSetIterProtoNextSlot: UInt32 = .max
@@ -2250,6 +2252,8 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.setProtoPristineShape = activeRealmId == 0 ? pristineSetProtoShape : 0
         statePtr.pointee.mapProtoIterSlot = activeRealmId == 0 ? pristineMapProtoIterSlot : .max
         statePtr.pointee.setProtoIterSlot = activeRealmId == 0 ? pristineSetProtoIterSlot : .max
+        statePtr.pointee.mapProtoSetSlot = activeRealmId == 0 ? pristineMapProtoSetSlot : .max
+        statePtr.pointee.setProtoAddSlot = activeRealmId == 0 ? pristineSetProtoAddSlot : .max
         statePtr.pointee.mapIterProtoPristineShape = activeRealmId == 0 ? pristineMapIterProtoShape : 0
         statePtr.pointee.setIterProtoPristineShape = activeRealmId == 0 ? defaultSetIterProtoShape : 0
         statePtr.pointee.mapIterProtoNextSlot = activeRealmId == 0 ? pristineMapIterProtoNextSlot : .max
@@ -11071,6 +11075,14 @@ public final class JSVM: GCRootVisitor {
         let hdr = heap.rawPtr(p).assumingMemoryBound(to: ChCellHeader.self)
         guard UInt32(hdr.pointee.kind) == CH_CELL_NATIVE_FN, (hdr.pointee.flags & UInt8(CH_FLAG_JSI_HOST_FN)) == 0 else { return }
         hdr.pointee.aux = UInt16(kind)
+    }
+
+    /// The CH_NATIVE_FAST_* kind of a native function, or CH_NATIVE_FAST_NONE for all other values.
+    func nativeFastKind(of fn: JSValue) -> UInt32 {
+        guard fn.isObject, let p = fn.asPtr, !p.isNull else { return CH_NATIVE_FAST_NONE }
+        let hdr = heap.rawPtr(p).load(as: ChCellHeader.self)
+        guard UInt32(hdr.kind) == CH_CELL_NATIVE_FN, (hdr.flags & UInt8(CH_FLAG_JSI_HOST_FN)) == 0 else { return CH_NATIVE_FAST_NONE }
+        return UInt32(hdr.aux)
     }
 
     /// Records a `CH_PIC_ARRAY_PROTO_INLINE` or `CH_PIC_STRING_PROTO_INLINE` entry when `atomId` is a

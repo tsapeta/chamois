@@ -671,7 +671,7 @@ typedef struct {
 #define CH_NATIVE_FAST_MATH_IMUL             174u
 #define CH_NATIVE_FAST_MATH_CLZ32            175u
 #define CH_NATIVE_FAST_TDZ_GET               176u /* __ch_tdz_get(value, name) */
-/* The constructors Map and Set (ch_coll_construct_empty). A call without `new` goes to Swift. */
+/* The constructors Map and Set (ch_coll_construct). A call without `new` goes to Swift. */
 #define CH_NATIVE_FAST_MAP_CTOR              177u
 #define CH_NATIVE_FAST_SET_CTOR              178u
 
@@ -2168,11 +2168,14 @@ struct ChVmState {
     /* Free tables, linked by ChCollTable.nextYoung. */
     ChCollTable *collPool;
     uint32_t collPoolCount;
-    /* 1 when C code can make a Map or Set (ch_coll_construct_empty): HeapCage knows that there are
+    /* 1 when C code can make a Map or Set (ch_coll_construct): HeapCage knows that there are
      * collections. The Swift constructor sets it, and a GC that leaves no collection clears it. */
     uint32_t collCtorReady;
     /* The value of collYoungBytes above which a new Map or Set starts a GC. */
     uint64_t collYoungLimit;
+    /* The slots of `set` in mapProtoPristineShape and of `add` in setProtoPristineShape, or UINT32_MAX. */
+    uint32_t mapProtoSetSlot;
+    uint32_t setProtoAddSlot;
 };
 
 static inline ChTryHandler *ch_frame_try_stack(const ChVmState *vm, const ChCallFrame *fp) {
@@ -2425,9 +2428,33 @@ void ch_coll_rebuild_free_ids(ChVmState *vm);
 void ch_coll_trim_pool(ChVmState *vm);
 /* Frees all tables and the directory. */
 void ch_coll_destroy_all(ChVmState *vm);
-/* `new Map()` and `new Set()` (`kind` is the CH_NATIVE_FAST_* kind of the constructor at cage offset
- * ctorOff) without an iterable. Returns 0 when Swift must do it. */
-int ch_coll_construct_empty(ChVmState *vm, uint32_t kind, uint32_t ctorOff, const uint64_t *args, uint32_t argc, uint64_t *outRet);
+/* `new Map(items)` and `new Set(items)` (`kind` is the CH_NATIVE_FAST_* kind of the constructor at cage
+ * offset ctorOff) without items, with an array, or with a collection of the same kind. Returns 0 when
+ * Swift must do it. */
+int ch_coll_construct(ChVmState *vm, uint32_t kind, uint32_t ctorOff, const uint64_t *args, uint32_t argc, uint64_t *outRet);
+/* Adds the elements of the array at cage offset arrOff to a table, from the index `from` on: the
+ * elements, or for a Map or WeakMap the [key, value] arrays. Returns the index of the first element that
+ * needs Swift (a hole, a getter, a BigInt key, an entry that is no array), or the length of the array.
+ * It runs no script code. */
+uint32_t ch_coll_add_array(ChVmState *vm, ChCollTable *t, uint32_t arrOff, uint32_t from);
+/* Copies the entries of a Map to a new Map, or of a Set to a new Set. */
+int ch_coll_copy_entries(ChVmState *vm, ChCollTable *dst, const ChCollTable *src);
+/* Dispatch.c: operations on collections and iterators that Collections.c and Swift use. None of them
+ * runs script code or a GC. Swift calls syncToC() before them. */
+/* Map.prototype.set, Set.prototype.add, ... on a table (a Set and a WeakSet have no value). Returns 0,
+ * with nothing changed, for a BigInt key, a key that a weak collection cannot hold, and no memory. */
+int ch_coll_add(ChVmState *vm, ChCollTable *t, uint64_t rawKey, uint64_t value);
+/* Makes the hash index of a table again, for its live entries. */
+int ch_coll_rebuild_index(const ChVmState *vm, ChCollTable *t);
+/* 1 when Map.prototype.set or Set.prototype.add of the main realm is the builtin. */
+int ch_coll_adder_is_intrinsic(const ChVmState *vm, uint32_t isSet);
+/* 1 when no script code runs in an iteration of the array, or of the Map or Set. */
+int ch_array_iterates_intrinsically(const ChVmState *vm, uint32_t arrOff);
+int ch_coll_iterates_intrinsically(const ChVmState *vm, uint64_t obj, uint32_t isSet);
+/* A step of an Array, Map, or Set iterator whose `next` is the builtin. Returns 1 when the iterator is
+ * done, 0 with *outVal set for a value (which can be a new array in the nursery), or -1, with nothing
+ * changed, when the caller must call `next`. */
+int ch_iterator_step(ChVmState *vm, uint64_t iter, uint64_t next, uint64_t *outVal);
 void chamois_interp_unfuse_copy(const uint32_t *src, uint32_t *dst, uint32_t codeLen);
 
 /* Opt-in runtime native JIT (ARM64 on macOS/Linux when CH_ENABLE_JIT=1; stubs elsewhere). */

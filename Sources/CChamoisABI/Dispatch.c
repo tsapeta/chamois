@@ -1551,9 +1551,27 @@ static int ch_interp_array_iter_next_is_intrinsic(const ChVmState *vm, const uin
     return nh.kind == CH_CELL_NATIVE_FN && (nh.flags & CH_FLAG_JSI_HOST_FN) == 0 && nh.aux == CH_NATIVE_FAST_ARRAY_ITER_NEXT;
 }
 
-/* Interpreter-only __ch_iter_close(iterator) for an array iterator whose prototype chain is the
- * main realm's pristine %ArrayIteratorPrototype%, %IteratorPrototype%, and Object.prototype: none
- * of them has `return`, so closing does nothing. */
+/* Slot `slot` of the object at `off`, inline or in the overflow array. Returns 0 when the object does
+ * not have the shape `shape`. */
+static int ch_interp_shape_slot(const uint8_t *cage, uint32_t off, uint32_t shape, uint32_t slot, uint32_t *outSv) {
+    ChObjectCell oc;
+    memcpy(&oc, cage + off, sizeof(oc));
+    if (oc.header.kind != CH_CELL_OBJECT || oc.header.extra != shape) return 0;
+    if (slot < oc.header.aux) {
+        memcpy(outSv, cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+        return 1;
+    }
+    if (oc.overflow == 0u) return 0;
+    ChSmallValueArrayCell ov;
+    memcpy(&ov, cage + oc.overflow, sizeof(ov));
+    const uint32_t ovIdx = slot - oc.header.aux;
+    if (ovIdx >= ov.header.extra) return 0;
+    memcpy(outSv, cage + oc.overflow + sizeof(ChSmallValueArrayCell) + (size_t)ovIdx * 4u, 4);
+    return 1;
+}
+
+/* 1 when the Map (isSet == 0) or Set (isSet == 1) `obj` has the main realm's pristine prototype, whose
+ * @@iterator is still the builtin, and no own properties. */
 static int ch_interp_coll_has_intrinsic_iter(const ChVmState *vm, const uint8_t *cage, uint64_t obj, uint32_t isSet) {
     const uint32_t protoOff = isSet ? vm->setProto : vm->mapProto;
     const uint32_t protoShape = isSet ? vm->setProtoPristineShape : vm->mapProtoPristineShape;
@@ -1565,21 +1583,8 @@ static int ch_interp_coll_has_intrinsic_iter(const ChVmState *vm, const uint8_t 
     ChObjectCell oc;
     memcpy(&oc, cage + off, sizeof(oc));
     if (oc.header.kind != CH_CELL_OBJECT || oc.header.extra != vm->collShape || oc.proto != protoOff) return 0;
-    ChObjectCell pc;
-    memcpy(&pc, cage + protoOff, sizeof(pc));
-    if (pc.header.kind != CH_CELL_OBJECT || pc.header.extra != protoShape) return 0;
     uint32_t sv;
-    if (iterSlot < pc.header.aux) {
-        memcpy(&sv, cage + protoOff + sizeof(ChObjectCell) + (size_t)iterSlot * 4u, 4);
-    } else {
-        if (pc.overflow == 0u) return 0;
-        ChSmallValueArrayCell ov;
-        memcpy(&ov, cage + pc.overflow, sizeof(ov));
-        const uint32_t ovIdx = iterSlot - pc.header.aux;
-        if (ovIdx >= ov.header.extra) return 0;
-        memcpy(&sv, cage + pc.overflow + sizeof(ChSmallValueArrayCell) + (size_t)ovIdx * 4u, 4);
-    }
-    return ch_unpack_sv(cage, sv) == expectedFn;
+    return ch_interp_shape_slot(cage, protoOff, protoShape, iterSlot, &sv) && ch_unpack_sv(cage, sv) == expectedFn;
 }
 
 static int ch_interp_coll_iter_next_is_intrinsic(const ChVmState *vm, const uint8_t *cage, uint32_t isSet) {
@@ -1603,6 +1608,9 @@ static int ch_interp_coll_iter_next_is_intrinsic(const ChVmState *vm, const uint
 
 static inline ChCollTable *ch_interp_coll_table(const ChVmState *vm, uint64_t recv, uint32_t isSet);
 
+/* Interpreter-only __ch_iter_close(iterator) for an array iterator whose prototype chain is the
+ * main realm's pristine %ArrayIteratorPrototype%, %IteratorPrototype%, and Object.prototype: none
+ * of them has `return`, so closing does nothing. */
 static int ch_interp_array_iter_close(const ChVmState *vm, uint64_t iterVal) {
     if (!ch_is_object(iterVal) || vm->pristineIteratorProtoShape == 0 || vm->objectProto == 0) {
         return 0;
@@ -2514,25 +2522,16 @@ static int ch_interp_coll_iter_next(ChVmState *vm, uint64_t iterVal, uint32_t is
     return 1;
 }
 
-/* The fused iterator step (L_x_iter_step): `helper(iter, next)` when helper is __ch_iter_step and
- * next is %ArrayIteratorPrototype%.next, %MapIteratorPrototype%.next, or %SetIteratorPrototype%.next.
- * Makes the iterator update without the { value, done } object, returning 1 when done, 0 with
- * *outVal set for a value, or -1 (with nothing changed) for every case that the canonical path must run. */
-static __attribute__((noinline)) int ch_interp_array_iter_step(ChVmState *vm, uint64_t helper, uint64_t iterVal, uint64_t next, uint64_t *outVal) {
+/* A step of an Array, Map, or Set iterator (see ch_iterator_step in DispatchABI.h). */
+static inline __attribute__((always_inline)) int ch_interp_iter_step(ChVmState *vm, uint64_t iterVal, uint64_t next, uint64_t *outVal) {
     CH_MARK_DIRECT_UNSTAMPED(vm);
-    if (vm->hasFuelLimit != 0 || !ch_is_object(helper) || !ch_is_object(next) || !ch_is_object(iterVal)) {
-        return -1;
-    }
+    if (vm->hasFuelLimit != 0 || !ch_is_object(next) || !ch_is_object(iterVal)) return -1;
     uint8_t *cage = vm->cageBase;
-    const uint32_t hOff = ch_as_ptr(helper), nOff = ch_as_ptr(next), itOff = ch_as_ptr(iterVal);
-    if (hOff == 0 || nOff == 0 || itOff == 0) return -1;
-    ChCellHeader hh, nh, ih;
-    memcpy(&hh, cage + hOff, sizeof(hh));
+    const uint32_t nOff = ch_as_ptr(next), itOff = ch_as_ptr(iterVal);
+    if (nOff == 0 || itOff == 0) return -1;
+    ChCellHeader nh, ih;
     memcpy(&nh, cage + nOff, sizeof(nh));
-    if (hh.kind != CH_CELL_NATIVE_FN || (hh.flags & CH_FLAG_JSI_HOST_FN) != 0 || hh.aux != CH_NATIVE_FAST_ITER_STEP ||
-        nh.kind != CH_CELL_NATIVE_FN || (nh.flags & CH_FLAG_JSI_HOST_FN) != 0) {
-        return -1;
-    }
+    if (nh.kind != CH_CELL_NATIVE_FN || (nh.flags & CH_FLAG_JSI_HOST_FN) != 0) return -1;
     if (nh.aux == CH_NATIVE_FAST_MAP_ITER_NEXT) {
         return ch_interp_coll_iter_step_raw(vm, iterVal, 0u, outVal);
     }
@@ -2590,6 +2589,24 @@ static __attribute__((noinline)) int ch_interp_array_iter_step(ChVmState *vm, ui
     memcpy(cage + itOff + sizeof(ChObjectCell) + 4u, &nextIdx, 4);
     *outVal = v;
     return 0;
+}
+
+/* The fused iterator step (L_x_iter_step): `helper(iter, next)` when helper is __ch_iter_step and
+ * next is %ArrayIteratorPrototype%.next, %MapIteratorPrototype%.next, or %SetIteratorPrototype%.next.
+ * Makes the iterator update without the { value, done } object, returning 1 when done, 0 with
+ * *outVal set for a value, or -1 (with nothing changed) for every case that the canonical path must run. */
+static __attribute__((noinline)) int ch_interp_array_iter_step(ChVmState *vm, uint64_t helper, uint64_t iterVal, uint64_t next, uint64_t *outVal) {
+    if (!ch_is_object(helper)) return -1;
+    const uint32_t hOff = ch_as_ptr(helper);
+    if (hOff == 0) return -1;
+    ChCellHeader hh;
+    memcpy(&hh, vm->cageBase + hOff, sizeof(hh));
+    if (hh.kind != CH_CELL_NATIVE_FN || (hh.flags & CH_FLAG_JSI_HOST_FN) != 0 || hh.aux != CH_NATIVE_FAST_ITER_STEP) return -1;
+    return ch_interp_iter_step(vm, iterVal, next, outVal);
+}
+
+int ch_iterator_step(ChVmState *vm, uint64_t iter, uint64_t next, uint64_t *outVal) {
+    return ch_interp_iter_step(vm, iter, next, outVal);
 }
 
 /* Interpreter-only Map.prototype.{keys,values,entries} and Set.prototype.{values,keys,entries}:
@@ -3862,6 +3879,58 @@ static int ch_interp_coll_op(ChVmState *vm, uint32_t kind, uint64_t thisVal, con
     default:
         return 0;
     }
+}
+
+int ch_coll_add(ChVmState *vm, ChCollTable *t, uint64_t rawKey, uint64_t value) {
+    uint8_t *cage = vm->cageBase;
+    uint64_t key = rawKey;
+    uint32_t hash;
+    int byAddress = 1;
+    if (t->isSet >= CH_COLL_KIND_WEAKMAP) {
+        if (!ch_interp_is_weak_key(cage, rawKey)) return 0;
+        hash = ch_coll_mix(rawKey);
+    } else if (!ch_interp_coll_key(cage, rawKey, &key, &hash, &byAddress)) {
+        return 0;
+    }
+    if (byAddress && !ch_interp_coll_refresh(vm, t)) return 0;
+    uint32_t slot = UINT32_MAX;
+    const int64_t pos = ch_interp_coll_find_slot(cage, t, key, hash, &slot);
+    const int hasValue = t->isSet == CH_COLL_KIND_MAP || t->isSet == CH_COLL_KIND_WEAKMAP;
+    if (pos < 0) return ch_interp_coll_append(vm, t, key, hash, byAddress, hasValue ? value : CH_ETAG_UNDEFINED, slot);
+    if (hasValue) {
+        t->entries[pos].value = value;
+        ch_coll_note_store(vm, t, (uint32_t)pos, 0u, value);
+    }
+    return 1;
+}
+
+int ch_coll_rebuild_index(const ChVmState *vm, ChCollTable *t) {
+    return ch_interp_coll_rebuild(vm, t);
+}
+
+int ch_coll_adder_is_intrinsic(const ChVmState *vm, uint32_t isSet) {
+    const uint8_t *cage = vm->cageBase;
+    const uint32_t protoOff = isSet ? vm->setProto : vm->mapProto;
+    const uint32_t shape = isSet ? vm->setProtoPristineShape : vm->mapProtoPristineShape;
+    const uint32_t slot = isSet ? vm->setProtoAddSlot : vm->mapProtoSetSlot;
+    uint32_t sv;
+    if (protoOff == 0u || shape == 0u || slot == UINT32_MAX || !ch_interp_shape_slot(cage, protoOff, shape, slot, &sv)) return 0;
+    if ((sv & CH_STAG_MASK) != CH_STAG_OBJECT || (sv & ~CH_STAG_MASK) == 0u) return 0;
+    ChCellHeader fn;
+    memcpy(&fn, cage + (sv & ~CH_STAG_MASK), sizeof(fn));
+    return fn.kind == CH_CELL_NATIVE_FN && (fn.flags & CH_FLAG_JSI_HOST_FN) == 0 &&
+        fn.aux == (isSet ? CH_NATIVE_FAST_SET_ADD : CH_NATIVE_FAST_MAP_SET);
+}
+
+int ch_array_iterates_intrinsically(const ChVmState *vm, uint32_t arrOff) {
+    ChArrayCell ac;
+    memcpy(&ac, vm->cageBase + arrOff, sizeof(ac));
+    return ch_interp_array_has_intrinsic_iter(vm, vm->cageBase, &ac) && ch_interp_array_iter_next_is_intrinsic(vm, vm->cageBase);
+}
+
+int ch_coll_iterates_intrinsically(const ChVmState *vm, uint64_t obj, uint32_t isSet) {
+    return ch_interp_coll_has_intrinsic_iter(vm, vm->cageBase, obj, isSet) &&
+        ch_interp_coll_iter_next_is_intrinsic(vm, vm->cageBase, isSet);
 }
 
 /* Interpreter-only String.prototype.split(sep) for an ASCII string receiver, a non-empty ASCII string

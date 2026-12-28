@@ -27,6 +27,8 @@ private let collectionConstructorScript = #"""
     // Subclasses, and prototypes from new.target.
     class M extends Map { constructor(...a) { super(...a); this.n = this.size; } get(k) { return "m" + super.get(k); } }
     class S extends Set { extra = [1]; has(v) { return !super.has(v); } }
+    class Counted extends Map { set(k, v) { return super.set(k, v + 1); } }
+    class Upper extends Set { add(v) { return super.add(String(v).toUpperCase()); } }
     function F() {}
     function G() {}
     G.prototype = 5;
@@ -34,9 +36,11 @@ private let collectionConstructorScript = #"""
       () => { const m = new M([[1, 2], [3, 4]]); return [m.n, m.get(1), m instanceof M, m instanceof Map, m.constructor === M, Object.keys(m).join()].join(); },
       () => { const m = new M(); m.set(1, 2); return [m.n, m.size, m.get(1)].join(); },
       () => { const s = new S([1, 2, 2]); return [s.extra.length, s.size, s.has(1), s instanceof S].join(); },
+      () => new Counted([[1, 2], ["a", 5]]), () => new Counted(new Map([[1, 2], ["a", 5]])), () => new Upper(["a", "b", "A"]), () => new Upper(new Set(["a", "b"])),
+      () => { const m = Reflect.construct(Map, [[[1, 2]]], Set); return [m instanceof Set, m instanceof Map, Map.prototype.get.call(m, 1), Map.prototype.has.call(m, 2)].join(); },
       () => { const m = Reflect.construct(Map, [], F); return [m instanceof F, m instanceof Map, Map.prototype.set.call(m, 1, 2) === m, Object.getPrototypeOf(m) === F.prototype].join(); },
       () => { const s = Reflect.construct(Set, [[1]], G); return [s instanceof Set, s.size].join(); },
-      () => Reflect.construct(Map, [], () => 1),
+      () => Reflect.construct(Map, [], () => 1), () => { class X { constructor() { return Reflect.construct(Set, [[7]], new.target); } } return String(Set.prototype.has.call(new X(), 7)); },
     ]);
 
     // Receivers of a different kind. The ids of a WeakRef and of a Map must not be equal.
@@ -136,7 +140,7 @@ private let collectionConstructorScript = #"""
 
 private let collectionConstructorExpected = #"""
     empty M{} | M{} | M{} | M{} | M{} | M{} | S{} | S{} | S{} | S{} | S{} | objectobjectobjectobject | TypeError | TypeError | TypeError | TypeError | TypeError | TypeError | TypeError | TypeError | TypeError | TypeError | TypeError | TypeError | TypeError | M{} | TypeError
-    classes 2,m2,true,true,true,n | 0,1,m2 | 1,2,false,true | true,false,true,true | true,1 | TypeError
+    classes 2,m2,true,true,true,n | 0,1,m2 | 1,2,false,true | M{1:3,'a':6} | M{1:3,'a':6} | S{'A','B'} | S{'A','B'} | TypeError | true,false,true,true | true,1 | TypeError | TypeError
     receivers 1000000000000 1000000000000 1000000000000 1000000000000 1000000000000 1000000000000 0100000000000 0100000000000 0100000000000 0100000000000 0010000000000 0010000000000 0001000000000 0001000000000 0000100000000
     properties p0,p1,p2,p4,p5,p6,p7,p828 | a,1,b,2,c,31 | 1undefined | 2,false | [{},{}][object Map][object Set]
     map from M{} | M{1:2} | M{'a':3,'b':2} | M{NaN:4,0:3} | M{1:undefined,undefined:undefined} | M{1:2,1.5:-0} | M{undefined:2,3:undefined} | M{'k':'v','x':'y'} | M{undefined:undefined} | TypeError | TypeError | TypeError | TypeError | M{'a':1,'b':{c}} | 25,675 | M{1:2} | M{0:5,1:6} | M{1:2,3:4} | M{1:2,undefined:undefined,1.5:2.5} | M{1:2,3:4}nnn | TypeErrornnr | M{1:2,'g':5,2:'new'} | M{1:2,'g':{},'late':1} | Mine | M{1:2,3:4} | M{1:2} | M{1:2}
