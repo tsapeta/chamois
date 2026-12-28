@@ -19,7 +19,7 @@ jobs:
   windows:
     name: Build & test (Windows ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -69,6 +69,9 @@ jobs:
 
       - name: Test
         shell: pwsh
+        # `swift test` prints its output only at the end here, and it can wait without end for a child
+        # process of a test process that crashed.
+        timeout-minutes: 40
         env:
           CHAMOIS_AOT_CONCURRENCY: 3
         run: |
