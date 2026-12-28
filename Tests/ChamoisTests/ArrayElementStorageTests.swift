@@ -492,10 +492,8 @@ struct ArrayElementStorageTests {
                     ? try vm.loadMappedModule(image.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }, sourceURL: "arrayelementstorage.js")
                     : try vm.loadModule(bytecode, sourceURL: "arrayelementstorage.js")
                 if mode == "AOT" { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
-                #expect(
-                    vm.readString(try vm.run(loaded)) == (gcStress ? arrayElementStorageStep11Expected : arrayElementStorageExpected),
-                    "\(mode), nursery: \(nurseryBytes), GC stress: \(gcStress)"
-                )
+                let difference = textDifference(vm.readString(try vm.run(loaded)), (gcStress ? arrayElementStorageStep11Expected : arrayElementStorageExpected))
+                #expect(difference == nil, "\(mode), nursery: \(nurseryBytes), GC stress: \(gcStress)")
             }
         }
     }

@@ -284,10 +284,8 @@ struct JSONToJSONTests {
                     ? try vm.loadMappedModule(image.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }, sourceURL: "jsontojson.js")
                     : try vm.loadModule(bytecode, sourceURL: "jsontojson.js")
                 if mode == "AOT" { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
-                #expect(
-                    vm.readString(try vm.run(loaded)) == jsonToJSONExpected,
-                    "\(mode), nursery: \(nurseryBytes), GC stress: \(gcStress)"
-                )
+                let difference = textDifference(vm.readString(try vm.run(loaded)), jsonToJSONExpected)
+                #expect(difference == nil, "\(mode), nursery: \(nurseryBytes), GC stress: \(gcStress)")
             }
         }
     }

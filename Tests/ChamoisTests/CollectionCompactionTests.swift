@@ -250,7 +250,8 @@ struct CollectionCompactionTests {
                     ? try vm.loadMappedModule(image.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }, sourceURL: "collection-compaction.js")
                     : try vm.loadModule(bytecode, sourceURL: "collection-compaction.js")
                 if mode == "AOT" { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
-                #expect(vm.readString(try vm.run(loaded)) == collectionCompactionExpected, "\(label)")
+                let difference = textDifference(vm.readString(try vm.run(loaded)), collectionCompactionExpected)
+                #expect(difference == nil, "\(label)")
                 checkTables(vm, label)
             }
         }

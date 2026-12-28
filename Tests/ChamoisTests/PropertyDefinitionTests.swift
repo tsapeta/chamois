@@ -130,10 +130,8 @@ struct PropertyDefinitionTests {
                     ? try vm.loadMappedModule(image.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }, sourceURL: "propertydefinition.js")
                     : try vm.loadModule(bytecode, sourceURL: "propertydefinition.js")
                 if mode == "AOT" { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
-                #expect(
-                    vm.readString(try vm.run(loaded)) == propertyDefinitionExpected,
-                    "\(mode), nursery: \(nurseryBytes), GC stress: \(gcStress)"
-                )
+                let difference = textDifference(vm.readString(try vm.run(loaded)), propertyDefinitionExpected)
+                #expect(difference == nil, "\(mode), nursery: \(nurseryBytes), GC stress: \(gcStress)")
             }
         }
     }

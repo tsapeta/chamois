@@ -56,7 +56,8 @@ struct CollectionTableMemoryTests {
             let loaded = try vm.loadModule(bytecode, sourceURL: "collections.js")
             if useAOT { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
             let gcsBefore = vm.heap.minorGCs
-            #expect(vm.readString(try vm.run(loaded)) == manyCollectionsExpected)
+            let difference = textDifference(vm.readString(try vm.run(loaded)), manyCollectionsExpected)
+            #expect(difference == nil)
             let gcs = vm.heap.minorGCs - gcsBefore
             #expect(gcs >= 10, "minor GCs: \(gcs), AOT: \(useAOT)")
             #expect(gcs <= 40, "minor GCs: \(gcs), AOT: \(useAOT)")
@@ -82,7 +83,8 @@ struct CollectionTableMemoryTests {
         let loaded = try vm.loadModule(bytecode, sourceURL: "collections.js")
         let majorBefore = vm.heap.majorGCs
         let minorBefore = vm.heap.minorGCs
-        #expect(vm.readString(try vm.run(loaded)) == manyCollectionsExpected)
+        let difference = textDifference(vm.readString(try vm.run(loaded)), manyCollectionsExpected)
+        #expect(difference == nil)
         let majors = vm.heap.majorGCs - majorBefore
         let minors = vm.heap.minorGCs - minorBefore
         #expect(majors >= 2, "major GCs: \(majors), minor GCs: \(minors)")

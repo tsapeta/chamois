@@ -241,10 +241,8 @@ struct TypedArrayFromTests {
                 vm.heap.gcStress = gcStress
                 let loaded = try vm.loadModule(bytecode, sourceURL: "typedarrays.js")
                 if mode == "AOT" { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
-                #expect(
-                    vm.readString(try vm.run(loaded)) == typedArrayFromExpected,
-                    "\(mode), nursery: \(nurseryBytes), GC stress: \(gcStress)"
-                )
+                let difference = textDifference(vm.readString(try vm.run(loaded)), typedArrayFromExpected)
+                #expect(difference == nil, "\(mode), nursery: \(nurseryBytes), GC stress: \(gcStress)")
             }
         }
     }

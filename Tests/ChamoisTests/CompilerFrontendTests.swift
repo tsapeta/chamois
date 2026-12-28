@@ -145,7 +145,8 @@ struct CompilerFrontendTests {
             vm.heap.gcStress = gcStress
             let loaded = try vm.loadModule(bytecode, sourceURL: "\(name).js")
             if let aot { try vm.registerAOTModule(aot, for: loaded) }
-            #expect(vm.readString(try vm.run(loaded)) == expected, "\(name), \(mode), AOT: \(aot != nil)")
+            let difference = textDifference(vm.readString(try vm.run(loaded)), expected)
+            #expect(difference == nil, "\(name), \(mode), AOT: \(aot != nil)")
         }
     }
 

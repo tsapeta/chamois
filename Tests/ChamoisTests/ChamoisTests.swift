@@ -10927,7 +10927,8 @@ struct ChamoisTests {
         let bytes = bc.serialized()
         let vm = JSVM()
         let loaded = try bytes.withUnsafeBytes { try vm.loadSerializedModule($0) }
-        #expect(vm.readString(try vm.run(loaded)) == expected)
+        let difference = textDifference(vm.readString(try vm.run(loaded)), expected)
+        #expect(difference == nil)
         // Verify cached RegExp flag strings survive major GC intact
         try vm.collectMajorGC()
         #expect(vm.readString(try vm.evaluate("new RegExp('abc', 'ig').flags + ':' + /xyz/gi.test('XYZ')")) == "gi:true")
@@ -11051,7 +11052,8 @@ struct ChamoisTests {
         let bytes = bc.serialized()
         let vm = JSVM()
         let loaded = try bytes.withUnsafeBytes { try vm.loadSerializedModule($0) }
-        #expect(vm.readString(try vm.run(loaded)) == expected)
+        let difference = textDifference(vm.readString(try vm.run(loaded)), expected)
+        #expect(difference == nil)
         #expect(vm.statePtr.pointee.numFuncs < 120)
         // Verify inline ChAccessorCell JS callables survive major GC intact
         try vm.collectMajorGC()

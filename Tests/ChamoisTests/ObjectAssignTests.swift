@@ -137,7 +137,8 @@ struct ObjectAssignTests {
                     ? try vm.loadMappedModule(image.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }, sourceURL: "object-assign.js")
                     : try vm.loadModule(bytecode, sourceURL: "object-assign.js")
                 if mode == "AOT" { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
-                #expect(vm.readString(try vm.run(loaded)) == objectAssignExpected, "\(mode), nursery: \(nurseryBytes), GC stress: \(gcStress)")
+                let difference = textDifference(vm.readString(try vm.run(loaded)), objectAssignExpected)
+                #expect(difference == nil, "\(mode), nursery: \(nurseryBytes), GC stress: \(gcStress)")
             }
         }
     }

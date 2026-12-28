@@ -170,10 +170,8 @@ struct CollectionConstructorTests {
                     ? try vm.loadMappedModule(image.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }, sourceURL: "collectionconstructor.js")
                     : try vm.loadModule(bytecode, sourceURL: "collectionconstructor.js")
                 if mode == "AOT" { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
-                #expect(
-                    vm.readString(try vm.run(loaded)) == collectionConstructorExpected,
-                    "\(mode), nursery: \(nurseryBytes), GC stress: \(gcStress)"
-                )
+                let difference = textDifference(vm.readString(try vm.run(loaded)), collectionConstructorExpected)
+                #expect(difference == nil, "\(mode), nursery: \(nurseryBytes), GC stress: \(gcStress)")
             }
         }
     }
