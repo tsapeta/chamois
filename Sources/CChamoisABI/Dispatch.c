@@ -8185,6 +8185,50 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
         *out = ch_f64_to_u64(ch_js_math_pow(ch_u64_to_f64(args[0]), ch_u64_to_f64(args[1])));
         return 1;
     }
+    /* The same libm functions as the Swift builtins and the AOT code. */
+    case CH_NATIVE_FAST_MATH_SIN:
+    case CH_NATIVE_FAST_MATH_COS:
+    case CH_NATIVE_FAST_MATH_LOG:
+    case CH_NATIVE_FAST_MATH_EXP:
+    case CH_NATIVE_FAST_MATH_CLZ32: {
+        if (argc < 1u || !ch_is_number(args[0])) return 0;
+        const double x = ch_u64_to_f64(args[0]);
+        double r;
+        switch (kind) {
+        case CH_NATIVE_FAST_MATH_SIN: r = sin(x); break;
+        case CH_NATIVE_FAST_MATH_COS: r = cos(x); break;
+        case CH_NATIVE_FAST_MATH_LOG: r = log(x); break;
+        case CH_NATIVE_FAST_MATH_EXP: r = exp(x); break;
+        default: r = ch_js_math_clz32(x); break;
+        }
+        *out = ch_f64_to_u64(r);
+        return 1;
+    }
+    case CH_NATIVE_FAST_MATH_ATAN2:
+    case CH_NATIVE_FAST_MATH_IMUL: {
+        if (argc < 2u || !ch_is_number(args[0]) || !ch_is_number(args[1])) return 0;
+        const double a = ch_u64_to_f64(args[0]);
+        const double b = ch_u64_to_f64(args[1]);
+        *out = ch_f64_to_u64(kind == CH_NATIVE_FAST_MATH_IMUL ? ch_js_math_imul(a, b) : atan2(a, b));
+        return 1;
+    }
+    case CH_NATIVE_FAST_TDZ_GET: {
+        /* The sentinel of an uninitialized variable is an object without a prototype. The Swift
+         * function compares such objects with the sentinel and throws the ReferenceError. */
+        if (argc < 1u) return 0;
+        if (ch_is_object(args[0])) {
+            const uint32_t off = ch_as_ptr(args[0]);
+            if (off == 0u) return 0;
+            ChObjectCell oc;
+            memcpy(&oc, cage + off, sizeof(ChCellHeader));
+            if (oc.header.kind == CH_CELL_OBJECT) {
+                memcpy(&oc, cage + off, sizeof(oc));
+                if (oc.proto == 0u) return 0;
+            }
+        }
+        *out = args[0];
+        return 1;
+    }
     case CH_NATIVE_FAST_STR_CHAR_CODE_AT: {
         if (!ch_is_string(thisVal)) return 0;
         const uint32_t off = ch_as_ptr(thisVal);

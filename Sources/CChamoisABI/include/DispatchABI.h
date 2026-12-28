@@ -670,6 +670,7 @@ typedef struct {
 #define CH_NATIVE_FAST_MATH_ATAN2            173u
 #define CH_NATIVE_FAST_MATH_IMUL             174u
 #define CH_NATIVE_FAST_MATH_CLZ32            175u
+#define CH_NATIVE_FAST_TDZ_GET               176u /* __ch_tdz_get(value, name) */
 
 #define CH_FREEZE_CACHE_SIZE                 256u
 #define CH_FREEZE_CACHE_MASK                 255u

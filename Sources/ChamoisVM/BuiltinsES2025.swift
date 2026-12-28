@@ -751,6 +751,7 @@ extension JSVM {
             }
             return val
         }, name: "__ch_tdz_get", length: 2)
+        setNativeFastKind(tdzGetFn, CH_NATIVE_FAST_TDZ_GET)
         try defineBuiltin(.object(globalObject), name: "__ch_tdz_get", value: tdzGetFn, attrs: .builtinMethod)
 
         // ES 9.1.1.2.6 ObjectEnvironmentRecord.GetBindingValue(N, S)
