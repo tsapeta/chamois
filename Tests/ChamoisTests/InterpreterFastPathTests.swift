@@ -93,6 +93,9 @@ private let interpreterFastPathScript = #"""
     each("JSON.stringify, other arguments", [{ a: 1, b: [1, { c: 2 }] }, [[]], "s"], (v) => [JSON.stringify(v, null), JSON.stringify(v, undefined, undefined), JSON.stringify(v, null, 2), JSON.stringify(v, ["a"]), JSON.stringify(v, (k, x) => x === 1 ? "one" : x), JSON.stringify(v, 5, 0), JSON.stringify(v, null, ""), JSON.stringify()]);
     runs("JSON.stringify in toJSON", 3, () => JSON.stringify({ a: { toJSON() { return JSON.stringify({ b: [1] }, null, 1) + JSON.stringify({ c: 1 }); } }, d: { toJSON: () => { try { JSON.stringify(circular); } catch (e) { return e.name; } } } }, null, 1) + JSON.stringify({ a: 1 }));
     runs("changes of prototypes and JSON", 30, (i) => { if (i === 10) Object.prototype.toJSON = function () { return "P"; }; if (i === 20) delete Object.prototype.toJSON; return JSON.stringify({ a: { b: 1 } }) + JSON.stringify([1]); });
+    out.push("JSON, strings of all lengths " + (() => { let h = 0, wrong = 0; const add = (s) => { for (let i = 0; i < s.length; i++) h = (Math.imul(h, 31) + s.charCodeAt(i)) | 0; };
+      for (let n = 0; n < 50; n++) { const s = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".repeat(2).slice(0, n); for (let k = -1; k < n; k++) { const v = k < 0 ? s : s.slice(0, k) + "\"\\\n\u0001\u007f"[k % 5] + s.slice(k + 1), j = JSON.stringify({ v, a: [v], [v]: 1 }), p = JSON.parse(j); if (k % 7 < 1) add(j); if (p.v !== v || p.a[0] !== v || p[v] !== 1) wrong++; } }
+      return h + " " + wrong; })());
     return out.join("\n");
     })()
     """#
@@ -140,6 +143,7 @@ private let interpreterFastPathExpected = #"""
     JSON.stringify, other arguments ["{\"a\":1,\"b\":[1,{\"c\":2}]}","{\"a\":1,\"b\":[1,{\"c\":2}]}","{\n  \"a\": 1,\n  \"b\": [\n    1,\n    {\n      \"c\": 2\n    }\n  ]\n}","{\"a\":1}","{\"a\":\"one\",\"b\":[\"one\",{\"c\":2}]}","{\"a\":1,\"b\":[1,{\"c\":2}]}","{\"a\":1,\"b\":[1,{\"c\":2}]}",undefined] ["[[]]","[[]]","[\n  []\n]","[[]]","[[]]","[[]]","[[]]",undefined] ["\"s\"","\"s\"","\"s\"","\"s\"","\"s\"","\"s\"","\"s\"",undefined]
     JSON.stringify in toJSON "{\n \"a\": \"{\\n \\\"b\\\": [\\n  1\\n ]\\n}{\\\"c\\\":1}\",\n \"d\": \"TypeError\"\n}{\"a\":1}"*3
     changes of prototypes and JSON "{\"a\":{\"b\":1}}[1]"*10 "\"P\"\"P\""*10 "{\"a\":{\"b\":1}}[1]"*10
+    JSON, strings of all lengths -1252160250 0
     """#
 
 @Suite("Interpreter Fast Paths")

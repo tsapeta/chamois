@@ -2965,7 +2965,17 @@ static inline uint8_t *js_emit_quoted_ascii_unchecked(
             i += 16u;
         }
     }
+#else
+    for (; i + 16u <= len; i += 16u) {
+        uint64_t a, b;
+        memcpy(&a, bytes + i, 8u);
+        memcpy(&b, bytes + i + 8u, 8u);
+        if (__builtin_expect((js_word_needs_escape(a) | js_word_needs_escape(b)) != 0u, 0)) goto escape;
+        memcpy(dst + i, &a, 8u);
+        memcpy(dst + i + 8u, &b, 8u);
+    }
 #endif
+    /* Fewer than 16 bytes are left, so two loads of 8 bytes read all of them. */
     const uint32_t rest = len - i;
     if (rest >= 8u) {
         uint64_t a, b;
