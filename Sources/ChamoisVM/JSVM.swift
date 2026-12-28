@@ -2447,6 +2447,25 @@ public final class JSVM: GCRootVisitor {
         invalidatePICs()
     }
 
+    /// Changes picEpoch after `target` got a different prototype, unless no cache entry can depend on
+    /// that prototype. Each cache entry for a property that a prototype has (or does not have)
+    /// compares the prototype of the receiver with the one it was made for, and all objects on that
+    /// prototype chain are in `picPrototypeHolders`. So a new prototype of an array, or of a plain
+    /// object that is not a holder, makes no entry wrong. `class List extends Array` and
+    /// `Object.setPrototypeOf(this, new.target.prototype)` in a constructor do this for each object.
+    // @ref LLP 0003#pic-invalidation-and-epochs -- the receiver's prototype is part of each prototype cache key
+    private func invalidatePICsAfterPrototypeChange(_ target: HeapPtr32) {
+        switch UInt32(heap.rawPtr(target).load(as: ChCellHeader.self).kind) {
+        case CH_CELL_ARRAY:
+            return
+        case CH_CELL_OBJECT where !isPICPrototypeHolder(target)
+            && target.raw != regexpProto.raw && !isAnyRealmGlobalObject(target):
+            return
+        default:
+            invalidatePICs()
+        }
+    }
+
     func setJsiHostFnCtx(id: UInt32, ctx: UnsafeMutableRawPointer?) {
         let idx = Int(id)
         if idx >= jsiHostFnCtxCap {
@@ -12981,7 +13000,7 @@ public final class JSVM: GCRootVisitor {
         default:
             break
         }
-        invalidatePICs()
+        invalidatePICsAfterPrototypeChange(tempRoot(at: mark).asPtr!)
         return true
     }
 
@@ -13045,7 +13064,7 @@ public final class JSVM: GCRootVisitor {
             invalidatePICs()
             return tempRoot(at: mark)
         }
-        invalidatePICs()
+        invalidatePICsAfterPrototypeChange(instPtr)
         return instance
     }
 
