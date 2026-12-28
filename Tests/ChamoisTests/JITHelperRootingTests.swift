@@ -241,6 +241,53 @@ struct JITHelperRootingTests {
         }
     }
 
+    /// In a function with a catch block, a direct call must not write its result register to the frame
+    /// before the call: `a` is dead at that point, and a GC in `text` does not update it. The bytes of
+    /// the strings look like headers of very large cells, so a GC that follows the old pointer fails.
+    @Test func aotDoesNotSpillTheResultRegisterOfACall() throws {
+        let script = #"""
+            (function () {
+                const fill = (n) => { const a = []; for (let i = 0; i <= n % 7; i++) a[i] = { n }; return a; };
+                const text = (n) => {
+                    let size = 0;
+                    for (let i = 0; i < 40; i++) size += "\x06\0\0\0kkkk".repeat(12 + (n + i) % 5).length;
+                    return size;
+                };
+                function caught(n) {
+                    let sum = 0;
+                    try {
+                        for (let i = 0; i < n; i++) {
+                            const m = i * 2, k = m + 1, a = fill(i);
+                            sum += k - m + a[0].n + a.length + text(i);
+                        }
+                    } catch (e) { return String(e); }
+                    return sum;
+                }
+                function iterated(list) {
+                    let sum = 0;
+                    for (const x of list) {
+                        const m = x * 2, k = m + 1, a = fill(x);
+                        sum += k - m + a[0].n + a.length + text(x);
+                    }
+                    return sum;
+                }
+                const list = Array.from({ length: 200 }, (_, i) => i);
+                return [caught(200), iterated(list), iterated(new Set(list))].join();
+            })()
+            """#
+        let bytecode = try JSCompiler.compile(script, moduleName: "aot_result_register")
+        let lib = try ClangAOTDriver.compileAndLoad(bytecode, ubsan: true)
+        try withExtendedLifetime(lib) {
+            for (nurseryBytes, gcStress) in [(4 * 1024 * 1024, false), (4096, false), (8192, false), (32_768, true)] {
+                let vm = JSVM(nurseryBytes: nurseryBytes, oldSemiSpaceBytes: 4 * 1024 * 1024)
+                vm.heap.gcStress = gcStress
+                let loaded = try vm.loadModule(bytecode)
+                try vm.registerAOTModule(lib.modulePointer, for: loaded)
+                #expect(vm.readString(try vm.run(loaded)) == "916894,916894,916894", "\(nurseryBytes) \(gcStress)")
+            }
+        }
+    }
+
     @Test func aotMatchesNode() throws {
         let bytecode = try JSCompiler.compile(rootingChecksScript, moduleName: "rooting_checks")
         let lib = try ClangAOTDriver.compileAndLoad(bytecode, ubsan: true)

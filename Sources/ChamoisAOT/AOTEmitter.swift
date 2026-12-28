@@ -2493,7 +2493,10 @@ public enum AOTEmitter {
             if let lv = liveness, let idx = instIdx {
                 spillMask = lv.liveIn[idx]
                 reloadMidMask = lv.liveIn[idx]
-                reloadEndMask = catchPcs.isEmpty ? lv.liveOut[idx].subtracting(lv.defs[idx]) : lv.liveOut[idx]
+                // A direct call also spills these registers. A register that is not live before the call
+                // can hold a pointer from before a GC, so it must not go into the frame.
+                // @ref LLP 0002#c-rooting-and-initialization -- a dead register in the frame is a stale GC root
+                reloadEndMask = catchPcs.isEmpty ? lv.liveOut[idx].subtracting(lv.defs[idx]) : lv.liveOut[idx].intersection(lv.liveIn[idx])
                 liveOutMask = lv.liveOut[idx]
             } else {
                 spillMask = allRegsMask
