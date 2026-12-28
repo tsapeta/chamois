@@ -3287,7 +3287,7 @@ static inline __attribute__((always_inline)) ChCollTable *ch_interp_coll_table(c
     if ((sv & CH_STAG_MASK) != CH_STAG_SMI) return NULL;
     const int32_t id = ((int32_t)sv) >> 3;
     if (id <= 0) return NULL;
-    const ChCollCacheEntry *e = &vm->collCache[(uint32_t)id & (CH_COLL_CACHE_SIZE - 1u)];
+    const ChCollCacheEntry *e = &vm->collCache[(uint32_t)id & vm->collCacheMask];
     if (e->id != (uint32_t)id || e->table == NULL || e->table->isSet != isSet) return NULL;
     return e->table;
 }
@@ -3465,7 +3465,7 @@ static inline __attribute__((always_inline)) ChCollTable *ch_interp_map_method_t
     if (__builtin_expect((idSv & CH_STAG_MASK) != CH_STAG_SMI, 0)) return NULL;
     const int32_t cid = ((int32_t)idSv) >> 3;
     if (__builtin_expect(cid <= 0, 0)) return NULL;
-    const ChCollCacheEntry *ce = &vm->collCache[(uint32_t)cid & (CH_COLL_CACHE_SIZE - 1u)];
+    const ChCollCacheEntry *ce = &vm->collCache[(uint32_t)cid & vm->collCacheMask];
     ChCollTable *t = ce->table;
     if (__builtin_expect(ce->id != (uint32_t)cid || t == NULL || t->isSet != 0u, 0)) return NULL;
     return t;
@@ -3554,6 +3554,7 @@ static int ch_interp_coll_rebuild(const ChVmState *vm, ChCollTable *t) {
         t->count = w;
         t->liveCount = w;
         n = w;
+        if (t->youngFrom != 0u) t->youngFrom = 1u; /* the entries moved to lower positions */
     }
     if (t->addressKeys == 0u ||
         (t->validEpoch == vm->gcEpoch && t->majorGCs == vm->majorGCs &&
@@ -3633,6 +3634,7 @@ static int ch_interp_coll_append(ChVmState *vm, ChCollTable *t, uint64_t key, ui
     const uint32_t pos = t->count;
     const ChCollEntry e = { key, val, hash, 1u, (uint8_t)(byAddress ? 1u : 0u), 0u };
     t->entries[pos] = e;
+    ch_coll_note_store(vm, t, pos, key, val);
     t->count = pos + 1u;
     t->liveCount++;
     const uint32_t prevAddrKeys = t->addressKeys;
@@ -3745,6 +3747,7 @@ static int ch_interp_coll_op(ChVmState *vm, uint32_t kind, uint64_t thisVal, con
             const uint64_t val = argc > 1u ? args[1] : CH_ETAG_UNDEFINED;
             if (pos >= 0) {
                 t->entries[pos].value = val;
+                ch_coll_note_store(vm, t, (uint32_t)pos, 0u, val);
             } else if (!ch_interp_coll_append(vm, t, rawKey, hash, 1, val, slotIdx)) {
                 return 0;
             }
@@ -3803,6 +3806,7 @@ static int ch_interp_coll_op(ChVmState *vm, uint32_t kind, uint64_t thisVal, con
         const uint64_t val = argc > 1 ? args[1] : CH_ETAG_UNDEFINED;
         if (pos >= 0) {
             t->entries[pos].value = val;
+            ch_coll_note_store(vm, t, (uint32_t)pos, 0u, val);
         } else if (!ch_interp_coll_append(vm, t, key, hash, byAddress, val, slotIdx)) {
             return 0;
         }

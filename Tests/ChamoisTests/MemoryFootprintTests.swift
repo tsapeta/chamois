@@ -34,7 +34,6 @@ struct MemoryFootprintTests {
         #expect(st.regExpFastCache == nil)
         #expect(st.microtasks == nil)
         #expect(vm.oldGenRegExpCache.isEmpty)
-        #expect(vm.collCacheOwners.isEmpty)
 
         // Atom 0 is reserved so every real atom has id >= 1 (0 is the empty sentinel).
         #expect(vm.internAtom("x") >= 1)
@@ -148,7 +147,6 @@ struct MemoryFootprintTests {
         #expect(warmSt.collCache != nil)
         #expect(warmSt.regExpFastCache != nil)
         #expect(vm.oldGenRegExpCache.count == Int(CH_REGEXP_FAST_CACHE_SIZE))
-        #expect(vm.collCacheOwners.count == Int(CH_COLL_CACHE_SIZE))
 
         // Rollback to cold checkpoint, fork, and re-run on both.
         try vm.rollback(to: coldCp)

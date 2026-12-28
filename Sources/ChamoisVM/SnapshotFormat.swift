@@ -3274,6 +3274,7 @@ private extension JSVM {
             return t
         }
 
+        statePtr.pointee.collYoungHead = nil
         mapBackings.removeAll(keepingCapacity: true)
         let mCount = Int(try r.readU32())
         for _ in 0..<mCount {
@@ -3354,6 +3355,7 @@ private extension JSVM {
             }
             weakSetBackings[id] = backing
         }
+        resetCollectionTracking()
 
         weakRefBackings.removeAll(keepingCapacity: true)
         let wrCount = Int(try r.readU32())

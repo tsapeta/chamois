@@ -1059,12 +1059,12 @@ public final class JSVM: GCRootVisitor {
         let slot = Int(id & 7)
         let e = mapBackingCache[slot]
         if e.0 == id, let b = e.1 {
-            publishCollTable(id: id, owner: b, table: b.table)
+            publishCollTable(id: id, table: b.table)
             return b
         }
         guard let b = mapBackings[id] else { return nil }
         mapBackingCache[slot] = (id, b)
-        publishCollTable(id: id, owner: b, table: b.table)
+        publishCollTable(id: id, table: b.table)
         return b
     }
 
@@ -1074,23 +1074,28 @@ public final class JSVM: GCRootVisitor {
         let slot = Int(id & 7)
         let e = setBackingCache[slot]
         if e.0 == id, let b = e.1 {
-            publishCollTable(id: id, owner: b, table: b.table)
+            publishCollTable(id: id, table: b.table)
             return b
         }
         guard let b = setBackings[id] else { return nil }
         setBackingCache[slot] = (id, b)
-        publishCollTable(id: id, owner: b, table: b.table)
+        publishCollTable(id: id, table: b.table)
         return b
     }
 
-    /// Puts the table of collection `id` in ChVmState.collCache. The entry keeps `owner` alive, so
-    /// the C side never sees a freed table. Collection ids are never reused.
+    /// Puts the table of collection `id` in ChVmState.collCache. Collection ids are never reused, and
+    /// `removeDeadCollection` clears the entry before it frees the table, so the C side never sees a
+    /// freed table.
     @inline(__always)
-    func publishCollTable(id: UInt32, owner: AnyObject, table: UnsafeMutablePointer<ChCollTable>) {
+    func publishCollTable(id: UInt32, table: UnsafeMutablePointer<ChCollTable>) {
         let buf = ensureCollCache()
-        let i = Int(id & (CH_COLL_CACHE_SIZE - 1))
+        let i = Int(id & statePtr.pointee.collCacheMask)
         if buf[i].id == id { return }
-        collCacheOwners[i] = owner
+        if buf[i].id != 0 && collectionsAfterLastGC > statePtr.pointee.collCacheMask {
+            growCollCache()
+            publishCollTable(id: id, table: table)
+            return
+        }
         buf[i] = ChCollCacheEntry(id: id, pad: 0, table: table)
     }
     var weakMapBackings: [UInt32: JSWeakMapBacking] = [:] {
@@ -1110,12 +1115,12 @@ public final class JSVM: GCRootVisitor {
         let slot = Int(id & 7)
         let e = weakMapBackingCache[slot]
         if e.0 == id, let b = e.1 {
-            publishCollTable(id: id, owner: b, table: b.table)
+            publishCollTable(id: id, table: b.table)
             return b
         }
         guard let b = weakMapBackings[id] else { return nil }
         weakMapBackingCache[slot] = (id, b)
-        publishCollTable(id: id, owner: b, table: b.table)
+        publishCollTable(id: id, table: b.table)
         return b
     }
     struct LazyErrorStackFrame {
@@ -1145,12 +1150,12 @@ public final class JSVM: GCRootVisitor {
         let slot = Int(id & 7)
         let e = weakSetBackingCache[slot]
         if e.0 == id, let b = e.1 {
-            publishCollTable(id: id, owner: b, table: b.table)
+            publishCollTable(id: id, table: b.table)
             return b
         }
         guard let b = weakSetBackings[id] else { return nil }
         weakSetBackingCache[slot] = (id, b)
-        publishCollTable(id: id, owner: b, table: b.table)
+        publishCollTable(id: id, table: b.table)
         return b
     }
     var weakRefBackings: [UInt32: JSWeakRefBacking] = [:] {
@@ -1390,9 +1395,11 @@ public final class JSVM: GCRootVisitor {
     internal var regExpFastCacheBuf: UnsafeMutablePointer<ChRegExpFastEntry>? = nil
     /// Dense function ids whose ChFuncMeta.nameVal holds an old-gen cached `.name` string (major-GC roots).
     var cachedFuncNameIds: [Int] = []
-    /// ChVmState.collCache (CH_COLL_CACHE_SIZE entries) and the backings its entries keep alive (allocated lazily).
+    /// ChVmState.collCache (allocated lazily, `collCacheMask` + 1 entries).
     var collCacheBuf: UnsafeMutablePointer<ChCollCacheEntry>? = nil
-    var collCacheOwners: ContiguousArray<AnyObject?> = []
+    /// The number of Maps, Sets, WeakMaps, and WeakSets that stayed after the last GC. `collCache` grows
+    /// when it has fewer entries and an entry must make room. 0 when the cache has its largest size.
+    var collectionsAfterLastGC: UInt32 = 0
 
     @inline(never)
     static func allocZeroedCache<T>(_ type: T.Type, count: Int) -> UnsafeMutablePointer<T> {
@@ -1549,9 +1556,31 @@ public final class JSVM: GCRootVisitor {
     private func allocCollCache() -> UnsafeMutablePointer<ChCollCacheEntry> {
         let buf = Self.allocZeroedCache(ChCollCacheEntry.self, count: Int(CH_COLL_CACHE_SIZE))
         collCacheBuf = buf
-        collCacheOwners = ContiguousArray<AnyObject?>(repeating: nil, count: Int(CH_COLL_CACHE_SIZE))
+        statePtr.pointee.collCacheMask = CH_COLL_CACHE_SIZE - 1
         statePtr.pointee.collCache = buf
         return buf
+    }
+
+    /// Makes `collCache` large enough for two times the live collections, up to the largest size.
+    @inline(never)
+    private func growCollCache() {
+        guard let old = collCacheBuf else { return }
+        let oldSize = statePtr.pointee.collCacheMask + 1
+        var size = oldSize
+        while size < CH_COLL_CACHE_MAX_SIZE && size < collectionsAfterLastGC * 2 { size *= 2 }
+        collectionsAfterLastGC = 0
+        guard size > oldSize else { return }
+        let buf = Self.allocZeroedCache(ChCollCacheEntry.self, count: Int(size))
+        for i in 0..<Int(oldSize) where old[i].id != 0 { buf[Int(old[i].id & (size - 1))] = old[i] }
+        collCacheBuf = buf
+        statePtr.pointee.collCache = buf
+        statePtr.pointee.collCacheMask = size - 1
+        free(old)
+    }
+
+    func clearCollCache() {
+        guard let buf = collCacheBuf else { return }
+        memset(buf, 0, Int(statePtr.pointee.collCacheMask + 1) * MemoryLayout<ChCollCacheEntry>.stride)
     }
 
     @inline(__always)
@@ -1951,6 +1980,7 @@ public final class JSVM: GCRootVisitor {
             self.updateCollectionWeakRefs(resolveAlive: resolveAlive)
             self.updateLazyPropertyWeakRefs(resolveAlive: resolveAlive)
             let hasEph = !self.mapBackings.isEmpty || !self.setBackings.isEmpty || !self.weakMapBackings.isEmpty || !self.arrayExpandos.isEmpty || !self.finalizationRegistryBackings.isEmpty
+            self.collectionsAfterLastGC = UInt32(truncatingIfNeeded: self.mapBackings.count + self.setBackings.count + self.weakMapBackings.count + self.weakSetBackings.count)
             self.heap.hasActiveEphemerons = hasEph
             self.heap.hasActiveWeakRefs = hasEph || !self.weakSetBackings.isEmpty || !self.weakRefBackings.isEmpty || !self.lazyErrorStacks.isEmpty || !self.hostIdentityMap.isEmpty || self.activeWeakObjectCount > 0 || self.activeLazyTableCount > 0
         }

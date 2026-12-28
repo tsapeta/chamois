@@ -3837,6 +3837,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_map_set(CH_TC_PA
                 ChCollEntry *e = &entries[s - 1u];
                 if (e->key == raw) {
                     e->value = val;
+                    ch_coll_note_store(vm, t, s - 1u, 0u, val);
                     ip++;
                     regs[dst] = thisVal;
                     CH_TC_DISPATCH();
@@ -3881,6 +3882,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_map_set(CH_TC_PA
                 ChCollEntry *e = &entries[s - 1u];
                 if (e->key == raw) {
                     e->value = val;
+                    ch_coll_note_store(vm, t, s - 1u, 0u, val);
                     ip++;
                     regs[dst] = thisVal;
                     CH_TC_DISPATCH();
@@ -3889,6 +3891,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_map_set(CH_TC_PA
                     const int eq = ch_interp_coll_str_eq_inline(cage, e->key, raw);
                     if (eq > 0) {
                         e->value = val;
+                        ch_coll_note_store(vm, t, s - 1u, 0u, val);
                         ip++;
                         regs[dst] = thisVal;
                         CH_TC_DISPATCH();
@@ -3921,6 +3924,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_map_set(CH_TC_PA
                 ChCollEntry *e = &entries[s - 1u];
                 if (e->key == key) {
                     e->value = val;
+                    ch_coll_note_store(vm, t, s - 1u, 0u, val);
                     ip++;
                     regs[dst] = thisVal;
                     CH_TC_DISPATCH();
@@ -3940,6 +3944,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_map_set(CH_TC_PA
     }
     const ChCollEntry ne = { key, val, hash, 1u, byAddress, 0u };
     t->entries[pos] = ne;
+    ch_coll_note_store(vm, t, pos, key, val);
     t->count = pos + 1u;
     t->liveCount++;
     if (byAddress != 0u) {

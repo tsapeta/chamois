@@ -1245,8 +1245,8 @@ typedef struct {
 #define CH_MAX_TRY_DEPTH        32u
 
 /* One Map or Set entry. key is the SameValueZero-normalized key (the element, for a Set) and value
- * the Map value, as raw JSValues. Entries live outside the cage: the GC visits them as roots, so
- * stores need no write barrier. A deleted entry stays dead in place (alive = 0, key and value
+ * the Map value, as raw JSValues. Entries live outside the cage, so the write barrier of cells does not
+ * see stores into them: each store of a key or a value calls ch_coll_note_store. A deleted entry stays dead in place (alive = 0, key and value
  * undefined), so live iterators keep their positions. */
 typedef struct {
     uint64_t key;
@@ -1263,7 +1263,7 @@ typedef struct {
  * validEpoch is the ChVmState.gcEpoch at which Swift last knew them to be current
  * (JSVM.collectionIndexRefresh), and a reader that looks up an address key needs addressKeys == 0 or
  * validEpoch == gcEpoch. Lookups of other keys do not depend on address hashes. */
-typedef struct {
+typedef struct ChCollTable {
     ChCollEntry *entries;
     uint32_t *slots;
     uint32_t count;      /* entries in use, alive or dead */
@@ -1277,7 +1277,16 @@ typedef struct {
     uint32_t majorGCs;
     uint32_t validEpoch;
     uint32_t isSet;      /* 0 = Map, 1 = Set, 2 = WeakMap, 3 = WeakSet */
-    uint32_t pad;
+    uint32_t id;         /* the collection id, and the cage offset of the collection object */
+    uint32_t owner;
+    /* The list ChVmState.collYoungHead: the tables that a minor GC must look at, because the owner is
+     * new since the last GC, or because an entry can point into the nursery. Those entries have
+     * positions >= youngFrom - 1; 0 means that there are none. ch_coll_note_store keeps both. */
+    uint32_t inYoungList;
+    uint32_t youngFrom;
+    struct ChCollTable *nextYoung;
+    uint32_t countedCap; /* the capacity that JSVM.collectionTableLiveBytes counts for this table */
+    uint32_t visitedGC;  /* the GC that visited all entries of this table (JSVM.visitCollectionEphemerons) */
 } ChCollTable;
 
 #define CH_COLL_KIND_MAP     0u
@@ -1287,7 +1296,9 @@ typedef struct {
 
 #define CH_COLL_EMPTY_SLOT   0u
 #define CH_COLL_DELETED_SLOT 0xffffffffu
-#define CH_COLL_CACHE_SIZE   64u
+/* The first size of ChVmState.collCache, and the largest one (JSVM.growCollCache). Powers of two. */
+#define CH_COLL_CACHE_SIZE     64u
+#define CH_COLL_CACHE_MAX_SIZE 16384u
 /* The C heap bytes that ChVmState.collYoungBytes counts for one entry of new capacity: the entry
  * (24 bytes) and its share of the slots (2 slots of 4 bytes at the largest load). An estimate. */
 #define CH_COLL_BYTES_PER_ENTRY 32u
@@ -1916,9 +1927,9 @@ struct ChVmState {
      * the prototype chain. */
     ChByValEntry *byValDefine;
     ChDataDescShape dataDescShapes[CH_DATA_DESC_SHAPES];
-    /* Map and Set tables (ChCollTable) by collection id: a direct-mapped cache (id & 63,
-     * CH_COLL_CACHE_SIZE entries) that JSVM fills when Swift looks up a backing, and that keeps the
-     * backing (and so its table) alive while the entry holds it. collShape is the shape of Map, Set,
+    /* Map and Set tables (ChCollTable) by collection id: a direct-mapped cache (id & collCacheMask)
+     * that JSVM fills when Swift looks up a backing. The GC removes the entry of a dead collection
+     * before it frees the table. collShape is the shape of Map, Set,
      * WeakMap, WeakSet, WeakRef, and FinalizationRegistry objects without other own properties
      * (JSVM.collectionShape): inline slot 0 holds the collection id. 0 until JSVM installs them. */
     ChCollCacheEntry *collCache;
@@ -2107,6 +2118,10 @@ struct ChVmState {
      * that it still runs in the cold tier. See ch_cold_backedge_promotes. */
     uint32_t coldEdgeFn;
     uint32_t coldEdgeLeft;
+    /* The list of the Map, Set, WeakMap, and WeakSet tables that the next minor GC must look at
+     * (ChCollTable.nextYoung), and the size of collCache minus 1. */
+    ChCollTable *collYoungHead;
+    uint32_t collCacheMask;
 };
 
 static inline ChTryHandler *ch_frame_try_stack(const ChVmState *vm, const ChCallFrame *fp) {
@@ -2459,10 +2474,10 @@ struct ChAotHelpers {
         const ChVmState *vm, const uint8_t *cage, uint64_t callee,
         uint64_t thisVal, uint64_t keyArg, uint64_t *outRet);
     int (CH_PRESERVE_MOST *collSetFast)(
-        const ChVmState *vm, const uint8_t *cage, uint64_t callee,
+        ChVmState *vm, const uint8_t *cage, uint64_t callee,
         uint64_t thisVal, uint64_t keyArg, uint64_t valArg, uint64_t *outRet);
     int (CH_PRESERVE_MOST *collAddFast)(
-        const ChVmState *vm, const uint8_t *cage, uint64_t callee,
+        ChVmState *vm, const uint8_t *cage, uint64_t callee,
         uint64_t thisVal, uint64_t keyArg, uint64_t *outRet);
     int (CH_PRESERVE_MOST *instanceofFast)(
         const ChVmState *vm, const uint8_t *cage, uint64_t lhs, uint64_t rhs);
@@ -2902,6 +2917,21 @@ CH_HOT_INLINE void ch_record_write_barrier(
         vm->remBuf[vm->remCount++] = objOff;
     } else {
         ch_slow_write_barrier(vm, objOff, sv);
+    }
+}
+
+/* The write barrier of a ChCollTable: call it after each store of a key or a value at entry `pos`. It
+ * records the entry for the next minor GC when it can point into the nursery. */
+// @ref LLP 0002#collections-in-minor-gcs -- a store without this call leaves a stale pointer in the table
+CH_HOT_INLINE void ch_coll_note_store(ChVmState *vm, ChCollTable *t, uint32_t pos, uint64_t key, uint64_t val) {
+    const uint32_t limit = vm->barrierLimit;
+    if (!((val >= CH_FIRST_PTR_BITS && (uint32_t)val < limit) || (key >= CH_FIRST_PTR_BITS && (uint32_t)key < limit))) return;
+    if (t->youngFrom - 1u <= pos) return; /* 0 - 1 is above each position */
+    t->youngFrom = pos + 1u;
+    if (t->inYoungList == 0u) {
+        t->inYoungList = 1u;
+        t->nextYoung = vm->collYoungHead;
+        vm->collYoungHead = t;
     }
 }
 
@@ -10624,7 +10654,7 @@ static inline ChCollTable *ch_aot_coll_table(const ChVmState *vm, const uint8_t 
     if (__builtin_expect((sv & CH_STAG_MASK) != CH_STAG_SMI || (sv & 0x80000000u) != 0, 0)) return NULL;
     uint32_t id = sv >> 3;
     if (__builtin_expect(id == 0, 0)) return NULL;
-    const ChCollCacheEntry *e = &vm->collCache[id & (CH_COLL_CACHE_SIZE - 1u)];
+    const ChCollCacheEntry *e = &vm->collCache[id & vm->collCacheMask];
     if (__builtin_expect(e->id != id || e->table == NULL || e->table->isSet != isSet, 0)) return NULL;
     return e->table;
 }
@@ -10732,7 +10762,7 @@ static inline int64_t ch_aot_coll_find(
 }
 
 static inline int ch_aot_coll_insert_in_cap(
-    const ChVmState *vm,
+    ChVmState *vm,
     ChCollTable *t,
     uint64_t key,
     uint32_t hash,
@@ -10746,6 +10776,7 @@ static inline int ch_aot_coll_insert_in_cap(
     const uint32_t pos = t->count;
     const ChCollEntry e = { key, val, hash, 1u, (uint8_t)(byAddr ? 1u : 0u), 0u };
     t->entries[pos] = e;
+    ch_coll_note_store(vm, t, pos, key, val);
     t->count = pos + 1u;
     t->liveCount++;
     if (byAddr) {
@@ -10878,7 +10909,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_coll_has_fast(
 }
 
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_coll_set_fast(
-    const ChVmState *vm,
+    ChVmState *vm,
     const uint8_t *cage,
     uint64_t callee,
     uint64_t thisVal,
@@ -10902,6 +10933,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_coll_set_fast(
         int64_t pos = ch_aot_coll_find(cage, t, keyArg, hash);
         if (pos >= 0) {
             t->entries[pos].value = valArg;
+            ch_coll_note_store(vm, t, (uint32_t)pos, 0u, valArg);
         } else if (__builtin_expect(!ch_aot_coll_insert_in_cap(vm, t, keyArg, hash, 1, valArg), 0)) {
             return 0;
         }
@@ -10919,6 +10951,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_coll_set_fast(
     int64_t pos = ch_aot_coll_find(cage, t, key, hash);
     if (pos >= 0) {
         t->entries[pos].value = valArg;
+        ch_coll_note_store(vm, t, (uint32_t)pos, 0u, valArg);
     } else if (__builtin_expect(!ch_aot_coll_insert_in_cap(vm, t, key, hash, byAddr, valArg), 0)) {
         return 0;
     }
@@ -10927,7 +10960,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_coll_set_fast(
 }
 
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_coll_add_fast(
-    const ChVmState *vm,
+    ChVmState *vm,
     const uint8_t *cage,
     uint64_t callee,
     uint64_t thisVal,
@@ -10993,7 +11026,7 @@ static inline int ch_aot_coll_has_fast(
 }
 
 static inline int ch_aot_coll_set_fast(
-    const ChVmState *vm,
+    ChVmState *vm,
     const uint8_t *cage,
     uint64_t callee,
     uint64_t thisVal,
@@ -11005,7 +11038,7 @@ static inline int ch_aot_coll_set_fast(
 }
 
 static inline int ch_aot_coll_add_fast(
-    const ChVmState *vm,
+    ChVmState *vm,
     const uint8_t *cage,
     uint64_t callee,
     uint64_t thisVal,

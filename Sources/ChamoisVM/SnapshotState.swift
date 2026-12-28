@@ -813,6 +813,7 @@ extension JSVM {
         restoredWeakSets.reserveCapacity(cp.weakSetBackings.count)
         for (id, b) in cp.weakSetBackings { restoredWeakSets[id] = b.clone() }
         weakSetBackings = restoredWeakSets
+        resetCollectionTracking()
         weakRefBackings = cp.weakRefBackings
         lazyErrorStacks = cp.lazyErrorStacks
         nextLazyErrorStackId = cp.nextLazyErrorStackId
@@ -1012,10 +1013,7 @@ extension JSVM {
         clearSymbolForCache()
         clearUTF16DecodeCache()
 
-        if let buf = collCacheBuf {
-            memset(buf, 0, Int(CH_COLL_CACHE_SIZE) * MemoryLayout<ChCollCacheEntry>.stride)
-            for i in collCacheOwners.indices { collCacheOwners[i] = nil }
-        }
+        clearCollCache()
         for i in mapBackingCache.indices { mapBackingCache[i] = (0, nil) }
         for i in weakSetBackingCache.indices { weakSetBackingCache[i] = (0, nil) }
         for i in setBackingCache.indices { setBackingCache[i] = (0, nil) }

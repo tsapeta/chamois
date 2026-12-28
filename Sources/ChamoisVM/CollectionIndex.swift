@@ -53,6 +53,8 @@ enum JSCollTables {
         dst.pointee.majorGCs = UInt32.max
         dst.pointee.validEpoch = 0
         dst.pointee.isSet = src.pointee.isSet
+        dst.pointee.id = src.pointee.id
+        dst.pointee.owner = src.pointee.owner
         return dst
     }
 
@@ -155,6 +157,8 @@ protocol JSIndexedCollection: AnyObject {
 }
 
 extension JSIndexedCollection {
+    /// The collection object in the cage. The GC changes it when the object moves.
+    @inline(__always) var ownerPtr: HeapPtr32 { HeapPtr32(unchecked: table.pointee.owner) }
     @inline(__always) var liveCount: Int {
         get { Int(table.pointee.liveCount) }
         set { table.pointee.liveCount = UInt32(newValue) }
@@ -253,6 +257,7 @@ extension JSVM {
                 t.pointee.count = UInt32(w)
                 t.pointee.liveCount = UInt32(w)
                 n = w
+                if t.pointee.youngFrom != 0 { t.pointee.youngFrom = 1 } // the entries moved to lower positions
             }
             for pos in 0..<n where ents[pos].alive != 0 {
                 var h = ents[pos].hash
@@ -389,6 +394,7 @@ extension JSVM {
         let key = collectionKey(rawKey)
         if let pos = collectionIndexFind(b, key) {
             b.entries[pos].value = value
+            ch_coll_note_store(statePtr, b.table, UInt32(pos), 0, value.raw)
             return
         }
         mapAppend(b, key: key, value: value)
@@ -410,6 +416,7 @@ extension JSVM {
         let capBefore = b.table.pointee.cap
         b.entries.append(JSMapEntry(key: key.value, value: value, alive: true, hash: key.hash, byAddress: key.byAddress))
         noteCollectionTableGrowth(b.table, capBefore: capBefore)
+        ch_coll_note_store(statePtr, b.table, UInt32(b.entries.count - 1), key.value.raw, value.raw)
         b.liveCount += 1
         collectionIndexInsert(b, position: b.entries.count - 1, key: key)
     }
@@ -444,6 +451,7 @@ extension JSVM {
         let capBefore = b.table.pointee.cap
         b.entries.append(JSSetEntry(value: key.value, alive: true, hash: key.hash, byAddress: key.byAddress))
         noteCollectionTableGrowth(b.table, capBefore: capBefore)
+        ch_coll_note_store(statePtr, b.table, UInt32(b.entries.count - 1), key.value.raw, 0)
         b.liveCount += 1
         collectionIndexInsert(b, position: b.entries.count - 1, key: key)
     }
@@ -481,6 +489,7 @@ extension JSVM {
         let key = weakMapKey(rawKey)
         if let pos = collectionIndexFind(b, key) {
             b.table.pointee.entries[pos].value = value.raw
+            ch_coll_note_store(statePtr, b.table, UInt32(pos), 0, value.raw)
             return
         }
         weakMapAppend(b, key: key, value: value)
@@ -491,6 +500,7 @@ extension JSVM {
         let pos = Int(t.pointee.count)
         JSCollTables.reserve(t, pos + 1)
         t.pointee.entries[pos] = ChCollEntry(key: key.value.raw, value: value.raw, hash: key.hash, alive: 1, byAddress: 1, pad: 0)
+        ch_coll_note_store(statePtr, t, UInt32(pos), key.value.raw, value.raw)
         t.pointee.count = UInt32(pos + 1)
         t.pointee.liveCount += 1
         collectionIndexInsert(b, position: pos, key: key)
@@ -520,6 +530,7 @@ extension JSVM {
         let pos = Int(t.pointee.count)
         JSCollTables.reserve(t, pos + 1)
         t.pointee.entries[pos] = ChCollEntry(key: key.value.raw, value: JSValue.undefined.raw, hash: key.hash, alive: 1, byAddress: 1, pad: 0)
+        ch_coll_note_store(statePtr, t, UInt32(pos), key.value.raw, 0)
         t.pointee.count = UInt32(pos + 1)
         t.pointee.liveCount += 1
         collectionIndexInsert(b, position: pos, key: key)

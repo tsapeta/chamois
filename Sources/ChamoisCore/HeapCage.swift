@@ -563,6 +563,15 @@ public final class HeapCage {
     @inline(__always)
     public var isIncrementalMarking: Bool { incrementalPhase == .marking }
 
+    /// True while a minor GC runs its weak and ephemeron callbacks. Only cells of the nursery can die
+    /// or move then, so the callbacks can skip everything that cannot point into the nursery.
+    public private(set) var isMinorGCCallback: Bool = false
+    /// True when the ephemeron callback of a minor GC must visit all collections and not only those
+    /// that can point into the nursery: once in each incremental marking cycle, so that their
+    /// contents are marked in slices and not in the Final Remark pause.
+    public private(set) var minorGCVisitsAllCollections: Bool = false
+    private var markCycleNeedsCollectionVisit = false
+
     /// Upper bound synced to `ChVmState.barrierLimit`: `0xFFFF_FFF8` while incremental marking is
     /// active, `8` during a direct old-space allocation window (nursery is empty so no barrier can
     /// fire), and `nurseryEnd` during normal nursery allocation.
@@ -2647,6 +2656,7 @@ public final class HeapCage {
         majorGCRequested = false
         onMajorGCWillScan?()
         incrementalPhase = .marking
+        markCycleNeedsCollectionVisit = true
 
         var ctx = makeMarkCtx(skipPicInvalidate: true)
         withUnsafeMutablePointer(to: &ctx) { ctxPtr in
@@ -3047,6 +3057,9 @@ public final class HeapCage {
             ctx.growMarkStackCtx = Unmanaged.passUnretained(self).toOpaque()
         }
 
+        isMinorGCCallback = true
+        minorGCVisitsAllCollections = incMarking && markCycleNeedsCollectionVisit
+        markCycleNeedsCollectionVisit = false
         withUnsafeMutablePointer(to: &ctx) { ctxPtr in
             // 1. Trace external roots and drain their promoted subtrees depth-first
             roots.visitRootsFast(ctx: ctxPtr)
@@ -3137,6 +3150,8 @@ public final class HeapCage {
                 return (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 ? hdr.extra : nil
             }
         }
+        isMinorGCCallback = false
+        minorGCVisitsAllCollections = false
 
         // 5. Reset nursery & clear HostArena (all live arena strings were copied on promotion)
         let prevNurseryPtr = nurseryPtr
