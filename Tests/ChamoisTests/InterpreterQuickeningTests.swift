@@ -1739,6 +1739,27 @@ struct InterpreterQuickeningTests {
         }
     }
 
+    /// The second word of a method call holds the number of the property name (and the cache index).
+    /// Its low byte can look like an opcode. The interpreter without tail calls (the default on
+    /// Windows) took such a word for a CALL_THIS and wrote a new opcode into it, so the next call
+    /// used the name of a different property. The names here have all possible low bytes, and the
+    /// last call of each function has a receiver that the property caches do not know.
+    @Test("Quickening keeps the property names of method calls")
+    func testQuickeningKeepsMethodNames() throws {
+        let count = 320
+        var js = "const t = {\n"
+        for i in 0..<count { js += "m\(i): String.fromCharCode, " }
+        js += "};\nconst u = { first: 1, ...t };\nlet out = \"\";\n"
+        for f in 0..<(count / 20) {
+            let calls = (0..<20).map { "t.m\(f * 20 + $0)(\(65 + (f * 20 + $0) % 26))" }
+            js += "function f\(f)(t) { return \(calls.joined(separator: " + ")); }\n"
+            js += "for (let i = 0; i < 12; i++) { const r = f\(f)(i < 11 ? t : u); if (i === 11) out += r; }\n"
+        }
+        js += "out;"
+        let expected = String(String.UnicodeScalarView((0..<count).map { UnicodeScalar(UInt8(65 + $0 % 26)) }))
+        #expect(try runModes(js) == Array(repeating: expected, count: 4))
+    }
+
     /// `fn.apply(this, arguments)` becomes one rewritten instruction of two words before the fusion
     /// pass. The second word holds the property atom and the cache index, and it can look like a
     /// jump: here atom 28 (the number of JMP_FALSE) and cache index 2. The fusion pass must not

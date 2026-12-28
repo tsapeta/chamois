@@ -14991,8 +14991,9 @@ L_do_call: {
 
     /* Native builtin (C fast paths, then Swift) or HostCap call */
 L_call_slow:;
+    /* `w`, not ip[-1]: a CALL_METHOD also comes here, and its last word holds an atom and a PIC index. */
     if (vm->hasFuelLimit == 0u &&
-        OP_OF(ip[-1]) == CH_OP_CALL_THIS && ch_is_object(callee)) {
+        OP_OF(w) == CH_OP_CALL_THIS && ch_is_object(callee)) {
         const uint32_t _boff = ch_as_ptr(callee);
         if (_boff != 0u) {
             ChCellHeader _bhdr;
