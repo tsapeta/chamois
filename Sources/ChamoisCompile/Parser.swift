@@ -368,10 +368,6 @@ public struct Parser {
                 if kind == .varKind && !isSynthetic(name) {
                     varNames.insert(name)
                 }
-            case .funcDecl(let name, _, _, _, _, _, _, _, _):
-                if isFunctionOrScript && !isSynthetic(name) {
-                    varNames.insert(name)
-                }
             case .seq(let list), .block(let list):
                 for sub in list { collectNestedVars(sub) }
             case .labeled(_, let body):
@@ -404,9 +400,22 @@ public struct Parser {
             }
         }
 
+        /// Functions at the top level of a function or script are like `var` declarations. A function in
+        /// a block belongs to the block. @ref LLP 0007#functions-in-blocks
+        func collectTopFunction(_ s: Stmt) {
+            switch s {
+            case .funcDecl(let name, _, _, _, _, _, _, _, _):
+                if !isSynthetic(name) { varNames.insert(name) }
+            case .labeled(_, let body): collectTopFunction(body)
+            case .seq(let list): list.forEach(collectTopFunction)
+            default: break
+            }
+        }
+
         for s in stmts {
             try collectTopLex(s)
             collectNestedVars(s)
+            if isFunctionOrScript { collectTopFunction(s) }
         }
         for name in lexNames {
             if varNames.contains(name) || extraLexNames.contains(name) {
@@ -2701,10 +2710,16 @@ public struct Parser {
         let cond = try parseExpression()
         try ensureNoUncoveredInits()
         try expect(.rParen, "')'")
-        let thenBranch = try parseStatement(allowLexDecl: false, allowFuncDecl: !inStrictMode, allowLabelledFunc: false)
+        /// `if (x) function f() {}` is the same as `if (x) { function f() {} }`.
+        func parseBranch() throws -> Stmt {
+            let branch = try parseStatement(allowLexDecl: false, allowFuncDecl: !inStrictMode, allowLabelledFunc: false)
+            if case .funcDecl = branch { return .block([branch]) }
+            return branch
+        }
+        let thenBranch = try parseBranch()
         var elseBranch: Stmt? = nil
         if match(.kwElse) {
-            elseBranch = try parseStatement(allowLexDecl: false, allowFuncDecl: !inStrictMode, allowLabelledFunc: false)
+            elseBranch = try parseBranch()
         }
         return .ifStmt(cond: cond, thenBranch: thenBranch, elseBranch: elseBranch)
     }

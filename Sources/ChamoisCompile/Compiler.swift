@@ -3089,15 +3089,21 @@ public final class JSCompiler {
         // function, which are in scope in the body like its own parameters.
         let stepKind = isArrow ? ResumableFunctions.Kind(stepName: name) : nil
         let outerParams = stepKind == nil ? [] : (parent.map { Self.outerParamNames($0) } ?? [])
+        let isStrict = forceStrict || (parent?.isStrict ?? false) || Self.hasUseStrictDirective(body)
+        var body = body
+        if !isStrict, let exposed = BlockFunctions.expose(
+            in: body, params: Set(params + outerParams + (restParam.map { [$0] } ?? [])),
+            conflicts: isTopLevel || evalContext != nil || (isArrow && stepKind == nil) ? evalContext?.forbiddenVarNames ?? [] : ["arguments"]) {
+            body = exposed
+        }
         // Scalar replacement of object literals that never escape (ScalarReplacement.swift). Not for
         // top-level code (its bindings are global), eval code, direct eval, debug builds (keep local
         // objects inspectable), or constructors with field initializers.
-        let body = (isTopLevel || evalContext != nil || !derivedFieldInitStmts.isEmpty
+        body = (isTopLevel || evalContext != nil || !derivedFieldInitStmts.isEmpty
             || emitDebugLocals || debugEvalWriteback
             || Self.containsDirectEval(in: body, recurseIntoFunctions: true))
             ? body
             : Self.scalarReplaceObjectLiterals(in: body, params: params + outerParams, restParam: restParam)
-        let isStrict = forceStrict || (parent?.isStrict ?? false) || Self.hasUseStrictDirective(body)
         if isStrict && !debugEvalWriteback {
             var seenParams: Set<String> = []
             for p in params {
@@ -3986,8 +3992,28 @@ public final class JSCompiler {
         fb.nextReg = saved
     }
 
+    /// `f = __ch_block_fn(f)`: copies the function in the block variable `f` to the `var` with that name.
+    private func emitBlockFunctionCopy(_ name: String, fb: FuncBuilder) throws {
+        let valueReg = try emitExprRead(.identifier(name), fb: fb, allowDirectLocal: true)
+        // The store must not see the block variable, or a `catch` parameter with this name.
+        let locals = fb.locals
+        var index = fb.locals.index(of: name)
+        while let i = index {
+            fb.locals.truncate(to: i)
+            index = fb.locals.index(of: name)
+            if let outer = index, fb.locals[outer].declKind == .varKind { break }
+        }
+        try emitStore(target: .identifier(name), valueReg: valueReg, fb: fb)
+        fb.locals = locals
+    }
+
     @inline(never)
     private func emitExprStmt(_ e: Expr, fb: FuncBuilder, completionReg: UInt8?, savedReg: UInt8) throws {
+        if let name = BlockFunctions.copiedName(e) {
+            try emitBlockFunctionCopy(name, fb: fb)
+            fb.nextReg = savedReg
+            return
+        }
         if let cr = completionReg {
             try emitExpr(e, into: cr, fb: fb)
             fb.nextReg = savedReg
@@ -6699,7 +6725,8 @@ public final class JSCompiler {
                     }
                     return
                 }
-                if fb.isTopLevel {
+                // `catch (e) { var e = 1 }` writes to the `catch` parameter.
+                if fb.isTopLevel, fb.lookupLocal(name) == nil {
                     if let initExpr {
                         let tmp = try fb.allocReg()
                         try emitExpr(initExpr, into: tmp, fb: fb)

@@ -48,6 +48,13 @@ The value of `x++` and `x--` is ToNumeric of the old value, not the old value. `
 
 The compiler evaluates `x = <expr>` directly into the register of the local variable `x` when it can (`canEmitIntoLocal`). Some expressions write their target before their last operation: an array literal makes the array first, and `a && b` writes `a`. In a `try` block, a `catch` or `finally` block, or the code after it, can then see the incomplete value (`let r = null; try { r = [f(), g()] } catch {} return r`). So a variable from outside of the `try` gets such a value through a temporary register. `writesTargetLast` lists the expressions that do not need this. Add an expression to that list only when its code cannot throw after the first write of the target.
 
+## Functions in Blocks
+
+In sloppy code, a function in a block is a variable of the block and also a `var` of the enclosing function, script, or eval code (ECMAScript Annex B.3.3). `BlockFunctions.expose` adds this `var` and, after each such declaration, the copy `f = __ch_block_fn(f)` to the syntax tree, before all analyses of the body. `emitBlockFunctionCopy` emits the copy as a read of the block variable and a write of the `var`.
+- **No `var`** for strict code, for `async` functions and generators, when an enclosing block or the function has a `let`, `const`, or `class` with this name, when a `catch` pattern (not a single `catch` name) declares it, and when a parameter or `arguments` has this name.
+- The copy runs at the place of the declaration. The block variable has its value from the start of the block.
+- V8 is different from the standard for two nested blocks with functions of the same name, and it also copies functions with a label. Test262 (`annexB/language`) decides.
+
 ## Async Generators and Async Iteration
 
 `Sources/ChamoisCompile/ResumableFunctions.swift` and `Sources/ChamoisVM/JSIPrimitives.swift` implement ES2025 async generator tick ordering:
