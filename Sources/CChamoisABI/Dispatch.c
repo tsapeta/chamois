@@ -19447,6 +19447,40 @@ static inline uint32_t ch_aot_ready_closure_fn(const ChVmState *vm, uint64_t tar
 
 static int32_t ch_aot_construct_closure(ChVmState *vm, ChCallFrame *fp, uint64_t target, uint64_t newTarget, const uint64_t *args, uint32_t argc, uint64_t *outRet);
 
+/* 1 = the kind has a branch of its own in chamois_aot_call_native_c. All other kinds only need
+ * ch_interp_call_builtin and, for the iteration builtins, ch_interp_iteration_builtin.
+ * @ref LLP 0003#calls-of-builtins-from-compiled-code -- a kind that needs more must have an entry here */
+static const uint8_t ch_aot_native_kind_is_general[256] = {
+    [CH_NATIVE_FAST_NONE] = 1,
+    [CH_NATIVE_FAST_GEN_NEXT] = 1,
+    [CH_NATIVE_FAST_ASYNC_GEN_NEXT] = 1,
+    [CH_NATIVE_FAST_ASYNC_GEN_RESUME] = 1,
+    [CH_NATIVE_FAST_ASYNC_CALL_METHOD] = 1,
+    [CH_NATIVE_FAST_BOUND] = 1,
+    [CH_NATIVE_FAST_ARRAY_FOR_EACH] = 1,
+    [CH_NATIVE_FAST_ARRAY_MAP] = 1,
+    [CH_NATIVE_FAST_ARRAY_FILTER] = 1,
+    [CH_NATIVE_FAST_ARRAY_SOME] = 1,
+    [CH_NATIVE_FAST_ARRAY_EVERY] = 1,
+    [CH_NATIVE_FAST_ARRAY_FIND] = 1,
+    [CH_NATIVE_FAST_ARRAY_FIND_INDEX] = 1,
+    [CH_NATIVE_FAST_ARRAY_REDUCE] = 1,
+    [CH_NATIVE_FAST_ARRAY_FLAT_MAP] = 1,
+    [CH_NATIVE_FAST_MAP_FOR_EACH] = 1,
+    [CH_NATIVE_FAST_SET_FOR_EACH] = 1,
+    [CH_NATIVE_FAST_ARRAY_SORT] = 1,
+    [CH_NATIVE_FAST_ARRAY_TO_SORTED] = 1,
+    [CH_NATIVE_FAST_JSON_PARSE] = 1,
+    [CH_NATIVE_FAST_JSON_STRINGIFY] = 1,
+    [CH_NATIVE_FAST_FN_APPLY] = 1,
+    [CH_NATIVE_FAST_FN_CALL] = 1,
+    [CH_NATIVE_FAST_REFLECT_APPLY] = 1,
+    [CH_NATIVE_FAST_CONSTRUCT_ARGS] = 1,
+    [CH_NATIVE_FAST_CONSTRUCT_FORWARD] = 1,
+    [CH_NATIVE_FAST_REFLECT_CONSTRUCT] = 1,
+};
+_Static_assert(CH_NATIVE_FAST_STR_LOCALE_COMPARE < 256u, "ch_aot_native_kind_is_general has one entry for each kind");
+
 static int32_t chamois_aot_call_native_c(ChVmState *vm, ChCallFrame *fp, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet) {
     if (ch_is_closure(callee) && fp != NULL && vm->hasFuelLimit == 0 &&
         vm->hostCallDepth < vm->hostCallDepthMax && vm->aotDepth < CH_AOT_MAX_DEPTH) {
@@ -19467,7 +19501,14 @@ static int32_t chamois_aot_call_native_c(ChVmState *vm, ChCallFrame *fp, uint64_
             memcpy(&hdr, vm->cageBase + off, sizeof(hdr));
             if (hdr.kind == CH_CELL_NATIVE_FN) {
                 if ((hdr.flags & CH_FLAG_JSI_HOST_FN) == 0) {
-                    if (hdr.aux == CH_NATIVE_FAST_GEN_NEXT && fp != NULL) {
+                    /* The test order has no effect on the result: a kind has at most one branch. */
+                    if (__builtin_expect(hdr.aux < 256u && ch_aot_native_kind_is_general[hdr.aux & 0xffu] == 0u, 1)) {
+                        if (ch_interp_call_builtin(vm, hdr.aux, thisVal, args, argc, outRet)) return CH_DISPATCH_OK;
+                        if (ch_is_iteration_builtin_kind(hdr.aux) && fp != NULL) {
+                            const int32_t st = ch_interp_iteration_builtin(vm, fp, vm->curIp, hdr.aux, thisVal, args, argc, outRet);
+                            if (st != CH_DISPATCH_FALLBACK) return st;
+                        }
+                    } else if (hdr.aux == CH_NATIVE_FAST_GEN_NEXT && fp != NULL) {
                         CH_MARK_DIRECT_UNSTAMPED(vm);
                         const int32_t st = ch_interp_gen_next(vm, fp, NULL, thisVal, args, argc, outRet);
                         if (st != CH_DISPATCH_FALLBACK) return st;
@@ -19528,6 +19569,11 @@ static int32_t chamois_aot_call_native_c(ChVmState *vm, ChCallFrame *fp, uint64_
                     } else if ((hdr.aux == CH_NATIVE_FAST_ARRAY_SORT || hdr.aux == CH_NATIVE_FAST_ARRAY_TO_SORTED) && fp != NULL) {
                         const int32_t st = ch_interp_array_sort(vm, fp, NULL, hdr.aux, thisVal, args, argc, outRet);
                         if (st != CH_DISPATCH_FALLBACK) return st;
+                    } else if ((hdr.aux == CH_NATIVE_FAST_MAP_FOR_EACH || hdr.aux == CH_NATIVE_FAST_SET_FOR_EACH) && fp != NULL) {
+                        const int32_t st = ch_interp_coll_for_each(vm, fp, vm->curIp, hdr.aux, thisVal, args, argc, outRet);
+                        if (st != CH_DISPATCH_FALLBACK) return st;
+                    } else if ((hdr.aux == CH_NATIVE_FAST_JSON_PARSE || hdr.aux == CH_NATIVE_FAST_JSON_STRINGIFY) && fp != NULL) {
+                        if (ch_interp_json_builtin(vm, fp, vm->curIp, hdr.aux, args, argc, outRet)) return CH_DISPATCH_OK;
                     } else if ((hdr.aux == CH_NATIVE_FAST_FN_APPLY || hdr.aux == CH_NATIVE_FAST_FN_CALL || hdr.aux == CH_NATIVE_FAST_REFLECT_APPLY) &&
                                fp != NULL && vm->hasFuelLimit == 0 && vm->hostCallDepth < vm->hostCallDepthMax && vm->aotDepth < CH_AOT_MAX_DEPTH) {
                         uint64_t target, thisArg, list;
@@ -19592,16 +19638,8 @@ static int32_t chamois_aot_call_native_c(ChVmState *vm, ChCallFrame *fp, uint64_
                                 }
                             }
                         }
-                    } else if (hdr.aux != CH_NATIVE_FAST_NONE) {
-                        const uint32_t _savedNP = vm->nurseryPtr;
-                        if (ch_interp_call_builtin(vm, hdr.aux, thisVal, args, argc, outRet)) {
-                            if (vm->nurseryPtr != _savedNP) CH_MARK_DIRECT_UNSTAMPED(vm);
-                            return CH_DISPATCH_OK;
-                        }
-                        if (ch_is_iteration_builtin_kind(hdr.aux) && fp != NULL) {
-                            const int32_t st = ch_interp_iteration_builtin(vm, fp, vm->curIp, hdr.aux, thisVal, args, argc, outRet);
-                            if (st != CH_DISPATCH_FALLBACK) return st;
-                        }
+                    } else if (hdr.aux != CH_NATIVE_FAST_NONE && ch_interp_call_builtin(vm, hdr.aux, thisVal, args, argc, outRet)) {
+                        return CH_DISPATCH_OK;
                     }
                     if (argc == 1u && hdr.extra == vm->arrayPushNativeId &&
                         ch_try_array_push_1_fast(vm, vm->cageBase, callee, thisVal, args[0], outRet)) {

@@ -149,6 +149,16 @@ The computed-goto interpreter does the same calls with `ch_interp_call_native`.
 
 `RegExpSplitMatch.h` has the C versions of `split` and `match` with a RegExp and of `localeCompare`. `split` and `match` run only when `RegExp.prototype` and `RegExp` have no changes: they compare the pristine shapes and the ids of the native functions in the slots (`ch_regexp_proto_method_is`), because a write to a slot does not change the shape. They find all matches first, and then they make the result array and its strings with one nursery allocation. So a bailout before this allocation has no effect. `localeCompare` runs in C only after Swift found that the default locale uses the root order for ASCII text (`localeCompareIsAscii`), and its table of weights must be equal to the one in `BuiltinsIntl.swift`. The `size` getters of `Map` and `Set` have no script code, so the property reads recognize the ids of these two getters (`ch_interp_coll_size`).
 
+## Calls of Builtins from Compiled Code
+
+AOT and JIT code calls a native function through `ch_aot_call_generic_impl` and `chamois_aot_call_native_c` (`Dispatch.c`), when it has no code of its own for the function. The rules are:
+
+1. `ch_aot_native_kind_is_general` says which `CH_NATIVE_FAST_*` kinds have a branch of their own there: calls that run script code, push a frame, or can run a GC. All other kinds go directly to `ch_interp_call_builtin`. A new kind that `ch_interp_call_builtin` does not handle completely needs an entry in this table and a branch, in the same way as an entry in `ch_tc_bm_table`.
+2. The C versions that the interpreter has must also be here: `forEach` of Map and Set, `JSON.parse`, `JSON.stringify`, the callbacks of arrays, `sort`, and the iteration builtins. Without a branch, the call still has the correct result, but it goes to Swift.
+3. The call is a safepoint for compiled code in all cases.
+4. The inline method lookup of compiled code (`ch_aot_get_method_mega`) accepts only closures. For the native functions that are own properties of `Math`, `Object`, and `JSON`, `ch_aot_get_method_mega_cold` tests the first entry of the site before all other cases.
+5. The inline element read (`ch_aot_get_elem`) reads only arrays, because each site has a copy of it. `ch_aot_get_elem_cold` tests for typed arrays first.
+
 ## Sort in C
 
 `ArraySort.h` runs `Array.prototype.sort` and `toSorted` in C for an array with dense storage, without holes and without extra properties. There are three kinds:
