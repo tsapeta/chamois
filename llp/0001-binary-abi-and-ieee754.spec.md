@@ -71,6 +71,14 @@ All C11 code (`Dispatch.c`, `GC.c`, `JSON.c`, `RegExp.c`, `Platform.c`, and `AOT
 - **Tier 1:** a DFA for patterns without captures, or as a filter that finds the start of a match.
 - **Tier 2:** the backtracking machine.
 
+There is one machine for ASCII strings, one for WTF-8 (all characters up to U+FFFF), and one for UTF-16. A pattern without the flags `u` and `v` reads code units, so the two halves of a surrogate pair are two characters. ICU cannot do this, because it reads the pair as one character. So such patterns run in C for all strings:
+
+- `JSRegExpCompiler.nativePattern` writes each code unit that is not ASCII as a `\uXXXX` escape before the C compiler reads the pattern.
+- When a class has explicit code units that are not ASCII, or the flag `i` is used with a letter that is not ASCII, the masks of the first program do not have enough information. `ch_re_compile` then makes a second program (`ChRegex.wide`), whose classes have ranges of code units (`RE_NA_RANGES`). Only the UTF-16 machine runs it. The first program still runs for ASCII strings.
+- `re_case_runs` is the Canonicalize operation of ECMA-262 for the flag `i` without `u`. A class gets all code units that have the same canonical code unit as one of its members (`ranges_close_over_case`), so the machine needs no case conversion.
+
+ICU runs only the patterns that the C compiler refuses (mainly with `u` or `v`), and matches that reach `CH_RE_DEFAULT_MAX_STEPS` or `CH_RE_MAX_BACKTRACK`. These limits are high on purpose: ICU is not faster for a match with many steps, and at its own stack limit it finds no match.
+
 ## Source Positions and Debugger Markers
 
 - **Position tables:** The compiler emits one `Stmt.sourcePos` marker for each statement, and `SourcePositionTable` records `(pc, line, column)` for the first instruction of the statement. A function declaration is hoisted, so it gets no table entry and no debugger marker: a breakpoint on its line moves to the next statement, and a step does not stop on it. Compiler passes that move, insert, or remove instructions must keep `pc` values of the table correct.

@@ -56,7 +56,7 @@ int32_t ch_re_is_utf16_safe(const ChRegex *re);
  * sticky: if non-zero, only matches beginning at start_pos.
  * out_caps: int32_t array of length out_caps_len (pairs [start, end], -1 if unset).
  *           May be NULL if only existence is needed.
- * max_steps: step budget (0 = default 250000).
+ * max_steps: step budget (0 = the default limit).
  * Returns: 1 = matched, 0 = no match, -1 = step budget bailout (fall back to ICU). */
 int32_t ch_re_exec_ascii(
     const ChRegex *re,

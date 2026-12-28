@@ -27,13 +27,17 @@
 #endif
 
 #define CH_RE_INF UINT32_MAX
-#define CH_RE_MAX_LOOPS 16
+#define CH_RE_MAX_LOOPS 64
 #define CH_RE_MAX_LOOKAHEAD_DEPTH 16
 #define CH_RE_MAX_ALL_CAPTURES 1024
 #define CH_RE_DFA_MAX_NFA 128
 #define CH_RE_DFA_MAX_STATES 255
 #define CH_RE_DFA_DEAD 0xFFu
-#define CH_RE_DEFAULT_MAX_STEPS 250000
+/* A pattern can need a time that is exponential in the length of the text. ICU, which runs a match that
+ * reaches the limit, is not faster for such patterns, so the limit is only a last stop. */
+#define CH_RE_DEFAULT_MAX_STEPS 2000000000
+/* The same is true for this number of backtracking points: at its own limit, ICU finds no match. */
+#define CH_RE_MAX_BACKTRACK (1u << 23)
 
 /* ============================================================================
  * ASCII Character Classification & 128-bit Bitmask Helpers
@@ -248,9 +252,26 @@ typedef struct {
     uint8_t flags;    /* effective CH_RE_FLAG_{ICASE,MULTILINE,DOTALL} at parse time */
 } ReNode;
 
+/* The code units from lo to hi. */
+typedef struct {
+    uint16_t lo;
+    uint16_t hi;
+} ReRange;
+
+/* The non-ASCII code units of a class. RE_NA_COMPLEX needs the wide program or ICU, and only a wide
+ * program (ChRegex.wide) has RE_NA_RANGES. */
+#define RE_NA_NONE 0u
+#define RE_NA_ALL 1u
+#define RE_NA_SPACE 2u     /* the spaces of \s */
+#define RE_NA_NOT_SPACE 3u
+#define RE_NA_COMPLEX 4u
+#define RE_NA_RANGES 5u    /* sorted ranges without overlap */
+
 typedef struct {
     uint64_t m[2];
-    uint8_t non_ascii_mode; /* 0 = none, 1 = all, 2 = unicode \s, 3 = unicode \S, 4 = complex */
+    uint8_t non_ascii_mode; /* RE_NA_... */
+    uint32_t range_count;
+    ReRange *ranges;
 } ReMask;
 
 typedef struct {
@@ -266,6 +287,7 @@ typedef struct {
     int has_modifiers;
     int has_lookbehind;
     int has_named_captures;
+    int wide; /* parse for the wide program: classes keep their non-ASCII code units as ranges */
     uint32_t cap_name_off[CH_RE_MAX_CAPTURES];
     uint32_t cap_name_len[CH_RE_MAX_CAPTURES];
 
@@ -326,7 +348,242 @@ static int32_t parser_add_mask_na(ReParser *p, const uint64_t m[2], uint8_t na_m
     p->masks[id].m[0] = m[0];
     p->masks[id].m[1] = m[1];
     p->masks[id].non_ascii_mode = na_mode;
+    p->masks[id].range_count = 0u;
+    p->masks[id].ranges = NULL;
     return id;
+}
+
+static void free_masks(ReMask *masks, int32_t count) {
+    for (int32_t i = 0; i < count; i++) free(masks[i].ranges);
+    free(masks);
+}
+
+/* A set of non-ASCII code units while the parser reads a class for the wide program. */
+typedef struct {
+    ReRange *items;
+    uint32_t count;
+    uint32_t cap;
+} ReRangeSet;
+
+static void ranges_add(ReParser *p, ReRangeSet *set, uint32_t lo, uint32_t hi) {
+    if (lo < 0x80u) lo = 0x80u;
+    if (hi < lo) return;
+    if (set->count == set->cap) {
+        const uint32_t cap = set->cap ? set->cap * 2u : 16u;
+        ReRange *items = cap <= 65536u ? (ReRange *)realloc(set->items, (size_t)cap * sizeof(ReRange)) : NULL;
+        if (!items) {
+            p->failed = 1;
+            return;
+        }
+        set->items = items;
+        set->cap = cap;
+    }
+    set->items[set->count++] = (ReRange){ (uint16_t)lo, (uint16_t)hi };
+}
+
+/* The non-ASCII code units of `ch_re_is_unicode_space`. */
+static const ReRange re_space_ranges[] = {
+    { 0x00A0, 0x00A0 }, { 0x1680, 0x1680 }, { 0x2000, 0x200A }, { 0x2028, 0x2029 },
+    { 0x202F, 0x202F }, { 0x205F, 0x205F }, { 0x3000, 0x3000 }, { 0xFEFF, 0xFEFF },
+};
+
+/* Adds the non-ASCII code units of a shorthand class (\s, \S, \D, \W). */
+static void ranges_add_mode(ReParser *p, ReRangeSet *set, uint8_t mode) {
+    const uint32_t n = (uint32_t)(sizeof(re_space_ranges) / sizeof(re_space_ranges[0]));
+    if (mode == RE_NA_ALL) {
+        ranges_add(p, set, 0x80u, 0xFFFFu);
+    } else if (mode == RE_NA_SPACE) {
+        for (uint32_t i = 0; i < n; i++) ranges_add(p, set, re_space_ranges[i].lo, re_space_ranges[i].hi);
+    } else if (mode == RE_NA_NOT_SPACE) {
+        uint32_t next = 0x80u;
+        for (uint32_t i = 0; i < n; i++) {
+            ranges_add(p, set, next, (uint32_t)re_space_ranges[i].lo - 1u);
+            next = (uint32_t)re_space_ranges[i].hi + 1u;
+        }
+        ranges_add(p, set, next, 0xFFFFu);
+    }
+}
+
+static int compare_ranges(const void *a, const void *b) {
+    return (int)((const ReRange *)a)->lo - (int)((const ReRange *)b)->lo;
+}
+
+/* Sorts the ranges and joins the ones that touch. */
+static void ranges_normalize(ReRangeSet *set) {
+    if (set->count < 2u) return;
+    qsort(set->items, set->count, sizeof(ReRange), compare_ranges);
+    uint32_t n = 0u;
+    for (uint32_t i = 1u; i < set->count; i++) {
+        const ReRange r = set->items[i];
+        if ((uint32_t)r.lo <= (uint32_t)set->items[n].hi + 1u) {
+            if (r.hi > set->items[n].hi) set->items[n].hi = r.hi;
+        } else {
+            set->items[++n] = r;
+        }
+    }
+    set->count = n + 1u;
+}
+
+/* All non-ASCII code units that are not in the set. The set must be normalized. */
+static void ranges_invert(ReParser *p, ReRangeSet *set) {
+    ReRangeSet inv = { NULL, 0u, 0u };
+    uint32_t next = 0x80u;
+    for (uint32_t i = 0u; i < set->count; i++) {
+        if (set->items[i].lo > next) ranges_add(p, &inv, next, (uint32_t)set->items[i].lo - 1u);
+        next = (uint32_t)set->items[i].hi + 1u;
+    }
+    if (next <= 0xFFFFu) ranges_add(p, &inv, next, 0xFFFFu);
+    free(set->items);
+    *set = inv;
+}
+
+/* Canonicalize of ECMA-262 for the flag i without u or v, for the non-ASCII code units: `lo`, `lo + step`,
+ * ... through `hi` become `code unit + delta`, and all others stay the same. These are the results of
+ * String.prototype.toUpperCase that are one code unit and not ASCII (Unicode 16 and 17 have the same
+ * list). No result is the start of a different run, and the runs are in order. */
+typedef struct {
+    uint16_t lo, hi, step;
+    int32_t delta;
+} ReCaseRun;
+
+static const ReCaseRun re_case_runs[] = {
+    {0x00B5,0x00B5,1,743}, {0x00E0,0x00F6,1,-32}, {0x00F8,0x00FE,1,-32}, {0x00FF,0x00FF,1,121}, {0x0101,0x012F,2,-1},
+    {0x0133,0x0137,2,-1}, {0x013A,0x0148,2,-1}, {0x014B,0x0177,2,-1}, {0x017A,0x017E,2,-1}, {0x0180,0x0180,1,195},
+    {0x0183,0x0185,2,-1}, {0x0188,0x0188,1,-1}, {0x018C,0x018C,1,-1}, {0x0192,0x0192,1,-1}, {0x0195,0x0195,1,97},
+    {0x0199,0x0199,1,-1}, {0x019A,0x019A,1,163}, {0x019B,0x019B,1,42561}, {0x019E,0x019E,1,130}, {0x01A1,0x01A5,2,-1},
+    {0x01A8,0x01A8,1,-1}, {0x01AD,0x01AD,1,-1}, {0x01B0,0x01B0,1,-1}, {0x01B4,0x01B6,2,-1}, {0x01B9,0x01B9,1,-1},
+    {0x01BD,0x01BD,1,-1}, {0x01BF,0x01BF,1,56}, {0x01C5,0x01C5,1,-1}, {0x01C6,0x01C6,1,-2}, {0x01C8,0x01C8,1,-1},
+    {0x01C9,0x01C9,1,-2}, {0x01CB,0x01CB,1,-1}, {0x01CC,0x01CC,1,-2}, {0x01CE,0x01DC,2,-1}, {0x01DD,0x01DD,1,-79},
+    {0x01DF,0x01EF,2,-1}, {0x01F2,0x01F2,1,-1}, {0x01F3,0x01F3,1,-2}, {0x01F5,0x01F5,1,-1}, {0x01F9,0x021F,2,-1},
+    {0x0223,0x0233,2,-1}, {0x023C,0x023C,1,-1}, {0x023F,0x0240,1,10815}, {0x0242,0x0242,1,-1}, {0x0247,0x024F,2,-1},
+    {0x0250,0x0250,1,10783}, {0x0251,0x0251,1,10780}, {0x0252,0x0252,1,10782}, {0x0253,0x0253,1,-210},
+    {0x0254,0x0254,1,-206}, {0x0256,0x0257,1,-205}, {0x0259,0x0259,1,-202}, {0x025B,0x025B,1,-203},
+    {0x025C,0x025C,1,42319}, {0x0260,0x0260,1,-205}, {0x0261,0x0261,1,42315}, {0x0263,0x0263,1,-207},
+    {0x0264,0x0264,1,42343}, {0x0265,0x0265,1,42280}, {0x0266,0x0266,1,42308}, {0x0268,0x0268,1,-209},
+    {0x0269,0x0269,1,-211}, {0x026A,0x026A,1,42308}, {0x026B,0x026B,1,10743}, {0x026C,0x026C,1,42305},
+    {0x026F,0x026F,1,-211}, {0x0271,0x0271,1,10749}, {0x0272,0x0272,1,-213}, {0x0275,0x0275,1,-214},
+    {0x0277,0x0277,1,42342}, {0x027C,0x027C,1,42342}, {0x027D,0x027D,1,10727}, {0x0280,0x0280,1,-218},
+    {0x0282,0x0282,1,42307}, {0x0283,0x0283,1,-218}, {0x0287,0x0287,1,42282}, {0x0288,0x0288,1,-218},
+    {0x0289,0x0289,1,-69}, {0x028A,0x028B,1,-217}, {0x028C,0x028C,1,-71}, {0x0292,0x0292,1,-219},
+    {0x029D,0x029D,1,42261}, {0x029E,0x029E,1,42258}, {0x0345,0x0345,1,84}, {0x0371,0x0373,2,-1},
+    {0x0377,0x0377,1,-1}, {0x037B,0x037D,1,130}, {0x03AC,0x03AC,1,-38}, {0x03AD,0x03AF,1,-37}, {0x03B1,0x03C1,1,-32},
+    {0x03C2,0x03C2,1,-31}, {0x03C3,0x03CB,1,-32}, {0x03CC,0x03CC,1,-64}, {0x03CD,0x03CE,1,-63}, {0x03D0,0x03D0,1,-62},
+    {0x03D1,0x03D1,1,-57}, {0x03D5,0x03D5,1,-47}, {0x03D6,0x03D6,1,-54}, {0x03D7,0x03D7,1,-8}, {0x03D9,0x03EF,2,-1},
+    {0x03F0,0x03F0,1,-86}, {0x03F1,0x03F1,1,-80}, {0x03F2,0x03F2,1,7}, {0x03F3,0x03F3,1,-116}, {0x03F5,0x03F5,1,-96},
+    {0x03F8,0x03F8,1,-1}, {0x03FB,0x03FB,1,-1}, {0x0430,0x044F,1,-32}, {0x0450,0x045F,1,-80}, {0x0461,0x0481,2,-1},
+    {0x048B,0x04BF,2,-1}, {0x04C2,0x04CE,2,-1}, {0x04CF,0x04CF,1,-15}, {0x04D1,0x052F,2,-1}, {0x0561,0x0586,1,-48},
+    {0x10D0,0x10FA,1,3008}, {0x10FD,0x10FF,1,3008}, {0x13F8,0x13FD,1,-8}, {0x1C80,0x1C80,1,-6254},
+    {0x1C81,0x1C81,1,-6253}, {0x1C82,0x1C82,1,-6244}, {0x1C83,0x1C84,1,-6242}, {0x1C85,0x1C85,1,-6243},
+    {0x1C86,0x1C86,1,-6236}, {0x1C87,0x1C87,1,-6181}, {0x1C88,0x1C88,1,35266}, {0x1C8A,0x1C8A,1,-1},
+    {0x1D79,0x1D79,1,35332}, {0x1D7D,0x1D7D,1,3814}, {0x1D8E,0x1D8E,1,35384}, {0x1E01,0x1E95,2,-1},
+    {0x1E9B,0x1E9B,1,-59}, {0x1EA1,0x1EFF,2,-1}, {0x1F00,0x1F07,1,8}, {0x1F10,0x1F15,1,8}, {0x1F20,0x1F27,1,8},
+    {0x1F30,0x1F37,1,8}, {0x1F40,0x1F45,1,8}, {0x1F51,0x1F57,2,8}, {0x1F60,0x1F67,1,8}, {0x1F70,0x1F71,1,74},
+    {0x1F72,0x1F75,1,86}, {0x1F76,0x1F77,1,100}, {0x1F78,0x1F79,1,128}, {0x1F7A,0x1F7B,1,112}, {0x1F7C,0x1F7D,1,126},
+    {0x1FB0,0x1FB1,1,8}, {0x1FBE,0x1FBE,1,-7205}, {0x1FD0,0x1FD1,1,8}, {0x1FE0,0x1FE1,1,8}, {0x1FE5,0x1FE5,1,7},
+    {0x214E,0x214E,1,-28}, {0x2170,0x217F,1,-16}, {0x2184,0x2184,1,-1}, {0x24D0,0x24E9,1,-26}, {0x2C30,0x2C5F,1,-48},
+    {0x2C61,0x2C61,1,-1}, {0x2C65,0x2C65,1,-10795}, {0x2C66,0x2C66,1,-10792}, {0x2C68,0x2C6C,2,-1},
+    {0x2C73,0x2C73,1,-1}, {0x2C76,0x2C76,1,-1}, {0x2C81,0x2CE3,2,-1}, {0x2CEC,0x2CEE,2,-1}, {0x2CF3,0x2CF3,1,-1},
+    {0x2D00,0x2D25,1,-7264}, {0x2D27,0x2D27,1,-7264}, {0x2D2D,0x2D2D,1,-7264}, {0xA641,0xA66D,2,-1},
+    {0xA681,0xA69B,2,-1}, {0xA723,0xA72F,2,-1}, {0xA733,0xA76F,2,-1}, {0xA77A,0xA77C,2,-1}, {0xA77F,0xA787,2,-1},
+    {0xA78C,0xA78C,1,-1}, {0xA791,0xA793,2,-1}, {0xA794,0xA794,1,48}, {0xA797,0xA7A9,2,-1}, {0xA7B5,0xA7C3,2,-1},
+    {0xA7C8,0xA7CA,2,-1}, {0xA7CD,0xA7DB,2,-1}, {0xA7F6,0xA7F6,1,-1}, {0xAB4B,0xAB4C,1,33}, {0xAB53,0xAB53,1,-928},
+    {0xAB70,0xABBF,1,-38864}, {0xFF41,0xFF5A,1,-32},
+};
+#define RE_CASE_RUN_COUNT (sizeof(re_case_runs) / sizeof(re_case_runs[0]))
+
+static uint32_t re_canonicalize(uint32_t cu) {
+    size_t lo = 0, hi = RE_CASE_RUN_COUNT;
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2u;
+        if (re_case_runs[mid].hi < cu) lo = mid + 1u;
+        else hi = mid;
+    }
+    if (lo == RE_CASE_RUN_COUNT) return cu;
+    const ReCaseRun *r = &re_case_runs[lo];
+    return cu >= r->lo && (cu - r->lo) % r->step == 0u ? (uint32_t)((int32_t)cu + r->delta) : cu;
+}
+
+/* Whether a normalized set has the code unit. */
+static int ranges_have(const ReRangeSet *set, uint32_t cu) {
+    uint32_t lo = 0u, hi = set->count;
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi) / 2u;
+        if (set->items[mid].hi < cu) lo = mid + 1u;
+        else hi = mid;
+    }
+    return lo < set->count && set->items[lo].lo <= cu;
+}
+
+/* Adds all code units that the flag i makes equal to a code unit of the normalized set: first the
+ * canonical ones, then all that have one of these as their canonical code unit. */
+static void ranges_close_over_case(ReParser *p, ReRangeSet *set) {
+    for (int pass = 0; pass < 2 && !p->failed; pass++) {
+        ReRangeSet more = { NULL, 0u, 0u };
+        for (size_t i = 0; i < RE_CASE_RUN_COUNT; i++) {
+            const ReCaseRun r = re_case_runs[i];
+            for (uint32_t cu = r.lo; cu <= r.hi; cu += r.step) {
+                const uint32_t canonical = (uint32_t)((int32_t)cu + r.delta);
+                const uint32_t from = pass == 0 ? cu : canonical, to = pass == 0 ? canonical : cu;
+                if (ranges_have(set, from) && !ranges_have(set, to)) ranges_add(p, &more, to, to);
+            }
+        }
+        for (uint32_t i = 0u; i < more.count; i++) ranges_add(p, set, more.items[i].lo, more.items[i].hi);
+        free(more.items);
+        ranges_normalize(set);
+    }
+}
+
+/* The class of the ASCII mask `m` and the non-ASCII set, which this function takes. */
+static int32_t parser_add_wide_mask(ReParser *p, const uint64_t m[2], ReRangeSet *set) {
+    const uint32_t n = set->count;
+    if (n == 0u || (n == 1u && set->items[0].lo == 0x80u && set->items[0].hi == 0xFFFFu)) {
+        free(set->items);
+        return parser_add_mask_na(p, m, n == 0u ? RE_NA_NONE : RE_NA_ALL);
+    }
+    /* The search for an equal mask compares no ranges: a new mask gets a mode that no mask has. */
+    const int32_t id = parser_add_mask_na(p, m, 0xFFu);
+    if (id < 0) {
+        free(set->items);
+        return -1;
+    }
+    p->masks[id].non_ascii_mode = RE_NA_RANGES;
+    p->masks[id].range_count = n;
+    p->masks[id].ranges = set->items;
+    return id;
+}
+
+/* The node for the non-ASCII code unit `cu` outside of a class, for a pattern without the flags u and v.
+ * With the flag i, only the wide program can have a code unit that has an upper and a lower case. */
+static int32_t parser_add_code_unit(ReParser *p, uint32_t cu) {
+    const uint32_t canonical = (p->flags & CH_RE_FLAG_ICASE) != 0 ? re_canonicalize(cu) : cu;
+    int is_single = canonical == cu;
+    if ((p->flags & CH_RE_FLAG_ICASE) != 0) {
+        ReRangeSet set = { NULL, 0u, 0u };
+        ranges_add(p, &set, canonical, canonical);
+        for (size_t i = 0; i < RE_CASE_RUN_COUNT; i++) {
+            const uint32_t other = (uint32_t)((int32_t)canonical - re_case_runs[i].delta);
+            if (other < re_case_runs[i].lo || other > re_case_runs[i].hi || re_canonicalize(other) != canonical) continue;
+            ranges_add(p, &set, other, other);
+            is_single = 0;
+        }
+        if (!is_single && p->wide && !p->failed) {
+            ranges_normalize(&set);
+            const uint64_t none[2] = { 0, 0 };
+            const int32_t mid = parser_add_wide_mask(p, none, &set);
+            const int32_t n = mid < 0 ? -1 : parser_alloc_node(p, NODE_CLASS);
+            if (n >= 0) p->nodes[n].val = mid;
+            return n;
+        }
+        free(set.items);
+        if (!is_single) {
+            p->has_non_ascii_fail = 1;
+            return parser_alloc_node(p, NODE_FAIL);
+        }
+    }
+    p->has_non_ascii_char = 1;
+    const int32_t n = parser_alloc_node(p, NODE_CHAR);
+    if (n >= 0) p->nodes[n].val = (int32_t)cu;
+    return n;
 }
 
 static inline uint8_t na_mode_merge(uint8_t a, uint8_t b) {
@@ -697,7 +954,7 @@ static int32_t parser_class_atom(ReParser *p, uint64_t out_mask[2], int *is_shor
     }
 }
 
-static int32_t parser_parse_class(ReParser *p) {
+static int32_t parser_parse_class_items(ReParser *p, ReRangeSet *set) {
     int negated = 0;
     int icase = (p->flags & CH_RE_FLAG_ICASE) != 0;
     if (p->pos < p->len && p->pat[p->pos] == '^') {
@@ -715,10 +972,26 @@ static int32_t parser_parse_class(ReParser *p) {
         if (is_sh) {
             mask_or(m, sh);
             na_mode = na_mode_merge(na_mode, sh_na);
+            if (p->wide) ranges_add_mode(p, set, sh_na);
             if (p->pos + 1 < p->len && p->pat[p->pos] == '-' && p->pat[p->pos + 1] != ']') {
-                /* Annex B [\d-z]: treat '-' literally */
+                /* Annex B [\d-z]: the class, a literal '-', and the next atom, which does not start a range
+                 * ([\d-a-z] has no range). */
                 p->pos++;
                 mask_add_char(m, '-', 0);
+                uint64_t sh2[2] = {0, 0};
+                int is_sh2 = 0;
+                uint8_t sh2_na = 0;
+                const int32_t b = parser_class_atom(p, sh2, &is_sh2, &sh2_na);
+                if (p->failed) return -1;
+                if (is_sh2) {
+                    mask_or(m, sh2);
+                    na_mode = na_mode_merge(na_mode, sh2_na);
+                    if (p->wide) ranges_add_mode(p, set, sh2_na);
+                } else {
+                    if (b >= 128) na_mode = RE_NA_COMPLEX;
+                    mask_add_char(m, (uint32_t)b, icase);
+                    if (p->wide) ranges_add(p, set, (uint32_t)b, (uint32_t)b);
+                }
             }
             continue;
         }
@@ -732,20 +1005,26 @@ static int32_t parser_parse_class(ReParser *p) {
             if (p->failed) return -1;
             if (is_sh2) {
                 /* Annex B [a-\d]: literal a, literal '-', plus shorthand */
-                if (a >= 128) na_mode = 4;
+                if (a >= 128) na_mode = RE_NA_COMPLEX;
                 mask_add_char(m, (uint32_t)a, icase);
                 mask_add_char(m, '-', 0);
                 mask_or(m, sh2);
                 na_mode = na_mode_merge(na_mode, sh2_na);
+                if (p->wide) {
+                    ranges_add(p, set, (uint32_t)a, (uint32_t)a);
+                    ranges_add_mode(p, set, sh2_na);
+                }
             } else {
                 if (b < a) { p->failed = 1; return -1; }
                 (void)dash_pos;
-                if (a >= 128 || b >= 128) na_mode = 4;
+                if (a >= 128 || b >= 128) na_mode = RE_NA_COMPLEX;
                 mask_add_range(m, (uint32_t)a, (uint32_t)b, icase);
+                if (p->wide) ranges_add(p, set, (uint32_t)a, (uint32_t)b);
             }
         } else {
-            if (a >= 128) na_mode = 4;
+            if (a >= 128) na_mode = RE_NA_COMPLEX;
             mask_add_char(m, (uint32_t)a, icase);
+            if (p->wide) ranges_add(p, set, (uint32_t)a, (uint32_t)a);
         }
     }
     if (p->pos >= p->len || p->pat[p->pos] != ']') {
@@ -753,6 +1032,24 @@ static int32_t parser_parse_class(ReParser *p) {
         return -1;
     }
     p->pos++; /* consume ']' */
+    if (p->wide) {
+        ranges_normalize(set);
+        if (p->failed) return -1;
+        if (icase) ranges_close_over_case(p, set);
+        if (p->failed) return -1;
+        if (negated) {
+            mask_invert(m);
+            ranges_invert(p, set);
+            if (p->failed) return -1;
+        }
+        if (mask_is_empty(m) && set->count == 0u) return parser_alloc_node(p, NODE_FAIL);
+        const int32_t mid = parser_add_wide_mask(p, m, set);
+        *set = (ReRangeSet){ NULL, 0u, 0u };
+        if (mid < 0) return -1;
+        const int32_t n = parser_alloc_node(p, NODE_CLASS);
+        if (n >= 0) p->nodes[n].val = mid;
+        return n;
+    }
     if (negated) {
         mask_invert(m);
         na_mode = na_mode_invert(na_mode);
@@ -765,6 +1062,13 @@ static int32_t parser_parse_class(ReParser *p) {
     if (mid < 0) return -1;
     int32_t n = parser_alloc_node(p, NODE_CLASS);
     if (n >= 0) p->nodes[n].val = mid;
+    return n;
+}
+
+static int32_t parser_parse_class(ReParser *p) {
+    ReRangeSet set = { NULL, 0u, 0u };
+    const int32_t n = parser_parse_class_items(p, &set);
+    free(set.items);
     return n;
 }
 
@@ -1038,11 +1342,7 @@ static int32_t parser_parse_atom(ReParser *p, int depth, int *quantifiable) {
                     int32_t v = (h0 << 4) | h1;
                     if (v >= 128) {
                         if (is_unicode) { p->failed = 1; return -1; }
-                        if (p->flags & CH_RE_FLAG_ICASE) {
-                            p->has_non_ascii_fail = 1;
-                            return parser_alloc_node(p, NODE_FAIL);
-                        }
-                        p->has_non_ascii_char = 1;
+                        return parser_add_code_unit(p, (uint32_t)v);
                     }
                     int32_t n = parser_alloc_node(p, NODE_CHAR);
                     if (n >= 0) p->nodes[n].val = v;
@@ -1062,12 +1362,7 @@ static int32_t parser_parse_atom(ReParser *p, int depth, int *quantifiable) {
                     int32_t v = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3;
                     if (v >= 128) {
                         if (is_unicode) { p->failed = 1; return -1; }
-                        int is_surrogate = (v >= 0xD800 && v <= 0xDFFF);
-                        if ((p->flags & CH_RE_FLAG_ICASE) && !is_surrogate) {
-                            p->has_non_ascii_fail = 1;
-                            return parser_alloc_node(p, NODE_FAIL);
-                        }
-                        p->has_non_ascii_char = 1;
+                        return parser_add_code_unit(p, (uint32_t)v);
                     }
                     int32_t n = parser_alloc_node(p, NODE_CHAR);
                     if (n >= 0) p->nodes[n].val = v;
@@ -1956,6 +2251,10 @@ struct ChRegex {
     ReMask *masks;
     int32_t mask_count;
 
+    /* The program for subjects that are not ASCII, when the pattern has a class with a part of the
+     * non-ASCII code units. This program has only ASCII masks for such a class. */
+    struct ChRegex *wide;
+
     uint8_t *lit_pool;
     uint32_t lit_len;
     uint32_t lit_cap;
@@ -2842,6 +3141,54 @@ static void build_alphabet(ChRegex *re, const ReParser *p) {
 
 static _Atomic uint64_t g_ch_re_next_id = 0;
 
+static int emit_program(ChRegex *re, const ReParser *p, int32_t root) {
+    return emit_insn(re, OP_SAVE, 0, 0, 0) >= 0 &&
+        compile_node(re, p, root, 1) &&
+        emit_insn(re, OP_SAVE, 1, 0, 0) >= 0 &&
+        emit_insn(re, OP_MATCH, 0, 0, 0) >= 0;
+}
+
+/* The program that ch_re_exec_utf16 runs for a pattern with classes such as [\u0080-\uffff] or
+ * [^\ud800-\udfff]. ICU cannot do this: it reads a surrogate pair as one character, and without the flag
+ * u a pattern reads each code unit. Returns NULL when the pattern needs ICU.
+ * @ref LLP 0001#regexp-tiers -- the wide program tests code units, not code points */
+static ChRegex *compile_wide(const uint8_t *pattern, size_t pattern_len, uint8_t flags) {
+    ReParser p;
+    memset(&p, 0, sizeof(p));
+    p.pat = pattern;
+    p.len = pattern_len;
+    p.flags = flags;
+    p.wide = 1;
+    ChRegex *re = NULL;
+    const int32_t root = parser_prescan(&p) ? parser_parse_alt(&p, 0) : -1;
+    if (!p.failed && root >= 0 && p.pos == p.len && !p.has_non_ascii_fail) {
+        ast_analyze(&p, root);
+        re = (ChRegex *)calloc(1, sizeof(ChRegex));
+    }
+    if (re) {
+        re->flags = flags;
+        re->num_captures = p.total_captures + 1;
+        re->first_single_byte = -1;
+        re->utf16_safe = 1;
+        if (!p.has_modifiers && ast_starts_with_bol(&p, root)) {
+            if (flags & CH_RE_FLAG_MULTILINE) re->anchored_line_start = 1;
+            else re->anchored_start = 1;
+        }
+        const int ok = emit_program(re, &p, root);
+        re->masks = p.masks;
+        re->mask_count = p.mask_count;
+        p.masks = NULL;
+        p.mask_count = 0;
+        if (!ok) {
+            ch_re_free(re);
+            re = NULL;
+        }
+    }
+    free(p.nodes);
+    free_masks(p.masks, p.mask_count);
+    return re;
+}
+
 ChRegex *ch_re_compile(const uint8_t *pattern, size_t pattern_len, uint8_t flags) {
     if (!pattern && pattern_len > 0) return NULL;
     ReParser p;
@@ -2879,10 +3226,13 @@ ChRegex *ch_re_compile(const uint8_t *pattern, size_t pattern_len, uint8_t flags
         memcpy(re->masks, p.masks, (size_t)p.mask_count * sizeof(ReMask));
         re->mask_count = p.mask_count;
         for (int32_t i = 0; i < p.mask_count; i++) {
-            if (p.masks[i].non_ascii_mode == 4) utf16_ok = 0;
+            if (p.masks[i].non_ascii_mode == RE_NA_COMPLEX) utf16_ok = 0;
         }
     }
-    re->utf16_safe = utf16_ok ? 1u : 0u;
+    if (!utf16_ok && (flags & (CH_RE_FLAG_UNICODE | CH_RE_FLAG_UNICODE_SETS)) == 0) {
+        re->wide = compile_wide(pattern, pattern_len, flags);
+    }
+    re->utf16_safe = (utf16_ok || re->wide) ? 1u : 0u;
     re->utf8_safe = (utf16_ok && !p.has_non_ascii_char && !p.has_lookbehind) ? 1u : 0u;
 
     /* Static pre-filters */
@@ -2937,10 +3287,7 @@ ChRegex *ch_re_compile(const uint8_t *pattern, size_t pattern_len, uint8_t flags
     }
 
     /* Tier 2 bytecode program */
-    if (emit_insn(re, OP_SAVE, 0, 0, 0) < 0 ||
-        !compile_node(re, &p, root, 1) ||
-        emit_insn(re, OP_SAVE, 1, 0, 0) < 0 ||
-        emit_insn(re, OP_MATCH, 0, 0, 0) < 0) {
+    if (!emit_program(re, &p, root)) {
         ch_re_free(re);
         free(p.nodes);
         free(p.masks);
@@ -2960,7 +3307,8 @@ void ch_re_free(ChRegex *re) {
     free(re->dfa);
     free(re->alphabet);
     free(re->code);
-    free(re->masks);
+    free_masks(re->masks, re->mask_count);
+    ch_re_free(re->wide);
     free(re->lit_pool);
     free(re);
 }
@@ -3820,7 +4168,7 @@ static inline void vm_destroy(ChReVm *vm) {
 
 static int vm_push_bt(ChReVm *vm, ChReBt e) {
     if (vm->bt_len >= vm->bt_cap) {
-        if (vm->bt_cap >= 65536u) return 0;
+        if (vm->bt_cap >= CH_RE_MAX_BACKTRACK) return 0;
         uint32_t ncap = vm->bt_cap * 2u;
         ChReBt *nb;
         if (vm->bt == vm->stack_bt) {
@@ -3841,7 +4189,7 @@ static int vm_push_bt(ChReVm *vm, ChReBt e) {
 static inline int vm_push_undo(ChReVm *vm, uint8_t kind, uint16_t idx, int32_t old_val) {
     if (vm->bt_len == 0 && vm->look_depth == 0) return 1; /* nothing can backtrack past here */
     if (vm->undo_len >= vm->undo_cap) {
-        if (vm->undo_cap >= 131072u) return 0;
+        if (vm->undo_cap >= CH_RE_MAX_BACKTRACK * 2u) return 0;
         uint32_t ncap = vm->undo_cap * 2u;
         ChReUndo *nu;
         if (vm->undo == vm->stack_undo) {
@@ -5592,12 +5940,23 @@ static inline int ch_re_prev_bmp_wtf8(const uint8_t *s, size_t pos, uint32_t *ou
     return ch_re_decode_bmp_wtf8(s, pos, p, out_cp);
 }
 
+static inline int ch_re_mask_test_ranges(const ReMask *rm, uint32_t cu) {
+    uint32_t lo = 0u, hi = rm->range_count;
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi) / 2u;
+        if (cu > rm->ranges[mid].hi) lo = mid + 1u;
+        else hi = mid;
+    }
+    return lo < rm->range_count && cu >= rm->ranges[lo].lo;
+}
+
 static inline int ch_re_mask_test_non_ascii(const ReMask *rm, uint32_t cp) {
     switch (rm->non_ascii_mode) {
-    case 0: return 0;
-    case 1: return 1;
-    case 2: return ch_re_is_unicode_space(cp);
-    case 3: return !ch_re_is_unicode_space(cp);
+    case RE_NA_NONE: return 0;
+    case RE_NA_ALL: return 1;
+    case RE_NA_SPACE: return ch_re_is_unicode_space(cp);
+    case RE_NA_NOT_SPACE: return !ch_re_is_unicode_space(cp);
+    case RE_NA_RANGES: return ch_re_mask_test_ranges(rm, cp);
     default: return -1;
     }
 }
@@ -6788,7 +7147,10 @@ static int32_t vm_run_utf16(
             if (ins.b) {
                 for (uint32_t i = 0; i < clen; i++) {
                     uint16_t a = s[cmp_pos + i], b = s[(uint32_t)cs + i];
-                    if (a >= 0x80u || b >= 0x80u) return -1;
+                    if (a >= 0x80u || b >= 0x80u) {
+                        if (re_canonicalize(a) != re_canonicalize(b)) goto backtrack;
+                        continue;
+                    }
                     if (ch_re_ascii_lower((uint8_t)a) != ch_re_ascii_lower((uint8_t)b)) goto backtrack;
                 }
             } else {
@@ -7174,6 +7536,18 @@ int32_t ch_re_exec_utf16(
     if (!re || !re->utf16_safe) return -1;
     if (start_pos > input_len) return 0;
     if (input_len > 0x7FFFFFFFu) return -1;
+    if (re->wide) re = re->wide;
+    /* A match starts with a character of this class. */
+    const ReMask *first = NULL;
+    for (uint32_t pc = 0u; pc < re->code_len; pc++) {
+        const ChReInsn ins = re->code[pc];
+        if (ins.op == OP_SAVE) continue;
+        if (ins.op == OP_CLASS || ((ins.op == OP_REP_CLASS_GREEDY || ins.op == OP_REP_CLASS_LAZY) && ins.b > 0u)) {
+            first = &re->masks[ins.a];
+            if (first->non_ascii_mode == RE_NA_COMPLEX) first = NULL;
+        }
+        break;
+    }
 
     ChReVm vm;
     if (!vm_init(&vm, re->num_captures, max_steps)) return -1;
@@ -7189,6 +7563,7 @@ int32_t ch_re_exec_utf16(
         if (re->anchored_line_start && pos > 0 && !ch_re_is_unicode_line_term((uint32_t)input[pos - 1u])) {
             continue;
         }
+        if (first && (pos >= input_len || !ch_re_mask_test_u16(first, input[pos]))) continue;
         vm.bt_len = 0;
         vm.undo_len = 0;
         for (int32_t i = 0; i < re->num_captures * 2; i++) vm.caps[i] = -1;

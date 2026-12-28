@@ -83,6 +83,8 @@ public struct JSRegExpNamedGroup: Sendable {
 
 public final class CompiledJSRegExp: @unchecked Sendable {
     public let pattern: String
+    /// The pattern for `ch_re_compile` (`JSRegExpCompiler.nativePattern`).
+    private let nativePattern: String
     public let flags: JSRegExpFlags
     public let icuPattern: String
     private let icuOptions: NSRegularExpression.Options
@@ -117,14 +119,7 @@ public final class CompiledJSRegExp: @unchecked Sendable {
     @inline(never)
     private func compileNativeRegexSlow() -> OpaquePointer? {
         nativeRegexChecked = true
-        let nr: OpaquePointer? = pattern.utf8.withContiguousStorageIfAvailable { buf in
-            ch_re_compile(buf.baseAddress, buf.count, flags.rawValue)
-        } ?? {
-            let bytes = Array(pattern.utf8)
-            return bytes.withUnsafeBufferPointer { buf in
-                ch_re_compile(buf.baseAddress, buf.count, flags.rawValue)
-            }
-        }()
+        let nr = JSRegExpCompiler.compileNative(nativePattern, flags: flags)
         cachedNativeRegex = nr
         return nr
     }
@@ -144,6 +139,7 @@ public final class CompiledJSRegExp: @unchecked Sendable {
 
     init(
         pattern: String,
+        nativePattern: String,
         flags: JSRegExpFlags,
         icuPattern: String,
         icuOptions: NSRegularExpression.Options,
@@ -154,6 +150,7 @@ public final class CompiledJSRegExp: @unchecked Sendable {
         nativeRegexChecked: Bool = false
     ) {
         self.pattern = pattern
+        self.nativePattern = nativePattern
         self.flags = flags
         self.icuPattern = icuPattern
         self.icuOptions = icuOptions
@@ -166,6 +163,37 @@ public final class CompiledJSRegExp: @unchecked Sendable {
 }
 
 public enum JSRegExpCompiler {
+    static func compileNative(_ nativePattern: String, flags: JSRegExpFlags) -> OpaquePointer? {
+        var text = nativePattern
+        return text.withUTF8 { ch_re_compile($0.baseAddress, $0.count, flags.rawValue) }
+    }
+
+    /// The pattern for `ch_re_compile`, which reads only ASCII patterns: each code unit that is not
+    /// ASCII becomes a `\uXXXX` escape. Without the flags `u` and `v`, a pattern reads code units, so the
+    /// two halves of a surrogate pair can have their own escapes. With these flags the pattern stays the
+    /// same, and ICU runs it.
+    static func nativePattern(units: [UInt16], pattern: String, flags: JSRegExpFlags) -> String {
+        if flags.isUnicodeMode || !units.contains(where: { $0 >= 0x80 }) { return pattern }
+        var out: [UInt8] = []
+        out.reserveCapacity(units.count + 32)
+        var afterBackslash = false
+        for unit in units {
+            if unit >= 0x80 {
+                // An escaped character that is not ASCII is the character itself.
+                if afterBackslash { out.removeLast() }
+                out.append(contentsOf: "\\u".utf8)
+                let hex = String(unit, radix: 16)
+                out.append(contentsOf: String(repeating: "0", count: 4 - hex.utf8.count).utf8)
+                out.append(contentsOf: hex.utf8)
+                afterBackslash = false
+            } else {
+                out.append(UInt8(unit))
+                afterBackslash = unit == 0x5C && !afterBackslash
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
     /// ECMA-262 22.2.3.2.4 EscapeRegExpPattern(P, F) operating losslessly on UTF-16 code units.
     public static func escapePatternUTF16(_ units: [UInt16]) -> [UInt16] {
         if units.isEmpty { return [0x28, 0x3F, 0x3A, 0x29] } // "(?:)"
@@ -248,23 +276,17 @@ public enum JSRegExpCompiler {
         if flags.contains(.ignoreCase) { opts.insert(.caseInsensitive) }
         if flags.contains(.multiline) { opts.insert(.anchorsMatchLines) }
         let effective = icuPattern.isEmpty ? "(?:)" : icuPattern
+        let nativePattern = Self.nativePattern(units: units, pattern: pattern, flags: flags)
         // Eagerly invoke native C compiler or ICU when the translated pattern is large
         // (can hit ICU nesting limits) or uses lookbehind assertions (which ICU rejects if unbounded).
         // If our native C engine compiles the pattern (supporting deep parens and full backward
         // variable-length lookbehind), skip eager ICU validation.
         let needsEagerICU = effective.utf8.count > 256 || effective.contains("(?<=") || effective.contains("(?<!")
         if needsEagerICU {
-            let nativeRe: OpaquePointer? = pattern.utf8.withContiguousStorageIfAvailable { buf in
-                ch_re_compile(buf.baseAddress, buf.count, flags.rawValue)
-            } ?? {
-                let bytes = Array(pattern.utf8)
-                return bytes.withUnsafeBufferPointer { buf in
-                    ch_re_compile(buf.baseAddress, buf.count, flags.rawValue)
-                }
-            }()
-            if let nativeRe {
+            if let nativeRe = compileNative(nativePattern, flags: flags) {
                 return CompiledJSRegExp(
                     pattern: pattern,
+                    nativePattern: nativePattern,
                     flags: flags,
                     icuPattern: effective,
                     icuOptions: opts,
@@ -279,6 +301,7 @@ public enum JSRegExpCompiler {
                 let regex = try NSRegularExpression(pattern: effective, options: opts)
                 return CompiledJSRegExp(
                     pattern: pattern,
+                    nativePattern: nativePattern,
                     flags: flags,
                     icuPattern: effective,
                     icuOptions: opts,
@@ -294,6 +317,7 @@ public enum JSRegExpCompiler {
         }
         return CompiledJSRegExp(
             pattern: pattern,
+            nativePattern: nativePattern,
             flags: flags,
             icuPattern: effective,
             icuOptions: opts,
@@ -1640,9 +1664,15 @@ public enum JSRegExpCompiler {
         private mutating func parseClassLiteralChar() -> ClassItem {
             let u = units[pos]
             if u >= 0xD800 && u <= 0xDBFF && pos + 1 < units.count && units[pos + 1] >= 0xDC00 && units[pos + 1] <= 0xDFFF {
-                let cp = 0x10000 + ((UInt32(u) - 0xD800) << 10) + (UInt32(units[pos + 1]) - 0xDC00)
-                pos += 2
-                return .single(cp, Self.icuEscapeScalar(cp))
+                // Without the flags `u` and `v`, each half of a surrogate pair is an atom, so only one half is
+                // the start or the end of a range.
+                let isInRange = !isUnicode
+                    && (units[pos - 1] == 0x2D || (pos + 2 < units.count && units[pos + 2] == 0x2D))
+                if !isInRange {
+                    let cp = 0x10000 + ((UInt32(u) - 0xD800) << 10) + (UInt32(units[pos + 1]) - 0xDC00)
+                    pos += 2
+                    return .single(cp, Self.icuEscapeScalar(cp))
+                }
             }
             pos += 1
             return .single(UInt32(u), Self.icuEscapeClassUnit(u))
