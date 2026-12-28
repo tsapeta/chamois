@@ -42,6 +42,123 @@ static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_concat_str_fast_impl(
     return ch_concat_str_fast(vm, lhs, rhs, outVal);
 }
 
+/* Calls the function in bytecode at `clOff` with `args` on a new frame above `fp`, whose function has
+ * `nregs` registers. `args` stay the arguments that the callee can read, so they are registers of `fp`. */
+static inline __attribute__((always_inline)) int32_t ch_aot_closure_call(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    uint32_t nregs,
+    uint32_t clOff,
+    uint64_t thisVal,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *outRet
+) {
+    ChCellHeader hdr;
+    memcpy(&hdr, vm->cageBase + clOff, sizeof(hdr));
+    const uint32_t calleeFnId = hdr.extra;
+    if (__builtin_expect((hdr.flags & CH_FLAG_CLASS_CTOR) != 0 ||
+                         (calleeFnId & CH_UNMAT_FN_BIT) != 0 ||
+                         calleeFnId >= vm->numFuncs ||
+                         vm->funcs[calleeFnId].pad1 != (uint16_t)vm->padFast, 0)) {
+        return ch_slow_call_native(vm, CH_PTAG_CLOSURE | (uint64_t)clOff, thisVal, args, argc, outRet);
+    }
+    ChFuncMeta *cfm = &vm->funcs[calleeFnId];
+    ChCallFrame *nxt = fp + 1;
+    uint64_t *newRegs = fp->regs + nregs;
+    if (__builtin_expect(nxt >= vm->frameEnd || newRegs + cfm->numRegs > vm->regEnd, 0)) {
+        vm->fp = fp;
+        return vm->ops.stackOverflow(vm);
+    }
+    ChAotRegFn rfn = vm->funcAotRegFns != NULL ? vm->funcAotRegFns[calleeFnId] : NULL;
+    if (rfn != NULL && argc <= 4u && __builtin_expect(vm->aotDepth < CH_AOT_MAX_DEPTH, 1)) {
+        vm->fp = fp;
+        uint64_t a0 = argc > 0u ? args[0] : CH_ETAG_UNDEFINED;
+        uint64_t a1 = argc > 1u ? args[1] : CH_ETAG_UNDEFINED;
+        uint64_t a2 = argc > 2u ? args[2] : CH_ETAG_UNDEFINED;
+        uint64_t a3 = argc > 3u ? args[3] : CH_ETAG_UNDEFINED;
+        ChAotRegRet rr = rfn(
+            vm,
+            newRegs,
+            ((uint64_t)calleeFnId << 32) | (uint64_t)clOff,
+            thisVal,
+            a0, a1, a2, a3
+        );
+        *outRet = rr.val;
+        return rr.status;
+    }
+    uint32_t copyN = argc < cfm->numRegs ? argc : cfm->numRegs;
+    for (uint32_t i = 0; i < copyN; i++) {
+        newRegs[i] = args[i];
+    }
+    if (cfm->numRegs > copyN) {
+        ch_fill_undefined_regs(newRegs + copyN, cfm->numRegs - copyN);
+    }
+    nxt->regs = newRegs;
+    nxt->argPtr = args;
+    nxt->fnId = calleeFnId;
+    nxt->closure = clOff;
+    nxt->thisVal = thisVal;
+    nxt->newTarget = CH_ETAG_UNDEFINED;
+    nxt->argc = (uint16_t)argc;
+    nxt->tryDepth = 0;
+    nxt->pad = 0;
+    nxt->savedIp = NULL;
+    vm->fp = nxt;
+    int32_t st;
+    if (cfm->aotFn == NULL && __builtin_expect(vm->jitEnabled != 0u, 0)) {
+        chamois_jit_record_event(vm, calleeFnId, CH_DEBUG_EVENT_CALL);
+        cfm = &vm->funcs[calleeFnId];
+    }
+    if (cfm->aotFn != NULL && __builtin_expect(vm->aotDepth < CH_AOT_MAX_DEPTH, 1)) {
+        vm->aotDepth++;
+        st = cfm->aotFn(vm, nxt, outRet);
+        vm->aotDepth--;
+    } else {
+        st = ch_slow_dispatch_interpreted(vm, nxt, outRet);
+    }
+    vm->fp = fp;
+    return st;
+}
+
+CH_NOINLINE int32_t chamois_aot_call_closure(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    uint32_t nregs,
+    uint32_t clOff,
+    uint64_t thisVal,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *outRet
+) {
+    return ch_aot_closure_call(vm, fp, nregs, clOff, thisVal, args, argc, outRet);
+}
+
+/* A call of any value: a closure, a native function, or a value that is not a function. */
+static inline __attribute__((always_inline)) int32_t ch_aot_value_call(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    uint32_t nregs,
+    uint64_t callee,
+    uint64_t thisVal,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *outRet
+) {
+    const uint32_t off = ch_as_ptr(callee);
+    if (__builtin_expect(ch_is_closure(callee), 1)) {
+        return ch_aot_closure_call(vm, fp, nregs, off, thisVal, args, argc, outRet);
+    }
+    if (__builtin_expect(ch_is_object(callee) && off != 0u, 1)) {
+        ChCellHeader hdr;
+        memcpy(&hdr, vm->cageBase + off, sizeof(hdr));
+        if (__builtin_expect(hdr.kind == CH_CELL_NATIVE_FN && (hdr.flags & CH_FLAG_JSI_HOST_FN) == 0u, 1)) {
+            return chamois_aot_native_table[hdr.aux & 0xffu](vm, fp, off, thisVal, args, argc, outRet);
+        }
+    }
+    return vm->aotCallNative(vm, fp, callee, thisVal, args, argc, outRet);
+}
+
 static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_call_generic_impl(
     ChVmState *vm,
     ChCallFrame *fp,
@@ -52,78 +169,7 @@ static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_call_generic_impl(
     uint32_t argc,
     uint64_t *outRet
 ) {
-    if (__builtin_expect(ch_is_closure(callee), 1)) {
-        uint8_t *cage = vm->cageBase;
-        uint32_t clOff = ch_as_ptr(callee);
-        ChCellHeader hdr;
-        memcpy(&hdr, cage + clOff, sizeof(hdr));
-        uint32_t calleeFnId = hdr.extra;
-        if (__builtin_expect((hdr.flags & CH_FLAG_CLASS_CTOR) != 0 ||
-                             (calleeFnId & CH_UNMAT_FN_BIT) != 0 ||
-                             calleeFnId >= vm->numFuncs ||
-                             vm->funcs[calleeFnId].pad1 != (uint16_t)vm->padFast, 0)) {
-            return ch_slow_call_native(vm, callee, thisVal, args, argc, outRet);
-        }
-        ChFuncMeta *cfm = &vm->funcs[calleeFnId];
-        ChCallFrame *nxt = fp + 1;
-        uint64_t *newRegs = fp->regs + nregs;
-        if (__builtin_expect(nxt >= vm->frameEnd || newRegs + cfm->numRegs > vm->regEnd, 0)) {
-            vm->fp = fp;
-            return vm->ops.stackOverflow(vm);
-        }
-        ChAotRegFn rfn = vm->funcAotRegFns != NULL ? vm->funcAotRegFns[calleeFnId] : NULL;
-        if (rfn != NULL && argc <= 4u && __builtin_expect(vm->aotDepth < CH_AOT_MAX_DEPTH, 1)) {
-            vm->fp = fp;
-            uint64_t a0 = argc > 0u ? args[0] : CH_ETAG_UNDEFINED;
-            uint64_t a1 = argc > 1u ? args[1] : CH_ETAG_UNDEFINED;
-            uint64_t a2 = argc > 2u ? args[2] : CH_ETAG_UNDEFINED;
-            uint64_t a3 = argc > 3u ? args[3] : CH_ETAG_UNDEFINED;
-            ChAotRegRet rr = rfn(
-                vm,
-                newRegs,
-                ((uint64_t)calleeFnId << 32) | (uint64_t)clOff,
-                thisVal,
-                a0, a1, a2, a3
-            );
-            *outRet = rr.val;
-            return rr.status;
-        }
-        uint32_t copyN = argc < cfm->numRegs ? argc : cfm->numRegs;
-        for (uint32_t i = 0; i < copyN; i++) {
-            newRegs[i] = args[i];
-        }
-        if (cfm->numRegs > copyN) {
-            ch_fill_undefined_regs(newRegs + copyN, cfm->numRegs - copyN);
-        }
-        nxt->regs = newRegs;
-        nxt->argPtr = args;
-        nxt->fnId = calleeFnId;
-        nxt->closure = clOff;
-        nxt->thisVal = thisVal;
-        nxt->newTarget = CH_ETAG_UNDEFINED;
-        nxt->argc = (uint16_t)argc;
-        nxt->tryDepth = 0;
-        nxt->pad = 0;
-        nxt->savedIp = NULL;
-        vm->fp = nxt;
-        int32_t st;
-        if (cfm->aotFn == NULL && __builtin_expect(vm->jitEnabled != 0u, 0)) {
-            chamois_jit_record_event(vm, calleeFnId, CH_DEBUG_EVENT_CALL);
-            cfm = &vm->funcs[calleeFnId];
-        }
-        if (cfm->aotFn != NULL && __builtin_expect(vm->aotDepth < CH_AOT_MAX_DEPTH, 1)) {
-            vm->aotDepth++;
-            st = cfm->aotFn(vm, nxt, outRet);
-            vm->aotDepth--;
-        } else {
-            st = ch_slow_dispatch_interpreted(vm, nxt, outRet);
-        }
-        vm->fp = fp;
-        return st;
-    }
-    return vm->aotCallNative
-        ? vm->aotCallNative(vm, fp, callee, thisVal, args, argc, outRet)
-        : vm->ops.callNative(vm, callee, thisVal, args, argc, outRet);
+    return ch_aot_value_call(vm, fp, nregs, callee, thisVal, args, argc, outRet);
 }
 
 static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_construct_generic_impl(
@@ -282,14 +328,196 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_MOST int32_t ch_aot_get_prop_slow_impl(
     uint32_t accFn,
     uint64_t *outVal
 ) {
-    (void)fp;
     if (hit == 3) {
-        return ch_slow_call_native(vm, *outVal, objVal, NULL, 0, outVal);
+        const uint64_t getter = *outVal;
+        if (ch_is_closure(getter) && vm->hasFuelLimit == 0u && vm->hostCallDepth < vm->hostCallDepthMax) {
+            return chamois_aot_call_closure(vm, fp, vm->funcs[fp->fnId].numRegs, ch_as_ptr(getter), objVal, NULL, 0u, outVal);
+        }
+        return ch_slow_call_native(vm, getter, objVal, NULL, 0, outVal);
     }
     if (hit == 2) {
+        if (chamois_coll_size(vm, accFn, objVal, outVal)) return CH_DISPATCH_OK;
         return ch_slow_call_native_id(vm, accFn, objVal, NULL, 0, outVal);
     }
     return ch_slow_get_prop(vm, objVal, atomId, ic, outVal);
+}
+
+/* The part of ch_aot_call_method_impl for all receivers, property caches, and values. */
+static CH_NOINLINE int32_t ch_aot_call_method_general(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    uint64_t thisVal,
+    uint32_t atomId,
+    ChPic4 *ic,
+    const uint64_t *args,
+    uint32_t shape,
+    uint64_t *outRet
+) {
+    if (__builtin_expect(vm->hasFuelLimit != 0u && (shape & CH_AOT_CALL_COUNTED) == 0u, 0)) {
+        vm->fuelSpent++;
+        if (--vm->fuelBudgetLeft <= 0) return CH_DISPATCH_BUDGET;
+    }
+    const uint8_t *cage = vm->cageBase;
+    uint64_t callee = CH_ETAG_UNDEFINED;
+    uint32_t accFn = 0;
+    const int hit = ch_aot_get_method_mega(vm, &vm->funcs[fp->fnId], cage, vm->picEpoch, thisVal, atomId, ic, &callee, &accFn);
+    if (__builtin_expect(hit != 1, 0)) {
+        /* The slow lookup can run a getter or a proxy trap, and thus a GC that moves the receiver. */
+        // @ref LLP 0002#jit-helper-arguments -- a helper argument is a copy that the GC does not update
+        ChRootBlock block = { vm->cRootChain, &thisVal, 1u, 0 };
+        vm->cRootChain = &block;
+        const int32_t st = ch_aot_get_prop_slow_impl(vm, fp, hit, thisVal, atomId, ic, accFn, &callee);
+        vm->cRootChain = block.prev;
+        if (st != CH_DISPATCH_OK) return st;
+    } else if (ch_is_object(thisVal) && ch_as_ptr(thisVal) != 0u && (ic->entries[0].kindEpoch & 0xffu) == CH_PIC_OWN_INLINE) {
+        /* `Math` and other built-in objects can get a new shape after the site filled its first entry,
+         * and only the first entry has the fast path for a function of a namespace. */
+        ChCellHeader hdr;
+        memcpy(&hdr, cage + ch_as_ptr(thisVal), sizeof(hdr));
+        for (uint32_t i = 1u; i < 4u && hdr.kind == CH_CELL_OBJECT && ic->entries[0].shapeId != hdr.extra; i++) {
+            if (ic->entries[i].shapeId == hdr.extra && (ic->entries[i].kindEpoch & 0xffu) == CH_PIC_OWN_INLINE) {
+                const ChPicEntry first = ic->entries[0];
+                ic->entries[0] = ic->entries[i];
+                ic->entries[i] = first;
+            }
+        }
+    }
+    return ch_aot_value_call(vm, fp, (shape >> 8) & 0xffffu, callee, thisVal, args, shape & 0xffu, outRet);
+}
+
+/*
+ * A method call of compiled code: finds the method through the first entry of the property cache of
+ * the site and calls it. `shape` = the number of arguments, the number of registers of the caller
+ * (from bit 8), and CH_AOT_CALL_COUNTED when the site did the fuel accounting. The caller has written
+ * all live registers and the arguments to its frame.
+ */
+// @ref LLP 0003#calls-of-builtins-from-compiled-code -- all paths are tail calls: no value stays here across a GC
+static CH_NOINLINE int32_t ch_aot_call_method_impl(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    uint64_t thisVal,
+    uint32_t atomId,
+    ChPic4 *ic,
+    const uint64_t *args,
+    uint32_t shape,
+    uint64_t *outRet
+) {
+#define CH_AOT_CALL_GENERAL() return ch_aot_call_method_general(vm, fp, thisVal, atomId, ic, args, shape, outRet)
+    const uint8_t *const cage = vm->cageBase;
+    const ChPicEntry *const e0 = &ic->entries[0];
+    const uint32_t off = ch_as_ptr(thisVal);
+    if (__builtin_expect(vm->hasFuelLimit != 0u || off == 0u, 0)) CH_AOT_CALL_GENERAL();
+    uint32_t kind = e0->kindEpoch ^ (vm->picEpoch << 8);
+    uint32_t holder, sv;
+    /* An own slot needs no epoch: the shape alone decides where it is. */
+    if ((e0->kindEpoch & 0xffu) == CH_PIC_OWN_INLINE) kind = CH_PIC_OWN_INLINE;
+    switch (kind) {
+    case CH_PIC_PROTO_METHOD:
+    case CH_PIC_PROTO_INLINE:
+    case CH_PIC_OWN_INLINE: {
+        if (__builtin_expect(!ch_is_object(thisVal), 0)) CH_AOT_CALL_GENERAL();
+        ChObjectCell oc;
+        memcpy(&oc, cage + off, sizeof(oc));
+        if (__builtin_expect(oc.header.kind != CH_CELL_OBJECT || oc.header.extra != e0->shapeId, 0)) CH_AOT_CALL_GENERAL();
+        if (kind == CH_PIC_OWN_INLINE) {
+            memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, 4);
+            goto L_call;
+        }
+        if (__builtin_expect(oc.proto == 0u || oc.proto != e0->aux, 0)) CH_AOT_CALL_GENERAL();
+        if (kind == CH_PIC_PROTO_METHOD) {
+            sv = e0->slot | CH_STAG_CLOSURE;
+            goto L_call;
+        }
+        memcpy(&sv, cage + oc.proto + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, 4);
+        /* The general lookup changes the entry of a closure to CH_PIC_PROTO_METHOD. */
+        if (__builtin_expect((sv & CH_STAG_MASK) != CH_STAG_OBJECT, 0)) CH_AOT_CALL_GENERAL();
+        goto L_call;
+    }
+    case CH_PIC_OWN_OVERFLOW: {
+        /* A function of a namespace object with many properties. The entry has the index in the array. */
+        if (__builtin_expect(!ch_is_object(thisVal), 0)) CH_AOT_CALL_GENERAL();
+        ChObjectCell oc;
+        memcpy(&oc, cage + off, sizeof(oc));
+        if (__builtin_expect(oc.header.kind != CH_CELL_OBJECT || oc.header.extra != e0->shapeId || oc.overflow == 0u, 0)) CH_AOT_CALL_GENERAL();
+        uint32_t olen;
+        memcpy(&olen, cage + oc.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+        if (__builtin_expect(e0->slot >= olen, 0)) CH_AOT_CALL_GENERAL();
+        memcpy(&sv, cage + oc.overflow + sizeof(ChSmallValueArrayCell) + (size_t)e0->slot * 4u, 4);
+        goto L_call;
+    }
+    case CH_PIC_ARRAY_PROTO_INLINE: {
+        if (__builtin_expect(!ch_is_object(thisVal), 0)) CH_AOT_CALL_GENERAL();
+        ChArrayCell ac;
+        memcpy(&ac, cage + off, sizeof(ac));
+        if (__builtin_expect(ac.header.kind != CH_CELL_ARRAY || (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0u, 0)) CH_AOT_CALL_GENERAL();
+        holder = ac.proto;
+        break;
+    }
+    case CH_PIC_STRING_PROTO_INLINE:
+        if (__builtin_expect(!ch_is_string(thisVal), 0)) CH_AOT_CALL_GENERAL();
+        holder = vm->stringProto;
+        break;
+    case CH_PIC_FN_OWN_INLINE: {
+        if (ch_is_closure(thisVal)) {
+            /* A static method of a class. */
+            memcpy(&holder, cage + off + offsetof(ChClosureCell, pad), 4);
+            if (__builtin_expect(holder == 0u, 0)) CH_AOT_CALL_GENERAL();
+            goto L_holder;
+        }
+        /* A static function of a native constructor (Object.keys, Array.isArray, ...). */
+        if (__builtin_expect(!ch_is_object(thisVal), 0)) CH_AOT_CALL_GENERAL();
+        ChNativeFnCell nf;
+        memcpy(&nf, cage + off, sizeof(nf));
+        if (__builtin_expect(nf.header.kind != CH_CELL_NATIVE_FN || (nf.header.flags & CH_FLAG_JSI_HOST_FN) != 0u || nf.hostId == 0u, 0)) {
+            CH_AOT_CALL_GENERAL();
+        }
+        holder = nf.hostId;
+        goto L_holder;
+    }
+    case CH_PIC_CLOSURE_PROTO_INLINE: {
+        /* call, apply, and bind of a function that has no other properties. */
+        if (__builtin_expect(!ch_is_closure(thisVal), 0)) CH_AOT_CALL_GENERAL();
+        ChClosureCell cl;
+        memcpy(&cl, cage + off, sizeof(cl));
+        if (__builtin_expect(cl.pad != 0u || (cl.header.extra & CH_UNMAT_FN_BIT) != 0u || cl.header.extra >= vm->numFuncs, 0)) CH_AOT_CALL_GENERAL();
+        const ChFuncMeta *const cfm = &vm->funcs[cl.header.extra];
+        if (__builtin_expect((cfm->pad0 & CH_FUNC_FLAG_PLAIN_FN_PROTO) == 0u ||
+                             (cfm->pad1 & CH_FUNC_PAD1_REALM_MASK) != (uint16_t)vm->padFast, 0)) {
+            CH_AOT_CALL_GENERAL();
+        }
+        holder = vm->functionProto;
+        break;
+    }
+    default:
+        CH_AOT_CALL_GENERAL();
+    }
+    if (__builtin_expect(holder == 0u || holder != e0->aux, 0)) CH_AOT_CALL_GENERAL();
+L_holder:;
+    ChObjectCell ho;
+    memcpy(&ho, cage + holder, sizeof(ho));
+    if (__builtin_expect(ho.header.kind != CH_CELL_OBJECT || ho.header.extra != e0->shapeId, 0)) CH_AOT_CALL_GENERAL();
+    if (__builtin_expect(e0->slot < ho.header.aux, 1)) {
+        memcpy(&sv, cage + holder + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, 4);
+    } else {
+        const uint32_t idx = e0->slot - ho.header.aux;
+        if (__builtin_expect(ho.overflow == 0u, 0)) CH_AOT_CALL_GENERAL();
+        uint32_t olen;
+        memcpy(&olen, cage + ho.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+        if (__builtin_expect(idx >= olen, 0)) CH_AOT_CALL_GENERAL();
+        memcpy(&sv, cage + ho.overflow + sizeof(ChSmallValueArrayCell) + (size_t)idx * 4u, 4);
+    }
+L_call:
+    if ((sv & CH_STAG_MASK) == CH_STAG_CLOSURE) {
+        const uint32_t clOff = sv & ~7u;
+        if (__builtin_expect(clOff == 0u, 0)) CH_AOT_CALL_GENERAL();
+        return chamois_aot_call_closure(vm, fp, (shape >> 8) & 0xffffu, clOff, thisVal, args, shape & 0xffu, outRet);
+    }
+    if (__builtin_expect((sv & CH_STAG_MASK) != CH_STAG_OBJECT || sv == 0u, 0)) CH_AOT_CALL_GENERAL();
+    ChCellHeader fh;
+    memcpy(&fh, cage + sv, sizeof(fh));
+    if (__builtin_expect(fh.kind != CH_CELL_NATIVE_FN || (fh.flags & CH_FLAG_JSI_HOST_FN) != 0u, 0)) CH_AOT_CALL_GENERAL();
+    return chamois_aot_native_table[fh.aux & 0xffu](vm, fp, sv, thisVal, args, shape & 0xffu, outRet);
+#undef CH_AOT_CALL_GENERAL
 }
 
 static CH_NOINLINE CH_COLD CH_PRESERVE_MOST int32_t ch_aot_set_prop_slow_impl(
@@ -380,20 +608,6 @@ static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_set_prop_ol_impl(
     uint32_t *outAccFnId
 ) {
     return ch_aot_set_prop(vm, epoch, objVal, val, ic, outAccFnId);
-}
-
-static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_get_method_mega_ol_impl(
-    const ChVmState *vm,
-    const ChFuncMeta *fm,
-    const uint8_t *cage,
-    uint32_t epoch,
-    uint64_t objVal,
-    uint32_t atomId,
-    ChPic4 *ic,
-    uint64_t *outVal,
-    uint32_t *outAccFnId
-) {
-    return ch_aot_get_method_mega(vm, fm, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
 }
 
 static CH_NOINLINE CH_COLD CH_PRESERVE_MOST void ch_aot_init_reg_frame_impl(
@@ -556,7 +770,6 @@ static const ChAotHelpers g_chamois_aot_helpers = {
     .setGlobalOl         = ch_aot_set_global_ol_impl,
     .getPropMegaOl       = ch_aot_get_prop_mega_ol_impl,
     .setPropOl           = ch_aot_set_prop_ol_impl,
-    .getMethodMegaOl     = ch_aot_get_method_mega_ol_impl,
     .getElemOl           = ch_aot_get_elem_ol_impl,
     .setElemOl           = ch_aot_set_elem_ol_impl,
     .arrayIndexOf        = ch_aot_array_index_of_fast,
@@ -571,6 +784,7 @@ static const ChAotHelpers g_chamois_aot_helpers = {
     .lookupCtorInitWrapperCold = ch_aot_lookup_ctor_init_wrapper_cold,
     .verifyShapeView           = ch_aot_verify_shape_view_cold,
     .arrayJoin                 = ch_aot_array_join_fast,
+    .callMethod                = ch_aot_call_method_impl,
 };
 
 const ChAotHelpers *chamois_aot_helpers_table(void) {

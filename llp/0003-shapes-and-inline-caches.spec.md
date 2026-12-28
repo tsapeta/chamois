@@ -151,12 +151,15 @@ The computed-goto interpreter does the same calls with `ch_interp_call_native`.
 
 ## Calls of Builtins from Compiled Code
 
-AOT and JIT code calls a native function through `ch_aot_call_generic_impl` and `chamois_aot_call_native_c` (`Dispatch.c`), when it has no code of its own for the function. The rules are:
+AOT and JIT code calls a native function through `chamois_aot_native_table` (`AotCalls.h`, a part of `Dispatch.c`), when it has no code of its own for the function. The rules are:
 
-1. `ch_aot_native_kind_is_general` says which `CH_NATIVE_FAST_*` kinds have a branch of their own there: calls that run script code, push a frame, or can run a GC. All other kinds go directly to `ch_interp_call_builtin`. A new kind that `ch_interp_call_builtin` does not handle completely needs an entry in this table and a branch, in the same way as an entry in `ch_tc_bm_table`.
-2. The C versions that the interpreter has must also be here: `forEach` of Map and Set, `JSON.parse`, `JSON.stringify`, the callbacks of arrays, `sort`, and the iteration builtins. Without a branch, the call still has the correct result, but it goes to Swift.
+1. The table has one handler for each `CH_NATIVE_FAST_*` kind, in the same way as `ch_tc_bm_table` of the interpreter. A handler does the call completely: it calls Swift when C cannot do the call. A new kind starts with `ch_an_leaf` (only `ch_interp_call_builtin`, then Swift) or with a handler of its own if the call runs script code, pushes a frame, or can run a GC. `fnOff` and `thisVal` are not GC roots, so a handler reads them before its first allocation.
+2. The C versions that the interpreter has must also be here: `forEach` of Map and Set, `JSON.parse`, `JSON.stringify`, the callbacks of arrays, `sort`, and the iteration builtins. Without a handler, the call still has the correct result, but it goes to Swift.
 3. The call is a safepoint for compiled code in all cases.
-4. The inline method lookup of compiled code (`ch_aot_get_method_mega`) accepts only closures. For the native functions that are own properties of `Math`, `Object`, and `JSON`, `ch_aot_get_method_mega_cold` tests the first entry of the site before all other cases.
+4. A `CALL_METHOD` site has two parts. The inline part (`ch_aot_find_method` and its versions for arrays, strings, built-in prototypes, functions, and `Math`) finds only the frequent case and has no side effects. For all other cases the site calls `ch_aot_call_method` one time (`ChAotHelpers.callMethod`). This function finds the method, updates the cache of the site, runs a getter, and does the call. The site gives it the arguments in the frame, the number of registers of the caller, and the flag `CH_AOT_CALL_COUNTED` when the site already counted the call for the fuel limit.
+   - `ch_aot_find_method` reads all four entries of the site, because it is the only inline test. An own inline entry is correct in all epochs, because its shape has the slot.
+   - The callee and `this` are not in registers after `ch_aot_call_method` returns. A site that needs one of them after the call reads it again from the frame.
+   - In a module with more than 64 functions, a site without a known callee has no inline call of a closure: the code of such a call costs more than it saves there.
 5. The inline element read (`ch_aot_get_elem`) reads only arrays, because each site has a copy of it. `ch_aot_get_elem_cold` tests for typed arrays first.
 
 ## Sort in C

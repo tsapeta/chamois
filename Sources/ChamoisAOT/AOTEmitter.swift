@@ -4643,119 +4643,6 @@ public enum AOTEmitter {
             }
             return propNameHint
         }()
-        let getMethodFn: String
-        if useCompactOps {
-            getMethodFn = "ch_aot_get_method_mega_ol"
-        } else if isClosureReceiverHint {
-            getMethodFn = "ch_aot_get_method_fn_mega"
-        } else if let m = methodName, m == "push" || m == "pop" || m == "slice" || m == "shift" || m == "unshift" || m == "indexOf" || m == "includes" || m == "join" {
-            getMethodFn = "ch_aot_get_method_arr_mega"
-        } else if let m = methodName, m == "replace" || m == "split" || m == "charCodeAt" || m == "substring" || m == "substr" || m == "trim" || m == "startsWith" || m == "endsWith" || m == "toLowerCase" || m == "toUpperCase" || m == "match" {
-            getMethodFn = "ch_aot_get_method_str_mega"
-        } else if let m = methodName, m == "exec" || m == "test" || m == "get" || m == "set" || m == "has" || m == "add" || m == "delete" || m == "hasOwnProperty" {
-            getMethodFn = "ch_aot_get_method_native_mega"
-        } else {
-            getMethodFn = "ch_aot_get_method_mega"
-        }
-        out += "    {\n"
-        out += "        if (vm->hasFuelLimit) { vm->fuelSpent++; if (--vm->fuelBudgetLeft <= 0) CH_RET_ST(CH_DISPATCH_BUDGET); }\n"
-        if let slot = sraPlan?.producerSlotAtPc[callPc], let sp = sraPlan {
-            // Before reading `_callee`/`_clOff`, materialize any OTHER live register aliasing `slot`
-            // so overwriting `_sraSlots[slot]` on hit cannot run a cold GC while `_clOff` is live.
-            for tr in sp.trackedRegs where tr != dst && mayBeSra.contains(tr) && liveOutMask.contains(tr) {
-                out += "        if (__builtin_expect(_sraRef_\(tr) == \(slot + 1)u, 0)) { CH_SRA_MAT_SLOT(\(spillMask.w0)ULL, \(slot)u, \(tr)u); }\n"
-            }
-        }
-        if let atomId = methodAtom, let ic = icIdx {
-            out += "        uint64_t _thisVal = r\(calleeReg);\n"
-            out += "        uint64_t _callee = CH_ETAG_UNDEFINED;\n"
-            out += "        uint32_t _accFn = 0;\n"
-            let sraThisTracked = mayBeSra.contains(calleeReg)
-            if sraThisTracked {
-                out += "        int _hit = 0;\n"
-                out += "        if (__builtin_expect(_sraRef_\(calleeReg) != 0u, 1)) {\n"
-                out += "            uint32_t _cs = (uint32_t)_sraRef_\(calleeReg) - 1u;\n"
-                out += "            if (__builtin_expect(ch_aot_sra_resolve_method(vm, cage, vm->picEpoch, _sraSlots[_cs].epoch, _sraSlots[_cs].shape, r\(calleeReg), &ics[\(ic)], &_callee), 1)) {\n"
-                out += "                _hit = 1;\n"
-                out += "            } else {\n"
-                out += "                CH_SRA_MAT_SLOT(\(spillMask.w0)ULL, _cs, \(calleeReg)u);\n"
-                out += "                _thisVal = r\(calleeReg);\n"
-                out += "                _hit = \(getMethodFn)(vm, fm, cage, vm->picEpoch, _thisVal, \(atomId)u, &ics[\(ic)], &_callee, &_accFn);\n"
-                out += "            }\n"
-                out += "        } else {\n"
-                out += "            _hit = \(getMethodFn)(vm, fm, cage, vm->picEpoch, _thisVal, \(atomId)u, &ics[\(ic)], &_callee, &_accFn);\n"
-                out += "        }\n"
-            } else {
-                out += "        int _hit = \(getMethodFn)(vm, fm, cage, vm->picEpoch, _thisVal, \(atomId)u, &ics[\(ic)], &_callee, &_accFn);\n"
-            }
-            out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
-            if sraThisTracked {
-                out += "            if (__builtin_expect(_sraRef_\(calleeReg) != 0u, 0)) { CH_SRA_MAT_SLOT(\(spillMask.w0)ULL, _sraRef_\(calleeReg) - 1u, \(calleeReg)u); _thisVal = r\(calleeReg); }\n"
-            }
-            out += spillCode(mask: spillMask, scalarRegs: scalarRegs, clearPropCache: hasPropCache, mayBeSra: mayBeSra, indent: "            ")
-            if !mayBeSra.isEmpty {
-                out += "            _thisVal = r\(calleeReg);\n"
-            }
-            out += "            uint64_t _slowCallee = _callee;\n"
-            out += "            int32_t _st0 = ch_aot_get_prop_slow(vm, fp, _hit, _thisVal, \(atomId)u, &ics[\(ic)], _accFn, &_slowCallee);\n"
-            out += reloadCode(mask: reloadMidMask, scalarRegs: scalarRegs, indent: "            ")
-            out += checkStatusCode("_st0", indent: "            ")
-            out += "            _callee = _slowCallee;\n"
-            out += "            _thisVal = r\(calleeReg);\n"
-            out += "        }\n"
-        } else if hasExplicitThis {
-            out += "        uint64_t _thisVal = r\(calleeReg + 1);\n"
-            out += "        uint64_t _callee = r\(calleeReg);\n"
-        } else {
-            out += "        uint64_t _thisVal = CH_ETAG_UNDEFINED;\n"
-            out += "        uint64_t _callee = r\(calleeReg);\n"
-        }
-
-        if let tco = selfTco {
-            let depthCheck = tco.isProperTailCall ? "" : " && (vm->aotDepth + _tcoDepth) < CH_AOT_MAX_DEPTH"
-            out += "        if (__builtin_expect(_callee == (CH_PTAG_CLOSURE | (uint64_t)_curClOff) && vm->debugFlags == 0\(depthCheck), 1)) {\n"
-            if sraPlan != nil {
-                out += "            CH_SRA_MAT_ALL(\(spillMask.w0)ULL);\n"
-                if methodAtom != nil {
-                    out += "            _thisVal = r\(calleeReg);\n"
-                } else if hasExplicitThis {
-                    out += "            _thisVal = r\(calleeReg + 1);\n"
-                }
-            }
-            if !tco.isProperTailCall {
-                out += "            _tcoDepth++;\n"
-            }
-            let copyN = min(argc, tco.numParams)
-            for k in 0..<copyN {
-                out += "            uint64_t _ta\(k) = r\(argBase + k);\n"
-            }
-            for k in 0..<copyN {
-                out += "            r\(k) = _ta\(k);\n"
-            }
-            for k in copyN..<tco.nregs {
-                out += "            r\(k) = CH_ETAG_UNDEFINED;\n"
-            }
-            if tco.usesThis {
-                if tco.isRegEntry {
-                    out += "            _curThisVal = _thisVal;\n"
-                    out += "            if (_frameInit != 0) fp->thisVal = _thisVal;\n"
-                } else {
-                    out += "            fp->thisVal = _thisVal;\n"
-                }
-            }
-            if hasPropCache {
-                out += "            _propValidMask = 0u;\n"
-            }
-            for kr in tco.knownObjCandidates {
-                out += "            _koOff_\(kr) = 0u;\n"
-            }
-            for sg in 0..<tco.shapeViewGroupCount {
-                out += "            _svOff_\(sg) = 0u;\n"
-            }
-            out += "            goto L_tco_entry;\n"
-            out += "        }\n"
-        }
-
         // Speculative zero-frame, zero-spill unboxed TypeScript numeric call dispatch
         // (direct C `double` args/return, handles up to 8 params + nested helpers + Math.*).
         var matchingUnboxed: [UnboxedNumSpec] = []
@@ -4804,9 +4691,6 @@ public enum AOTEmitter {
                 : exact
             return pool.count <= 4 ? pool : []
         }()
-        for spec in matchingLeaves {
-            usedInlineLeafIds.insert(spec.fnId)
-        }
         let emitArrayPushFast = (argc == 1 && methodName == "push")
         let emitArrayPopFast = (argc == 0 && methodName == "pop")
         let emitArrayJoinFast = (argc <= 1 && methodName == "join")
@@ -4863,6 +4747,144 @@ public enum AOTEmitter {
             default:         return nil
             }
         }()
+        let hasFastCallPath = !matchingUnboxed.isEmpty || !matchingLeaves.isEmpty || emitArrayPushFast || emitArrayPopFast || emitArrayJoinFast || emitArrayIndexOfFast || emitArrayIncludesFast || emitRegExpTestFast || emitRegExpExecFast || emitStrReplaceFast || emitStrCharCodeAtFast || emitArrayIsArrayFast || emitRequireObjFast || emitToPropKeyFast || emitGetIterFast || emitIterCloseFast || emitObjRestFast || emitToNumericFast || emitToStrFast || emitRegExpLitFast || emitMath1Fast != nil || emitMath2Fast != nil || emitCollFast != nil
+        let argExpr = argc > 0 ? "&fregs[\(argBase)]" : "NULL"
+        // A method without a candidate and without code of its own at this site: the shared helper finds
+        // the method and calls it. Functions that run seldom use it for all methods, because it needs the
+        // least code. Only `exec` and `replace` with an unused result need their own code.
+        // @ref LLP 0003#calls-of-builtins-from-compiled-code -- the helper does the fuel accounting
+        let discardsMatch = dstIsDead && (emitRegExpExecFast || emitStrReplaceFast)
+        if let atomId = methodAtom, let ic = icIdx, selfTco == nil, !discardsMatch,
+           useCompactOps || (!hasFastCallPath && arityFilteredDirect.isEmpty) {
+            out += "    {\n"
+            out += spillCode(mask: spillMask, scalarRegs: scalarRegs, clearPropCache: hasPropCache, mayBeSra: mayBeSra, indent: "        ")
+            out += "        uint64_t _ret = CH_ETAG_UNDEFINED;\n"
+            out += "        int32_t _st = ch_aot_call_method(vm, fp, r\(calleeReg), \(atomId)u, &ics[\(ic)], \(argExpr), CH_AOT_CALL_SHAPE(\(argc), \(nregs)), &_ret);\n"
+            out += reloadCode(mask: reloadEndMask, scalarRegs: scalarRegs, indent: "        ")
+            out += checkStatusCode("_st", indent: "        ")
+            out += "        r\(dst) = _ret;\n"
+            if let sp = sraPlan, sp.trackedRegSet.contains(dst), mayBeSra.contains(dst) {
+                out += "        _sraRef_\(dst) = 0u;\n"
+            }
+            mayBeSra.remove(dst)
+            out += "    }\n"
+            return false
+        }
+        for spec in matchingLeaves {
+            usedInlineLeafIds.insert(spec.fnId)
+        }
+
+        // The inline lookup of the method. On a miss the site calls `ch_aot_call_method`.
+        let findMethodFn: String
+        if isClosureReceiverHint {
+            findMethodFn = "ch_aot_find_method_fn(cage, "
+        } else {
+            switch methodName {
+            case "push", "pop", "slice", "shift", "unshift", "indexOf", "includes", "join":
+                findMethodFn = "ch_aot_find_method_arr(cage, "
+            case "replace", "split", "charCodeAt", "substring", "substr", "trim", "startsWith", "endsWith", "toLowerCase", "toUpperCase", "match":
+                findMethodFn = "ch_aot_find_method_str(vm, cage, "
+            case "exec", "test", "get", "set", "has", "add", "delete", "hasOwnProperty":
+                findMethodFn = "ch_aot_find_method_native(cage, "
+            default:
+                findMethodFn = emitMath1Fast != nil || emitMath2Fast != nil ? "ch_aot_find_method_math(cage, " : "ch_aot_find_method(cage, "
+            }
+        }
+        out += "    {\n"
+        out += "        if (vm->hasFuelLimit) { vm->fuelSpent++; if (--vm->fuelBudgetLeft <= 0) CH_RET_ST(CH_DISPATCH_BUDGET); }\n"
+        if let slot = sraPlan?.producerSlotAtPc[callPc], let sp = sraPlan {
+            // Before reading `_callee`/`_clOff`, materialize any OTHER live register aliasing `slot`
+            // so overwriting `_sraSlots[slot]` on hit cannot run a cold GC while `_clOff` is live.
+            for tr in sp.trackedRegs where tr != dst && mayBeSra.contains(tr) && liveOutMask.contains(tr) {
+                out += "        if (__builtin_expect(_sraRef_\(tr) == \(slot + 1)u, 0)) { CH_SRA_MAT_SLOT(\(spillMask.w0)ULL, \(slot)u, \(tr)u); }\n"
+            }
+        }
+        // A method site has two calls that write the result, so it declares the variables here. The other sites
+        // declare them just before the call: Clang inlines less when their address is taken in a larger scope.
+        let resultVars = "        uint64_t _ret = CH_ETAG_UNDEFINED;\n        int32_t _st = CH_DISPATCH_OK;\n"
+        if methodAtom != nil { out += resultVars }
+        if let atomId = methodAtom, let ic = icIdx {
+            out += "        uint64_t _thisVal = r\(calleeReg);\n"
+            out += "        uint64_t _callee = CH_ETAG_UNDEFINED;\n"
+            let sraThisTracked = mayBeSra.contains(calleeReg)
+            if sraThisTracked {
+                out += "        int _hit = 0;\n"
+                out += "        if (__builtin_expect(_sraRef_\(calleeReg) != 0u, 1)) {\n"
+                out += "            uint32_t _cs = (uint32_t)_sraRef_\(calleeReg) - 1u;\n"
+                out += "            if (__builtin_expect(ch_aot_sra_resolve_method(vm, cage, vm->picEpoch, _sraSlots[_cs].epoch, _sraSlots[_cs].shape, r\(calleeReg), &ics[\(ic)], &_callee), 1)) {\n"
+                out += "                _hit = 1;\n"
+                out += "            } else {\n"
+                out += "                CH_SRA_MAT_SLOT(\(spillMask.w0)ULL, _cs, \(calleeReg)u);\n"
+                out += "                _thisVal = r\(calleeReg);\n"
+                out += "                _hit = \(findMethodFn)vm->picEpoch, _thisVal, &ics[\(ic)], &_callee);\n"
+                out += "            }\n"
+                out += "        } else {\n"
+                out += "            _hit = \(findMethodFn)vm->picEpoch, _thisVal, &ics[\(ic)], &_callee);\n"
+                out += "        }\n"
+            } else {
+                out += "        int _hit = \(findMethodFn)vm->picEpoch, _thisVal, &ics[\(ic)], &_callee);\n"
+            }
+            out += "        if (__builtin_expect(!_hit, 0)) {\n"
+            if sraThisTracked {
+                out += "            if (__builtin_expect(_sraRef_\(calleeReg) != 0u, 0)) { CH_SRA_MAT_SLOT(\(spillMask.w0)ULL, _sraRef_\(calleeReg) - 1u, \(calleeReg)u); }\n"
+            }
+            out += spillCode(mask: spillMask, scalarRegs: scalarRegs, clearPropCache: hasPropCache, mayBeSra: mayBeSra, indent: "            ")
+            out += "            _st = ch_aot_call_method(vm, fp, r\(calleeReg), \(atomId)u, &ics[\(ic)], \(argExpr), CH_AOT_CALL_COUNTED | CH_AOT_CALL_SHAPE(\(argc), \(nregs)), &_ret);\n"
+            out += "            goto L_call_tail_\(callPc);\n"
+            out += "        }\n"
+        } else if hasExplicitThis {
+            out += "        uint64_t _thisVal = r\(calleeReg + 1);\n"
+            out += "        uint64_t _callee = r\(calleeReg);\n"
+        } else {
+            out += "        uint64_t _thisVal = CH_ETAG_UNDEFINED;\n"
+            out += "        uint64_t _callee = r\(calleeReg);\n"
+        }
+
+        if let tco = selfTco {
+            let depthCheck = tco.isProperTailCall ? "" : " && (vm->aotDepth + _tcoDepth) < CH_AOT_MAX_DEPTH"
+            out += "        if (__builtin_expect(_callee == (CH_PTAG_CLOSURE | (uint64_t)_curClOff) && vm->debugFlags == 0\(depthCheck), 1)) {\n"
+            if sraPlan != nil {
+                out += "            CH_SRA_MAT_ALL(\(spillMask.w0)ULL);\n"
+                if methodAtom != nil {
+                    out += "            _thisVal = r\(calleeReg);\n"
+                } else if hasExplicitThis {
+                    out += "            _thisVal = r\(calleeReg + 1);\n"
+                }
+            }
+            if !tco.isProperTailCall {
+                out += "            _tcoDepth++;\n"
+            }
+            let copyN = min(argc, tco.numParams)
+            for k in 0..<copyN {
+                out += "            uint64_t _ta\(k) = r\(argBase + k);\n"
+            }
+            for k in 0..<copyN {
+                out += "            r\(k) = _ta\(k);\n"
+            }
+            for k in copyN..<tco.nregs {
+                out += "            r\(k) = CH_ETAG_UNDEFINED;\n"
+            }
+            if tco.usesThis {
+                if tco.isRegEntry {
+                    out += "            _curThisVal = _thisVal;\n"
+                    out += "            if (_frameInit != 0) fp->thisVal = _thisVal;\n"
+                } else {
+                    out += "            fp->thisVal = _thisVal;\n"
+                }
+            }
+            if hasPropCache {
+                out += "            _propValidMask = 0u;\n"
+            }
+            for kr in tco.knownObjCandidates {
+                out += "            _koOff_\(kr) = 0u;\n"
+            }
+            for sg in 0..<tco.shapeViewGroupCount {
+                out += "            _svOff_\(sg) = 0u;\n"
+            }
+            out += "            goto L_tco_entry;\n"
+            out += "        }\n"
+        }
+
         if !matchingUnboxed.isEmpty {
             var argNumChecks = ["!vm->hasFuelLimit", "vm->debugFlags == 0", "ch_is_closure(_callee)"]
             for i in 0..<argc where !knownNums.contains(argBase + i) {
@@ -5191,15 +5213,17 @@ public enum AOTEmitter {
             out += "        }\n"
         }
 
-        let hasFastCallPath = !matchingUnboxed.isEmpty || !matchingLeaves.isEmpty || emitArrayPushFast || emitArrayPopFast || emitArrayJoinFast || emitArrayIndexOfFast || emitArrayIncludesFast || emitRegExpTestFast || emitRegExpExecFast || emitStrReplaceFast || emitStrCharCodeAtFast || emitArrayIsArrayFast || emitRequireObjFast || emitToPropKeyFast || emitGetIterFast || emitIterCloseFast || emitObjRestFast || emitToNumericFast || emitToStrFast || emitRegExpLitFast || emitMath1Fast != nil || emitMath2Fast != nil || emitCollFast != nil
-        let argExpr = argc > 0 ? "&fregs[\(argBase)]" : "NULL"
+        // Without a known callee, only small modules get the inline call of a closure. In a large bundle
+        // the size of the code costs more than the inline call saves.
+        let isSmallModule = (module?.functions.count ?? 0) <= 64
+        let useGenericCall = useCompactOps || (arityFilteredDirect.isEmpty && (hasFastCallPath || !isSmallModule))
         let hasRegDirect = arityFilteredDirect.contains { $0 < regEntryMask.count && regEntryMask[$0] }
-        let useRegCallFast = !(useCompactOps || (hasFastCallPath && arityFilteredDirect.isEmpty)) && argc <= 4 && hasRegDirect
+        let useRegCallFast = !useGenericCall && argc <= 4 && hasRegDirect
         let reg6Directs = arityFilteredDirect.filter { $0 < reg6EntryMask.count && reg6EntryMask[$0] }
-        let useReg6CallFast = !useRegCallFast && !(useCompactOps || (hasFastCallPath && arityFilteredDirect.isEmpty)) && argc <= 6 && !reg6Directs.isEmpty
+        let useReg6CallFast = !useRegCallFast && !useGenericCall && argc <= 6 && !reg6Directs.isEmpty
         let allDirectNoArgs: Bool = {
             guard !useRegCallFast && !useReg6CallFast,
-                  !(useCompactOps || (hasFastCallPath && arityFilteredDirect.isEmpty)),
+                  !useGenericCall,
                   !arityFilteredDirect.isEmpty,
                   let mod = module else { return false }
             return arityFilteredDirect.allSatisfy { cid in
@@ -5231,12 +5255,11 @@ public enum AOTEmitter {
                 if let trIdx = thisRegIdx { out += "        _thisVal = r\(trIdx);\n" }
             }
         }
-        out += "        uint64_t _ret = CH_ETAG_UNDEFINED;\n"
-        if useCompactOps || (hasFastCallPath && arityFilteredDirect.isEmpty) {
-            out += "        int32_t _st = ch_aot_call_generic(vm, fp, \(nregs)u, _callee, _thisVal, \(argExpr), \(argc)u, &_ret);\n"
+        if methodAtom == nil { out += resultVars }
+        if useGenericCall {
+            out += "        _st = ch_aot_call_generic(vm, fp, \(nregs)u, _callee, _thisVal, \(argExpr), \(argc)u, &_ret);\n"
         } else if useRegCallFast {
             let regArgList = (0..<4).map { $0 < argc ? "r\(argBase + $0)" : "CH_ETAG_UNDEFINED" }.joined(separator: ", ")
-            out += "        int32_t _st = CH_DISPATCH_OK;\n"
             out += "        int _fastCall = 0;\n"
             out += "        if (__builtin_expect(ch_is_closure(_callee) && vm->aotDepth < CH_AOT_MAX_DEPTH, 1)) {\n"
             out += "            uint32_t _clOff = ch_as_ptr(_callee);\n"
@@ -5352,7 +5375,6 @@ public enum AOTEmitter {
             out += "        }\n"
         } else if useReg6CallFast {
             let reg6ArgList = (0..<6).map { $0 < argc ? "r\(argBase + $0)" : "CH_ETAG_UNDEFINED" }.joined(separator: ", ")
-            out += "        int32_t _st = CH_DISPATCH_OK;\n"
             out += "        int _fastCall = 0;\n"
             out += "        if (__builtin_expect(ch_is_closure(_callee) && vm->aotDepth < CH_AOT_MAX_DEPTH, 1)) {\n"
             out += "            uint32_t _clOff = ch_as_ptr(_callee);\n"
@@ -5394,7 +5416,6 @@ public enum AOTEmitter {
             out += "            _st = ch_aot_call_generic(vm, fp, \(nregs)u, _callee, _thisVal, \(argExpr), \(argc)u, &_ret);\n"
             out += "        }\n"
         } else {
-            out += "        int32_t _st = CH_DISPATCH_OK;\n"
             out += "        int _fastCall = 0;\n"
             out += "        if (__builtin_expect(ch_is_closure(_callee) && vm->aotDepth < CH_AOT_MAX_DEPTH, 1)) {\n"
             out += "            uint32_t _clOff = ch_as_ptr(_callee);\n"
@@ -5496,6 +5517,9 @@ public enum AOTEmitter {
             if allDirectNoArgs { emitExtraArgSpill("            ") }
             out += "            _st = ch_aot_call_generic(vm, fp, \(nregs)u, _callee, _thisVal, \(argExpr), \(argc)u, &_ret);\n"
             out += "        }\n"
+        }
+        if methodAtom != nil {
+            out += "    L_call_tail_\(callPc): ;\n"
         }
         out += reloadCode(mask: reloadEndMask, scalarRegs: scalarRegs, indent: "        ")
         out += checkStatusCode("_st", indent: "        ")
