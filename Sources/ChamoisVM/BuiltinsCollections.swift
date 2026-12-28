@@ -2990,6 +2990,9 @@ extension JSVM {
             return .number(Double(b.liveCount))
         }
         try defineAccessor(on: mapProto, name: "size", getter: mapSizeGetter, setter: nil, getterValue: try registerNativeFunction(mapSizeGetter, name: "get size", length: 0), attrs: [.configurable])
+        if activeRealmId == 0 {
+            statePtr.pointee.mapSizeGetterId = nativeGetterId(of: mapProto, atomId: internAtom("size"))
+        }
 
         try defineBuiltin(mapProtoVal, name: "get", value: try registerNativeFunction({ vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBacking(id) else {
@@ -3249,6 +3252,9 @@ extension JSVM {
             return .number(Double(b.liveCount))
         }
         try defineAccessor(on: setProto, name: "size", getter: setSizeGetter, setter: nil, getterValue: try registerNativeFunction(setSizeGetter, name: "get size", length: 0), attrs: [.configurable])
+        if activeRealmId == 0 {
+            statePtr.pointee.setSizeGetterId = nativeGetterId(of: setProto, atomId: internAtom("size"))
+        }
 
         try defineBuiltin(setProtoVal, name: "has", value: try registerNativeFunction({ vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.setBacking(id) else {

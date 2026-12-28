@@ -1850,6 +1850,7 @@ extension JSVM {
                 return vm.tempRoot(at: mark)
             }
         }, name: "sort", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("sort")), CH_NATIVE_FAST_ARRAY_SORT)
 
         try defineBuiltin(arrProtoVal, name: "toReversed", value: try registerNativeFunction({ vm, thisVal, _ in
             let obj = try vm.toObjectThrowing(thisVal)
@@ -1905,6 +1906,7 @@ extension JSVM {
                 return vm.tempRoot(at: outIdx)
             }
         }, name: "toSorted", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("toSorted")), CH_NATIVE_FAST_ARRAY_TO_SORTED)
 
         try defineBuiltin(arrProtoVal, name: "toSpliced", value: try registerNativeFunction({ vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
@@ -2366,6 +2368,7 @@ extension JSVM {
             let fnIdx = vm.pushTempRoot(matchFn)
             return try vm.call(vm.tempRoot(at: fnIdx), thisVal: vm.tempRoot(at: rxIdx), args: [vm.tempRoot(at: sIdx)])
         }, name: "match", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("match")), CH_NATIVE_FAST_STR_MATCH)
 
         try defineBuiltin(strProtoVal, name: "matchAll", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.matchAll called on null or undefined") }
@@ -2480,8 +2483,14 @@ extension JSVM {
             let locVal = a1 >= 0 ? vm.tempRoot(at: a1) : .undefined
             let optVal = a2 >= 0 ? vm.tempRoot(at: a2) : .undefined
             let data = try vm.createCollatorData(localesVal: locVal, optionsVal: optVal)
+            if locVal.isUndefined && optVal.isUndefined {
+                // The next calls with one argument compare ASCII strings in C.
+                vm.statePtr.pointee.localeCompareIsAscii =
+                    data.hasASCIIOrder && !data.numeric && data.sensitivity == "variant" ? 1 : 0
+            }
             return .number(vm.intlCompareStrings(data, aIdx: a, bIdx: b))
         }, name: "localeCompare", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("localeCompare")), CH_NATIVE_FAST_STR_LOCALE_COMPARE)
 
         try defineBuiltin(strProtoVal, name: "isWellFormed", value: try registerNativeFunction({ vm, thisVal, _ in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.isWellFormed called on null or undefined") }

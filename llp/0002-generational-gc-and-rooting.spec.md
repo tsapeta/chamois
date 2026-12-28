@@ -64,6 +64,8 @@ The cage reserves address space for the largest old generation at creation and n
 - The default order compares string bytes in the cage through raw pointers. That is correct only because nothing allocates in the cage between the read of the pointers and the end of the sort. This path is only for values whose `ToString` runs no script code. With an object or a symbol in the input, the sort calls `ToString` for each comparison, as the spec does.
 - The array is written only after the sort completes. An error from the comparator leaves the array as it was.
 
+The C version (`ArraySort.h`, `LLP 0003#sort-in-c`) has the same rules with a simpler layout: the values stay in a `ChRootBlock` at places that do not change, and the sort moves only items with the index of the value. So a GC during a comparison updates the values, and the items stay correct. The bytes of strings (`ChSortItem.key.bytes`) point into the cage, which is correct only in the sort without a comparator, because nothing allocates there.
+
 ## C Rooting and Initialization
 
 - In `Dispatch.c`, `JSON.c`, `AotHelpers.c`, and generated AOT C11 code, push in-flight heap values onto `vm->cTempRoots` / `vm->cTempRootCount` (traced by `JSVM.visitRoots`) before any safepoint that may allocate or collect, and re-derive raw cage pointers (`vm->cageBase + off`) afterward.

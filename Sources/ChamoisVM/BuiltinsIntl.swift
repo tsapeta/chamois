@@ -1573,6 +1573,7 @@ enum IntlFormatterEngine {
 
     /// The primary weight of each printable ASCII character in the root collation order of CLDR, and 0
     /// for the control characters. The two cases of a letter have the same weight.
+    /// `ch_ascii_collation_weights` in `RegExpSplitMatch.h` must be equal to this table.
     private static let asciiWeights: [UInt8] = {
         var weights = [UInt8](repeating: 0, count: 128)
         for (index, byte) in " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789".utf8.enumerated() {

@@ -2,6 +2,9 @@ import CChamoisABI
 import ChamoisCore
 
 // The sort of `Array.prototype.sort`, `toSorted`, and the typed array `sort` and `toSorted`.
+// `ch_interp_array_sort` in C (ArraySort.h) does most sorts of arrays with the same algorithm, and
+// this file does the others: holes, sparse arrays, array-likes, typed arrays, the default order of
+// values that are not strings, and comparators that are not plain closures.
 //
 // The builtin copies the elements to a `RootedValueBuffer`, sorts the buffer, and then writes
 // the result. The comparator can run script code and a moving GC, so the sort keeps each value
@@ -486,7 +489,7 @@ extension JSVM {
                 }
             }
             StableSort.sort(keys, count: n, tmp: keys + n, tmpLive: { _ in }) { x, y in
-                JSVM.compareWTF8InUTF16Order(x.pointee.bytes, x.pointee.length, y.pointee.bytes, y.pointee.length) > 0
+                chamois_wtf8_compare(x.pointee.bytes, x.pointee.length, y.pointee.bytes, y.pointee.length) > 0
             }
         }
         for i in 0..<n {
@@ -506,7 +509,7 @@ extension JSVM {
                 let ky = try defaultSortKeyBytes(JSValue(raw: y.pointee))
                 return kx.withUnsafeBufferPointer { bx in
                     ky.withUnsafeBufferPointer { by in
-                        JSVM.compareWTF8InUTF16Order(bx.baseAddress, bx.count, by.baseAddress, by.count) > 0
+                        chamois_wtf8_compare(bx.baseAddress, bx.count, by.baseAddress, by.count) > 0
                     }
                 }
             }
@@ -523,98 +526,5 @@ extension JSVM {
             return Array(bytes)
         }
         return Array(try toJSString(prim).utf8)
-    }
-
-    /// Compares two strings in WTF-8 (the encoding of strings in the cage) by their UTF-16 code
-    /// units, as `IsLessThan` and `SortCompare` do. Returns a value below 0, 0, or above 0.
-    ///
-    /// The order of the bytes is the order of the code points. It is also the order of the code
-    /// units, except when a code point above U+FFFF (a surrogate pair, lead byte 0xF0 or above)
-    /// meets a code unit from 0xD800 through 0xFFFF (lead byte 0xED or above). Only then does
-    /// this function decode code units.
-    static func compareWTF8InUTF16Order(_ a: UnsafePointer<UInt8>?, _ aLen: Int, _ b: UnsafePointer<UInt8>?, _ bLen: Int) -> Int {
-        let n = min(aLen, bLen)
-        if n > 0, let a, let b {
-            var i = 0
-            while i < n && a[i] == b[i] {
-                i += 1
-            }
-            if i < n {
-                let x = a[i]
-                let y = b[i]
-                if x < 0xED && y < 0xED {
-                    return x < y ? -1 : 1
-                }
-                // Go back to the start of the code point. The bytes before `i` are equal, so the
-                // start is the same in the two strings.
-                var start = i
-                var steps = 0
-                while start > 0 && steps < 3 && (a[start] & 0xC0) == 0x80 {
-                    start -= 1
-                    steps += 1
-                }
-                var ua = WTF8CodeUnits(bytes: a, count: aLen, at: start)
-                var ub = WTF8CodeUnits(bytes: b, count: bLen, at: start)
-                while true {
-                    let cx = ua.next()
-                    let cy = ub.next()
-                    if cx != cy { return cx < cy ? -1 : 1 }
-                    if cx < 0 { return 0 }
-                }
-            }
-        }
-        return aLen < bLen ? -1 : (aLen > bLen ? 1 : 0)
-    }
-
-    /// The UTF-16 code units of a WTF-8 string from a byte offset, with the rules of
-    /// `decodeWTF8ToUTF16`.
-    private struct WTF8CodeUnits {
-        let bytes: UnsafePointer<UInt8>
-        let count: Int
-        var i: Int
-        var pendingLow: Int32 = -1
-
-        init(bytes: UnsafePointer<UInt8>, count: Int, at start: Int) {
-            self.bytes = bytes
-            self.count = count
-            self.i = start
-        }
-
-        /// The next code unit, or -1 at the end.
-        mutating func next() -> Int32 {
-            if pendingLow >= 0 {
-                let low = pendingLow
-                pendingLow = -1
-                return low
-            }
-            if i >= count { return -1 }
-            let b0 = bytes[i]
-            if b0 < 0x80 {
-                i += 1
-                return Int32(b0)
-            }
-            if (b0 & 0xE0) == 0xC0 && i + 1 < count {
-                let cp = (Int32(b0 & 0x1F) << 6) | Int32(bytes[i + 1] & 0x3F)
-                i += 2
-                return cp
-            }
-            if (b0 & 0xF0) == 0xE0 && i + 2 < count {
-                let cp = (Int32(b0 & 0x0F) << 12) | (Int32(bytes[i + 1] & 0x3F) << 6) | Int32(bytes[i + 2] & 0x3F)
-                i += 3
-                return cp
-            }
-            if (b0 & 0xF8) == 0xF0 && i + 3 < count {
-                let cp = (Int32(b0 & 0x07) << 18) | (Int32(bytes[i + 1] & 0x3F) << 12) | (Int32(bytes[i + 2] & 0x3F) << 6) | Int32(bytes[i + 3] & 0x3F)
-                i += 4
-                if cp >= 0x10000 && cp <= 0x10FFFF {
-                    let v = cp - 0x10000
-                    pendingLow = 0xDC00 + (v & 0x3FF)
-                    return 0xD800 + (v >> 10)
-                }
-                return 0xFFFD
-            }
-            i += 1
-            return 0xFFFD
-        }
     }
 }

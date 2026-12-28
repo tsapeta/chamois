@@ -3044,6 +3044,8 @@ extension JSVM {
         statePtr.pointee.defaultRegExpReplaceNativeId = defaultRegExpReplaceNativeId
         statePtr.pointee.regExpProtoSplitSlot = pristineRegExpProtoSplitSlot
         statePtr.pointee.defaultRegExpSplitNativeId = defaultRegExpSplitNativeId
+        statePtr.pointee.regExpProtoMatchSlot = pristineRegExpProtoMatchSlot
+        statePtr.pointee.defaultRegExpMatchNativeId = defaultRegExpMatchNativeId
         statePtr.pointee.regExpProtoCtorSlot = pristineRegExpProtoCtorSlot
         statePtr.pointee.regExpCtorPristineShape = pristineRegExpCtorShape
         statePtr.pointee.regExpCtorSpeciesSlot = regExpCtorSpeciesSlot

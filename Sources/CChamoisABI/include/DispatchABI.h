@@ -698,6 +698,11 @@ typedef struct {
 /* JSON.parse(text) and JSON.stringify(value) without other arguments (ch_interp_json_builtin) */
 #define CH_NATIVE_FAST_JSON_PARSE        199u
 #define CH_NATIVE_FAST_JSON_STRINGIFY    200u
+/* Array.prototype.sort and toSorted (ch_interp_array_sort) */
+#define CH_NATIVE_FAST_ARRAY_SORT        201u
+#define CH_NATIVE_FAST_ARRAY_TO_SORTED   202u
+#define CH_NATIVE_FAST_STR_MATCH         203u
+#define CH_NATIVE_FAST_STR_LOCALE_COMPARE 204u
 
 #define CH_FREEZE_CACHE_SIZE                 256u
 #define CH_FREEZE_CACHE_MASK                 255u
@@ -1832,6 +1837,9 @@ typedef struct {
     uint32_t (*rawCodePc)(ChVmState *vm, uint32_t fnId, const uint32_t *ip);
     /* One-shot startup minor GC to promote nursery prototypes/methods to old gen before JIT baking. */
     void (*settleNursery)(ChVmState *vm);
+    /* Set(obj, index, val, true): throws a TypeError when the store is not possible, also when the
+     * running function is not in strict mode. */
+    int32_t (*setIndexStrict)(ChVmState *vm, uint64_t obj, uint32_t index, uint64_t val);
 } ChSlowOps;
 
 /* Heap values that C code keeps across a call back into JS (which can run a moving GC). The block
@@ -2298,6 +2306,15 @@ struct ChVmState {
     /* The cage offset of the native function that the interpreter calls now
      * (DispatchTailBuiltins.h). It is not a root. */
     uint32_t tcCallee;
+    /* The slot of RegExp.prototype[Symbol.match] and the id of its built-in function. */
+    uint32_t regExpProtoMatchSlot;
+    uint32_t defaultRegExpMatchNativeId;
+    /* The ids of the getters `size` of Map.prototype and Set.prototype. */
+    uint32_t mapSizeGetterId;
+    uint32_t setSizeGetterId;
+    /* 1 when `a.localeCompare(b)` compares ASCII strings in the root order (JSVM sets it at the first call). */
+    uint32_t localeCompareIsAscii;
+    uint32_t tcPad;
 };
 
 /* ChVmState.microtaskCurSwallow: the running closure is the handler of a reaction. Its result or its
@@ -2693,6 +2710,13 @@ int32_t chamois_drain_c_microtasks(ChVmState *vm, int32_t maxTasks, int32_t *out
  * depth limit, or stack overflow). Otherwise it returns the dispatch status, as
  * chamois_jsi_call_fast does. After the call, Swift must run JSVM.syncFromC(). */
 int32_t chamois_builtin_call_nested(ChVmState *vm, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet);
+
+/* Compares two strings in WTF-8 by their UTF-16 code units, as `<` and the default order of
+ * Array.prototype.sort do. Returns -1, 0, or 1. */
+int32_t chamois_wtf8_compare(const uint8_t *a, size_t aLen, const uint8_t *b, size_t bLen);
+/* The same for two string values. Returns 0 when one of them is not a string, else 1 with -1, 0, or
+ * 1 in *order. Runs no script code and does not allocate. */
+int32_t chamois_string_compare(const ChVmState *vm, uint64_t lhs, uint64_t rhs, int32_t *order);
 
 /* Populate vm->aot* C fast-path helpers so AOT dylibs share Dispatch.c and AotHelpers.c fast paths. */
 void chamois_init_aot_helpers(ChVmState *vm);
@@ -5299,8 +5323,10 @@ static inline int ch_ownkey_pack(const uint8_t *cage, uint64_t keyVal, uint64_t 
 }
 
 static inline uint32_t ch_ownkey_index(uint64_t lo, uint64_t hi, uint32_t len, uint32_t shapeId) {
-    const uint32_t h = (uint32_t)((lo ^ (lo >> 32) ^ hi ^ (hi >> 32)) * 2654435761u) ^ (shapeId * 2246822519u) ^ len;
-    return (h ^ (h >> 16)) & CH_OWNKEY_CACHE_MASK;
+    /* The multiplications and additions alternate: with XOR alone, two keys that have the same place for
+     * one shape have the same place for all shapes. */
+    const uint32_t h = ((uint32_t)(lo ^ (lo >> 32) ^ hi ^ (hi >> 32)) * 2654435761u + len + shapeId) * 2246822519u;
+    return (h ^ (h >> 15)) >> 8 & CH_OWNKEY_CACHE_MASK;
 }
 
 /* Whether a CH_CELL_OBJECT with shape `shapeId` has the own property with the packed key: 1 for

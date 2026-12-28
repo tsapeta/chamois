@@ -57,6 +57,8 @@ struct BuiltinFacts {
     var doneAtom: UInt32 = 0
     var valueAtom: UInt32 = 0
     var toPropKeyAtom: UInt32 = 0
+    var mapSizeGetterId: UInt32 = CH_NO_ACCESSOR_FN
+    var setSizeGetterId: UInt32 = CH_NO_ACCESSOR_FN
 
     init() {}
 
@@ -105,6 +107,8 @@ struct BuiltinFacts {
         doneAtom = st.pointee.doneAtom
         valueAtom = st.pointee.valueAtom
         toPropKeyAtom = st.pointee.toPropKeyAtom
+        mapSizeGetterId = st.pointee.mapSizeGetterId
+        setSizeGetterId = st.pointee.setSizeGetterId
     }
 
     /// Call this after the restore of the heap, the atom table, and the shapes, and before `syncToC`.
@@ -153,6 +157,8 @@ struct BuiltinFacts {
         st.pointee.doneAtom = doneAtom
         st.pointee.valueAtom = valueAtom
         st.pointee.toPropKeyAtom = toPropKeyAtom
+        st.pointee.mapSizeGetterId = mapSizeGetterId
+        st.pointee.setSizeGetterId = setSizeGetterId
     }
 
     /// Visits all fields in the order of the `.chsnap` file.
@@ -203,6 +209,8 @@ struct BuiltinFacts {
         try u32(&doneAtom)
         try u32(&valueAtom)
         try u32(&toPropKeyAtom)
+        try u32(&mapSizeGetterId)
+        try u32(&setSizeGetterId)
     }
 }
 

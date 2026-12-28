@@ -496,6 +496,19 @@ extension JSVM {
             }
         }
 
+        ops.setIndexStrict = { state, objRaw, index, valRaw in
+            let vm = recoverVM(state)
+            vm.syncFromC()
+            vm.hasPendingJSException = false
+            do {
+                try vm.setProperty(JSValue(raw: objRaw), atomId: vm.internAtom(String(index)), value: JSValue(raw: valRaw), strict: true)
+                vm.syncToC()
+                return CH_DISPATCH_OK
+            } catch {
+                return handleSlowError(error, vm: vm, state: state)
+            }
+        }
+
         ops.getLength = { state, objRaw, outVal in
             // Compiled code comes here directly. The interpreter did this lookup before.
             if chamois_cached_length(state, objRaw, outVal) == 1 { return CH_DISPATCH_OK }

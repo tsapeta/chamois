@@ -2315,6 +2315,8 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.defaultRegExpReplaceNativeId = defaultRegExpReplaceNativeId
         statePtr.pointee.regExpProtoSplitSlot = activeRealmId == 0 ? pristineRegExpProtoSplitSlot : .max
         statePtr.pointee.defaultRegExpSplitNativeId = activeRealmId == 0 ? defaultRegExpSplitNativeId : .max
+        statePtr.pointee.regExpProtoMatchSlot = activeRealmId == 0 ? pristineRegExpProtoMatchSlot : .max
+        statePtr.pointee.defaultRegExpMatchNativeId = activeRealmId == 0 ? defaultRegExpMatchNativeId : .max
         statePtr.pointee.regExpProtoCtorSlot = activeRealmId == 0 ? pristineRegExpProtoCtorSlot : .max
         statePtr.pointee.regExpCtorPristineShape = activeRealmId == 0 ? pristineRegExpCtorShape : 0
         statePtr.pointee.regExpCtorSpeciesSlot = activeRealmId == 0 ? regExpCtorSpeciesSlot : .max
@@ -8010,6 +8012,13 @@ public final class JSVM: GCRootVisitor {
     }
 
     @inline(__always)
+    /// The native function id of the getter of the own accessor property `atomId`, or `CH_NO_ACCESSOR_FN`.
+    func nativeGetterId(of holder: HeapPtr32, atomId: UInt32) -> UInt32 {
+        guard let acc = lookupOwnAccessor(holder, atomId: atomId),
+              (acc.header.aux & UInt16(CH_ACC_AUX_JS_GETTER)) == 0 else { return CH_NO_ACCESSOR_FN }
+        return acc.getterFnId
+    }
+
     func asAccessorCell(_ val: JSValue) -> ChAccessorCell? {
         guard val.isObject, let p = val.asPtr, !p.isNull else { return nil }
         let raw = heap.rawPtr(p)
@@ -11625,6 +11634,10 @@ public final class JSVM: GCRootVisitor {
     /// ECMAScript IsLessThan (7.2.13): evaluates `lhs` then `rhs` (or `rhs` then `lhs` if `leftFirst == false`).
     /// Returns `nil` when either numeric operand is `NaN`.
     func compareLessThanThrowing(_ lhs: JSValue, _ rhs: JSValue, leftFirst: Bool = true) throws -> Bool? {
+        var order: Int32 = 0
+        if chamois_string_compare(statePtr, lhs.raw, rhs.raw, &order) != 0 {
+            return order < 0
+        }
         let mark = tempRoots.count
         let lIdx = pushTempRoot(lhs)
         let rIdx = pushTempRoot(rhs)
@@ -11648,10 +11661,8 @@ public final class JSVM: GCRootVisitor {
             pr = tempRoot(at: rIdx)
         }
 
-        if pl.isString && pr.isString {
-            let ua = readStringUTF16(pl)
-            let ub = readStringUTF16(pr)
-            return ua.lexicographicallyPrecedes(ub)
+        if chamois_string_compare(statePtr, pl.raw, pr.raw, &order) != 0 {
+            return order < 0
         }
         if isBigIntValue(pl) || isBigIntValue(pr) {
             return try compareBigIntLessThan(pl, pr)
