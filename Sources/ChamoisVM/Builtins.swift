@@ -825,11 +825,7 @@ extension JSVM {
         try addMathFn("pow", length: 2) { vm, _, args in
             let base = args.count > 0 ? try vm.toNumberThrowing(args[0]) : .nan
             let exponent = args.count > 1 ? try vm.toNumberThrowing(args[1]) : .nan
-            if exponent.isNaN { return .nan }
-            if exponent == 0.0 { return .number(1.0) }
-            if base.isNaN { return .nan }
-            if fabs(base) == 1.0 && exponent.isInfinite { return .nan }
-            return .number(pow(base, exponent))
+            return .number(ch_js_math_pow(base, exponent))
         }
         try addMathFn("random", length: 0) { _, _, _ in
             .number(Double.random(in: 0.0..<1.0))

@@ -1248,10 +1248,7 @@ extension JSVM {
             if lIsBigInt || rIsBigInt {
                 return try vm.bigIntPow(lv, rv)
             }
-            if y == 0.0 { return .number(1.0) }
-            if y.isNaN { return .nan }
-            if fabs(x) == 1.0 && y.isInfinite { return .nan }
-            return .number(pow(x, y))
+            return .number(ch_js_math_pow(x, y))
         })
     }
 

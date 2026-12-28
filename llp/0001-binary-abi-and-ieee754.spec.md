@@ -54,6 +54,15 @@ All C11 code (`Dispatch.c`, `GC.c`, `JSON.c`, `RegExp.c`, `Platform.c`, and `AOT
 
 `DispatchABI.h` emits `#pragma STDC FP_CONTRACT OFF` (`#pragma fp_contract(off)` on MSVC) directly so `CChamoisABI` guarantees no FMA contraction even without SwiftPM `unsafeFlags` (keeping semver tag resolution working for downstream packages). Clang AOT invocations (and `CHAMOIS_FAST_BUILD=1`) also pass `-ffp-contract=off -fno-fast-math`. Disabling FMA contraction and fast-math guarantees bit-identical IEEE-754 results (`-0.0`, `NaN`, rounding boundaries) between the C interpreter and C11 AOT across Apple Silicon, x86_64, Linux, and Windows.
 
+## Number Text
+
+`ch_dtoa_ecma` (`NumberText.h`) is the only code that writes the digits of a number that is not an integer, for `String(x)`, templates, `JSON.stringify`, and compiled code. The result is the shortest decimal that reads as the same double, and of all shortest decimals the nearest one (ECMA-262 Number::toString). Two algorithms give these digits, and both must give the same result for each number that both can do:
+
+- **Short decimals:** `d * 10^k` is rounded to an integer `m` with at most 15 digits, and `m / 10^k` must be exactly `d`. Both operations have at most one rounding, because `10^k` is exact for `k <= 22`. Two different decimals with at most 15 digits never read as the same double, so `m` without its trailing zeros is the shortest decimal.
+- **All other numbers:** Schubfach, with a table of 128-bit powers of ten.
+
+`ch_js_math_pow` is the only power function (`**`, `Math.pow`, constant arguments in compiled code). It computes squares as `x * x` and square roots with `sqrt`, as fdlibm does. The `pow` of a C library can differ from these exact results in the last bit.
+
 ## Source Positions and Debugger Markers
 
 - **Position tables:** The compiler emits one `Stmt.sourcePos` marker for each statement, and `SourcePositionTable` records `(pc, line, column)` for the first instruction of the statement. A function declaration is hoisted, so it gets no table entry and no debugger marker: a breakpoint on its line moves to the next statement, and a step does not stop on it. Compiler passes that move, insert, or remove instructions must keep `pc` values of the table correct.

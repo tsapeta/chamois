@@ -3346,7 +3346,11 @@ static inline double ch_js_math_max2(double a, double b) {
     return signbit(a) ? b : a;
 }
 
+/* Number::exponentiate. Squares and square roots are common and have exact rounding this way (the `pow` of
+ * the C library can be one unit in the last place off). */
 static inline double ch_js_math_pow(double base, double exp) {
+    if (exp == 2.0) return base * base;
+    if (exp == 0.5 && base > 0.0) return sqrt(base);
     if (isnan(exp)) return NAN;
     if (exp == 0.0) return 1.0;
     if (isnan(base)) return NAN;
@@ -6174,7 +6178,7 @@ static __attribute__((noinline, unused)) int ch_append_tail_bytes(ChVmState *vm,
 
 /* `s + n` and `n + s` for an inline string s (or tail view of an append buffer for `s + n`)
  * and any IEEE-754 number n, formatted with exact ECMA-262 Number::toString rules (inline integer
- * fast path + Ryu double-to-ASCII fallback). The formatted digits are always ASCII, so the result
+ * fast path + ch_dtoa_ecma fallback). The formatted digits are always ASCII, so the result
  * keeps the ASCII flag of s. */
 static __attribute__((noinline, unused)) int ch_concat_str_int(ChVmState *vm, uint64_t lhs, uint64_t rhs, uint64_t *outVal) {
     const int numLeft = ch_is_number(lhs);

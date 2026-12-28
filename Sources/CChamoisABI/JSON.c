@@ -12,7 +12,7 @@
 
 #include "DispatchABI.h"
 #include "ChamoisPlatform.h"
-#include "RyuDtoa.h"
+#include "NumberText.h"
 
 #include <errno.h>
 #include <math.h>
