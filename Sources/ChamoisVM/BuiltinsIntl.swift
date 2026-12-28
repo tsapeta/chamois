@@ -682,6 +682,9 @@ enum IntlTagEngine {
         if let parsed = try? parseAndCanonicalize(candidate) {
             cur = parsed.baseName
         }
+        // `availableLocales` contains the system default locale. This check gives the same result
+        // for it without the one-time parse of all available identifiers.
+        if cur == systemDefaultLocale { return cur }
         while true {
             if availableLocales.contains(cur) { return cur }
             guard let dash = cur.lastIndex(of: "-") else { return nil }

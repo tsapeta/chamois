@@ -1,5 +1,5 @@
 import CChamoisABI
-import Chamois
+@_spi(ChamoisInternal) import Chamois
 import ChamoisNode
 import ChamoisInspector
 import Foundation
@@ -141,7 +141,9 @@ func resolveAOTEmitOptions(
     )
 }
 
-func makeVM(options: CLIOptions, entryScriptName: String? = nil) throws -> (vm: JSVM, timers: JSTimerScheduler) {
+/// `forSnapshot` installs the Web Worker globals at once: a VM with lazy host properties cannot be
+/// written to a `.chsnap` file.
+func makeVM(options: CLIOptions, entryScriptName: String? = nil, forSnapshot: Bool = false) throws -> (vm: JSVM, timers: JSTimerScheduler) {
     let vm = JSVM(
         nurseryBytes: max(1, options.nurseryMB) * 1024 * 1024,
         oldSemiSpaceBytes: max(2, options.oldMB) * 1024 * 1024,
@@ -175,7 +177,7 @@ func makeVM(options: CLIOptions, entryScriptName: String? = nil) throws -> (vm: 
 
         try installCLIHostGlobals(vm: vm, options: options, entryScriptName: entryScriptName)
         let loop = try vm.installWebGlobals()
-        try vm.installWebWorkers()
+        if forSnapshot { try vm.installWebWorkers() } else { try JSWorkers.installLazily(on: vm) }
         try NodeBuiltins.install(
             on: vm,
             loader: vm.defaultModuleLoader,
@@ -380,7 +382,7 @@ func buildWarmedSnapshotVM(
     let isBytecode = data.withUnsafeBytes { BytecodeModule.isSerialized($0) }
     var warmOpts = options
     warmOpts.aot = false
-    let (vm, timers) = try makeVM(options: warmOpts, entryScriptName: inputPath)
+    let (vm, timers) = try makeVM(options: warmOpts, entryScriptName: inputPath, forSnapshot: true)
     if routeConsoleToStderr {
         vm.onConsoleLog = { line in
             writeStderr("\(line)\n")

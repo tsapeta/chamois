@@ -279,11 +279,73 @@ public enum JSWorkers {
         }
     }
 
+    /// Installs the same globals as `install(on:options:)`, but as lazy properties of the global
+    /// object. The first read of a global compiles and runs the code of its group (the message
+    /// primitives, or `Worker`).
+    ///
+    /// A VM with such a global that no code has read cannot be written to a `.chsnap` file, because
+    /// host resolvers of lazy properties are not serializable. Use `install(on:options:)` for it.
+    // @ref LLP 0006#program-start -- the CLI must not compile JavaScript at each start
+    @_spi(ChamoisInternal)
+    public static func installLazily(on vm: JSVM, options: JSWorkerOptions = .default) throws {
+        setWorkerOptions(options, for: vm)
+        try vm.withBoundary {
+            var names: [String] = []
+            if !vm.isTruthy(vm.getGlobal(primitivesInstalledKey)) { names += primitiveGlobalNames }
+            if !vm.isTruthy(vm.getGlobal(webWorkerInstalledKey)) { names += workerGlobalNames }
+            if names.isEmpty { return }
+            try vm.defineLazyProperties(
+                on: .object(vm.globalObject),
+                descriptors: names.map { LazyPropertyDescriptor(name: $0) }
+            ) { vm, _, atomId in
+                try vm.withBoundary {
+                    let exports = workerGlobalNames.contains(vm.atomName(atomId))
+                        ? try webWorkerExports(on: vm)
+                        : try messagePrimitiveExports(on: vm)
+                    return try vm.getPropertyThrowing(exports, atomId: atomId)
+                }
+            }
+            // The globals exist now, so a later call of the other installers must not write them.
+            for key in [primitivesInstalledKey, webWorkerInstalledKey] {
+                try vm.defineBuiltin(.object(vm.globalObject), name: key, value: .bool(true), attrs: .builtinMeta)
+            }
+        }
+    }
+
+    private static let primitiveExportsKey = "__ch_worker_primitive_exports"
+    private static let webWorkerExportsKey = "__ch_web_worker_exports"
+    private static let primitiveGlobalNames = [
+        "MessageEvent", "ErrorEvent", "MessagePort", "MessageChannel", "BroadcastChannel",
+        "__ch_attachMessagePort", "__ch_receiveMessageOnPort",
+    ]
+    private static let workerGlobalNames = ["Worker"]
+
+    /// Assigns each property of `exports` in `names` to the global of the same name.
+    private static func assignGlobals(_ names: [String], from exports: JSValue, on vm: JSVM) throws {
+        let eMark = vm.pushTempRoot(exports)
+        defer { vm.popTempRoots(to: eMark) }
+        for name in names {
+            let value = try vm.getPropertyThrowing(vm.tempRoot(at: eMark), atomId: vm.internAtom(name))
+            let vMark = vm.pushTempRoot(value)
+            try vm.setGlobal(name, vm.tempRoot(at: vMark))
+            vm.popTempRoots(to: vMark)
+        }
+    }
+
     /// Installs `MessageEvent`, `ErrorEvent`, `MessagePort`, `MessageChannel`, `BroadcastChannel`,
     /// and internal `__ch_attachMessagePort` on `vm` (safe to call multiple times; snapshot-safe).
     public static func installMessagePrimitives(on vm: JSVM) throws {
         let existing = vm.getGlobal(primitivesInstalledKey)
         if vm.isTruthy(existing) { return }
+        try assignGlobals(primitiveGlobalNames, from: try messagePrimitiveExports(on: vm), on: vm)
+        try vm.defineBuiltin(.object(vm.globalObject), name: primitivesInstalledKey, value: .bool(true), attrs: .builtinMeta)
+    }
+
+    /// Compiles and runs the message primitives code once for each VM. The result is an object
+    /// with one property for each name in `primitiveGlobalNames`.
+    private static func messagePrimitiveExports(on vm: JSVM) throws -> JSValue {
+        let cached = vm.getGlobal(primitiveExportsKey)
+        if cached.isObject { return cached }
 
         let bridge = JSValue.object(try vm.allocObjectCell(inlineCap: 16))
         let bMark = vm.pushTempRoot(bridge)
@@ -610,31 +672,43 @@ public enum JSWorkers {
                 }
             }
 
-            globalThis.MessageEvent = MessageEvent;
-            globalThis.ErrorEvent = ErrorEvent;
-            globalThis.MessagePort = MessagePort;
-            globalThis.MessageChannel = MessageChannel;
-            globalThis.BroadcastChannel = BroadcastChannel;
-            globalThis.__ch_attachMessagePort = function(portId) {
+            var exports = {};
+            exports.MessageEvent = MessageEvent;
+            exports.ErrorEvent = ErrorEvent;
+            exports.MessagePort = MessagePort;
+            exports.MessageChannel = MessageChannel;
+            exports.BroadcastChannel = BroadcastChannel;
+            exports.__ch_attachMessagePort = function(portId) {
                 return new MessagePort(portId);
             };
-            globalThis.__ch_receiveMessageOnPort = function(port) {
+            exports.__ch_receiveMessageOnPort = function(port) {
                 if (!port || typeof port.__ch_portId !== "number" || port.__ch_portId <= 0) {
                     return undefined;
                 }
                 return native.portReceiveSync(port.__ch_portId);
             };
-            return true;
+            return exports;
         })
         """, moduleName: "<chamois:message-primitives>")
         let fIdx = vm.pushTempRoot(factory)
-        _ = try vm.call(vm.tempRoot(at: fIdx), thisVal: .undefined, args: [b()])
-        try vm.defineBuiltin(.object(vm.globalObject), name: primitivesInstalledKey, value: .bool(true), attrs: .builtinMeta)
+        let exports = try vm.call(vm.tempRoot(at: fIdx), thisVal: .undefined, args: [b()])
+        let eIdx = vm.pushTempRoot(exports)
+        try vm.defineBuiltin(.object(vm.globalObject), name: primitiveExportsKey, value: vm.tempRoot(at: eIdx), attrs: .builtinMeta)
+        return vm.tempRoot(at: eIdx)
     }
 
     private static func installWebWorkerGlobal(on vm: JSVM) throws {
         let existing = vm.getGlobal(webWorkerInstalledKey)
         if vm.isTruthy(existing) { return }
+        try assignGlobals(workerGlobalNames, from: try webWorkerExports(on: vm), on: vm)
+        try vm.defineBuiltin(.object(vm.globalObject), name: webWorkerInstalledKey, value: .bool(true), attrs: .builtinMeta)
+    }
+
+    /// Compiles and runs the `Worker` code once for each VM. The result is an object with one
+    /// property for each name in `workerGlobalNames`.
+    private static func webWorkerExports(on vm: JSVM) throws -> JSValue {
+        let cached = vm.getGlobal(webWorkerExportsKey)
+        if cached.isObject { return cached }
 
         let bridge = JSValue.object(try vm.allocObjectCell(inlineCap: 8))
         let bMark = vm.pushTempRoot(bridge)
@@ -758,13 +832,16 @@ public enum JSWorkers {
                 }
             }
 
-            globalThis.Worker = Worker;
-            return true;
+            var exports = {};
+            exports.Worker = Worker;
+            return exports;
         })
         """, moduleName: "<chamois:web-worker>")
         let fIdx = vm.pushTempRoot(factory)
-        _ = try vm.call(vm.tempRoot(at: fIdx), thisVal: .undefined, args: [b()])
-        try vm.defineBuiltin(.object(vm.globalObject), name: webWorkerInstalledKey, value: .bool(true), attrs: .builtinMeta)
+        let exports = try vm.call(vm.tempRoot(at: fIdx), thisVal: .undefined, args: [b()])
+        let eIdx = vm.pushTempRoot(exports)
+        try vm.defineBuiltin(.object(vm.globalObject), name: webWorkerExportsKey, value: vm.tempRoot(at: eIdx), attrs: .builtinMeta)
+        return vm.tempRoot(at: eIdx)
     }
 
     // MARK: - Fork-Accelerated Template Provisioning

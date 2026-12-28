@@ -42,3 +42,12 @@
 - **macOS:** injects a dedicated `__CHAMOIS,__bundle` Mach-O segment when the stub has enough header padding (such as under `CHAMOIS_FAST_BUILD=1` with `-headerpad 0x400`), or falls back cleanly to an 8-byte-aligned `CHMBTAIL` overlay inside `__LINKEDIT` right before `LC_CODE_SIGNATURE` when built without `-headerpad`, then strips local debug symbols and ad-hoc signs the binary.
 - **Linux and Windows:** appends an 8-byte-aligned payload followed by a 16-byte trailer (`[uint64_le payloadLen]["CHMBTAIL"]`), read directly from the executable on launch.
 - **External Node built-ins:** `StandaloneBuilder` skips specifiers recognized by `NodeBuiltins.canonicalModuleName(for:)` during static graph discovery so bundled binaries resolve `node:*` and bare built-ins against the runtime's `ChamoisNode` registry at launch.
+
+## Program Start
+
+The CLI and standalone programs make a VM with the Web globals, the worker globals, and the Node.js library for each start. This work must not compile or run JavaScript source, because most programs do not use these parts:
+- **Worker globals:** `JSWorkers.installLazily` makes `Worker`, `MessageChannel`, `MessagePort`, `BroadcastChannel`, `MessageEvent`, and `ErrorEvent` lazy properties of the global object (`LLP 0003#lazy-properties`). The first read compiles the code of the group. A program that writes a `.chsnap` file uses `JSWorkers.install`, because `serializeSnapshot` rejects host resolvers of lazy properties.
+- **`process.stdin[Symbol.asyncIterator]`** is a native function that compiles the iterator at the first call.
+- **The default locale:** `IntlTagEngine.bestAvailableLocale` compares with the system locale before it reads the table of all locales, which `Locale.availableIdentifiers` fills one time in each process.
+
+`ProgramStartTests` checks that the first two parts load no module.

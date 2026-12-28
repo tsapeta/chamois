@@ -1186,11 +1186,23 @@ enum NodeProcess {
         // [Symbol.asyncIterator]
         let asyncIterSym = try NodeHelper.wellKnownSymbol("asyncIterator", vm: vm)
         let symIdx = vm.pushTempRoot(asyncIterSym)
-        let asyncIterFn = try ensureStdinAsyncIteratorFn(on: vm)
+        // The iterator is JavaScript code, and this native function compiles it at the first call.
+        // @ref LLP 0006#program-start -- the CLI must not compile JavaScript at each start
+        let asyncIterFn = try vm.registerNativeFunction(
+            stdinAsyncIteratorFn, name: "[Symbol.asyncIterator]", length: 0,
+            snapshotKey: "chamois.node.process.stdin.asyncIterator")
         let fnIdx = vm.pushTempRoot(asyncIterFn)
         let symKey = try vm.toPropertyKey(vm.tempRoot(at: symIdx))
         try vm.setProperty(s(), atomId: vm.internAtom(symKey), value: vm.tempRoot(at: fnIdx))
         return s()
+    }
+
+    private nonisolated(unsafe) static let stdinAsyncIteratorFn: NativeFunction = { vm, thisVal, args in
+        let thisIdx = vm.pushTempRoot(thisVal)
+        defer { vm.popTempRoots(to: thisIdx) }
+        let fn = try ensureStdinAsyncIteratorFn(on: vm)
+        let fnIdx = vm.pushTempRoot(fn)
+        return try vm.call(vm.tempRoot(at: fnIdx), thisVal: vm.tempRoot(at: thisIdx), args: [])
     }
 
     private static func ensureStdinAsyncIteratorFn(on vm: JSVM) throws -> JSValue {
@@ -1288,6 +1300,7 @@ enum NodeProcess {
         map["chamois.node.process.stdin.resume"] = stdinResumeFn
         map["chamois.node.process.stdin.read"] = stdinReadFn
         map["chamois.node.process.stdin.on"] = stdinOnFn
+        map["chamois.node.process.stdin.asyncIterator"] = stdinAsyncIteratorFn
     }
 
     /// Emits `beforeExit` (draining any newly scheduled work) and `exit` on `process`,
