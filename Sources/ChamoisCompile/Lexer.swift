@@ -179,6 +179,9 @@ public struct Token: Equatable, Sendable {
     public let col: Int
     public let escaped: Bool
     public let legacyStrictError: Bool
+    /// The position of the first byte in the source. The lexer sets it for all tokens except the
+    /// parts of a template literal after the first one.
+    var offset: Int32 = 0
 
     public init(kind: TokenKind, line: Int, col: Int, escaped: Bool = false, legacyStrictError: Bool = false) {
         self.kind = kind
@@ -848,10 +851,16 @@ public struct Lexer {
         var fnStartCol = 1
         var fnParamParenDepth = 0
         let allowLazy = lazySkipFunctions && !stopAtRBrace && !isTypeScript
+        // The first token of the last round, and where it starts.
+        var lastToken = 0
+        var lastStartIdx = 0
 
         while true {
+            if lastToken < tokens.count { tokens[lastToken].offset = Int32(truncatingIfNeeded: lastStartIdx) }
             try skipWhitespaceAndComments()
             let startIdx = idx
+            lastToken = tokens.count
+            lastStartIdx = idx
             let startLine = line
             let startCol = col
             guard let ch = peek() else {

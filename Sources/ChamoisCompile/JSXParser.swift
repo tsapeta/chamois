@@ -165,7 +165,8 @@ final class JSXTokenStream {
             }
             let prePos = lexer.position
             do {
-                let (tok, tokStart) = try lexer.nextTokenWithStart(prevTokens: tokens)
+                var (tok, tokStart) = try lexer.nextTokenWithStart(prevTokens: tokens)
+                tok.offset = Int32(truncatingIfNeeded: tokStart.idx)
                 let postPos = lexer.position
                 tokens.append(tok)
                 spans.append(Span(start: tokStart, end: postPos))

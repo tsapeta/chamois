@@ -111,7 +111,7 @@ public struct Parser {
         self.tokens = tokens
         self.isModule = isModule
         self.isTypeScript = isTypeScript
-        self.sourceText = source
+        self.sourceText = Self.contiguous(source)
     }
 
     init(
@@ -129,41 +129,22 @@ public struct Parser {
         self.isJSX = true
         self.jsxOptions = jsxOptions
         self.jsxStream = jsxStream
-        self.sourceText = source
+        self.sourceText = Self.contiguous(source)
     }
 
-    private func sliceSource(from startTok: Token, toEndOf endTok: Token) -> String? {
-        guard !sourceText.isEmpty else { return nil }
-        let utf8 = Array(sourceText.utf8)
-        func byteOffset(line targetLine: Int, col targetCol: Int) -> Int? {
-            guard targetLine >= 1, targetCol >= 1 else { return nil }
-            var curLine = 1
-            var i = 0
-            while curLine < targetLine && i < utf8.count {
-                let b = utf8[i]
-                if b == 10 {
-                    curLine += 1
-                    i += 1
-                } else if b == 13 {
-                    curLine += 1
-                    i += 1
-                    if i < utf8.count && utf8[i] == 10 { i += 1 }
-                } else if b == 0xE2 && i + 2 < utf8.count && utf8[i + 1] == 0x80 && (utf8[i + 2] == 0xA8 || utf8[i + 2] == 0xA9) {
-                    curLine += 1
-                    i += 3
-                } else {
-                    i += 1
-                }
-            }
-            let off = i + (targetCol - 1)
-            return off <= utf8.count ? off : nil
-        }
-        guard let sOff = byteOffset(line: startTok.line, col: startTok.col),
-              let eOff = byteOffset(line: endTok.line, col: endTok.col),
-              sOff <= eOff, eOff < utf8.count else {
-            return nil
-        }
-        return String(decoding: utf8[sOff..<(eOff + 1)], as: UTF8.self)
+    /// `sliceSource` needs constant time access to the bytes, which a string from `NSString` does not have.
+    private static func contiguous(_ source: String) -> String {
+        var source = source
+        source.makeContiguousUTF8()
+        return source
+    }
+
+    /// The source text from `first` to `last`, which is a token of one byte.
+    private func sliceSource(from first: Token, through last: Token) -> String? {
+        let utf8 = sourceText.utf8
+        guard first.offset <= last.offset, Int(last.offset) < utf8.count else { return nil }
+        let start = utf8.index(utf8.startIndex, offsetBy: Int(first.offset))
+        return String(decoding: utf8[start...utf8.index(start, offsetBy: Int(last.offset - first.offset))], as: UTF8.self)
     }
 
     @inline(__always)
@@ -4605,7 +4586,7 @@ public struct Parser {
             body = blockBody
         }
         let endTok = previous
-        let methodSrc = sliceSource(from: tok, toEndOf: endTok)
+        let methodSrc = sliceSource(from: tok, through: endTok)
         return .functionExpr(
             name: name,
             params: paramRes.params,
