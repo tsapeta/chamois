@@ -15,20 +15,27 @@ struct DecodedInst {
     let extAtom: UInt32
     let extIC: UInt32
     let switchTargets: [Int]
+    /// The `GET_PROP` that reads the method for a tail call of a method (`joinMethodTailCalls`). The call then
+    /// has its atom and its property cache in `extAtom` and `extIC`.
+    let methodPc: Int?
 
     init(
         pc: Int, len: Int, op: UInt32, a: Int, b: Int, c: Int, bx: Int, sbx: Int,
         extAtom: UInt32, extIC: UInt32,
-        switchTargets: [Int] = []
+        switchTargets: [Int] = [],
+        methodPc: Int? = nil
     ) {
         self.pc = pc; self.len = len; self.op = op
         self.a = a; self.b = b; self.c = c; self.bx = bx; self.sbx = sbx
         self.extAtom = extAtom; self.extIC = extIC
         self.switchTargets = switchTargets
+        self.methodPc = methodPc
     }
 }
 
-func decodeInstructions(_ code: [UInt32]) -> [DecodedInst] {
+/// The instructions of a function. A tail call of a method has the form of a normal method call when
+/// `methodArguments` permits it (`joinMethodTailCalls`), so an instruction can differ from the words in `code`.
+func decodeInstructions(_ code: [UInt32], methodArguments: MethodCallArguments = .independent) -> [DecodedInst] {
     var out: [DecodedInst] = []
     out.reserveCapacity(code.count)
     var pc = 0
@@ -95,6 +102,7 @@ func decodeInstructions(_ code: [UInt32]) -> [DecodedInst] {
             pc += 1
         }
     }
+    joinMethodTailCalls(&out, arguments: methodArguments)
     return out
 }
 
@@ -1090,7 +1098,6 @@ enum LoopOpt {
         curFnId: Int, prefix: String, fnConsts: [Double], into out: inout String
     ) {
         let insts = Array(loop.header.dropLast()) + loop.body + call.after
-        let variables = usedVariables(insts)
         let argc = call.inst.c
         let args = (0..<argc).map { call.inst.b + 1 + $0 }
         let steppedDecl = loop.keptWithoutStep.isEmpty ? "" : "int _stepped = 0; "

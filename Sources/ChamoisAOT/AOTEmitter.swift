@@ -573,32 +573,27 @@ public enum AOTEmitter {
         let maxWords = 120
         var switchPayload = 0
         var hasInlinedMethodCall = false
-        var pc = 0
-        while pc < fn.code.count {
-            let w = fn.code[pc]
-            let op = w & 0xff
-            let b = Int((w >> 16) & 0xff)
-            let c = Int((w >> 24) & 0xff)
-            let len = Int(ch_insn_word_count(w))
-            switch op {
+        for ins in decodeInstructions(fn.code) {
+            let c = ins.c
+            switch ins.op {
             case UInt32(CH_OP_ENTER_TRY.rawValue),
                  UInt32(CH_OP_LEAVE_TRY.rawValue),
                  UInt32(CH_OP_LOAD_ARGUMENTS.rawValue),
                  UInt32(CH_OP_SUPER_INIT.rawValue),
                  UInt32(CH_OP_CALL.rawValue),
                  UInt32(CH_OP_CALL_THIS.rawValue),
-                 UInt32(CH_OP_TAIL_CALL.rawValue),
                  UInt32(CH_OP_CONSTRUCT.rawValue),
                  UInt32(CH_OP_THROW.rawValue):
                 return .none
-            case UInt32(CH_OP_CALL_METHOD.rawValue):
+            case UInt32(CH_OP_CALL_METHOD.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue):
+                if ins.op == UInt32(CH_OP_TAIL_CALL.rawValue) && ins.methodPc == nil { return .none }
                 // Allow 0..4 param lazyLeaf functions whose only calls are method calls
                 // covered by FastLeaf helpers (zero frame push on the hot path; cold fallbacks
                 // materialize fp lazily via CH_ENSURE_FRAME()).
-                guard !sizeMode, Int(fn.numParams) <= 4, c <= 4, pc + 1 < fn.code.count else {
+                guard !sizeMode, Int(fn.numParams) <= 4, c <= 4 else {
                     return .none
                 }
-                let atomIdx = Int(fn.code[pc + 1] & 0xffff)
+                let atomIdx = Int(ins.extAtom)
                 guard atomIdx < atoms.count else { return .none }
                 let mName = atoms[atomIdx]
                 let excluded = regLeafExcludedMethodNames.contains(mName) && !(mName == "add" && (propCandidates[mName]?.contains(where: { cid in cid != fnId && inlineLeavesById[cid] != nil }) ?? false))
@@ -613,13 +608,12 @@ public enum AOTEmitter {
                 guard allowDirectRegMethod else { return .none }
                 hasInlinedMethodCall = true
             case UInt32(CH_OP_LOAD_THIS.rawValue):
-                if b == 3 { return .none } // new.target reads fp->newTarget
+                if ins.b == 3 { return .none } // new.target reads fp->newTarget
             case UInt32(CH_OP_SWITCH_INT.rawValue), UInt32(CH_OP_SWITCH_STR.rawValue):
-                switchPayload += max(0, len - 2)
+                switchPayload += max(0, ins.len - 2)
             default:
                 break
             }
-            pc += len
         }
         guard (fn.code.count - switchPayload) <= maxWords else { return .none }
         if hasInlinedMethodCall { return .lazyLeaf }
@@ -1078,6 +1072,8 @@ public enum AOTEmitter {
             scan += Int(ch_insn_word_count(w))
         }
         let decodedInsts = decodeInstructions(fn.code)
+        // The reads of methods for tail calls (`joinMethodTailCalls`).
+        let methodReadPcs = Set(decodedInsts.lazy.filter { $0.op == UInt32(CH_OP_TAIL_CALL.rawValue) }.compactMap(\.methodPc))
         var pcToInstIdx: [Int: Int] = [:]
         pcToInstIdx.reserveCapacity(decodedInsts.count)
         for (i, ins) in decodedInsts.enumerated() { pcToInstIdx[ins.pc] = i }
@@ -1587,7 +1583,11 @@ public enum AOTEmitter {
                     regCalleeHint.removeValue(forKey: ins.a)
                 }
             case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue), UInt32(CH_OP_CONSTRUCT.rawValue):
-                if let cands = regCalleeHint[ins.b] {
+                if ins.methodPc != nil, Int(ins.extAtom) < module.atoms.count {
+                    let mName = module.atoms[Int(ins.extAtom)]
+                    callPropNameAtPc[ins.pc] = mName
+                    callCandidatesAtPc[ins.pc] = calleeHints.propCandidates[mName]
+                } else if let cands = regCalleeHint[ins.b] {
                     callCandidatesAtPc[ins.pc] = cands
                 }
                 if (ins.op == UInt32(CH_OP_CALL.rawValue) || ins.op == UInt32(CH_OP_CONSTRUCT.rawValue)),
@@ -1595,7 +1595,7 @@ public enum AOTEmitter {
                     callGlobalNameAtPc[ins.pc] = gName
                 }
                 if (ins.op == UInt32(CH_OP_CALL_THIS.rawValue) || ins.op == UInt32(CH_OP_TAIL_CALL.rawValue)),
-                   let pName = regPropName[ins.b] {
+                   ins.methodPc == nil, let pName = regPropName[ins.b] {
                     callPropNameAtPc[ins.pc] = pName
                 }
                 regCalleeHint.removeValue(forKey: ins.a)
@@ -2079,7 +2079,7 @@ public enum AOTEmitter {
                 }
                 if ins.op == UInt32(CH_OP_GET_PROP.rawValue) {
                     let atomName: String? = Int(ins.extAtom) < module.atoms.count ? module.atoms[Int(ins.extAtom)] : nil
-                    let isPlainMega = atomName != "prototype" && !getPropClosureHintAtPc.contains(ipc)
+                    let isPlainMega = atomName != "prototype" && !getPropClosureHintAtPc.contains(ipc) && !methodReadPcs.contains(ipc)
                     let pKey = (UInt64(ins.b) << 32) | UInt64(ins.extAtom)
                     let isCachedProp = hasPropCache && (propSlotByKey[pKey] != nil || propPathAtPc[ipc] != nil)
                     let isShapeView = svAccessAtPc[ipc] != nil
@@ -2273,10 +2273,12 @@ public enum AOTEmitter {
                     // Only emit self-TCO on CALL_METHOD when arity matches AND the target is either
                     // uniquely this function or invoked on `this` (avoiding bogus TCO loops on
                     // polymorphic delegating methods such as `TCB.run -> this.task.run(packet)`).
+                    // A tail call of strict code (`methodPc`) must not use stack at any arity.
                     let cands = callCandidatesAtPc[ins.pc] ?? []
-                    if ins.c == Int(fn.numParams) &&
+                    let isProper = ins.methodPc != nil
+                    if (isProper || ins.c == Int(fn.numParams)) &&
                        (cands == [fnId] || (cands.contains(fnId) && entryThisRegs.contains(ins.b))) {
-                        selfTailCallPcs[ins.pc] = false
+                        selfTailCallPcs[ins.pc] = isProper
                     }
                 default:
                     break
@@ -2523,21 +2525,26 @@ public enum AOTEmitter {
                 pc = cIns.pc + cIns.len
                 continue
             }
-            let w = fn.code[pc]
-            let op = w & 0xff
-            let a = Int((w >> 8) & 0xff)
-            let b = Int((w >> 16) & 0xff)
-            let c = Int((w >> 24) & 0xff)
-            let bx = Int(w >> 16)
-            let sbx = Int(Int16(bitPattern: UInt16(w >> 16)))
+            // Not the words in `fn.code`: the decoder changes tail calls of methods.
+            guard let instIdx = pcToInstIdx[pc] else {
+                pc += 1
+                continue
+            }
+            let inst = decodedInsts[instIdx]
+            let op = inst.op
+            let a = inst.a
+            let b = inst.b
+            let c = inst.c
+            let bx = inst.bx
+            let sbx = inst.sbx
 
-            let instIdx = pcToInstIdx[pc]
-            let kn = instIdx.map { knownNums[$0] } ?? RegSet()
+            let kn = knownNums[instIdx]
             let spillMask: RegSet
             let reloadEndMask: RegSet
             let reloadMidMask: RegSet
             let liveOutMask: RegSet
-            if let lv = liveness, let idx = instIdx {
+            if let lv = liveness {
+                let idx = instIdx
                 spillMask = lv.liveIn[idx]
                 reloadMidMask = lv.liveIn[idx]
                 // A direct call also spills these registers. A register that is not live before the call
@@ -2555,7 +2562,8 @@ public enum AOTEmitter {
             // Materialize any SRA-tracked source register read by a non-SRA-aware instruction,
             // propagate `mayBeSra` along forward branches, and materialize all active SRA slots
             // before any back-edge jump into a loop header.
-            if let sp = sraPlan, let lv = liveness, let idx = instIdx {
+            if let sp = sraPlan, let lv = liveness {
+                let idx = instIdx
                 if op == UInt32(CH_OP_JMP.rawValue) || op == UInt32(CH_OP_JMP_FALSE.rawValue) || op == UInt32(CH_OP_JMP_TRUE.rawValue) {
                     let tgt = pc + 1 + sbx
                     if sp.loopHeaderPcs.contains(tgt) {
@@ -2626,7 +2634,7 @@ public enum AOTEmitter {
 
             switch op {
             case UInt32(CH_OP_NOP.rawValue):
-                break
+                pc += inst.len - 1
 
             case UInt32(CH_OP_LOAD_CONST.rawValue):
                 out += "    r\(a) = ch_f64_to_u64(consts[\(bx)]);\n"
@@ -3166,6 +3174,9 @@ public enum AOTEmitter {
                     siteGetPropFn = "ch_aot_get_prop_prototype"
                 } else if getPropClosureHintAtPc.contains(propPc) {
                     siteGetPropFn = "ch_aot_get_prop_fn_mega"
+                } else if methodReadPcs.contains(propPc) {
+                    // Inline leaves find a method only in a cache entry of the kind that this lookup makes.
+                    siteGetPropFn = "ch_aot_get_method_mega"
                 } else {
                     siteGetPropFn = getPropFn
                 }
@@ -3745,10 +3756,9 @@ public enum AOTEmitter {
             case UInt32(CH_OP_CALL_METHOD.rawValue):
                 let callPc = pc
                 let dstIsDead = (liveness != nil && pcToInstIdx[callPc] != nil) ? !liveness!.liveOut[pcToInstIdx[callPc]!].contains(a) : false
-                pc += 1
-                let ext = fn.code[pc]
-                let atomId = ext & 0xffff
-                let icIdx = ext >> 16
+                pc += inst.len - 1
+                let atomId = inst.extAtom
+                let icIdx = inst.extIC
                 let tcoInfo: SelfTcoInfo? = selfTailCallPcs[callPc].map { SelfTcoInfo(numParams: paramCount, nregs: nregs, usesThis: fnUsesThis, isRegEntry: isRegEntry, isProperTailCall: $0, knownObjCandidates: knownObjCandidates, shapeViewGroupCount: shapeViewGroupCount) }
                 lastCallWasPureFast = emitCall(dst: a, calleeReg: b, argc: c, methodAtom: atomId, icIdx: icIdx, hasExplicitThis: false, nregs: nregs, scalarRegs: scalarRegs, useCompactOps: useCompactOps, hasPropCache: hasPropCache, isClosureReceiverHint: callMethodClosureHintAtPc.contains(callPc), dstIsDead: dstIsDead, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, liveOutMask: liveOutMask, curFnId: fnId, callPc: callPc, module: module, prefix: prefix, regEntryMask: regEntryMask, reg6EntryMask: reg6EntryMask, liveMaskSafe: liveMaskSafe, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[callPc] ?? [], selfTco: tcoInfo, sraPlan: sraPlan, sraModule: sraModule, mayBeSra: &mayBeSra, usedInlineLeafIds: &usedInlineLeafIds, usedSraLeafIds: &usedSraLeafIds, usedSraLayoutIds: &usedSraLayoutIds, into: &out)
 
@@ -3985,7 +3995,8 @@ public enum AOTEmitter {
             default:
                 break
             }
-            if let lv = liveness, let idx = instIdx {
+            if let lv = liveness {
+                let idx = instIdx
                 if let sp = sraPlan,
                    op != UInt32(CH_OP_MOVE.rawValue) &&
                    op != UInt32(CH_OP_CALL.rawValue) &&

@@ -670,7 +670,7 @@ enum FastLeaf {
     ) -> InlineLeafSpec? {
         guard !fn.isClassConstructor else { return nil }
         guard fn.numParams <= 4 && fn.numRegs <= 16 else { return nil }
-        let insts = decodeInstructions(fn.code)
+        let insts = decodeInstructions(fn.code, methodArguments: .speculative)
         guard !insts.isEmpty && insts.count <= 48 else { return nil }
 
         var jumpTargets: Set<Int> = []
@@ -1084,7 +1084,7 @@ enum FastLeaf {
     ) -> InlineLeafSpec? {
         guard !fn.isClassConstructor else { return nil }
         guard fn.numParams <= 4 && fn.numRegs <= 16 else { return nil }
-        let insts = decodeInstructions(fn.code)
+        let insts = decodeInstructions(fn.code, methodArguments: .speculative)
         let maxInsts = 64
         let maxNestedCalls = 4
         guard !insts.isEmpty && insts.count <= maxInsts else { return nil }
