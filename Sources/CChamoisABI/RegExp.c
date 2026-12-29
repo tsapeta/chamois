@@ -3327,6 +3327,152 @@ int32_t ch_re_capture_count(const ChRegex *re) {
     return re ? re->num_captures : 1;
 }
 
+/* The value of `count` hexadecimal digits at `p`, or -1. */
+static int32_t re_scan_hex(const uint8_t *p, const uint8_t *end, int count) {
+    if (end - p < count) return -1;
+    int32_t value = 0;
+    for (int i = 0; i < count; i++) {
+        const uint8_t c = p[i];
+        int digit;
+        if (c >= '0' && c <= '9') digit = c - '0';
+        else if ((c | 0x20) >= 'a' && (c | 0x20) <= 'f') digit = (c | 0x20) - 'a' + 10;
+        else return -1;
+        value = value * 16 + digit;
+    }
+    return value;
+}
+
+#define RE_SCAN_SET (-2)
+
+/* Reads the escape after a backslash at `*pp`. Returns the character, RE_SCAN_SET for \d \w \s, or -1 for an
+ * escape that the scan does not know. */
+static int32_t re_scan_escape(const uint8_t **pp, const uint8_t *end) {
+    const uint8_t *p = *pp;
+    if (p == end) return -1;
+    const uint8_t c = *p++;
+    int32_t value;
+    switch (c) {
+    case 'd': case 'D': case 'w': case 'W': case 's': case 'S': value = RE_SCAN_SET; break;
+    case 't': value = 0x09; break;
+    case 'n': value = 0x0A; break;
+    case 'v': value = 0x0B; break;
+    case 'f': value = 0x0C; break;
+    case 'r': value = 0x0D; break;
+    case 'x': value = re_scan_hex(p, end, 2); if (value >= 0) p += 2; break;
+    case 'u': value = re_scan_hex(p, end, 4); if (value >= 0) p += 4; break;
+    default:
+        /* Punctuation is the character itself. Digits and the other letters have more rules. */
+        if (c < 0x21 || c > 0x7E || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') return -1;
+        value = c;
+        break;
+    }
+    if (value != -1) *pp = p;
+    return value;
+}
+
+/* @ref LLP 0001#regexp-tiers -- -1 is always correct; a wrong number hides a SyntaxError */
+int32_t ch_re_scan_simple(const uint8_t *pattern, size_t pattern_len, uint8_t flags) {
+    if (pattern_len > 256 || (flags & (CH_RE_FLAG_UNICODE | CH_RE_FLAG_UNICODE_SETS))) return -1;
+    const uint8_t *p = pattern, *const end = pattern + pattern_len;
+    uint64_t lookaheads = 0; /* one bit for each open group, the innermost group is bit 0 */
+    int depth = 0, repeats = 0;
+    int32_t captures = 0;
+    int atom = 0; /* the last item can have a quantifier */
+    while (p < end) {
+        const uint8_t c = *p++;
+        switch (c) {
+        case '^': case '$': case '|':
+            atom = 0;
+            break;
+        case '(':
+            if (++depth > 63) return -1;
+            lookaheads <<= 1;
+            if (p < end && *p == '?') {
+                if (end - p < 2) return -1;
+                if (p[1] == '=' || p[1] == '!') lookaheads |= 1;
+                else if (p[1] != ':') return -1;
+                p += 2;
+            } else if (++captures >= CH_RE_MAX_CAPTURES) {
+                return -1;
+            }
+            atom = 0;
+            break;
+        case ')':
+            if (depth-- == 0) return -1;
+            atom = !(lookaheads & 1);
+            lookaheads >>= 1;
+            break;
+        case '{': {
+            int32_t bounds[2] = {0, -1};
+            int count = 0;
+            for (;;) {
+                const uint8_t *digits = p;
+                int32_t value = 0;
+                while (p < end && *p >= '0' && *p <= '9' && p - digits < 3) value = value * 10 + (*p++ - '0');
+                if (p == end) return -1;
+                if (p > digits) bounds[count] = value;
+                else if (count == 0 || *p != '}') return -1;
+                if (*p == '}') break;
+                if (*p != ',' || count == 1) return -1;
+                p++;
+                count = 1;
+            }
+            p++;
+            if (count == 1 && bounds[1] >= 0 && bounds[1] < bounds[0]) return -1;
+            /* Nested large counts can be too large for an engine. */
+            if ((bounds[0] > 16 || bounds[1] > 16) && ++repeats > 1) return -1;
+        }
+            /* fall through */
+        case '*': case '+': case '?':
+            if (!atom) return -1;
+            if (p < end && *p == '?') p++;
+            atom = 0;
+            break;
+        case '[': {
+            if (p < end && *p == '^') p++;
+            int32_t previous = -1, start = -1; /* `start` is the first character of an open range */
+            for (;;) {
+                if (p == end) return -1;
+                int32_t value = *p++;
+                if (value == ']') break;
+                if (value >= 0x80) return -1;
+                if (value == '-' && previous != -1 && start == -1 && p < end && *p != ']') {
+                    if (previous == RE_SCAN_SET) return -1;
+                    start = previous;
+                    continue;
+                }
+                if (value == '\\') {
+                    if (p < end && *p == 'b') { p++; value = 0x08; }
+                    else value = re_scan_escape(&p, end);
+                    if (value == -1) return -1;
+                }
+                if (start != -1) {
+                    if (value < start) return -1; /* also for RE_SCAN_SET */
+                    start = -1;
+                    previous = -1;
+                } else {
+                    previous = value;
+                }
+            }
+            atom = 1;
+            break;
+        }
+        case '\\':
+            if (p < end && (*p == 'b' || *p == 'B')) { p++; atom = 0; break; }
+            if (re_scan_escape(&p, end) == -1) return -1;
+            atom = 1;
+            break;
+        case ']': case '}':
+            return -1;
+        default:
+            if (c >= 0x80) return -1;
+            atom = 1;
+            break;
+        }
+    }
+    return depth == 0 ? captures : -1;
+}
+
 void ch_re_inline_fast_info(
     const ChRegex *re,
     uint8_t *out_kind,

@@ -32,6 +32,11 @@ void ch_re_free(ChRegex *re);
 /* Number of capture groups INCLUDING group 0 (>= 1). */
 int32_t ch_re_capture_count(const ChRegex *re);
 
+/* The number of capture groups (without group 0) of a pattern whose syntax is surely valid, or -1 when
+ * the caller must use the full check of the syntax. It accepts only frequent syntax without the flags
+ * u and v (LLP 0001#regexp-tiers). */
+int32_t ch_re_scan_simple(const uint8_t *pattern, size_t pattern_len, uint8_t flags);
+
 /* Inline fast-match classification for ChRegExpFastEntry (avoids cross-TU calls on common patterns). */
 #define CH_RE_INLINE_GENERAL      0u
 #define CH_RE_INLINE_ALWAYS_EMPTY 1u

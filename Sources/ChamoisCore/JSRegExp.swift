@@ -86,8 +86,8 @@ public final class CompiledJSRegExp: @unchecked Sendable {
     /// The pattern for `ch_re_compile` (`JSRegExpCompiler.nativePattern`).
     private let nativePattern: String
     public let flags: JSRegExpFlags
-    public let icuPattern: String
-    private let icuOptions: NSRegularExpression.Options
+    /// The pattern for ICU, or nil until ICU must run a pattern that `ch_re_scan_simple` accepted.
+    private var cachedICUPattern: String?
     private var cachedICURegex: NSRegularExpression?
     public let totalCaptures: Int
     public let namedGroups: [JSRegExpNamedGroup]
@@ -124,12 +124,20 @@ public final class CompiledJSRegExp: @unchecked Sendable {
         return nr
     }
 
+    public var icuPattern: String {
+        if let cached = cachedICUPattern { return cached }
+        // `ch_re_scan_simple` accepts only valid patterns, so the translation does not fail.
+        let translated = (try? JSRegExpCompiler.icuPattern(units: Array(pattern.utf16), flags: flags)) ?? pattern
+        cachedICUPattern = translated
+        return translated
+    }
+
     public func resolvedICURegex() throws -> NSRegularExpression {
         if let cached = cachedICURegex {
             return cached
         }
         do {
-            let compiled = try NSRegularExpression(pattern: icuPattern, options: icuOptions)
+            let compiled = try NSRegularExpression(pattern: icuPattern, options: JSRegExpCompiler.icuOptions(flags))
             cachedICURegex = compiled
             return compiled
         } catch {
@@ -141,8 +149,7 @@ public final class CompiledJSRegExp: @unchecked Sendable {
         pattern: String,
         nativePattern: String,
         flags: JSRegExpFlags,
-        icuPattern: String,
-        icuOptions: NSRegularExpression.Options,
+        icuPattern: String?,
         icuRegex: NSRegularExpression?,
         totalCaptures: Int,
         namedGroups: [JSRegExpNamedGroup],
@@ -152,8 +159,7 @@ public final class CompiledJSRegExp: @unchecked Sendable {
         self.pattern = pattern
         self.nativePattern = nativePattern
         self.flags = flags
-        self.icuPattern = icuPattern
-        self.icuOptions = icuOptions
+        self.cachedICUPattern = icuPattern
         self.cachedICURegex = icuRegex
         self.totalCaptures = totalCaptures
         self.namedGroups = namedGroups
@@ -256,8 +262,7 @@ public enum JSRegExpCompiler {
     }
 
     public static func compile(pattern: String, flags flagsStr: String) throws -> CompiledJSRegExp {
-        let flags = try JSRegExpFlags.parse(flagsStr)
-        return try compile(units: Array(pattern.utf16), pattern: pattern, flags: flags)
+        return try compile(pattern: pattern, flags: JSRegExpFlags.parse(flagsStr))
     }
 
     public static func compile(units: [UInt16], flags flagsStr: String) throws -> CompiledJSRegExp {
@@ -266,15 +271,43 @@ public enum JSRegExpCompiler {
     }
 
     public static func compile(pattern: String, flags: JSRegExpFlags) throws -> CompiledJSRegExp {
+        if let simple = compileSimple(pattern: pattern, flags: flags) { return simple }
         return try compile(units: Array(pattern.utf16), pattern: pattern, flags: flags)
+    }
+
+    static func icuOptions(_ flags: JSRegExpFlags) -> NSRegularExpression.Options {
+        var options: NSRegularExpression.Options = []
+        if flags.contains(.ignoreCase) { options.insert(.caseInsensitive) }
+        if flags.contains(.multiline) { options.insert(.anchorsMatchLines) }
+        return options
+    }
+
+    static func icuPattern(units: [UInt16], flags: JSRegExpFlags) throws -> String {
+        var translator = Translator(units: units, flags: flags)
+        let translated = try translator.translate().0
+        return translated.isEmpty ? "(?:)" : translated
+    }
+
+    /// Checks the syntax of a frequent, simple pattern and counts its captures, without the translation for
+    /// ICU. Returns nil when the pattern needs `Translator`.
+    static func compileSimple(pattern: String, flags: JSRegExpFlags) -> CompiledJSRegExp? {
+        var text = pattern
+        let captures = text.withUTF8 { ch_re_scan_simple($0.baseAddress, $0.count, flags.rawValue) }
+        guard captures >= 0 else { return nil }
+        return CompiledJSRegExp(
+            pattern: pattern,
+            nativePattern: pattern,
+            flags: flags,
+            icuPattern: nil,
+            icuRegex: nil,
+            totalCaptures: Int(captures),
+            namedGroups: []
+        )
     }
 
     public static func compile(units: [UInt16], pattern: String, flags: JSRegExpFlags) throws -> CompiledJSRegExp {
         var translator = Translator(units: units, flags: flags)
         let (icuPattern, totalCaptures, namedGroups) = try translator.translate()
-        var opts: NSRegularExpression.Options = []
-        if flags.contains(.ignoreCase) { opts.insert(.caseInsensitive) }
-        if flags.contains(.multiline) { opts.insert(.anchorsMatchLines) }
         let effective = icuPattern.isEmpty ? "(?:)" : icuPattern
         let nativePattern = Self.nativePattern(units: units, pattern: pattern, flags: flags)
         // Eagerly invoke native C compiler or ICU when the translated pattern is large
@@ -289,7 +322,6 @@ public enum JSRegExpCompiler {
                     nativePattern: nativePattern,
                     flags: flags,
                     icuPattern: effective,
-                    icuOptions: opts,
                     icuRegex: nil,
                     totalCaptures: totalCaptures,
                     namedGroups: namedGroups,
@@ -298,13 +330,12 @@ public enum JSRegExpCompiler {
                 )
             }
             do {
-                let regex = try NSRegularExpression(pattern: effective, options: opts)
+                let regex = try NSRegularExpression(pattern: effective, options: icuOptions(flags))
                 return CompiledJSRegExp(
                     pattern: pattern,
                     nativePattern: nativePattern,
                     flags: flags,
                     icuPattern: effective,
-                    icuOptions: opts,
                     icuRegex: regex,
                     totalCaptures: totalCaptures,
                     namedGroups: namedGroups,
@@ -320,7 +351,6 @@ public enum JSRegExpCompiler {
             nativePattern: nativePattern,
             flags: flags,
             icuPattern: effective,
-            icuOptions: opts,
             icuRegex: nil,
             totalCaptures: totalCaptures,
             namedGroups: namedGroups
