@@ -2846,6 +2846,8 @@ struct ChAotHelpers {
     int32_t (*callMethod)(
         ChVmState *vm, ChCallFrame *fp, uint64_t thisVal, uint32_t atomId, ChPic4 *ic,
         const uint64_t *args, uint32_t shape, uint64_t *outRet);
+    int (CH_PRESERVE_MOST *iterStep)(
+        ChVmState *vm, uint64_t helper, uint64_t iterVal, uint64_t next, uint64_t *outVal);
 };
 
 /* `shape` of callMethod: the number of arguments, the number of registers of the caller, and a flag
@@ -2861,6 +2863,7 @@ extern const ChAotNativeFn chamois_aot_native_table[256];
 int chamois_coll_size(const ChVmState *vm, uint32_t getterId, uint64_t recv, uint64_t *out);
 int32_t chamois_aot_call_closure(ChVmState *vm, ChCallFrame *fp, uint32_t nregs, uint32_t clOff, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet);
 uint32_t chamois_ecma_number_to_ascii(double d, uint8_t *out);
+CH_PRESERVE_MOST int chamois_iter_step(ChVmState *vm, uint64_t helper, uint64_t iterVal, uint64_t next, uint64_t *outVal);
 CH_PRESERVE_MOST int chamois_array_join_ascii(ChVmState *vm, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out);
 CH_PRESERVE_MOST int chamois_try_inline_getter(const ChVmState *vm, const uint8_t *cage, uint32_t epoch, uint64_t getterVal, uint64_t *outVal);
 #endif
@@ -12005,8 +12008,9 @@ static inline int ch_aot_array_iter_close(const ChVmState *vm, uint64_t iterVal)
     return op.header.extra == vm->pristineObjectProtoShape && op.proto == 0;
 }
 
-/* Zero-allocation fused array iterator step for AOT `for..of` loops (identical semantics to
- * ch_interp_array_iter_step: returns 1 when done, 0 with *outVal set for an element, -1 on fallback). */
+/* Zero-allocation fused iterator step for AOT `for..of` loops (identical semantics to
+ * ch_interp_array_iter_step: returns 1 when done, 0 with *outVal set for an element, -1 on fallback).
+ * The values and keys of arrays are inline, and chamois_iter_step does the other native iterators. */
 static inline int ch_aot_array_iter_step(ChVmState *vm, uint64_t helper, uint64_t iterVal, uint64_t next, uint64_t *outVal) {
     if (__builtin_expect(vm->hasFuelLimit != 0 || vm->arrayIterShape == 0 || !ch_is_object(helper) ||
                          !ch_is_object(next) || !ch_is_object(iterVal), 0)) {
@@ -12019,16 +12023,17 @@ static inline int ch_aot_array_iter_step(ChVmState *vm, uint64_t helper, uint64_
     memcpy(&hh, cage + hOff, sizeof(hh));
     memcpy(&nh, cage + nOff, sizeof(nh));
     if (__builtin_expect(hh.kind != CH_CELL_NATIVE_FN || (hh.flags & CH_FLAG_JSI_HOST_FN) != 0 || hh.aux != CH_NATIVE_FAST_ITER_STEP ||
-                         nh.kind != CH_CELL_NATIVE_FN || (nh.flags & CH_FLAG_JSI_HOST_FN) != 0 || nh.aux != CH_NATIVE_FAST_ARRAY_ITER_NEXT, 0)) {
+                         nh.kind != CH_CELL_NATIVE_FN || (nh.flags & CH_FLAG_JSI_HOST_FN) != 0, 0)) {
         return -1;
     }
+    if (nh.aux != CH_NATIVE_FAST_ARRAY_ITER_NEXT) return vm->aotHelpers->iterStep(vm, helper, iterVal, next, outVal);
     memcpy(&ih, cage + itOff, sizeof(ih));
     if (__builtin_expect(ih.kind != CH_CELL_OBJECT || ih.extra != vm->arrayIterShape || ih.aux < 3u, 0)) return -1;
     uint32_t it[3];
     memcpy(it, cage + itOff + sizeof(ChObjectCell), sizeof(it));
     if (__builtin_expect((it[1] & CH_STAG_MASK) != CH_STAG_SMI || (it[1] & 0x80000000u) != 0 ||
                          (it[2] & CH_STAG_MASK) != CH_STAG_SMI || (it[2] >> 3) > 1u, 0)) {
-        return -1;
+        return vm->aotHelpers->iterStep(vm, helper, iterVal, next, outVal);
     }
     if (it[0] == CH_SV_UNDEFINED) return 1;
     if (__builtin_expect((it[0] & CH_STAG_MASK) != CH_STAG_OBJECT, 0)) return -1;

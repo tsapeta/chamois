@@ -785,6 +785,7 @@ static const ChAotHelpers g_chamois_aot_helpers = {
     .verifyShapeView           = ch_aot_verify_shape_view_cold,
     .arrayJoin                 = ch_aot_array_join_fast,
     .callMethod                = ch_aot_call_method_impl,
+    .iterStep                  = chamois_iter_step,
 };
 
 const ChAotHelpers *chamois_aot_helpers_table(void) {

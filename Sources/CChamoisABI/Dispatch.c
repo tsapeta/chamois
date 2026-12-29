@@ -4793,6 +4793,20 @@ static __attribute__((noinline)) int ch_interp_array_join_ascii(
     return 1;
 }
 
+/* ch_interp_array_iter_step for the for-of loops of AOT code (ch_aot_array_iter_step). It makes no GC. */
+CH_PRESERVE_MOST int chamois_iter_step(ChVmState *vm, uint64_t helper, uint64_t iterVal, uint64_t next, uint64_t *outVal) {
+    const uint64_t args[3] = { helper, iterVal, next };
+    uint8_t *const cage = vm->cageBase;
+    const uint32_t nextKind = ch_interp_iter_step_kind(vm, cage, args);
+    if (nextKind == CH_NATIVE_FAST_MAP_ITER_NEXT || nextKind == CH_NATIVE_FAST_SET_ITER_NEXT) {
+        const uint32_t isSet = nextKind == CH_NATIVE_FAST_SET_ITER_NEXT;
+        int r = ch_interp_coll_values_step(vm, cage, iterVal, isSet, outVal);
+        if (r < 0 && !isSet) r = ch_interp_for_of_map_entries(vm, cage, iterVal, outVal);
+        if (r >= 0) return r;
+    }
+    return ch_interp_array_iter_step(vm, helper, iterVal, next, outVal);
+}
+
 CH_PRESERVE_MOST int chamois_array_join_ascii(
     ChVmState *vm,
     uint64_t thisVal,

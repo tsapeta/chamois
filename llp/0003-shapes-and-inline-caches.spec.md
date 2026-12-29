@@ -137,7 +137,7 @@ String iterators step over WTF-8 bytes: slot 0 is the string and slot 1 is the b
 
 ## For-Of Loops in the Interpreter
 
-The compiler emits a `for...of` loop as the calls and property reads of the iteration protocol: `__ch_get_iter`, `next`, `__ch_iter_step`, `done`, `value`, and a `try` block that closes the iterator. The interpreter has two private instructions that do these steps in one handler, in the code copy of a warm function (`chamois_interp_fuse`). AOT and JIT code does not use them.
+The compiler emits a `for...of` loop as the calls and property reads of the iteration protocol: `__ch_get_iter`, `next`, `__ch_iter_step`, `done`, `value`, and a `try` block that closes the iterator. The interpreter has two private instructions that do these steps in one handler, in the code copy of a warm function (`chamois_interp_fuse`). AOT and JIT code does not use them (see the last paragraph of this section).
 
 - **`CH_XOP_FOR_OF_START`** replaces the call of `__ch_get_iter`. For an array with the builtin iterator it makes the iterator after its first step, writes all registers that the canonical instructions write, and enters the `try` block. For an array with a hole at index 0 and for changed builtins it changes nothing, and the canonical instructions run. When the target is not an array, it changes the site to `CH_XOP_CALL_BUILTIN`, so a loop over a Map does not pay for the test again.
 - **`CH_XOP_FOR_OF_NEXT`** replaces the `LEAVE_TRY` at the end of the body (also of a `continue`). It does the next step and goes back to the first instruction of the body.
@@ -147,6 +147,8 @@ The compiler emits a `for...of` loop as the calls and property reads of the iter
 **The checks of each step** are those that script code can make false during the body: the iterator has the fixed shape of its kind (a new property or a different prototype changes it), the element is in the dense storage and is no hole, and the table of a Map or Set has no moved entries. In all other cases, the canonical `LEAVE_TRY` runs, and then the canonical step. With a fuel limit or an active debugger, only the canonical instructions run.
 
 `ch_interp_for_of_map_entries` makes the `[key, value]` array of a Map step. The array and the iterator of `CH_XOP_FOR_OF_START` are new cells, so their headers contain `vm->allocFlags` (`LLP 0002`).
+
+**AOT code** replaces the call of `__ch_iter_step` and the two property reads with one step (`ch_aot_array_iter_step`). The step for the values and keys of an array is inline. For the other native iterators it calls `chamois_iter_step` (`ChAotHelpers.iterStep`), which uses the same functions as the interpreter, checks `next` in each step, and makes no GC. When the step cannot run, the call and the two reads run. JIT code always runs the call and the two reads.
 
 ## Builtin Method Dispatch
 
