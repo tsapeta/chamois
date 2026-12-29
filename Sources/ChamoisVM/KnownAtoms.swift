@@ -1,7 +1,7 @@
 import CChamoisABI
 import ChamoisCore
 
-/// Names that builtins look up in most calls. `JSVM.atom(_:)` keeps the atom of each name after the first
+/// Names that builtins and property accesses look up in most calls. `JSVM.atom(_:)` keeps the atom of each name after the first
 /// use, so a call does not hash the text again.
 enum KnownAtom: Int, CaseIterable {
     // Traps of a Proxy handler
@@ -9,7 +9,8 @@ enum KnownAtom: Int, CaseIterable {
     case getPrototypeOf, setPrototypeOf, isExtensible, preventExtensions, apply, construct
     // Internal slots and symbols that Object.prototype.toString looks for
     case toStringTag, dateValue, errorData, primitiveValue
-    case length
+    // Own properties of functions, arrays, and strings
+    case length, name, prototype, caller, arguments
 
     var name: String {
         switch self {
@@ -31,6 +32,10 @@ enum KnownAtom: Int, CaseIterable {
         case .errorData: return JSVM.errorDataAtomName
         case .primitiveValue: return JSVM.symPrim
         case .length: return "length"
+        case .name: return "name"
+        case .prototype: return "prototype"
+        case .caller: return "caller"
+        case .arguments: return "arguments"
         }
     }
 }
