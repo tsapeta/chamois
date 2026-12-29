@@ -222,6 +222,8 @@ public struct Lexer {
     let bytes: [UInt8]
     private let isTypeScript: Bool
     private let lazySkipFunctions: Bool
+    /// The byte offsets of functions that `lazySkipFunctions` does not skip.
+    private let eagerFunctions: Set<Int>
     private let stackGuard: StackGuard?
     private var idx: Int = 0
     private var line: Int = 1
@@ -296,6 +298,7 @@ public struct Lexer {
         _ source: String,
         isTypeScript: Bool = false,
         lazySkipFunctions: Bool = false,
+        eagerFunctions: Set<Int> = [],
         initialLine: Int = 1,
         initialCol: Int = 1,
         stackGuard: StackGuard?
@@ -303,6 +306,7 @@ public struct Lexer {
         self.bytes = Array(source.utf8)
         self.isTypeScript = isTypeScript
         self.lazySkipFunctions = lazySkipFunctions
+        self.eagerFunctions = eagerFunctions
         self.stackGuard = stackGuard
         self.line = initialLine
         self.col = initialCol
@@ -319,6 +323,7 @@ public struct Lexer {
         self.bytes = utf8Bytes
         self.isTypeScript = isTypeScript
         self.lazySkipFunctions = lazySkipFunctions
+        self.eagerFunctions = []
         self.stackGuard = stackGuard
         self.line = initialLine
         self.col = initialCol
@@ -938,7 +943,7 @@ public struct Lexer {
                             return false
                         } ?? false
                         let isPropName = prev.map { $0.kind == .dot || $0.kind == .questionDot } ?? false
-                        if !isAsyncFn && !isPropName {
+                        if !isAsyncFn && !isPropName && !eagerFunctions.contains(startIdx) {
                             fnStage = 1
                             fnStartIdx = startIdx
                             fnStartLine = startLine

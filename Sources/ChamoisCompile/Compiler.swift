@@ -63,6 +63,9 @@ public final class JSCompiler {
     /// Retained original source string when `lazy: true` defers top-level function bodies.
     private var lazySource: String? = nil
     private var hasLazyFunctions = false
+    /// The byte offsets of functions that the lexer skipped, but that can use variables of the code around
+    /// them. `compile` then parses the source again and keeps the bodies of these functions.
+    private var undeferrableFunctions: Set<Int> = []
 
     private func resolvePrivateKey(_ name: String) throws -> Expr {
         for scope in privateScopes.reversed() {
@@ -96,31 +99,38 @@ public final class JSCompiler {
         try CompileStack.run { stack in
             let isTS = language.isTypeScript
             let enableLazy = lazy && !isTS && !language.isJSX
-            var parser: Parser
-            if language.isJSX {
-                let effectiveJSX = JSXOptions.resolvingPragmas(in: source, defaults: jsx)
-                let stream = JSXTokenStream(source, isTypeScript: isTS)
-                parser = Parser(
-                    jsxStream: stream,
-                    isModule: false,
-                    isTypeScript: isTS,
-                    jsxOptions: effectiveJSX,
-                    source: source,
-                    stackGuard: stack
-                )
-            } else {
-                var lexer = Lexer(source, isTypeScript: isTS, lazySkipFunctions: enableLazy, stackGuard: stack)
-                let tokens = try lexer.tokenize()
-                parser = Parser(tokens, isTypeScript: isTS, source: source, stackGuard: stack)
+            // @ref LLP 0007#lazy-dev-function-compilation -- the analyses must see each body that is not deferred
+            // The byte offsets of the functions that the lexer must not skip.
+            var eagerFunctions: Set<Int> = []
+            while true {
+                var parser: Parser
+                if language.isJSX {
+                    let effectiveJSX = JSXOptions.resolvingPragmas(in: source, defaults: jsx)
+                    let stream = JSXTokenStream(source, isTypeScript: isTS)
+                    parser = Parser(
+                        jsxStream: stream,
+                        isModule: false,
+                        isTypeScript: isTS,
+                        jsxOptions: effectiveJSX,
+                        source: source,
+                        stackGuard: stack
+                    )
+                } else {
+                    var lexer = Lexer(source, isTypeScript: isTS, lazySkipFunctions: enableLazy, eagerFunctions: eagerFunctions, stackGuard: stack)
+                    let tokens = try lexer.tokenize()
+                    parser = Parser(tokens, isTypeScript: isTS, source: source, stackGuard: stack)
+                }
+                let stmts = try parser.parseProgram()
+                let compiler = JSCompiler(stackGuard: stack)
+                compiler.emitDebugStatements = debugStatements
+                compiler.emitDebugLocals = debugStatements || parser.sawDebuggerStmt
+                if enableLazy {
+                    compiler.lazySource = source
+                }
+                let result = Result { try compiler.compileProgram(stmts, moduleName: moduleName) }
+                if compiler.undeferrableFunctions.isEmpty { return try result.get() }
+                eagerFunctions.formUnion(compiler.undeferrableFunctions)
             }
-            let stmts = try parser.parseProgram()
-            let compiler = JSCompiler(stackGuard: stack)
-            compiler.emitDebugStatements = debugStatements
-            compiler.emitDebugLocals = debugStatements || parser.sawDebuggerStmt
-            if enableLazy {
-                compiler.lazySource = source
-            }
-            return try compiler.compileProgram(stmts, moduleName: moduleName)
         }
     }
 
@@ -134,38 +144,6 @@ public final class JSCompiler {
         let bytes = Array(source.utf8)
         guard start >= 0, end >= start, end <= bytes.count else { return "" }
         return String(decoding: bytes[start..<end], as: UTF8.self)
-    }
-
-    private static func eagerParseLazyBody(
-        source: String,
-        desc: LazyFunctionDesc,
-        stackGuard: StackGuard
-    ) throws -> [Stmt] {
-        let fnSlice = sliceUTF8(source, start: Int(desc.fnByteStart), end: Int(desc.fnByteEnd))
-        var lexer = Lexer(
-            fnSlice,
-            isTypeScript: desc.isTypeScript,
-            lazySkipFunctions: false,
-            initialLine: Int(desc.startLine),
-            initialCol: Int(desc.startCol),
-            stackGuard: stackGuard
-        )
-        let tokens = try lexer.tokenize()
-        var parser = Parser(tokens, isTypeScript: desc.isTypeScript, source: fnSlice, stackGuard: stackGuard)
-        parser.inStrictMode = desc.isStrictEnclosing
-        if desc.isFuncDecl {
-            let stmt = try parser.parseFuncDecl(isAsync: false)
-            guard case .funcDecl(_, _, _, _, let body, _, _, _, _) = stmt else {
-                throw CompileError.codegenError("Expected function declaration for lazy body")
-            }
-            return body
-        } else {
-            let expr = try parser.parseFuncExpr(isAsync: false)
-            guard case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _) = expr else {
-                throw CompileError.codegenError("Expected function expression for lazy body")
-            }
-            return body
-        }
     }
 
     /// Compiles a single deferred top-level function previously skipped during `compile(..., lazy: true)`.
@@ -656,6 +634,17 @@ public final class JSCompiler {
             isDirectEval || (parent?.hasEnclosingDirectEval ?? false)
         }
 
+#if DEBUG
+        /// The names that nested functions refer to, from `findCapturedNames`.
+        var nestedNames: Set<String> = []
+
+        /// Whether the analysis knew that a nested function uses the local `name` of this function.
+        func expectsCapture(of name: String, by nested: FuncBuilder) -> Bool {
+            nestedNames.contains(name) || name.hasPrefix("__ch_") || name.hasPrefix("$ch_") || forceBoxAllLocals
+                || ResumableFunctions.Kind(stepName: nested.name) != nil
+        }
+#endif
+
         func shouldBox(_ name: String) -> Bool {
             if capturedNames.contains(name) { return true }
             if name.hasPrefix("__ch_") || name.hasPrefix("$ch_") { return false }
@@ -876,6 +865,9 @@ public final class JSCompiler {
             }
             guard let parent else { return nil }
             if let pl = parent.lookupLocal(name) {
+#if DEBUG
+                assert(pl.isBoxed || parent.expectsCapture(of: name, by: self), "findCapturedNames did not find a use of '\(name)'")
+#endif
                 let idx = nextUpvalueIndex()
                 upvalues.append(UpvalueRef(name: name, fromParentLocalReg: parent.spillSlot(of: pl) == nil ? pl.reg : nil, fromParentUpvalIdx: nil, isBoxed: pl.isBoxed, withDepthAtDecl: pl.withDepthAtDecl, evalVarDepthAtDecl: pl.evalVarDepthAtDecl, isConst: pl.isConst, isSelfFnName: pl.isSelfFnName))
                 return (idx, pl.isBoxed, pl.withDepthAtDecl, pl.evalVarDepthAtDecl, pl.isConst, pl.isSelfFnName)
@@ -1302,7 +1294,7 @@ public final class JSCompiler {
         paramNames: Set<String> = [],
         selfBoundVars: Set<String> = [],
         allowAfterLastWriteUnboxing: Bool = false
-    ) -> Set<String> {
+    ) -> (captured: Set<String>, nested: Set<String>) {
         var nestedIdents: Set<String> = []
         var mutatedIdents: Set<String> = []
         var nestedMutated: Set<String> = []
@@ -1311,9 +1303,88 @@ public final class JSCompiler {
         // `.forStmt` and `.forInStmt` / `.forOfStmt` cases).
         var perIterationWrites: Set<String> = []
 
+        // @ref LLP 0007#captured-variables -- a name that a nested function declares is a different variable
+        // The names that the nested functions and blocks around the current position declare, with the
+        // number of these scopes. It is empty outside of nested functions.
+        var hidden: [String: Int] = [:]
+        var hiddenStack: [String] = []
+
+        func hide(_ name: String) {
+            hidden[name, default: 0] += 1
+            hiddenStack.append(name)
+        }
+
+        func leaveScope(_ mark: Int) {
+            while hiddenStack.count > mark {
+                let name = hiddenStack.removeLast()
+                if let n = hidden[name], n > 1 { hidden[name] = n - 1 } else { hidden[name] = nil }
+            }
+        }
+
+        // The declarations of a block, the same as `preRegisterLexDecls` and `hoistBlockFuncDecls` find.
+        func hideBlockDecls(_ list: [Stmt]) {
+            for s in list {
+                switch s {
+                case .varDecl(let kind, let name, _): if kind.isLexical { hide(name) }
+                case .classDecl(let name, _, _, _, _, _), .funcDecl(let name, _, _, _, _, _, _, _, _): hide(name)
+                case .seq(let sub), .tryCatch(let sub, _, _, _, keepOuterScope: true): hideBlockDecls(sub)
+                default: break
+                }
+            }
+        }
+
+        func scanBlock(_ list: [Stmt], inNested: Bool, catchVar: String? = nil, skipSelfBoundName: String?) {
+            let mark = hiddenStack.count
+            if inNested {
+                if let catchVar { hide(catchVar) }
+                hideBlockDecls(list)
+            }
+            list.forEach { scanStmt($0, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
+            leaveScope(mark)
+        }
+
+        // The step function of an `async` function or generator uses the parameters of its outer function,
+        // also when its body has a `var` with the same name (`beginStep`).
+        var stepShared: Set<String>?
+        func scanNestedFunction(name: String? = nil, params: [String], restParam: String?, body: [Stmt], skipSelfBoundName: String?) {
+            let mark = hiddenStack.count
+            var shared: Set<String> = []
+            if let name, ResumableFunctions.Kind(stepName: name) != nil {
+                shared = stepShared ?? paramNames.union(collectHoistedVars(in: stmts)).union(["arguments"])
+                stepShared = shared
+            }
+            func hideFunctionDecls(_ list: [Stmt]) {
+                let blockMark = hiddenStack.count
+                for name in collectHoistedVars(in: list) { hide(name) }
+                hideBlockDecls(list)
+                guard !shared.isEmpty else { return }
+                let names = hiddenStack[blockMark...].filter { !shared.contains($0) }
+                leaveScope(blockMark)
+                names.forEach(hide)
+            }
+            params.forEach(hide)
+            if let restParam { hide(restParam) }
+            // The default values of parameters do not see the declarations of the body.
+            var rest = body[...]
+            if let split = body.firstIndex(where: { if case .varDecl(.varKind, "__ch_param_body_split", nil) = $0 { return true } else { return false } }) {
+                let preamble = Array(body[..<split])
+                hideFunctionDecls(preamble)
+                preamble.forEach { scanStmt($0, inNested: true, skipSelfBoundName: skipSelfBoundName) }
+                rest = body[(split + 1)...]
+            }
+            hideFunctionDecls(Array(rest))
+            rest.forEach { scanStmt($0, inNested: true, skipSelfBoundName: skipSelfBoundName) }
+            leaveScope(mark)
+        }
+
+        func scanMethod(_ m: ClassMethod, skipSelfBoundName: String?) {
+            scanNestedFunction(params: m.params, restParam: m.restParam, body: m.body, skipSelfBoundName: skipSelfBoundName)
+        }
+
         func markAssignTarget(_ e: Expr, inNested: Bool) {
             switch e {
             case .identifier(let n):
+                if hidden[n] != nil { return }
                 if inNested { nestedMutated.insert(n) }
                 if !perIterationWrites.contains(n) { mutatedIdents.insert(n) }
             case .array(let xs):
@@ -1341,7 +1412,7 @@ public final class JSCompiler {
         func scanExpr(_ e: Expr, inNested: Bool, skipSelfBoundName: String? = nil) {
             switch e {
             case .identifier(let s):
-                if inNested && s != skipSelfBoundName { nestedIdents.insert(s) }
+                if inNested && s != skipSelfBoundName && hidden[s] == nil { nestedIdents.insert(s) }
             case .array(let xs):
                 xs.forEach { scanExpr($0, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
             case .object(let ps):
@@ -1384,7 +1455,7 @@ public final class JSCompiler {
                     scanExpr(r, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
                 }
             case .update(_, _, let t):
-                if case .identifier(let n) = t {
+                if case .identifier(let n) = t, hidden[n] == nil {
                     if inNested { nestedMutated.insert(n) }
                     if !perIterationWrites.contains(n) { mutatedIdents.insert(n) }
                 }
@@ -1417,20 +1488,20 @@ public final class JSCompiler {
                 if let opt { scanExpr(opt, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
             case .superCall(let args):
                 args.forEach { scanExpr($0, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
-            case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _):
-                body.forEach { scanStmt($0, inNested: true, skipSelfBoundName: skipSelfBoundName) }
+            case .functionExpr(let name, let params, _, let restParam, let body, _, _, _, _, _, _, _, _):
+                scanNestedFunction(name: name, params: params, restParam: restParam, body: body, skipSelfBoundName: skipSelfBoundName)
             case .classExpr(_, let superClass, let ctor, let methods, let fields, let staticBlocks):
                 if let superClass { scanExpr(superClass, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
-                ctor?.body.forEach { scanStmt($0, inNested: true, skipSelfBoundName: skipSelfBoundName) }
+                if let ctor { scanMethod(ctor, skipSelfBoundName: skipSelfBoundName) }
                 methods.forEach { m in
                     if let ke = m.keyExpr { scanExpr(ke, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
-                    m.body.forEach { scanStmt($0, inNested: true, skipSelfBoundName: skipSelfBoundName) }
+                    scanMethod(m, skipSelfBoundName: skipSelfBoundName)
                 }
                 fields.forEach { f in
                     if let ke = f.keyExpr { scanExpr(ke, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
                     if let ie = f.initExpr { scanExpr(ie, inNested: true, skipSelfBoundName: skipSelfBoundName) }
                 }
-                staticBlocks.forEach { b in b.forEach { scanStmt($0, inNested: true, skipSelfBoundName: skipSelfBoundName) } }
+                staticBlocks.forEach { scanNestedFunction(params: [], restParam: nil, body: $0, skipSelfBoundName: skipSelfBoundName) }
             default:
                 break
             }
@@ -1440,7 +1511,7 @@ public final class JSCompiler {
             switch s {
             case .expr(let e): scanExpr(e, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
             case .varDecl(let kind, let name, let initE):
-                if kind == .varKind && initE != nil { mutatedIdents.insert(name) }
+                if kind == .varKind && initE != nil && hidden[name] == nil { mutatedIdents.insert(name) }
                 // Scan the initializer BEFORE checking `nestedIdents.contains(name)` so a closure
                 // created inside `name`'s own initializer (e.g. `const r = make(() => r)` or a
                 // recursive arrow `const f = (n) => f(n - 1)`) boxes `name` in an UpvalCell rather
@@ -1452,10 +1523,12 @@ public final class JSCompiler {
                         scanExpr(initE, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
                     }
                 }
-                if kind.isLexical && (!name.hasPrefix("__ch_") || name.hasPrefix("__ch_def")) && nestedIdents.contains(name) {
+                if kind.isLexical && (!name.hasPrefix("__ch_") || name.hasPrefix("__ch_def")) && nestedIdents.contains(name) && hidden[name] == nil {
                     mutatedIdents.insert(name)
                 }
-            case .block(let bs), .seq(let bs):
+            case .block(let bs):
+                scanBlock(bs, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+            case .seq(let bs):
                 bs.forEach { scanStmt($0, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
             case .labeled(_, let body):
                 scanStmt(body, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
@@ -1471,10 +1544,13 @@ public final class JSCompiler {
                 scanExpr(c, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
             case .switchStmt(let d, let cases):
                 scanExpr(d, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                let mark = hiddenStack.count
+                if inNested { for c in cases { hideBlockDecls(c.body) } }
                 for c in cases {
                     if let t = c.test { scanExpr(t, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
                     c.body.forEach { scanStmt($0, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
                 }
+                leaveScope(mark)
             case .forStmt(let i, let c, let u, let b):
                 // A `let` of the head that only the update expression writes keeps one value for
                 // all of an iteration's body: CreatePerIterationEnvironment copies the binding
@@ -1490,7 +1566,11 @@ public final class JSCompiler {
                         if let u { scanExpr(u, inNested: false) }
                     })
                 }
-                if let i { scanStmt(i, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
+                let mark = hiddenStack.count
+                if let i {
+                    if inNested { hideBlockDecls([i]) }
+                    scanStmt(i, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                }
                 if let c { scanExpr(c, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
                 if let u {
                     let saved = perIterationWrites
@@ -1499,16 +1579,20 @@ public final class JSCompiler {
                     perIterationWrites = saved
                 }
                 scanStmt(b, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                leaveScope(mark)
             case .forInStmt(let isDecl, let declKind, let target, let iterable, let b),
                  .forOfStmt(let isDecl, let declKind, let target, let iterable, let b),
                  .forAwaitOfStmt(let isDecl, let declKind, let target, let iterable, let b):
                 // `for (let/const x of ...)` writes a fresh binding at the start of each iteration,
                 // before the body runs, so that write alone does not stop a by-value capture. A
                 // closure in the iterable expression refers to the head's TDZ binding instead.
+                let mark = hiddenStack.count
+                scanExpr(iterable, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                if inNested, isDecl, declKind.isLexical, case .identifier(let n) = target { hide(n) }
                 if case .identifier(let n) = target {
                     let fresh = isDecl && declKind.isLexical
                         && !namesInNestedFunctions { scanExpr(iterable, inNested: false) }.contains(n)
-                    if !fresh {
+                    if !fresh && hidden[n] == nil {
                         if inNested { nestedMutated.insert(n) }
                         mutatedIdents.insert(n)
                     }
@@ -1516,36 +1600,40 @@ public final class JSCompiler {
                     markAssignTarget(target, inNested: inNested)
                 }
                 scanExpr(target, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
-                scanExpr(iterable, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
                 scanStmt(b, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                leaveScope(mark)
             case .returnStmt(let e):
                 if let e { scanExpr(e, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
             case .throwStmt(let e):
                 scanExpr(e, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
-            case .tryCatch(let tb, _, let cb, let fb, _):
-                tb.forEach { scanStmt($0, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
-                cb?.forEach { scanStmt($0, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
-                fb?.forEach { scanStmt($0, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
+            case .tryCatch(let tb, let catchVar, let cb, let fb, let keepOuterScope):
+                if keepOuterScope {
+                    (tb + (cb ?? []) + (fb ?? [])).forEach { scanStmt($0, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
+                } else {
+                    scanBlock(tb, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
+                    if let cb { scanBlock(cb, inNested: inNested, catchVar: catchVar, skipSelfBoundName: skipSelfBoundName) }
+                    if let fb { scanBlock(fb, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
+                }
             case .withStmt(let obj, let b):
                 if !inNested { hasWithOrLazy = true }
                 scanExpr(obj, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
                 scanStmt(b, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
-            case .funcDecl(let fname, _, _, _, let body, _, _, _, _):
-                mutatedIdents.insert(fname)
-                body.forEach { scanStmt($0, inNested: true, skipSelfBoundName: skipSelfBoundName) }
+            case .funcDecl(let fname, let params, _, let restParam, let body, _, _, _, _):
+                if hidden[fname] == nil { mutatedIdents.insert(fname) }
+                scanNestedFunction(params: params, restParam: restParam, body: body, skipSelfBoundName: skipSelfBoundName)
             case .classDecl(let cname, let superClass, let ctor, let methods, let fields, let staticBlocks):
-                mutatedIdents.insert(cname)
+                if hidden[cname] == nil { mutatedIdents.insert(cname) }
                 if let superClass { scanExpr(superClass, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
-                ctor?.body.forEach { scanStmt($0, inNested: true, skipSelfBoundName: skipSelfBoundName) }
+                if let ctor { scanMethod(ctor, skipSelfBoundName: skipSelfBoundName) }
                 methods.forEach { m in
                     if let ke = m.keyExpr { scanExpr(ke, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
-                    m.body.forEach { scanStmt($0, inNested: true, skipSelfBoundName: skipSelfBoundName) }
+                    scanMethod(m, skipSelfBoundName: skipSelfBoundName)
                 }
                 fields.forEach { f in
                     if let ke = f.keyExpr { scanExpr(ke, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
                     if let ie = f.initExpr { scanExpr(ie, inNested: true, skipSelfBoundName: skipSelfBoundName) }
                 }
-                staticBlocks.forEach { b in b.forEach { scanStmt($0, inNested: true, skipSelfBoundName: skipSelfBoundName) } }
+                staticBlocks.forEach { scanNestedFunction(params: [], restParam: nil, body: $0, skipSelfBoundName: skipSelfBoundName) }
             case .lazyBody:
                 if !inNested { hasWithOrLazy = true }
             case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos:
@@ -1586,8 +1674,8 @@ public final class JSCompiler {
         // referenced by itself or any earlier hoisted function (nor reassigned anywhere) is
         // already initialized before every closure that captures it, so it needs no UpvalCell.
         for s in stmts {
-            if case .funcDecl(let fname, _, _, _, let body, _, _, _, _) = s {
-                body.forEach { scanStmt($0, inNested: true) }
+            if case .funcDecl(let fname, let params, _, let restParam, let body, _, _, _, _) = s {
+                scanNestedFunction(params: params, restParam: restParam, body: body, skipSelfBoundName: nil)
                 let canUnbox = !hasParamSplit
                     && !paramNames.contains(fname)
                     && seenTopFuncDecls.insert(fname).inserted
@@ -1602,10 +1690,10 @@ public final class JSCompiler {
         func prescanHoistedFuncs(_ list: [Stmt], skipTopFuncDecls: Bool) {
             func visit(_ s: Stmt) {
                 switch s {
-                case .funcDecl(let fname, _, _, _, let body, _, _, _, _):
+                case .funcDecl(let fname, let params, _, let restParam, let body, _, _, _, _):
                     if skipTopFuncDecls { return }
                     mutatedIdents.insert(fname)
-                    body.forEach { scanStmt($0, inNested: true) }
+                    scanNestedFunction(params: params, restParam: restParam, body: body, skipSelfBoundName: nil)
                 case .block(let sub), .seq(let sub):
                     prescanHoistedFuncs(sub, skipTopFuncDecls: false)
                 case .labeled(_, let body), .withStmt(_, let body):
@@ -1645,7 +1733,7 @@ public final class JSCompiler {
                 captured.subtract(candidates.subtracting(bad))
             }
         }
-        return captured
+        return (captured, nestedIdents)
     }
 
     // Conservative forward dataflow over the enclosing function's AST: returns the subset of
@@ -2927,75 +3015,45 @@ public final class JSCompiler {
                 parent!.totalWithDepth == 0 && parent!.locals.isEmpty &&
                 !isTopLevel && !isArrow && !isClassConstructor &&
                 generatorKind == 0 && evalContext == nil && lazySource != nil)
-            if canDefer {
-                let fnId = functions.count
-                let stubRegs = UInt16(max(params.count, 1))
-                let effectiveDesc = LazyFunctionDesc(
-                    fnByteStart: desc.fnByteStart,
-                    fnByteEnd: desc.fnByteEnd,
-                    startLine: desc.startLine,
-                    startCol: desc.startCol,
-                    endLine: desc.endLine,
-                    isStrictEnclosing: desc.isStrictEnclosing,
-                    bodyHasUseStrict: desc.bodyHasUseStrict,
-                    isFuncDecl: desc.isFuncDecl,
-                    isTypeScript: desc.isTypeScript,
-                    debugStatements: emitDebugStatements
-                )
-                functions.append(FunctionBytecode(
-                    name: name,
-                    numRegs: stubRegs,
-                    numParams: UInt16(params.count),
-                    formalLength: UInt16(formalLength ?? params.count),
-                    isStrict: desc.isStrictEnclosing || desc.bodyHasUseStrict || forceStrict || (parent?.isStrict ?? false),
-                    isClassConstructor: false,
-                    isDerivedConstructor: false,
-                    isTopLevel: false,
-                    isNonConstructor: false,
-                    hasNonSimpleParams: hasNonSimpleParams,
-                    generatorKind: 0,
-                    numUpvalues: 0,
-                    numICs: 0,
-                    code: [],
-                    consts: [],
-                    sourceText: nil,
-                    positions: [],
-                    paramTypeHints: typeHints?.params ?? [],
-                    returnTypeHint: typeHints?.returnType ?? .any,
-                    lazyDesc: effectiveDesc
-                ))
-                hasLazyFunctions = true
-                return fnId
-            }
-            if let fullSrc = lazySource {
-                let parsedBody = try Self.eagerParseLazyBody(source: fullSrc, desc: desc, stackGuard: stackGuard)
-                return try compileFunction(
-                    name: name,
-                    params: params,
-                    formalLength: formalLength,
-                    restParam: restParam,
-                    body: parsedBody,
-                    parent: parent,
-                    isTopLevel: isTopLevel,
-                    isArrow: isArrow,
-                    isClassConstructor: isClassConstructor,
-                    isNonConstructor: isNonConstructor,
-                    hasNonSimpleParams: hasNonSimpleParams,
-                    generatorKind: generatorKind,
-                    forceStrict: forceStrict,
-                    derivedClassName: derivedClassName,
-                    superClassExpr: superClassExpr,
-                    homeObjectExpr: homeObjectExpr,
-                    derivedFieldInitStmts: derivedFieldInitStmts,
-                    currentClassCtorName: currentClassCtorName,
-                    selfBindingName: selfBindingName,
-                    inClassField: inClassField,
-                    evalContext: evalContext,
-                    sourceText: sourceText,
-                    typeHints: typeHints,
-                    debugEvalWriteback: debugEvalWriteback
-                )
-            }
+            if !canDefer { undeferrableFunctions.insert(Int(desc.fnByteStart)) }
+            let fnId = functions.count
+            let stubRegs = UInt16(max(params.count, 1))
+            let effectiveDesc = LazyFunctionDesc(
+                fnByteStart: desc.fnByteStart,
+                fnByteEnd: desc.fnByteEnd,
+                startLine: desc.startLine,
+                startCol: desc.startCol,
+                endLine: desc.endLine,
+                isStrictEnclosing: desc.isStrictEnclosing,
+                bodyHasUseStrict: desc.bodyHasUseStrict,
+                isFuncDecl: desc.isFuncDecl,
+                isTypeScript: desc.isTypeScript,
+                debugStatements: emitDebugStatements
+            )
+            functions.append(FunctionBytecode(
+                name: name,
+                numRegs: stubRegs,
+                numParams: UInt16(params.count),
+                formalLength: UInt16(formalLength ?? params.count),
+                isStrict: desc.isStrictEnclosing || desc.bodyHasUseStrict || forceStrict || (parent?.isStrict ?? false),
+                isClassConstructor: false,
+                isDerivedConstructor: false,
+                isTopLevel: false,
+                isNonConstructor: false,
+                hasNonSimpleParams: hasNonSimpleParams,
+                generatorKind: 0,
+                numUpvalues: 0,
+                numICs: 0,
+                code: [],
+                consts: [],
+                sourceText: nil,
+                positions: [],
+                paramTypeHints: typeHints?.params ?? [],
+                returnTypeHint: typeHints?.returnType ?? .any,
+                lazyDesc: effectiveDesc
+            ))
+            hasLazyFunctions = true
+            return fnId
         }
         let functionsAtStart = functions.count
         /// Drops the functions of a failed attempt, so this function keeps its id.
@@ -3163,7 +3221,7 @@ public final class JSCompiler {
         let selfBoundVars: Set<String> = canUnboxCaptures
             ? Self.findSelfBoundVarFuncs(in: body, paramNames: allParamNames)
             : []
-        let captured = Self.findCapturedNames(
+        let analysis = Self.findCapturedNames(
             in: bodyWithoutStep,
             paramNames: allParamNames,
             selfBoundVars: selfBoundVars,
@@ -3175,8 +3233,11 @@ public final class JSCompiler {
             isTopLevel: isTopLevel,
             isStrict: isStrict,
             isArrow: isArrow,
-            capturedNames: captured
+            capturedNames: analysis.captured
         )
+#if DEBUG
+        fb.nestedNames = analysis.nested
+#endif
         fb.selfBoundVarFuncs = selfBoundVars
         fb.sharesParamsWithStep = sharesParamsWithStep
         fb.forceBoxAllLocals = hasDescendantEval
@@ -9107,6 +9168,11 @@ public final class JSCompiler {
                             return
                         }
                         let errReg = try fb.allocReg()
+                        if uv.isBoxed {
+                            // LOAD_CELL throws the ReferenceError for a constant before its declaration.
+                            fb.emit(Insn.abc(CH_OP_GET_UPVAL, a: errReg, b: uv.index))
+                            fb.emit(Insn.abc(CH_OP_LOAD_CELL, a: errReg, b: errReg))
+                        }
                         try emitExpr(.newExpr(.identifier("TypeError"), [.string("Assignment to constant variable.")]), into: errReg, fb: fb)
                         fb.emit(Insn.abc(CH_OP_THROW, a: errReg))
                         return
@@ -9115,6 +9181,8 @@ public final class JSCompiler {
                         let cellReg = try fb.allocReg()
                         fb.emit(Insn.abc(CH_OP_GET_UPVAL, a: cellReg, b: uv.index))
                         fb.emit(Insn.abc(CH_OP_STORE_CELL, a: cellReg, b: valueReg, c: allowConstInit ? 0 : 1))
+                    } else {
+                        assertionFailure("findCapturedNames did not find a write of '\(name)'")
                     }
                 } else if fb.hasEnclosingDirectEval && !name.hasPrefix("__ch_") && !name.hasPrefix("$ch_") {
                     let tmpRet = try fb.allocReg()
