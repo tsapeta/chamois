@@ -5604,6 +5604,37 @@ static inline int ch_get_elem_fast(const ChVmState *vm, const uint8_t *cage, uin
     return 0;
 }
 
+/* Writes element `idx` of a CH_CELL_TYPED_ARRAY; a write past the end has no effect. Returns 0 for the arrays
+ * of BigInts, for a value that is no number, and for an immutable buffer. */
+static inline __attribute__((always_inline)) int ch_set_typed_array_elem_idx(const uint8_t *cage, uint32_t off, uint32_t idx, uint64_t val) {
+    ChTypedArrayCell ta;
+    memcpy(&ta, cage + off, sizeof(ta));
+    if (ta.header.aux == CH_TA_BIGINT64 || ta.header.aux == CH_TA_BIGUINT64 || !ch_is_number(val)) return 0;
+    if (ta.buffer == 0) return 1;
+    ChArrayBufferCell ab;
+    memcpy(&ab, cage + ta.buffer, sizeof(ab));
+    uint32_t len = ta.header.extra;
+    if (__builtin_expect((ab.header.flags & (CH_FLAG_DETACHED | CH_FLAG_AB_RESIZABLE)) != 0u, 0)) {
+        len = ch_typed_array_live_len(cage, off);
+    }
+    if (idx >= len || ab.data == NULL) return 1;
+    if (__builtin_expect((ab.header.aux & CH_AB_AUX_IMMUTABLE) != 0, 0)) return 0;
+    uint8_t *const base = ab.data + ta.byteOffset;
+    const double d = ch_u64_to_f64(val);
+    switch (ta.header.aux) {
+    case CH_TA_UINT8:
+    case CH_TA_INT8: base[idx] = (uint8_t)ch_f64_to_i32(d); return 1;
+    case CH_TA_UINT8_CLAMPED: base[idx] = ch_f64_to_u8_clamped(d); return 1;
+    case CH_TA_INT16:
+    case CH_TA_UINT16: { const uint16_t v = (uint16_t)ch_f64_to_i32(d); memcpy(base + (size_t)idx * 2u, &v, 2); return 1; }
+    case CH_TA_INT32:
+    case CH_TA_UINT32: { const uint32_t v = ch_f64_to_u32(d); memcpy(base + (size_t)idx * 4u, &v, 4); return 1; }
+    case CH_TA_FLOAT32: { const float f = (float)d; memcpy(base + (size_t)idx * 4u, &f, 4); return 1; }
+    case CH_TA_FLOAT64: memcpy(base + (size_t)idx * 8u, &d, 8); return 1;
+    default: return 0;
+    }
+}
+
 /* Inline fast-path indexed element write for Arrays, TypedArrays, and ByVal string-keyed Objects */
 static inline int ch_set_elem_fast(ChVmState *vm, uint64_t objVal, uint64_t keyVal, uint64_t val) {
     if (!ch_is_object(objVal)) return 0;
@@ -5648,52 +5679,7 @@ static inline int ch_set_elem_fast(ChVmState *vm, uint64_t objVal, uint64_t keyV
                 return 1;
             }
         } else if (hdr.kind == CH_CELL_TYPED_ARRAY) {
-            if (hdr.aux == CH_TA_BIGINT64 || hdr.aux == CH_TA_BIGUINT64 || !ch_is_number(val)) return 0;
-            ChTypedArrayCell ta;
-            memcpy(&ta, cage + off, sizeof(ta));
-            if (ta.buffer == 0) return 1;
-            ChArrayBufferCell ab;
-            memcpy(&ab, cage + ta.buffer, sizeof(ab));
-            uint32_t len = ta.header.extra;
-            if (__builtin_expect((ab.header.flags & (CH_FLAG_DETACHED | CH_FLAG_AB_RESIZABLE)) != 0u, 0)) {
-                len = ch_typed_array_live_len(cage, off);
-            }
-            if (idx >= len || ab.data == NULL) return 1;
-            if (__builtin_expect((ab.header.aux & CH_AB_AUX_IMMUTABLE) != 0, 0)) return 0;
-            double d = ch_u64_to_f64(val);
-            if (hdr.aux == CH_TA_UINT8) {
-                ab.data[ta.byteOffset + idx] = (uint8_t)ch_f64_to_i32(d);
-                return 1;
-            } else if (hdr.aux == CH_TA_INT8) {
-                ab.data[ta.byteOffset + idx] = (uint8_t)(int8_t)ch_f64_to_i32(d);
-                return 1;
-            } else if (hdr.aux == CH_TA_UINT8_CLAMPED) {
-                ab.data[ta.byteOffset + idx] = ch_f64_to_u8_clamped(d);
-                return 1;
-            } else if (hdr.aux == CH_TA_INT16) {
-                int16_t v = (int16_t)ch_f64_to_i32(d);
-                memcpy(ab.data + ta.byteOffset + (size_t)idx * 2u, &v, 2);
-                return 1;
-            } else if (hdr.aux == CH_TA_UINT16) {
-                uint16_t v = (uint16_t)ch_f64_to_u32(d);
-                memcpy(ab.data + ta.byteOffset + (size_t)idx * 2u, &v, 2);
-                return 1;
-            } else if (hdr.aux == CH_TA_INT32) {
-                int32_t v = ch_f64_to_i32(d);
-                memcpy(ab.data + ta.byteOffset + (size_t)idx * 4u, &v, 4);
-                return 1;
-            } else if (hdr.aux == CH_TA_UINT32) {
-                uint32_t v = ch_f64_to_u32(d);
-                memcpy(ab.data + ta.byteOffset + (size_t)idx * 4u, &v, 4);
-                return 1;
-            } else if (hdr.aux == CH_TA_FLOAT32) {
-                float f = (float)d;
-                memcpy(ab.data + ta.byteOffset + (size_t)idx * 4u, &f, 4);
-                return 1;
-            } else if (hdr.aux == CH_TA_FLOAT64) {
-                memcpy(ab.data + ta.byteOffset + (size_t)idx * 8u, &d, 8);
-                return 1;
-            }
+            return ch_set_typed_array_elem_idx(cage, off, idx, val);
         }
         return 0;
     }
@@ -9551,20 +9537,27 @@ static CH_UNUSED uint32_t ch_elem_key_atom(const ChVmState *vm, const uint8_t *c
     return e->key == i ? e->atom : 0u;
 }
 
-static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_elem_cold(
+/* 1 when `objVal` is a typed array and `keyVal` an array index, and the buffer cannot change its length. */
+static inline __attribute__((always_inline)) int ch_aot_fixed_typed_array_index(const uint8_t *cage, uint64_t objVal, uint64_t keyVal, uint32_t *outIdx) {
+    const uint32_t off = ch_as_ptr(objVal);
+    if (!ch_is_object(objVal) || !ch_is_number(keyVal) || off == 0u || cage[off] != CH_CELL_TYPED_ARRAY) return 0;
+    const double kd = ch_u64_to_f64(keyVal);
+    if (!(kd >= 0.0 && kd < 2147483647.0)) return 0;
+    *outIdx = (uint32_t)kd;
+    if ((double)*outIdx != kd) return 0;
+    uint32_t buffer;
+    memcpy(&buffer, cage + off + offsetof(ChTypedArrayCell, buffer), 4);
+    return buffer != 0u && (cage[buffer + offsetof(ChCellHeader, flags)] & (CH_FLAG_DETACHED | CH_FLAG_AB_RESIZABLE)) == 0;
+}
+
+/* The other cases of ch_aot_get_elem_cold. */
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_elem_general(
     const ChVmState *vm,
     const uint8_t *cage,
     uint64_t objVal,
     uint64_t keyVal,
     uint64_t *outVal
 ) {
-    /* The inline code does not read typed arrays, so most calls with a number are for these. */
-    if (ch_is_object(objVal) && ch_is_number(keyVal) && ch_as_ptr(objVal) != 0u && cage[ch_as_ptr(objVal)] == CH_CELL_TYPED_ARRAY) {
-        const double kd = ch_u64_to_f64(keyVal);
-        if (kd >= 0.0 && kd < 2147483647.0 && (double)(uint32_t)kd == kd) {
-            return ch_get_typed_array_elem_idx(cage, ch_as_ptr(objVal), (uint32_t)kd, outVal);
-        }
-    }
     if (ch_get_elem_fast(vm, cage, objVal, keyVal, outVal)) {
         return 1;
     }
@@ -9583,6 +9576,23 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_elem_cold(
         }
     }
     return 0;
+}
+/* The inline code does not read typed arrays and strings, so most calls are for these. Their reads need no
+ * stack frame, because all other cases are a tail call of a separate function. */
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_elem_cold(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint64_t objVal,
+    uint64_t keyVal,
+    uint64_t *outVal
+) {
+    uint32_t idx;
+    if (ch_aot_fixed_typed_array_index(cage, objVal, keyVal, &idx)) {
+        if (ch_get_typed_array_elem_idx(cage, ch_as_ptr(objVal), idx, outVal)) return 1;
+    } else if (ch_ascii_string_index(vm, objVal, keyVal, outVal)) {
+        return 1;
+    }
+    return ch_aot_get_elem_general(vm, cage, objVal, keyVal, outVal);
 }
 #else
 static inline int ch_aot_get_elem_cold(
@@ -10789,7 +10799,8 @@ found_lfo:;
 }
 
 #if !defined(CH_AOT_MODULE)
-static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_set_elem_cold(
+/* The other cases of ch_aot_set_elem_cold. */
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_set_elem_general(
     ChVmState *vm,
     uint64_t objVal,
     uint64_t keyVal,
@@ -10797,6 +10808,20 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_set_elem_cold(
 ) {
     if (ch_set_elem_fast(vm, objVal, keyVal, val)) return 1;
     return ch_set_elem_append_fast(vm, objVal, keyVal, val);
+}
+/* Typed arrays need no stack frame here, in the same way as in ch_aot_get_elem_cold. */
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_set_elem_cold(
+    ChVmState *vm,
+    uint64_t objVal,
+    uint64_t keyVal,
+    uint64_t val
+) {
+    uint32_t idx;
+    if (ch_aot_fixed_typed_array_index(vm->cageBase, objVal, keyVal, &idx) &&
+        ch_set_typed_array_elem_idx(vm->cageBase, ch_as_ptr(objVal), idx, val)) {
+        return 1;
+    }
+    return ch_aot_set_elem_general(vm, objVal, keyVal, val);
 }
 #else
 static inline int ch_aot_set_elem_cold(

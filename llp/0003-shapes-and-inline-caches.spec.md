@@ -179,7 +179,7 @@ AOT and JIT code calls a native function through `chamois_aot_native_table` (`Ao
    - `ch_aot_find_method` reads all four entries of the site, because it is the only inline test. An own inline entry is correct in all epochs, because its shape has the slot.
    - The callee and `this` are not in registers after `ch_aot_call_method` returns. A site that needs one of them after the call reads it again from the frame.
    - In a module with more than 64 functions, a site without a known callee has no inline call of a closure: the code of such a call costs more than it saves there.
-5. The inline element read (`ch_aot_get_elem`) reads only arrays, because each site has a copy of it. `ch_aot_get_elem_cold` tests for typed arrays first.
+5. The inline element read (`ch_aot_get_elem`) reads only arrays, because each site has a copy of it. `ch_aot_get_elem_cold` tests for typed arrays and ASCII strings first, and `ch_aot_set_elem_cold` for typed arrays. These paths need no stack frame: a buffer that can change its length and all other cases are a tail call of a separate function (`ch_aot_get_elem_general`, `ch_aot_set_elem_general`). Do not add a call that is not a tail call to the first part.
 
 ## Sort in C
 
