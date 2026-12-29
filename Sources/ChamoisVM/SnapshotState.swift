@@ -28,7 +28,6 @@ public final class VMCheckpoint: @unchecked Sendable {
     let mappedModuleIndices: [Int]
     let funcMetas: [ChFuncMeta]
     let funcOrigins: [ChFuncOrigin]
-    let mappedSlotCount: Int
     let mappedFuncSlots: [UInt32]
     let cachedFuncNameIds: [Int]
 
@@ -262,7 +261,6 @@ public final class VMCheckpoint: @unchecked Sendable {
         self.funcMetas = metas
         self.funcOrigins = origins
 
-        self.mappedSlotCount = vm.mappedSlotCount
         if vm.mappedSlotCount > 0, let slots = vm.mappedFuncSlotsPtr {
             self.mappedFuncSlots = Array(UnsafeBufferPointer(start: slots, count: vm.mappedSlotCount))
         } else {
@@ -626,18 +624,7 @@ extension JSVM {
         funcCount = fCount
         cachedFuncNameIds = cp.cachedFuncNameIds
 
-        mappedSlotCount = cp.mappedSlotCount
-        if cp.mappedSlotCount > 0 {
-            ensureMappedSlotsCapacity(cp.mappedSlotCount)
-            if let dst = mappedFuncSlotsPtr {
-                cp.mappedFuncSlots.withUnsafeBufferPointer { buf in
-                    if let src = buf.baseAddress {
-                        memcpy(dst, src, cp.mappedSlotCount * MemoryLayout<UInt32>.stride)
-                    }
-                }
-            }
-        }
-        statePtr.pointee.mappedSlotCount = UInt32(cp.mappedSlotCount)
+        restoreMappedSlots(cp.mappedFuncSlots)
 
         if cp.hasPrimaryMappedModule, Int(cp.mappedModIndex) < restoredModules.count {
             let primary = restoredModules[Int(cp.mappedModIndex)]

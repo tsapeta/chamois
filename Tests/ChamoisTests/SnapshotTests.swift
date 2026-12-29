@@ -56,6 +56,35 @@ struct SnapshotTests {
         }
     }
 
+    @Test("a .chbc file that loads after a rollback runs its own functions", arguments: [false, true])
+    func mappedModuleAfterRollback(trustsBytecode: Bool) throws {
+        // Each program calls `count` functions two times. The entries of the functions stay in use between the calls.
+        func run(_ name: String, count: Int, on vm: JSVM) throws -> String? {
+            let functions = (0..<count).map { "() => '\(name)\($0)'" }.joined(separator: ", ")
+            let source = "(() => { const list = [\(functions)]; const f = () => list.map((g) => g()).join(); f(); return f(); })()"
+            let bytes = try JSCompiler.compile(source, moduleName: "\(name).js").serialized()
+            let image = try bytes.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }
+            return vm.readString(try vm.run(vm.loadMappedModule(image, sourceURL: "\(name).js")))
+        }
+        func expected(_ name: String, count: Int) -> String {
+            (0..<count).map { "\(name)\($0)" }.joined(separator: ",")
+        }
+
+        let vm = JSVM(configuration: JSVMConfiguration(skipBytecodeChecksum: trustsBytecode))
+        let empty = try vm.checkpoint()
+        #expect(try run("a", count: 20, on: vm) == expected("a", count: 20))
+        let first = try vm.checkpoint()
+        for (round, checkpoint) in [first, first, empty, first, empty, empty].enumerated() {
+            #expect(try run("b", count: 30 + round, on: vm) == expected("b", count: 30 + round))
+            #expect(try run("c", count: 3, on: vm) == expected("c", count: 3))
+            try vm.rollback(to: checkpoint)
+            // A smaller and a larger program than the one that the rollback removed.
+            #expect(try run("d", count: 5 + round, on: vm) == expected("d", count: 5 + round))
+            #expect(try run("e", count: 300, on: vm) == expected("e", count: 300))
+            try vm.rollback(to: checkpoint)
+        }
+    }
+
     @Test("rollback recovers atomically after outOfFuel, outOfMemory, and uncaught JS exceptions")
     func transactionalRecoveryAfterErrors() throws {
         // A fixed-size old generation, so that the test reaches the out-of-memory state fast.

@@ -3297,6 +3297,22 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.mappedFuncSlots = newBuf
     }
 
+    /// Replaces the entries of the mapped functions with those of a checkpoint or a `.chsnap` file. All entries
+    /// after them become 0 again, because the next mapped module uses them (`loadMappedModuleLocked`).
+    func restoreMappedSlots(_ slots: [UInt32]) {
+        let oldCount = mappedSlotCount
+        mappedSlotCount = 0
+        ensureMappedSlotsCapacity(slots.count)
+        if let table = mappedFuncSlotsPtr {
+            for (i, slot) in slots.enumerated() { table[i] = slot }
+            if oldCount > slots.count {
+                table.advanced(by: slots.count).update(repeating: 0, count: oldCount - slots.count)
+            }
+        }
+        mappedSlotCount = slots.count
+        statePtr.pointee.mappedSlotCount = UInt32(slots.count)
+    }
+
     func allocModuleTables(
         stringCount: Int,
         atomCount: Int,

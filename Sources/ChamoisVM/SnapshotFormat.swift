@@ -2711,19 +2711,7 @@ private extension JSVM {
         funcCount = fCount
         statePtr.pointee.numFuncs = UInt32(fCount)
 
-        let slotsArr = try r.readU32Array()
-        mappedSlotCount = slotsArr.count
-        if mappedSlotCount > 0 {
-            ensureMappedSlotsCapacity(mappedSlotCount)
-            if let dst = mappedFuncSlotsPtr {
-                slotsArr.withUnsafeBufferPointer { buf in
-                    if let src = buf.baseAddress {
-                        memcpy(dst, src, mappedSlotCount * MemoryLayout<UInt32>.stride)
-                    }
-                }
-            }
-        }
-        statePtr.pointee.mappedSlotCount = UInt32(mappedSlotCount)
+        restoreMappedSlots(try r.readU32Array())
 
         let nameIds = try r.readU32Array()
         cachedFuncNameIds = nameIds.map { Int($0) }
