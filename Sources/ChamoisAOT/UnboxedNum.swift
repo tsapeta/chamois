@@ -4,7 +4,7 @@ import Foundation
 
 /// Guarded direct call target resolved inside an `UnboxedNumSpec`.
 enum UnboxedNumCallTarget: Equatable {
-    case unboxedFn(targetFnId: Int, ic: UInt32)
+    case unboxedFn(targetFnId: Int)
     case mathBuiltin(op: UnboxedMathOp, mathGlobalIC: UInt32, methodIC: UInt32)
 }
 
@@ -85,10 +85,17 @@ enum UnboxedMathOp: Equatable {
     }
 }
 
-struct UnboxedGlobalCheck: Hashable {
+/// The function that `ownerFnId` calls is in a global variable or in a captured variable (`source`).
+struct UnboxedCalleeCheck: Hashable {
     let ownerFnId: Int
-    let icIdx: UInt32
+    let source: LoopOperand
     let expectedTargetFnId: Int
+
+    /// Whether the check needs the closure of `ownerFnId`.
+    var readsClosure: Bool {
+        if case .global = source { return false }
+        return true
+    }
 }
 
 struct UnboxedMathCheck: Hashable {
@@ -113,12 +120,17 @@ struct UnboxedNumSpec {
     let consts: [Double]
     let reachable: [Bool]
     let callTargets: [Int: UnboxedNumCallTarget] // pc -> target
-    let directGlobalChecks: [UnboxedGlobalCheck]
+    let directCalleeChecks: [UnboxedCalleeCheck]
     let directMathChecks: [UnboxedMathCheck]
     let directCallees: Set<Int>
-    var transitiveGlobalChecks: [UnboxedGlobalCheck] = []
+    /// The other functions that the function calls with `CH_OP_TAIL_CALL`.
+    let tailCallees: Set<Int>
+    /// The checks of the call tree. A function is the target of a check before it is the owner of one.
+    var transitiveCalleeChecks: [UnboxedCalleeCheck] = []
     var transitiveMathChecks: [UnboxedMathCheck] = []
     var isCyclic: Bool = false
+
+    var hasGuards: Bool { !transitiveCalleeChecks.isEmpty || !transitiveMathChecks.isEmpty }
 }
 
 enum UnboxedNumOpt {
@@ -126,8 +138,13 @@ enum UnboxedNumOpt {
         case top
         case num
         case bool
-        case globalFn(targetFnId: Int, ic: UInt32)
+        /// `source` is nil for the function itself (the name of a function expression).
+        case function(targetFnId: Int, source: LoopOperand?)
+        /// The cell of a captured variable.
+        case cell(upvalue: Int)
         case globalMath(ic: UInt32)
+        /// A property of `Math` that strict code calls with `CH_OP_TAIL_CALL` (`return Math.floor(x)`).
+        case mathFunction(name: String, mathIC: UInt32, methodIC: UInt32)
         case bottom
 
         static func meet(_ a: ValKind, _ b: ValKind) -> ValKind {
@@ -141,7 +158,8 @@ enum UnboxedNumOpt {
     static func analyzeModule(
         _ module: BytecodeModule,
         compiled: [Bool],
-        globalCandidates: [String: [Int]]
+        globalCandidates: [String: [Int]],
+        upvalCandidates: [Int: [Int: [Int]]]
     ) -> [Int: UnboxedNumSpec] {
         let nf = module.functions.count
         var candidateIds = Set<Int>()
@@ -150,7 +168,7 @@ enum UnboxedNumOpt {
         for id in 0..<nf where compiled[id] {
             let fn = module.functions[id]
             guard !fn.isClassConstructor && !fn.isTopLevel && fn.generatorKind == 0 &&
-                  fn.numUpvalues == 0 && !fn.hasNonSimpleParams else { continue }
+                  !fn.hasNonSimpleParams else { continue }
             let np = Int(fn.numParams)
             guard np <= 8 && fn.numRegs <= 32 else { continue }
             let insts = decodeInstructions(fn.code)
@@ -182,7 +200,7 @@ enum UnboxedNumOpt {
                     case UInt32(CH_OP_JMP.rawValue), UInt32(CH_OP_JMP_FALSE.rawValue),
                          UInt32(CH_OP_JMP_TRUE.rawValue):
                         if ins.sbx < 0 { hasLoopOrCall = true }
-                    case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CALL_METHOD.rawValue):
+                    case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CALL_METHOD.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue):
                         hasLoopOrCall = true
                     default:
                         break
@@ -210,7 +228,8 @@ enum UnboxedNumOpt {
                     insts: decodedById[id]!,
                     module: module,
                     activeCandidates: candidateIds,
-                    globalCandidates: globalCandidates
+                    globalCandidates: globalCandidates,
+                    upvalCandidates: upvalCandidates[id] ?? [:]
                 ) {
                     specs[id] = spec
                 } else {
@@ -225,29 +244,26 @@ enum UnboxedNumOpt {
         while guardPruned {
             guardPruned = false
             for id in Array(specs.keys) {
-                var visited = Set<Int>()
-                var stack = [id]
-                var gChecks: [UnboxedGlobalCheck] = []
-                var gSeen = Set<UnboxedGlobalCheck>()
+                var visited: Set<Int> = [id]
+                var queue = [id]
+                var next = 0
+                var gChecks: [UnboxedCalleeCheck] = []
                 var mChecks: [UnboxedMathCheck] = []
-                var mSeen = Set<UnboxedMathCheck>()
-
-                while let cur = stack.popLast() {
-                    guard visited.insert(cur).inserted, let curSpec = specs[cur] else { continue }
-                    for gc in curSpec.directGlobalChecks where gSeen.insert(gc).inserted {
-                        gChecks.append(gc)
-                    }
-                    for mc in curSpec.directMathChecks where mSeen.insert(mc).inserted {
-                        mChecks.append(mc)
-                    }
-                    for callee in curSpec.directCallees {
-                        if specs[callee] != nil {
-                            stack.append(callee)
-                        }
+                while next < queue.count {
+                    let cur = specs[queue[next]]
+                    next += 1
+                    guard let cur else { continue }
+                    gChecks += cur.directCalleeChecks
+                    mChecks += cur.directMathChecks
+                    for check in cur.directCalleeChecks where visited.insert(check.expectedTargetFnId).inserted {
+                        queue.append(check.expectedTargetFnId)
                     }
                 }
 
-                if gChecks.count + mChecks.count > 12 {
+                // Functions that call each other with tail calls can do this any number of times. A helper would use
+                // the C stack for each call, stop at the depth limit, and start again.
+                let hasTailCycle = specs[id]?.tailCallees.contains { canReach(id, from: $0, specs: specs) } ?? false
+                if gChecks.count + mChecks.count > 12 || hasTailCycle {
                     specs.removeValue(forKey: id)
                     candidateIds.remove(id)
                     guardPruned = true
@@ -255,12 +271,12 @@ enum UnboxedNumOpt {
                 }
 
                 let cyclic = canReachCycle(from: id, specs: specs)
-                specs[id]?.transitiveGlobalChecks = gChecks
+                specs[id]?.transitiveCalleeChecks = gChecks
                 specs[id]?.transitiveMathChecks = mChecks
                 specs[id]?.isCyclic = cyclic
             }
             if guardPruned {
-                // Re-prune any caller whose callee was dropped for guard budget overflow.
+                // Remove the callers of the functions that were removed.
                 var recheck = true
                 while recheck {
                     recheck = false
@@ -275,6 +291,16 @@ enum UnboxedNumOpt {
         }
 
         return specs
+    }
+
+    private static func canReach(_ target: Int, from start: Int, specs: [Int: UnboxedNumSpec]) -> Bool {
+        var seen: Set<Int> = [start]
+        var stack = [start]
+        while let id = stack.popLast() {
+            if id == target { return true }
+            for callee in specs[id]?.directCallees ?? [] where seen.insert(callee).inserted { stack.append(callee) }
+        }
+        return false
     }
 
     private static func canReachCycle(from start: Int, specs: [Int: UnboxedNumSpec]) -> Bool {
@@ -301,7 +327,8 @@ enum UnboxedNumOpt {
         insts: [DecodedInst],
         module: BytecodeModule,
         activeCandidates: Set<Int>,
-        globalCandidates: [String: [Int]]
+        globalCandidates: [String: [Int]],
+        upvalCandidates: [Int: [Int]]
     ) -> UnboxedNumSpec? {
         let count = insts.count
         let nregs = Int(fn.numRegs)
@@ -353,6 +380,32 @@ enum UnboxedNumOpt {
         var stateOut = Array(repeating: topState, count: count)
         stateIn[0] = entryState
 
+        /// A captured variable that gets only one function in the module. The guards check it at run time.
+        func capturedFunction(_ u: Int, source: LoopOperand) -> ValKind {
+            guard let cands = upvalCandidates[u], cands.count == 1, activeCandidates.contains(cands[0]) else { return .bottom }
+            return .function(targetFnId: cands[0], source: source)
+        }
+
+        /// The function that a call instruction calls. A method has its receiver in register `b`, the other calls have
+        /// the function there.
+        func callTarget(_ ins: DecodedInst, _ state: [ValKind]) -> (target: UnboxedNumCallTarget, source: LoopOperand?)? {
+            func math(_ name: String, _ mathIC: UInt32, _ methodIC: UInt32) -> (UnboxedNumCallTarget, LoopOperand?)? {
+                UnboxedMathOp.match(name: name, argc: ins.c).map { (.mathBuiltin(op: $0, mathGlobalIC: mathIC, methodIC: methodIC), nil) }
+            }
+            switch state[ins.b] {
+            case .function(let target, let source) where ins.op != UInt32(CH_OP_CALL_METHOD.rawValue):
+                guard activeCandidates.contains(target), ins.c == Int(module.functions[target].numParams) else { return nil }
+                return (.unboxedFn(targetFnId: target), source)
+            case .mathFunction(let name, let mathIC, let methodIC) where ins.op == UInt32(CH_OP_TAIL_CALL.rawValue):
+                return math(name, mathIC, methodIC)
+            case .globalMath(let mathIC) where ins.op == UInt32(CH_OP_CALL_METHOD.rawValue):
+                guard Int(ins.extAtom) < module.atoms.count else { return nil }
+                return math(module.atoms[Int(ins.extAtom)], mathIC, ins.extIC)
+            default:
+                return nil
+            }
+        }
+
         func transfer(_ ins: DecodedInst, _ inS: [ValKind]) -> [ValKind]? {
             var out = inS
             let a = ins.a, b = ins.b, c = ins.c
@@ -375,13 +428,7 @@ enum UnboxedNumOpt {
                  UInt32(CH_OP_BIT_OR.rawValue), UInt32(CH_OP_BIT_XOR.rawValue),
                  UInt32(CH_OP_SHL.rawValue), UInt32(CH_OP_SHR.rawValue),
                  UInt32(CH_OP_USHR.rawValue):
-                if inS[b] == .bottom || inS[c] == .bottom || inS[b] == .bool || inS[c] == .bool {
-                    return nil
-                }
-                if case .globalFn = inS[b] { return nil }
-                if case .globalFn = inS[c] { return nil }
-                if case .globalMath = inS[b] { return nil }
-                if case .globalMath = inS[c] { return nil }
+                if (inS[b] != .num && inS[b] != .top) || (inS[c] != .num && inS[c] != .top) { return nil }
                 out[a] = .num
             case UInt32(CH_OP_NEG.rawValue), UInt32(CH_OP_BIT_NOT.rawValue):
                 if inS[b] != .num && inS[b] != .top { return nil }
@@ -409,28 +456,29 @@ enum UnboxedNumOpt {
                 } else if let cands = globalCandidates[atomName],
                           cands.count == 1,
                           activeCandidates.contains(cands[0]) {
-                    out[a] = .globalFn(targetFnId: cands[0], ic: ins.extIC)
+                    out[a] = .function(targetFnId: cands[0], source: .global(ic: ins.extIC))
                 } else {
                     out[a] = .bottom
                 }
-            case UInt32(CH_OP_CALL.rawValue):
-                guard case .globalFn(let tid, _) = inS[b] else { return nil }
-                guard activeCandidates.contains(tid),
-                      c == Int(module.functions[tid].numParams) else { return nil }
-                for k in 0..<c {
-                    let ak = inS[b + 1 + k]
-                    if ak != .num && ak != .top { return nil }
+            case UInt32(CH_OP_LOAD_THIS.rawValue):
+                out[a] = b == 2 ? .function(targetFnId: fnId, source: nil) : .bottom
+            case UInt32(CH_OP_GET_UPVAL.rawValue):
+                // The next instruction says if the variable has a cell.
+                let hasCell = pcToIdx[ins.pc + ins.len].map { insts[$0].op == UInt32(CH_OP_LOAD_CELL.rawValue) && insts[$0].b == a } ?? false
+                if hasCell {
+                    out[a] = .cell(upvalue: b)
+                } else {
+                    out[a] = capturedFunction(b, source: .upvalue(b))
                 }
-                out[a] = .num
-            case UInt32(CH_OP_CALL_METHOD.rawValue):
-                guard case .globalMath = inS[b] else { return nil }
-                let atomIdx = Int(ins.extAtom)
-                guard atomIdx < module.atoms.count,
-                      UnboxedMathOp.match(name: module.atoms[atomIdx], argc: c) != nil else { return nil }
-                for k in 0..<c {
-                    let ak = inS[b + 1 + k]
-                    if ak != .num && ak != .top { return nil }
-                }
+            case UInt32(CH_OP_LOAD_CELL.rawValue):
+                guard case .cell(let u) = inS[b] else { return nil }
+                out[a] = capturedFunction(u, source: .upvalueCell(u))
+            case UInt32(CH_OP_GET_PROP.rawValue):
+                guard case .globalMath(let mathIC) = inS[b], Int(ins.extAtom) < module.atoms.count else { return nil }
+                out[a] = .mathFunction(name: module.atoms[Int(ins.extAtom)], mathIC: mathIC, methodIC: ins.extIC)
+            case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CALL_METHOD.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue):
+                guard callTarget(ins, inS) != nil,
+                      callArguments(ins).allSatisfy({ inS[$0] == .num || inS[$0] == .top }) else { return nil }
                 out[a] = .num
             case UInt32(CH_OP_RET.rawValue):
                 if inS[a] != .num && inS[a] != .top { return nil }
@@ -476,11 +524,11 @@ enum UnboxedNumOpt {
         // Final strict validation pass + call target collection (ensures no `.top` or `.bottom`
         // inputs remain on any reachable instruction and at least one reachable RET exists).
         var callTargets: [Int: UnboxedNumCallTarget] = [:]
-        var directGlobalChecks: [UnboxedGlobalCheck] = []
-        var directGlobalSeen = Set<UnboxedGlobalCheck>()
+        var directCalleeChecks: [UnboxedCalleeCheck] = []
         var directMathChecks: [UnboxedMathCheck] = []
         var directMathSeen = Set<UnboxedMathCheck>()
         var directCallees = Set<Int>()
+        var tailCallees = Set<Int>()
         var sawReachableRet = false
 
         for i in 0..<count where reachable[i] {
@@ -506,31 +554,25 @@ enum UnboxedNumOpt {
                 guard inS[ins.b] == .num || inS[ins.b] == .bool else { return nil }
             case UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue):
                 guard inS[ins.a] == .num || inS[ins.a] == .bool else { return nil }
-            case UInt32(CH_OP_CALL.rawValue):
-                guard case .globalFn(let tid, let ic) = inS[ins.b],
-                      activeCandidates.contains(tid),
-                      ins.c == Int(module.functions[tid].numParams) else { return nil }
-                for k in 0..<ins.c {
-                    guard inS[ins.b + 1 + k] == .num else { return nil }
-                }
-                callTargets[ins.pc] = .unboxedFn(targetFnId: tid, ic: ic)
-                let chk = UnboxedGlobalCheck(ownerFnId: fnId, icIdx: ic, expectedTargetFnId: tid)
-                if directGlobalSeen.insert(chk).inserted {
-                    directGlobalChecks.append(chk)
-                }
-                directCallees.insert(tid)
-            case UInt32(CH_OP_CALL_METHOD.rawValue):
-                guard case .globalMath(let mathIC) = inS[ins.b] else { return nil }
-                let atomIdx = Int(ins.extAtom)
-                guard atomIdx < module.atoms.count,
-                      let op = UnboxedMathOp.match(name: module.atoms[atomIdx], argc: ins.c) else { return nil }
-                for k in 0..<ins.c {
-                    guard inS[ins.b + 1 + k] == .num else { return nil }
-                }
-                callTargets[ins.pc] = .mathBuiltin(op: op, mathGlobalIC: mathIC, methodIC: ins.extIC)
-                let chk = UnboxedMathCheck(ownerFnId: fnId, mathGlobalIC: mathIC, methodIC: ins.extIC, op: op)
-                if directMathSeen.insert(chk).inserted {
-                    directMathChecks.append(chk)
+            case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CALL_METHOD.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue):
+                guard let (target, source) = callTarget(ins, inS), callArguments(ins).allSatisfy({ inS[$0] == .num }) else { return nil }
+                callTargets[ins.pc] = target
+                switch target {
+                case .unboxedFn(let targetFnId):
+                    if let source {
+                        let check = UnboxedCalleeCheck(ownerFnId: fnId, source: source, expectedTargetFnId: targetFnId)
+                        if !directCalleeChecks.contains(check) { directCalleeChecks.append(check) }
+                    }
+                    // A tail call of the function itself is a loop.
+                    if ins.op != UInt32(CH_OP_TAIL_CALL.rawValue) {
+                        directCallees.insert(targetFnId)
+                    } else if targetFnId != fnId {
+                        directCallees.insert(targetFnId)
+                        tailCallees.insert(targetFnId)
+                    }
+                case .mathBuiltin(let op, let mathIC, let methodIC):
+                    let check = UnboxedMathCheck(ownerFnId: fnId, mathGlobalIC: mathIC, methodIC: methodIC, op: op)
+                    if directMathSeen.insert(check).inserted { directMathChecks.append(check) }
                 }
             case UInt32(CH_OP_RET.rawValue):
                 guard inS[ins.a] == .num else { return nil }
@@ -550,13 +592,20 @@ enum UnboxedNumOpt {
             consts: fn.consts,
             reachable: reachable,
             callTargets: callTargets,
-            directGlobalChecks: directGlobalChecks,
+            directCalleeChecks: directCalleeChecks,
             directMathChecks: directMathChecks,
-            directCallees: directCallees
+            directCallees: directCallees,
+            tailCallees: tailCallees
         )
     }
 
     // MARK: - C11 Emission
+
+    /// The registers of the arguments of a call.
+    private static func callArguments(_ ins: DecodedInst) -> Range<Int> {
+        let first = ins.b + (ins.op == UInt32(CH_OP_TAIL_CALL.rawValue) ? 2 : 1)
+        return first..<first + ins.c
+    }
 
     private static func signatureHeader(_ spec: UnboxedNumSpec, prefix: String) -> String {
         let storage = (!spec.isCyclic && spec.insts.count <= 64) ? "static inline" : "static"
@@ -605,12 +654,19 @@ enum UnboxedNumOpt {
                 labelPcs.insert(ins.pc + ins.len + ins.sbx)
             }
         }
+        let loopTops = Set(spec.insts.filter { $0.op == UInt32(CH_OP_JMP.rawValue) && $0.sbx < 0 }.map { $0.pc + $0.len + $0.sbx })
+        func isSelfTailCall(_ ins: DecodedInst) -> Bool {
+            ins.op == UInt32(CH_OP_TAIL_CALL.rawValue) && spec.callTargets[ins.pc] == .unboxedFn(targetFnId: spec.fnId)
+        }
+        if zip(spec.insts, spec.reachable).contains(where: { $1 && isSelfTailCall($0) }) { out += "L_un_start:;\n" }
         for (i, ins) in spec.insts.enumerated() where spec.reachable[i] {
             if labelPcs.contains(ins.pc) {
                 out += "L_un_\(ins.pc):\n"
+                if loopTops.contains(ins.pc) { LoopOpt.emitHelperLoop(spec, allSpecs: allSpecs, loopTopPc: ins.pc, into: &out) }
             }
             switch ins.op {
-            case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_GET_GLOBAL.rawValue):
+            case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_GET_GLOBAL.rawValue), UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue),
+                 UInt32(CH_OP_LOAD_THIS.rawValue), UInt32(CH_OP_GET_PROP.rawValue):
                 break
             case UInt32(CH_OP_LOAD_CONST.rawValue):
                 let bits = spec.consts[ins.bx].bitPattern
@@ -671,22 +727,18 @@ enum UnboxedNumOpt {
                 out += "    if (d\(ins.a) == 0.0 || isnan(d\(ins.a))) goto L_un_\(ins.pc + ins.len + ins.sbx);\n"
             case UInt32(CH_OP_JMP_TRUE.rawValue):
                 out += "    if (d\(ins.a) != 0.0 && !isnan(d\(ins.a))) goto L_un_\(ins.pc + ins.len + ins.sbx);\n"
-            case UInt32(CH_OP_CALL.rawValue):
-                if case .unboxedFn(let tid, _) = spec.callTargets[ins.pc], let calleeSpec = allSpecs[tid] {
-                    var args = (0..<ins.c).map { "d\(ins.b + 1 + $0)" }
-                    if calleeSpec.isCyclic {
-                        args.append("_depth - 1")
-                        args.append("_ovf")
-                    }
-                    out += "    d\(ins.a) = \(prefix)_unboxed_\(tid)(\(args.joined(separator: ", ")));\n"
-                    if calleeSpec.isCyclic {
-                        out += "    if (__builtin_expect(*_ovf, 0)) return 0.0;\n"
-                    }
-                }
-            case UInt32(CH_OP_CALL_METHOD.rawValue):
-                if case .mathBuiltin(let op, _, _) = spec.callTargets[ins.pc] {
-                    let args = (0..<ins.c).map { "d\(ins.b + 1 + $0)" }
+            case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CALL_METHOD.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue):
+                var args = callArguments(ins).map { "d\($0)" }
+                if isSelfTailCall(ins) {
+                    // Strict code can do this any number of times, so it must not use the C stack.
+                    let copies = args.enumerated().map { "double _a\($0.offset) = \($0.element);" } + args.indices.map { "d\($0) = _a\($0);" }
+                    out += "    { \(copies.joined(separator: " ")) goto L_un_start; }\n"
+                } else if case .mathBuiltin(let op, _, _) = spec.callTargets[ins.pc] {
                     out += "    d\(ins.a) = \(op.emitExpr(args));\n"
+                } else if case .unboxedFn(let tid) = spec.callTargets[ins.pc], let calleeSpec = allSpecs[tid] {
+                    if calleeSpec.isCyclic { args += ["_depth - 1", "_ovf"] }
+                    out += "    d\(ins.a) = \(prefix)_unboxed_\(tid)(\(args.joined(separator: ", ")));\n"
+                    if calleeSpec.isCyclic { out += "    if (__builtin_expect(*_ovf, 0)) return 0.0;\n" }
                 }
             case UInt32(CH_OP_RET.rawValue):
                 out += "    return d\(ins.a);\n"
@@ -699,23 +751,45 @@ enum UnboxedNumOpt {
     }
 
     /// Emit transitive PIC guards setting `okVar = 0` on any mismatch.
-    /// Expects `vm`, `cage`, and `baseFnExpr` (`fp->fnId - curFnId`) in scope.
+    /// Expects `vm`, `cage`, and `baseFnExpr` (`fp->fnId - curFnId`) in scope. `rootClosure` is the offset of the
+    /// closure of `spec`.
+    // @ref LLP 0004#numeric-helpers -- one function can have closures with different captured variables
     static func emitTransitiveGuards(
         _ spec: UnboxedNumSpec,
         baseFnExpr: String,
+        rootClosure: String,
         okVar: String,
         indent: String,
         into out: inout String
     ) {
-        if spec.transitiveGlobalChecks.isEmpty && spec.transitiveMathChecks.isEmpty {
-            return
-        }
+        if !spec.hasGuards { return }
         out += "\(indent)uint32_t _ubBase = \(baseFnExpr);\n"
-        for (i, gc) in spec.transitiveGlobalChecks.enumerated() {
+        // The functions whose captured variables the checks read. Each one must always be the same closure.
+        let closureOwners = Set(spec.transitiveCalleeChecks.filter(\.readsClosure).map(\.ownerFnId))
+        for id in closureOwners.sorted() {
+            out += "\(indent)uint32_t _ubCl\(id) = \(id == spec.fnId ? rootClosure : "0u");\n"
+        }
+        var known: Set<Int> = [spec.fnId]
+        for (i, check) in spec.transitiveCalleeChecks.enumerated() {
+            let target = check.expectedTargetFnId
             out += "\(indent)if (__builtin_expect(\(okVar), 1)) {\n"
-            out += "\(indent)    ChPic4 *_gics\(i) = vm->funcs[_ubBase + \(gc.ownerFnId)u].ics;\n"
-            out += "\(indent)    uint64_t _ugv\(i) = CH_ETAG_UNDEFINED;\n"
-            out += "\(indent)    if (__builtin_expect(_gics\(i) == NULL || !ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &_gics\(i)[\(gc.icIdx)], &_ugv\(i)) || !ch_is_closure(_ugv\(i)) || ch_closure_fn_id(cage, _ugv\(i)) != _ubBase + \(gc.expectedTargetFnId)u, 0)) { \(okVar) = 0; }\n"
+            if case .global(let ic) = check.source {
+                out += "\(indent)    ChPic4 *_gics\(i) = vm->funcs[_ubBase + \(check.ownerFnId)u].ics;\n"
+                out += "\(indent)    uint64_t _ugv\(i) = CH_ETAG_UNDEFINED;\n"
+                out += "\(indent)    if (__builtin_expect(_gics\(i) == NULL || !ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &_gics\(i)[\(ic)], &_ugv\(i)), 0)) \(okVar) = 0;\n"
+            } else {
+                check.source.emitLoad(into: "_ugv\(i)", ok: okVar, closure: "_ubCl\(check.ownerFnId)", indent: indent + "    ", to: &out)
+            }
+            var condition = "!ch_is_closure(_ugv\(i)) || ch_closure_fn_id(cage, _ugv\(i)) != _ubBase + \(target)u"
+            var update = ""
+            if closureOwners.contains(target) {
+                if known.insert(target).inserted {
+                    update = " else _ubCl\(target) = ch_as_ptr(_ugv\(i));"
+                } else {
+                    condition += " || ch_as_ptr(_ugv\(i)) != _ubCl\(target)"
+                }
+            }
+            out += "\(indent)    if (__builtin_expect(\(condition), 0)) { \(okVar) = 0; }\(update)\n"
             out += "\(indent)}\n"
         }
         for (i, mc) in spec.transitiveMathChecks.enumerated() {
@@ -735,10 +809,10 @@ enum UnboxedNumOpt {
         }
         out += "    /* Unboxed numeric entry guard (100% sound via runtime tag, debug & PIC checks) */\n"
         out += "    if (__builtin_expect(\(condParts.joined(separator: " && ")), 1)) {\n"
-        let hasGuards = !spec.transitiveGlobalChecks.isEmpty || !spec.transitiveMathChecks.isEmpty
+        let hasGuards = spec.hasGuards
         if hasGuards {
             out += "        int _ubOk = 1;\n"
-            emitTransitiveGuards(spec, baseFnExpr: "_curFnId - \(spec.fnId)u", okVar: "_ubOk", indent: "        ", into: &out)
+            emitTransitiveGuards(spec, baseFnExpr: "_curFnId - \(spec.fnId)u", rootClosure: "_curClOff", okVar: "_ubOk", indent: "        ", into: &out)
             out += "        if (__builtin_expect(_ubOk, 1)) {\n"
         }
         let bodyIndent = hasGuards ? "            " : "        "

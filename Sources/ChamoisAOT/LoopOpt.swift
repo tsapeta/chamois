@@ -741,42 +741,89 @@ enum LoopOpt {
         )
     }
 
-    /// Analyze whether a read-only `InlineLeafSpec` is a straight-line exact-int64 computation
-    /// (stopping at first `RET`), enabling NEON-vectorizable `int64_t` hoisted call loops.
-    private static func analyzeInt64Leaf(_ spec: InlineLeafSpec) -> (insts: [DecodedInst], retReg: Int)? {
-        guard !spec.allocates else { return nil }
-        var undefRegs: Set<Int> = []
-        var live: [DecodedInst] = []
-        for ins in spec.insts {
-            switch ins.op {
-            case UInt32(CH_OP_NOP.rawValue):
-                break
-            case UInt32(CH_OP_LOAD_IMM.rawValue):
-                undefRegs.insert(ins.a)
-            case UInt32(CH_OP_LOAD_INT.rawValue):
-                undefRegs.remove(ins.a)
-                live.append(ins)
-            case UInt32(CH_OP_MOVE.rawValue):
-                guard !undefRegs.contains(ins.b) else { return nil }
-                undefRegs.remove(ins.a)
-                live.append(ins)
-            case UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue),
-                 UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue),
-                 UInt32(CH_OP_BIT_XOR.rawValue):
-                guard !undefRegs.contains(ins.b) && !undefRegs.contains(ins.c) else { return nil }
-                undefRegs.remove(ins.a)
-                live.append(ins)
-            case UInt32(CH_OP_RET.rawValue):
-                guard !undefRegs.contains(ins.a) else { return nil }
-                return (live, ins.a)
-            default:
-                return nil
+    /// A function without branches that calculates only with integers, so a loop can contain its instructions
+    /// with `int64_t` values (Clang can vectorize them).
+    private struct Int64Leaf {
+        let insts: [DecodedInst]
+        let result: Int
+        let numRegs: Int
+
+        /// `insts` are all instructions of the function. Those after the first `RET` never run.
+        init?(_ insts: [DecodedInst], numRegs: Int) {
+            var undefRegs: Set<Int> = []
+            var live: [DecodedInst] = []
+            for ins in insts {
+                switch ins.op {
+                case UInt32(CH_OP_NOP.rawValue):
+                    break
+                case UInt32(CH_OP_LOAD_IMM.rawValue):
+                    undefRegs.insert(ins.a)
+                case UInt32(CH_OP_LOAD_INT.rawValue):
+                    undefRegs.remove(ins.a)
+                    live.append(ins)
+                case UInt32(CH_OP_MOVE.rawValue):
+                    guard !undefRegs.contains(ins.b) else { return nil }
+                    undefRegs.remove(ins.a)
+                    live.append(ins)
+                case UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue),
+                     UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue),
+                     UInt32(CH_OP_BIT_XOR.rawValue):
+                    guard !undefRegs.contains(ins.b) && !undefRegs.contains(ins.c) else { return nil }
+                    undefRegs.remove(ins.a)
+                    live.append(ins)
+                case UInt32(CH_OP_RET.rawValue):
+                    guard !undefRegs.contains(ins.a) else { return nil }
+                    self.insts = live
+                    self.result = ins.a
+                    self.numRegs = numRegs
+                    return
+                default:
+                    return nil
+                }
             }
+            return nil
         }
-        return nil
     }
 
     // MARK: - C11 Emission for Specialized Loops
+
+    /// Where the code around a numeric loop keeps the registers.
+    enum Registers {
+        /// `uint64_t r<n>` with boxed values, in the native code of a function.
+        case boxed
+        /// `double d<n>`, in the helper of an `UnboxedNumSpec`. All values are numbers.
+        case unboxed
+
+        func number(_ r: Int) -> String {
+            switch self {
+            case .boxed: "ch_u64_to_f64(r\(r))"
+            case .unboxed: "d\(r)"
+            }
+        }
+
+        func store(_ value: String, in r: Int) -> String {
+            switch self {
+            case .boxed: "r\(r) = ch_f64_to_u64(\(value));"
+            case .unboxed: "d\(r) = \(value);"
+            }
+        }
+
+        /// The end of a loop: its condition is false.
+        func exit(_ loop: NumericLoop) -> String {
+            switch self {
+            case .boxed: "r\(loop.condReg) = CH_ETAG_FALSE; goto L_pc_\(loop.afterPc);"
+            case .unboxed: "d\(loop.condReg) = 0.0; goto L_un_\(loop.afterPc);"
+            }
+        }
+
+        /// A C condition: the loop can start.
+        func entryCheck(_ loop: NumericLoop) -> String {
+            switch self {
+            case .boxed: "__builtin_expect(\((["!vm->hasFuelLimit"] + loop.liveIn.map { "ch_is_number(r\($0))" }).joined(separator: " && ")), 1)"
+            case .unboxed: "1"
+            }
+        }
+    }
 
     /// Emits the loads of the variables of a numeric loop as `double _n<k>`, and opens a block that runs
     /// when all of them are numbers. The caller closes it.
@@ -793,14 +840,14 @@ enum LoopOpt {
     }
 
     /// Writes the registers back after a numeric loop with the C variables `<prefix><register>`.
-    private static func emitWriteBack(_ loop: NumericLoop, prefix: String, indent: String, into out: inout String) {
+    private static func emitWriteBack(_ loop: NumericLoop, prefix: String, registers: Registers, indent: String, into out: inout String) {
         for r in loop.written where !loop.keptWithoutStep.contains(r) {
-            out += "\(indent)r\(r) = ch_f64_to_u64((double)\(prefix)\(r));\n"
+            out += "\(indent)\(registers.store("(double)\(prefix)\(r)", in: r))\n"
         }
         if !loop.keptWithoutStep.isEmpty {
             out += "\(indent)if (_stepped) {\n"
             for r in loop.keptWithoutStep.sorted() {
-                out += "\(indent)    r\(r) = ch_f64_to_u64((double)\(prefix)\(r));\n"
+                out += "\(indent)    \(registers.store("(double)\(prefix)\(r)", in: r))\n"
             }
             out += "\(indent)}\n"
         }
@@ -813,8 +860,8 @@ enum LoopOpt {
     }
 
     /// The start values of a numeric loop with integers, as `double _in<register>`.
-    private static func emitIntegerInputs(_ loop: NumericLoop, indent: String, into out: inout String) {
-        for r in loop.liveIn { out += "\(indent)double _in\(r) = ch_u64_to_f64(r\(r));\n" }
+    private static func emitIntegerInputs(_ loop: NumericLoop, registers: Registers, indent: String, into out: inout String) {
+        for r in loop.liveIn { out += "\(indent)double _in\(r) = \(registers.number(r));\n" }
     }
 
     private static func usedVariables(_ insts: [DecodedInst]) -> [Int] {
@@ -901,97 +948,141 @@ enum LoopOpt {
         out += "\(indent)}\n"
     }
 
-    private static func emitPureNumericLoop(_ loop: NumericLoop, fnConsts: [Double], into out: inout String) {
+    /// The integers that a numeric loop without calls can use instead of `double` values.
+    private enum IntegerVersion {
+        /// `int32_t`, with a check for an overflow in each addition.
+        case checked32
+        /// `int64_t`, when the C condition `bound` is true at the start of the loop.
+        case exact64(bound: String)
+    }
+
+    private static func integerVersion(_ loop: NumericLoop, consts: [Double]) -> IntegerVersion? {
         let insts = Array(loop.header.dropLast()) + loop.body
-        let variables = usedVariables(insts)
-        let integerNames = loop.liveIn.map { "_in\($0)" } + variables.map { "_n\($0)" }
-        let isLessThan = loop.header.last?.op == UInt32(CH_OP_LT.rawValue)
-        let steppedDecl = loop.keptWithoutStep.isEmpty ? "" : "int _stepped = 0; "
-        out += "    /* Specialized unboxed numeric loop @pc \(loop.loopTopPc) */\n"
-        out += "    if (__builtin_expect(\((["!vm->hasFuelLimit"] + loop.liveIn.map { "ch_is_number(r\($0))" }).joined(separator: " && ")), 1)) {\n"
-        emitNumericVariables(loop, code: insts, indent: "        ", into: &out)
+        guard let cmp = loop.header.last, cmp.op == UInt32(CH_OP_LT.rawValue), usesOnly(insts, shifts: true, consts: consts) else { return nil }
 
         // Loop-carried bitwise+add loops (e.g. `h = (h ^ (i & 255)) + ...`): keeping a live-in written
         // non-counter accumulator in `int32_t` with `__builtin_add_overflow` eliminates ARM64 `sxtw`
         // sign-extension on the loop-carried dependency chain (2 cycles vs 4 cycles), while pure reduction
         // loops like `s += i & 1` stay on the NEON-vectorizable `int64_t` path.
-        let liveInWritten = loop.liveIn.filter { loop.written.contains($0) }
-        let preferInt32Bitwise: Bool = {
-            guard isLessThan, usesOnly(insts, shifts: true, consts: fnConsts), let cmp = loop.header.last else { return false }
-            let stateRegs = Set(liveInWritten.filter { $0 != cmp.b })
-            guard !stateRegs.isEmpty else { return false }
-            var aliases: [Int: Int] = [:]
-            for ins in loop.body {
-                switch ins.op {
-                case UInt32(CH_OP_MOVE.rawValue):
-                    aliases[ins.a] = aliases[ins.b] ?? ins.b
-                case UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue),
-                     UInt32(CH_OP_BIT_XOR.rawValue), UInt32(CH_OP_SHL.rawValue),
-                     UInt32(CH_OP_SHR.rawValue):
-                    let rb = aliases[ins.b] ?? ins.b
-                    let rc = aliases[ins.c] ?? ins.c
-                    if stateRegs.contains(rb) || stateRegs.contains(rc) { return true }
-                    aliases.removeValue(forKey: ins.a)
-                default:
-                    aliases.removeValue(forKey: ins.a)
-                }
+        let stateRegs = Set(loop.liveIn.filter { loop.written.contains($0) && $0 != cmp.b })
+        var aliases: [Int: Int] = [:]
+        for ins in loop.body {
+            switch ins.op {
+            case UInt32(CH_OP_MOVE.rawValue):
+                aliases[ins.a] = aliases[ins.b] ?? ins.b
+            case UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue),
+                 UInt32(CH_OP_BIT_XOR.rawValue), UInt32(CH_OP_SHL.rawValue),
+                 UInt32(CH_OP_SHR.rawValue):
+                if stateRegs.contains(aliases[ins.b] ?? ins.b) || stateRegs.contains(aliases[ins.c] ?? ins.c) { return .checked32 }
+                aliases.removeValue(forKey: ins.a)
+            default:
+                aliases.removeValue(forKey: ins.a)
             }
-            return false
-        }()
+        }
+        // 64-bit integers (Clang can vectorize the loop) when all inputs are 32-bit integers and no value
+        // can become larger than 2^53.
+        guard usesOnly(insts, shifts: false, consts: consts) else { return nil }
+        return IntegerLoopBound.condition(
+            header: loop.header, beforeCall: loop.body, liveIn: loop.liveIn, written: loop.written, consts: consts,
+            register: { "_in\($0)" }, variable: { "_n\($0)" }
+        ).map { .exact64(bound: $0) }
+    }
+
+    private static func emitPureNumericLoop(_ loop: NumericLoop, fnConsts: [Double], registers: Registers = .boxed, into out: inout String) {
+        let insts = Array(loop.header.dropLast()) + loop.body
+        let integerNames = loop.liveIn.map { "_in\($0)" } + usedVariables(insts).map { "_n\($0)" }
+        let steppedDecl = loop.keptWithoutStep.isEmpty ? "" : "int _stepped = 0; "
+        out += "    /* Specialized unboxed numeric loop @pc \(loop.loopTopPc) */\n"
+        out += "    if (\(registers.entryCheck(loop))) {\n"
+        emitNumericVariables(loop, code: insts, indent: "        ", into: &out)
 
         let i2 = "            ", i3 = "                "
-        if preferInt32Bitwise {
-            emitIntegerInputs(loop, indent: i2, into: &out)
+        switch integerVersion(loop, consts: fnConsts) {
+        case .checked32:
+            let state = loop.liveIn.filter { loop.written.contains($0) }
+            emitIntegerInputs(loop, registers: registers, indent: i2, into: &out)
             out += "\(i2)if (__builtin_expect(\(int32Check(integerNames)), 1)) {\n"
             for r in loop.allRegs {
                 out += "\(i3)int32_t _k\(r) = \(loop.liveIn.contains(r) ? "(int32_t)_in\(r)" : "0"); (void)_k\(r);\n"
             }
-            for r in liveInWritten { out += "\(i3)int32_t _sv\(r) = _k\(r);\n" }
+            for r in state { out += "\(i3)int32_t _sv\(r) = _k\(r);\n" }
             out += "\(i3)\(steppedDecl)int _ovf = 0;\n"
             let cmp = loop.header.last!
             out += "\(i3)for (;;) {\n"
-            for r in liveInWritten { out += "\(i3)    _sv\(r) = _k\(r);\n" }
+            for r in state { out += "\(i3)    _sv\(r) = _k\(r);\n" }
             for ins in loop.header.dropLast() { emitUnboxedInt32Inst(ins, fnConsts: fnConsts, into: &out, indent: i3 + "    ") }
             out += "\(i3)    if (!(_k\(cmp.b) < _k\(cmp.c))) break;\n"
             for ins in loop.body { emitUnboxedInt32Inst(ins, fnConsts: fnConsts, into: &out, indent: i3 + "    ") }
             if !loop.keptWithoutStep.isEmpty { out += "\(i3)    _stepped = 1;\n" }
             out += "\(i3)}\n"
             out += "\(i3)if (__builtin_expect(!_ovf, 1)) {\n"
-            emitWriteBack(loop, prefix: "_k", indent: i3 + "    ", into: &out)
-            out += "\(i3)    r\(loop.condReg) = CH_ETAG_FALSE;\n"
-            out += "\(i3)    goto L_pc_\(loop.afterPc);\n"
+            emitWriteBack(loop, prefix: "_k", registers: registers, indent: i3 + "    ", into: &out)
+            out += "\(i3)    \(registers.exit(loop))\n"
             out += "\(i3)}\n"
-            for r in liveInWritten { out += "\(i3)r\(r) = ch_f64_to_u64((double)_sv\(r));\n" }
+            for r in state { out += "\(i3)\(registers.store("(double)_sv\(r)", in: r))\n" }
             out += "\(i2)}\n"
-        } else if usesOnly(insts, shifts: false, consts: fnConsts),
-                  let bound = IntegerLoopBound.condition(
-                      header: loop.header, beforeCall: loop.body, liveIn: loop.liveIn, written: loop.written, consts: fnConsts,
-                      register: { "_in\($0)" }, variable: { "_n\($0)" }) {
-            // 64-bit integers (Clang can vectorize the loop) when all inputs are 32-bit integers and no
-            // value can become larger than 2^53.
-            emitIntegerInputs(loop, indent: i2, into: &out)
+        case .exact64(let bound):
+            emitIntegerInputs(loop, registers: registers, indent: i2, into: &out)
             out += "\(i2)if (__builtin_expect(\(int32Check(integerNames)) && \(bound), 1)) {\n"
             for r in loop.allRegs {
                 out += "\(i3)int64_t _i\(r) = \(loop.liveIn.contains(r) ? "(int64_t)_in\(r)" : "0"); (void)_i\(r);\n"
             }
             if !steppedDecl.isEmpty { out += "\(i3)\(steppedDecl)\n" }
             emitSteps(loop, prefix: "_i", indent: i3, into: &out) { emitUnboxedInt64Inst($0, fnConsts: fnConsts, into: &$1, indent: $2) }
-            emitWriteBack(loop, prefix: "_i", indent: i3, into: &out)
-            out += "\(i3)r\(loop.condReg) = CH_ETAG_FALSE;\n"
-            out += "\(i3)goto L_pc_\(loop.afterPc);\n"
+            emitWriteBack(loop, prefix: "_i", registers: registers, indent: i3, into: &out)
+            out += "\(i3)\(registers.exit(loop))\n"
             out += "\(i2)}\n"
+        case nil:
+            break
         }
 
         for r in loop.allRegs {
-            out += "\(i2)double _d\(r) = \(loop.liveIn.contains(r) ? "ch_u64_to_f64(r\(r))" : "0.0"); (void)_d\(r);\n"
+            out += "\(i2)double _d\(r) = \(loop.liveIn.contains(r) ? registers.number(r) : "0.0"); (void)_d\(r);\n"
         }
         if !steppedDecl.isEmpty { out += "\(i2)\(steppedDecl)\n" }
-        emitSteps(loop, prefix: "_d", indent: i2, into: &out) { emitUnboxedNumericInst($0, into: &$1, indent: $2) }
-        emitWriteBack(loop, prefix: "_d", indent: i2, into: &out)
-        out += "\(i2)r\(loop.condReg) = CH_ETAG_FALSE;\n"
-        out += "\(i2)goto L_pc_\(loop.afterPc);\n"
+        emitSteps(loop, prefix: "_d", indent: i2, into: &out) { emitUnboxedNumericInst($0, fnConsts: fnConsts, into: &$1, indent: $2) }
+        emitWriteBack(loop, prefix: "_d", registers: registers, indent: i2, into: &out)
+        out += "\(i2)\(registers.exit(loop))\n"
         out += "        }\n"
         out += "    }\n"
+    }
+
+    /// A C condition for the `int64_t` version of a loop with a call of a small function, or nil.
+    private static func integerCallBound(_ loop: NumericLoop, call: CallInLoop, leaf: Int64Leaf, consts: [Double]) -> String? {
+        let insts = Array(loop.header.dropLast()) + loop.body + call.after
+        guard loop.header.last?.op == UInt32(CH_OP_LT.rawValue), usesOnly(insts, shifts: false, consts: consts) else { return nil }
+        return IntegerLoopBound.condition(
+            header: loop.header, beforeCall: loop.body, call: (call.inst, leaf.insts, leaf.result), afterCall: call.after,
+            liveIn: loop.liveIn, written: loop.written, consts: consts, register: { "_in\($0)" }, variable: { "_n\($0)" })
+    }
+
+    /// The `int64_t` version of a loop with a call: the C code contains the instructions of the called function.
+    private static func emitIntegerCallLoop(
+        _ loop: NumericLoop, call: CallInLoop, leaf: Int64Leaf, bound: String, fnConsts: [Double], registers: Registers,
+        indent: String, into out: inout String
+    ) {
+        let insts = Array(loop.header.dropLast()) + loop.body + call.after
+        let integerNames = loop.liveIn.map { "_in\($0)" } + usedVariables(insts).map { "_n\($0)" }
+        let inner = indent + "    "
+        emitIntegerInputs(loop, registers: registers, indent: indent, into: &out)
+        out += "\(indent)if (__builtin_expect(\(int32Check(integerNames)) && \(bound), 1)) {\n"
+        for r in loop.allRegs {
+            out += "\(inner)int64_t _i\(r) = \(loop.liveIn.contains(r) ? "(int64_t)_in\(r)" : "0"); (void)_i\(r);\n"
+        }
+        if !loop.keptWithoutStep.isEmpty { out += "\(inner)int _stepped = 0;\n" }
+        emitSteps(loop, prefix: "_i", indent: inner, into: &out, emit: { emitUnboxedInt64Inst($0, fnConsts: fnConsts, into: &$1, indent: $2) }) { out, indent in
+            out += "\(indent){\n"
+            for lr in 0..<leaf.numRegs {
+                out += "\(indent)    int64_t _li\(lr) = \(lr < call.inst.c ? "_i\(call.inst.b + 1 + lr)" : "0"); (void)_li\(lr);\n"
+            }
+            for ins in leaf.insts { emitUnboxedInt64Inst(ins, name: "_li", into: &out, indent: indent + "    ") }
+            out += "\(indent)    _i\(call.inst.a) = _li\(leaf.result);\n"
+            out += "\(indent)}\n"
+            for ins in call.after { emitUnboxedInt64Inst(ins, fnConsts: fnConsts, into: &out, indent: indent) }
+        }
+        emitWriteBack(loop, prefix: "_i", registers: registers, indent: inner, into: &out)
+        out += "\(inner)\(registers.exit(loop))\n"
+        out += "\(indent)}\n"
     }
 
     private static func emitHoistedCall(
@@ -1004,7 +1095,7 @@ enum LoopOpt {
         let args = (0..<argc).map { call.inst.b + 1 + $0 }
         let steppedDecl = loop.keptWithoutStep.isEmpty ? "" : "int _stepped = 0; "
         out += "    /* Specialized hoisted call loop @pc \(loop.loopTopPc) */\n"
-        out += "    if (__builtin_expect(\((["!vm->hasFuelLimit"] + loop.liveIn.map { "ch_is_number(r\($0))" }).joined(separator: " && ")), 1)) {\n"
+        out += "    if (\(Registers.boxed.entryCheck(loop))) {\n"
         out += "        int _fnOk = 1;\n"
         call.callee.emitLoad(into: "_baseV", ok: "_fnOk", indent: "        ", to: &out)
         if call.inst.op == UInt32(CH_OP_CALL_METHOD.rawValue) {
@@ -1023,42 +1114,19 @@ enum LoopOpt {
         out += "            uint32_t _localId = _clHdr.extra - _baseFn;\n"
         emitNumericVariables(loop, code: insts, indent: "            ", into: &out)
         let i4 = "                    ", i5 = "                        "
-        let usesIntegers = loop.header.last?.op == UInt32(CH_OP_LT.rawValue) && usesOnly(insts, shifts: false, consts: fnConsts)
         for fnId in Set(leaves.map(\.fnId) + specs.map(\.fnId)).sorted() {
             let leaf = leaves.first { $0.fnId == fnId }
             let spec = specs.first { $0.fnId == fnId }
             out += "                if (_localId == \(fnId)u) {\n"
-            if usesIntegers, let leaf, let i64Leaf = analyzeInt64Leaf(leaf),
-               let bound = IntegerLoopBound.condition(
-                   header: loop.header, beforeCall: loop.body, call: (call.inst, i64Leaf.insts, i64Leaf.retReg), afterCall: call.after,
-                   liveIn: loop.liveIn, written: loop.written, consts: fnConsts, register: { "_in\($0)" }, variable: { "_n\($0)" }) {
-                let integerNames = loop.liveIn.map { "_in\($0)" } + variables.map { "_n\($0)" }
-                emitIntegerInputs(loop, indent: i4, into: &out)
-                out += "\(i4)if (__builtin_expect(\(int32Check(integerNames)) && \(bound), 1)) {\n"
-                for r in loop.allRegs {
-                    out += "\(i5)int64_t _i\(r) = \(loop.liveIn.contains(r) ? "(int64_t)_in\(r)" : "0"); (void)_i\(r);\n"
-                }
-                if !steppedDecl.isEmpty { out += "\(i5)\(steppedDecl)\n" }
-                emitSteps(loop, prefix: "_i", indent: i5, into: &out, emit: { emitUnboxedInt64Inst($0, fnConsts: fnConsts, into: &$1, indent: $2) }) { out, indent in
-                    out += "\(indent){\n"
-                    for lr in 0..<leaf.numRegs {
-                        out += "\(indent)    int64_t _li\(lr) = \(lr < argc ? "_i\(args[lr])" : "0"); (void)_li\(lr);\n"
-                    }
-                    for ins in i64Leaf.insts { emitUnboxedInt64Inst(ins, name: "_li", into: &out, indent: indent + "    ") }
-                    out += "\(indent)    _i\(call.inst.a) = _li\(i64Leaf.retReg);\n"
-                    out += "\(indent)}\n"
-                    for ins in call.after { emitUnboxedInt64Inst(ins, fnConsts: fnConsts, into: &out, indent: indent) }
-                }
-                emitWriteBack(loop, prefix: "_i", indent: i5, into: &out)
-                out += "\(i5)r\(loop.condReg) = CH_ETAG_FALSE;\n"
-                out += "\(i5)goto L_pc_\(loop.afterPc);\n"
-                out += "\(i4)}\n"
+            if let integers = (leaf?.insts ?? spec?.insts).flatMap({ Int64Leaf($0, numRegs: leaf?.numRegs ?? spec!.numRegs) }),
+               let bound = integerCallBound(loop, call: call, leaf: integers, consts: fnConsts) {
+                emitIntegerCallLoop(loop, call: call, leaf: integers, bound: bound, fnConsts: fnConsts, registers: .boxed, indent: i4, into: &out)
             }
             var indent = i4
-            let hasGuards = spec.map { !$0.transitiveGlobalChecks.isEmpty || !$0.transitiveMathChecks.isEmpty } ?? false
+            let hasGuards = spec.map { $0.hasGuards } ?? false
             if let spec, hasGuards {
                 out += "\(i4)int _ubOk = 1;\n"
-                UnboxedNumOpt.emitTransitiveGuards(spec, baseFnExpr: "_baseFn", okVar: "_ubOk", indent: i4, into: &out)
+                UnboxedNumOpt.emitTransitiveGuards(spec, baseFnExpr: "_baseFn", rootClosure: "_clOff", okVar: "_ubOk", indent: i4, into: &out)
                 out += "\(i4)if (__builtin_expect(_ubOk, 1)) {\n"
                 indent = i5
             }
@@ -1067,7 +1135,7 @@ enum LoopOpt {
             }
             out += "\(indent)\(steppedDecl)int _bailed = 0;\n"
             if spec == nil { out += "\(indent)const ChFuncMeta *_cfm = &vm->funcs[_clHdr.extra];\n" }
-            emitSteps(loop, prefix: "_d", indent: indent, into: &out, emit: { emitUnboxedNumericInst($0, into: &$1, indent: $2) }) { out, indent in
+            emitSteps(loop, prefix: "_d", indent: indent, into: &out, emit: { emitUnboxedNumericInst($0, fnConsts: fnConsts, into: &$1, indent: $2) }) { out, indent in
                 if let spec {
                     var values = args.map { "_d\($0)" }
                     if spec.isCyclic {
@@ -1083,16 +1151,71 @@ enum LoopOpt {
                     out += "\(indent)if (__builtin_expect(!\(prefix)_inl_\(fnId)(\(values.joined(separator: ", "))) || !ch_is_number(_retV), 0)) { _bailed = 1; break; }\n"
                     out += "\(indent)_d\(call.inst.a) = ch_u64_to_f64(_retV);\n"
                 }
-                for ins in call.after { emitUnboxedNumericInst(ins, into: &out, indent: indent) }
+                for ins in call.after { emitUnboxedNumericInst(ins, fnConsts: fnConsts, into: &out, indent: indent) }
             }
-            emitWriteBack(loop, prefix: "_d", indent: indent, into: &out)
-            out += "\(indent)if (__builtin_expect(!_bailed, 1)) { r\(loop.condReg) = CH_ETAG_FALSE; goto L_pc_\(loop.afterPc); }\n"
+            emitWriteBack(loop, prefix: "_d", registers: .boxed, indent: indent, into: &out)
+            out += "\(indent)if (__builtin_expect(!_bailed, 1)) { \(Registers.boxed.exit(loop)) }\n"
             if hasGuards { out += "\(i4)}\n" }
             out += "                }\n"
         }
         out += "            }\n"
         out += "        }\n"
         out += "    }\n"
+    }
+
+    // MARK: - Loops of numeric helpers
+
+    /// Emits the loop that starts at `loopTopPc` of a numeric helper with integers, when it has such a version.
+    /// The caller emits the label of the loop before it, and the general code of the loop after it.
+    // @ref LLP 0004#numeric-helpers -- the loops of a helper need integers too, or a type annotation makes them slower
+    static func emitHelperLoop(_ spec: UnboxedNumSpec, allSpecs: [Int: UnboxedNumSpec], loopTopPc: Int, into out: inout String) {
+        let insts = spec.insts
+        guard let topIdx = insts.firstIndex(where: { $0.pc == loopTopPc }),
+              let jmpIdx = insts.indices.last(where: { k in
+                  k > topIdx && insts[k].op == UInt32(CH_OP_JMP.rawValue) && insts[k].pc + insts[k].len + insts[k].sbx == loopTopPc
+              }), spec.reachable[jmpIdx] else { return }
+        let afterPc = insts[jmpIdx].pc + insts[jmpIdx].len
+        var exitIdx: Int? = nil
+        for (k, ins) in insts.enumerated() {
+            switch ins.op {
+            case UInt32(CH_OP_JMP.rawValue), UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue):
+                let target = ins.pc + ins.len + ins.sbx
+                if target > loopTopPc && target < afterPc { return }
+                guard k > topIdx && k < jmpIdx else { continue }
+                guard ins.op == UInt32(CH_OP_JMP_FALSE.rawValue), target == afterPc, exitIdx == nil else { return }
+                exitIdx = k
+            default:
+                break
+            }
+        }
+        guard let exitIdx, exitIdx + 1 < jmpIdx else { return }
+        var pcToIdx: [Int: Int] = [:]
+        for (i, ins) in insts.enumerated() { pcToIdx[ins.pc] = i }
+        let liveness = AllocLoopOpt.computeLiveness(insts: insts, pcToIdx: pcToIdx, nregs: spec.numRegs)
+        func live(at pc: Int) -> Set<Int>? {
+            liveness[pc].map { mask in Set((0..<spec.numRegs).filter { mask & (UInt32(1) << UInt32($0)) != 0 }) }
+        }
+        let liveAtTop = live(at: loopTopPc), liveAfter = live(at: afterPc)
+        let condReg = insts[exitIdx].a
+        guard let code = NumericLoopCode(
+            header: Array(insts[topIdx..<exitIdx]), body: Array(insts[(exitIdx + 1)..<jmpIdx]),
+            isLiveAtTop: { liveAtTop?.contains($0) ?? true }, isLiveAfter: { liveAfter?.contains($0) ?? true }
+        ) else { return }
+        if let loop = matchPureNumericLoop(loopTopPc: loopTopPc, afterPc: afterPc, code: code, condReg: condReg, liveAtTop: liveAtTop) {
+            if integerVersion(loop, consts: spec.consts) != nil {
+                emitPureNumericLoop(loop, fnConsts: spec.consts, registers: .unboxed, into: &out)
+            }
+        } else if let (loop, call) = matchCallLoop(
+            loopTopPc: loopTopPc, afterPc: afterPc, code: code, condReg: condReg, liveAtTop: liveAtTop, liveAfter: liveAfter
+        ), case .unboxedFn(let target) = spec.callTargets[call.inst.pc], let callee = allSpecs[target],
+           let leaf = Int64Leaf(callee.insts, numRegs: callee.numRegs),
+           let bound = integerCallBound(loop, call: call, leaf: leaf, consts: spec.consts) {
+            // The entry of the helper checked the function already.
+            out += "    /* Specialized hoisted call loop @pc \(loopTopPc) */\n"
+            out += "    {\n"
+            emitIntegerCallLoop(loop, call: call, leaf: leaf, bound: bound, fnConsts: spec.consts, registers: .unboxed, indent: "        ", into: &out)
+            out += "    }\n"
+        }
     }
 
     static func emitSpecializedLoop(_ loop: SpecializedLoop, curFnId: Int, prefix: String, fnConsts: [Double] = [], into out: inout String) {
@@ -2038,10 +2161,10 @@ enum LoopOpt {
         }
     }
 
-    private static func emitUnboxedNumericInst(_ ins: DecodedInst, into out: inout String, indent: String) {
+    private static func emitUnboxedNumericInst(_ ins: DecodedInst, fnConsts: [Double], into out: inout String, indent: String) {
         switch ins.op {
         case UInt32(CH_OP_LOAD_CONST.rawValue):
-            out += "\(indent)_d\(ins.a) = consts[\(ins.bx)];\n"
+            out += "\(indent)_d\(ins.a) = ch_u64_to_f64(UINT64_C(0x\(String(fnConsts[ins.bx].bitPattern, radix: 16))));\n"
         case UInt32(CH_OP_LOAD_INT.rawValue):
             out += "\(indent)_d\(ins.a) = (double)\(ins.sbx);\n"
         case UInt32(CH_OP_MOVE.rawValue):

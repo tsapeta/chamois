@@ -26,7 +26,8 @@ enum LoopOperand: Hashable {
 
     /// Emits the declaration of `name` with the value. `ok` becomes 0 when the value is not available:
     /// a cold inline cache, or a variable that has no value yet (the general loop throws the error).
-    func emitLoad(into name: String, ok: String, indent: String, to out: inout String) {
+    /// `closure` is the offset of the closure with the captured variables.
+    func emitLoad(into name: String, ok: String, closure: String = "_curClOff", indent: String, to out: inout String) {
         switch self {
         case .register(let r):
             out += "\(indent)uint64_t \(name) = r\(r);\n"
@@ -34,10 +35,10 @@ enum LoopOperand: Hashable {
             out += "\(indent)uint64_t \(name) = CH_ETAG_UNDEFINED;\n"
             out += "\(indent)if (__builtin_expect(\(ok), 1)) \(ok) = ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(ic)], &\(name));\n"
         case .upvalue(let u):
-            out += "\(indent)uint32_t _sv\(name); memcpy(&_sv\(name), cage + _curClOff + sizeof(ChClosureCell) + (size_t)\(u)u * 4u, 4);\n"
+            out += "\(indent)uint32_t _sv\(name); memcpy(&_sv\(name), cage + \(closure) + sizeof(ChClosureCell) + (size_t)\(u)u * 4u, 4);\n"
             out += "\(indent)uint64_t \(name) = ch_aot_unpack_sv(cage, _sv\(name));\n"
         case .upvalueCell(let u):
-            out += "\(indent)uint32_t _cell\(name); memcpy(&_cell\(name), cage + _curClOff + sizeof(ChClosureCell) + (size_t)\(u)u * 4u, 4);\n"
+            out += "\(indent)uint32_t _cell\(name); memcpy(&_cell\(name), cage + \(closure) + sizeof(ChClosureCell) + (size_t)\(u)u * 4u, 4);\n"
             out += "\(indent)uint32_t _sv\(name) = CH_SV_EMPTY;\n"
             out += "\(indent)if (__builtin_expect((_cell\(name) & CH_STAG_MASK) == CH_STAG_CELL, 1)) memcpy(&_sv\(name), cage + (_cell\(name) & ~CH_STAG_MASK) + offsetof(ChUpvalCell, slot), 4);\n"
             out += "\(indent)uint64_t \(name) = CH_ETAG_UNDEFINED;\n"

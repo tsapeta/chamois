@@ -167,6 +167,8 @@ enum FastLeaf {
                  UInt32(CH_OP_GE.rawValue), UInt32(CH_OP_EQ.rawValue),
                  UInt32(CH_OP_STRICT_EQ.rawValue), UInt32(CH_OP_NEQ.rawValue),
                  UInt32(CH_OP_STRICT_NEQ.rawValue), UInt32(CH_OP_GET_GLOBAL.rawValue),
+                 UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue),
+                 UInt32(CH_OP_LOAD_THIS.rawValue),
                  UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_RET.rawValue),
                  UInt32(CH_OP_NOP.rawValue):
                 break
@@ -313,7 +315,8 @@ enum FastLeaf {
             case UInt32(CH_OP_JMP_TRUE.rawValue):
                 guard !undefRegs.contains(ins.a) else { return nil }
                 sawJump = true
-            case UInt32(CH_OP_GET_GLOBAL.rawValue):
+            case UInt32(CH_OP_GET_GLOBAL.rawValue), UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue),
+                 UInt32(CH_OP_LOAD_THIS.rawValue):
                 clearReg(ins.a)
             case UInt32(CH_OP_CALL.rawValue):
                 guard let dom = baseDomPc, ins.pc >= dom, ins.c == 1 else { return nil }
@@ -385,7 +388,8 @@ enum FastLeaf {
                 out += "    if (i\(ins.a) != 0) goto L_il_\(ins.pc + ins.len + ins.sbx);\n"
             case UInt32(CH_OP_INC_REG.rawValue):
                 out += "    i\(ins.a) += 1;\n"
-            case UInt32(CH_OP_GET_GLOBAL.rawValue):
+            case UInt32(CH_OP_GET_GLOBAL.rawValue), UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue),
+                 UInt32(CH_OP_LOAD_THIS.rawValue):
                 break
             case UInt32(CH_OP_CALL.rawValue):
                 out += "    i\(ins.a) = \(prefix)_intleaf_\(spec.fnId)(i\(ins.b + 1));\n"

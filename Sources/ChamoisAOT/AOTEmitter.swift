@@ -240,7 +240,8 @@ public enum AOTEmitter {
         let unboxedSpecs = UnboxedNumOpt.analyzeModule(
             module,
             compiled: compiled,
-            globalCandidates: calleeHints.globalCandidates
+            globalCandidates: calleeHints.globalCandidates,
+            upvalCandidates: calleeHints.upvalCandidates
         )
 
         // Forward declarations (mark large functions CH_NOINLINE in multi-function bundles so
@@ -4922,10 +4923,10 @@ public enum AOTEmitter {
             out += "            uint32_t _baseFn = _curFnId - \(curFnId)u;\n"
             for spec in matchingUnboxed {
                 out += "            if (_hdr.extra == _baseFn + \(spec.fnId)u) {\n"
-                let hasGuards = !spec.transitiveGlobalChecks.isEmpty || !spec.transitiveMathChecks.isEmpty
+                let hasGuards = spec.hasGuards
                 if hasGuards {
                     out += "                int _ubOk = 1;\n"
-                    UnboxedNumOpt.emitTransitiveGuards(spec, baseFnExpr: "_baseFn", okVar: "_ubOk", indent: "                ", into: &out)
+                    UnboxedNumOpt.emitTransitiveGuards(spec, baseFnExpr: "_baseFn", rootClosure: "_clOff", okVar: "_ubOk", indent: "                ", into: &out)
                     out += "                if (__builtin_expect(_ubOk, 1)) {\n"
                 }
                 let callIndent = hasGuards ? "                    " : "                "
