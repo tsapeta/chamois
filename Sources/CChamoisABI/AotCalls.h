@@ -118,6 +118,12 @@ static int32_t ch_an_regexp_literal(CH_AN_PARAMS) {
     return ch_an_leaf(CH_AN_ARGS);
 }
 
+static int32_t ch_an_plain_array(CH_AN_PARAMS) {
+    (void)fp; (void)fnOff; (void)thisVal;
+    *out = argc >= 1u && ch_interp_plain_array(vm, args[0]) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    return CH_DISPATCH_OK;
+}
+
 static int32_t ch_an_is_array(CH_AN_PARAMS) {
     if (__builtin_expect(argc == 0u, 0)) return ch_an_leaf(CH_AN_ARGS);
     const uint64_t v = args[0];
@@ -289,7 +295,7 @@ CH_AN_RUN(ch_an_json, 0, ch_interp_json_builtin(vm, fp, vm->curIp, ch_an_kind(vm
 #define L ch_an_leaf
 #define L8 L, L, L, L, L, L, L, L
 #define L64 L8, L8, L8, L8, L8, L8, L8, L8
-_Static_assert(CH_NATIVE_FAST_STR_LOCALE_COMPARE < 256u, "chamois_aot_native_table has one entry for each kind");
+_Static_assert(CH_NATIVE_FAST_PLAIN_ARRAY < 256u, "chamois_aot_native_table has one entry for each kind");
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Winitializer-overrides"
 const ChAotNativeFn chamois_aot_native_table[256] = {
@@ -357,6 +363,7 @@ const ChAotNativeFn chamois_aot_native_table[256] = {
     [CH_NATIVE_FAST_STR_TO_UPPER] = ch_an_str_case,
     [CH_NATIVE_FAST_STR_TO_LOWER] = ch_an_str_case,
     [CH_NATIVE_FAST_ARRAY_IS_ARRAY] = ch_an_is_array,
+    [CH_NATIVE_FAST_PLAIN_ARRAY] = ch_an_plain_array,
     [CH_NATIVE_FAST_ARRAY_PUSH] = ch_an_array_push,
     [CH_NATIVE_FAST_ARRAY_POP] = ch_an_array_pop,
     [CH_NATIVE_FAST_ARRAY_SHIFT] = ch_an_array_shift,

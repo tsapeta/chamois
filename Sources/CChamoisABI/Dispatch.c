@@ -1556,6 +1556,30 @@ static int ch_interp_array_iter_next_is_intrinsic(const ChVmState *vm, const uin
     return nh.kind == CH_CELL_NATIVE_FN && (nh.flags & CH_FLAG_JSI_HOST_FN) == 0 && nh.aux == CH_NATIVE_FAST_ARRAY_ITER_NEXT;
 }
 
+/* __ch_plain_array(value): 1 when a read of the elements 0, 1, 2, ... of `value` gives the same as its
+ * iterator, for the elements that exist and for those that do not, and when closing the iterator early does
+ * nothing. So `value` is an array with the builtin iterator, %ArrayIteratorPrototype%.next is the builtin,
+ * and no prototype has a property with an index name or `return`. */
+// @ref LLP 0007#array-patterns -- each condition is necessary, also the shapes of the prototypes
+static int ch_interp_plain_array(const ChVmState *vm, uint64_t value) {
+    const uint32_t off = ch_as_ptr(value);
+    if (!ch_is_object(value) || off == 0u) return 0;
+    const uint8_t *cage = vm->cageBase;
+    ChArrayCell ac;
+    memcpy(&ac, cage + off, sizeof(ac));
+    /* ch_interp_array_has_intrinsic_iter also compares the shape of Array.prototype. */
+    if (!ch_interp_array_has_intrinsic_iter(vm, cage, &ac) || !ch_interp_array_iter_next_is_intrinsic(vm, cage)) return 0;
+    if (vm->pristineIteratorProtoShape == 0u || vm->objectProto == 0u) return 0;
+    ChObjectCell ap, aip, ip, op;
+    memcpy(&ap, cage + vm->arrayProto, sizeof(ap));
+    memcpy(&aip, cage + vm->arrayIterProto, sizeof(aip));
+    if (ap.proto != vm->objectProto || aip.proto == 0u) return 0;
+    memcpy(&ip, cage + aip.proto, sizeof(ip));
+    memcpy(&op, cage + vm->objectProto, sizeof(op));
+    return ip.header.extra == vm->pristineIteratorProtoShape && ip.proto == vm->objectProto &&
+           op.header.extra == vm->pristineObjectProtoShape && op.proto == 0u;
+}
+
 /* Slot `slot` of the object at `off`, inline or in the overflow array. Returns 0 when the object does
  * not have the shape `shape`. */
 static int ch_interp_shape_slot(const uint8_t *cage, uint32_t off, uint32_t shape, uint32_t slot, uint32_t *outSv) {
@@ -9413,6 +9437,9 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
     }
     case CH_NATIVE_FAST_GET_ITER:
         return argc >= 1 && ch_interp_get_array_iter(vm, args[0], out);
+    case CH_NATIVE_FAST_PLAIN_ARRAY:
+        *out = argc >= 1 && ch_interp_plain_array(vm, args[0]) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+        return 1;
     case CH_NATIVE_FAST_ITER_CLOSE:
         if (argc < 1 || !ch_interp_array_iter_close(vm, args[0])) return 0;
         *out = CH_ETAG_UNDEFINED;

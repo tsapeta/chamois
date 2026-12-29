@@ -3968,6 +3968,9 @@ extension JSVM {
             return iter
         })
         setNativeFastKind(getGlobal("__ch_get_iter"), CH_NATIVE_FAST_GET_ITER)
+        // C code decides (ch_interp_plain_array). `false` is always correct: the iteration protocol runs.
+        try setGlobal("__ch_plain_array", try registerNativeFunction { _, _, _ in .false })
+        setNativeFastKind(getGlobal("__ch_plain_array"), CH_NATIVE_FAST_PLAIN_ARRAY)
         try setGlobal("__ch_iter_step", try registerNativeFunction { vm, _, args in
             guard args.count >= 2 else {
                 throw VMError.jsException("TypeError: Iterator next is not callable")

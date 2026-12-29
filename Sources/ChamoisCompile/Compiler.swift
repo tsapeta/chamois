@@ -4109,7 +4109,7 @@ public final class JSCompiler {
         fb.nextReg = savedReg
     }
 
-    private func emitStmt(_ stmt: Stmt, fb: FuncBuilder, completionReg: UInt8? = nil) throws {
+    func emitStmt(_ stmt: Stmt, fb: FuncBuilder, completionReg: UInt8? = nil) throws {
         try stackGuard.check()
         if let position = fb.pendingStatementPosition {
             switch stmt {
@@ -4134,6 +4134,7 @@ public final class JSCompiler {
             try emitVarDeclStmt(kind: kind, name: name, initExpr: initExpr, fb: fb, savedReg: savedReg)
 
         case .seq(let stmts):
+            if let pattern = ArrayPatternDeclaration(stmts), try emitArrayPatternDeclaration(pattern, fb: fb, completionReg: completionReg) { break }
             for s in stmts {
                 try emitStmt(s, fb: fb, completionReg: completionReg)
             }
@@ -5460,7 +5461,7 @@ public final class JSCompiler {
         }
     }
 
-    private static func isConstantLiteralExpr(_ expr: Expr) -> Bool {
+    static func isConstantLiteralExpr(_ expr: Expr) -> Bool {
         switch expr {
         case .undefined, .null, .bool, .number, .string:
             return true
@@ -5777,7 +5778,7 @@ public final class JSCompiler {
     /// Emits direct conditional branches for `if`, `while`, `do-while`, `for`, and ternary
     /// conditions without materializing `!`, `&&`, `||`, or local copies into temporary registers.
     /// Returns the PCs of jump instructions whose target should be patched to the branch destination.
-    private func emitBranchIf(_ expr: Expr, jumpIfTrue: Bool, fb: FuncBuilder) throws -> [Int] {
+    func emitBranchIf(_ expr: Expr, jumpIfTrue: Bool, fb: FuncBuilder) throws -> [Int] {
         switch expr {
         case .unary(.not, let inner):
             return try emitBranchIf(inner, jumpIfTrue: !jumpIfTrue, fb: fb)
@@ -9072,7 +9073,7 @@ public final class JSCompiler {
         fb.nextReg = savedReg
     }
 
-    private func emitStore(target: Expr, valueReg: UInt8, fb: FuncBuilder, allowConstInit: Bool = false, skipEvarLookup: Bool = false) throws {
+    func emitStore(target: Expr, valueReg: UInt8, fb: FuncBuilder, allowConstInit: Bool = false, skipEvarLookup: Bool = false) throws {
         let savedReg = fb.nextReg
         switch target {
         case .identifier(let name):
@@ -9215,6 +9216,8 @@ public final class JSCompiler {
         case .array(let elems):
             // ES6 IteratorDestructuringAssignmentEvaluation for assignment `[a, , b = 1, ...rest] = rhs`
             let iterReg = try fb.allocReg()
+            let endJump = try emitPlainArrayAssignment(elems, valueReg: valueReg, arrayReg: iterReg, fb: fb)
+            defer { if let endJump { fb.patchJump(at: endJump, target: fb.code.count) } }
             let getIterBase = try fb.allocContiguous(2)
             try emitExpr(.identifier("__ch_get_iter"), into: getIterBase, fb: fb)
             fb.emit(Insn.abc(CH_OP_MOVE, a: getIterBase &+ 1, b: valueReg))

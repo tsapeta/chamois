@@ -36,6 +36,16 @@
 - **Commands of a generator step function `(cmd, value)`:** 0 is `next` or a fulfilled `await`, 1 is `return`, 2 is `throw`, and 4 is a rejected `await`. The step function of an `async` function gets `(value, isThrow)`.
 - **No suspension point, no step function:** An `async` function without `await` runs its body in place, in a `try` block that gives a rejected promise.
 
+## Array Patterns
+
+The parser changes each array pattern into the statements of the iteration protocol (`Parser.desugarBinding`), and `emitStore` emits them for an assignment pattern. For a plain array, reads of the elements 0, 1, 2, ... give the same values without an iterator object, a `try` block, and one call for each element. `ArrayPatterns.swift` adds this direct path in front of the complete protocol, with the condition `__ch_plain_array(value)`.
+
+- **Which patterns.** All elements are holes or names, and all defaults are literals. Then no script code can run between two reads, and the order of the reads is not visible. Patterns with a rest element, a nested pattern, a computed default, or a property as the target always use the protocol. The names must be variables of functions: a global, or a name that `eval` or `with` can hide, has setters or a lookup that can run script code.
+- **The condition** (`ch_interp_plain_array`): the value is an array with `%Array.prototype%` as its prototype and without named properties (or a `match` result), `Array.prototype[Symbol.iterator]` and `%ArrayIteratorPrototype%.next` are the builtins, and `Array.prototype`, `%ArrayIteratorPrototype%`, `%IteratorPrototype%`, and `Object.prototype` have their first shapes. The last part is necessary for elements that do not exist (a prototype can have a property with an index name) and for closing the iterator early (a prototype can have `return`). `false` is always correct. So the Swift version of the helper returns `false`, and a different realm uses the protocol.
+- **Two paths declare the same names.** Each `let` and `const` is marked as uninitialized again before the second path, so both paths make the first write.
+- An assignment pattern reads from a copy of the array in a register, because a target can be the variable of the array (`[a, list] = list`).
+- The statements of a pattern in a declaration are one `.seq`, so the compiler can find them. The names are in a `try` block without a scope (`keepOuterScope`). Code that collects declared names must look into it.
+
 ## Postfix Updates
 
 The value of `x++` and `x--` is ToNumeric of the old value, not the old value. `JSCompiler.emitUpdateExpr` emits two instructions for all targets: `MOVE old, x` and `INC_REG x, old` (or `DEC_REG`) with operand C = `CH_UPDATE_KEEP_OLD`.

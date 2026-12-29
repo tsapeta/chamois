@@ -1516,7 +1516,8 @@ public struct Parser {
                 ],
                 keepOuterScope: true
             ))
-            return stmts
+            // One statement for the compiler, which can add direct reads for arrays (ArrayPatternDeclaration).
+            return isDecl ? [.seq(stmts)] : stmts
         case .object(let props, let rest):
             let depth = bindingDepth
             bindingDepth += 1
