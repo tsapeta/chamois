@@ -211,8 +211,9 @@ uint32_t ch_shape_add_property(ChShapeStore *store, uint32_t shapeId, uint32_t a
     shape.firstEdgeTarget = 0u;
     shape.firstEdgeMeta = 0u;
     shape.defaultAttrsOnly = parent.defaultAttrsOnly != 0u && attrs == CH_PROP_DEFAULT_ATTRS;
-    shape.hasSymPrim = parent.hasSymPrim != 0u || atom == store->symPrimAtom;
-    shape.hasLazyProps = parent.hasLazyProps != 0u || atom == store->lazyPropsAtom;
+    shape.special = (uint8_t)(parent.special | (atom == store->symPrimAtom ? CH_SHAPE_HAS_SYM_PRIM : 0u) |
+                              (atom == store->lazyPropsAtom ? CH_SHAPE_HAS_LAZY_PROPS : 0u));
+    shape.simple = CH_SHAPE_SIMPLE_UNKNOWN;
     const uint32_t target = ch_shape_append(store, shape);
     if (!unique) ch_shape_record_edge(store, shapeId, atom, tag, target);
     if (atom == store->watchedAtom && store->watchedAtomFlag != NULL) *store->watchedAtomFlag = 1u;

@@ -16,7 +16,7 @@ private final class DiscardSafeCounter: JSSharedObject {
 
 @Suite("Initial Memory Footprint, OS Page Discard, and Lazy Caches")
 struct MemoryFootprintTests {
-    @Test("Cold JSVM keeps all 12 C caches and regex/collection side tables unallocated until first use, then handles every fast path across rollback, fork, JIT, and gcStress")
+    @Test("Cold JSVM keeps all C caches and regex/collection side tables unallocated until first use, then handles every fast path across rollback, fork, JIT, and gcStress")
     func testLazyVMCachesAndZeroSentinels() throws {
         let vm = JSVM()
         let st = vm.statePtr.pointee
@@ -27,7 +27,6 @@ struct MemoryFootprintTests {
         #expect(st.megaSetCache == nil)
         #expect(st.byValGet == nil)
         #expect(st.byValSet == nil)
-        #expect(st.byValDefine == nil)
         #expect(st.objRestCache == nil)
         #expect(st.assignMergeCache == nil)
         #expect(st.collCache == nil)
@@ -44,7 +43,7 @@ struct MemoryFootprintTests {
 
         // Exercise every single lazy cache:
         // globalCache, megaGetCache, megaSetCache, absentCache, ownKeyCache,
-        // byValGet, byValSet, byValDefine, objRestCache, collCache, regExpFastCache.
+        // byValGet, byValSet, objRestCache, collCache, regExpFastCache.
         let workload = #"""
             globalThis.gSeed = 10;
             function readGlobal() { return gSeed; }
@@ -141,7 +140,6 @@ struct MemoryFootprintTests {
         #expect(warmSt.megaSetCache != nil)
         #expect(warmSt.byValGet != nil)
         #expect(warmSt.byValSet != nil)
-        #expect(warmSt.byValDefine != nil)
         #expect(warmSt.objRestCache != nil)
         #expect(warmSt.assignMergeCache != nil)
         #expect(warmSt.collCache != nil)

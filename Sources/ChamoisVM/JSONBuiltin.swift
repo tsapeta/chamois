@@ -620,7 +620,7 @@ extension JSVM {
         let mark = pushTempRoot(target)
         let valIdx = pushTempRoot(value)
         defer { popTempRoots(to: mark) }
-        let descPtr = try allocObjectCell(inlineCap: 4, proto: objectProto)
+        let descPtr = try allocObjectCell(inlineCap: 4, proto: .null)
         let descIdx = pushTempRoot(.object(descPtr))
         try setProperty(tempRoot(at: descIdx), atomId: internAtom("value"), value: tempRoot(at: valIdx))
         try setProperty(tempRoot(at: descIdx), atomId: internAtom("writable"), value: .bool(true))

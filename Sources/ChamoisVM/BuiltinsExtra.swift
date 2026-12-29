@@ -65,7 +65,9 @@ extension JSVM {
         return (ds, acs)
     }
 
-    func allocDataPropertyDescriptor(value: JSValue, attrs: PropAttrs) throws -> JSValue {
+    /// A descriptor that the VM makes only to pass it to `definePropertyWithDescriptor` has the prototype null
+    /// (`isInternal`). With `Object.prototype` it can inherit a field such as `get` that script code added.
+    func allocDataPropertyDescriptor(value: JSValue, attrs: PropAttrs, isInternal: Bool = false) throws -> JSValue {
         let shape = ensurePropDescShapes().data
         let valIdx = pushTempRoot(value)
         defer { popTempRoots(to: valIdx) }
@@ -84,7 +86,7 @@ extension JSVM {
                 extra: shape
             )
             cell.pointee.overflow = 0
-            cell.pointee.proto = objectProto.raw
+            cell.pointee.proto = isInternal ? 0 : objectProto.raw
             let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
             slots[0] = CH_SV_UNDEFINED
             slots[1] = attrs.contains(.writable) ? CH_SV_TRUE : CH_SV_FALSE
@@ -163,18 +165,20 @@ extension JSVM {
 
     @discardableResult
     /// The fields of a property descriptor object (ToPropertyDescriptor) read without side effects:
-    /// `desc` is a plain object whose prototype is Object.prototype with its start shape, which has
-    /// none of the six field names, and every field it has is an own data property. Returns nil for
+    /// `desc` is a plain object whose prototype is null, or Object.prototype with its start shape, which
+    /// has none of the six field names, and every field it has is an own data property. Returns nil for
     /// any other descriptor (proxies, accessors, other prototypes), which takes the spec-order path.
     /// Allocates nothing, so the values stay valid until the caller allocates.
     func descriptorFieldsFast(_ desc: JSValue) -> (enumerable: JSValue?, configurable: JSValue?, value: JSValue?, writable: JSValue?, get: JSValue?, set: JSValue?)? {
         guard desc.isObject, let ptr = desc.asPtr, !ptr.isNull, !objectProto.isNull else { return nil }
         let raw = heap.rawPtr(ptr)
         let oc = raw.load(as: ChObjectCell.self)
-        guard UInt32(oc.header.kind) == CH_CELL_OBJECT, oc.proto == objectProto.raw,
-              heap.rawPtr(objectProto).load(as: ChCellHeader.self).extra == statePtr.pointee.pristineObjectProtoShape else { return nil }
+        guard UInt32(oc.header.kind) == CH_CELL_OBJECT else { return nil }
         let atoms = descriptorFieldAtoms
-        guard atoms.protoClean else { return nil }
+        if oc.proto != 0 {
+            guard oc.proto == objectProto.raw, atoms.protoClean,
+                  heap.rawPtr(objectProto).load(as: ChCellHeader.self).extra == statePtr.pointee.pristineObjectProtoShape else { return nil }
+        }
         let shapeId = oc.header.extra
         let cacheIdx = Int(shapeId & 15)
         var layout = descShapeCache[cacheIdx]
@@ -539,7 +543,7 @@ extension JSVM {
         let mark = pushTempRoot(target)
         let valIdx = pushTempRoot(value)
         defer { popTempRoots(to: mark) }
-        let desc = try allocDataPropertyDescriptor(value: tempRoot(at: valIdx), attrs: .defaultData)
+        let desc = try allocDataPropertyDescriptor(value: tempRoot(at: valIdx), attrs: .defaultData, isInternal: true)
         let descIdx = pushTempRoot(desc)
         _ = try definePropertyWithDescriptor(target: tempRoot(at: mark), key: key, desc: tempRoot(at: descIdx), throwOnReject: true)
     }
@@ -929,24 +933,12 @@ extension JSVM {
             let descIdx = vm.pushTempRoot(descArg)
             defer { vm.popTempRoots(to: mark) }
             let keyStr = try vm.toPropertyKey(keyArg)
-            let keyIdx = vm.pushTempRoot(keyArg)
-            let t0 = vm.tempRoot(at: mark)
-            let oldShape: UInt32? = t0.isObject ? t0.asPtr.map { vm.heap.rawPtr($0).load(as: ChCellHeader.self).extra } : nil
             let ok = try vm.definePropertyWithDescriptor(
                 target: vm.tempRoot(at: mark),
                 key: keyStr,
                 desc: vm.tempRoot(at: descIdx),
                 throwOnReject: false
             )
-            if ok, let oldShape {
-                vm.noteDefineProperty(
-                    target: vm.tempRoot(at: mark),
-                    key: vm.tempRoot(at: keyIdx),
-                    keyName: keyStr,
-                    oldShape: oldShape,
-                    desc: vm.tempRoot(at: descIdx)
-                )
-            }
             return .bool(ok)
         }, name: "defineProperty", length: 3), attrs: .builtinMethod)
         setNativeFastKind(getProperty(reflectObj, atomId: internAtom("defineProperty")), CH_NATIVE_FAST_REFLECT_DEFINE_PROPERTY)

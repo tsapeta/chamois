@@ -54,7 +54,7 @@ extension JSVM {
     /// ownKeyCache, objectKeysCache, and forInCache do not.
     func dropDictionaryShapeIdsFromCaches() {
         invalidatePICs()
-        if let buf = ownKeyCacheBuf {
+        if let buf = statePtr.pointee.ownKeyCache {
             memset(buf, 0, Int(CH_OWNKEY_CACHE_SIZE) * MemoryLayout<ChOwnKeyEntry>.stride)
         }
         clearObjectKeysCache()

@@ -276,9 +276,9 @@ typedef struct {
  * with a shared shape, one id identifies one layout: each add, delete, and attribute change gives
  * the dictionary shape a new id. The rules for C code:
  *   - Only one object has a dictionary shape id. C code never writes one to an object header, so
- *     no cached transition (PIC add kinds, byValSet, byValDefine, longDefineCache, argsMapCache,
- *     the JSON caches) starts or ends at a dictionary shape, and no copy path (assignShapes,
- *     objRestCache, JSON templates) accepts one as a source shape.
+ *     no cached transition (PIC add kinds, byValSet, assignMergeCache, objRestCache, argsMapCache,
+ *     the JSON caches) starts or ends at a dictionary shape, and no copy path (ObjectProperties.c,
+ *     JSON templates) accepts one as a source shape.
  *   - A PIC (ChPic4) never holds a dictionary shape id (ch_pic_fields_have_dict_shape), because
  *     JIT code keeps the shapes of PIC entries. The global caches of ChVmState can hold one;
  *     JSVM empties them before an id is used again.
@@ -461,7 +461,7 @@ typedef struct {
 #define CH_NATIVE_FAST_FN_APPLY          19u /* Function.prototype.apply */
 #define CH_NATIVE_FAST_FN_CALL           20u /* Function.prototype.call */
 #define CH_NATIVE_FAST_REFLECT_APPLY     21u /* Reflect.apply */
-#define CH_NATIVE_FAST_OBJECT_ASSIGN     22u /* Object.assign (and object literal spread) */
+#define CH_NATIVE_FAST_OBJECT_ASSIGN     22u /* Object.assign */
 #define CH_NATIVE_FAST_OBJECT_KEYS       23u /* Object.keys */
 #define CH_NATIVE_FAST_REQUIRE_OBJ       24u /* the compiler's __ch_require_obj helper (destructuring) */
 #define CH_NATIVE_FAST_STR_CHAR_AT       25u /* String.prototype.charAt */
@@ -496,8 +496,7 @@ typedef struct {
 /* Reflect.construct. ch_interp_call_native pushes a construct frame for plain constructor closures
  * (see ch_interp_reflect_construct_frame in Dispatch.c). */
 #define CH_NATIVE_FAST_REFLECT_CONSTRUCT 44u
-/* Object.defineProperty. ch_interp_call_builtin adds a new data property to a plain object in C,
- * from the byValDefine and dataDescShapes caches that JSVM fills (JSVM.noteDefineProperty). */
+/* Object.defineProperty (ch_object_define_property adds a new property to a plain object). */
 #define CH_NATIVE_FAST_OBJECT_DEFINE_PROPERTY 45u
 /* String called as a function, and the compiler's __ch_to_str helper (template literals). */
 #define CH_NATIVE_FAST_TO_STRING         46u
@@ -577,7 +576,7 @@ typedef struct {
 #define CH_NATIVE_FAST_SET_DELETE        86u
 #define CH_NATIVE_FAST_MAP_FOR_EACH      87u
 #define CH_NATIVE_FAST_SET_FOR_EACH      88u
-/* Object.values (reuses assignShapes) and 1-arg Object.create(null|obj) C fast paths. */
+/* Object.values and Object.create(null|obj) with one argument. */
 #define CH_NATIVE_FAST_OBJECT_VALUES         89u
 #define CH_NATIVE_FAST_OBJECT_CREATE         90u
 /* Promise.resolve and async/await intrinsic helpers with C microtask queue fast paths. */
@@ -709,6 +708,7 @@ typedef struct {
 #define CH_NATIVE_FAST_GEN_RETURN        207u
 #define CH_NATIVE_FAST_GEN_THROW         208u
 #define CH_NATIVE_FAST_OBJECT_GET_OWN_PROP_DESC 209u /* Object.getOwnPropertyDescriptor */
+#define CH_NATIVE_FAST_OBJ_SPREAD        210u /* the compiler's __ch_obj_spread helper ({ ...source }) */
 
 /* The atoms: one number for each property name. AtomStore.h has the functions. */
 typedef struct {
@@ -752,8 +752,8 @@ typedef struct {
 } ChPropTable;
 _Static_assert(sizeof(ChPropTable) == 16u, "ChPropTable must be 16 bytes");
 
-/* One shape. Only the fields firstEdge* change after its creation. They hold the first transition from the shape. The
- * others are in `ChShapeStore.extraEdges`. */
+/* One shape. Only the fields firstEdge* and `simple` change after its creation. The fields firstEdge* hold the first
+ * transition from the shape. The others are in `ChShapeStore.extraEdges`. */
 typedef struct {
     uint32_t parent;
     uint32_t atomId;     /* the property that the shape adds to its parent, or 0 for other changes */
@@ -765,8 +765,8 @@ typedef struct {
     uint32_t firstEdgeTarget;
     uint8_t firstEdgeMeta;  /* the tag (ch_shape_edge_tag), and bit 7 when `extraEdges` has more transitions */
     uint8_t defaultAttrsOnly;
-    uint8_t hasSymPrim;     /* the shape has the property ChShapeStore.symPrimAtom */
-    uint8_t hasLazyProps;   /* the shape has the property ChShapeStore.lazyPropsAtom */
+    uint8_t special;        /* CH_SHAPE_HAS_*: operations on an object with one of them need Swift */
+    uint8_t simple;         /* CH_SHAPE_SIMPLE_*: the result of ch_shape_is_simple */
 } ChShapeDesc;
 _Static_assert(sizeof(ChShapeDesc) == 32u, "ChShapeDesc must be 32 bytes");
 
@@ -781,6 +781,11 @@ typedef struct {
 _Static_assert(sizeof(ChExtraEdgeEntry) == 16u, "ChExtraEdgeEntry must be 16 bytes");
 
 #define CH_SHAPE_NONE           0xFFFFFFFFu
+#define CH_SHAPE_HAS_SYM_PRIM   1u /* the property ChShapeStore.symPrimAtom: the object of a primitive value */
+#define CH_SHAPE_HAS_LAZY_PROPS 2u /* the property ChShapeStore.lazyPropsAtom */
+#define CH_SHAPE_SIMPLE_UNKNOWN 0u
+#define CH_SHAPE_SIMPLE_YES     1u
+#define CH_SHAPE_SIMPLE_NO      2u
 #define CH_SHAPE_SLAB_SHIFT     9u
 #define CH_SHAPE_SLAB_SIZE      (1u << CH_SHAPE_SLAB_SHIFT) /* shapes in a slab: 16 KiB */
 #define CH_SHAPE_MAX_SLOTS      65535u /* of a shared shape. An object with more gets a dictionary shape. */
@@ -902,24 +907,19 @@ typedef struct {
     uint8_t  dstSlots[CH_ASSIGN_MERGE_MAX_PROPS];
 } ChAssignMergeEntry;
 
+/* The fields of a property descriptor with a shape: bit k of `has`, and the slot, for each name in descFieldAtoms. */
+#define CH_DESCRIPTOR_LAYOUTS 16u
+typedef struct {
+    uint32_t shape;
+    uint8_t  has;
+    uint8_t  slots[6];
+    uint8_t  pad;
+} ChDescriptorLayout;
+
 static inline uint32_t ch_assign_merge_hash(uint32_t targetShape, uint32_t srcShape, uint16_t targetInlineCap) {
     uint32_t h = (targetShape * 2654435761u) ^ (srcShape * 2246822519u) ^ ((uint32_t)targetInlineCap * 3266489917u);
     return (h ^ (h >> 16)) & CH_ASSIGN_MERGE_CACHE_MASK;
 }
-
-/* Direct-mapped cache for Object.defineProperty / Reflect.defineProperty keys of 17..32 bytes
- * (keys <= 16 bytes use byValDefine). Value-copied bytes, zero GC pointers. */
-#define CH_LONG_DEFINE_CACHE_SIZE 16u
-#define CH_LONG_DEFINE_MAX_LEN    32u
-typedef struct {
-    uint8_t key[CH_LONG_DEFINE_MAX_LEN];
-    uint32_t keyLen;
-    uint32_t shapeId;
-    uint32_t toShape;
-    uint32_t slot;
-    uint32_t attrs;
-    uint32_t epoch;
-} ChLongDefineEntry;
 
 /* A Symbol.for cache entry: a string key of at most 16 bytes in ch_byval_pack_key form, and its
  * registered symbol (a raw JSValue; 0 = an empty entry). The symbol is a heap pointer, so every GC
@@ -1267,17 +1267,6 @@ static inline int ch_pic_fields_have_dict_shape(uint32_t shapeId, uint32_t kindE
 #define CH_BYVAL_CACHE_SIZE   1024u
 #define CH_BYVAL_CACHE_MASK   1023u
 
-/* A property descriptor object shape for the Object.defineProperty fast path: a plain-object shape
- * whose own properties are some of `value`, `enumerable`, `configurable`, and `writable` (in any
- * order) and nothing else, all data properties. slots[] are their slots, in that order, or
- * CH_DATA_DESC_ABSENT when the shape does not have the field. shape 0 = an empty entry. */
-typedef struct {
-    uint32_t shape;
-    uint8_t slots[4];
-} ChDataDescShape;
-#define CH_DATA_DESC_SHAPES 4u
-#define CH_DATA_DESC_ABSENT 0xFFu
-
 /* Property attribute bits, the same as PropAttrs in ShapeTable.swift. */
 #define CH_PROP_WRITABLE     1u
 #define CH_PROP_ENUMERABLE   2u
@@ -1296,8 +1285,7 @@ typedef struct {
     uint32_t slot;
     uint32_t kindEpoch; /* low 8 bits = kind, upper 24 bits = epoch */
     uint32_t keyLen;
-    /* byValSet ADD_INLINE: the receiver's prototype, with the guards of CH_PIC_ADD_INLINE_PROTO.
-     * byValDefine: the CH_PROP_* attributes. */
+    /* byValSet ADD_INLINE: the receiver's prototype, with the guards of CH_PIC_ADD_INLINE_PROTO. */
     uint32_t pad;
 } ChByValEntry;
 
@@ -1642,28 +1630,16 @@ typedef struct {
 #define CH_FOR_IN_ARRAY_MAX_LEN 256u
 #define CH_FOR_IN_CACHE_INDEX(shape, proto) ((((shape) * 31u) ^ ((proto) >> 3)) & (CH_FOR_IN_CACHE_SIZE - 1u))
 
-/* Object shapes whose properties Object.assign can copy slot for slot (JSVM.noteAssignSource):
- * `count` (> 0) string-keyed, enumerable, default-attribute data properties in slots 0..count-1,
- * in enumeration order, with no symbol, private, internal, or `__proto__` keys and no deleted
- * slots. Only shared shapes are stored (JSVM.noteAssignSource refuses a dictionary shape), and
- * their ids never change meaning, so entries never go stale. */
-typedef struct {
-    uint32_t shape;
-    uint32_t count;
-} ChAssignShapeEntry;
-
 /* JSON.parse gives an object min(property count, CH_JSON_OBJ_INLINE_MAX) inline slots (4 when it
  * has none), so slot i of a parsed object is inline when i < CH_JSON_OBJ_INLINE_MAX. Its shape
  * transitions use that capacity (see ShapeTable.transitionAdd). */
 #define CH_JSON_OBJ_INLINE_MAX  256u
 
-#define CH_ASSIGN_SHAPE_CACHE_SIZE 64u
-#define CH_ASSIGN_SHAPE_INDEX(shape) ((((shape) * 2654435761u) >> 26) & (CH_ASSIGN_SHAPE_CACHE_SIZE - 1u))
-
-/* Object.keys results per shape (JSVM.recordObjectKeys): `keys` is a private PACKED_SV array of
- * the key strings that Object.keys returns for a plain object (not arguments, native-state, or a
- * realm global object) with that shape, or 0. The entries hold raw offsets, so JSVM.visitRoots
- * clears them before every GC. Indexed with CH_ASSIGN_SHAPE_INDEX. */
+/* The keys of plain objects by shape (ObjectProperties.c): `keys` is a frozen PACKED_SV array of the strings that
+ * Object.keys returns for an object with that shape, or 0. No script code gets this array, but a for-in loop reads it.
+ * The entries hold raw offsets, so JSVM.visitRoots clears them before every GC. */
+#define CH_OBJECT_KEYS_CACHE_SIZE 64u
+#define CH_OBJECT_KEYS_INDEX(shape) ((((shape) * 2654435761u) >> 26) & (CH_OBJECT_KEYS_CACHE_SIZE - 1u))
 typedef struct {
     uint32_t shape;
     uint32_t keys;
@@ -2132,13 +2108,12 @@ struct ChVmState {
     uint32_t pristineIteratorProtoShape;
     /* Inline slot of `next` in pristineArrayIterProtoShape, or UINT32_MAX */
     uint32_t pristineArrayIterProtoNextSlot;
-    ChAssignShapeEntry assignShapes[CH_ASSIGN_SHAPE_CACHE_SIZE];
-    ChObjectKeysCacheEntry objectKeysCache[CH_ASSIGN_SHAPE_CACHE_SIZE];
+    ChObjectKeysCacheEntry objectKeysCache[CH_OBJECT_KEYS_CACHE_SIZE];
     /* The one-character strings "\x00" ..< "\x7f" in old gen, indexed by code unit, for `str[i]`
      * and String.prototype.charAt on ASCII strings. Swift owns the buffer (JSVM.asciiCharStrings),
      * roots its values in visitRoots, and fills it before any script runs; NULL until then. */
     uint64_t *asciiCharStrings;
-    /* CH_OWNKEY_CACHE_SIZE entries owned by Swift (JSVM.ownKeyCacheBuf); NULL until set. */
+    /* CH_OWNKEY_CACHE_SIZE entries (ObjectProperties.c); NULL until the first use. */
     ChOwnKeyEntry *ownKeyCache;
     /* CH_ABSENT_CACHE_SIZE entries owned by Swift (JSVM.absentCacheBuf); NULL until set. */
     ChAbsentCacheEntry *absentCache;
@@ -2160,13 +2135,9 @@ struct ChVmState {
      * property (ShapeTable.watchedAtom), else 0. While it is 0, a lookup of @@hasInstance on a chain
      * of ordinary objects and closures finds %Function.prototype%[@@hasInstance] or nothing. */
     uint32_t hasInstanceDefined;
-    /* Object.defineProperty fast path (CH_NATIVE_FAST_OBJECT_DEFINE_PROPERTY). byValDefine holds
-     * CH_PIC_ADD_INLINE entries (CH_BYVAL_CACHE_SIZE, owned by Swift): adding the key to a plain
-     * object of shapeId as a data property with the attributes in `pad` (CH_PROP_*) gives shape aux
-     * and inline slot `slot`. It is a separate cache from byValSet because a define does not look at
-     * the prototype chain. */
-    ChByValEntry *byValDefine;
-    ChDataDescShape dataDescShapes[CH_DATA_DESC_SHAPES];
+    /* The atoms of the fields of a property descriptor (ObjectProperties.c). The first one is 0 until the first use. */
+    uint32_t descFieldAtoms[6];
+    ChDescriptorLayout descriptorLayouts[CH_DESCRIPTOR_LAYOUTS];
     /* The directory of the Map, Set, WeakMap, and WeakSet tables: entry `id` has the table of
      * collection `id`, and it owns the table (Collections.c). collShape is the shape of Map, Set,
      * WeakMap, WeakSet, WeakRef, and FinalizationRegistry objects without other own properties
@@ -2207,8 +2178,7 @@ struct ChVmState {
     uint64_t dateCtor;
     /* 1 once user JS mutates a CH_CELL_NATIVE_FN's [[Prototype]] via setPrototypeOf. */
     uint32_t hasUserNativeProto;
-    uint32_t longDefinePad;
-    ChLongDefineEntry longDefineCache[CH_LONG_DEFINE_CACHE_SIZE];
+    uint32_t pad2;
     /* Optional CPU profiler & CDP debugger hooks (0 / NULL when disabled; debugFlags lives hot near hasFuelLimit) */
     uint32_t profileTickStride;
     uint32_t debugPad0;
@@ -2252,7 +2222,7 @@ struct ChVmState {
     /* Old-gen bump pointer synced by JSVM.syncFromC/syncToC for permanent mapped string literals */
     uint32_t oldPtr;
     uint32_t oldEnd;
-    /* Direct-mapped cache for __ch_obj_rest (CH_NATIVE_FAST_OBJ_REST, owned by Swift) */
+    /* Direct-mapped cache for __ch_obj_rest (ObjectProperties.c); NULL until the first use. */
     ChObjRestEntry *objRestCache;
     /* Direct-mapped native RegExp cache & pristine metadata (owned by Swift, synced on major GC) */
     ChRegExpFastEntry *regExpFastCache;
@@ -2271,7 +2241,7 @@ struct ChVmState {
     void *jitState;
     uint32_t jitEnabled;
     uint32_t jitThreshold;
-    /* Direct-mapped merge cache for multi-source Object.assign (lazy, owned by Swift). */
+    /* Direct-mapped cache of the slots for Object.assign (ObjectProperties.c); NULL until the first use. */
     ChAssignMergeEntry *assignMergeCache;
     /* Main-realm intrinsic Promise metadata for Promise.resolve & async/await (0 in secondary realms). */
     uint32_t promiseProto;
@@ -2469,56 +2439,6 @@ static inline void ch_vm_debug_flags_clear(ChVmState *vm, uint32_t mask) {
 #define CH_MARK_DIRECT_UNSTAMPED(vm) do { \
     if (__builtin_expect((vm)->allocFlags != 0u, 0)) (vm)->directHasUnstamped = 1u; \
 } while (0)
-
-static inline uint32_t ch_long_define_hash(uint32_t shapeId, const uint8_t *bytes, uint32_t len) {
-    uint32_t h = 2166136261u ^ shapeId ^ (len * 16777619u);
-    for (uint32_t i = 0; i < len; i++) {
-        h ^= bytes[i];
-        h *= 16777619u;
-    }
-    return (h ^ (h >> 8)) & (CH_LONG_DEFINE_CACHE_SIZE - 1u);
-}
-
-static inline void ch_long_define_store(
-    ChVmState *vm,
-    uint32_t oldShape,
-    uint32_t newShape,
-    uint32_t slot,
-    uint32_t attrs,
-    uint32_t epoch,
-    uint64_t keyVal
-) {
-    if ((keyVal & CH_PTAG_MASK) != CH_PTAG_STRING) return;
-    uint32_t off = (uint32_t)keyVal;
-    if (off == 0) return;
-    const uint8_t *cage = vm->cageBase;
-    ChCellHeader hdr;
-    memcpy(&hdr, cage + off, sizeof(hdr));
-    uint32_t len = hdr.extra;
-    if (len == 0 || len > CH_LONG_DEFINE_MAX_LEN) return;
-    const uint8_t *bytes = NULL;
-    if (hdr.kind == CH_CELL_STRING_INLINE) {
-        bytes = cage + off + sizeof(ChStringInlineCell);
-    } else if (hdr.kind == CH_CELL_STRING_EXT) {
-        ChStringExternalCell ext;
-        memcpy(&ext, cage + off, sizeof(ext));
-        bytes = ext.ptr;
-    } else {
-        return;
-    }
-    if (bytes == NULL) return;
-    /* No cached transition starts or ends at a dictionary shape. */
-    if (CH_SHAPE_IS_DICT(oldShape) || CH_SHAPE_IS_DICT(newShape)) return;
-    uint32_t idx = ch_long_define_hash(oldShape, bytes, len);
-    ChLongDefineEntry *e = &vm->longDefineCache[idx];
-    memcpy(e->key, bytes, len);
-    e->keyLen = len;
-    e->shapeId = oldShape;
-    e->toShape = newShape;
-    e->slot = slot;
-    e->attrs = attrs;
-    e->epoch = epoch;
-}
 
 
 /* The cached for-in key array of objVal, if forInCache has a valid entry for it. Used by the
@@ -4960,29 +4880,13 @@ static inline int ch_mega_get_fast(const ChVmState *vm, const uint8_t *cage, uin
     return 0;
 }
 
-/* A [[Set]] that adds a property to the plain object at `off` in the overflow array
- * (CH_PIC_ADD_OVERFLOW): newShape is the shape after the add, packedSlot is
- * (inline capacity << 16) | overflow index, and protoGuard the prototype that the entry is for. The
- * caller compared the shape and the epoch. Makes or grows the overflow array in the nursery (or in
- * the direct old-space window). Returns 0, with nothing changed, when the Swift path must run. */
-static CH_NOINLINE CH_UNUSED int ch_add_overflow_prop(ChVmState *vm, uint32_t off, uint32_t newShape, uint32_t packedSlot, uint32_t protoGuard, uint64_t val) {
-    uint8_t *cage = vm->cageBase;
+/* Puts `sv` in slot `idx` of the overflow array of the plain object at `off`, which gets the shape `newShape`. Makes or
+ * grows the array in the nursery (or in the direct old-space window). Returns 0, with nothing changed, when the array
+ * must grow and the nursery is full (or under gcStress). */
+static CH_NOINLINE CH_UNUSED int ch_add_overflow_slot(ChVmState *vm, uint32_t off, uint32_t newShape, uint32_t idx, uint32_t sv) {
+    uint8_t *const cage = vm->cageBase;
     ChObjectCell oc;
     memcpy(&oc, cage + off, sizeof(oc));
-    if (vm->gcStress != 0 || off == vm->globalObj || oc.header.aux != (packedSlot >> 16) || oc.proto != protoGuard ||
-        (oc.header.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_NON_EXTENSIBLE | CH_FLAG_PROTO_HOLDER)) != 0) {
-        return 0;
-    }
-    /* The Swift path gives later objects of this constructor more inline slots
-     * (JSVM.noteConstructorOverflow). */
-    if (vm->fp != NULL && vm->fp->thisVal == (CH_PTAG_OBJECT | (uint64_t)off) && ch_is_closure(vm->fp->newTarget) &&
-        oc.header.aux < CH_CTOR_INLINE_MAX) {
-        return 0;
-    }
-    const uint32_t idx = packedSlot & 0xffffu;
-    const uint32_t savedNursery = vm->nurseryPtr;
-    uint32_t sv;
-    if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
     ChSmallValueArrayCell ov = { { 0 }, 0u, 0u };
     if (oc.overflow != 0u) memcpy(&ov, cage + oc.overflow, sizeof(ov));
     uint32_t dst = oc.overflow;
@@ -4991,10 +4895,7 @@ static CH_NOINLINE CH_UNUSED int ch_add_overflow_prop(ChVmState *vm, uint32_t of
         if (cap <= idx) cap = idx + 4u;
         const uint32_t sz = (uint32_t)((sizeof(ChSmallValueArrayCell) + (size_t)cap * 4u + 7u) & ~(size_t)7u);
         dst = vm->nurseryPtr;
-        if (dst + sz > vm->nurseryEnd || dst + sz < dst) {
-            vm->nurseryPtr = savedNursery;
-            return 0;
-        }
+        if (vm->gcStress != 0u || dst + sz > vm->nurseryEnd || dst + sz < dst) return 0;
         vm->nurseryPtr = dst + sz;
         const ChSmallValueArrayCell cell = { { CH_CELL_SV_ARRAY, vm->allocFlags, 0u, cap }, ov.len, 0u };
         memcpy(cage + dst, &cell, sizeof(cell));
@@ -5014,6 +4915,45 @@ static CH_NOINLINE CH_UNUSED int ch_add_overflow_prop(ChVmState *vm, uint32_t of
     memcpy(cage + off, &oc, sizeof(oc));
     ch_check_write_barrier(vm, dst, sv);
     ch_check_write_barrier(vm, off, CH_STAG_OBJECT | dst);
+    return 1;
+}
+
+/* Property `slot` of the object at `off` is in the overflow array. When the current frame is the constructor that made
+ * the object, later objects from that new.target get enough inline slots for it (ChFuncMeta.ctorInlineCap), so their
+ * property adds and reads stay on the inline paths. */
+static inline void ch_note_ctor_overflow(const ChVmState *vm, uint32_t off, uint32_t slot) {
+    const ChCallFrame *fp = vm->fp;
+    if (fp == NULL || fp->thisVal != (CH_PTAG_OBJECT | (uint64_t)off) || !ch_is_closure(fp->newTarget) || ch_as_ptr(fp->newTarget) == 0u) return;
+    ChCellHeader hdr;
+    memcpy(&hdr, vm->cageBase + ch_as_ptr(fp->newTarget), sizeof(hdr));
+    const uint32_t fnId = ch_resolve_dense_fn_id(vm, hdr.extra);
+    if (fnId == UINT32_MAX) return;
+    ChFuncMeta *fm = &vm->funcs[fnId];
+    uint32_t want = (slot + 4u) & ~3u;
+    if (want > CH_CTOR_INLINE_MAX) want = CH_CTOR_INLINE_MAX;
+    if (fm->pad1 != 0u && want > fm->ctorInlineCap) fm->ctorInlineCap = (uint16_t)want;
+}
+
+/* A [[Set]] that adds a property to the plain object at `off` in the overflow array
+ * (CH_PIC_ADD_OVERFLOW): newShape is the shape after the add, packedSlot is
+ * (inline capacity << 16) | overflow index, and protoGuard the prototype that the entry is for. The
+ * caller compared the shape and the epoch. Returns 0, with nothing changed, when the Swift path must run. */
+static CH_NOINLINE CH_UNUSED int ch_add_overflow_prop(ChVmState *vm, uint32_t off, uint32_t newShape, uint32_t packedSlot, uint32_t protoGuard, uint64_t val) {
+    ChObjectCell oc;
+    memcpy(&oc, vm->cageBase + off, sizeof(oc));
+    if (vm->gcStress != 0 || off == vm->globalObj || oc.header.aux != (packedSlot >> 16) || oc.proto != protoGuard ||
+        (oc.header.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_NON_EXTENSIBLE | CH_FLAG_PROTO_HOLDER)) != 0) {
+        return 0;
+    }
+    const uint32_t idx = packedSlot & 0xffffu;
+    const uint32_t savedNursery = vm->nurseryPtr;
+    uint32_t sv;
+    if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
+    if (!ch_add_overflow_slot(vm, off, newShape, idx, sv)) {
+        vm->nurseryPtr = savedNursery;
+        return 0;
+    }
+    ch_note_ctor_overflow(vm, off, (uint32_t)oc.header.aux + idx);
     return 1;
 }
 
@@ -5340,7 +5280,7 @@ static inline int ch_byval_pack_key16(const uint8_t *cage, uint64_t keyVal, uint
     return *outLen <= 16u;
 }
 
-/* The ByVal caches (byValGet, byValSet, byValDefine) are 2-way set associative: the entry for
+/* The ByVal caches (byValGet, byValSet) are 2-way set associative: the entry for
  * index `idx` of ch_byval_pack_key is at `idx` or at `idx ^ 1` (ch_byval_store). Returns the
  * entry for the key and shape with the current epoch, or NULL. */
 static inline const ChByValEntry *ch_byval_find(const ChByValEntry *cache, uint32_t idx, uint32_t shapeId,

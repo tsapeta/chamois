@@ -1729,11 +1729,7 @@ private extension JSVM {
         }
         w.writeU32Array(mappedArgAtoms)
 
-        w.writeU32(UInt32(assignShapeCounts.count))
-        for k in assignShapeCounts.keys.sorted() {
-            w.writeU32(k)
-            w.writeU32(assignShapeCounts[k]!)
-        }
+        w.writeU32(0) // The size of a table that only older versions have
 
         w.writeU32(regExpShapeId)
         w.writeU32(UInt32(regExpFlagsStrings.count))
@@ -2997,12 +2993,8 @@ private extension JSVM {
         }
         mappedArgAtoms = try r.readU32Array()
 
-        assignShapeCounts.removeAll(keepingCapacity: true)
-        let ascCount = Int(try r.readU32())
-        for _ in 0..<ascCount {
-            let k = try r.readU32()
-            assignShapeCounts[k] = try r.readU32()
-        }
+        let oldTableCount = Int(try r.readU32())
+        for _ in 0..<oldTableCount { _ = try r.readU64() }
 
         regExpShapeId = try r.readU32()
         regExpFlagsStrings.removeAll(keepingCapacity: true)

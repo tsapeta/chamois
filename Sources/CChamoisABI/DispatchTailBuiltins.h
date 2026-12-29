@@ -250,15 +250,21 @@ CH_TC_BM_CALL(ch_tc_bm_str_match, ch_interp_string_match_ascii(cage, CH_TC_BM_KI
 CH_TC_BM_CALL(ch_tc_bm_array_pop, ch_interp_array_pop(vm, CH_TC_BM_THIS, &out))
 CH_TC_BM_CALL(ch_tc_bm_array_slice, ch_interp_array_slice(vm, CH_TC_BM_THIS, args, argc, &out))
 /* Functions that do not use `this`. */
-CH_TC_BM_CALL(ch_tc_bm_object_keys, argc >= 1u && ch_interp_object_keys(vm, args[0], &out))
-CH_TC_BM_CALL(ch_tc_bm_in, argc >= 2u && ch_ownkey_has_property(vm, args[0], args[1], &out))
+CH_TC_BM_CALL(ch_tc_bm_object_keys, argc >= 1u && ch_object_keys(vm, args[0], &out))
+CH_TC_BM_CALL(ch_tc_bm_object_values, argc >= 1u && ch_object_values(vm, args[0], &out))
+CH_TC_BM_CALL(ch_tc_bm_object_entries, argc >= 1u && ch_object_entries(vm, args[0], &out))
+CH_TC_BM_CALL(ch_tc_bm_object_assign, argc >= 1u && (out = args[0], ch_object_assign(vm, args[0], args + 1, argc - 1u)))
+CH_TC_BM_CALL(ch_tc_bm_define_property, ch_object_define_property(vm, args, argc, &out, CH_TC_BM_KIND == CH_NATIVE_FAST_REFLECT_DEFINE_PROPERTY))
+CH_TC_BM_CALL(ch_tc_bm_object_spread, argc >= 2u && (out = args[0], ch_object_spread(vm, args[0], args[1])))
+CH_TC_BM_CALL(ch_tc_bm_object_rest, argc >= 2u && ch_object_rest(vm, args[0], args[1], &out))
+CH_TC_BM_CALL(ch_tc_bm_in, argc >= 2u && ch_object_has_property(vm, args[0], args[1], &out))
 CH_TC_BM_CALL(ch_tc_bm_for_in_has, argc >= 2u && ch_interp_for_in_has(vm, args[0], args[1], &out))
 CH_TC_BM_CALL(ch_tc_bm_plain_array, (out = argc >= 1u && ch_interp_plain_array(vm, args[0]) ? CH_ETAG_TRUE : CH_ETAG_FALSE, 1))
 CH_TC_BM_CALL(ch_tc_bm_spread_new, argc >= 2u && ch_interp_spread_new(vm, args[0], args[1], &out))
 CH_TC_BM_CALL(ch_tc_bm_spread_into, argc >= 3u && (out = args[0], ch_interp_spread_array(vm, out, args[1], ch_interp_spread_reserve(args[2]))))
 CH_TC_BM_CALL(ch_tc_bm_priv_get, argc >= 2u && ch_interp_priv_get_byval(vm, cage, args[0], args[1], &out))
 CH_TC_BM_CALL(ch_tc_bm_priv_set, argc >= 3u && ch_interp_priv_set(vm, args[0], args[1], args[2], &out))
-CH_TC_BM_CALL(ch_tc_bm_def_priv, ch_interp_def_priv(vm, args, argc, &out))
+CH_TC_BM_CALL(ch_tc_bm_def_priv, ch_object_define_private(vm, args, argc, &out))
 CH_TC_BM_CALL(ch_tc_bm_tpl_concat, ch_interp_tpl_concat(vm, args, argc, &out))
 #undef CH_TC_BM_CALL
 
@@ -592,12 +598,19 @@ static const ChTcHandler ch_tc_bm_table[256] = {
     [CH_NATIVE_FAST_ARRAY_POP] = ch_tc_bm_array_pop,
     [CH_NATIVE_FAST_ARRAY_SLICE] = ch_tc_bm_array_slice,
     [CH_NATIVE_FAST_OBJECT_KEYS] = ch_tc_bm_object_keys,
+    [CH_NATIVE_FAST_OBJECT_VALUES] = ch_tc_bm_object_values,
+    [CH_NATIVE_FAST_OBJECT_ENTRIES] = ch_tc_bm_object_entries,
+    [CH_NATIVE_FAST_OBJECT_ASSIGN] = ch_tc_bm_object_assign,
+    [CH_NATIVE_FAST_OBJECT_DEFINE_PROPERTY] = ch_tc_bm_define_property,
+    [CH_NATIVE_FAST_REFLECT_DEFINE_PROPERTY] = ch_tc_bm_define_property,
     [CH_NATIVE_FAST_IN] = ch_tc_bm_in,
     [CH_NATIVE_FAST_FOR_IN_HAS] = ch_tc_bm_for_in_has,
     [CH_NATIVE_FAST_GET_ITER] = ch_tc_bm_get_iter,
     [CH_NATIVE_FAST_PLAIN_ARRAY] = ch_tc_bm_plain_array,
     [CH_NATIVE_FAST_SPREAD_INTO] = ch_tc_bm_spread_into,
     [CH_NATIVE_FAST_SPREAD_NEW] = ch_tc_bm_spread_new,
+    [CH_NATIVE_FAST_OBJ_SPREAD] = ch_tc_bm_object_spread,
+    [CH_NATIVE_FAST_OBJ_REST] = ch_tc_bm_object_rest,
     [CH_NATIVE_FAST_ITER_CLOSE] = ch_tc_bm_iter_close,
     [CH_NATIVE_FAST_PRIV_GET] = ch_tc_bm_priv_get,
     [CH_NATIVE_FAST_PRIV_SET] = ch_tc_bm_priv_set,

@@ -7453,7 +7453,7 @@ public final class JSCompiler {
                 fb.nextReg = valReg &+ 1
             case .spread(let srcExpr):
                 let base = try fb.allocContiguous(3)
-                try emitExpr(.member(.identifier("Object"), "assign"), into: base, fb: fb)
+                try emitExpr(.identifier("__ch_obj_spread"), into: base, fb: fb)
                 fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: dst))
                 try emitExpr(srcExpr, into: base &+ 2, fb: fb)
                 fb.emit(Insn.abc(CH_OP_CALL, a: valReg, b: base, c: 2))

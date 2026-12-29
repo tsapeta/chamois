@@ -2926,7 +2926,7 @@ extension JSVM {
 
                 // Install updated public method / getter / setter / accessor descriptor
                 if !isPrivate && vm.tempRoot(at: origDescIdx).isObject {
-                    let descPtr = try vm.allocObjectCell(inlineCap: 4)
+                    let descPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
                     let dIdx = vm.pushTempRoot(.object(descPtr))
                     if kindStr == "method" {
                         try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: atomValue, value: vm.tempRoot(at: curValIdx), attrs: .defaultData)

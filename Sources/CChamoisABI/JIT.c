@@ -21,6 +21,7 @@
  */
 
 #include "JITInternal.h"
+#include "include/ObjectProperties.h"
 
 #if !CH_JIT_ACTIVE
 
@@ -770,7 +771,7 @@ static int32_t jit_h_call(
                     }
                     break;
                 case CH_NATIVE_FAST_OBJ_REST:
-                    if (rawArgc == 2u && ch_obj_rest_fast(vm, args[0], args[1], outRet)) return CH_DISPATCH_OK;
+                    if (rawArgc == 2u && ch_object_rest(vm, args[0], args[1], outRet)) return CH_DISPATCH_OK;
                     break;
                 default:
                     break;

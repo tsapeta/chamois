@@ -916,8 +916,6 @@ public final class JSVM: GCRootVisitor {
     var mappedArgTransitions: [UInt64: (shape: UInt32, slot: UInt32)] = [:]
     /// Internal mapping atoms ("am_<i>") by argument index.
     var mappedArgAtoms: [UInt32] = []
-    /// Object.assign eligibility per source shape (0 = not eligible), see noteAssignSource.
-    var assignShapeCounts: [UInt32: UInt32] = [:]
     static let errorDataAtomName = "\(internalPrefix)err_data"
 
     struct RegExpCacheKey: Hashable {
@@ -1305,9 +1303,6 @@ public final class JSVM: GCRootVisitor {
     var fastSetterCount: Int = 0
     var byValGetBuf: UnsafeMutablePointer<ChByValEntry>? = nil
     var byValSetBuf: UnsafeMutablePointer<ChByValEntry>? = nil
-    var byValDefineBuf: UnsafeMutablePointer<ChByValEntry>? = nil
-    internal var objRestCacheBuf: UnsafeMutablePointer<ChObjRestEntry>? = nil
-    internal var assignMergeCacheBuf: UnsafeMutablePointer<ChAssignMergeEntry>? = nil
     internal var freezeCacheBuf: UnsafeMutablePointer<ChFreezeCacheEntry>? = nil
     internal var regExpFastCacheBuf: UnsafeMutablePointer<ChRegExpFastEntry>? = nil
     /// Dense function ids whose ChFuncMeta.nameVal holds an old-gen cached `.name` string (major-GC roots).
@@ -1323,14 +1318,13 @@ public final class JSVM: GCRootVisitor {
     @inline(never)
     private func allocOwnKeyCache() -> UnsafeMutablePointer<ChOwnKeyEntry> {
         let buf = Self.allocZeroedCache(ChOwnKeyEntry.self, count: Int(CH_OWNKEY_CACHE_SIZE))
-        ownKeyCacheBuf = buf
         statePtr.pointee.ownKeyCache = buf
         return buf
     }
 
     @inline(__always)
     func ensureOwnKeyCache() -> UnsafeMutablePointer<ChOwnKeyEntry> {
-        ownKeyCacheBuf ?? allocOwnKeyCache()
+        statePtr.pointee.ownKeyCache ?? allocOwnKeyCache()
     }
 
     @inline(never)
@@ -1436,45 +1430,6 @@ public final class JSVM: GCRootVisitor {
     @inline(__always)
     func ensureByValSet() -> UnsafeMutablePointer<ChByValEntry> {
         byValSetBuf ?? allocByValSet()
-    }
-
-    @inline(never)
-    private func allocByValDefine() -> UnsafeMutablePointer<ChByValEntry> {
-        let buf = Self.allocZeroedCache(ChByValEntry.self, count: Int(CH_BYVAL_CACHE_SIZE))
-        byValDefineBuf = buf
-        statePtr.pointee.byValDefine = buf
-        return buf
-    }
-
-    @inline(__always)
-    func ensureByValDefine() -> UnsafeMutablePointer<ChByValEntry> {
-        byValDefineBuf ?? allocByValDefine()
-    }
-
-    @inline(never)
-    private func allocObjRestCache() -> UnsafeMutablePointer<ChObjRestEntry> {
-        let buf = Self.allocZeroedCache(ChObjRestEntry.self, count: Int(CH_OBJ_REST_CACHE_SIZE))
-        objRestCacheBuf = buf
-        statePtr.pointee.objRestCache = buf
-        return buf
-    }
-
-    @inline(__always)
-    internal func ensureObjRestCache() -> UnsafeMutablePointer<ChObjRestEntry> {
-        objRestCacheBuf ?? allocObjRestCache()
-    }
-
-    @inline(never)
-    private func allocAssignMergeCache() -> UnsafeMutablePointer<ChAssignMergeEntry> {
-        let buf = Self.allocZeroedCache(ChAssignMergeEntry.self, count: Int(CH_ASSIGN_MERGE_CACHE_SIZE))
-        assignMergeCacheBuf = buf
-        statePtr.pointee.assignMergeCache = buf
-        return buf
-    }
-
-    @inline(__always)
-    internal func ensureAssignMergeCache() -> UnsafeMutablePointer<ChAssignMergeEntry> {
-        assignMergeCacheBuf ?? allocAssignMergeCache()
     }
 
     @inline(never)
@@ -2084,12 +2039,10 @@ public final class JSVM: GCRootVisitor {
         if let buf = byValGetBuf { free(buf) }
         statePtr.pointee.byValSet = nil
         if let buf = byValSetBuf { free(buf) }
-        statePtr.pointee.byValDefine = nil
-        if let buf = byValDefineBuf { free(buf) }
+        free(statePtr.pointee.objRestCache)
         statePtr.pointee.objRestCache = nil
-        if let buf = objRestCacheBuf { free(buf) }
+        free(statePtr.pointee.assignMergeCache)
         statePtr.pointee.assignMergeCache = nil
-        if let buf = assignMergeCacheBuf { free(buf) }
         statePtr.pointee.freezeCache = nil
         if let buf = freezeCacheBuf { free(buf) }
         statePtr.pointee.regExpFastCache = nil
@@ -2104,8 +2057,8 @@ public final class JSVM: GCRootVisitor {
         jsiHostFnCtxBuf.deallocate()
         jsiHostObjCtxBuf.deallocate()
         asciiCharStringsBuf.deallocate()
+        free(statePtr.pointee.ownKeyCache)
         statePtr.pointee.ownKeyCache = nil
-        if let buf = ownKeyCacheBuf { free(buf) }
         statePtr.pointee.absentCache = nil
         if let buf = absentCacheBuf { free(buf) }
         if let pool = statePtr.pointee.randomPool { free(pool) }
@@ -6426,198 +6379,10 @@ public final class JSVM: GCRootVisitor {
         return movedAcc
     }
 
-    /// Publishes the shape of a plain source object to `ChVmState.assignShapes` when Object.assign
-    /// can copy it slot for slot (see DispatchABI.h). The check runs once per shape.
-    func noteAssignSource(_ src: JSValue) {
-        guard src.isObject, let ptr = src.asPtr, !ptr.isNull else { return }
-        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
-        guard UInt32(hdr.kind) == CH_CELL_OBJECT,
-              (hdr.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0 else { return }
-        let shapeId = hdr.extra
-        // @ref LLP 0003#dictionary-shapes -- no cache gives a dictionary shape to a second object
-        if ShapeTable.isDictionary(shapeId) { return }
-        let count: UInt32
-        if let known = assignShapeCounts[shapeId] {
-            count = known
-        } else {
-            count = plainAssignCount(shapeId: shapeId)
-            assignShapeCounts[shapeId] = count
-        }
-        guard count > 0 else { return }
-        let idx = Int((shapeId &* 2654435761) >> 26) & Int(CH_ASSIGN_SHAPE_CACHE_SIZE - 1)
-        withUnsafeMutablePointer(to: &statePtr.pointee.assignShapes) { tuplePtr in
-            tuplePtr.withMemoryRebound(to: ChAssignShapeEntry.self, capacity: Int(CH_ASSIGN_SHAPE_CACHE_SIZE)) { buf in
-                buf[idx] = ChAssignShapeEntry(shape: shapeId, count: count)
-            }
-        }
-    }
-
-    /// Records a plain-object merge `(targetShape, srcShape, targetInlineCap) -> resultShape` into
-    /// `ChVmState.assignMergeCache` so multi-source `Object.assign` stays 100% in C.
-    func recordAssignMerge(
-        targetShape: UInt32,
-        targetInlineCap: UInt16,
-        srcShape: UInt32,
-        resultShape: UInt32
-    ) {
-        guard srcShape != 0, resultShape != 0 else { return }
-        // @ref LLP 0003#dictionary-shapes -- no cache gives a dictionary shape to a second object
-        guard !ShapeTable.isDictionary(targetShape),
-              !ShapeTable.isDictionary(srcShape),
-              !ShapeTable.isDictionary(resultShape) else { return }
-        guard !shapes.hasLazyProps(targetShape),
-              !shapes.hasLazyProps(srcShape),
-              !shapes.hasLazyProps(resultShape) else { return }
-        let srcCount: UInt32
-        if let known = assignShapeCounts[srcShape] {
-            srcCount = known
-        } else {
-            srcCount = plainAssignCount(shapeId: srcShape)
-            assignShapeCounts[srcShape] = srcCount
-        }
-        // C copies the slots in their order into an empty target, so that entry needs no list of slots.
-        let isEmptyTarget = targetShape == shapes.rootShapeId
-        guard srcCount > 0, isEmptyTarget || srcCount <= CH_ASSIGN_MERGE_MAX_PROPS else { return }
-        let propSlots = Int(shapes.propCount(of: resultShape))
-        guard propSlots > 0, propSlots <= 255, !isEmptyTarget || propSlots == Int(srcCount) else { return }
-        let srcEntries = shapes.orderedEntries(of: srcShape)
-        guard srcEntries.count == Int(srcCount) else { return }
-
-        var entry = ChAssignMergeEntry()
-        entry.targetShape = targetShape
-        entry.srcShape = srcShape
-        entry.resultShape = resultShape
-        entry.epoch = statePtr.pointee.picEpoch
-        entry.targetInlineCap = targetInlineCap
-        entry.srcCount = UInt8(srcCount)
-        entry.valid = 1
-
-        var maxSlotEnd = propSlots
-        var ok = true
-        withUnsafeMutableBytes(of: &entry.dstSlots) { rawDst in
-            for (i, se) in srcEntries.enumerated() {
-                if let (_, oldAttrs) = shapes.lookupSlotAndAttrs(shapeId: targetShape, atomId: se.atomId) {
-                    if !oldAttrs.contains(.writable) {
-                        ok = false
-                        break
-                    }
-                }
-                guard let (dstSlot, dstAttrs) = shapes.lookupSlotAndAttrs(shapeId: resultShape, atomId: se.atomId),
-                      dstSlot < 255, dstAttrs.contains(.writable) else {
-                    ok = false
-                    break
-                }
-                if isEmptyTarget {
-                    guard Int(dstSlot) == i else {
-                        ok = false
-                        break
-                    }
-                    continue
-                }
-                rawDst[i] = UInt8(dstSlot)
-                if Int(dstSlot) + 1 > maxSlotEnd {
-                    maxSlotEnd = Int(dstSlot) + 1
-                }
-            }
-        }
-        guard ok, maxSlotEnd <= 255 else { return }
-        entry.totalSlots = UInt8(maxSlotEnd)
-        let idx = Int(ch_assign_merge_hash(targetShape, srcShape, targetInlineCap))
-        ensureAssignMergeCache()[idx] = entry
-    }
-
-    private func plainAssignCount(shapeId: UInt32) -> UInt32 {
-        // A dictionary shape gives 0: the C copy path gives the source shape to the new object.
-        guard shapeId != shapes.rootShapeId, !ShapeTable.isDictionary(shapeId), shapes.isValidShapeId(shapeId), !shapes.hasLazyProps(shapeId) else { return 0 }
-        let n = Int(shapes.propCount(of: shapeId))
-        guard n > 0, n <= 255, shapes.liveCount(of: shapeId) == n, shapes.hasDefaultAttrsOnly(shapeId) else { return 0 }
-        var next: UInt32 = 0
-        var plain = true
-        shapes.forEachEntry(of: shapeId) { atomId, slot, _ in
-            if slot != next || !atomTable.isPlainPropertyName(atomId) { plain = false }
-            next += 1
-        }
-        guard plain else { return 0 }
-        return UInt32(n)
-    }
-
-    /// Publishes a private copy of an Object.keys result to `ChVmState.objectKeysCache` for the
-    /// target's shape (see DispatchABI.h). Allocates, so a GC can move `keys`: the caller must use
-    /// the returned value, not its own copy of `keys`.
-    func recordObjectKeys(target: JSValue, keys: JSValue) throws -> JSValue {
-        guard target.isObject, keys.isObject, let ptr = target.asPtr, !ptr.isNull, let keysPtr = keys.asPtr, !keysPtr.isNull else { return keys }
-        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
-        guard UInt32(hdr.kind) == CH_CELL_OBJECT,
-              (hdr.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0,
-              !shapes.hasLazyProps(hdr.extra),
-              !isAnyRealmGlobalObject(ptr) else { return keys }
-        let kHdr = heap.rawPtr(keysPtr).load(as: ChCellHeader.self)
-        guard UInt32(kHdr.kind) == CH_CELL_ARRAY, kHdr.aux == UInt16(CH_ELEM_PACKED_SV), kHdr.extra <= 1024 else { return keys }
-        let shapeId = hdr.extra
-        let idx = Int((shapeId &* 2654435761) >> 26) & Int(CH_ASSIGN_SHAPE_CACHE_SIZE - 1)
-        let cached = withUnsafeMutablePointer(to: &statePtr.pointee.objectKeysCache) { tuplePtr in
-            tuplePtr.withMemoryRebound(to: ChObjectKeysCacheEntry.self, capacity: Int(CH_ASSIGN_SHAPE_CACHE_SIZE)) { buf in
-                buf[idx].keys != 0 && buf[idx].shape == shapeId
-            }
-        }
-        // The C fast path also misses under gcStress and other conditions; do not copy again.
-        if cached { return keys }
-        let n = Int(kHdr.extra)
-        let mark = pushTempRoot(keys)
-        defer { popTempRoots(to: mark) }
-        let copy = try allocArray(capacity: max(n, 1), elementsKind: UInt16(CH_ELEM_PACKED_SV))
-        let copyIdx = pushTempRoot(copy)
-        for i in 0..<n {
-            let el = getIndexedElement(tempRoot(at: mark), index: i)
-            try arrayPush(arrayVal: tempRoot(at: copyIdx), element: el)
-        }
-        guard let copyPtr = tempRoot(at: copyIdx).asPtr else { return tempRoot(at: mark) }
-        let cHdr = heap.rawPtr(copyPtr).load(as: ChCellHeader.self)
-        guard cHdr.aux == UInt16(CH_ELEM_PACKED_SV), Int(cHdr.extra) == n else { return tempRoot(at: mark) }
-        withUnsafeMutablePointer(to: &statePtr.pointee.objectKeysCache) { tuplePtr in
-            tuplePtr.withMemoryRebound(to: ChObjectKeysCacheEntry.self, capacity: Int(CH_ASSIGN_SHAPE_CACHE_SIZE)) { buf in
-                buf[idx] = ChObjectKeysCacheEntry(shape: shapeId, keys: copyPtr.raw)
-            }
-        }
-        return tempRoot(at: mark)
-    }
-
-    /// Populates both `assignShapes` and `objectKeysCache` for a plain object shape so subsequent
-    /// `Object.entries` calls run 100% in C without crossing into Swift.
-    func recordPlainObjectEntriesShape(target: JSValue, shapeId: UInt32) throws {
-        guard shapeId != 0 else { return }
-        noteAssignSource(target)
-        guard let count = assignShapeCounts[shapeId], count > 0, count <= 64 else { return }
-        let idx = Int((shapeId &* 2654435761) >> 26) & Int(CH_ASSIGN_SHAPE_CACHE_SIZE - 1)
-        let alreadyCached = withUnsafeMutablePointer(to: &statePtr.pointee.objectKeysCache) { tuplePtr in
-            tuplePtr.withMemoryRebound(to: ChObjectKeysCacheEntry.self, capacity: Int(CH_ASSIGN_SHAPE_CACHE_SIZE)) { buf in
-                buf[idx].keys != 0 && buf[idx].shape == shapeId
-            }
-        }
-        if alreadyCached { return }
-        let entries = shapes.orderedEntries(of: shapeId)
-        guard entries.count == Int(count) else { return }
-        let copy = try allocArray(capacity: max(entries.count, 1), elementsKind: UInt16(CH_ELEM_PACKED_SV))
-        let copyIdx = pushTempRoot(copy)
-        defer { popTempRoots(to: copyIdx) }
-        for entry in entries {
-            let kStr = try allocStringFromAtom(entry.atomId)
-            try arrayPush(arrayVal: tempRoot(at: copyIdx), element: kStr)
-        }
-        guard let copyPtr = tempRoot(at: copyIdx).asPtr else { return }
-        let cHdr = heap.rawPtr(copyPtr).load(as: ChCellHeader.self)
-        guard cHdr.aux == UInt16(CH_ELEM_PACKED_SV), cHdr.extra == count else { return }
-        withUnsafeMutablePointer(to: &statePtr.pointee.objectKeysCache) { tuplePtr in
-            tuplePtr.withMemoryRebound(to: ChObjectKeysCacheEntry.self, capacity: Int(CH_ASSIGN_SHAPE_CACHE_SIZE)) { buf in
-                buf[idx] = ChObjectKeysCacheEntry(shape: shapeId, keys: copyPtr.raw)
-            }
-        }
-    }
-
     func clearObjectKeysCache() {
         withUnsafeMutablePointer(to: &statePtr.pointee.objectKeysCache) { tuplePtr in
-            tuplePtr.withMemoryRebound(to: ChObjectKeysCacheEntry.self, capacity: Int(CH_ASSIGN_SHAPE_CACHE_SIZE)) { buf in
-                for i in 0..<Int(CH_ASSIGN_SHAPE_CACHE_SIZE) where buf[i].keys != 0 {
+            tuplePtr.withMemoryRebound(to: ChObjectKeysCacheEntry.self, capacity: Int(CH_OBJECT_KEYS_CACHE_SIZE)) { buf in
+                for i in 0..<Int(CH_OBJECT_KEYS_CACHE_SIZE) where buf[i].keys != 0 {
                     buf[i] = ChObjectKeysCacheEntry()
                 }
             }
@@ -10137,7 +9902,7 @@ public final class JSVM: GCRootVisitor {
             }
         }
         if isProxyValue(recv) {
-            let descObj = try allocObjectCell(inlineCap: 4)
+            let descObj = try allocObjectCell(inlineCap: 4, proto: .null)
             let dIdx = pushTempRoot(.object(descObj))
             defer { popTempRoots(to: dIdx) }
             let existing = try getOwnPropertyDescriptorInfo(tempRoot(at: recvIdx), key: keyStr)
@@ -10723,76 +10488,6 @@ public final class JSVM: GCRootVisitor {
             markProtoChainInPIC(proto)
         }
         return proto
-    }
-
-    /// Fills the Object.defineProperty fast path caches (ChVmState.byValDefine and dataDescShapes)
-    /// after the Swift path defined `key` (named `keyName`) on `target`, whose shape was `oldShape`
-    /// before. It records only what the C path can repeat with the same result: a new data property
-    /// in an inline slot of a plain, extensible object (not a global object and not a primitive
-    /// wrapper, whose shapes have the symPrim property), and a descriptor whose own properties are
-    /// some of the four data descriptor fields and nothing else, with a clean Object.prototype.
-    func noteDefineProperty(target: JSValue, key: JSValue, keyName: String, oldShape: UInt32, desc: JSValue) {
-        noteDefinePropertyByAtom(target: target, key: key, atomId: internAtom(keyName), oldShape: oldShape, desc: desc)
-    }
-
-    func noteDefinePropertyByAtom(target: JSValue, key: JSValue, atomId: UInt32, oldShape: UInt32, desc: JSValue) {
-        guard target.isObject, key.isString, let ptr = target.asPtr, !ptr.isNull, !isAnyRealmGlobalObject(ptr) else { return }
-        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
-        guard UInt32(hdr.kind) == CH_CELL_OBJECT, hdr.extra != oldShape,
-              (hdr.flags & UInt8(CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_NON_EXTENSIBLE)) == 0,
-              !shapes.hasSymPrim(oldShape),
-              !shapes.hasLazyProps(oldShape) else { return }
-        let newShape = hdr.extra
-        guard !ShapeTable.isDictionary(oldShape), !ShapeTable.isDictionary(newShape) else { return }
-        // The data-property edge from oldShape for the key with these attributes leads to newShape,
-        // so newShape is oldShape plus that one property.
-        let attrs = shapes.attrs(of: newShape, atomId: atomId)
-        guard shapes.existingAdd(from: oldShape, atomId: atomId, inlineCap: hdr.aux, attrs: attrs) == newShape,
-              let slot = shapes.lookupSlot(shapeId: newShape, atomId: atomId), slot < hdr.aux else { return }
-        var lo: UInt64 = 0, hi: UInt64 = 0, hi2: UInt64 = 0, hi3: UInt64 = 0, len: UInt32 = 0, cIdx: UInt32 = 0
-        if ch_byval_pack_key(statePtr.pointee.cageBase, key.raw, &lo, &hi, &hi2, &hi3, &len, &cIdx, oldShape) != 0 {
-            let ke = (statePtr.pointee.picEpoch << 8) | (CH_PIC_ADD_INLINE & 0xff)
-            var entry = ChByValEntry(
-                keyLo: lo, keyHi: hi, keyHi2: hi2, keyHi3: hi3, shapeId: oldShape, aux: newShape, slot: UInt32(slot), kindEpoch: ke, keyLen: len,
-                pad: UInt32(attrs.rawValue)
-            )
-            ch_byval_store(ensureByValDefine(), cIdx, &entry)
-        } else {
-            ch_long_define_store(statePtr, oldShape, newShape, UInt32(slot), UInt32(attrs.rawValue), statePtr.pointee.picEpoch, key.raw)
-        }
-
-        guard desc.isObject, let dp = desc.asPtr, !dp.isNull, descriptorFieldsFast(desc) != nil else { return }
-        let dc = heap.rawPtr(dp).load(as: ChObjectCell.self)
-        let dShape = dc.header.extra
-        guard UInt32(dc.header.kind) == CH_CELL_OBJECT, dShape != 0, !ShapeTable.isDictionary(dShape) else { return }
-        let atoms = descriptorFieldAtoms
-        var slots: [UInt8] = []
-        var present = 0
-        for a in [atoms.value, atoms.enumerable, atoms.configurable, atoms.writable] {
-            guard let s = shapes.lookupSlot(shapeId: dShape, atomId: a) else {
-                slots.append(UInt8(CH_DATA_DESC_ABSENT))
-                continue
-            }
-            guard s < UInt16(CH_DATA_DESC_ABSENT), shapes.attrs(of: dShape, atomId: a) == .defaultData else { return }
-            slots.append(UInt8(s))
-            present += 1
-        }
-        // propCount also counts deleted slots, so this also rules out any other property.
-        guard present > 0, present == Int(shapes.propCount(of: dShape)) else { return }
-        withUnsafeMutablePointer(to: &statePtr.pointee.dataDescShapes) { tuplePtr in
-            tuplePtr.withMemoryRebound(to: ChDataDescShape.self, capacity: Int(CH_DATA_DESC_SHAPES)) { entries in
-                let n = Int(CH_DATA_DESC_SHAPES)
-                for i in 0..<n where entries[i].shape == dShape { return }
-                let entry = ChDataDescShape(shape: dShape, slots: (slots[0], slots[1], slots[2], slots[3]))
-                for i in 0..<n where entries[i].shape == 0 {
-                    entries[i] = entry
-                    return
-                }
-                // All in use: shift out the oldest.
-                for i in 0..<(n - 1) { entries[i] = entries[i + 1] }
-                entries[n - 1] = entry
-            }
-        }
     }
 
     /// Return the names of all initialized script-level `let`/`const`/`class` bindings in `globalLexEnv`.
@@ -12369,7 +12064,7 @@ public final class JSVM: GCRootVisitor {
             let keys = try proxyOwnKeys(proxy: tempRoot(at: mark))
             let kIdx = pushTempRoot(keys)
             let len = getArrayLikeLength(keys)
-            let descPtr = try allocObjectCell(inlineCap: 2, proto: objectProto)
+            let descPtr = try allocObjectCell(inlineCap: 2, proto: .null)
             let dIdx = pushTempRoot(.object(descPtr))
             try setProperty(tempRoot(at: dIdx), atomId: internAtom("configurable"), value: .bool(false))
             for i in 0..<len {
@@ -12469,7 +12164,7 @@ public final class JSVM: GCRootVisitor {
                 let kVal = getIndexedElement(tempRoot(at: kIdx), index: i)
                 let ks = try toPropertyKey(kVal)
                 guard let info = try proxyGetOwnPropertyDescriptor(proxy: tempRoot(at: mark), key: ks) else { continue }
-                let descPtr = try allocObjectCell(inlineCap: 2, proto: objectProto)
+                let descPtr = try allocObjectCell(inlineCap: 2, proto: .null)
                 let dIdx = pushTempRoot(.object(descPtr))
                 try setProperty(tempRoot(at: dIdx), atomId: internAtom("configurable"), value: .bool(false))
                 if case .data = info {

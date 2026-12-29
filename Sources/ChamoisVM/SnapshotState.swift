@@ -62,7 +62,6 @@ public final class VMCheckpoint: @unchecked Sendable {
     let argumentsShapes: [UInt64: UInt32]
     let mappedArgTransitions: [UInt64: (shape: UInt32, slot: UInt32)]
     let mappedArgAtoms: [UInt32]
-    let assignShapeCounts: [UInt32: UInt32]
     let regExpShapeId: UInt32
     let regExpFlagsStrings: [UInt8: JSValue]
     let reSourceAtomId: UInt32
@@ -299,7 +298,6 @@ public final class VMCheckpoint: @unchecked Sendable {
         self.argumentsShapes = vm.argumentsShapes
         self.mappedArgTransitions = vm.mappedArgTransitions
         self.mappedArgAtoms = vm.mappedArgAtoms
-        self.assignShapeCounts = vm.assignShapeCounts
         self.regExpShapeId = vm.regExpShapeId
         self.regExpFlagsStrings = vm.regExpFlagsStrings
         self.reSourceAtomId = vm.reSourceAtomId
@@ -732,7 +730,6 @@ extension JSVM {
         argumentsShapes = cp.argumentsShapes
         mappedArgTransitions = cp.mappedArgTransitions
         mappedArgAtoms = cp.mappedArgAtoms
-        assignShapeCounts = cp.assignShapeCounts
         regExpShapeId = cp.regExpShapeId
         regExpFlagsStrings = cp.regExpFlagsStrings
         reSourceAtomId = cp.reSourceAtomId
@@ -974,10 +971,7 @@ extension JSVM {
         if let buf = byValSetBuf {
             memset(buf, 0, Int(CH_BYVAL_CACHE_SIZE) * MemoryLayout<ChByValEntry>.stride)
         }
-        if let buf = byValDefineBuf {
-            memset(buf, 0, Int(CH_BYVAL_CACHE_SIZE) * MemoryLayout<ChByValEntry>.stride)
-        }
-        if let buf = ownKeyCacheBuf {
+        if let buf = statePtr.pointee.ownKeyCache {
             memset(buf, 0, Int(CH_OWNKEY_CACHE_SIZE) * MemoryLayout<ChOwnKeyEntry>.stride)
         }
         if let buf = absentCacheBuf {
@@ -996,10 +990,10 @@ extension JSVM {
         if let buf = megaSetCacheBuf {
             memset(buf, 0, Int(CH_MEGA_SET_SIZE) * MemoryLayout<ChMegaSetEntry>.stride)
         }
-        if let buf = objRestCacheBuf {
+        if let buf = statePtr.pointee.objRestCache {
             memset(buf, 0, Int(CH_OBJ_REST_CACHE_SIZE) * MemoryLayout<ChObjRestEntry>.stride)
         }
-        if let buf = assignMergeCacheBuf {
+        if let buf = statePtr.pointee.assignMergeCache {
             memset(buf, 0, Int(CH_ASSIGN_MERGE_CACHE_SIZE) * MemoryLayout<ChAssignMergeEntry>.stride)
         }
         if let buf = freezeCacheBuf {
@@ -1016,13 +1010,10 @@ extension JSVM {
         withUnsafeMutablePointer(to: &statePtr.pointee.argsMapCache) {
             zeroTuple($0, MemoryLayout.size(ofValue: $0.pointee))
         }
-        withUnsafeMutablePointer(to: &statePtr.pointee.assignShapes) {
+        withUnsafeMutablePointer(to: &statePtr.pointee.descFieldAtoms) {
             zeroTuple($0, MemoryLayout.size(ofValue: $0.pointee))
         }
-        withUnsafeMutablePointer(to: &statePtr.pointee.dataDescShapes) {
-            zeroTuple($0, MemoryLayout.size(ofValue: $0.pointee))
-        }
-        withUnsafeMutablePointer(to: &statePtr.pointee.longDefineCache) {
+        withUnsafeMutablePointer(to: &statePtr.pointee.descriptorLayouts) {
             zeroTuple($0, MemoryLayout.size(ofValue: $0.pointee))
         }
         withUnsafeMutablePointer(to: &statePtr.pointee.ctorInitCache) {

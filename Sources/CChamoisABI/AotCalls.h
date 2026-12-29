@@ -72,18 +72,23 @@ CH_AN_CALL(ch_an_array_join, ch_interp_array_join_ascii(vm, thisVal, args, argc,
 CH_AN_CALL(ch_an_array_index_of, argc == 1u && ch_interp_array_index_of_fast(vm, thisVal, args[0], out))
 CH_AN_CALL(ch_an_array_includes, argc == 1u && ch_interp_array_includes_fast(vm, thisVal, args[0], out))
 CH_AN_CALL(ch_an_array_push, argc == 1u ? ch_try_array_append_fast(vm, vm->cageBase, thisVal, args[0], out) : ch_interp_array_push_multi(vm, thisVal, args, argc, out))
-CH_AN_CALL(ch_an_has_own_property, argc >= 1u && ch_ownkey_has_own(vm, thisVal, args[0], out))
-CH_AN_CALL(ch_an_object_has_own, argc >= 2u && ch_ownkey_has_own(vm, args[0], args[1], out))
-CH_AN_CALL(ch_an_object_keys, argc >= 1u && ch_interp_object_keys(vm, args[0], out))
-CH_AN_CALL(ch_an_object_values, argc >= 1u && ch_interp_object_values(vm, args[0], out))
-CH_AN_CALL(ch_an_object_entries, argc >= 1u && ch_interp_object_entries(vm, args[0], out))
+CH_AN_CALL(ch_an_has_own_property, argc >= 1u && ch_object_has_own(vm, thisVal, args[0], out))
+CH_AN_CALL(ch_an_object_has_own, argc >= 2u && ch_object_has_own(vm, args[0], args[1], out))
+CH_AN_CALL(ch_an_object_keys, argc >= 1u && ch_object_keys(vm, args[0], out))
+CH_AN_CALL(ch_an_object_values, argc >= 1u && ch_object_values(vm, args[0], out))
+CH_AN_CALL(ch_an_object_entries, argc >= 1u && ch_object_entries(vm, args[0], out))
+CH_AN_CALL(ch_an_object_assign, argc >= 1u && (*out = args[0], ch_object_assign(vm, args[0], args + 1, argc - 1u)))
+CH_AN_CALL(ch_an_object_define_property, ch_object_define_property(vm, args, argc, out, 0))
+CH_AN_CALL(ch_an_reflect_define_property, ch_object_define_property(vm, args, argc, out, 1))
+CH_AN_CALL(ch_an_object_spread, argc >= 2u && (*out = args[0], ch_object_spread(vm, args[0], args[1])))
+CH_AN_CALL(ch_an_object_rest, argc >= 2u && ch_object_rest(vm, args[0], args[1], out))
 CH_AN_CALL(ch_an_object_to_string, ch_interp_object_to_string(vm, thisVal, out))
-CH_AN_CALL(ch_an_in, argc >= 2u && ch_ownkey_has_property(vm, args[0], args[1], out))
+CH_AN_CALL(ch_an_in, argc >= 2u && ch_object_has_property(vm, args[0], args[1], out))
 CH_AN_CALL(ch_an_for_in_has, argc >= 2u && ch_interp_for_in_has(vm, args[0], args[1], out))
 CH_AN_CALL(ch_an_iter_next, ch_interp_raw_iter_next(vm, thisVal, ch_an_kind(vm, fnOff), out))
 CH_AN_CALL(ch_an_priv_get, argc >= 2u && ch_interp_priv_get_byval(vm, cage, args[0], args[1], out))
 CH_AN_CALL(ch_an_priv_set, argc >= 3u && ch_interp_priv_set(vm, args[0], args[1], args[2], out))
-CH_AN_CALL(ch_an_def_priv, ch_interp_def_priv(vm, args, argc, out))
+CH_AN_CALL(ch_an_def_priv, ch_object_define_private(vm, args, argc, out))
 CH_AN_CALL(ch_an_tpl_concat, ch_interp_tpl_concat(vm, args, argc, out))
 CH_AN_CALL(ch_an_number_ctor, ch_interp_number_ctor(cage, args, argc, out))
 CH_AN_CALL(ch_an_coll, ch_interp_coll_op(vm, ch_an_kind(vm, fnOff), thisVal, args, argc, out))
@@ -358,6 +363,8 @@ const ChAotNativeFn chamois_aot_native_table[256] = {
     [CH_NATIVE_FAST_ITER_STEP_ARG] = ch_an_iter_step,
     [CH_NATIVE_FAST_SPREAD_INTO] = ch_an_iteration,
     [CH_NATIVE_FAST_SPREAD_NEW] = ch_an_spread_new,
+    [CH_NATIVE_FAST_OBJ_SPREAD] = ch_an_object_spread,
+    [CH_NATIVE_FAST_OBJ_REST] = ch_an_object_rest,
     [CH_NATIVE_FAST_ARRAY_FROM] = ch_an_iteration,
     [CH_NATIVE_FAST_MAKE_GENERATOR] = ch_an_iteration,
     /* Functions without a safepoint. */
@@ -401,6 +408,9 @@ const ChAotNativeFn chamois_aot_native_table[256] = {
     [CH_NATIVE_FAST_HAS_OWN_PROPERTY] = ch_an_has_own_property,
     [CH_NATIVE_FAST_OBJECT_HAS_OWN] = ch_an_object_has_own,
     [CH_NATIVE_FAST_OBJECT_KEYS] = ch_an_object_keys,
+    [CH_NATIVE_FAST_OBJECT_ASSIGN] = ch_an_object_assign,
+    [CH_NATIVE_FAST_OBJECT_DEFINE_PROPERTY] = ch_an_object_define_property,
+    [CH_NATIVE_FAST_REFLECT_DEFINE_PROPERTY] = ch_an_reflect_define_property,
     [CH_NATIVE_FAST_OBJECT_VALUES] = ch_an_object_values,
     [CH_NATIVE_FAST_OBJECT_ENTRIES] = ch_an_object_entries,
     [CH_NATIVE_FAST_OBJECT_TO_STRING] = ch_an_object_to_string,
