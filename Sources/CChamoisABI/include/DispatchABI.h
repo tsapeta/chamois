@@ -708,6 +708,54 @@ typedef struct {
 /* Generator.prototype.return and throw (ch_interp_gen_resume, as CH_NATIVE_FAST_GEN_NEXT) */
 #define CH_NATIVE_FAST_GEN_RETURN        207u
 #define CH_NATIVE_FAST_GEN_THROW         208u
+#define CH_NATIVE_FAST_OBJECT_GET_OWN_PROP_DESC 209u /* Object.getOwnPropertyDescriptor */
+
+/* Read-only C view of ShapeTable / PropertyStore (LLP 0003). Exact layouts of
+ * PropertyStore.Entry, PropertyStore.Table, ShapeTable.ShapeList slab entries, and
+ * ShapeTable.ExtraEdgeEntry. */
+typedef struct {
+    uint32_t atom;
+    uint16_t slot;
+    uint8_t attrs;
+    uint8_t pad;
+} ChPropEntry;
+_Static_assert(sizeof(ChPropEntry) == 8u, "ChPropEntry must be 8 bytes");
+
+typedef struct {
+    uint32_t entries;
+    uint32_t count;
+    uint32_t buckets;
+    uint8_t entriesLog2;
+    uint8_t bucketsLog2;
+    uint16_t pad;
+} ChPropTable;
+_Static_assert(sizeof(ChPropTable) == 16u, "ChPropTable must be 16 bytes");
+
+typedef struct {
+    uint32_t parent;
+    uint32_t atomId;
+    uint16_t slot;
+    uint16_t propCount;
+    uint32_t table;
+    uint32_t tableCount;
+    uint32_t firstEdgeAtom;
+    uint32_t firstEdgeTarget;
+    uint8_t firstEdgeMeta;
+    uint8_t defaultAttrsOnly;
+    uint8_t hasSymPrim;
+    uint8_t hasLazyProps;
+} ChShapeDesc;
+_Static_assert(sizeof(ChShapeDesc) == 32u, "ChShapeDesc must be 32 bytes");
+
+typedef struct {
+    uint32_t shape;
+    uint32_t atom;
+    uint32_t target;
+    uint8_t tag;
+    uint8_t pad0;
+    uint16_t pad1;
+} ChExtraEdgeEntry;
+_Static_assert(sizeof(ChExtraEdgeEntry) == 16u, "ChExtraEdgeEntry must be 16 bytes");
 
 #define CH_FREEZE_CACHE_SIZE                 256u
 #define CH_FREEZE_CACHE_MASK                 255u
@@ -2327,6 +2375,16 @@ struct ChVmState {
     uint32_t localeCompareIsAscii;
     /* The global atom id of "return", like nextAtom. */
     uint32_t returnAtom;
+    /* Read-only C view of ShapeTable and PropertyStore (ShapeTable.syncCView keeps it current). */
+    const ChShapeDesc *const *shapeSlabs;
+    const uint8_t *propWords;
+    const ChPropTable *propTables;
+    const ChExtraEdgeEntry *shapeExtraEdges;
+    uint32_t shapeCount;
+    uint32_t shapeExtraEdgeCap;
+    /* The shapes of the results of Object.getOwnPropertyDescriptor (0 until the first one is built). */
+    uint32_t dataPropDescShape;
+    uint32_t accessorPropDescShape;
 };
 
 /* ChVmState.microtaskCurSwallow: the running closure is the handler of a reaction. Its result or its

@@ -60,6 +60,8 @@ extension JSVM {
         acs = shapes.transitionAdd(from: acs, atomId: atoms.configurable, inlineCap: ShapeTable.allInline, attrs: .defaultData).nextShape
         dataPropDescShape = ds
         accessorPropDescShape = acs
+        statePtr.pointee.dataPropDescShape = ds
+        statePtr.pointee.accessorPropDescShape = acs
         return (ds, acs)
     }
 

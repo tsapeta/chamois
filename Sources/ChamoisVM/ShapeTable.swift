@@ -598,22 +598,113 @@ public final class ShapeTable {
         // @ref LLP 0003#lazy-properties -- Fits inside trailing 1-byte padding so Shape stride stays 32 bytes
         /// True when the shape contains the internal lazy-property table slot (`lazyPropsAtom`).
         let hasLazyProps: Bool
+
+        @inline(__always)
+        init(
+            parent: UInt32,
+            atomId: UInt32,
+            slot: UInt16,
+            propCount: UInt16,
+            table: UInt32,
+            tableCount: UInt32,
+            firstEdgeAtom: UInt32,
+            firstEdgeTarget: UInt32,
+            firstEdgeMeta: UInt8,
+            defaultAttrsOnly: Bool,
+            hasSymPrim: Bool,
+            hasLazyProps: Bool
+        ) {
+            self.parent = parent
+            self.atomId = atomId
+            self.slot = slot
+            self.propCount = propCount
+            self.table = table
+            self.tableCount = tableCount
+            self.firstEdgeAtom = firstEdgeAtom
+            self.firstEdgeTarget = firstEdgeTarget
+            self.firstEdgeMeta = firstEdgeMeta
+            self.defaultAttrsOnly = defaultAttrsOnly
+            self.hasSymPrim = hasSymPrim
+            self.hasLazyProps = hasLazyProps
+        }
+
+        @inline(__always)
+        init(cDesc d: ChShapeDesc) {
+            self.parent = d.parent
+            self.atomId = d.atomId
+            self.slot = d.slot
+            self.propCount = d.propCount
+            self.table = d.table
+            self.tableCount = d.tableCount
+            self.firstEdgeAtom = d.firstEdgeAtom
+            self.firstEdgeTarget = d.firstEdgeTarget
+            self.firstEdgeMeta = d.firstEdgeMeta
+            self.defaultAttrsOnly = d.defaultAttrsOnly != 0
+            self.hasSymPrim = d.hasSymPrim != 0
+            self.hasLazyProps = d.hasLazyProps != 0
+        }
+
+        @inline(__always)
+        var cDesc: ChShapeDesc {
+            ChShapeDesc(
+                parent: parent,
+                atomId: atomId,
+                slot: slot,
+                propCount: propCount,
+                table: table,
+                tableCount: tableCount,
+                firstEdgeAtom: firstEdgeAtom,
+                firstEdgeTarget: firstEdgeTarget,
+                firstEdgeMeta: firstEdgeMeta,
+                defaultAttrsOnly: defaultAttrsOnly ? 1 : 0,
+                hasSymPrim: hasSymPrim ? 1 : 0,
+                hasLazyProps: hasLazyProps ? 1 : 0
+            )
+        }
     }
 
-    /// Fixed-slab chunked storage for trivial `Shape` values (512 shapes = 16 KiB = 1 ARM64 VM page per slab),
+    /// Fixed-slab chunked storage for trivial `ChShapeDesc` values (512 shapes = 16 KiB = 1 ARM64 VM page per slab),
     /// eliminating Swift `Array` capacity-doubling slack (~1.4 MB saved on large RN bundles)
     /// and avoiding ever copying existing shapes on growth.
     public struct ShapeList {
         private static let slabShift = 9
         private static let slabSize = 1 << slabShift // 512 shapes = 16 KiB
         private static let slabMask = slabSize - 1
-        private var slabs: [UnsafeMutablePointer<Shape>] = []
+        private var slabs: [UnsafeMutablePointer<ChShapeDesc>] = []
+        private var slabPtrs: UnsafeMutablePointer<UnsafePointer<ChShapeDesc>?>? = nil
+        private var slabPtrCap: Int = 0
         public private(set) var count: Int = 0
 
         @inline(__always)
+        var rawSlabPtrs: UnsafePointer<UnsafePointer<ChShapeDesc>?>? {
+            slabPtrs.map { UnsafePointer($0) }
+        }
+
+        private mutating func ensureSlabPtrCap(_ needed: Int) {
+            if needed <= slabPtrCap { return }
+            let newCap = max(8, max(slabPtrCap * 2, needed))
+            let newBuf = UnsafeMutablePointer<UnsafePointer<ChShapeDesc>?>.allocate(capacity: newCap)
+            newBuf.initialize(repeating: nil, count: newCap)
+            if let old = slabPtrs {
+                for i in 0..<slabs.count { newBuf[i] = old[i] }
+                old.deallocate()
+            }
+            slabPtrs = newBuf
+            slabPtrCap = newCap
+        }
+
+        private mutating func appendSlab() {
+            let slab = UnsafeMutablePointer<ChShapeDesc>.allocate(capacity: Self.slabSize)
+            let idx = slabs.count
+            slabs.append(slab)
+            ensureSlabPtrCap(idx + 1)
+            slabPtrs![idx] = UnsafePointer(slab)
+        }
+
+        @inline(__always)
         public subscript(index: Int) -> Shape {
-            get { slabs[index >> Self.slabShift][index & Self.slabMask] }
-            set { slabs[index >> Self.slabShift][index & Self.slabMask] = newValue }
+            get { Shape(cDesc: slabs[index >> Self.slabShift][index & Self.slabMask]) }
+            set { slabs[index >> Self.slabShift][index & Self.slabMask] = newValue.cDesc }
         }
 
         @inline(__always)
@@ -621,15 +712,18 @@ public final class ShapeTable {
             let idx = count
             let slabIdx = idx >> Self.slabShift
             if slabIdx == slabs.count {
-                slabs.append(UnsafeMutablePointer<Shape>.allocate(capacity: Self.slabSize))
+                appendSlab()
             }
-            slabs[slabIdx].advanced(by: idx & Self.slabMask).initialize(to: shape)
+            slabs[slabIdx].advanced(by: idx & Self.slabMask).initialize(to: shape.cDesc)
             count = idx + 1
         }
 
         mutating func deallocateAll() {
             for slab in slabs { slab.deallocate() }
             slabs.removeAll()
+            slabPtrs?.deallocate()
+            slabPtrs = nil
+            slabPtrCap = 0
             count = 0
         }
 
@@ -640,8 +734,10 @@ public final class ShapeTable {
             var slabIdx = 0
             while rem > 0 {
                 let take = min(rem, Self.slabSize)
-                let buf = UnsafeBufferPointer(start: slabs[slabIdx], count: take)
-                out.append(contentsOf: buf)
+                let slab = slabs[slabIdx]
+                for i in 0..<take {
+                    out.append(Shape(cDesc: slab[i]))
+                }
                 rem -= take
                 slabIdx += 1
             }
@@ -651,18 +747,18 @@ public final class ShapeTable {
         mutating func replaceAll(with source: [Shape]) {
             let neededSlabs = (source.count + Self.slabSize - 1) >> Self.slabShift
             while slabs.count < neededSlabs {
-                slabs.append(UnsafeMutablePointer<Shape>.allocate(capacity: Self.slabSize))
+                appendSlab()
             }
-            source.withUnsafeBufferPointer { buf in
-                guard let base = buf.baseAddress else { return }
-                var copied = 0
-                var slabIdx = 0
-                while copied < source.count {
-                    let take = min(source.count - copied, Self.slabSize)
-                    memcpy(slabs[slabIdx], base.advanced(by: copied), take * MemoryLayout<Shape>.stride)
-                    copied += take
-                    slabIdx += 1
+            var copied = 0
+            var slabIdx = 0
+            while copied < source.count {
+                let take = min(source.count - copied, Self.slabSize)
+                let slab = slabs[slabIdx]
+                for i in 0..<take {
+                    slab[i] = source[copied + i].cDesc
                 }
+                copied += take
+                slabIdx += 1
             }
             count = source.count
         }
@@ -674,6 +770,20 @@ public final class ShapeTable {
     /// The live properties of all shared shapes. A shape sees a prefix of one table.
     private var properties = PropertyStore()
     private typealias Entry = PropertyStore.Entry
+
+    /// C VM state pointer for syncing read-only shape/property view pointers.
+    var cViewState: UnsafeMutablePointer<ChVmState>? = nil
+
+    @inline(__always)
+    func syncCView() {
+        guard let st = cViewState else { return }
+        st.pointee.shapeSlabs = shapes.rawSlabPtrs
+        st.pointee.shapeCount = UInt32(truncatingIfNeeded: shapes.count)
+        st.pointee.propWords = properties.rawWords
+        st.pointee.propTables = properties.rawTables
+        st.pointee.shapeExtraEdges = extraEdges.map { UnsafePointer($0) }
+        st.pointee.shapeExtraEdgeCap = UInt32(truncatingIfNeeded: extraEdgeCap)
+    }
 
     // MARK: Dictionary shapes
 
@@ -1169,14 +1279,7 @@ public final class ShapeTable {
         kind: .add, attrs: PropAttrs.defaultData.rawValue, accessor: false, overflow: false
     )
 
-    fileprivate struct ExtraEdgeEntry {
-        var shape: UInt32
-        var atom: UInt32
-        var target: UInt32
-        var tag: UInt8
-        var pad0: UInt8
-        var pad1: UInt16
-    }
+    fileprivate typealias ExtraEdgeEntry = ChExtraEdgeEntry
 
     /// Flat open-addressed spill table for shapes that branch (2nd and subsequent outgoing
     /// transitions of any kind). Avoids Swift Dictionary SipHash and CoW overhead on high-fanout
@@ -1213,6 +1316,7 @@ public final class ShapeTable {
         }
         extraEdges = newBuf
         extraEdgeCap = newCap
+        syncCView()
     }
 
     @inline(__always)
@@ -1540,6 +1644,7 @@ public final class ShapeTable {
             hasSymPrim: parent.hasSymPrim || batchHasSymPrim,
             hasLazyProps: parent.hasLazyProps || batchHasLazy
         ))
+        syncCView()
 
         if cacheable {
             let cache: UnsafeMutablePointer<BatchCacheSlot>
@@ -1640,6 +1745,7 @@ public final class ShapeTable {
             hasSymPrim: parent.hasSymPrim || atomId == symPrimAtom,
             hasLazyProps: parent.hasLazyProps || atomId == lazyPropsAtom
         ))
+        syncCView()
         if !unique {
             recordEdge(from: shapeId, atomId: atomId, tag: tag, target: newId)
             if plain {
@@ -1725,6 +1831,7 @@ public final class ShapeTable {
             hasSymPrim: s.hasSymPrim,
             hasLazyProps: s.hasLazyProps
         ))
+        syncCView()
         recordEdge(from: shapeId, atomId: atomId, tag: tag, target: newId)
         return newId
     }
@@ -1768,6 +1875,7 @@ public final class ShapeTable {
             hasSymPrim: s.hasSymPrim,
             hasLazyProps: false
         ))
+        syncCView()
         freezeTransitions[shapeId] = newId
         return newId
     }
@@ -1805,6 +1913,7 @@ public final class ShapeTable {
             hasSymPrim: s.hasSymPrim && atomId != symPrimAtom,
             hasLazyProps: s.hasLazyProps && atomId != lazyPropsAtom
         ))
+        syncCView()
         recordEdge(from: shapeId, atomId: atomId, tag: tag, target: newId)
         return newId
     }
@@ -2224,6 +2333,7 @@ public final class ShapeTable {
         memset(slotKeys, 0, Self.cacheSize * MemoryLayout<UInt64>.stride)
         memset(addKeys, 0, Self.cacheSize * MemoryLayout<UInt64>.stride)
         batchCache?.initialize(repeating: BatchCacheSlot(), count: Self.batchCacheSize)
+        syncCView()
     }
 
     /// True if a finite number key can name an own property of `shapeId`: the name starts with a

@@ -3179,6 +3179,7 @@ extension JSVM {
             defer { vm.popTempRoots(to: mark) }
             return try vm.makePropertyDescriptorObject(for: vm.tempRoot(at: mark), key: keyStr)
         }, name: "getOwnPropertyDescriptor", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(objCtor, atomId: internAtom("getOwnPropertyDescriptor")), CH_NATIVE_FAST_OBJECT_GET_OWN_PROP_DESC)
         try defineBuiltin(objCtor, name: "is", value: try registerNativeFunction({ vm, _, args in
             let a = args.count > 0 ? args[0] : .undefined
             let b = args.count > 1 ? args[1] : .undefined

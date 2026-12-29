@@ -1,6 +1,13 @@
 import CChamoisABI
 import Foundation
 
+extension ChPropEntry {
+    @inline(__always)
+    init(atom: UInt32, slot: UInt16, attrs: UInt8) {
+        self.init(atom: atom, slot: slot, attrs: attrs, pad: 0)
+    }
+}
+
 // @ref LLP 0003#shared-property-store -- no pointer into the block across a change of the store
 /// The properties of all shared shapes: one table of entries for each chain of shapes, in insertion
 /// order. A shape sees a prefix of one table, and shapes on one chain of adds share the table: an
@@ -13,23 +20,11 @@ import Foundation
 /// moves to a larger range of words, and its old range goes to a free list. So a pointer into
 /// the block is valid only until the next change of the store.
 struct PropertyStore {
-    /// One property. 8 bytes: one word of the block.
-    struct Entry {
-        var atom: UInt32
-        var slot: UInt16
-        var attrs: UInt8
-    }
+    /// One property. 8 bytes: one word of the block (shared C layout `ChPropEntry`).
+    typealias Entry = ChPropEntry
 
-    struct Table {
-        /// Word offset of the entries. The range has `1 << entriesLog2` words.
-        var entries: UInt32 = 0
-        var count: UInt32 = 0
-        /// Word offset of the hash index (0 = no index): `1 << bucketsLog2` buckets that hold the
-        /// index of an entry + 1 (0 = empty).
-        var buckets: UInt32 = 0
-        var entriesLog2: UInt8 = 0
-        var bucketsLog2: UInt8 = 0
-    }
+    /// Table descriptor (shared C layout `ChPropTable`).
+    typealias Table = ChPropTable
 
     static let linearLimit = 12
     private static let minEntriesLog2 = 2
@@ -61,6 +56,16 @@ struct PropertyStore {
         free(words)
         tables.deallocate()
         freeRanges.deallocate()
+    }
+
+    @inline(__always)
+    var rawWords: UnsafePointer<UInt8> {
+        UnsafePointer(words.assumingMemoryBound(to: UInt8.self))
+    }
+
+    @inline(__always)
+    var rawTables: UnsafePointer<ChPropTable> {
+        UnsafePointer(tables)
     }
 
     // MARK: Reads
@@ -174,7 +179,14 @@ struct PropertyStore {
         var log2 = Self.minEntriesLog2
         while 1 << log2 < capacity { log2 += 1 }
         let range = takeRange(log2: log2)
-        tables.advanced(by: tableCount).initialize(to: Table(entries: range, entriesLog2: UInt8(log2)))
+        tables.advanced(by: tableCount).initialize(to: Table(
+            entries: range,
+            count: 0,
+            buckets: 0,
+            entriesLog2: UInt8(log2),
+            bucketsLog2: 0,
+            pad: 0
+        ))
         tableCount += 1
         return UInt32(tableCount - 1)
     }

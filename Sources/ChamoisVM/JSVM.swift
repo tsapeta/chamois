@@ -1889,6 +1889,9 @@ public final class JSVM: GCRootVisitor {
             self.updateCollectionConstructorState()
         }
 
+        self.shapes.cViewState = self.statePtr
+        self.shapes.syncCView()
+
         guard bootstrapBuiltins else {
             self.statePtr.pointee.asciiCharStrings = self.asciiCharStringsBuf
             self.statePtr.pointee.trustVerifiedBytecode = configuration.skipBytecodeChecksum ? 1 : 0
@@ -2332,6 +2335,9 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.argsCalleeAccessor = argumentsCalleeAccessor.raw
         statePtr.pointee.argsValuesFn = arrayValuesFn.raw
         statePtr.pointee.arrayIterProto = arrayIterProto.raw
+        statePtr.pointee.dataPropDescShape = dataPropDescShape
+        statePtr.pointee.accessorPropDescShape = accessorPropDescShape
+        shapes.syncCView()
         statePtr.pointee.gcEpoch = UInt32(truncatingIfNeeded: heap.minorGCs &+ heap.majorGCs) &+ 1
         if !realms.isEmpty {
             syncRealmFunctionProtosToC()

@@ -1291,6 +1291,30 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
             regs[A_OF(w)] = CH_ETAG_UNDEFINED;
             CH_TC_DISPATCH();
         }
+        if (ic == NULL) {
+            const int shit = ch_shape_get_prop_cold(vm, cage, obj, globalAtom, &out);
+            if (shit == 1) {
+                regs[A_OF(w)] = out;
+                CH_TC_DISPATCH();
+            }
+            if (shit == 3) {
+                ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, out, obj, NULL, A_OF(w));
+                if (nxt != NULL) {
+                    fp = nxt;
+                    vm->fp = fp;
+                    fm = &vm->funcs[fp->fnId];
+                    ip = fm->code;
+                    regs = fp->regs;
+                    ics = fm->ics;
+                    CH_TC_DISPATCH();
+                }
+                ch_sync_before_slow(vm, fp, ip);
+                CH_TC_HANDLE_STATUS(vm->ops.callNative(vm, out, obj, NULL, 0, &out));
+                CH_TC_RELOAD_SLOW();
+                regs[A_OF(w)] = out;
+                CH_TC_DISPATCH();
+            }
+        }
         ch_sync_before_slow(vm, fp, ip);
         CH_TC_HANDLE_STATUS(vm->ops.getProp(vm, obj, atomId, ic, &out));
         CH_TC_RELOAD_SLOW();
@@ -1474,7 +1498,8 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_set_prop_slow(CH_TC_PARAMS) {
         CH_TC_HANDLE_STATUS(vm->ops.callNativeId(vm, accFnId, obj, &val, 1, &ignored));
     } else {
         const uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
-        if (ch_mega_set_fast(vm, obj, globalAtom, val, C_OF(w) != 0, ic)) {
+        if (ch_mega_set_fast(vm, obj, globalAtom, val, C_OF(w) != 0, ic) ||
+            (ic == NULL && ch_shape_set_prop_cold(vm, obj, globalAtom, val, C_OF(w) != 0))) {
             CH_TC_DISPATCH();
         }
         ch_sync_before_slow(vm, fp, ip);
@@ -1540,6 +1565,26 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_elem_slow(CH_TC_PARAMS) {
             }
             obj = regs[B_OF(w)];
             key = regs[C_OF(w)];
+        } else if (mhit == 0 && (fm->pad0 & CH_FUNC_FLAG_COLD) != 0u) {
+            const int shit = ch_shape_get_prop_cold(vm, cage, obj, atom, &hitVal);
+            if (shit == 1) {
+                regs[A_OF(w)] = hitVal;
+                CH_TC_DISPATCH();
+            }
+            if (shit == 3) {
+                ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, hitVal, obj, NULL, A_OF(w));
+                if (nxt != NULL) {
+                    fp = nxt;
+                    vm->fp = fp;
+                    fm = &vm->funcs[fp->fnId];
+                    ip = fm->code;
+                    regs = fp->regs;
+                    ics = fm->ics;
+                    CH_TC_DISPATCH();
+                }
+                obj = regs[B_OF(w)];
+                key = regs[C_OF(w)];
+            }
         }
     }
     uint64_t out = CH_ETAG_UNDEFINED;
@@ -1717,7 +1762,8 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_set_elem_slow(CH_TC_PARAMS) {
         CH_TC_DISPATCH();
     }
     const uint32_t atom = ch_elem_key_atom(vm, cage, obj, key);
-    if (atom != 0u && ch_mega_set_fast(vm, obj, atom, val, 0, NULL)) {
+    if (atom != 0u && (ch_mega_set_fast(vm, obj, atom, val, 0, NULL) ||
+                       ((fm->pad0 & CH_FUNC_FLAG_COLD) != 0u && ch_shape_set_prop_cold(vm, obj, atom, val, 0)))) {
         if (ch_is_string(key) && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0 && OP_OF(ip[-1]) == CH_OP_SET_ELEM) {
             ch_interp_quicken(fm, ip - 1, CH_XOP_SET_ELEM_BYVAL);
         }
@@ -2223,15 +2269,21 @@ static CH_NOINLINE int32_t ch_tc_do_call_cold_impl(
             uint32_t slot = (mappedIdx < vm->mappedSlotCount && vm->mappedFuncSlots != NULL)
                 ? vm->mappedFuncSlots[mappedIdx] : 0u;
             if (slot == 0u) {
-                ch_sync_before_slow(vm, fp, ip);
-                int32_t st = vm->ops.prepareFunc(vm, calleeFnId, 0u);
-                if (st != CH_DISPATCH_OK) return st;
-                cage = vm->cageBase;
-                fm = &vm->funcs[fp->fnId];
-                slot = (mappedIdx < vm->mappedSlotCount && vm->mappedFuncSlots != NULL)
-                    ? vm->mappedFuncSlots[mappedIdx] : 0u;
-                if (slot == 0u) goto L_native_slow;
-                justPrepared = 1;
+                const uint32_t mat = ch_interp_materialize_cold_mapped(vm, mappedIdx);
+                if (mat != UINT32_MAX) {
+                    slot = mat + 1u;
+                    justPrepared = 1;
+                } else {
+                    ch_sync_before_slow(vm, fp, ip);
+                    int32_t st = vm->ops.prepareFunc(vm, calleeFnId, 0u);
+                    if (st != CH_DISPATCH_OK) return st;
+                    cage = vm->cageBase;
+                    fm = &vm->funcs[fp->fnId];
+                    slot = (mappedIdx < vm->mappedSlotCount && vm->mappedFuncSlots != NULL)
+                        ? vm->mappedFuncSlots[mappedIdx] : 0u;
+                    if (slot == 0u) goto L_native_slow;
+                    justPrepared = 1;
+                }
             }
             calleeFnId = slot - 1u;
             memcpy(cage + clOff + offsetof(ChCellHeader, extra), &calleeFnId, 4);
