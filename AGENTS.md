@@ -30,6 +30,7 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `GC.c`: Native C11 generational GC with nursery Cheney scavenging and incremental tri-color mark-sweep old generation (`ch_gc_scavenge_minor`, `ch_gc_mark_step`, `ch_gc_sweep_step`, `ch_gc_scavenge_major` compaction, segregated free lists, multi-LAB promotion, weak-set/expando updates).
   - `JSON.c`: Native C11 `JSON.parse` and `JSON.stringify` (the interpreter calls both without Swift, `LLP 0003#json-in-c`; ARM64 NEON string scanning/escaping, depth-separated next-key predictor, shape transition cache, pre-quoted key cache, 2-digit integer formatter).
   - `Collections.c`: The storage of Map, Set, WeakMap, and WeakSet objects: the directory from collection ids to tables, the pool of free tables, and `new Map()` / `new Set()` without a call into Swift (`LLP 0002#collection-directory`).
+  - `ShapeStore.c` + `AtomStore.c`: The shared shapes of a VM with their properties and transitions, and the atoms (one number for each property name). Swift and C use the same data (`LLP 0003#shared-property-store`).
   - `RegExp.c`: Native C backtracking/DFA RegExp engine (DFA leftmost-start accelerator, ARM64 NEON 2-byte literal search and `vqtbl1q_u8` 128-bit ASCII char-class scanning), linear patterns that need no backtracking, and a second program with ranges of code units for strings that are not ASCII (`LLP 0001#regexp-tiers`).
 - `Sources/ChamoisCore/`:
   - `JSValue.swift`: 64-bit NaN-boxed `JSValue`, 32-bit `SmallValue`, `HeapPtr32`, `fnv1a32`.
@@ -41,8 +42,8 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `DynamicCode.swift`: `DynamicCodeCompiler`, the interface through which a host gives the VM a compiler for `eval` and `Function`.
 - `Sources/ChamoisVM/`:
   - `JSVM.swift`: VM lifecycle, `syncFromC()` / `syncToC()`, GC root visitor (`visitRoots`), atom table, allocation helpers, AOT module registration.
-  - `ShapeTable.swift`: Hidden-class shape tree and slot maps (shared shapes), and dictionary shapes (the private property table of one object).
-  - `PropertyStore.swift`: The property entries and hash indexes of all shared shapes, in one block of memory with free lists (`LLP 0003#shared-property-store`).
+  - `ShapeTable.swift`: The Swift side of the shared shapes (`ShapeStore.c`) and of the atoms (`AtomTable`, `AtomStore.c`), and dictionary shapes (the private property table of one object).
+  - `PropertyStore.swift`: The Swift side of the property entries in `ShapeStore.c` (`LLP 0003#shared-property-store`).
   - `DictionaryShapes.swift`: VM side of dictionary shapes: the delete rule, the GC sweep hooks, and the cache reset before a dictionary shape id is used again.
   - `LazyProperties.swift`, `NativeClass.swift`, `BatchProperties.swift`: Native lazy properties on plain objects (`defineLazyProperties`, deferred built-in groups), native JS class constructors (`createClass`), and batched property/method installation (`createObjectWithProperties`, `defineProperties` with batch shape transitions).
   - `CollectionDirectory.swift`: The Swift side of `Collections.c`: views of the tables, new collections, and the copies of all tables for checkpoints.

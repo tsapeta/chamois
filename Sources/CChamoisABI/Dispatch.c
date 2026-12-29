@@ -13,8 +13,10 @@
  * (see DispatchABI.h). Only this translation unit sets it, so AOT codegen is unaffected. */
 #define CH_INTERP_FORCE_INLINE 1
 #include "include/DispatchABI.h"
+#include "include/AtomStore.h"
 #include "include/ChamoisPlatform.h"
 #include "include/RegExpABI.h"
+#include "include/ShapeStore.h"
 #include <stdlib.h>
 
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -326,6 +328,25 @@ found:;
         *outVal = ch_unpack_sv_hot(cage, sv);
     }
     return 1;
+}
+
+/* Adds the atom of a mapped module that no code needed before. Returns 0 when Swift must do it. */
+static CH_NOINLINE uint32_t ch_add_module_atom(ChVmState *vm, const ChFuncMeta *fm, uint32_t atomId) {
+    if (fm->atomMap != vm->mappedAtomMap || vm->mappedAtomTable == NULL || atomId >= vm->mappedAtomCount) return 0u;
+    uint32_t off, len;
+    memcpy(&off, vm->mappedAtomTable + (size_t)atomId * 8u, 4);
+    memcpy(&len, vm->mappedAtomTable + (size_t)atomId * 8u + 4u, 4);
+    if ((uint64_t)off + (uint64_t)len > (uint64_t)vm->mappedUtf8BlobSize) return 0u;
+    const uint32_t atom = ch_atom_intern(vm->atomStore, vm->mappedUtf8Blob + off, len);
+    vm->mappedAtomMap[atomId] = atom;
+    return atom;
+}
+
+/* The global atom of an atom operand, or 0 when Swift must add it. */
+static inline uint32_t ch_module_atom(ChVmState *vm, const ChFuncMeta *fm, uint32_t atomId) {
+    if (atomId >= fm->atomMapCount) return atomId;
+    const uint32_t atom = fm->atomMap[atomId];
+    return __builtin_expect(atom != 0u, 1) ? atom : ch_add_module_atom(vm, fm, atomId);
 }
 
 /* Inline megamorphic own + prototype property read through vm->megaGetCache (zero ChPic4 scan).
@@ -3535,71 +3556,6 @@ static int ch_interp_define_data_property(ChVmState *vm, const uint64_t *args, u
     return 1;
 }
 
-/* The shape in the view of the shape table, or NULL for a dictionary shape: such an id is never below shapeCount.
- * @ref LLP 0003#reads-and-writes-without-a-cache -- no pointer into the view across a call that can make a shape */
-static inline const ChShapeDesc *ch_shape_desc(const ChVmState *vm, uint32_t shapeId) {
-    if (__builtin_expect(shapeId >= vm->shapeCount || vm->shapeSlabs == NULL, 0)) return NULL;
-    return &vm->shapeSlabs[shapeId >> 9][shapeId & 511u];
-}
-
-static inline int ch_shape_find_entry(const ChVmState *vm, const ChShapeDesc *d, uint32_t atomId, uint16_t *outSlot, uint8_t *outAttrs) {
-    const uint32_t count = d->tableCount;
-    if (count == 0u || atomId == 0u) return 0;
-    const ChPropTable t = vm->propTables[d->table];
-    const ChPropEntry *e = (const ChPropEntry *)(vm->propWords + (size_t)t.entries * 8u);
-    if (t.buckets == 0u) {
-        for (uint32_t i = 0; i < count; i++) {
-            if (e[i].atom == atomId) {
-                *outSlot = e[i].slot;
-                *outAttrs = e[i].attrs;
-                return 1;
-            }
-        }
-        return 0;
-    }
-    const uint32_t *b = (const uint32_t *)(vm->propWords + (size_t)t.buckets * 8u);
-    const uint32_t mask = (1u << t.bucketsLog2) - 1u;
-    uint32_t h = (atomId * 2654435761u) & mask;
-    for (;;) {
-        const uint32_t v = b[h];
-        if (v == 0u) return 0;
-        const uint32_t idx = v - 1u;
-        if (e[idx].atom == atomId) {
-            if (idx < count) {
-                *outSlot = e[idx].slot;
-                *outAttrs = e[idx].attrs;
-                return 1;
-            }
-            return 0;
-        }
-        h = (h + 1u) & mask;
-    }
-}
-
-static inline int ch_shape_lookup_edge(const ChVmState *vm, uint32_t shapeId, const ChShapeDesc *d, uint32_t atomId, uint8_t tag, uint32_t *outTarget) {
-    if (d->firstEdgeAtom == atomId && (d->firstEdgeMeta & 0x7fu) == tag) {
-        *outTarget = d->firstEdgeTarget;
-        return 1;
-    }
-    if ((d->firstEdgeMeta & 0x80u) != 0u && vm->shapeExtraEdges != NULL && vm->shapeExtraEdgeCap != 0u) {
-        const uint64_t k = ((uint64_t)shapeId * 0x9E3779B97F4A7C15ULL)
-            ^ ((uint64_t)atomId * 0xBF58476D1CE4E5B9ULL)
-            ^ ((uint64_t)tag * 0x94D049BB133111EBULL);
-        const uint32_t mask = vm->shapeExtraEdgeCap - 1u;
-        uint32_t h = (uint32_t)(k ^ (k >> 32)) & mask;
-        for (;;) {
-            const ChExtraEdgeEntry e = vm->shapeExtraEdges[h];
-            if (e.shape == UINT32_MAX) return 0;
-            if (e.shape == shapeId && e.atom == atomId && e.tag == tag) {
-                *outTarget = e.target;
-                return 1;
-            }
-            h = (h + 1u) & mask;
-        }
-    }
-    return 0;
-}
-
 static inline int ch_shape_read_slot(const uint8_t *cage, const ChObjectCell *oc, uint32_t off, uint16_t slot, uint32_t *outSv) {
     if (slot < oc->header.aux) {
         memcpy(outSv, cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
@@ -3618,7 +3574,8 @@ static inline int ch_shape_read_slot(const uint8_t *cage, const ChObjectCell *oc
  * objects of the prototype chain. Returns 1 with a value in *outVal (undefined for an absent property), 3 with
  * a getter that is a script function in *outVal, or 0 when Swift must read the property. */
 static CH_NOINLINE int ch_shape_get_prop_cold(const ChVmState *vm, const uint8_t *cage, uint64_t objVal, uint32_t globalAtom, uint64_t *outVal) {
-    if (globalAtom == 0u || !ch_is_object(objVal) || vm->shapeSlabs == NULL) return 0;
+    if (globalAtom == 0u || !ch_is_object(objVal)) return 0;
+    const ChShapeStore *store = vm->shapeStore;
     const uint32_t startOff = ch_as_ptr(objVal);
     if (startOff == 0u) return 0;
     uint32_t cur = startOff;
@@ -3630,13 +3587,12 @@ static CH_NOINLINE int ch_shape_get_prop_cold(const ChVmState *vm, const uint8_t
         ChObjectCell oc;
         memcpy(&oc, cage + cur, sizeof(oc));
         if (oc.header.kind != CH_CELL_OBJECT || (oc.header.flags & CH_FLAG_ARGUMENTS) != 0u) return 0;
-        const ChShapeDesc *d = ch_shape_desc(vm, oc.header.extra);
+        const ChShapeDesc *d = ch_shape_desc(store, oc.header.extra);
         if (d == NULL || d->hasLazyProps != 0u || d->hasSymPrim != 0u) return 0;
-        uint16_t slot = 0;
-        uint8_t attrs = 0;
-        if (ch_shape_find_entry(vm, d, globalAtom, &slot, &attrs)) {
+        const ChPropEntry *prop = ch_shape_find(store, d, globalAtom);
+        if (prop != NULL) {
             uint32_t sv = CH_SV_UNDEFINED;
-            if (!ch_shape_read_slot(cage, &oc, cur, slot, &sv)) return 0;
+            if (!ch_shape_read_slot(cage, &oc, cur, prop->slot, &sv)) return 0;
             if ((sv & CH_STAG_MASK) == CH_STAG_OBJECT && (sv & ~7u) != 0u) {
                 ChCellHeader ah;
                 memcpy(&ah, cage + (sv & ~7u), sizeof(ah));
@@ -3661,9 +3617,10 @@ static CH_NOINLINE int ch_shape_get_prop_cold(const ChVmState *vm, const uint8_t
 }
 
 /* Writes a property of a plain object for a cold function, after a miss in megaSetCache: a writable data
- * property, or a new property if the transition to the next shape exists. Returns 0 when Swift must do it. */
+ * property, or a new property. Returns 0 when Swift must do it. */
 static CH_NOINLINE int ch_shape_set_prop_cold(ChVmState *vm, uint64_t objVal, uint32_t globalAtom, uint64_t val, int isDefine) {
-    if (globalAtom == 0u || !ch_is_object(objVal) || vm->shapeSlabs == NULL || vm->padFast != 1u) return 0;
+    if (globalAtom == 0u || !ch_is_object(objVal) || vm->padFast != 1u) return 0;
+    ChShapeStore *store = vm->shapeStore;
     const uint32_t off = ch_as_ptr(objVal);
     if (off == 0u || off == vm->globalObj || off == vm->arrayProto || off == vm->objectProto ||
         off == vm->stringProto || off == vm->regexpProto) {
@@ -3676,13 +3633,13 @@ static CH_NOINLINE int ch_shape_set_prop_cold(ChVmState *vm, uint64_t objVal, ui
         (oc.header.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_PROTO_HOLDER)) != 0u) {
         return 0;
     }
-    const ChShapeDesc *d = ch_shape_desc(vm, oc.header.extra);
+    const ChShapeDesc *d = ch_shape_desc(store, oc.header.extra);
     if (d == NULL || d->hasLazyProps != 0u || d->hasSymPrim != 0u) return 0;
-    uint16_t slot = 0;
-    uint8_t attrs = 0;
-    if (ch_shape_find_entry(vm, d, globalAtom, &slot, &attrs)) {
-        if ((attrs & CH_PROP_WRITABLE) == 0u) return 0;
-        if (isDefine && attrs != (CH_PROP_WRITABLE | CH_PROP_ENUMERABLE | CH_PROP_CONFIGURABLE)) return 0;
+    const ChPropEntry *prop = ch_shape_find(store, d, globalAtom);
+    if (prop != NULL) {
+        const uint16_t slot = prop->slot;
+        if ((prop->attrs & CH_PROP_WRITABLE) == 0u) return 0;
+        if (isDefine && prop->attrs != CH_PROP_DEFAULT_ATTRS) return 0;
         uint32_t oldSv = CH_SV_UNDEFINED;
         if (!ch_shape_read_slot(cage, &oc, off, slot, &oldSv)) return 0;
         if ((oldSv & CH_STAG_MASK) == CH_STAG_OBJECT && (oldSv & ~7u) != 0u &&
@@ -3711,14 +3668,13 @@ static CH_NOINLINE int ch_shape_set_prop_cold(ChVmState *vm, uint64_t objVal, ui
             ChObjectCell pc;
             memcpy(&pc, cage + cur, sizeof(pc));
             if (pc.header.kind != CH_CELL_OBJECT || (pc.header.flags & CH_FLAG_ARGUMENTS) != 0u) return 0;
-            const ChShapeDesc *pd = ch_shape_desc(vm, pc.header.extra);
+            const ChShapeDesc *pd = ch_shape_desc(store, pc.header.extra);
             if (pd == NULL || pd->hasLazyProps != 0u || pd->hasSymPrim != 0u) return 0;
-            uint16_t pslot = 0;
-            uint8_t pattrs = 0;
-            if (ch_shape_find_entry(vm, pd, globalAtom, &pslot, &pattrs)) {
-                if ((pattrs & CH_PROP_WRITABLE) == 0u) return 0;
+            const ChPropEntry *inherited = ch_shape_find(store, pd, globalAtom);
+            if (inherited != NULL) {
+                if ((inherited->attrs & CH_PROP_WRITABLE) == 0u) return 0;
                 uint32_t psv = CH_SV_UNDEFINED;
-                if (!ch_shape_read_slot(cage, &pc, cur, pslot, &psv)) return 0;
+                if (!ch_shape_read_slot(cage, &pc, cur, inherited->slot, &psv)) return 0;
                 if ((psv & CH_STAG_MASK) == CH_STAG_OBJECT && (psv & ~7u) != 0u &&
                     cage[psv & ~7u] == CH_CELL_ACCESSOR) {
                     return 0;
@@ -3730,12 +3686,8 @@ static CH_NOINLINE int ch_shape_set_prop_cold(ChVmState *vm, uint64_t objVal, ui
         }
         if (cur != 0u && hop >= 8) return 0;
     }
-    /* TransitionKind.add (0) | defaultData attrs (7 << 2) | accessor (0) | overflow (0x40). */
-    const uint8_t tag = isOverflow ? 0x5cu : 0x1cu;
-    uint32_t nextShape = 0;
-    if (!ch_shape_lookup_edge(vm, oc.header.extra, d, globalAtom, tag, &nextShape)) return 0;
-    const ChShapeDesc *nd = ch_shape_desc(vm, nextShape);
-    if (nd == NULL || nd->hasLazyProps != 0u || nd->hasSymPrim != 0u) return 0;
+    const uint32_t nextShape = ch_shape_with_property(store, oc.header.extra, globalAtom, CH_PROP_DEFAULT_ATTRS, 0, oc.header.aux);
+    if (nextShape == CH_SHAPE_NONE) return 0;
     if (!isOverflow) {
         uint32_t sv;
         if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
@@ -3751,27 +3703,25 @@ static CH_NOINLINE int ch_shape_set_prop_cold(ChVmState *vm, uint64_t objVal, ui
 
 /* Object.getOwnPropertyDescriptor(object, key) for a plain object. */
 static CH_NOINLINE int ch_interp_get_own_prop_desc(ChVmState *vm, const uint64_t *args, uint32_t argc, uint64_t *out) {
-    if (argc < 2u || !ch_is_object(args[0]) || vm->gcStress != 0u || vm->objectProto == 0u || vm->shapeSlabs == NULL) {
-        return 0;
-    }
+    if (argc < 2u || !ch_is_object(args[0]) || vm->gcStress != 0u || vm->objectProto == 0u) return 0;
     const uint32_t off = ch_as_ptr(args[0]);
     if (off == 0u || off == vm->globalObj) return 0;
     uint8_t *cage = vm->cageBase;
     ChObjectCell oc;
     memcpy(&oc, cage + off, sizeof(oc));
     if (oc.header.kind != CH_CELL_OBJECT || (oc.header.flags & CH_FLAG_ARGUMENTS) != 0u) return 0;
-    const ChShapeDesc *d = ch_shape_desc(vm, oc.header.extra);
+    const ChShapeDesc *d = ch_shape_desc(vm->shapeStore, oc.header.extra);
     if (d == NULL || d->hasLazyProps != 0u || d->hasSymPrim != 0u) return 0;
     const uint32_t atom = ch_elem_key_atom(vm, cage, args[0], args[1]);
     if (atom == 0u) return 0;
-    uint16_t slot = 0;
-    uint8_t attrs = 0;
-    if (!ch_shape_find_entry(vm, d, atom, &slot, &attrs)) {
+    const ChPropEntry *prop = ch_shape_find(vm->shapeStore, d, atom);
+    if (prop == NULL) {
         *out = CH_ETAG_UNDEFINED;
         return 1;
     }
+    const uint8_t attrs = prop->attrs;
     uint32_t sv = CH_SV_UNDEFINED;
-    if (!ch_shape_read_slot(cage, &oc, off, slot, &sv)) return 0;
+    if (!ch_shape_read_slot(cage, &oc, off, prop->slot, &sv)) return 0;
     const uint32_t total = (uint32_t)(sizeof(ChObjectCell) + 16u);
     if ((sv & CH_STAG_MASK) == CH_STAG_OBJECT && (sv & ~7u) != 0u && cage[sv & ~7u] == CH_CELL_ACCESSOR) {
         if (vm->accessorPropDescShape == 0u) return 0;
@@ -11961,7 +11911,7 @@ static __attribute__((noinline)) int32_t ch_interp_call_method_lookup_slow(ChVmS
             return CH_DISPATCH_OK;
         }
         const ChFuncMeta *fm = &vm->funcs[fp->fnId];
-        const uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
+        const uint32_t globalAtom = ch_module_atom(vm, fm, atomId);
         const int mhit = ch_mega_get_fast(vm, vm->cageBase, recv, globalAtom, outCallee, ic);
         if (mhit == 1) {
             return CH_DISPATCH_OK;
@@ -15725,7 +15675,7 @@ L_get_prop: {
                 if (hdr.kind == CH_CELL_JSI_HOST_OBJ && hdr.extra < vm->jsiHostObjCount) {
                     void *ctx = vm->jsiHostObjCtxs[hdr.extra];
                     if (ctx != NULL) {
-                        uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
+                        uint32_t globalAtom = ch_module_atom(vm, fm, atomId);
                         if (globalAtom != 0u) {
                             ch_sync_before_slow(vm, fp, ip);
                             HANDLE_STATUS(vm->jsiHostObjGetFast(vm, ctx, globalAtom, &out));
@@ -15755,7 +15705,7 @@ L_get_prop: {
             regs[A_OF(w)] = out;
             DISPATCH();
         }
-        const uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
+        const uint32_t globalAtom = ch_module_atom(vm, fm, atomId);
         const int mhit = ch_mega_get_fast(vm, cage, obj, globalAtom, &out, ic);
         if (mhit == 1) {
             regs[A_OF(w)] = out;
@@ -15866,7 +15816,7 @@ L_set_prop: {
                 if (hdr.kind == CH_CELL_JSI_HOST_OBJ && hdr.extra < vm->jsiHostObjCount) {
                     void *ctx = vm->jsiHostObjCtxs[hdr.extra];
                     if (ctx != NULL) {
-                        uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
+                        uint32_t globalAtom = ch_module_atom(vm, fm, atomId);
                         if (globalAtom != 0u) {
                             ch_sync_before_slow(vm, fp, ip);
                             HANDLE_STATUS(vm->jsiHostObjSetFast(vm, ctx, globalAtom, val));
@@ -15877,7 +15827,7 @@ L_set_prop: {
                 }
             }
         }
-        const uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
+        const uint32_t globalAtom = ch_module_atom(vm, fm, atomId);
         if (ch_mega_set_fast(vm, obj, globalAtom, val, C_OF(w) != 0, ic) ||
             (ic == NULL && ch_shape_set_prop_cold(vm, obj, globalAtom, val, C_OF(w) != 0))) {
             DISPATCH();
@@ -16216,7 +16166,7 @@ L_get_global: {
         }
     }
     {
-        const uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
+        const uint32_t globalAtom = ch_module_atom(vm, fm, atomId);
         if (ch_global_cache_get_fast(vm, cage, globalAtom, &out, ic)) {
             regs[A_OF(w)] = out;
             DISPATCH();

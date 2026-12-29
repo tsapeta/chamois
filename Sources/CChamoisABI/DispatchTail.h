@@ -1161,7 +1161,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
             if (hdr.kind == CH_CELL_JSI_HOST_OBJ && hdr.extra < vm->jsiHostObjCount) {
                 void *ctx = vm->jsiHostObjCtxs[hdr.extra];
                 if (ctx != NULL) {
-                    uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
+                    uint32_t globalAtom = ch_module_atom(vm, fm, atomId);
                     if (globalAtom != 0u) {
                         ch_sync_before_slow(vm, fp, ip);
                         CH_TC_HANDLE_STATUS(vm->jsiHostObjGetFast(vm, ctx, globalAtom, &out));
@@ -1246,7 +1246,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
             regs[A_OF(w)] = out;
             CH_TC_DISPATCH();
         }
-        const uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
+        const uint32_t globalAtom = ch_module_atom(vm, fm, atomId);
         const int wasFull = (ic != NULL && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0 &&
                              (ic->entries[3].kindEpoch & 0xffu) != CH_PIC_EMPTY &&
                              (ic->entries[3].kindEpoch >> 8) == vm->picEpoch);
@@ -1460,7 +1460,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_set_prop_slow(CH_TC_PARAMS) {
             if (hdr.kind == CH_CELL_JSI_HOST_OBJ && hdr.extra < vm->jsiHostObjCount) {
                 void *ctx = vm->jsiHostObjCtxs[hdr.extra];
                 if (ctx != NULL) {
-                    uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
+                    uint32_t globalAtom = ch_module_atom(vm, fm, atomId);
                     if (globalAtom != 0u) {
                         ch_sync_before_slow(vm, fp, ip);
                         CH_TC_HANDLE_STATUS(vm->jsiHostObjSetFast(vm, ctx, globalAtom, val));
@@ -1497,7 +1497,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_set_prop_slow(CH_TC_PARAMS) {
         uint64_t ignored = CH_ETAG_UNDEFINED;
         CH_TC_HANDLE_STATUS(vm->ops.callNativeId(vm, accFnId, obj, &val, 1, &ignored));
     } else {
-        const uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
+        const uint32_t globalAtom = ch_module_atom(vm, fm, atomId);
         if (ch_mega_set_fast(vm, obj, globalAtom, val, C_OF(w) != 0, ic) ||
             (ic == NULL && ch_shape_set_prop_cold(vm, obj, globalAtom, val, C_OF(w) != 0))) {
             CH_TC_DISPATCH();
@@ -2099,7 +2099,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_global_slow(CH_TC_PARAMS) 
         }
     }
     {
-        const uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
+        const uint32_t globalAtom = ch_module_atom(vm, fm, atomId);
         if (ch_global_cache_get_fast(vm, cage, globalAtom, &out, ic)) {
             regs[A_OF(w)] = out;
             CH_TC_DISPATCH();

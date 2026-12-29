@@ -18,22 +18,24 @@ Own-property inline caches (`ChPic4`) compare only `obj->header.extra` (the `sha
 
 ## Shared Property Store
 
-The entries of all shared shapes are in one `PropertyStore` (`Sources/ChamoisVM/PropertyStore.swift`): one `malloc` block of 8-byte words, with free lists for each power of two. Shapes on one chain of adds share one table and see a prefix of it. A table with more than 12 entries has a hash index.
+The shared shapes of a VM are in a `ChShapeStore` (`Sources/CChamoisABI/ShapeStore.c`). `ShapeTable` and `PropertyStore` in Swift call its functions, and C code can read and add shapes without a call into Swift. The entries of all shapes are in one `malloc` block of 8-byte words, with free lists for each power of two. Shapes on one chain of adds share one table and see a prefix of it. A table with more than 12 entries has a hash index.
 
-- **No pointer across a change:** An add can move a table, or the full block. Do not keep a pointer into the block across a change of the store.
+- **No pointer across a change:** An add can move a table, or the full block. Do not keep a pointer into the block across a change of the store. The shapes themselves (`ChShapeDesc`) never move.
 - **Copies:** A checkpoint copies the used part of the block with `memcpy`, so the block must not hold pointers.
-- **`.chsnap` data:** The file holds only the entries. `ShapeTable.Snapshot.decode` builds the tables and the hash indexes again and refuses a shape whose table or count is not in range. The atom section still holds an FNV-1a hash for each atom, for older readers. `AtomTable` uses a different hash in memory and calculates it again on decode.
+- **`.chsnap` data:** The file holds only the entries. `ShapeTable.Snapshot.decode` builds the tables and the hash indexes again. It refuses a shape whose table or count is not in range, and a table of transitions with a wrong size, a wrong number of entries, or a shape that does not exist. The atom section still holds an FNV-1a hash for each atom, for older readers. `AtomTable` uses a different hash in memory and calculates it again on decode.
 
 ## Reads and Writes Without a Cache
 
 While an app starts, most functions run a small number of times. A cold function of a file-mapped image has no inline caches (`ics == NULL`), and its first access of a shape is not in the shared caches. So C code can read the shape table itself.
 
-- **The view:** `ChVmState` has pointers to the slabs of shapes (`shapeSlabs`, with `ChShapeDesc`), to the block of the property store (`propWords`, `propTables`), and to the table of transitions (`shapeExtraEdges`). `ShapeTable` keeps its data in these C structs, so there is one copy. `ShapeTable.syncCView` stores the pointers again after each new shape, after the table of transitions grows, and after a restore. Each change of the property store ends with a new shape. C code never writes to these tables and never keeps such a pointer across a call that can make a shape.
-- **No dictionary shapes:** `ch_shape_desc` returns NULL for an id that is not below `shapeCount`. The ids of dictionary shapes are always above it.
+- **One store:** `ChVmState.shapeStore` points to the shapes and `ChVmState.atomStore` to the atoms of the VM (`Sources/CChamoisABI/AtomStore.c`). Swift and C use the same functions and the same data, so there is nothing to synchronize. `ch_shape_with_property` finds or adds the shape of an object that gets a property, with the same rules as `ShapeTable.transitionAdd`.
+- **No dictionary shapes:** `ch_shape_desc` returns NULL for an id that is not below `ChShapeStore.count`. The ids of dictionary shapes are always above it. `ch_shape_with_property` returns `CH_SHAPE_NONE` when the object must get a dictionary shape.
+- **Atoms of a mapped image:** The atom map of the module has 0 for an atom that no code used before. `ch_module_atom` adds such an atom from the atom table of the file.
+- **Not in AOT modules:** An AOT module is a separate library and cannot call these functions. So functions in `DispatchABI.h` that AOT code uses must not call them.
 - **Reads:** `ch_shape_get_prop_cold` finds a property of a plain object on a chain of up to 8 plain objects. It returns a data value, a getter that is a script function, or the fact that the property is absent. All other cases go to Swift: `arguments` objects, lazy properties, wrapper objects of a primitive value (`hasSymPrim`), native accessors, and all other kinds of cells.
-- **Writes:** `ch_shape_set_prop_cold` writes a data property, or adds a property if the transition exists. C code makes no shapes. For an assignment, it first looks for a setter and for a read-only property on the chain. An object on a cached prototype chain (`CH_FLAG_PROTO_HOLDER`) goes to Swift, because its change starts a new `picEpoch`.
+- **Writes:** `ch_shape_set_prop_cold` writes a data property, or adds one. For an assignment, it first looks for a setter and for a read-only property on the chain. An object on a cached prototype chain (`CH_FLAG_PROTO_HOLDER`) goes to Swift, because its change starts a new `picEpoch`.
 - **No new cache entries:** These functions do not write to `megaGetCache` and `megaSetCache`. Most of the sites run one time, and their entries would replace the entries of warm code.
-- **`Object.getOwnPropertyDescriptor`:** `ch_interp_get_own_prop_desc` uses the same view, also in warm functions, and makes the result object with `dataPropDescShape` or `accessorPropDescShape`.
+- **`Object.getOwnPropertyDescriptor`:** `ch_interp_get_own_prop_desc` reads the same shapes, also in warm functions, and makes the result object with `dataPropDescShape` or `accessorPropDescShape`.
 
 ## Batch Shape Transitions
 

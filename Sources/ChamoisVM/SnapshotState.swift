@@ -47,6 +47,7 @@ public final class VMCheckpoint: @unchecked Sendable {
     let mappedCodeSection: UnsafePointer<UInt32>?
     let mappedConstSection: UnsafePointer<Double>?
     let mappedStringTable: UnsafePointer<UInt8>?
+    let mappedAtomTable: UnsafePointer<UInt8>?
     let mappedUtf8Blob: UnsafePointer<UInt8>?
     let mappedFuncOverflow: UnsafePointer<UInt8>?
     let mappedFuncOverflowCount: UInt32
@@ -285,6 +286,7 @@ public final class VMCheckpoint: @unchecked Sendable {
         self.mappedCodeSection = st.mappedCodeSection
         self.mappedConstSection = st.mappedConstSection
         self.mappedStringTable = st.mappedStringTable
+        self.mappedAtomTable = st.mappedAtomTable
         self.mappedUtf8Blob = st.mappedUtf8Blob
         self.mappedFuncOverflow = st.mappedFuncOverflow
         self.mappedFuncOverflowCount = st.mappedFuncOverflowCount
@@ -648,9 +650,10 @@ extension JSVM {
             statePtr.pointee.mappedCodeSection = cp.mappedCodeSection
             statePtr.pointee.mappedConstSection = cp.mappedConstSection
             statePtr.pointee.mappedStrPool = primary.strPoolBuf
-            statePtr.pointee.mappedAtomMap = UnsafePointer(primary.atomMapBuf)
+            statePtr.pointee.mappedAtomMap = primary.atomMapBuf
             statePtr.pointee.mappedLitBuf = primary.litBufPtr.map { UnsafePointer($0) }
             statePtr.pointee.mappedStringTable = cp.mappedStringTable
+            statePtr.pointee.mappedAtomTable = cp.mappedAtomTable
             statePtr.pointee.mappedUtf8Blob = cp.mappedUtf8Blob
             statePtr.pointee.mappedFuncOverflow = cp.mappedFuncOverflow
             statePtr.pointee.mappedFuncOverflowCount = cp.mappedFuncOverflowCount
@@ -673,6 +676,7 @@ extension JSVM {
             statePtr.pointee.mappedAtomMap = nil
             statePtr.pointee.mappedLitBuf = nil
             statePtr.pointee.mappedStringTable = nil
+            statePtr.pointee.mappedAtomTable = nil
             statePtr.pointee.mappedUtf8Blob = nil
             statePtr.pointee.mappedFuncOverflow = nil
             statePtr.pointee.mappedFuncOverflowCount = 0

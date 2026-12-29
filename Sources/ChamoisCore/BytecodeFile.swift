@@ -104,6 +104,9 @@ public final class MappedBytecodeImage: @unchecked Sendable {
         stringTablePtr.assumingMemoryBound(to: UInt8.self)
     }
     private let atomTablePtr: UnsafeRawPointer
+    public var atomTableBytesPtr: UnsafePointer<UInt8> {
+        atomTablePtr.assumingMemoryBound(to: UInt8.self)
+    }
     private let utf8BlobPtr: UnsafePointer<UInt8>
     public var utf8BlobBytesPtr: UnsafePointer<UInt8> {
         utf8BlobPtr

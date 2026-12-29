@@ -1,160 +1,33 @@
 import CChamoisABI
 import Foundation
 
-/// Compact flat UTF-8 atom table with zero-allocation byte-slice lookup and an open-addressed hash index.
+private extension ChAtomMeta {
+    @inline(__always) var len: Int { Int(lenAndFlags & 0x7FFF_FFFF) }
+    @inline(__always) var isAscii: Bool { (lenAndFlags & 0x8000_0000) != 0 }
+}
+
+/// The atoms: one number for each property name. The names are in `ChAtomStore`, and `AtomStore.c`
+/// has the hash table. C code reads the same store, and can add atoms to it.
 public final class AtomTable {
-    fileprivate struct Meta {
-        let off: UInt32
-        /// Low 31 bits: UTF-8 byte length; bit 31: 1 when every byte is ASCII (< 0x80).
-        let lenAndFlags: UInt32
-        let hash: UInt32
+    fileprivate typealias Meta = ChAtomMeta
 
-        @inline(__always) var len: Int { Int(lenAndFlags & 0x7FFF_FFFF) }
-        @inline(__always) var isAscii: Bool { (lenAndFlags & 0x8000_0000) != 0 }
-    }
+    let store: UnsafeMutablePointer<ChAtomStore>
 
-    private static let initialByteArenaSize = 2 * 1024 * 1024 // 2 MiB demand-paged virtual
-    private static let initialMetaCap = 65_536                // 768 KiB demand-paged virtual
-
-    private var byteBase: UnsafeMutablePointer<UInt8>
-    private var byteCount: Int = 0
-    private var byteCap: Int
-    private var byteIsMmap: Bool
-
-    private var metaBase: UnsafeMutablePointer<Meta>
-    private var metaCount: Int = 0
-    private var metaCap: Int
-    private var metaMmapBytes: Int
-
-    /// Open-addressed bucket table (0 = empty). The size is always a power of two. The low
-    /// `log2(bucketCap)` bits of a bucket hold `atomId + 1`, and the other bits hold the same bits
-    /// of the hash, so a lookup reads the text of an atom only when these bits are equal. (The
-    /// low bits of the hash select the first bucket.)
-    private var buckets: UnsafeMutablePointer<UInt32>
-    private var bucketCap: Int
+    @inline(__always)
+    private var metaBase: UnsafeMutablePointer<Meta> { store.pointee.metas }
+    @inline(__always)
+    private var byteBase: UnsafeMutablePointer<UInt8> { store.pointee.bytes }
+    @inline(__always)
+    private var metaCount: Int { Int(store.pointee.count) }
 
     public var count: Int { metaCount }
 
-    private static func allocRawBytes(_ size: Int) -> (UnsafeMutablePointer<UInt8>, Bool) {
-        let pageSize = 16_384
-        let rounded = (size + pageSize - 1) & ~(pageSize - 1)
-        if let raw = ch_vm_alloc(rounded) {
-            return (raw.assumingMemoryBound(to: UInt8.self), true)
-        }
-        return (UnsafeMutablePointer<UInt8>.allocate(capacity: rounded), false)
-    }
-
-    private static func allocRawMetas(_ cap: Int) -> (UnsafeMutablePointer<Meta>, Int, Int) {
-        let stride = MemoryLayout<Meta>.stride
-        let pageSize = 16_384
-        let rawBytes = ((cap * stride) + pageSize - 1) & ~(pageSize - 1)
-        if let raw = ch_vm_alloc(rawBytes) {
-            return (raw.assumingMemoryBound(to: Meta.self), rawBytes / stride, rawBytes)
-        }
-        return (UnsafeMutablePointer<Meta>.allocate(capacity: cap), cap, 0)
-    }
-
     public init(initialBuckets: Int = 2048) {
-        let (bPtr, bMmap) = Self.allocRawBytes(Self.initialByteArenaSize)
-        self.byteBase = bPtr
-        self.byteCap = Self.initialByteArenaSize
-        self.byteIsMmap = bMmap
-
-        let (mPtr, mCap, mBytes) = Self.allocRawMetas(Self.initialMetaCap)
-        self.metaBase = mPtr
-        self.metaCap = mCap
-        self.metaMmapBytes = mBytes
-
-        self.bucketCap = max(initialBuckets, 64)
-        self.buckets = UnsafeMutablePointer<UInt32>.allocate(capacity: bucketCap)
-        self.buckets.initialize(repeating: 0, count: bucketCap)
-        // Atom 0 is reserved as ShapeTable's root sentinel so empty-string property key `""` gets a non-zero atomId.
-        _ = intern("\u{E002}@@reserved_atom_0")
+        store = ch_atom_store_new(UInt32(initialBuckets))
     }
 
     deinit {
-        buckets.deallocate()
-        if byteIsMmap {
-            ch_vm_free(byteBase, byteCap)
-        } else {
-            byteBase.deallocate()
-        }
-        if metaMmapBytes > 0 {
-            ch_vm_free(metaBase, metaMmapBytes)
-        } else {
-            metaBase.deallocate()
-        }
-    }
-
-    private func growBytes(needed: Int) {
-        var newCap = byteCap
-        while newCap < needed { newCap <<= 1 }
-        let (newPtr, newMmap) = Self.allocRawBytes(newCap)
-        if byteCount > 0 {
-            memcpy(newPtr, byteBase, byteCount)
-        }
-        if byteIsMmap {
-            ch_vm_free(byteBase, byteCap)
-        } else {
-            byteBase.deallocate()
-        }
-        byteBase = newPtr
-        byteCap = newCap
-        byteIsMmap = newMmap
-    }
-
-    private func growMetas(needed: Int) {
-        let newTarget = max(metaCap * 2, needed)
-        let (newPtr, newCap, newBytes) = Self.allocRawMetas(newTarget)
-        if metaCount > 0 {
-            memcpy(newPtr, metaBase, metaCount * MemoryLayout<Meta>.stride)
-        }
-        if metaMmapBytes > 0 {
-            ch_vm_free(metaBase, metaMmapBytes)
-        } else {
-            metaBase.deallocate()
-        }
-        metaBase = newPtr
-        metaCap = newCap
-        metaMmapBytes = newBytes
-    }
-
-    /// A hash of the bytes that reads 8 bytes at a time.
-    @inline(__always)
-    private static func hashBytesAndAscii(_ ptr: UnsafePointer<UInt8>?, _ len: Int) -> (hash: UInt32, isAscii: Bool) {
-        let k: UInt64 = 0x9E37_79B9_7F4A_7C15
-        var h = UInt64(truncatingIfNeeded: len) &* k
-        var orAll: UInt64 = 0
-        if let ptr, len > 0 {
-            let raw = UnsafeRawPointer(ptr)
-            if len >= 8 {
-                var i = 0
-                while i &+ 8 < len {
-                    let w = raw.loadUnaligned(fromByteOffset: i, as: UInt64.self)
-                    orAll |= w
-                    h = (h ^ w) &* k
-                    h ^= h >> 32
-                    i &+= 8
-                }
-                // The last 8 bytes. They can overlap the bytes before.
-                let w = raw.loadUnaligned(fromByteOffset: len &- 8, as: UInt64.self)
-                orAll |= w
-                h ^= w
-            } else if len >= 4 {
-                let lo = raw.loadUnaligned(as: UInt32.self)
-                let hi = raw.loadUnaligned(fromByteOffset: len &- 4, as: UInt32.self)
-                let w = UInt64(lo) | (UInt64(hi) << 32)
-                orAll = w
-                h ^= w
-            } else {
-                let w = UInt64(ptr[0]) | (UInt64(ptr[len >> 1]) << 8) | (UInt64(ptr[len &- 1]) << 16)
-                orAll = w
-                h ^= w
-            }
-        }
-        h = (h ^ (h >> 29)) &* 0xBF58_476D_1CE4_E5B9
-        h ^= h >> 32
-        return (UInt32(truncatingIfNeeded: h), (orAll & 0x8080_8080_8080_8080) == 0)
+        ch_atom_store_free(store)
     }
 
     /// The hash of the `.chsnap` format (FNV-1a).
@@ -162,62 +35,10 @@ public final class AtomTable {
         bytes.reduce(2_166_136_261) { ($0 ^ UInt32($1)) &* 16_777_619 }
     }
 
-    @inline(__always)
-    private static func bucket(_ hash: UInt32, id: Int, mask: Int) -> UInt32 {
-        (hash & ~UInt32(truncatingIfNeeded: mask)) | UInt32(truncatingIfNeeded: id &+ 1)
-    }
-
-    /// The buckets for atoms with these hashes, for a table of `cap` buckets.
-    private static func fillBuckets(
-        _ buckets: UnsafeMutablePointer<UInt32>, cap: Int, count: Int, hash: (Int) -> UInt32, value: (UInt32, Int) -> UInt32
-    ) {
-        buckets.initialize(repeating: 0, count: cap)
-        let mask = cap - 1
-        for id in 0..<count {
-            let hv = hash(id)
-            var h = Int(hv) & mask
-            while buckets[h] != 0 { h = (h + 1) & mask }
-            buckets[h] = value(hv, id)
-        }
-    }
-
-    private func rehash(newCap: Int) {
-        let newBuckets = UnsafeMutablePointer<UInt32>.allocate(capacity: newCap)
-        let metas = metaBase
-        Self.fillBuckets(newBuckets, cap: newCap, count: metaCount, hash: { metas[$0].hash }, value: {
-            Self.bucket($0, id: $1, mask: newCap - 1)
-        })
-        buckets.deallocate()
-        buckets = newBuckets
-        bucketCap = newCap
-    }
-
-    /// The atom with these bytes, or the first empty bucket of its probe sequence.
-    @inline(__always)
-    private func probe(_ ptr: UnsafePointer<UInt8>?, _ len: Int, hash: UInt32) -> (id: UInt32?, bucket: Int) {
-        let mask = bucketCap - 1
-        let tag = hash & ~UInt32(truncatingIfNeeded: mask)
-        var h = Int(hash) & mask
-        let bPtr = buckets
-        while true {
-            let entry = bPtr[h]
-            if entry == 0 { return (nil, h) }
-            if entry & ~UInt32(truncatingIfNeeded: mask) == tag {
-                let id = (Int(entry) & mask) &- 1
-                let m = metaBase[id]
-                if m.hash == hash && m.len == len &&
-                    (len == 0 || memcmp(byteBase.advanced(by: Int(m.off)), ptr!, len) == 0) {
-                    return (UInt32(truncatingIfNeeded: id), h)
-                }
-            }
-            h = (h &+ 1) & mask
-        }
-    }
-
     /// The atom of a valid UTF-8 byte slice, or nil when no such atom exists. It makes no atom.
     func existingAtom(_ buf: UnsafeBufferPointer<UInt8>) -> UInt32? {
-        let (hash, _) = Self.hashBytesAndAscii(buf.baseAddress, buf.count)
-        return probe(buf.baseAddress, buf.count, hash: hash).id
+        let atom = ch_atom_find(store, buf.baseAddress, buf.count)
+        return atom == 0 ? nil : atom
     }
 
     /// The atom of the canonical array index `index`, or nil when no such atom exists.
@@ -228,33 +49,9 @@ public final class AtomTable {
 
     /// Interns a valid UTF-8 byte slice with zero Swift `String` allocations.
     @discardableResult
+    @inline(__always)
     public func internUTF8(_ buf: UnsafeBufferPointer<UInt8>) -> UInt32 {
-        let len = buf.count
-        let ptr = buf.baseAddress
-        let (hash, isAscii) = Self.hashBytesAndAscii(ptr, len)
-        let (found, h) = probe(ptr, len, hash: hash)
-        if let found { return found }
-        let id = UInt32(metaCount)
-        let off = UInt32(byteCount)
-        if len > 0, let ptr {
-            if byteCount + len > byteCap {
-                growBytes(needed: byteCount + len)
-            }
-            memcpy(byteBase.advanced(by: byteCount), ptr, len)
-            byteCount += len
-        }
-        if metaCount >= metaCap {
-            growMetas(needed: metaCount + 1)
-        }
-        let lenAndFlags = UInt32(len & 0x7FFF_FFFF) | (isAscii ? 0x8000_0000 : 0)
-        metaBase[metaCount] = Meta(off: off, lenAndFlags: lenAndFlags, hash: hash)
-        metaCount += 1
-        if metaCount * 10 >= bucketCap * 7 {
-            rehash(newCap: bucketCap << 1)
-        } else {
-            buckets[h] = Self.bucket(hash, id: Int(id), mask: bucketCap - 1)
-        }
-        return id
+        ch_atom_intern(store, buf.baseAddress, buf.count)
     }
 
     @discardableResult
@@ -451,8 +248,10 @@ public final class AtomTable {
                 putU32(hash)
             }
             var fileBuckets = [UInt32](repeating: 0, count: buckets.count)
-            fileBuckets.withUnsafeMutableBufferPointer {
-                AtomTable.fillBuckets($0.baseAddress!, cap: $0.count, count: metas.count, hash: { hashes[$0] }, value: { UInt32($1 + 1) })
+            for (atom, hash) in hashes.enumerated() {
+                var h = Int(hash) & (fileBuckets.count - 1)
+                while fileBuckets[h] != 0 { h = (h + 1) & (fileBuckets.count - 1) }
+                fileBuckets[h] = UInt32(atom + 1)
             }
             for b in fileBuckets {
                 putU32(b)
@@ -490,17 +289,14 @@ public final class AtomTable {
                     guard let mo = readU32(), let ml = readU32(), readU32() != nil else { return false }
                     let len = Int(ml & 0x7FFF_FFFF)
                     guard Int(mo) + len <= bCount else { return false }
-                    let hash = len == 0 ? AtomTable.hashBytesAndAscii(nil, 0).hash
-                        : AtomTable.hashBytesAndAscii(all.baseAddress!.advanced(by: Int(mo)), len).hash
+                    let hash = ch_atom_hash(len == 0 ? nil : all.baseAddress!.advanced(by: Int(mo)), len)
                     metas.append(Meta(off: mo, lenAndFlags: ml, hash: hash))
                 }
                 return true
             }
             guard valid else { return nil }
             let buckets = [UInt32](unsafeUninitializedCapacity: bkCount) { buf, count in
-                AtomTable.fillBuckets(buf.baseAddress!, cap: bkCount, count: mCount, hash: { metas[$0].hash }, value: {
-                    AtomTable.bucket($0, id: $1, mask: bkCount - 1)
-                })
+                ch_atom_fill_buckets(buf.baseAddress, bkCountU32, metas, mCountU32)
                 count = bkCount
             }
             return Snapshot(bytes: rawBytes, byteCount: bCount, metas: metas, buckets: buckets)
@@ -508,51 +304,21 @@ public final class AtomTable {
     }
 
     func captureSnapshot() -> Snapshot {
-        let bytesData = byteCount > 0 ? Data(bytes: byteBase, count: byteCount) : Data()
-        var metasCopy: [Meta] = []
-        if metaCount > 0 {
-            metasCopy = Array(UnsafeBufferPointer(start: metaBase, count: metaCount))
-        }
-        let bucketsCopy = Array(UnsafeBufferPointer(start: buckets, count: bucketCap))
-        return Snapshot(bytes: bytesData, byteCount: byteCount, metas: metasCopy, buckets: bucketsCopy)
+        let s = store.pointee
+        return Snapshot(
+            bytes: Data(bytes: s.bytes, count: s.byteCount),
+            byteCount: s.byteCount,
+            metas: Array(UnsafeBufferPointer(start: s.metas, count: Int(s.count))),
+            buckets: Array(UnsafeBufferPointer(start: s.buckets, count: Int(s.bucketCap)))
+        )
     }
 
     func restore(from snapshot: Snapshot) {
-        if snapshot.byteCount > byteCap {
-            growBytes(needed: snapshot.byteCount)
-        }
-        if snapshot.byteCount > 0 {
-            snapshot.bytes.withUnsafeBytes { raw in
-                if let src = raw.baseAddress {
-                    memcpy(byteBase, src, snapshot.byteCount)
-                }
-            }
-        }
-        byteCount = snapshot.byteCount
-
-        let mCount = snapshot.metas.count
-        if mCount > metaCap {
-            growMetas(needed: mCount)
-        }
-        if mCount > 0 {
-            snapshot.metas.withUnsafeBufferPointer { buf in
-                if let src = buf.baseAddress {
-                    memcpy(metaBase, src, mCount * MemoryLayout<Meta>.stride)
-                }
-            }
-        }
-        metaCount = mCount
-
-        let bCap = snapshot.buckets.count
-        if bCap != bucketCap {
-            buckets.deallocate()
-            buckets = UnsafeMutablePointer<UInt32>.allocate(capacity: bCap)
-            bucketCap = bCap
-        }
-        snapshot.buckets.withUnsafeBufferPointer { buf in
-            if let src = buf.baseAddress {
-                memcpy(buckets, src, bCap * MemoryLayout<UInt32>.stride)
-            }
+        snapshot.bytes.withUnsafeBytes { bytes in
+            ch_atom_store_set(
+                store, bytes.bindMemory(to: UInt8.self).baseAddress, snapshot.byteCount,
+                snapshot.metas, UInt32(snapshot.metas.count), snapshot.buckets, UInt32(snapshot.buckets.count)
+            )
         }
     }
 }
@@ -574,216 +340,59 @@ public struct PropAttrs: OptionSet, Hashable, Sendable {
 
 /// Hidden-class shape descriptor for O(1) inline slot indexing and 4-entry PIC caching.
 public final class ShapeTable {
-    /// 32-byte trivial value type with zero heap references.
-    /// Stores the first outgoing transition inline (covering ~90% of shapes with zero extra
-    /// allocation or hashing); only branching shapes spill additional edges to `extraTransitions`.
-    public struct Shape {
-        public let parent: UInt32
-        public let atomId: UInt32
-        public let slot: UInt16
-        public let propCount: UInt16
-        /// The shape's properties are the first `tableCount` entries of the table `table` in `properties`.
-        let table: UInt32
-        let tableCount: UInt32
-        /// First outgoing transition atom (`UInt32.max` when the shape has no outgoing edges yet).
-        var firstEdgeAtom: UInt32
-        var firstEdgeTarget: UInt32
-        /// Low 7 bits: packed transition tag (`kind | attrs | accessor | overflow`).
-        /// Bit 7 (0x80): set when additional outgoing transitions live in `extraTransitions`.
-        var firstEdgeMeta: UInt8
-        /// No property of the shape has non-default attributes.
-        let defaultAttrsOnly: Bool
-        /// True when the shape contains the internal boxed-primitive slot (`symPrimAtom`).
-        let hasSymPrim: Bool
-        // @ref LLP 0003#lazy-properties -- Fits inside trailing 1-byte padding so Shape stride stays 32 bytes
-        /// True when the shape contains the internal lazy-property table slot (`lazyPropsAtom`).
-        let hasLazyProps: Bool
+    /// One shape: 32 bytes without references. The C struct has the comments of the fields.
+    public typealias Shape = ChShapeDesc
 
-        @inline(__always)
-        init(
-            parent: UInt32,
-            atomId: UInt32,
-            slot: UInt16,
-            propCount: UInt16,
-            table: UInt32,
-            tableCount: UInt32,
-            firstEdgeAtom: UInt32,
-            firstEdgeTarget: UInt32,
-            firstEdgeMeta: UInt8,
-            defaultAttrsOnly: Bool,
-            hasSymPrim: Bool,
-            hasLazyProps: Bool
-        ) {
-            self.parent = parent
-            self.atomId = atomId
-            self.slot = slot
-            self.propCount = propCount
-            self.table = table
-            self.tableCount = tableCount
-            self.firstEdgeAtom = firstEdgeAtom
-            self.firstEdgeTarget = firstEdgeTarget
-            self.firstEdgeMeta = firstEdgeMeta
-            self.defaultAttrsOnly = defaultAttrsOnly
-            self.hasSymPrim = hasSymPrim
-            self.hasLazyProps = hasLazyProps
-        }
+    /// The shared shapes and their properties. C code reads the same store, and can add shapes to it.
+    let store: UnsafeMutablePointer<ChShapeStore>
 
-        @inline(__always)
-        init(cDesc d: ChShapeDesc) {
-            self.parent = d.parent
-            self.atomId = d.atomId
-            self.slot = d.slot
-            self.propCount = d.propCount
-            self.table = d.table
-            self.tableCount = d.tableCount
-            self.firstEdgeAtom = d.firstEdgeAtom
-            self.firstEdgeTarget = d.firstEdgeTarget
-            self.firstEdgeMeta = d.firstEdgeMeta
-            self.defaultAttrsOnly = d.defaultAttrsOnly != 0
-            self.hasSymPrim = d.hasSymPrim != 0
-            self.hasLazyProps = d.hasLazyProps != 0
-        }
-
-        @inline(__always)
-        var cDesc: ChShapeDesc {
-            ChShapeDesc(
-                parent: parent,
-                atomId: atomId,
-                slot: slot,
-                propCount: propCount,
-                table: table,
-                tableCount: tableCount,
-                firstEdgeAtom: firstEdgeAtom,
-                firstEdgeTarget: firstEdgeTarget,
-                firstEdgeMeta: firstEdgeMeta,
-                defaultAttrsOnly: defaultAttrsOnly ? 1 : 0,
-                hasSymPrim: hasSymPrim ? 1 : 0,
-                hasLazyProps: hasLazyProps ? 1 : 0
-            )
-        }
-    }
-
-    /// Fixed-slab chunked storage for trivial `ChShapeDesc` values (512 shapes = 16 KiB = 1 ARM64 VM page per slab),
-    /// eliminating Swift `Array` capacity-doubling slack (~1.4 MB saved on large RN bundles)
-    /// and avoiding ever copying existing shapes on growth.
+    /// The shared shapes. The ids of dictionary shapes are not below `count`.
     public struct ShapeList {
-        private static let slabShift = 9
-        private static let slabSize = 1 << slabShift // 512 shapes = 16 KiB
-        private static let slabMask = slabSize - 1
-        private var slabs: [UnsafeMutablePointer<ChShapeDesc>] = []
-        private var slabPtrs: UnsafeMutablePointer<UnsafePointer<ChShapeDesc>?>? = nil
-        private var slabPtrCap: Int = 0
-        public private(set) var count: Int = 0
+        fileprivate let store: UnsafeMutablePointer<ChShapeStore>
 
         @inline(__always)
-        var rawSlabPtrs: UnsafePointer<UnsafePointer<ChShapeDesc>?>? {
-            slabPtrs.map { UnsafePointer($0) }
-        }
-
-        private mutating func ensureSlabPtrCap(_ needed: Int) {
-            if needed <= slabPtrCap { return }
-            let newCap = max(8, max(slabPtrCap * 2, needed))
-            let newBuf = UnsafeMutablePointer<UnsafePointer<ChShapeDesc>?>.allocate(capacity: newCap)
-            newBuf.initialize(repeating: nil, count: newCap)
-            if let old = slabPtrs {
-                for i in 0..<slabs.count { newBuf[i] = old[i] }
-                old.deallocate()
-            }
-            slabPtrs = newBuf
-            slabPtrCap = newCap
-        }
-
-        private mutating func appendSlab() {
-            let slab = UnsafeMutablePointer<ChShapeDesc>.allocate(capacity: Self.slabSize)
-            let idx = slabs.count
-            slabs.append(slab)
-            ensureSlabPtrCap(idx + 1)
-            slabPtrs![idx] = UnsafePointer(slab)
-        }
+        public var count: Int { Int(store.pointee.count) }
 
         @inline(__always)
         public subscript(index: Int) -> Shape {
-            get { Shape(cDesc: slabs[index >> Self.slabShift][index & Self.slabMask]) }
-            set { slabs[index >> Self.slabShift][index & Self.slabMask] = newValue.cDesc }
+            ch_shape_at(store, UInt32(truncatingIfNeeded: index)).pointee
         }
 
-        @inline(__always)
-        mutating func append(_ shape: Shape) {
-            let idx = count
-            let slabIdx = idx >> Self.slabShift
-            if slabIdx == slabs.count {
-                appendSlab()
-            }
-            slabs[slabIdx].advanced(by: idx & Self.slabMask).initialize(to: shape.cDesc)
-            count = idx + 1
-        }
-
-        mutating func deallocateAll() {
-            for slab in slabs { slab.deallocate() }
-            slabs.removeAll()
-            slabPtrs?.deallocate()
-            slabPtrs = nil
-            slabPtrCap = 0
-            count = 0
-        }
-
-        func copyAll() -> [Shape] {
-            var out: [Shape] = []
-            out.reserveCapacity(count)
-            var rem = count
-            var slabIdx = 0
-            while rem > 0 {
-                let take = min(rem, Self.slabSize)
-                let slab = slabs[slabIdx]
-                for i in 0..<take {
-                    out.append(Shape(cDesc: slab[i]))
+        fileprivate func copyAll() -> [Shape] {
+            [Shape](unsafeUninitializedCapacity: count) { out, n in
+                forEachSlab { i, slab, size in
+                    memcpy(out.baseAddress! + i, slab, size * MemoryLayout<Shape>.stride)
                 }
-                rem -= take
-                slabIdx += 1
+                n = count
             }
-            return out
         }
 
-        mutating func replaceAll(with source: [Shape]) {
-            let neededSlabs = (source.count + Self.slabSize - 1) >> Self.slabShift
-            while slabs.count < neededSlabs {
-                appendSlab()
-            }
-            var copied = 0
-            var slabIdx = 0
-            while copied < source.count {
-                let take = min(source.count - copied, Self.slabSize)
-                let slab = slabs[slabIdx]
-                for i in 0..<take {
-                    slab[i] = source[copied + i].cDesc
+        fileprivate func replaceAll(with source: [Shape]) {
+            ch_shape_store_set_count(store, UInt32(source.count))
+            source.withUnsafeBufferPointer { shapes in
+                forEachSlab { i, slab, size in
+                    memcpy(slab, shapes.baseAddress! + i, size * MemoryLayout<Shape>.stride)
                 }
-                copied += take
-                slabIdx += 1
             }
-            count = source.count
+        }
+
+        /// Calls `body` with the index of the first shape, the slab, and the number of shapes in it.
+        private func forEachSlab(_ body: (Int, UnsafeMutablePointer<Shape>, Int) -> Void) {
+            let slabSize = 1 << Int(CH_SHAPE_SLAB_SHIFT)
+            for i in stride(from: 0, to: count, by: slabSize) {
+                body(i, ch_shape_at(store, UInt32(i)), min(slabSize, count - i))
+            }
         }
     }
 
-    public private(set) var shapes = ShapeList()
+    @inline(__always)
+    public var shapes: ShapeList { ShapeList(store: store) }
     public let rootShapeId: UInt32 = 0
 
     /// The live properties of all shared shapes. A shape sees a prefix of one table.
-    private var properties = PropertyStore()
-    private typealias Entry = PropertyStore.Entry
-
-    /// C VM state pointer for syncing read-only shape/property view pointers.
-    var cViewState: UnsafeMutablePointer<ChVmState>? = nil
-
     @inline(__always)
-    func syncCView() {
-        guard let st = cViewState else { return }
-        st.pointee.shapeSlabs = shapes.rawSlabPtrs
-        st.pointee.shapeCount = UInt32(truncatingIfNeeded: shapes.count)
-        st.pointee.propWords = properties.rawWords
-        st.pointee.propTables = properties.rawTables
-        st.pointee.shapeExtraEdges = extraEdges.map { UnsafePointer($0) }
-        st.pointee.shapeExtraEdgeCap = UInt32(truncatingIfNeeded: extraEdgeCap)
-    }
+    private var properties: PropertyStore { PropertyStore(store) }
+    private typealias Entry = PropertyStore.Entry
 
     // MARK: Dictionary shapes
 
@@ -794,7 +403,7 @@ public final class ShapeTable {
     public static let dictionaryEnd: UInt32 = 0xF000_0000
     /// A shared shape has at most this number of slots. An add to a shape that has them all gives
     /// a dictionary shape, so the slots of a shared shape always fit in 16 bits.
-    public static let sharedSlotLimit: UInt16 = .max
+    public static let sharedSlotLimit = UInt16(CH_SHAPE_MAX_SLOTS)
 
     /// True when `shapeId` is a dictionary shape: the private shape of one object.
     // @ref LLP 0003#dictionary-shapes -- one object owns the shape; each change gives it a new id
@@ -1110,8 +719,8 @@ public final class ShapeTable {
         while bucketCap < count * 2 { bucketCap <<= 1 }
         d.buckets = [UInt32](repeating: 0, count: bucketCap)
         d.slotCount = UInt32(s.propCount)
-        d.hasSymPrim = s.hasSymPrim
-        d.hasLazyProps = s.hasLazyProps
+        d.hasSymPrim = s.hasSymPrim != 0
+        d.hasLazyProps = s.hasLazyProps != 0
         var used = [Bool](repeating: false, count: Int(s.propCount))
         for i in 0..<count {
             let e = properties.entry(s.table, i)
@@ -1228,17 +837,6 @@ public final class ShapeTable {
         return properties.entry(s.table, i)
     }
 
-    /// Adds `e` after the properties of `s`. Returns the table and the entry count of the new shape.
-    private func appendEntry(after s: Shape, _ e: Entry) -> (table: UInt32, count: UInt32) {
-        if Int(s.tableCount) == properties.count(of: s.table) {
-            properties.append(e, to: s.table)
-            return (s.table, s.tableCount + 1)
-        }
-        let table = properties.addTable(copying: s.table, count: Int(s.tableCount), extra: 1)
-        properties.append(e, to: table)
-        return (table, s.tableCount + 1)
-    }
-
     /// The number of property entries that all tables hold together (for tests: it grows linearly
     /// when an object gets properties one by one).
     public var storedEntryCount: Int {
@@ -1258,117 +856,47 @@ public final class ShapeTable {
     /// No property of the shape has non-default attributes.
     public func hasDefaultAttrsOnly(_ shapeId: UInt32) -> Bool {
         if Self.isDictionary(shapeId) { return dictionary(shapeId).nonDefaultAttrCount == 0 }
-        return shapes[Int(shapeId)].defaultAttrsOnly
+        return shapes[Int(shapeId)].defaultAttrsOnly != 0
     }
 
-    private enum TransitionKind: UInt8 {
-        case add = 0
-        case setAttrs = 1
-        case delete = 2
-    }
-
-    @inline(__always)
-    private static func packEdgeTag(kind: TransitionKind, attrs: UInt8, accessor: Bool, overflow: Bool) -> UInt8 {
-        (kind.rawValue & 0x03)
-            | ((attrs & 0x07) << 2)
-            | (accessor ? 0x20 : 0)
-            | (overflow ? 0x40 : 0)
-    }
-
-    private static let plainAddTag: UInt8 = packEdgeTag(
-        kind: .add, attrs: PropAttrs.defaultData.rawValue, accessor: false, overflow: false
+    /// The tag of the transition that adds a data property with default attributes in an inline slot.
+    private static let plainAddTag = ch_shape_edge_tag(
+        CH_SHAPE_ADD, UInt32(PropAttrs.defaultData.rawValue), 0, 0
     )
-
-    fileprivate typealias ExtraEdgeEntry = ChExtraEdgeEntry
-
-    /// Flat open-addressed spill table for shapes that branch (2nd and subsequent outgoing
-    /// transitions of any kind). Avoids Swift Dictionary SipHash and CoW overhead on high-fanout
-    /// shapes like shape 0 and Babel's `{ __esModule: true }` shape. Linear chains store their
-    /// single edge inline in `Shape.firstEdge*` without touching this table.
-    private var extraEdges: UnsafeMutablePointer<ExtraEdgeEntry>? = nil
-    private var extraEdgeCap: Int = 0
-    private var extraEdgeCount: Int = 0
-
-    @inline(__always)
-    private static func extraEdgeHash(shape: UInt32, atom: UInt32, tag: UInt8) -> Int {
-        let k = (UInt64(shape) &* 0x9E37_79B9_7F4A_7C15)
-            ^ (UInt64(atom) &* 0xBF58_476D_1CE4_E5B9)
-            ^ (UInt64(tag) &* 0x94D0_49BB_1331_11EB)
-        return Int(truncatingIfNeeded: k ^ (k >> 32))
-    }
-
-    @inline(never)
-    private func growExtraEdges() {
-        let newCap = extraEdgeCap == 0 ? 256 : extraEdgeCap * 2
-        let newBuf = UnsafeMutablePointer<ExtraEdgeEntry>.allocate(capacity: newCap)
-        newBuf.initialize(repeating: ExtraEdgeEntry(shape: UInt32.max, atom: 0, target: 0, tag: 0, pad0: 0, pad1: 0), count: newCap)
-        let mask = newCap - 1
-        if let oldBuf = extraEdges {
-            for i in 0..<extraEdgeCap {
-                let e = oldBuf[i]
-                if e.shape != UInt32.max {
-                    var h = Self.extraEdgeHash(shape: e.shape, atom: e.atom, tag: e.tag) & mask
-                    while newBuf[h].shape != UInt32.max { h = (h + 1) & mask }
-                    newBuf[h] = e
-                }
-            }
-            oldBuf.deallocate()
-        }
-        extraEdges = newBuf
-        extraEdgeCap = newCap
-        syncCView()
-    }
 
     @inline(__always)
     private func lookupEdge(from shapeId: UInt32, atomId: UInt32, tag: UInt8) -> UInt32? {
-        let s = shapes[Int(shapeId)]
-        if s.firstEdgeAtom == atomId && (s.firstEdgeMeta & 0x7F) == tag {
-            return s.firstEdgeTarget
-        }
-        if (s.firstEdgeMeta & 0x80) != 0, let buf = extraEdges {
-            let mask = extraEdgeCap - 1
-            var h = Self.extraEdgeHash(shape: shapeId, atom: atomId, tag: tag) & mask
-            while true {
-                let e = buf[h]
-                if e.shape == UInt32.max { return nil }
-                if e.shape == shapeId && e.atom == atomId && e.tag == tag {
-                    return e.target
-                }
-                h = (h + 1) & mask
-            }
-        }
-        return nil
+        let target = ch_shape_edge(store, shapeId, atomId, tag)
+        return target == CH_SHAPE_NONE ? nil : target
     }
 
-    @inline(__always)
-    private func recordEdge(from shapeId: UInt32, atomId: UInt32, tag: UInt8, target: UInt32) {
-        let idx = Int(shapeId)
-        if shapes[idx].firstEdgeAtom == UInt32.max {
-            shapes[idx].firstEdgeAtom = atomId
-            shapes[idx].firstEdgeTarget = target
-            shapes[idx].firstEdgeMeta = tag
-        } else {
-            shapes[idx].firstEdgeMeta |= 0x80
-            if (extraEdgeCount + 1) * 10 >= extraEdgeCap * 7 {
-                growExtraEdges()
-            }
-            let buf = extraEdges!
-            let mask = extraEdgeCap - 1
-            var h = Self.extraEdgeHash(shape: shapeId, atom: atomId, tag: tag) & mask
-            while true {
-                let cur = buf[h].shape
-                if cur == UInt32.max {
-                    buf[h] = ExtraEdgeEntry(shape: shapeId, atom: atomId, target: target, tag: tag, pad0: 0, pad1: 0)
-                    extraEdgeCount += 1
-                    return
-                }
-                if cur == shapeId && buf[h].atom == atomId && buf[h].tag == tag {
-                    buf[h].target = target
-                    return
-                }
-                h = (h + 1) & mask
-            }
-        }
+    /// Adds a shape with the first `tableCount` entries of `table` as its properties. The caller
+    /// records the transition to it.
+    private func appendShape(
+        parent: UInt32,
+        atomId: UInt32 = 0,
+        slot: UInt16 = 0,
+        propCount: UInt16,
+        table: UInt32,
+        tableCount: UInt32,
+        defaultAttrsOnly: Bool,
+        hasSymPrim: Bool,
+        hasLazyProps: Bool
+    ) -> UInt32 {
+        ch_shape_append(store, Shape(
+            parent: parent,
+            atomId: atomId,
+            slot: slot,
+            propCount: propCount,
+            table: table,
+            tableCount: tableCount,
+            firstEdgeAtom: CH_SHAPE_NONE,
+            firstEdgeTarget: 0,
+            firstEdgeMeta: 0,
+            defaultAttrsOnly: defaultAttrsOnly ? 1 : 0,
+            hasSymPrim: hasSymPrim ? 1 : 0,
+            hasLazyProps: hasLazyProps ? 1 : 0
+        ))
     }
 
     /// `inlineCap` for objects that keep every slot of the shape inline.
@@ -1420,12 +948,24 @@ public final class ShapeTable {
 
     /// An atom to watch: the first shape that adds it (transitionAdd) sets `watchedAtomFlag.pointee`
     /// to 1. JSVM watches @@hasInstance this way (ChVmState.hasInstanceDefined).
-    public var watchedAtom: UInt32 = UInt32.max
-    public var watchedAtomFlag: UnsafeMutablePointer<UInt32>?
+    public var watchedAtom: UInt32 {
+        get { store.pointee.watchedAtom }
+        set { store.pointee.watchedAtom = newValue }
+    }
+    public var watchedAtomFlag: UnsafeMutablePointer<UInt32>? {
+        get { store.pointee.watchedAtomFlag }
+        set { store.pointee.watchedAtomFlag = newValue }
+    }
     /// Internal boxed-primitive atom tracked in O(1) via `Shape.hasSymPrim`.
-    public var symPrimAtom: UInt32 = UInt32.max
+    public var symPrimAtom: UInt32 {
+        get { store.pointee.symPrimAtom }
+        set { store.pointee.symPrimAtom = newValue }
+    }
     /// Internal lazy-property table atom tracked in O(1) via `Shape.hasLazyProps`.
-    public var lazyPropsAtom: UInt32 = UInt32.max
+    public var lazyPropsAtom: UInt32 {
+        get { store.pointee.lazyPropsAtom }
+        set { store.pointee.lazyPropsAtom = newValue }
+    }
 
     public init() {
         // Use calloc so zero-sentinel cache pages stay clean until actually written.
@@ -1433,21 +973,13 @@ public final class ShapeTable {
         slotVals = calloc(Self.cacheSize, MemoryLayout<UInt32>.stride)!.assumingMemoryBound(to: UInt32.self)
         addKeys = calloc(Self.cacheSize, MemoryLayout<UInt64>.stride)!.assumingMemoryBound(to: UInt64.self)
         addVals = calloc(Self.cacheSize, MemoryLayout<UInt64>.stride)!.assumingMemoryBound(to: UInt64.self)
+        store = ch_shape_store_new()
+        // The root shape: no properties, and no property changed the default attributes.
         _ = properties.addTable(capacity: 0)
-        shapes.append(Shape(
-            parent: 0,
-            atomId: 0,
-            slot: 0,
-            propCount: 0,
-            table: 0,
-            tableCount: 0,
-            firstEdgeAtom: UInt32.max,
-            firstEdgeTarget: 0,
-            firstEdgeMeta: 0,
-            defaultAttrsOnly: true,
-            hasSymPrim: false,
-            hasLazyProps: false
-        ))
+        _ = appendShape(
+            parent: 0, propCount: 0, table: 0, tableCount: 0,
+            defaultAttrsOnly: true, hasSymPrim: false, hasLazyProps: false
+        )
     }
 
     /// The number of slots that an object with the shape has: its live properties and the
@@ -1461,24 +993,22 @@ public final class ShapeTable {
     @inline(__always)
     public func hasSymPrim(_ shapeId: UInt32) -> Bool {
         if Self.isDictionary(shapeId) { return dictionary(shapeId).hasSymPrim }
-        return shapes[Int(shapeId)].hasSymPrim
+        return shapes[Int(shapeId)].hasSymPrim != 0
     }
 
     @inline(__always)
     public func hasLazyProps(_ shapeId: UInt32) -> Bool {
         if Self.isDictionary(shapeId) { return dictionary(shapeId).hasLazyProps }
-        return shapes[Int(shapeId)].hasLazyProps
+        return shapes[Int(shapeId)].hasLazyProps != 0
     }
 
     deinit {
-        extraEdges?.deallocate()
         free(slotKeys)
         free(slotVals)
         free(addKeys)
         free(addVals)
         batchCache?.deallocate()
-        shapes.deallocateAll()
-        properties.deallocate()
+        ch_shape_store_free(store)
     }
 
     /// The slot of the property. A slot of a shared shape is below `sharedSlotLimit`; only a
@@ -1517,7 +1047,7 @@ public final class ShapeTable {
             guard let i = d.find(atomId) else { return .defaultData }
             return PropAttrs(rawValue: d.entries[i].attrs)
         }
-        if shapes[Int(shapeId)].defaultAttrsOnly { return .defaultData }
+        if shapes[Int(shapeId)].defaultAttrsOnly != 0 { return .defaultData }
         return PropAttrs(rawValue: entry(of: shapeId, atomId: atomId)?.attrs ?? PropAttrs.defaultData.rawValue)
     }
 
@@ -1597,7 +1127,7 @@ public final class ShapeTable {
             h &*= 1099511628211
         }
 
-        let cacheable = !parent.hasLazyProps && !batchHasLazy && !hasHighAccessor && addCount <= Int(UInt16.max)
+        let cacheable = parent.hasLazyProps == 0 && !batchHasLazy && !hasHighAccessor && addCount <= Int(UInt16.max)
         let cacheSlotIdx = Int(truncatingIfNeeded: (h ^ (h >> 32))) & Self.batchCacheMask
         if cacheable, let cache = batchCache {
             let c = cache[cacheSlotIdx]
@@ -1628,23 +1158,17 @@ public final class ShapeTable {
             properties.appendUnindexed(Entry(atom: e.atom, slot: UInt16(existingCount + k), attrs: e.attrs), to: tableId)
         }
         properties.buildIndexIfNeeded(tableId)
-        let newId = UInt32(shapes.count)
-        let lastEntry = entries[addCount - 1]
-        shapes.append(Shape(
+        let newId = appendShape(
             parent: startShape,
-            atomId: lastEntry.atom,
+            atomId: entries[addCount - 1].atom,
             slot: UInt16(totalCount - 1),
             propCount: UInt16(totalCount),
             table: tableId,
             tableCount: UInt32(totalCount),
-            firstEdgeAtom: UInt32.max,
-            firstEdgeTarget: 0,
-            firstEdgeMeta: 0,
-            defaultAttrsOnly: parent.defaultAttrsOnly && allDefaultAttrs,
-            hasSymPrim: parent.hasSymPrim || batchHasSymPrim,
-            hasLazyProps: parent.hasLazyProps || batchHasLazy
-        ))
-        syncCView()
+            defaultAttrsOnly: parent.defaultAttrsOnly != 0 && allDefaultAttrs,
+            hasSymPrim: parent.hasSymPrim != 0 || batchHasSymPrim,
+            hasLazyProps: parent.hasLazyProps != 0 || batchHasLazy
+        )
 
         if cacheable {
             let cache: UnsafeMutablePointer<BatchCacheSlot>
@@ -1712,7 +1236,7 @@ public final class ShapeTable {
         }
         let newSlot = shapes[idx].propCount
         let overflow = newSlot >= inlineCap
-        let tag = Self.packEdgeTag(kind: .add, attrs: attrs.rawValue, accessor: accessor, overflow: overflow)
+        let tag = ch_shape_edge_tag(CH_SHAPE_ADD, UInt32(attrs.rawValue), accessor ? 1 : 0, overflow ? 1 : 0)
         let plain = tag == Self.plainAddTag && !unique && atomId != 0
         let addKey = (UInt64(shapeId) << 32) | UInt64(atomId)
         let addIdx = Self.cacheIndex(addKey)
@@ -1728,33 +1252,10 @@ public final class ShapeTable {
             }
             return (next, UInt32(slot))
         }
-        let newId = UInt32(shapes.count)
-        let parent = shapes[idx]
-        let added = appendEntry(after: parent, Entry(atom: atomId, slot: newSlot, attrs: attrs.rawValue))
-        shapes.append(Shape(
-            parent: shapeId,
-            atomId: atomId,
-            slot: newSlot,
-            propCount: newSlot &+ 1,
-            table: added.table,
-            tableCount: added.count,
-            firstEdgeAtom: UInt32.max,
-            firstEdgeTarget: 0,
-            firstEdgeMeta: 0,
-            defaultAttrsOnly: parent.defaultAttrsOnly && attrs == .defaultData,
-            hasSymPrim: parent.hasSymPrim || atomId == symPrimAtom,
-            hasLazyProps: parent.hasLazyProps || atomId == lazyPropsAtom
-        ))
-        syncCView()
-        if !unique {
-            recordEdge(from: shapeId, atomId: atomId, tag: tag, target: newId)
-            if plain {
-                addKeys[addIdx] = addKey
-                addVals[addIdx] = UInt64(newId) | (UInt64(newSlot) << 32)
-            }
-        }
-        if atomId == watchedAtom {
-            watchedAtomFlag?.pointee = 1
+        let newId = ch_shape_add_property(store, shapeId, atomId, UInt32(attrs.rawValue), tag, unique ? 1 : 0)
+        if plain {
+            addKeys[addIdx] = addKey
+            addVals[addIdx] = UInt64(newId) | (UInt64(newSlot) << 32)
         }
         return (newId, UInt32(newSlot))
     }
@@ -1777,7 +1278,7 @@ public final class ShapeTable {
         if Self.isDictionary(shapeId) { return nil }
         guard lookupSlot(shapeId: shapeId, atomId: atomId) == nil else { return nil }
         let overflow = shapes[Int(shapeId)].propCount >= inlineCap
-        let tag = Self.packEdgeTag(kind: .add, attrs: attrs.rawValue, accessor: false, overflow: overflow)
+        let tag = ch_shape_edge_tag(CH_SHAPE_ADD, UInt32(attrs.rawValue), 0, overflow ? 1 : 0)
         return lookupEdge(from: shapeId, atomId: atomId, tag: tag)
     }
 
@@ -1811,28 +1312,16 @@ public final class ShapeTable {
         let s = shapes[idx]
         guard let i = properties.find(atomId, in: s.table, count: Int(s.tableCount)) else { return shapeId }
         if !kindChanged && self.attrs(of: shapeId, atomId: atomId) == attrs { return shapeId }
-        let tag = Self.packEdgeTag(kind: .setAttrs, attrs: attrs.rawValue, accessor: accessor, overflow: false)
+        let tag = ch_shape_edge_tag(CH_SHAPE_SET_ATTRS, UInt32(attrs.rawValue), accessor ? 1 : 0, 0)
         if let next = lookupEdge(from: shapeId, atomId: atomId, tag: tag) { return next }
         let table = properties.addTable(copying: s.table, count: Int(s.tableCount))
         properties.updateAttrs(table, i, attrs.rawValue)
         properties.buildIndexIfNeeded(table)
-        let newId = UInt32(shapes.count)
-        shapes.append(Shape(
-            parent: shapeId,
-            atomId: 0,
-            slot: 0,
-            propCount: s.propCount,
-            table: table,
-            tableCount: s.tableCount,
-            firstEdgeAtom: UInt32.max,
-            firstEdgeTarget: 0,
-            firstEdgeMeta: 0,
-            defaultAttrsOnly: allDefaultAttrs(table),
-            hasSymPrim: s.hasSymPrim,
-            hasLazyProps: s.hasLazyProps
-        ))
-        syncCView()
-        recordEdge(from: shapeId, atomId: atomId, tag: tag, target: newId)
+        let newId = appendShape(
+            parent: shapeId, propCount: s.propCount, table: table, tableCount: s.tableCount,
+            defaultAttrsOnly: allDefaultAttrs(table), hasSymPrim: s.hasSymPrim != 0, hasLazyProps: s.hasLazyProps != 0
+        )
+        ch_shape_record_edge(store, shapeId, atomId, tag, newId)
         return newId
     }
 
@@ -1844,7 +1333,7 @@ public final class ShapeTable {
         if shapeId == 0 || Self.isDictionary(shapeId) { return nil }
         if let cached = freezeTransitions[shapeId] { return cached }
         let s = shapes[Int(shapeId)]
-        if s.hasLazyProps { return nil }
+        if s.hasLazyProps != 0 { return nil }
         let count = Int(s.tableCount)
         let thawed = PropAttrs.writable.rawValue | PropAttrs.configurable.rawValue
         let changes = (0..<count).filter {
@@ -1860,22 +1349,10 @@ public final class ShapeTable {
             properties.updateAttrs(table, i, properties.entry(table, i).attrs & ~thawed)
         }
         properties.buildIndexIfNeeded(table)
-        let newId = UInt32(shapes.count)
-        shapes.append(Shape(
-            parent: shapeId,
-            atomId: 0,
-            slot: 0,
-            propCount: s.propCount,
-            table: table,
-            tableCount: s.tableCount,
-            firstEdgeAtom: UInt32.max,
-            firstEdgeTarget: 0,
-            firstEdgeMeta: 0,
-            defaultAttrsOnly: false,
-            hasSymPrim: s.hasSymPrim,
-            hasLazyProps: false
-        ))
-        syncCView()
+        let newId = appendShape(
+            parent: shapeId, propCount: s.propCount, table: table, tableCount: s.tableCount,
+            defaultAttrsOnly: false, hasSymPrim: s.hasSymPrim != 0, hasLazyProps: false
+        )
         freezeTransitions[shapeId] = newId
         return newId
     }
@@ -1893,28 +1370,16 @@ public final class ShapeTable {
         let idx = Int(shapeId)
         let s = shapes[idx]
         guard let i = properties.find(atomId, in: s.table, count: Int(s.tableCount)) else { return shapeId }
-        let tag = Self.packEdgeTag(kind: .delete, attrs: 0, accessor: false, overflow: false)
+        let tag = ch_shape_edge_tag(CH_SHAPE_DELETE, 0, 0, 0)
         if let next = lookupEdge(from: shapeId, atomId: atomId, tag: tag) { return next }
         let table = properties.addTable(copying: s.table, count: Int(s.tableCount))
         properties.removeEntry(table, i)
         properties.buildIndexIfNeeded(table)
-        let newId = UInt32(shapes.count)
-        shapes.append(Shape(
-            parent: shapeId,
-            atomId: 0,
-            slot: 0,
-            propCount: s.propCount,
-            table: table,
-            tableCount: s.tableCount - 1,
-            firstEdgeAtom: UInt32.max,
-            firstEdgeTarget: 0,
-            firstEdgeMeta: 0,
-            defaultAttrsOnly: allDefaultAttrs(table),
-            hasSymPrim: s.hasSymPrim && atomId != symPrimAtom,
-            hasLazyProps: s.hasLazyProps && atomId != lazyPropsAtom
-        ))
-        syncCView()
-        recordEdge(from: shapeId, atomId: atomId, tag: tag, target: newId)
+        let newId = appendShape(
+            parent: shapeId, propCount: s.propCount, table: table, tableCount: s.tableCount - 1,
+            defaultAttrsOnly: allDefaultAttrs(table), hasSymPrim: s.hasSymPrim != 0 && atomId != symPrimAtom, hasLazyProps: s.hasLazyProps != 0 && atomId != lazyPropsAtom
+        )
+        ch_shape_record_edge(store, shapeId, atomId, tag, newId)
         return newId
     }
 
@@ -1979,7 +1444,7 @@ public final class ShapeTable {
     struct Snapshot {
         fileprivate let shapes: [Shape]
         fileprivate let properties: PropertyStore.Snapshot
-        fileprivate let extraEdges: [ExtraEdgeEntry]
+        fileprivate let extraEdges: [ChExtraEdgeEntry]
         fileprivate let extraEdgeCount: Int
         fileprivate let dictionaries: [DictionaryShape]
         /// The size of the id table. The ids of the dictionaries have different indexes in a
@@ -2015,9 +1480,9 @@ public final class ShapeTable {
                 putU32(s.firstEdgeAtom)
                 putU32(s.firstEdgeTarget)
                 putU8(s.firstEdgeMeta)
-                putU8(s.defaultAttrsOnly ? 1 : 0)
-                putU8(s.hasSymPrim ? 1 : 0)
-                putU8(s.hasLazyProps ? 1 : 0)
+                putU8(s.defaultAttrsOnly)
+                putU8(s.hasSymPrim)
+                putU8(s.hasLazyProps)
             }
             putU32(UInt32(properties.tableCount))
             for i in 0..<properties.tableCount {
@@ -2129,15 +1594,15 @@ public final class ShapeTable {
                     firstEdgeAtom: firstEdgeAtom,
                     firstEdgeTarget: firstEdgeTarget,
                     firstEdgeMeta: firstEdgeMeta,
-                    defaultAttrsOnly: defaultAttrs != 0,
-                    hasSymPrim: hasSymPrim != 0,
-                    hasLazyProps: hasLazyProps != 0
+                    defaultAttrsOnly: defaultAttrs != 0 ? 1 : 0,
+                    hasSymPrim: hasSymPrim != 0 ? 1 : 0,
+                    hasLazyProps: hasLazyProps != 0 ? 1 : 0
                 ))
             }
             guard let tableCountU32 = readU32() else { return nil }
             let tableCount = Int(tableCountU32)
             guard tableCount > 0 else { return nil }
-            var properties = PropertyStore()
+            let properties = PropertyStore()
             defer { properties.deallocate() }
             for _ in 0..<tableCount {
                 guard let eCountU32 = readU32(), let bCountU32 = readU32() else { return nil }
@@ -2154,19 +1619,29 @@ public final class ShapeTable {
                 properties.buildIndexIfNeeded(table)
             }
             for s in shapes {
-                guard Int(s.table) < tableCount, Int(s.tableCount) <= properties.count(of: s.table) else { return nil }
+                guard Int(s.table) < tableCount, Int(s.tableCount) <= properties.count(of: s.table),
+                      s.parent < shapeCountU32,
+                      s.firstEdgeAtom == CH_SHAPE_NONE || s.firstEdgeTarget < shapeCountU32 else { return nil }
             }
             guard let extraCapU32 = readU32(), let extraCntU32 = readU32() else { return nil }
             let extraCap = Int(extraCapU32)
             let extraCnt = Int(extraCntU32)
-            guard off + extraCap * 16 <= data.count else { return nil }
-            var extraEdges: [ExtraEdgeEntry] = []
+            // A lookup ends at an empty entry, so the table must have one.
+            guard off + extraCap * 16 <= data.count, extraCap & (extraCap - 1) == 0,
+                  extraCnt < extraCap || extraCap == 0 && extraCnt == 0 else { return nil }
+            var extraEdges: [ChExtraEdgeEntry] = []
+            var usedEdges = 0
             extraEdges.reserveCapacity(extraCap)
             for _ in 0..<extraCap {
                 guard let s = readU32(), let a = readU32(), let t = readU32(),
                       let tag = readU8(), let p0 = readU8(), let p1 = readU16() else { return nil }
-                extraEdges.append(ExtraEdgeEntry(shape: s, atom: a, target: t, tag: tag, pad0: p0, pad1: p1))
+                if s != CH_SHAPE_NONE {
+                    guard s < shapeCountU32, t < shapeCountU32 else { return nil }
+                    usedEdges += 1
+                }
+                extraEdges.append(ChExtraEdgeEntry(shape: s, atom: a, target: t, tag: tag, pad0: p0, pad1: p1))
             }
+            guard usedEdges == extraCnt else { return nil }
             var dictionaries: [DictionaryShape] = []
             var dictSlotCount = 64
             var nextDictId = ShapeTable.dictionaryBase
@@ -2253,18 +1728,11 @@ public final class ShapeTable {
     }
 
     func captureSnapshot() -> Snapshot {
-        let shapesCopy = shapes.copyAll()
-        let edgesCopy: [ExtraEdgeEntry]
-        if let buf = extraEdges, extraEdgeCap > 0 {
-            edgesCopy = Array(UnsafeBufferPointer(start: buf, count: extraEdgeCap))
-        } else {
-            edgesCopy = []
-        }
-        return Snapshot(
-            shapes: shapesCopy,
+        Snapshot(
+            shapes: shapes.copyAll(),
             properties: properties.captureSnapshot(),
-            extraEdges: edgesCopy,
-            extraEdgeCount: extraEdgeCount,
+            extraEdges: Array(UnsafeBufferPointer(start: store.pointee.extraEdges, count: Int(store.pointee.extraEdgeCap))),
+            extraEdgeCount: Int(store.pointee.extraEdgeCount),
             dictionaries: dictionaryCopies(),
             dictSlotCount: dictSlots.count,
             nextDictId: nextDictId,
@@ -2285,25 +1753,9 @@ public final class ShapeTable {
     func restore(from snapshot: Snapshot) {
         shapes.replaceAll(with: snapshot.shapes)
         properties.restore(from: snapshot.properties)
-        if snapshot.extraEdges.isEmpty {
-            extraEdges?.deallocate()
-            extraEdges = nil
-            extraEdgeCap = 0
-            extraEdgeCount = 0
-        } else {
-            let cap = snapshot.extraEdges.count
-            if extraEdgeCap != cap || extraEdges == nil {
-                extraEdges?.deallocate()
-                extraEdges = UnsafeMutablePointer<ExtraEdgeEntry>.allocate(capacity: cap)
-                extraEdgeCap = cap
-            }
-            snapshot.extraEdges.withUnsafeBufferPointer { buf in
-                if let src = buf.baseAddress, let dst = extraEdges {
-                    memcpy(dst, src, cap * MemoryLayout<ExtraEdgeEntry>.stride)
-                }
-            }
-            extraEdgeCount = snapshot.extraEdgeCount
-        }
+        ch_shape_store_set_edges(
+            store, snapshot.extraEdges, UInt32(snapshot.extraEdges.count), UInt32(snapshot.extraEdgeCount)
+        )
         // A snapshot can be restored more than one time, so the dictionaries are copied again.
         // The restore makes all caches empty (JSVM.resetEphemeralCachesForSnapshot), so the ids
         // that the table gave out after the snapshot can be given out again.
@@ -2333,7 +1785,6 @@ public final class ShapeTable {
         memset(slotKeys, 0, Self.cacheSize * MemoryLayout<UInt64>.stride)
         memset(addKeys, 0, Self.cacheSize * MemoryLayout<UInt64>.stride)
         batchCache?.initialize(repeating: BatchCacheSlot(), count: Self.batchCacheSize)
-        syncCView()
     }
 
     /// True if a finite number key can name an own property of `shapeId`: the name starts with a

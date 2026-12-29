@@ -1,3 +1,4 @@
+import CChamoisABI
 import Foundation
 import Testing
 @testable import ChamoisVM
@@ -114,7 +115,7 @@ struct AtomAndPropertyTableTests {
     @Test("Random adds, copies, removals, and attribute changes match Swift arrays, also after a restore")
     func propertyStoreMatchesArrays() {
         var random = TestRandom(state: 20_261_227)
-        var store = PropertyStore()
+        let store = PropertyStore()
         defer { store.deallocate() }
         var model: [[Entry]] = [[]]
         _ = store.addTable(capacity: 0)
@@ -178,7 +179,7 @@ struct AtomAndPropertyTableTests {
         // A restore into a new store, two times from the same snapshot.
         if let (snapshot, old) = saved {
             for _ in 0..<2 {
-                var other = PropertyStore()
+                let other = PropertyStore()
                 other.restore(from: snapshot)
                 expectSame(other, old, atoms: atoms, &random)
                 other.append(newEntry(), to: 0)
@@ -205,6 +206,42 @@ struct AtomAndPropertyTableTests {
             var wrong = data
             wrong.replaceSubrange(last + offset..<last + offset + 4, with: withUnsafeBytes(of: value.littleEndian, Array.init))
             #expect(wrong.withUnsafeBytes { ShapeTable.Snapshot.decode(from: $0) } == nil)
+        }
+    }
+
+    @Test("A table of transitions in a .chsnap file with a wrong size, count, or shape is rejected")
+    func damagedTransitions() throws {
+        let shapes = ShapeTable()
+        let names = 1...100
+        let targets = names.map { shapes.transitionAdd(from: shapes.rootShapeId, atomId: UInt32($0), inlineCap: ShapeTable.allInline).nextShape }
+        let data = shapes.captureSnapshot().encodeToData()
+        func u32(_ d: Data, _ offset: Int) -> UInt32 { d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self) } }
+        func decode(_ d: Data) -> ShapeTable.Snapshot? { d.withUnsafeBytes { ShapeTable.Snapshot.decode(from: $0) } }
+        // The transitions are after the shapes (32 bytes each) and the tables.
+        let shapeCount = u32(data, 8)
+        var offset = 12 + 32 * Int(shapeCount)
+        let tables = u32(data, offset)
+        offset += 4
+        for _ in 0..<tables { offset += 8 + 8 * Int(u32(data, offset)) + 4 * Int(u32(data, offset + 4)) }
+        let size = u32(data, offset)
+        let used = u32(data, offset + 4)
+        // The first transition is in the root shape.
+        try #require(size == 256 && used == 99)
+
+        let other = ShapeTable()
+        other.restore(from: try #require(decode(data)))
+        for (name, target) in zip(names, targets) {
+            #expect(other.transitionAdd(from: other.rootShapeId, atomId: UInt32(name), inlineCap: ShapeTable.allInline).nextShape == target)
+        }
+        let entries = (0..<Int(size)).map { offset + 8 + 16 * $0 }
+        let taken = try #require(entries.first { u32(data, $0) != CH_SHAPE_NONE })
+        let empty = try #require(entries.first { u32(data, $0) == CH_SHAPE_NONE })
+        for (at, value) in [
+            (offset, 255), (offset, 128), (offset, 1 << 30), (offset + 4, 98), (offset + 4, 256), (taken, shapeCount), (taken + 8, shapeCount), (empty, 0),
+        ] as [(Int, UInt32)] {
+            var wrong = data
+            wrong.replaceSubrange(at..<at + 4, with: withUnsafeBytes(of: value.littleEndian, Array.init))
+            #expect(decode(wrong) == nil, "\(value) at \(at)")
         }
     }
 }

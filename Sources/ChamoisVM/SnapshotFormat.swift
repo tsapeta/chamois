@@ -2742,9 +2742,10 @@ private extension JSVM {
             statePtr.pointee.mappedCodeSection = img.codeSectionPtr
             statePtr.pointee.mappedConstSection = img.constSectionPtr
             statePtr.pointee.mappedStrPool = primary.strPoolBuf
-            statePtr.pointee.mappedAtomMap = UnsafePointer(primary.atomMapBuf)
+            statePtr.pointee.mappedAtomMap = primary.atomMapBuf
             statePtr.pointee.mappedLitBuf = primary.litBufPtr.map { UnsafePointer($0) }
             statePtr.pointee.mappedStringTable = img.stringTableBytesPtr
+            statePtr.pointee.mappedAtomTable = img.atomTableBytesPtr
             statePtr.pointee.mappedUtf8Blob = img.utf8BlobBytesPtr
             statePtr.pointee.mappedFuncOverflow = img.funcOverflowBytesPtr
             statePtr.pointee.mappedFuncOverflowCount = UInt32(img.funcOverflowCount)
@@ -2767,6 +2768,7 @@ private extension JSVM {
             statePtr.pointee.mappedAtomMap = nil
             statePtr.pointee.mappedLitBuf = nil
             statePtr.pointee.mappedStringTable = nil
+            statePtr.pointee.mappedAtomTable = nil
             statePtr.pointee.mappedUtf8Blob = nil
             statePtr.pointee.mappedFuncOverflow = nil
             statePtr.pointee.mappedFuncOverflowCount = 0

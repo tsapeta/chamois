@@ -710,9 +710,30 @@ typedef struct {
 #define CH_NATIVE_FAST_GEN_THROW         208u
 #define CH_NATIVE_FAST_OBJECT_GET_OWN_PROP_DESC 209u /* Object.getOwnPropertyDescriptor */
 
-/* Read-only C view of ShapeTable / PropertyStore (LLP 0003). Exact layouts of
- * PropertyStore.Entry, PropertyStore.Table, ShapeTable.ShapeList slab entries, and
- * ShapeTable.ExtraEdgeEntry. */
+/* The atoms: one number for each property name. AtomStore.h has the functions. */
+typedef struct {
+    uint32_t off;         /* of the name in ChAtomStore.bytes */
+    uint32_t lenAndFlags; /* the length in bytes, and bit 31 when all bytes are ASCII */
+    uint32_t hash;
+} ChAtomMeta;
+_Static_assert(sizeof(ChAtomMeta) == 12u, "ChAtomMeta must be 12 bytes");
+
+typedef struct ChAtomStore {
+    uint8_t *bytes;
+    ChAtomMeta *metas;
+    uint32_t *buckets;
+    uint32_t bucketCap; /* a power of two */
+    uint32_t count;
+    uint32_t metaCap;
+    uint32_t pad;
+    size_t byteCount;
+    size_t byteCap;
+    size_t bytesMapped; /* the size for ch_vm_free, or 0 for memory from malloc */
+    size_t metasMapped;
+} ChAtomStore;
+
+/* The shared shapes and their properties (LLP 0003#shared-property-store). ShapeStore.h has the functions.
+ * ChPropEntry is one property, and ChPropTable is a list of properties in the block `ChShapeStore.words`. */
 typedef struct {
     uint32_t atom;
     uint16_t slot;
@@ -722,33 +743,35 @@ typedef struct {
 _Static_assert(sizeof(ChPropEntry) == 8u, "ChPropEntry must be 8 bytes");
 
 typedef struct {
-    uint32_t entries;
+    uint32_t entries; /* the word where the entries start */
     uint32_t count;
-    uint32_t buckets;
+    uint32_t buckets; /* the word where the hash index starts, or 0 for a short table */
     uint8_t entriesLog2;
     uint8_t bucketsLog2;
     uint16_t pad;
 } ChPropTable;
 _Static_assert(sizeof(ChPropTable) == 16u, "ChPropTable must be 16 bytes");
 
+/* One shape. Only the fields firstEdge* change after its creation. They hold the first transition from the shape. The
+ * others are in `ChShapeStore.extraEdges`. */
 typedef struct {
     uint32_t parent;
-    uint32_t atomId;
-    uint16_t slot;
-    uint16_t propCount;
-    uint32_t table;
+    uint32_t atomId;     /* the property that the shape adds to its parent, or 0 for other changes */
+    uint16_t slot;       /* the slot of this property */
+    uint16_t propCount;  /* the number of slots: the properties, and the slots that deletes left */
+    uint32_t table;      /* the properties are the first `tableCount` entries of this table */
     uint32_t tableCount;
-    uint32_t firstEdgeAtom;
+    uint32_t firstEdgeAtom; /* CH_SHAPE_NONE without a transition */
     uint32_t firstEdgeTarget;
-    uint8_t firstEdgeMeta;
+    uint8_t firstEdgeMeta;  /* the tag (ch_shape_edge_tag), and bit 7 when `extraEdges` has more transitions */
     uint8_t defaultAttrsOnly;
-    uint8_t hasSymPrim;
-    uint8_t hasLazyProps;
+    uint8_t hasSymPrim;     /* the shape has the property ChShapeStore.symPrimAtom */
+    uint8_t hasLazyProps;   /* the shape has the property ChShapeStore.lazyPropsAtom */
 } ChShapeDesc;
 _Static_assert(sizeof(ChShapeDesc) == 32u, "ChShapeDesc must be 32 bytes");
 
 typedef struct {
-    uint32_t shape;
+    uint32_t shape; /* CH_SHAPE_NONE in an empty entry */
     uint32_t atom;
     uint32_t target;
     uint8_t tag;
@@ -756,6 +779,36 @@ typedef struct {
     uint16_t pad1;
 } ChExtraEdgeEntry;
 _Static_assert(sizeof(ChExtraEdgeEntry) == 16u, "ChExtraEdgeEntry must be 16 bytes");
+
+#define CH_SHAPE_NONE           0xFFFFFFFFu
+#define CH_SHAPE_SLAB_SHIFT     9u
+#define CH_SHAPE_SLAB_SIZE      (1u << CH_SHAPE_SLAB_SHIFT) /* shapes in a slab: 16 KiB */
+#define CH_SHAPE_MAX_SLOTS      65535u /* of a shared shape. An object with more gets a dictionary shape. */
+#define CH_PROP_HASH            2654435761u
+#define CH_PROP_RANGE_CLASSES   32u
+
+/* All shared shapes of a VM. Dictionary shapes are not in it, and their ids are never below `count`. */
+typedef struct ChShapeStore {
+    ChShapeDesc **slabs; /* they never move, but this list does */
+    uint32_t slabCount;
+    uint32_t slabCap;
+    uint32_t count;
+    uint32_t tableCount;
+    ChPropTable *tables;
+    uint8_t *words;      /* the entries and the hash indexes of all tables. Word 0 is not used. */
+    uint64_t wordCount;
+    uint64_t wordCap;
+    uint32_t tableCap;
+    uint32_t extraEdgeCap; /* a power of two, or 0 */
+    ChExtraEdgeEntry *extraEdges;
+    uint32_t extraEdgeCount;
+    uint32_t watchedAtom;  /* a new shape with this property sets *watchedAtomFlag to 1 */
+    uint32_t *watchedAtomFlag;
+    uint32_t symPrimAtom;
+    uint32_t lazyPropsAtom;
+    /* The first free range of 1 << i words, or 0. The first word of a free range has the offset of the next one. */
+    uint32_t freeRanges[CH_PROP_RANGE_CLASSES];
+} ChShapeStore;
 
 #define CH_FREEZE_CACHE_SIZE                 256u
 #define CH_FREEZE_CACHE_MASK                 255u
@@ -1229,6 +1282,7 @@ typedef struct {
 #define CH_PROP_WRITABLE     1u
 #define CH_PROP_ENUMERABLE   2u
 #define CH_PROP_CONFIGURABLE 4u
+#define CH_PROP_DEFAULT_ATTRS 7u
 
 /* String-keyed property cache entry of a 2-way ByVal cache (up to 32-byte value-copied keys,
  * zero GC pointers; see ch_byval_find and ch_byval_store) */
@@ -1735,7 +1789,9 @@ typedef struct {
     ChPic4 *ics;
     const double *consts;
     const uint64_t *strPool;
-    const uint32_t *atomMap; /* atomMapCount entries, then 2 more (see chamois_interp_fuse_on_entry) */
+    /* The atoms of the module: atomMapCount entries (0 = no code needed the atom yet, see ch_module_atom), then
+     * 2 more (see chamois_interp_fuse_on_entry). */
+    const uint32_t *atomMap;
     ChAotFn aotFn;
     uint32_t codeLen;
     uint32_t numStrings;
@@ -2179,7 +2235,7 @@ struct ChVmState {
     const uint32_t *mappedCodeSection;
     const double *mappedConstSection;
     uint64_t *mappedStrPool;
-    const uint32_t *mappedAtomMap;
+    uint32_t *mappedAtomMap;
     const ChLitBufTable *mappedLitBuf;
     const uint8_t *mappedStringTable;
     const uint8_t *mappedUtf8Blob;
@@ -2375,13 +2431,11 @@ struct ChVmState {
     uint32_t localeCompareIsAscii;
     /* The global atom id of "return", like nextAtom. */
     uint32_t returnAtom;
-    /* Read-only C view of ShapeTable and PropertyStore (ShapeTable.syncCView keeps it current). */
-    const ChShapeDesc *const *shapeSlabs;
-    const uint8_t *propWords;
-    const ChPropTable *propTables;
-    const ChExtraEdgeEntry *shapeExtraEdges;
-    uint32_t shapeCount;
-    uint32_t shapeExtraEdgeCap;
+    /* The shared shapes and the atoms. JSVM.shapes and JSVM.atomTable use the same stores. */
+    ChShapeStore *shapeStore;
+    ChAtomStore *atomStore;
+    /* The offset and the length of each atom name in mappedUtf8Blob (as mappedStringTable). */
+    const uint8_t *mappedAtomTable;
     /* The shapes of the results of Object.getOwnPropertyDescriptor (0 until the first one is built). */
     uint32_t dataPropDescShape;
     uint32_t accessorPropDescShape;

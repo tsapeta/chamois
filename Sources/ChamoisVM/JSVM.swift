@@ -1889,8 +1889,8 @@ public final class JSVM: GCRootVisitor {
             self.updateCollectionConstructorState()
         }
 
-        self.shapes.cViewState = self.statePtr
-        self.shapes.syncCView()
+        self.statePtr.pointee.shapeStore = self.shapes.store
+        self.statePtr.pointee.atomStore = self.atomTable.store
 
         guard bootstrapBuiltins else {
             self.statePtr.pointee.asciiCharStrings = self.asciiCharStringsBuf
@@ -2337,7 +2337,6 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.arrayIterProto = arrayIterProto.raw
         statePtr.pointee.dataPropDescShape = dataPropDescShape
         statePtr.pointee.accessorPropDescShape = accessorPropDescShape
-        shapes.syncCView()
         statePtr.pointee.gcEpoch = UInt32(truncatingIfNeeded: heap.minorGCs &+ heap.majorGCs) &+ 1
         if !realms.isEmpty {
             syncRealmFunctionProtosToC()
@@ -3570,9 +3569,10 @@ public final class JSVM: GCRootVisitor {
             statePtr.pointee.mappedCodeSection = image.codeSectionPtr
             statePtr.pointee.mappedConstSection = image.constSectionPtr
             statePtr.pointee.mappedStrPool = strPoolBuf
-            statePtr.pointee.mappedAtomMap = UnsafePointer(atomMapBuf)
+            statePtr.pointee.mappedAtomMap = atomMapBuf
             statePtr.pointee.mappedLitBuf = loaded.litBufPtr.map { UnsafePointer($0) }
             statePtr.pointee.mappedStringTable = image.stringTableBytesPtr
+            statePtr.pointee.mappedAtomTable = image.atomTableBytesPtr
             statePtr.pointee.mappedUtf8Blob = image.utf8BlobBytesPtr
             statePtr.pointee.mappedFuncOverflow = image.funcOverflowBytesPtr
             statePtr.pointee.mappedFuncOverflowCount = UInt32(image.funcOverflowCount)
