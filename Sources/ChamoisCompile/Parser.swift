@@ -1439,6 +1439,8 @@ public struct Parser {
                 let itemTmp = "__ch_bel\(depth)"
                 let stepTmp = "__ch_bst\(depth)"
                 tryStmts.append(.varDecl(kind: .varKind, name: itemTmp, initExpr: .undefined))
+                // A hole does not read `value`.
+                let readValue: [Stmt] = subPat == nil ? [] : [.expr(.assign(.identifier(itemTmp), .assign, .member(.identifier(stepTmp), "value")))]
                 // Set done = true before step() so if next() or step.done throws, IteratorClose is NOT invoked per ES6
                 tryStmts.append(.ifStmt(
                     cond: .unary(.not, doneId),
@@ -1447,10 +1449,7 @@ public struct Parser {
                         .varDecl(kind: .varKind, name: stepTmp, initExpr: .call(.identifier("__ch_iter_step"), [iterId, nextId])),
                         .ifStmt(
                             cond: .unary(.not, .member(.identifier(stepTmp), "done")),
-                            thenBranch: .block([
-                                .expr(.assign(doneId, .assign, .bool(false))),
-                                .expr(.assign(.identifier(itemTmp), .assign, .member(.identifier(stepTmp), "value"))),
-                            ]),
+                            thenBranch: .block([.expr(.assign(doneId, .assign, .bool(false)))] + readValue),
                             elseBranch: nil
                         ),
                     ]),

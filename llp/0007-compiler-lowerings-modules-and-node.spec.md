@@ -55,6 +55,7 @@ The parser changes each array pattern into the statements of the iteration proto
 - **The condition** (`ch_interp_plain_array`): the value is an array with `%Array.prototype%` as its prototype and without named properties (or a `match` result), `Array.prototype[Symbol.iterator]` and `%ArrayIteratorPrototype%.next` are the builtins, and `Array.prototype`, `%ArrayIteratorPrototype%`, `%IteratorPrototype%`, and `Object.prototype` have their first shapes. The last part is necessary for elements that do not exist (a prototype can have a property with an index name) and for closing the iterator early (a prototype can have `return`). `false` is always correct. So the Swift version of the helper returns `false`, and a different realm uses the protocol.
 - **Two paths declare the same names.** Each `let` and `const` is marked as uninitialized again before the second path, so both paths make the first write.
 - An assignment pattern reads from a copy of the array in a register, because a target can be the variable of the array (`[a, list] = list`).
+- A hole does the step of the iterator and reads `done`, but it does not read `value`. A script can see the difference.
 - The statements of a pattern in a declaration are one `.seq`, so the compiler can find them. The names are in a `try` block without a scope (`keepOuterScope`). Code that collects declared names must look into it.
 
 ## Postfix Updates

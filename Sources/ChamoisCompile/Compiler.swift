@@ -9403,9 +9403,11 @@ public final class JSCompiler {
                 fb.emit(Insn.propExt(atomId: doneAtom, icIdx: icD))
                 let jStepDone = fb.emit(Insn.asbx(CH_OP_JMP_TRUE, a: dFlag, sbx: 0))
                 fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: doneReg, b: 2)) // false
-                let icV = fb.allocIC()
-                fb.emit(Insn.abc(CH_OP_GET_PROP, a: itemReg, b: stepReg))
-                fb.emit(Insn.propExt(atomId: valAtom, icIdx: icV))
+                if preTarget != nil { // a hole does not read `value`
+                    let icV = fb.allocIC()
+                    fb.emit(Insn.abc(CH_OP_GET_PROP, a: itemReg, b: stepReg))
+                    fb.emit(Insn.propExt(atomId: valAtom, icIdx: icV))
+                }
                 let afterStep = fb.code.count
                 fb.patchJump(at: jSkipStep, target: afterStep)
                 fb.patchJump(at: jStepDone, target: afterStep)
