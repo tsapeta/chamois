@@ -5791,10 +5791,11 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_iter_moves(CH_TC_PARAMS) {
 }
 
 /* What a fused iterator step does after the step itself: `r` is 1 when the iterator is done, or 0 with
- * the value `v`. The ENTER_TRY that follows the step in a for-of loop runs here too. */
-#define CH_TC_ITER_STEP_FINISH(r, v) do { \
+ * the value `v`. `how` is the CH_FOR_OF_* value for the next steps. The ENTER_TRY that follows the step in a
+ * for-of loop runs here too. */
+#define CH_TC_ITER_STEP_FINISH(r, v, how) do { \
     const uint32_t _op = OP_OF(w); \
-    regs[A_OF(w)] = CH_ETAG_UNDEFINED; \
+    regs[A_OF(w)] = (how); \
     regs[A_OF(ip[0])] = (r) != 0 ? CH_ETAG_TRUE : CH_ETAG_FALSE; \
     if (__builtin_expect(_op == CH_XOP_ITER_STEP_NOT, 0)) { \
         const uint32_t _wn = ip[2], _wj = ip[3]; \
@@ -5834,7 +5835,15 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_x_iter_step_slow(CH_TC_PARAMS)
     uint64_t v;
     const int r = ch_interp_array_iter_step(vm, regs[c], regs[c + 1u], regs[c + 2u], &v);
     if (__builtin_expect(r < 0, 0)) CH_TC_TAIL(ch_tc_call);
-    CH_TC_ITER_STEP_FINISH(r, v);
+    CH_TC_ITER_STEP_FINISH(r, v, CH_FOR_OF_NONE);
+}
+
+/* A step of the entries of a Map, or the end of the iteration of a Map. */
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_x_iter_step_entries(CH_TC_PARAMS) {
+    uint64_t v;
+    const int r = ch_interp_for_of_map_entries(vm, cage, regs[B_OF(w) + 1u], &v);
+    if (__builtin_expect(r < 0, 0)) CH_TC_TAIL(ch_tc_x_iter_step_slow);
+    CH_TC_ITER_STEP_FINISH(r, v, CH_FOR_OF_ENTRIES);
 }
 
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_x_iter_step_coll(CH_TC_PARAMS) {
@@ -5842,9 +5851,11 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_x_iter_step_coll(CH_TC_PARAMS)
     uint64_t v;
     if (__builtin_expect(kind != CH_NATIVE_FAST_MAP_ITER_NEXT && kind != CH_NATIVE_FAST_SET_ITER_NEXT, 0)) CH_TC_TAIL(ch_tc_x_iter_step_slow);
     if (__builtin_expect(ch_interp_coll_values_step(vm, cage, regs[c + 1u], kind == CH_NATIVE_FAST_SET_ITER_NEXT, &v) != 0, 0)) {
+        if (kind == CH_NATIVE_FAST_MAP_ITER_NEXT) CH_TC_TAIL(ch_tc_x_iter_step_entries);
         CH_TC_TAIL(ch_tc_x_iter_step_slow);
     }
-    CH_TC_ITER_STEP_FINISH(0, v);
+    const uint64_t how = ch_interp_for_of_coll_kind(cage, regs[c + 1u], kind == CH_NATIVE_FAST_SET_ITER_NEXT);
+    CH_TC_ITER_STEP_FINISH(0, v, how);
 }
 
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_iter_step(CH_TC_PARAMS) {
@@ -5853,9 +5864,66 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_iter_step(CH_TC_PARAMS) {
     if (__builtin_expect(ch_interp_iter_step_kind(vm, cage, &regs[c]) != CH_NATIVE_FAST_ARRAY_ITER_NEXT, 0)) CH_TC_TAIL(ch_tc_x_iter_step_coll);
     const int r = ch_interp_array_values_step(vm, cage, regs[c + 1u], &v);
     if (__builtin_expect(r < 0, 0)) CH_TC_TAIL(ch_tc_x_iter_step_slow);
-    CH_TC_ITER_STEP_FINISH(r, v);
+    CH_TC_ITER_STEP_FINISH(r, v, CH_FOR_OF_ARRAY);
 }
 #undef CH_TC_ITER_STEP_FINISH
+
+/* The end of the body of a for-of loop (see CH_XOP_FOR_OF_NEXT): the next step in one handler. */
+#define CH_TC_FOR_OF_FINISH(v) do { \
+    const uint32_t _e = B_OF(w), _x = C_OF(w); \
+    ip += SBX_OF(ip[0]) + 11 + (_x != _e); \
+    regs[_e] = (v); \
+    regs[_x] = (v); \
+    CH_TC_DISPATCH(); \
+} while (0)
+
+/* `r` = the result of a step: goes on with the general path (-1), after the loop (1), or with the body (0). */
+#define CH_TC_FOR_OF_STEP(r, v) do { \
+    const int _r = (r); \
+    if (__builtin_expect(_r != 0, 0)) { \
+        if (_r < 0) CH_TC_TAIL(ch_tc_x_leave_try_jmp); \
+        fp->tryDepth--; \
+        ip += 1 + SBX_OF(ip[0]); \
+        ip += 7 + SBX_OF(ip[6]); \
+        CH_TC_DISPATCH(); \
+    } \
+    CH_TC_FOR_OF_FINISH(v); \
+} while (0)
+
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_x_for_of_next_entries(CH_TC_PARAMS) {
+    uint64_t v;
+    if (__builtin_expect(regs[B_OF(w) - 1u] != CH_FOR_OF_ENTRIES || (vm->hasFuelLimit | vm->debugFlags) != 0u, 0)) {
+        CH_TC_TAIL(ch_tc_x_leave_try_jmp);
+    }
+    CH_TC_FOR_OF_STEP(ch_interp_for_of_map_entries(vm, cage, regs[A_OF(w)], &v), v);
+}
+
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_x_for_of_next_coll(CH_TC_PARAMS) {
+    const uint64_t how = regs[B_OF(w) - 1u];
+    uint64_t v;
+    if (__builtin_expect((how != CH_FOR_OF_COLL_KEYS && how != CH_FOR_OF_COLL_VALUES) || (vm->hasFuelLimit | vm->debugFlags) != 0u, 0)) {
+        CH_TC_TAIL(ch_tc_x_for_of_next_entries);
+    }
+    CH_TC_FOR_OF_STEP(ch_interp_for_of_coll(vm, cage, regs[A_OF(w)], how, &v), v);
+}
+
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_for_of_next(CH_TC_PARAMS) {
+    uint64_t v;
+    if (__builtin_expect(regs[B_OF(w) - 1u] != CH_FOR_OF_ARRAY || (vm->hasFuelLimit | vm->debugFlags) != 0u, 0)) {
+        CH_TC_TAIL(ch_tc_x_for_of_next_coll);
+    }
+    CH_TC_FOR_OF_STEP(ch_interp_for_of_array(vm, cage, regs[A_OF(w)], &v), v);
+}
+#undef CH_TC_FOR_OF_STEP
+#undef CH_TC_FOR_OF_FINISH
+
+/* The start of a for-of loop, with its first step, for a plain array. */
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_for_of_start(CH_TC_PARAMS) {
+    const uint32_t *const body = ch_interp_for_of_start(vm, fp, fm, ics, regs, w, ip);
+    if (__builtin_expect(body == NULL, 0)) CH_TC_TAIL(ch_tc_x_call_builtin);
+    ip = body;
+    CH_TC_DISPATCH();
+}
 
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_new_closure_upvals(CH_TC_PARAMS) {
     const uint8_t a = A_OF(w);
@@ -7258,6 +7326,8 @@ static const ChTcHandler ch_tc_dispatch[CH_XOP_COUNT] = {
     [CH_XOP_ITER_MOVE3] = ch_tc_x_iter_moves,
     [CH_XOP_ITER_MOVE2] = ch_tc_x_iter_moves,
     [CH_XOP_LEAVE_TRY_JMP] = ch_tc_x_leave_try_jmp,
+    [CH_XOP_FOR_OF_NEXT] = ch_tc_x_for_of_next,
+    [CH_XOP_FOR_OF_START] = ch_tc_x_for_of_start,
     [CH_XOP_KI_STRICT_EQ_JT] = ch_tc_x_ki_strict_eq_jt,
     [CH_XOP_UPVAL_LOAD_CELL] = ch_tc_x_upval_load_cell,
     [CH_XOP_UPVAL_STORE_CELL] = ch_tc_x_upval_store_cell,

@@ -135,6 +135,19 @@ Spread, `Array.from`, destructuring, `for of`, `yield*`, and the builtins that r
 
 String iterators step over WTF-8 bytes: slot 0 is the string and slot 1 is the byte position. A surrogate pair that the string keeps as two halves of three bytes is one code point of four bytes. `iterOp` in `ChVmState` does the rare parts in Swift (getters, proxies, errors). The caller keeps its values in a `ChRootBlock` during each call.
 
+## For-Of Loops in the Interpreter
+
+The compiler emits a `for...of` loop as the calls and property reads of the iteration protocol: `__ch_get_iter`, `next`, `__ch_iter_step`, `done`, `value`, and a `try` block that closes the iterator. The interpreter has two private instructions that do these steps in one handler, in the code copy of a warm function (`chamois_interp_fuse`). AOT and JIT code does not use them.
+
+- **`CH_XOP_FOR_OF_START`** replaces the call of `__ch_get_iter`. For an array with the builtin iterator it makes the iterator after its first step, writes all registers that the canonical instructions write, and enters the `try` block. For an array with a hole at index 0 and for changed builtins it changes nothing, and the canonical instructions run. When the target is not an array, it changes the site to `CH_XOP_CALL_BUILTIN`, so a loop over a Map does not pay for the test again.
+- **`CH_XOP_FOR_OF_NEXT`** replaces the `LEAVE_TRY` at the end of the body (also of a `continue`). It does the next step and goes back to the first instruction of the body.
+
+**The state of a loop.** During the body, the register `s` (the result of the step, which only the two property reads after it use) keeps a `CH_FOR_OF_*` value. The value says that the last step was a step of a native iterator with the builtin `next`, and which values it gives. It is `CH_ETAG_EMPTY` with a payload, which no script value has. The registers of a function are a stack, so the body cannot use `s` or the register of the iterator. A new frame fills its registers with `undefined`. So `CH_XOP_FOR_OF_NEXT` needs no second check of `next`: the protocol reads `next` one time, before the first step.
+
+**The checks of each step** are those that script code can make false during the body: the iterator has the fixed shape of its kind (a new property or a different prototype changes it), the element is in the dense storage and is no hole, and the table of a Map or Set has no moved entries. In all other cases, the canonical `LEAVE_TRY` runs, and then the canonical step. With a fuel limit or an active debugger, only the canonical instructions run.
+
+`ch_interp_for_of_map_entries` makes the `[key, value]` array of a Map step. The array and the iterator of `CH_XOP_FOR_OF_START` are new cells, so their headers contain `vm->allocFlags` (`LLP 0002`).
+
 ## Builtin Method Dispatch
 
 A warm `CALL_METHOD` site with a native function uses `CH_XOP_CALL_METHOD_BUILTIN` (see [PIC Invalidation and Epochs](#pic-invalidation-and-epochs)). The tail-call interpreter finds the function through the property cache of the site and then jumps through `ch_tc_bm_table` to the handler of its `CH_NATIVE_FAST_*` kind (`DispatchTailBuiltins.h`). The rules are:
