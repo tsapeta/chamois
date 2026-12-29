@@ -5958,6 +5958,28 @@ static const double ch_pow10_exact[23] = {
  * Handles <= 15 significant digits and <= 22 fractional places with a single correctly-rounded
  * IEEE-754 division; falls back to Swift (returns 0) for exponents, hex/bin/oct, or long mantissas. */
 static int ch_interp_parse_decimal_ascii(const uint8_t *p, uint32_t len, int fullString, uint64_t *out) {
+    /* The usual form: an optional minus sign, then 1 to 15 characters that are digits and at most one point. */
+    const uint32_t sign = len != 0u && p[0] == '-';
+    if (len - sign - 1u < 15u) {
+        uint64_t m = 0u;
+        uint32_t k = sign, point = 0u;
+        do {
+            const uint32_t d = (uint32_t)p[k++] - '0';
+            if (d <= 9u) {
+                m = m * 10u + d;
+            } else if (d == (uint32_t)'.' - '0' && point == 0u) {
+                point = k;
+            } else {
+                k = 0u;
+                break;
+            }
+        } while (k < len);
+        if (k != 0u && (point == 0u || len - sign > 1u)) {
+            const double v = point == 0u ? (double)m : (double)m / ch_pow10_exact[len - point];
+            *out = ch_f64_to_u64_nonan(sign ? -v : v);
+            return 1;
+        }
+    }
     uint32_t i = 0u;
     while (i < len && (p[i] == ' ' || (p[i] >= 0x09u && p[i] <= 0x0Du))) i++;
     uint32_t end = len;

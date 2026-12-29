@@ -57,11 +57,134 @@ private let numberTextExpected = #"""
     1.4142135623730951 3 4 1.2100000000000002 9 0 0 Infinity Infinity NaN 0 Infinity NaN NaN 0.25 1 NaN 8
     """#
 
+// `Number` and `parseFloat` of strings: decimals of all lengths, and strings that are no numbers. The expected
+// string comes from Node.js.
+private let textToNumberScript = #"""
+    (function () {
+    let seed = 12345;
+    const rnd = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n; };
+    const show = (v) => typeof v === "number" ? (Object.is(v, -0) ? "-0" : String(v)) : typeof v;
+    const out = [];
+    let h = 0;
+    const add = (s) => { const t = `${show(Number(s))}|${show(parseFloat(s))}|${show(+s)}|${show(s * 1)}`; for (let i = 0; i < t.length; i++) h = (Math.imul(h, 31) + t.charCodeAt(i)) | 0; return t; };
+    const fixed = ["", "-", ".", "-.", "+", "+1", "-1", "0", "-0", "-0.0", "00", "007", "1.", "-1.", ".5", "-.5", "..", "1..", "1.2.3", ".1.", "--1", "1-", "1 ", " 1", "1a", "a", "1e3", "1e", "0x10", "-0x10", "0b1", "0o7", "1_0", "Infinity", "-Infinity", "Infinit", "NaN", "/", ":", "1/2", "1:2",
+      "123456789012345", "1234567890123456", "12345678901234567", "-123456789012345", "-1234567890123456", "0.1234567890123", "0.12345678901234", "0.123456789012345", "12345678901234.", "123456789012345.", ".12345678901234", ".123456789012345", "9007199254740993", "999999999999999", "0.000000000000001", "99999999999999.9", "4.35", "0.1", "0.2", "0.3", "2.675", "1.005", "\t1.5\n", "1.5\u00a0", "1.5é", "é", "1,5", "１"];
+    for (const s of fixed) out.push(JSON.stringify(s) + " " + add(s));
+    const chars = "0123456789".repeat(4) + "...--+ eExX";
+    for (let i = 0; i < 4000; i++) { const n = rnd(19); let s = ""; for (let j = 0; j < n; j++) s += chars[rnd(i % 3 === 0 ? chars.length : 41)]; if (i % 5 === 0) s = "-" + s; const t = add(s); if (i % 400 === 0) out.push(JSON.stringify(s) + " " + t); }
+    for (let i = 0; i < 4000; i++) { const d = rnd(8), v = rnd(16777216) * (rnd(2) ? 1 : 977) / 10 ** d; const t = add(v.toFixed(d)); const back = Number(String(v)); if (back !== v) out.push("round trip " + v); if (i % 400 === 0) out.push(v.toFixed(d) + " " + t); }
+    out.push("hash " + h);
+    return out.join("\n");
+    })()
+    """#
+
+private let textToNumberExpected = #"""
+    "" 0|NaN|0|0
+    "-" NaN|NaN|NaN|NaN
+    "." NaN|NaN|NaN|NaN
+    "-." NaN|NaN|NaN|NaN
+    "+" NaN|NaN|NaN|NaN
+    "+1" 1|1|1|1
+    "-1" -1|-1|-1|-1
+    "0" 0|0|0|0
+    "-0" -0|-0|-0|-0
+    "-0.0" -0|-0|-0|-0
+    "00" 0|0|0|0
+    "007" 7|7|7|7
+    "1." 1|1|1|1
+    "-1." -1|-1|-1|-1
+    ".5" 0.5|0.5|0.5|0.5
+    "-.5" -0.5|-0.5|-0.5|-0.5
+    ".." NaN|NaN|NaN|NaN
+    "1.." NaN|1|NaN|NaN
+    "1.2.3" NaN|1.2|NaN|NaN
+    ".1." NaN|0.1|NaN|NaN
+    "--1" NaN|NaN|NaN|NaN
+    "1-" NaN|1|NaN|NaN
+    "1 " 1|1|1|1
+    " 1" 1|1|1|1
+    "1a" NaN|1|NaN|NaN
+    "a" NaN|NaN|NaN|NaN
+    "1e3" 1000|1000|1000|1000
+    "1e" NaN|1|NaN|NaN
+    "0x10" 16|0|16|16
+    "-0x10" NaN|-0|NaN|NaN
+    "0b1" 1|0|1|1
+    "0o7" 7|0|7|7
+    "1_0" NaN|1|NaN|NaN
+    "Infinity" Infinity|Infinity|Infinity|Infinity
+    "-Infinity" -Infinity|-Infinity|-Infinity|-Infinity
+    "Infinit" NaN|NaN|NaN|NaN
+    "NaN" NaN|NaN|NaN|NaN
+    "/" NaN|NaN|NaN|NaN
+    ":" NaN|NaN|NaN|NaN
+    "1/2" NaN|1|NaN|NaN
+    "1:2" NaN|1|NaN|NaN
+    "123456789012345" 123456789012345|123456789012345|123456789012345|123456789012345
+    "1234567890123456" 1234567890123456|1234567890123456|1234567890123456|1234567890123456
+    "12345678901234567" 12345678901234568|12345678901234568|12345678901234568|12345678901234568
+    "-123456789012345" -123456789012345|-123456789012345|-123456789012345|-123456789012345
+    "-1234567890123456" -1234567890123456|-1234567890123456|-1234567890123456|-1234567890123456
+    "0.1234567890123" 0.1234567890123|0.1234567890123|0.1234567890123|0.1234567890123
+    "0.12345678901234" 0.12345678901234|0.12345678901234|0.12345678901234|0.12345678901234
+    "0.123456789012345" 0.123456789012345|0.123456789012345|0.123456789012345|0.123456789012345
+    "12345678901234." 12345678901234|12345678901234|12345678901234|12345678901234
+    "123456789012345." 123456789012345|123456789012345|123456789012345|123456789012345
+    ".12345678901234" 0.12345678901234|0.12345678901234|0.12345678901234|0.12345678901234
+    ".123456789012345" 0.123456789012345|0.123456789012345|0.123456789012345|0.123456789012345
+    "9007199254740993" 9007199254740992|9007199254740992|9007199254740992|9007199254740992
+    "999999999999999" 999999999999999|999999999999999|999999999999999|999999999999999
+    "0.000000000000001" 1e-15|1e-15|1e-15|1e-15
+    "99999999999999.9" 99999999999999.9|99999999999999.9|99999999999999.9|99999999999999.9
+    "4.35" 4.35|4.35|4.35|4.35
+    "0.1" 0.1|0.1|0.1|0.1
+    "0.2" 0.2|0.2|0.2|0.2
+    "0.3" 0.3|0.3|0.3|0.3
+    "2.675" 2.675|2.675|2.675|2.675
+    "1.005" 1.005|1.005|1.005|1.005
+    "\t1.5\n" 1.5|1.5|1.5|1.5
+    "1.5 " 1.5|1.5|1.5|1.5
+    "1.5é" NaN|1.5|NaN|NaN
+    "é" NaN|NaN|NaN|NaN
+    "1,5" NaN|1|NaN|NaN
+    "１" NaN|NaN|NaN|NaN
+    "-677x7302e4 .71414" NaN|-677|NaN|NaN
+    "-8853936601410220" -8853936601410220|-8853936601410220|-8853936601410220|-8853936601410220
+    "-7854" -7854|-7854|-7854|-7854
+    "-945.21X78098" NaN|-945.21|NaN|NaN
+    "-0541955" -541955|-541955|-541955|-541955
+    "-8084348944330257" -8084348944330257|-8084348944330257|-8084348944330257|-8084348944330257
+    "-E+-87" NaN|NaN|NaN|NaN
+    "-285" -285|-285|-285|-285
+    "-601370705849348603" -601370705849348600|-601370705849348600|-601370705849348600|-601370705849348600
+    "-x5594445796548064" NaN|NaN|NaN|NaN
+    15665.941 15665.941|15665.941|15665.941|15665.941
+    863873.6 863873.6|863873.6|863873.6|863873.6
+    46870.63 46870.63|46870.63|46870.63|46870.63
+    1.0854250 1.085425|1.085425|1.085425|1.085425
+    814944.9 814944.9|814944.9|814944.9|814944.9
+    2860.519220 2860.51922|2860.51922|2860.51922|2860.51922
+    1090.5362907 1090.5362907|1090.5362907|1090.5362907|1090.5362907
+    89484.27022 89484.27022|89484.27022|89484.27022|89484.27022
+    1678.061005 1678.061005|1678.061005|1678.061005|1678.061005
+    6252198.168 6252198.168|6252198.168|6252198.168|6252198.168
+    hash 1864164466
+    """#
+
 @Suite("Number Text")
 struct NumberTextTests {
     @Test("numbers as text, and powers, match Node.js (interpreter, mapped image, JIT, AOT with UBSan, GC stress)")
     func matchesNode() throws {
-        let bytecode = try JSCompiler.compile(numberTextScript, moduleName: "numbertext.js")
+        try run(numberTextScript, expected: numberTextExpected)
+    }
+
+    @Test("text as numbers matches Node.js (interpreter, mapped image, JIT, AOT with UBSan, GC stress)")
+    func textToNumber() throws {
+        try run(textToNumberScript, expected: textToNumberExpected)
+    }
+
+    private func run(_ script: String, expected: String) throws {
+        let bytecode = try JSCompiler.compile(script, moduleName: "numbertext.js")
         let aotLib = try ClangAOTDriver.compileAndLoad(bytecode, ubsan: true)
         defer { withExtendedLifetime(aotLib) {} }
         let image = bytecode.serialized()
@@ -74,7 +197,7 @@ struct NumberTextTests {
                     ? try vm.loadMappedModule(image.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }, sourceURL: "numbertext.js")
                     : try vm.loadModule(bytecode, sourceURL: "numbertext.js")
                 if mode == "AOT" { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
-                let difference = textDifference(vm.readString(try vm.run(loaded)), numberTextExpected)
+                let difference = textDifference(vm.readString(try vm.run(loaded)), expected)
                 #expect(difference == nil, "\(mode), nursery: \(nurseryBytes), GC stress: \(gcStress)")
             }
         }
