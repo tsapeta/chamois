@@ -1713,9 +1713,12 @@ enum FastLeaf {
             cseGlobalSlot[atom] = cseGlobalSlot.count
         }
         let inlineLimit = (!spec.allocates && !spec.hasNestedCalls && spec.inlineConstructs.isEmpty && !spec.hasBoundedLoop) ? 44 : 26
-        let forceAlwaysInline = (stagedExternalLog && liveInstCount <= 28) || (!hasSetElem && !spec.hasNestedCalls && !spec.usesWriteLog && !spec.hasBoundedLoop && (
-            (spec.inlineConstructs.isEmpty && liveInstCount <= inlineLimit) ||
-            (spec.inlineConstructs.count == 1 && liveInstCount <= 12)
+        let forceAlwaysInline = (stagedExternalLog && liveInstCount <= 28) || (!hasSetElem && !spec.usesWriteLog && !spec.hasBoundedLoop && (
+            (!spec.hasNestedCalls && (
+                (spec.inlineConstructs.isEmpty && liveInstCount <= inlineLimit) ||
+                (spec.inlineConstructs.count == 1 && liveInstCount <= 12)
+            )) ||
+            (spec.hasNestedCalls && !spec.allocates && spec.inlineConstructs.isEmpty && liveInstCount <= 16)
         ))
         let inlineAttr = forceAlwaysInline
             ? "static __attribute__((always_inline)) inline"

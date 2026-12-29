@@ -2385,8 +2385,14 @@ public enum AOTEmitter {
                 knownStrings.removeAll(keepingCapacity: true)
                 out += "L_pc_\(pc):\n"
                 if hasPropCache && backJumpTargetPcs.contains(pc) {
-                    out += "    _propValidMask = 0u;\n"
-                    mayBeCached.removeAll(keepingCapacity: true)
+                    // `_propValidMask` is dynamically invalidated on every register def, aliasing
+                    // `SET_PROP`, non-pure call, mutating op, and GC safepoint, so property-key
+                    // bits remain sound across back-edges (e.g. `this.currentTcb` in a scheduler loop).
+                    if !propSlotByPath.isEmpty {
+                        let keyMask: UInt32 = propSlotByKey.count >= 32 ? UInt32.max : ((UInt32(1) << UInt32(propSlotByKey.count)) - 1)
+                        out += "    _propValidMask &= \(keyMask)u;\n"
+                    }
+                    mayBeCached = Set(propSlotByKey.values)
                 }
             }
             if let gridStencil = gridStencils[pc] {
@@ -2508,13 +2514,13 @@ public enum AOTEmitter {
                         out += "    if (__builtin_expect(_sraRef_\(sp.objReg) != 0u, 0)) { CH_SRA_MAT_SLOT(\(sraLive), _sraRef_\(sp.objReg) - 1u, \(sp.objReg)u); }\n"
                     }
                     let entriesStr = sp.verifyEntries.map { entry -> String in
-                        let packed = (entry.icIdx << 16) | (entry.isWrite ? UInt32(0x8000) : UInt32(0)) | UInt32(entry.slot & 0x7fff)
-                        return "\(packed)u"
+                        let packed = (UInt64(entry.atom) << 32) | (UInt64(entry.icIdx) << 16) | (entry.isWrite ? UInt64(0x8000) : UInt64(0)) | UInt64(entry.slot & 0x7fff)
+                        return "\(packed)ULL"
                     }.joined(separator: ", ")
                     let badFlags = sp.hasWrites
                         ? "(CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_PROTO_HOLDER)"
                         : "CH_FLAG_ARGUMENTS"
-                    out += "    { static const uint32_t _svS[] = { \(entriesStr) };\n"
+                    out += "    { static const uint64_t _svS[] = { \(entriesStr) };\n"
                     out += "      ch_aot_shape_view_check(vm, fm, cage, ics, vm->picEpoch, (_curFnId << 8) | \(sp.groupId)u, r\(sp.objReg), \(badFlags), _svS, \(sp.verifyEntries.count)u, &_svOff_\(sp.groupId), &_svFl_\(sp.groupId)); }\n"
                 }
             }

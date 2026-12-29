@@ -3722,4 +3722,245 @@ struct RuntimeOptimizationTests {
         let got = try runAcrossModes(js, moduleName: "arguments_alias")
         #expect(got == expected)
     }
+
+    @Test("TernaryPropCopy delegating loops, back-edge own-property CSE, and shape-view ChShapeStore backfill")
+    func testTernaryPropCopyBackEdgeCSEAndShapeViewBackfill() throws {
+        let js = """
+        (function () {
+          var out = [];
+
+          // 1. TernaryPropCopySpec inside DelegatingArrayMethodLoopSpec
+          var Dir = { FORWARD: 1, BACKWARD: 2 };
+          function Box(v) { this.value = v; }
+          function Coll() { this.elms = []; }
+          Coll.prototype.add = function(x) { this.elms.push(x); };
+          Coll.prototype.size = function() { return this.elms.length; };
+          Coll.prototype.at = function(i) { return this.elms[i]; };
+          function Plan() { this.v = new Coll(); }
+          Plan.prototype.addConstraint = function(c) { this.v.add(c); };
+          Plan.prototype.size = function() { return this.v.size(); };
+          Plan.prototype.constraintAt = function(i) { return this.v.at(i); };
+          Plan.prototype.execute = function() {
+            for (var i = 0; i < this.size(); i++) {
+              var c = this.constraintAt(i);
+              c.execute();
+            }
+          };
+          function NoOp() {}
+          NoOp.prototype.execute = function() {};
+          function BinC(v1, v2, dir) { this.v1 = v1; this.v2 = v2; this.direction = dir; }
+          BinC.prototype.output = function() { return (this.direction == Dir.FORWARD) ? this.v2 : this.v1; };
+          BinC.prototype.input = function() { return (this.direction == Dir.FORWARD) ? this.v1 : this.v2; };
+          function EqC(v1, v2, dir) { this.v1 = v1; this.v2 = v2; this.direction = dir; }
+          EqC.prototype = Object.create(BinC.prototype);
+          EqC.prototype.execute = function() { this.output().value = this.input().value; };
+
+          // 1a. Warm + FORWARD + BACKWARD + NoOp mix
+          var b0 = new Box(10), b1 = new Box(0), b2 = new Box(0), b3 = new Box(0);
+          var p = new Plan();
+          p.addConstraint(new NoOp());
+          p.addConstraint(new EqC(b0, b1, Dir.FORWARD));
+          p.addConstraint(new EqC(b2, b1, Dir.BACKWARD));
+          p.addConstraint(new EqC(b2, b3, Dir.FORWARD));
+          for (var k = 0; k < 20; k++) { b0.value = k + 1; p.execute(); }
+          out.push("fwd:" + [b0.value, b1.value, b2.value, b3.value].join(","));
+
+          // 1b. Mutate Dir.FORWARD between executions
+          Dir.FORWARD = 2;
+          b3.value = 77;
+          p.execute();
+          out.push("mutdir:" + [b0.value, b1.value, b2.value, b3.value].join(","));
+          Dir.FORWARD = 1;
+
+          // 1c. Boxed doubles (check no CH_FLAG_BOXED_OWNED aliasing) and -0.0 / NaN
+          b0.value = 3.25;
+          p.execute();
+          b0.value = 9.75;
+          out.push("flt:" + [b0.value, b1.value, b2.value, b3.value].join(","));
+          b0.value = -0.0;
+          p.execute();
+          out.push("neg0:" + Object.is(b3.value, -0));
+          b0.value = NaN;
+          p.execute();
+          out.push("nan:" + Number.isNaN(b3.value));
+
+          // 1d. Non-SMI direction ("1" == 1 is true)
+          var s0 = new Box(55), s1 = new Box(0);
+          var pStr = new Plan();
+          pStr.addConstraint(new EqC(s0, s1, "1"));
+          pStr.execute();
+          out.push("strdir:" + s1.value);
+
+          // 1e. Frozen output box (must not be mutated)
+          var f0 = new Box(99), f1 = Object.freeze(new Box(7));
+          var pFrz = new Plan();
+          pFrz.addConstraint(new EqC(f0, f1, Dir.FORWARD));
+          pFrz.execute();
+          out.push("frz:" + f1.value);
+
+          // 1f. Accessor on Box.value
+          var accLog = 0;
+          var a0 = new Box(41), a1 = new Box(0);
+          Object.defineProperty(a1, "value", { get: function() { return accLog; }, set: function(x) { accLog = x * 2; } });
+          var pAcc = new Plan();
+          pAcc.addConstraint(new EqC(a0, a1, Dir.FORWARD));
+          pAcc.execute();
+          out.push("acc:" + accLog);
+
+          // 1g. Aliasing action mutating Dir.FORWARD mid-plan
+          function FlipDir(d) { this.d = d; }
+          FlipDir.prototype.execute = function() { this.d.FORWARD = 2; };
+          var m0 = new Box(100), m1 = new Box(5), m2 = new Box(200);
+          var pAlias = new Plan();
+          pAlias.addConstraint(new EqC(m0, m1, 1));
+          pAlias.addConstraint(new FlipDir(Dir));
+          pAlias.addConstraint(new EqC(m1, m2, 1));
+          for (var r = 0; r < 5; r++) {
+            Dir.FORWARD = 1; m0.value = 100 + r; m1.value = 5; m2.value = 200 + r;
+            pAlias.execute();
+          }
+          Dir.FORWARD = 1;
+          out.push("alias:" + [m0.value, m1.value, m2.value].join(","));
+
+          // 2. _propValidMask across loop back-edges (direct, aliased, computed, call, GC)
+          function Sched(cur) { this.cur = cur; this.a = 1; this.b = 2; this.c = 3; }
+          function mutateCur(s, v) { s.cur = v; }
+          Sched.prototype.run = function(alias, key) {
+            var sum = 0, step = 0;
+            while (this.cur !== null && step < 12) {
+              sum += this.cur.val;
+              if (step === 2) {
+                alias.cur = this.cur.next;
+              } else if (step === 4) {
+                this[key] = this.cur.next;
+              } else if (step === 6) {
+                mutateCur(this, this.cur.next);
+              } else {
+                var junk = { x: step, y: sum };
+                this.cur = this.cur.next;
+              }
+              step++;
+            }
+            return sum;
+          };
+          var head = null;
+          for (var n = 10; n >= 1; n--) head = { val: n, next: head };
+          var sc = new Sched(head);
+          var scSum = 0;
+          for (var it = 0; it < 20; it++) { sc.cur = head; scSum += sc.run(sc, "cur"); }
+          out.push("loop:" + scSum);
+
+          // 3. Shape-view ChShapeStore fallback + PIC backfill + non-writable/accessor/proto-holder rejection
+          function Vec(x, y, z) { this.x = x; this.y = y; this.z = z; }
+          function vecSum(v, takeAlt) {
+            var s = v.x + v.y;
+            if (takeAlt) s += v.z;
+            else s += v.x * 2;
+            return s;
+          }
+          function vecSub(a, b) {
+            return new Vec(a.x - b.x, a.y - b.y, a.z - b.z);
+          }
+          var va = new Vec(10, 20, 30), vb = new Vec(1, 2, 3);
+          var vSum = 0;
+          for (var i = 0; i < 30; i++) {
+            var d = vecSub(va, vb);
+            vSum += vecSum(d, i === 29);
+          }
+          function writeVec(v, k) { var r = v.x + v.y; v.z = k; return r + v.z; }
+          var ro = new Vec(1, 2, 3);
+          Object.defineProperty(ro, "z", { value: 3, writable: false, configurable: true, enumerable: true });
+          var accV = new Vec(1, 2, 3);
+          var accZ = 3;
+          Object.defineProperty(accV, "z", { get: function() { return accZ; }, set: function(nv) { accZ = nv + 10; } });
+          var protoH = new Vec(1, 2, 3);
+          var childOfProto = Object.create(protoH);
+          var wRes = [writeVec(new Vec(1, 2, 3), 9), writeVec(ro, 9), writeVec(accV, 9), writeVec(protoH, 9), childOfProto.z].join(",");
+          out.push("sv:" + vSum + ":" + wRes);
+
+          return out.join("|");
+        })()
+        """
+        // Top-level version of Plan/Dir so Dir is a global (matching TernaryPropCopySpec).
+        let globalJs = """
+        var Dir = { FORWARD: 1, BACKWARD: 2 };
+        function Box(v) { this.value = v; }
+        function Coll() { this.elms = []; }
+        Coll.prototype.add = function(x) { this.elms.push(x); };
+        Coll.prototype.size = function() { return this.elms.length; };
+        Coll.prototype.at = function(i) { return this.elms[i]; };
+        function Plan() { this.v = new Coll(); }
+        Plan.prototype.addConstraint = function(c) { this.v.add(c); };
+        Plan.prototype.size = function() { return this.v.size(); };
+        Plan.prototype.constraintAt = function(i) { return this.v.at(i); };
+        Plan.prototype.execute = function() {
+          for (var i = 0; i < this.size(); i++) {
+            var c = this.constraintAt(i);
+            c.execute();
+          }
+        };
+        function NoOp() {}
+        NoOp.prototype.execute = function() {};
+        function BinC(v1, v2, dir) { this.v1 = v1; this.v2 = v2; this.direction = dir; }
+        BinC.prototype.output = function() { return (this.direction == Dir.FORWARD) ? this.v2 : this.v1; };
+        BinC.prototype.input = function() { return (this.direction == Dir.FORWARD) ? this.v1 : this.v2; };
+        function EqC(v1, v2, dir) { this.v1 = v1; this.v2 = v2; this.direction = dir; }
+        EqC.prototype = Object.create(BinC.prototype);
+        EqC.prototype.execute = function() { this.output().value = this.input().value; };
+        var b0 = new Box(10), b1 = new Box(0), b2 = new Box(0), b3 = new Box(0);
+        var p = new Plan();
+        p.addConstraint(new NoOp());
+        p.addConstraint(new EqC(b0, b1, Dir.FORWARD));
+        p.addConstraint(new EqC(b2, b1, Dir.BACKWARD));
+        p.addConstraint(new EqC(b2, b3, Dir.FORWARD));
+        for (var k = 0; k < 20; k++) { b0.value = k + 1; p.execute(); }
+        var out = [];
+        out.push("fwd:" + [b0.value, b1.value, b2.value, b3.value].join(","));
+        Dir.FORWARD = 2; b3.value = 77; p.execute();
+        out.push("mutdir:" + [b0.value, b1.value, b2.value, b3.value].join(","));
+        Dir.FORWARD = 1;
+        b0.value = 3.25; p.execute(); b0.value = 9.75;
+        out.push("flt:" + [b0.value, b1.value, b2.value, b3.value].join(","));
+        b0.value = -0.0; p.execute();
+        out.push("neg0:" + Object.is(b3.value, -0));
+        b0.value = NaN; p.execute();
+        out.push("nan:" + Number.isNaN(b3.value));
+        var s0 = new Box(55), s1 = new Box(0);
+        var pStr = new Plan(); pStr.addConstraint(new EqC(s0, s1, "1")); pStr.execute();
+        out.push("strdir:" + s1.value);
+        var f0 = new Box(99), f1 = Object.freeze(new Box(7));
+        var pFrz = new Plan(); pFrz.addConstraint(new EqC(f0, f1, Dir.FORWARD)); pFrz.execute();
+        out.push("frz:" + f1.value);
+        var accLog = 0; var a0 = new Box(41), a1 = new Box(0);
+        Object.defineProperty(a1, "value", { get: function() { return accLog; }, set: function(x) { accLog = x * 2; } });
+        var pAcc = new Plan(); pAcc.addConstraint(new EqC(a0, a1, Dir.FORWARD)); pAcc.execute();
+        out.push("acc:" + accLog);
+        function FlipDir(d) { this.d = d; }
+        FlipDir.prototype.execute = function() { this.d.FORWARD = 2; };
+        var m0 = new Box(100), m1 = new Box(5), m2 = new Box(200);
+        var pAlias = new Plan();
+        pAlias.addConstraint(new EqC(m0, m1, 1));
+        pAlias.addConstraint(new FlipDir(Dir));
+        pAlias.addConstraint(new EqC(m1, m2, 1));
+        for (var r = 0; r < 5; r++) {
+          Dir.FORWARD = 1; m0.value = 100 + r; m1.value = 5; m2.value = 200 + r;
+          pAlias.execute();
+        }
+        Dir.FORWARD = 1;
+        out.push("alias:" + [m0.value, m1.value, m2.value].join(","));
+        out.join("|");
+        """
+        let mod = try JSCompiler.compile(globalJs, moduleName: "ternary_prop_copy.js")
+        let emittedC = try AOTEmitter.emitCModule(mod)
+        #expect(emittedC.contains("_tcReady"), "expected TernaryPropCopySpec fast path in Plan.execute")
+
+        // The expected strings come from Node.js.
+        let expectedGlobal = "fwd:20,20,20,20|mutdir:20,20,77,77|flt:9.75,3.25,3.25,3.25|neg0:true|nan:true|strdir:55|frz:7|acc:82|alias:104,204,204"
+        let gotGlobal = try runAcrossModes(globalJs, moduleName: "ternary_prop_copy")
+        #expect(gotGlobal == expectedGlobal)
+
+        let expectedAll = "fwd:20,20,20,20|mutdir:20,20,77,77|flt:9.75,3.25,3.25,3.25|neg0:true|nan:true|strdir:55|frz:7|acc:82|alias:104,204,204|loop:1100|sv:1359:12,6,22,12,9"
+        let gotAll = try runAcrossModes(js, moduleName: "aot_backedge_sv_backfill")
+        #expect(gotAll == expectedAll)
+    }
 }

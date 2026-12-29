@@ -457,8 +457,8 @@ struct PlannedShapeViewSpan {
     /// True when this span is established in the entry block and persists across forward branches
     /// (zeroed on spills, non-leaf calls, and aliasing non-shape-view stores).
     let isEntrySpan: Bool
-    /// Deduplicated verification pairs: `(icIdx, expectedSlot, isWrite)` checked once on miss.
-    let verifyEntries: [(icIdx: UInt32, slot: Int, isWrite: Bool)]
+    /// Deduplicated verification entries: `(atom, icIdx, expectedSlot, isWrite)` checked once on miss.
+    let verifyEntries: [(atom: UInt32, icIdx: UInt32, slot: Int, isWrite: Bool)]
     /// Maps instruction PC (`GET_PROP` or `SET_PROP`) in this span -> planned inline slot index.
     let slotAtPc: [Int: Int]
 }
@@ -655,9 +655,9 @@ enum PlannedShapeViewPlanner {
                         verifyByAtom[acc.atom] = (acc.icIdx, s, acc.isWrite, acc.inEntryBlock)
                     }
                 }
-                let verifyEntries = distinctAtoms.compactMap { a -> (icIdx: UInt32, slot: Int, isWrite: Bool)? in
+                let verifyEntries = distinctAtoms.compactMap { a -> (atom: UInt32, icIdx: UInt32, slot: Int, isWrite: Bool)? in
                     guard let v = verifyByAtom[a] else { return nil }
-                    return (v.icIdx, v.slot, v.isWrite)
+                    return (a, v.icIdx, v.slot, v.isWrite)
                 }
                 guard verifyEntries.count >= 2 && verifyEntries.count <= 12 else { continue }
                 let gid = spans.count
@@ -705,7 +705,10 @@ enum PlannedShapeViewPlanner {
                     verifyByAtom[acc.atom] = (acc.icIdx, s, acc.isWrite)
                 }
             }
-            let verifyEntries = distinctAtoms.compactMap { verifyByAtom[$0] }
+            let verifyEntries = distinctAtoms.compactMap { a -> (atom: UInt32, icIdx: UInt32, slot: Int, isWrite: Bool)? in
+                guard let v = verifyByAtom[a] else { return nil }
+                return (a, v.icIdx, v.slot, v.isWrite)
+            }
             guard verifyEntries.count >= 2 && verifyEntries.count <= 12 else { return }
 
             let gid = spans.count
@@ -873,7 +876,10 @@ enum PlannedShapeViewPlanner {
                     verifyByAtom[item.atom] = (item.icIdx, s, false)
                 }
             }
-            let verifyEntries = distinctAtoms.compactMap { verifyByAtom[$0] }
+            let verifyEntries = distinctAtoms.compactMap { a -> (atom: UInt32, icIdx: UInt32, slot: Int, isWrite: Bool)? in
+                guard let v = verifyByAtom[a] else { return nil }
+                return (a, v.icIdx, v.slot, v.isWrite)
+            }
             guard verifyEntries.count >= 2 && verifyEntries.count <= 8 else { continue }
             result[reg] = PlannedShapeViewSpan(
                 groupId: nextGid,

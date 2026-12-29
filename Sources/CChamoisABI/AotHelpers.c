@@ -11,6 +11,7 @@
  */
 
 #include "DispatchABI.h"
+#include "ShapeStore.h"
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -662,29 +663,222 @@ static CH_NOINLINE CH_PRESERVE_MOST uint32_t ch_aot_format_number_impl(double d,
     return chamois_ecma_number_to_ascii(d, out);
 }
 
-/* Pure-C planned multi-field shape-view verifier: validates every (icIdx, expectedSlot, isWrite)
- * entry against the function's warmed ChPic4s (or megaGetCache/megaSetCache on saturated sites)
- * and records verified shared shapeIds in vm->shapeViewCache (2-way per siteKey). */
+/* Outlined cold paths for FastLeaf property/method helpers so hot always_inline leaves
+ * stay compact in L1 I-cache and preserve caller-saved registers via CH_PRESERVE_MOST.
+ * Returns CH_ETAG_EMPTY on miss so callers never pass stack pointers (`&outVal`) across
+ * an external call boundary (preserving full Clang SROA on local registers). */
+CH_NOINLINE CH_PRESERVE_MOST uint64_t ch_aot_leaf_get_prop_known_obj_cold(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint32_t off,
+    uint32_t sh,
+    const ChPic4 *ic
+) {
+    const uint32_t ownKE = (epoch << 8) | CH_PIC_OWN_INLINE;
+    const ChPicEntry *e = &ic->entries[0];
+    uint32_t sv;
+    uint64_t outVal = CH_ETAG_EMPTY;
+    if (e->shapeId != sh) {
+        if (e->shapeId == CH_PIC_MEGA_SENTINEL && (e->kindEpoch >> 8) == epoch) {
+            const uint32_t gAtom = e->slot;
+            const ChMegaGetEntry *me = &vm->megaGetCache[CH_MEGA_GET_INDEX(sh, gAtom)];
+            if (__builtin_expect(me->shapeId == sh && me->atomId == gAtom, 1)) {
+                if (__builtin_expect(me->kindEpoch == ownKE, 1)) {
+                    memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)me->slot * 4u, 4);
+                    return ch_aot_leaf_unpack_sv(cage, sv, &outVal) ? outVal : CH_ETAG_EMPTY;
+                }
+                if (me->kindEpoch == ((epoch << 8) | CH_PIC_PROTO_INLINE)) {
+                    uint32_t objProto;
+                    memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+                    if (__builtin_expect(objProto != 0u && objProto == me->aux, 1)) {
+                        ChCellHeader hh;
+                        memcpy(&hh, cage + objProto, sizeof(hh));
+                        if (__builtin_expect(hh.kind == CH_CELL_OBJECT && hh.extra == me->holderShape, 1)) {
+                            memcpy(&sv, cage + objProto + sizeof(ChObjectCell) + (size_t)me->slot * 4u, 4);
+                            return ch_aot_leaf_unpack_sv(cage, sv, &outVal) ? outVal : CH_ETAG_EMPTY;
+                        }
+                    }
+                }
+            }
+            return CH_ETAG_EMPTY;
+        }
+        const ChPicEntry *end = &ic->entries[4];
+        ++e;
+        while (e != end) {
+            if (e->shapeId == sh) goto found_lp_cold;
+            if ((e->kindEpoch & 0xffu) == CH_PIC_EMPTY) return CH_ETAG_EMPTY;
+            ++e;
+        }
+        return CH_ETAG_EMPTY;
+    }
+found_lp_cold:;
+    const uint32_t ke = e->kindEpoch;
+    const uint32_t slot = e->slot;
+    if (ke == ownKE) {
+        memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+        return ch_aot_leaf_unpack_sv(cage, sv, &outVal) ? outVal : CH_ETAG_EMPTY;
+    }
+    if (ke == ((epoch << 8) | CH_PIC_PROTO_INLINE)) {
+        uint32_t objProto;
+        memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+        if (__builtin_expect(objProto != 0u && objProto == e->aux, 1)) {
+            memcpy(&sv, cage + objProto + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+            return ch_aot_leaf_unpack_sv(cage, sv, &outVal) ? outVal : CH_ETAG_EMPTY;
+        }
+    } else if (ke == ((epoch << 8) | CH_PIC_OWN_OVERFLOW)) {
+        uint32_t ovfOff;
+        memcpy(&ovfOff, cage + off + offsetof(ChObjectCell, overflow), 4);
+        if (__builtin_expect(ovfOff != 0u, 1)) {
+            memcpy(&sv, cage + ovfOff + sizeof(ChSmallValueArrayCell) + (size_t)slot * 4u, 4);
+            return ch_aot_leaf_unpack_sv(cage, sv, &outVal) ? outVal : CH_ETAG_EMPTY;
+        }
+    }
+    return CH_ETAG_EMPTY;
+}
+
+CH_NOINLINE CH_PRESERVE_MOST uint64_t ch_aot_leaf_get_method_cold(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint64_t objVal,
+    const ChPic4 *ic
+) {
+    if (!ch_is_object(objVal)) {
+        if (ch_is_closure(objVal)) {
+            uint32_t off = ch_as_ptr(objVal);
+            if (__builtin_expect(off != 0u, 1)) {
+                uint32_t holder;
+                memcpy(&holder, cage + off + offsetof(ChClosureCell, pad), 4);
+                if (__builtin_expect(holder != 0u, 1)) {
+                    ChObjectCell ho;
+                    memcpy(&ho, cage + holder, sizeof(ho));
+                    if (__builtin_expect(ho.header.kind == CH_CELL_OBJECT, 1)) {
+                        const uint32_t hSh = ho.header.extra;
+                        const uint32_t fnOwnKE = (epoch << 8) | CH_PIC_FN_OWN_INLINE;
+                        for (int k = 0; k < 4; k++) {
+                            const ChPicEntry *fe = &ic->entries[k];
+                            if (fe->shapeId == hSh && fe->kindEpoch == fnOwnKE) {
+                                uint32_t slot = fe->slot;
+                                uint32_t sv;
+                                if (slot < ho.header.aux) {
+                                    memcpy(&sv, cage + holder + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+                                } else if (__builtin_expect(ho.overflow != 0u, 1)) {
+                                    uint32_t oi = slot - ho.header.aux;
+                                    uint32_t olen;
+                                    memcpy(&olen, cage + ho.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+                                    if (__builtin_expect(oi >= olen, 0)) return CH_ETAG_EMPTY;
+                                    memcpy(&sv, cage + ho.overflow + sizeof(ChSmallValueArrayCell) + (size_t)oi * 4u, 4);
+                                } else {
+                                    return CH_ETAG_EMPTY;
+                                }
+                                if (__builtin_expect((sv & CH_STAG_MASK) == CH_STAG_CLOSURE, 1)) {
+                                    return CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u);
+                                }
+                                return CH_ETAG_EMPTY;
+                            }
+                            if ((fe->kindEpoch & 0xffu) == CH_PIC_EMPTY) break;
+                        }
+                    }
+                }
+            }
+        }
+        return CH_ETAG_EMPTY;
+    }
+    const uint32_t off = ch_as_ptr(objVal);
+    if (off == 0u) return CH_ETAG_EMPTY;
+    ChObjectCell oc;
+    memcpy(&oc, cage + off, sizeof(oc));
+    if (oc.header.kind != CH_CELL_OBJECT) return CH_ETAG_EMPTY;
+    const uint32_t sh = oc.header.extra;
+    const uint32_t objProto = oc.proto;
+    const uint32_t pmKE = (epoch << 8) | CH_PIC_PROTO_METHOD;
+    const uint32_t ownKE = (epoch << 8) | CH_PIC_OWN_INLINE;
+    const ChPicEntry *e = &ic->entries[0];
+    if (e->shapeId == CH_PIC_MEGA_SENTINEL) {
+        if ((e->kindEpoch >> 8) == epoch && vm->megaGetCache != NULL) {
+            const uint32_t gAtom = e->slot;
+            const ChMegaGetEntry *me = &vm->megaGetCache[CH_MEGA_GET_INDEX(sh, gAtom)];
+            if (me->shapeId == sh && me->atomId == gAtom) {
+                if (me->kindEpoch == pmKE && me->aux == objProto) {
+                    return CH_PTAG_CLOSURE | (uint64_t)me->slot;
+                }
+                if (me->kindEpoch == ownKE) {
+                    uint32_t sv;
+                    memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)me->slot * 4u, 4);
+                    if ((sv & CH_STAG_MASK) == CH_STAG_CLOSURE) {
+                        return CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u);
+                    }
+                    return CH_ETAG_EMPTY;
+                }
+            }
+            if (objProto != 0u) {
+                const ChMegaGetEntry *me2 = &vm->megaGetCache[CH_MEGA_GET_INDEX(sh ^ objProto, gAtom)];
+                if (me2->shapeId == sh && me2->atomId == gAtom && me2->kindEpoch == pmKE && me2->aux == objProto) {
+                    return CH_PTAG_CLOSURE | (uint64_t)me2->slot;
+                }
+            }
+        }
+        return CH_ETAG_EMPTY;
+    }
+    const uint32_t piKE = (epoch << 8) | CH_PIC_PROTO_INLINE;
+    for (int k = 0; k < 4; k++) {
+        const ChPicEntry *ek = &ic->entries[k];
+        if (ek->shapeId == sh) {
+            if (ek->kindEpoch == pmKE && ek->aux == objProto) {
+                return CH_PTAG_CLOSURE | (uint64_t)ek->slot;
+            }
+            if (ek->kindEpoch == ownKE) {
+                uint32_t sv;
+                memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)ek->slot * 4u, 4);
+                if ((sv & CH_STAG_MASK) == CH_STAG_CLOSURE) {
+                    return CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u);
+                }
+                return CH_ETAG_EMPTY;
+            }
+            if (ek->kindEpoch == piKE && objProto != 0u && objProto == ek->aux) {
+                uint32_t sv;
+                memcpy(&sv, cage + objProto + sizeof(ChObjectCell) + (size_t)ek->slot * 4u, 4);
+                if ((sv & CH_STAG_MASK) == CH_STAG_CLOSURE) {
+                    return CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u);
+                }
+                return CH_ETAG_EMPTY;
+            }
+        } else if ((ek->kindEpoch & 0xffu) == CH_PIC_EMPTY) {
+            return CH_ETAG_EMPTY;
+        }
+    }
+    return CH_ETAG_EMPTY;
+}
+
+/* Pure-C planned multi-field shape-view verifier: validates every (atom, icIdx, expectedSlot, isWrite)
+ * entry against the function's warmed ChPic4s (or megaGetCache/megaSetCache on saturated sites, or
+ * ChShapeStore for unexecuted/shadowed ICs on plain writable slots) and records verified shared
+ * shapeIds in vm->shapeViewCache (2-way per siteKey). */
 CH_NOINLINE CH_PRESERVE_MOST int ch_aot_verify_shape_view_cold(
     ChVmState *vm,
     const ChFuncMeta *fm,
-    const ChPic4 *ics,
+    ChPic4 *ics,
     uint32_t epoch,
     uint32_t siteKey,
+    uint32_t objOff,
     uint32_t shapeId,
     uint32_t inlineCap,
-    const uint32_t *icSlotsPacked,
+    const uint64_t *icSlotsPacked,
     uint32_t count
 ) {
     if (ics == NULL || count == 0u || shapeId == 0u || CH_SHAPE_IS_DICT(shapeId)) return 0;
     const uint32_t ownKE = (epoch << 8) | CH_PIC_OWN_INLINE;
+    const ChShapeDesc *sd = NULL;
+    int sdChecked = 0;
     for (uint32_t i = 0u; i < count; i++) {
-        const uint32_t packed = icSlotsPacked[i];
-        const uint32_t icIdx = packed >> 16;
-        const uint32_t expectedSlot = packed & CH_SHAPE_VIEW_SLOT_MASK;
-        const int isWrite = (packed & CH_SHAPE_VIEW_WRITE_BIT) != 0u;
+        const uint64_t packed = icSlotsPacked[i];
+        const uint32_t localAtom = (uint32_t)(packed >> 32);
+        const uint32_t icIdx = (uint32_t)(packed >> 16) & 0xffffu;
+        const uint32_t expectedSlot = (uint32_t)packed & CH_SHAPE_VIEW_SLOT_MASK;
+        const int isWrite = ((uint32_t)packed & CH_SHAPE_VIEW_WRITE_BIT) != 0u;
         if (expectedSlot >= inlineCap || (fm != NULL && icIdx >= fm->numIcs)) return 0;
-        const ChPic4 *pic = &ics[icIdx];
+        ChPic4 *pic = &ics[icIdx];
         int matched = 0;
         if (pic->entries[0].shapeId == CH_PIC_MEGA_SENTINEL) {
             if ((pic->entries[0].kindEpoch >> 8) == epoch) {
@@ -714,6 +908,61 @@ CH_NOINLINE CH_PRESERVE_MOST int ch_aot_verify_shape_view_cold(
                 if (e->shapeId == shapeId && e->kindEpoch == ownKE && e->slot == expectedSlot) {
                     matched = 1;
                     break;
+                }
+            }
+        }
+        if (!matched && vm->shapeStore != NULL && objOff != 0u &&
+            objOff != vm->globalObj && objOff != vm->arrayProto) {
+            if (!sdChecked) {
+                sdChecked = 1;
+                if ((vm->cageBase[objOff + offsetof(ChCellHeader, flags)] & CH_FLAG_PROTO_HOLDER) == 0u) {
+                    const ChShapeDesc *cand = ch_shape_desc(vm->shapeStore, shapeId);
+                    if (cand != NULL && cand->special == 0u) sd = cand;
+                }
+            }
+            if (sd != NULL) {
+                uint32_t gAtom = 0u;
+                if (fm != NULL && fm->atomMap != NULL) {
+                    if (localAtom < fm->atomMapCount) gAtom = fm->atomMap[localAtom];
+                } else {
+                    gAtom = localAtom;
+                }
+                if (gAtom != 0u) {
+                    const ChPropEntry *pe = ch_shape_find(vm->shapeStore, sd, gAtom);
+                    if (pe != NULL && pe->slot == expectedSlot && (pe->attrs & CH_PROP_WRITABLE) != 0u) {
+                        uint32_t sv;
+                        memcpy(&sv, vm->cageBase + objOff + sizeof(ChObjectCell) + (size_t)expectedSlot * 4u, 4);
+                        if (sv != CH_SV_EMPTY &&
+                            !((sv & CH_STAG_MASK) == CH_STAG_OBJECT && sv != 0u && vm->cageBase[sv] == CH_CELL_ACCESSOR)) {
+                            matched = 1;
+                            /* Backfill the verified own-inline entry into fm->ics[icIdx] so SRA/FastLeaf
+                             * helpers sharing fm->ics warm immediately instead of seeing CH_PIC_EMPTY. */
+                            if (pic->entries[0].shapeId != CH_PIC_MEGA_SENTINEL) {
+                                if ((pic->entries[0].kindEpoch & 0xffu) == CH_PIC_EMPTY ||
+                                    (pic->entries[0].kindEpoch >> 8) != epoch) {
+                                    pic->entries[0].shapeId = shapeId;
+                                    pic->entries[0].aux = 0u;
+                                    pic->entries[0].slot = expectedSlot;
+                                    pic->entries[0].kindEpoch = ownKE;
+                                    pic->entries[1].kindEpoch = CH_PIC_EMPTY;
+                                    pic->entries[2].kindEpoch = CH_PIC_EMPTY;
+                                    pic->entries[3].kindEpoch = CH_PIC_EMPTY;
+                                } else {
+                                    for (int k = 1; k < 4; k++) {
+                                        const uint32_t ke = pic->entries[k].kindEpoch;
+                                        if ((ke & 0xffu) == CH_PIC_EMPTY || (ke >> 8) != epoch) {
+                                            pic->entries[k].shapeId = shapeId;
+                                            pic->entries[k].aux = 0u;
+                                            pic->entries[k].slot = expectedSlot;
+                                            pic->entries[k].kindEpoch = ownKE;
+                                            if (k + 1 < 4) pic->entries[k + 1].kindEpoch = CH_PIC_EMPTY;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -790,6 +1039,8 @@ static const ChAotHelpers g_chamois_aot_helpers = {
     .arrayJoin                 = ch_aot_array_join_fast,
     .callMethod                = ch_aot_call_method_impl,
     .iterStep                  = chamois_iter_step,
+    .leafGetPropCold           = ch_aot_leaf_get_prop_known_obj_cold,
+    .leafGetMethodCold         = ch_aot_leaf_get_method_cold,
 };
 
 const ChAotHelpers *chamois_aot_helpers_table(void) {

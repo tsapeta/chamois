@@ -204,10 +204,29 @@ struct DelegatingArrayGetterPair {
     let arrAtPropIC: UInt32
 }
 
+struct TernaryPropGetterSpec {
+    let fnId: Int
+    let condPropIC: UInt32
+    let globalIC: UInt32
+    let globalPropIC: UInt32
+    let truePropIC: UInt32
+    let falsePropIC: UInt32
+}
+
+struct TernaryPropCopySpec {
+    let outMethodIC: UInt32
+    let inMethodIC: UInt32
+    let outGetter: TernaryPropGetterSpec
+    let inGetter: TernaryPropGetterSpec
+    let getPropIC: UInt32
+    let setPropIC: UInt32
+}
+
 struct DelegatingActionLeaf {
     let fnId: Int
     let isNoOp: Bool
     let setPropICs: [UInt32]
+    let ternaryCopy: TernaryPropCopySpec?
 }
 
 struct DelegatingArrayMethodLoopSpec {
@@ -1772,6 +1791,251 @@ enum LoopOpt {
         return true
     }
 
+    /// Match a pure 0-arg ternary property getter of the form:
+    /// `return (this.<condProp> == <Global>.<globalProp>) ? this.<trueProp> : this.<falseProp>;`
+    /// (supports `==`, `===`, `!=`, `!==`, either comparison operand order, `JMP_FALSE` or `JMP_TRUE`,
+    /// and direct `RET` or `JMP` to a shared `RET`).
+    private static func matchTernaryPropGetter(_ spec: InlineLeafSpec) -> TernaryPropGetterSpec? {
+        guard spec.numParams == 0, !spec.allocates, !spec.mutatesExisting, !spec.hasColdBailout,
+              !spec.hasBoundedLoop, spec.nestedCallCandidates.isEmpty,
+              spec.inlineNativeCalls.isEmpty, spec.inlineConstructs.isEmpty else {
+            return nil
+        }
+        var pcToIdx: [Int: Int] = [:]
+        for (i, ins) in spec.insts.enumerated() { pcToIdx[ins.pc] = i }
+
+        var thisRegs: Set<Int> = []
+        var condReg = -1
+        var condPropIC: UInt32 = 0
+        var globObjReg = -1
+        var globalIC: UInt32 = 0
+        var globPropReg = -1
+        var globalPropIC: UInt32 = 0
+        var cmpReg = -1
+        var cmpNegated = false
+        var branchIdx = -1
+        var jumpOnTrue = false
+        var targetPc = -1
+
+        for (i, ins) in spec.insts.enumerated() {
+            switch ins.op {
+            case UInt32(CH_OP_NOP.rawValue):
+                break
+            case UInt32(CH_OP_LOAD_THIS.rawValue):
+                guard ins.b <= 1 else { return nil }
+                thisRegs.insert(ins.a)
+            case UInt32(CH_OP_MOVE.rawValue):
+                if thisRegs.contains(ins.b) { thisRegs.insert(ins.a) } else { thisRegs.remove(ins.a) }
+                if ins.b == condReg { condReg = ins.a }
+                if ins.b == globObjReg { globObjReg = ins.a }
+                if ins.b == globPropReg { globPropReg = ins.a }
+                if ins.b == cmpReg { cmpReg = ins.a }
+            case UInt32(CH_OP_GET_PROP.rawValue):
+                if thisRegs.contains(ins.b) && condReg == -1 {
+                    condReg = ins.a; condPropIC = ins.extIC
+                } else if ins.b == globObjReg && globPropReg == -1 {
+                    globPropReg = ins.a; globalPropIC = ins.extIC
+                } else {
+                    return nil
+                }
+                thisRegs.remove(ins.a)
+            case UInt32(CH_OP_GET_GLOBAL.rawValue):
+                guard globObjReg == -1 else { return nil }
+                globObjReg = ins.a; globalIC = ins.extIC
+                thisRegs.remove(ins.a)
+            case UInt32(CH_OP_EQ.rawValue), UInt32(CH_OP_STRICT_EQ.rawValue),
+                 UInt32(CH_OP_NEQ.rawValue), UInt32(CH_OP_STRICT_NEQ.rawValue):
+                guard condReg != -1, globPropReg != -1, cmpReg == -1,
+                      (ins.b == condReg && ins.c == globPropReg) || (ins.b == globPropReg && ins.c == condReg) else {
+                    return nil
+                }
+                cmpReg = ins.a
+                cmpNegated = (ins.op == UInt32(CH_OP_NEQ.rawValue) || ins.op == UInt32(CH_OP_STRICT_NEQ.rawValue))
+                thisRegs.remove(ins.a)
+            case UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue):
+                guard cmpReg != -1, ins.a == cmpReg else { return nil }
+                branchIdx = i
+                jumpOnTrue = (ins.op == UInt32(CH_OP_JMP_TRUE.rawValue))
+                targetPc = ins.pc + ins.len + ins.sbx
+                break
+            default:
+                return nil
+            }
+            if branchIdx != -1 { break }
+        }
+        guard branchIdx != -1, let targetIdx = pcToIdx[targetPc], targetIdx > branchIdx else { return nil }
+
+        // Parse a branch starting at `startIdx`: expects single `GET_PROP dst = this.<prop>` then
+        // either `RET dst` or `JMP joinPc` where `joinPc` returns `dst`.
+        func parseBranch(from startIdx: Int) -> (ic: UInt32, joinPc: Int?, retReg: Int)? {
+            var gotIC: UInt32? = nil
+            var resReg = -1
+            var idx = startIdx
+            while idx < spec.insts.count {
+                let ins = spec.insts[idx]
+                switch ins.op {
+                case UInt32(CH_OP_NOP.rawValue):
+                    idx += 1
+                case UInt32(CH_OP_GET_PROP.rawValue):
+                    guard gotIC == nil, thisRegs.contains(ins.b) else { return nil }
+                    gotIC = ins.extIC
+                    resReg = ins.a
+                    idx += 1
+                case UInt32(CH_OP_MOVE.rawValue):
+                    guard resReg != -1, ins.b == resReg else { return nil }
+                    resReg = ins.a
+                    idx += 1
+                case UInt32(CH_OP_JMP.rawValue):
+                    guard let ic = gotIC, resReg != -1 else { return nil }
+                    let jpc = ins.pc + ins.len + ins.sbx
+                    guard let jIdx = pcToIdx[jpc], jIdx > idx else { return nil }
+                    return (ic, jpc, resReg)
+                case UInt32(CH_OP_RET.rawValue):
+                    guard let ic = gotIC, resReg != -1, ins.a == resReg else { return nil }
+                    return (ic, nil, resReg)
+                default:
+                    return nil
+                }
+            }
+            return nil
+        }
+
+        guard let fallthroughBranch = parseBranch(from: branchIdx + 1),
+              let takenBranch = parseBranch(from: targetIdx) else {
+            return nil
+        }
+
+        // Verify any shared join block only moves/returns the branch result register.
+        func verifyJoin(_ joinPc: Int?, expectedReg: Int) -> Bool {
+            guard let jpc = joinPc else { return true }
+            guard var idx = pcToIdx[jpc] else { return false }
+            var cur = expectedReg
+            while idx < spec.insts.count {
+                let ins = spec.insts[idx]
+                switch ins.op {
+                case UInt32(CH_OP_NOP.rawValue):
+                    idx += 1
+                case UInt32(CH_OP_MOVE.rawValue):
+                    guard ins.b == cur else { return false }
+                    cur = ins.a
+                    idx += 1
+                case UInt32(CH_OP_RET.rawValue):
+                    return ins.a == cur
+                default:
+                    return false
+                }
+            }
+            return false
+        }
+        guard verifyJoin(fallthroughBranch.joinPc, expectedReg: fallthroughBranch.retReg),
+              verifyJoin(takenBranch.joinPc, expectedReg: takenBranch.retReg) else {
+            return nil
+        }
+
+        // When `this.condProp == Global.globalProp` is true:
+        // - if !cmpNegated and !jumpOnTrue (EQ + JMP_FALSE): fallthrough is true branch, taken is false branch.
+        // - if cmpNegated XOR jumpOnTrue: taken is true branch, fallthrough is false branch.
+        let takenIsTrue = (cmpNegated != jumpOnTrue)
+        let trueIC = takenIsTrue ? takenBranch.ic : fallthroughBranch.ic
+        let falseIC = takenIsTrue ? fallthroughBranch.ic : takenBranch.ic
+
+        return TernaryPropGetterSpec(
+            fnId: spec.fnId,
+            condPropIC: condPropIC,
+            globalIC: globalIC,
+            globalPropIC: globalPropIC,
+            truePropIC: trueIC,
+            falsePropIC: falseIC
+        )
+    }
+
+    /// Match a 0-arg action leaf of the form `this.outM().prop = this.inM().prop` where both `outM`
+    /// and `inM` resolve to `TernaryPropGetterSpec` candidates (for example `EqualityConstraint.execute`).
+    private static func matchTernaryPropCopy(
+        _ spec: InlineLeafSpec,
+        inlineLeavesById: [Int: InlineLeafSpec]
+    ) -> TernaryPropCopySpec? {
+        guard spec.numParams == 0, !spec.allocates, !spec.hasColdBailout, !spec.hasBoundedLoop,
+              spec.inlineNativeCalls.isEmpty, spec.inlineConstructs.isEmpty else {
+            return nil
+        }
+        var thisRegs: Set<Int> = []
+        struct MethodCallInfo {
+            let dstReg: Int
+            let methodIC: UInt32
+            let getter: TernaryPropGetterSpec
+        }
+        var calls: [MethodCallInfo] = []
+        var getSrcReg = -1
+        var getDstReg = -1
+        var getPropIC: UInt32? = nil
+        var setObjReg = -1
+        var setPropIC: UInt32? = nil
+        var didRet = false
+
+        for ins in spec.insts {
+            switch ins.op {
+            case UInt32(CH_OP_NOP.rawValue):
+                break
+            case UInt32(CH_OP_LOAD_THIS.rawValue):
+                guard ins.b <= 1, setPropIC == nil else { return nil }
+                thisRegs.insert(ins.a)
+            case UInt32(CH_OP_MOVE.rawValue):
+                guard setPropIC == nil else { return nil }
+                if thisRegs.contains(ins.b) { thisRegs.insert(ins.a) } else { thisRegs.remove(ins.a) }
+                if ins.b == getDstReg { getDstReg = ins.a }
+            case UInt32(CH_OP_CALL_METHOD.rawValue):
+                guard setPropIC == nil, ins.c == 0, thisRegs.contains(ins.b), calls.count < 2,
+                      let cands = spec.nestedCallCandidates[ins.pc] else { return nil }
+                var matchedGetter: TernaryPropGetterSpec? = nil
+                for cid in cands {
+                    if let cSpec = inlineLeavesById[cid], let g = matchTernaryPropGetter(cSpec) {
+                        matchedGetter = g
+                        break
+                    }
+                }
+                guard let g = matchedGetter else { return nil }
+                calls.append(MethodCallInfo(dstReg: ins.a, methodIC: ins.extIC, getter: g))
+                thisRegs.remove(ins.a)
+            case UInt32(CH_OP_GET_PROP.rawValue):
+                guard getPropIC == nil, setPropIC == nil else { return nil }
+                getSrcReg = ins.b
+                getDstReg = ins.a
+                getPropIC = ins.extIC
+                thisRegs.remove(ins.a)
+            case UInt32(CH_OP_SET_PROP.rawValue):
+                guard setPropIC == nil, getPropIC != nil, ins.b == getDstReg else { return nil }
+                setObjReg = ins.a
+                setPropIC = ins.extIC
+            case UInt32(CH_OP_LOAD_IMM.rawValue):
+                guard setPropIC != nil else { return nil }
+            case UInt32(CH_OP_RET.rawValue):
+                guard setPropIC != nil else { return nil }
+                didRet = true
+            default:
+                return nil
+            }
+        }
+        guard didRet, calls.count == 2, let gIC = getPropIC, let sIC = setPropIC else { return nil }
+        let outCall: MethodCallInfo
+        let inCall: MethodCallInfo
+        if calls[0].dstReg == setObjReg && calls[1].dstReg == getSrcReg {
+            outCall = calls[0]; inCall = calls[1]
+        } else if calls[1].dstReg == setObjReg && calls[0].dstReg == getSrcReg {
+            outCall = calls[1]; inCall = calls[0]
+        } else {
+            return nil
+        }
+        return TernaryPropCopySpec(
+            outMethodIC: outCall.methodIC,
+            inMethodIC: inCall.methodIC,
+            outGetter: outCall.getter,
+            inGetter: inCall.getter,
+            getPropIC: gIC,
+            setPropIC: sIC
+        )
+    }
+
     private static func matchDelegatingArrayMethodLoop(
         loopTopPc: Int,
         afterPc: Int,
@@ -1920,8 +2184,18 @@ enum LoopOpt {
                   spec.inlineNativeCalls.isEmpty else { continue }
             var setICs: [UInt32] = []
             var safe = true
-            for ins in spec.insts {
-                if ins.op == UInt32(CH_OP_SET_ELEM.rawValue) || ins.op == UInt32(CH_OP_SET_GLOBAL.rawValue) {
+            for (_, nestedCands) in spec.nestedCallCandidates {
+                for ncid in nestedCands {
+                    if let nSpec = inlineLeavesById[ncid], nSpec.mutatesExisting {
+                        safe = false; break
+                    }
+                }
+                if !safe { break }
+            }
+            for ins in spec.insts where safe {
+                if ins.op == UInt32(CH_OP_SET_ELEM.rawValue) ||
+                   ins.op == UInt32(CH_OP_SET_GLOBAL.rawValue) ||
+                   ins.op == UInt32(CH_OP_STORE_CELL.rawValue) {
                     safe = false; break
                 }
                 if ins.op == UInt32(CH_OP_SET_PROP.rawValue) {
@@ -1929,7 +2203,8 @@ enum LoopOpt {
                 }
             }
             guard safe else { continue }
-            actionLeaves.append(DelegatingActionLeaf(fnId: cid, isNoOp: isNoOpLeaf(spec), setPropICs: setICs))
+            let tc = matchTernaryPropCopy(spec, inlineLeavesById: inlineLeavesById)
+            actionLeaves.append(DelegatingActionLeaf(fnId: cid, isNoOp: isNoOpLeaf(spec), setPropICs: setICs, ternaryCopy: tc))
         }
         guard !actionLeaves.isEmpty else { return nil }
 
@@ -2020,6 +2295,13 @@ enum LoopOpt {
         out += "                                        int _dCount = 0;\n"
         out += "                                        int _aliasOk = 1;\n"
         out += "                                        const uint32_t _pmKE = (_ep << 8) | CH_PIC_PROTO_METHOD;\n"
+        let hasTernaryCopy = spec.actionLeaves.contains { $0.ternaryCopy != nil }
+        if hasTernaryCopy {
+            out += "                                        int _tcReady[4] = {0, 0, 0, 0};\n"
+            out += "                                        uint32_t _tcDirSlot[4], _tcCmpSv[4], _tcOutTSlot[4], _tcOutFSlot[4], _tcInTSlot[4], _tcInFSlot[4];\n"
+            out += "                                        uint32_t _tcVarSh[4], _tcGetValSlot[4], _tcSetValSlot[4], _tcDirObjSh[4];\n"
+            out += "                                        uint32_t _wrSh[16]; int _wrCount = 0; int _wrOverflow = 0;\n"
+        }
         out += "                                        for (int _k = 0; _k < 4; _k++) {\n"
         out += "                                            const ChPicEntry *_pe = &ics[\(spec.actionMethodIC)].entries[_k];\n"
         out += "                                            if ((_pe->kindEpoch & 0xffu) == CH_PIC_EMPTY) break;\n"
@@ -2041,8 +2323,67 @@ enum LoopOpt {
                     out += "                                                    const ChPicEntry *_se2 = &_lfm->ics[\(sic)].entries[_j];\n"
                     out += "                                                    if ((_se2->kindEpoch & 0xffu) == CH_PIC_EMPTY) break;\n"
                     out += "                                                    if (_se2->kindEpoch != _ownKE || _se2->shapeId == _guardSh0 || _se2->shapeId == _guardSh1) { _aliasOk = 0; break; }\n"
+                    if hasTernaryCopy {
+                        out += "                                                    if (_wrCount < 16) { _wrSh[_wrCount++] = _se2->shapeId; } else { _wrOverflow = 1; }\n"
+                    }
                     out += "                                                }\n"
                 }
+            }
+            if let tc = act.ternaryCopy {
+                let og = tc.outGetter
+                let ig = tc.inGetter
+                out += "                                                if (_aliasOk && _lfm->ics != NULL) {\n"
+                out += "                                                    uint32_t _oCl = 0u, _iCl = 0u;\n"
+                out += "                                                    for (int _j = 0; _j < 4; _j++) { const ChPicEntry *_me = &_lfm->ics[\(tc.outMethodIC)].entries[_j]; if ((_me->kindEpoch & 0xffu) == CH_PIC_EMPTY) break; if (_me->kindEpoch == _pmKE && _me->shapeId == _pe->shapeId && _me->aux == _pe->aux) { _oCl = _me->slot; break; } }\n"
+                out += "                                                    for (int _j = 0; _j < 4; _j++) { const ChPicEntry *_me = &_lfm->ics[\(tc.inMethodIC)].entries[_j]; if ((_me->kindEpoch & 0xffu) == CH_PIC_EMPTY) break; if (_me->kindEpoch == _pmKE && _me->shapeId == _pe->shapeId && _me->aux == _pe->aux) { _iCl = _me->slot; break; } }\n"
+                out += "                                                    if (_oCl != 0u && _iCl != 0u) {\n"
+                out += "                                                        ChCellHeader _oCh, _iCh; memcpy(&_oCh, cage + _oCl, sizeof(_oCh)); memcpy(&_iCh, cage + _iCl, sizeof(_iCh));\n"
+                out += "                                                        if ((_oCh.flags & CH_FLAG_CLASS_CTOR) == 0u && (_iCh.flags & CH_FLAG_CLASS_CTOR) == 0u && _oCh.extra == _baseFn + \(og.fnId)u && _iCh.extra == _baseFn + \(ig.fnId)u) {\n"
+                out += "                                                            const ChFuncMeta *_oFm = &vm->funcs[_oCh.extra], *_iFm = &vm->funcs[_iCh.extra];\n"
+                out += "                                                            if (_oFm->ics != NULL && _iFm->ics != NULL) {\n"
+                out += "                                                                uint32_t _ds1 = UINT32_MAX, _ds2 = UINT32_MAX, _ots = UINT32_MAX, _ofs = UINT32_MAX, _its = UINT32_MAX, _ifs = UINT32_MAX;\n"
+                out += "                                                                for (int _j = 0; _j < 4; _j++) { const ChPicEntry *_e = &_oFm->ics[\(og.condPropIC)].entries[_j]; if ((_e->kindEpoch & 0xffu) == CH_PIC_EMPTY) break; if (_e->kindEpoch == _ownKE && _e->shapeId == _pe->shapeId) { _ds1 = _e->slot; break; } }\n"
+                out += "                                                                for (int _j = 0; _j < 4; _j++) { const ChPicEntry *_e = &_iFm->ics[\(ig.condPropIC)].entries[_j]; if ((_e->kindEpoch & 0xffu) == CH_PIC_EMPTY) break; if (_e->kindEpoch == _ownKE && _e->shapeId == _pe->shapeId) { _ds2 = _e->slot; break; } }\n"
+                out += "                                                                for (int _j = 0; _j < 4; _j++) { const ChPicEntry *_e = &_oFm->ics[\(og.truePropIC)].entries[_j]; if ((_e->kindEpoch & 0xffu) == CH_PIC_EMPTY) break; if (_e->kindEpoch == _ownKE && _e->shapeId == _pe->shapeId) { _ots = _e->slot; break; } }\n"
+                out += "                                                                for (int _j = 0; _j < 4; _j++) { const ChPicEntry *_e = &_oFm->ics[\(og.falsePropIC)].entries[_j]; if ((_e->kindEpoch & 0xffu) == CH_PIC_EMPTY) break; if (_e->kindEpoch == _ownKE && _e->shapeId == _pe->shapeId) { _ofs = _e->slot; break; } }\n"
+                out += "                                                                for (int _j = 0; _j < 4; _j++) { const ChPicEntry *_e = &_iFm->ics[\(ig.truePropIC)].entries[_j]; if ((_e->kindEpoch & 0xffu) == CH_PIC_EMPTY) break; if (_e->kindEpoch == _ownKE && _e->shapeId == _pe->shapeId) { _its = _e->slot; break; } }\n"
+                out += "                                                                for (int _j = 0; _j < 4; _j++) { const ChPicEntry *_e = &_iFm->ics[\(ig.falsePropIC)].entries[_j]; if ((_e->kindEpoch & 0xffu) == CH_PIC_EMPTY) break; if (_e->kindEpoch == _ownKE && _e->shapeId == _pe->shapeId) { _ifs = _e->slot; break; } }\n"
+                out += "                                                                if (_ds1 != UINT32_MAX && _ds1 == _ds2 && ((_ots != UINT32_MAX && _its != UINT32_MAX) || (_ofs != UINT32_MAX && _ifs != UINT32_MAX))) {\n"
+                out += "                                                                    uint64_t _gv1 = CH_ETAG_UNDEFINED, _gv2 = CH_ETAG_UNDEFINED;\n"
+                out += "                                                                    if (ch_aot_leaf_get_global(cage, _ep, vm->globalObj, vm->globalLexEnv, &_oFm->ics[\(og.globalIC)], &_gv1) && ch_aot_leaf_get_global(cage, _ep, vm->globalObj, vm->globalLexEnv, &_iFm->ics[\(ig.globalIC)], &_gv2) && ch_is_object(_gv1) && _gv1 == _gv2 && ch_as_ptr(_gv1) != 0u) {\n"
+                out += "                                                                        uint32_t _gOff = ch_as_ptr(_gv1);\n"
+                out += "                                                                        ChCellHeader _gH; memcpy(&_gH, cage + _gOff, sizeof(_gH));\n"
+                out += "                                                                        const ChPicEntry *_gp1 = &_oFm->ics[\(og.globalPropIC)].entries[0];\n"
+                out += "                                                                        const ChPicEntry *_gp2 = &_iFm->ics[\(ig.globalPropIC)].entries[0];\n"
+                out += "                                                                        if (_gH.kind == CH_CELL_OBJECT && (_gH.flags & CH_FLAG_ARGUMENTS) == 0u && _gp1->kindEpoch == _ownKE && _gp1->shapeId == _gH.extra && _gp2->kindEpoch == _ownKE && _gp2->shapeId == _gH.extra) {\n"
+                out += "                                                                            uint32_t _cs1, _cs2;\n"
+                out += "                                                                            memcpy(&_cs1, cage + _gOff + sizeof(ChObjectCell) + (size_t)_gp1->slot * 4u, 4);\n"
+                out += "                                                                            memcpy(&_cs2, cage + _gOff + sizeof(ChObjectCell) + (size_t)_gp2->slot * 4u, 4);\n"
+                out += "                                                                            const ChPicEntry *_vsE = &_lfm->ics[\(tc.setPropIC)].entries[0];\n"
+                out += "                                                                            if ((_cs1 & CH_STAG_MASK) == CH_STAG_SMI && _cs1 == _cs2 && _vsE->kindEpoch == _ownKE) {\n"
+                out += "                                                                                uint32_t _vSh = _vsE->shapeId, _vgSl = UINT32_MAX;\n"
+                out += "                                                                                for (int _j = 0; _j < 4; _j++) { const ChPicEntry *_e = &_lfm->ics[\(tc.getPropIC)].entries[_j]; if ((_e->kindEpoch & 0xffu) == CH_PIC_EMPTY) break; if (_e->kindEpoch == _ownKE && _e->shapeId == _vSh) { _vgSl = _e->slot; break; } }\n"
+                out += "                                                                                if (_vgSl != UINT32_MAX) {\n"
+                out += "                                                                                    _tcReady[_dCount] = 1;\n"
+                out += "                                                                                    _tcDirSlot[_dCount] = _ds1;\n"
+                out += "                                                                                    _tcCmpSv[_dCount] = _cs1;\n"
+                out += "                                                                                    _tcOutTSlot[_dCount] = _ots;\n"
+                out += "                                                                                    _tcOutFSlot[_dCount] = _ofs;\n"
+                out += "                                                                                    _tcInTSlot[_dCount] = _its;\n"
+                out += "                                                                                    _tcInFSlot[_dCount] = _ifs;\n"
+                out += "                                                                                    _tcVarSh[_dCount] = _vSh;\n"
+                out += "                                                                                    _tcGetValSlot[_dCount] = _vgSl;\n"
+                out += "                                                                                    _tcSetValSlot[_dCount] = _vsE->slot;\n"
+                out += "                                                                                    _tcDirObjSh[_dCount] = _gH.extra;\n"
+                out += "                                                                                }\n"
+                out += "                                                                            }\n"
+                out += "                                                                        }\n"
+                out += "                                                                    }\n"
+                out += "                                                                }\n"
+                out += "                                                            }\n"
+                out += "                                                        }\n"
+                out += "                                                    }\n"
+                out += "                                                }\n"
             }
             out += "                                                break;\n"
         }
@@ -2056,6 +2397,21 @@ enum LoopOpt {
         out += "                                            _dFm[_dCount] = _lfm;\n"
         out += "                                            _dCount++;\n"
         out += "                                        }\n"
+        if hasTernaryCopy {
+            out += "                                        if (_aliasOk) {\n"
+            out += "                                            uint32_t _glSh = UINT32_MAX, _glexSh = UINT32_MAX;\n"
+            out += "                                            if (vm->globalObj != 0u) { ChCellHeader _gh; memcpy(&_gh, cage + vm->globalObj, sizeof(_gh)); _glSh = _gh.extra; }\n"
+            out += "                                            if (vm->globalLexEnv != 0u) { ChCellHeader _glxh; memcpy(&_glxh, cage + vm->globalLexEnv, sizeof(_glxh)); _glexSh = _glxh.extra; }\n"
+            out += "                                            for (int _k = 0; _k < _dCount; _k++) {\n"
+            out += "                                                if (!_tcReady[_k]) continue;\n"
+            out += "                                                if (_wrOverflow || _glSh == UINT32_MAX) { _tcReady[_k] = 0; continue; }\n"
+            out += "                                                for (int _w = 0; _w < _wrCount; _w++) {\n"
+            out += "                                                    uint32_t _ws = _wrSh[_w];\n"
+            out += "                                                    if (_ws == _dSh[_k] || _ws == _tcDirObjSh[_k] || _ws == _glSh || _ws == _glexSh) { _tcReady[_k] = 0; break; }\n"
+            out += "                                                }\n"
+            out += "                                            }\n"
+            out += "                                        }\n"
+        }
         out += "                                        if (__builtin_expect(_aliasOk, 1)) {\n"
         out += "                                            const uint32_t *_svs = (const uint32_t *)(cage + _ac.storage + sizeof(ChSmallValueArrayCell));\n"
         out += "                                            uint32_t _i = (uint32_t)_cd;\n"
@@ -2082,6 +2438,36 @@ enum LoopOpt {
         for act in spec.actionLeaves {
             if act.isNoOp {
                 out += "                                                case \(act.fnId)u: _actOk = 1; break;\n"
+            } else if act.ternaryCopy != nil {
+                out += "                                                case \(act.fnId)u:\n"
+                out += "                                                    if (__builtin_expect(_tcReady[_mIdx] && (_coc.header.flags & CH_FLAG_ARGUMENTS) == 0u, 1)) {\n"
+                out += "                                                        uint32_t _dirSv; memcpy(&_dirSv, cage + _esv + sizeof(ChObjectCell) + (size_t)_tcDirSlot[_mIdx] * 4u, 4);\n"
+                out += "                                                        if (__builtin_expect((_dirSv & CH_STAG_MASK) == CH_STAG_SMI, 1)) {\n"
+                out += "                                                            int _isT = (_dirSv == _tcCmpSv[_mIdx]);\n"
+                out += "                                                            uint32_t _oSl = _isT ? _tcOutTSlot[_mIdx] : _tcOutFSlot[_mIdx];\n"
+                out += "                                                            uint32_t _iSl = _isT ? _tcInTSlot[_mIdx] : _tcInFSlot[_mIdx];\n"
+                out += "                                                            if (__builtin_expect(_oSl != UINT32_MAX && _iSl != UINT32_MAX, 1)) {\n"
+                out += "                                                                uint32_t _oSv, _iSv;\n"
+                out += "                                                                memcpy(&_oSv, cage + _esv + sizeof(ChObjectCell) + (size_t)_oSl * 4u, 4);\n"
+                out += "                                                                memcpy(&_iSv, cage + _esv + sizeof(ChObjectCell) + (size_t)_iSl * 4u, 4);\n"
+                out += "                                                                if (__builtin_expect((_oSv & CH_STAG_MASK) == CH_STAG_OBJECT && _oSv != 0u && (_iSv & CH_STAG_MASK) == CH_STAG_OBJECT && _iSv != 0u, 1)) {\n"
+                out += "                                                                    ChCellHeader _oH, _iH;\n"
+                out += "                                                                    memcpy(&_oH, cage + _oSv, sizeof(_oH));\n"
+                out += "                                                                    memcpy(&_iH, cage + _iSv, sizeof(_iH));\n"
+                out += "                                                                    uint32_t _vSh = _tcVarSh[_mIdx];\n"
+                out += "                                                                    if (__builtin_expect(_oH.kind == CH_CELL_OBJECT && _oH.extra == _vSh && (_oH.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_PROTO_HOLDER)) == 0u && _iH.kind == CH_CELL_OBJECT && _iH.extra == _vSh && (_iH.flags & CH_FLAG_ARGUMENTS) == 0u, 1)) {\n"
+                out += "                                                                        uint32_t _vSv;\n"
+                out += "                                                                        memcpy(&_vSv, cage + _iSv + sizeof(ChObjectCell) + (size_t)_tcGetValSlot[_mIdx] * 4u, 4);\n"
+                out += "                                                                        if (__builtin_expect((_vSv & CH_STAG_MASK) == CH_STAG_SMI || ((_vSv & CH_STAG_MASK) == CH_STAG_IMMEDIATE && _vSv != CH_SV_EMPTY), 1)) {\n"
+                out += "                                                                            memcpy(cage + _oSv + sizeof(ChObjectCell) + (size_t)_tcSetValSlot[_mIdx] * 4u, &_vSv, 4);\n"
+                out += "                                                                            _actOk = 1; break;\n"
+                out += "                                                                        }\n"
+                out += "                                                                    }\n"
+                out += "                                                                }\n"
+                out += "                                                            }\n"
+                out += "                                                        }\n"
+                out += "                                                    }\n"
+                out += "                                                    _actOk = \(prefix)_inl_\(act.fnId)(vm, cage, _dFm[_mIdx], _dClOff[_mIdx], _cVal, &_actRet); break;\n"
             } else {
                 out += "                                                case \(act.fnId)u: _actOk = \(prefix)_inl_\(act.fnId)(vm, cage, _dFm[_mIdx], _dClOff[_mIdx], _cVal, &_actRet); break;\n"
             }
