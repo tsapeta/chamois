@@ -329,7 +329,9 @@ if (runIbex) {
   if (ibexAotRt && existsSync(ibexAotRt)) {
     const ibexAotBin = join(WORK, 'ibex-v8-v7-aot');
     console.log(`Compiling V8-v7 AOT binary for Ibex -> ${ibexAotBin}`);
-    runChecked(ibex3c, ['--script', '--aot', bundlePath, '-o', ibexAotBin], {
+    // V8-v7 changes built-in prototypes, so Ibex must run it with --no-lockdown. Its AOT compiler needs the same
+    // information, because without --aot-no-lockdown it makes code for a locked realm, which is slower here.
+    runChecked(ibex3c, ['--script', '--aot', '--aot-no-lockdown', bundlePath, '-o', ibexAotBin], {
       env: { ...process.env, IBEX_AOT_RT_LIB: ibexAotRt },
     });
     targets.push({ name: `Ibex (AOT, JIT off)${ibexCommit}`, cmd: ibexAotBin, args: ibexFlags });
