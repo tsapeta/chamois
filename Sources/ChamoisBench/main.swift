@@ -415,7 +415,9 @@ func runSnapshotsBenchSuite() throws {
     let preloadBC = try JSCompiler.compile(preloadSource, moduleName: "preload.js")
 
     func medianNs(samples: Int = 11, _ body: () throws -> Void) rethrows -> UInt64 {
-        try body() // warmup
+        // The bodies need less than 1 ms, so the samples must not start before the CPU reaches its full clock rate.
+        let start = ChamoisPlatform.monotonicNanoseconds()
+        repeat { try body() } while ChamoisPlatform.monotonicNanoseconds() &- start < 100_000_000
         var times: [UInt64] = []
         times.reserveCapacity(samples)
         for _ in 0..<samples {
