@@ -7530,6 +7530,8 @@ int32_t chamois_dispatch_resume(
 ) {
     ChCallFrame *prevEntry = vm->entryFp;
     uint64_t *prevOutRet = vm->dispatchOutRet;
+    const uint32_t depth = vm->aotDepth;
+    vm->aotDepth = ch_interp_resume_depth(vm);
     vm->entryFp = stopFp;
     vm->dispatchOutRet = outRet;
     vm->fp = startFp;
@@ -7543,6 +7545,7 @@ int32_t chamois_dispatch_resume(
     );
 
     vm->fp = stopFp;
+    vm->aotDepth = depth;
     vm->entryFp = prevEntry;
     vm->dispatchOutRet = prevOutRet;
     return st;

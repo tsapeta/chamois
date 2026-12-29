@@ -9994,6 +9994,14 @@ static inline int ch_interp_nested_call_overflows(const ChVmState *vm) {
     return vm->hostCallDepth >= 4u && ch_interp_native_stack_low();
 }
 
+/* The value of vm->aotDepth while the interpreter continues a compiled function (chamois_dispatch_resume).
+ * If each level of a recursion comes here, one level uses about 5 KiB of the native stack, and a thread can
+ * have a stack of 512 KiB. When the stack is low, the interpreter must not call compiled functions: then its
+ * calls use only the frame stack, which has its own limit. */
+static inline uint32_t ch_interp_resume_depth(const ChVmState *vm) {
+    return vm->aotDepth >= 8u && vm->aotDepth < CH_AOT_MAX_DEPTH && ch_interp_native_stack_low() ? CH_AOT_MAX_DEPTH : vm->aotDepth;
+}
+
 static int32_t ch_interp_call_closure_nested(ChVmState *vm, uint32_t clOff, uint32_t fnId, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet) {
     const ChFuncMeta *fm = &vm->funcs[fnId];
     const uint32_t numRegs = fm->numRegs;
@@ -17739,7 +17747,10 @@ int32_t chamois_dispatch_resume(
     ChVmState *vm, ChCallFrame *stopFp, ChCallFrame *startFp,
     const uint32_t *startIp, uint64_t *outRet
 ) {
+    const uint32_t depth = vm->aotDepth;
+    vm->aotDepth = ch_interp_resume_depth(vm);
     int32_t st = chamois_dispatch_run_impl(vm, stopFp, startFp, startIp, outRet);
+    vm->aotDepth = depth;
     vm->fp = stopFp;
     return st;
 }
