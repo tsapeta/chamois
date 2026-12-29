@@ -89,18 +89,14 @@ public enum AOTEmitter {
         // `this.initialize.apply(this, arguments)` constructor dispatch can resolve targets.
         let calleeHints = analyzeStaticCalleeHints(module: module, compiled: compiled)
 
-        // Analyze numeric fast-leaf functions, inline constructors, forwarding constructor wrappers,
+        // Analyze inline constructors, forwarding constructor wrappers,
         // speculative inline leaves (Pass 1 + Pass 2 nested), and sunk object-mapper loops
-        var leafSpecs: [Int: NumericLeafSpec] = [:]
         var inlineLeaves: [InlineLeafSpec] = []
         var inlineLeavesById: [Int: InlineLeafSpec] = [:]
         var baseCtorLeavesById: [Int: InlineCtorLeafSpec] = [:]
         var rawWrappers: [Int: ForwardingCtorWrapperSpec] = [:]
         var sunkObjLoops: [SunkObjLoopSpec] = []
         for id in 0..<nf where compiled[id] {
-            if let spec = FastLeaf.analyze(fn: module.functions[id], fnId: id, atoms: module.atoms) {
-                leafSpecs[id] = spec
-            }
             if id != Int(module.entryFunctionId) {
                 if let ctorInl = FastLeaf.analyzeConstructorLeaf(
                     fn: module.functions[id],
@@ -293,7 +289,6 @@ public enum AOTEmitter {
                 regEntryMask: regEntryMask,
                 reg6EntryMask: reg6EntryMask,
                 liveMaskSafe: liveMaskSafe,
-                leafSpec: leafSpecs[id],
                 unboxedSpecs: unboxedSpecs,
                 inlineLeaves: activeInlineLeaves,
                 inlineLeavesById: inlineLeavesById,
@@ -400,13 +395,10 @@ public enum AOTEmitter {
         // Emit fast-leaf C helpers, TypeScript unboxed numeric helpers, wrapper forward decls,
         // constructors (Pass 1 before Pass 2), init leaves, forwarding wrappers, referenced inline
         // leaf helpers (Pass 1 before Pass 2), and sunk object-mapper helpers
-        for id in 0..<nf where compiled[id] {
-            if let spec = leafSpecs[id] {
-                FastLeaf.emitHelper(spec, prefix: prefix, into: &out)
-            }
-        }
         for id in unboxedSpecs.keys.sorted() {
-            UnboxedNumOpt.emitHelper(unboxedSpecs[id]!, allSpecs: unboxedSpecs, prefix: prefix, into: &out)
+            let int64Leaf = FastLeaf.analyzeInt64Leaf(unboxedSpecs[id]!)
+            if let int64Leaf { FastLeaf.emitInt64Helper(int64Leaf, prefix: prefix, into: &out) }
+            UnboxedNumOpt.emitHelper(unboxedSpecs[id]!, allSpecs: unboxedSpecs, int64Leaf: int64Leaf, prefix: prefix, into: &out)
         }
         for wid in usedForwardingWrapperIds.sorted() {
             if let wspec = forwardingWrappers[wid] {
@@ -984,7 +976,6 @@ public enum AOTEmitter {
         regEntryMask: [Bool],
         reg6EntryMask: [Bool],
         liveMaskSafe: [Bool],
-        leafSpec: NumericLeafSpec?,
         unboxedSpecs: [Int: UnboxedNumSpec],
         inlineLeaves: [InlineLeafSpec],
         inlineLeavesById: [Int: InlineLeafSpec],
@@ -1194,9 +1185,7 @@ public enum AOTEmitter {
         out += "\n"
 
         let unboxedSpec = unboxedSpecs[fnId]
-        if let leafSpec, useFullScalarRegs, (leafSpec.boundedInt64MaxInput != nil || unboxedSpec == nil) {
-            FastLeaf.emitEntryGuard(leafSpec, prefix: prefix, into: &out)
-        } else if let unboxedSpec {
+        if let unboxedSpec {
             UnboxedNumOpt.emitEntryGuard(unboxedSpec, prefix: prefix, into: &out)
         }
 
@@ -2203,7 +2192,7 @@ public enum AOTEmitter {
                 fnRefsSelfGlobal = true
             }
         }
-        let canSelfTCO = useFullScalarRegs && leafSpec == nil && unboxedSpec == nil &&
+        let canSelfTCO = useFullScalarRegs && unboxedSpec == nil &&
             !fn.isTopLevel && !fn.isClassConstructor && !fn.isDerivedConstructor &&
             fn.generatorKind == 0 && !fn.hasNonSimpleParams && seededChecks.isEmpty &&
             !fnUsesNewTarget && !functionUsesArgumentsOrTry(fn)

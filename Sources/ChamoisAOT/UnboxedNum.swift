@@ -576,12 +576,19 @@ enum UnboxedNumOpt {
     static func emitHelper(
         _ spec: UnboxedNumSpec,
         allSpecs: [Int: UnboxedNumSpec],
+        int64Leaf: Int64LeafSpec?,
         prefix: String,
         into out: inout String
     ) {
         out += "\(signatureHeader(spec, prefix: prefix)) {\n"
         if spec.isCyclic {
             out += "    if (__builtin_expect(_depth <= 0, 0)) { *_ovf = 1; return 0.0; }\n"
+        }
+        if let int64Leaf {
+            // `int64_t` has no -0, so -0 must use the code with `double` values.
+            out += "    if (__builtin_expect(p0 >= -32768.0 && p0 <= \(int64Leaf.maxInput).0 && (double)(int32_t)p0 == p0 && ch_f64_to_u64(p0) != UINT64_C(0x8000000000000000), 1)) {\n"
+            out += "        return (double)\(prefix)_intleaf_\(spec.fnId)((int64_t)(int32_t)p0);\n"
+            out += "    }\n"
         }
         for r in 0..<spec.numRegs {
             if r < spec.numParams {

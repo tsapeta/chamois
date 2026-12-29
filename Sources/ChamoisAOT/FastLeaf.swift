@@ -2,21 +2,16 @@ import CChamoisABI
 import ChamoisCore
 import Foundation
 
-/// Speculative direct C `static double` emitter for pure/self-recursive numeric functions
-/// (such as `fib(n)`), eliminating `ChCallFrame` setup, register spilling, and global PIC lookup
-/// inside recursion while preserving 100% JS semantics via entry guards.
-// @ref LLP 0004#fast-leaf-and-typed-aot -- Speculative inline leaves must guard inputs/nursery and spill past CH_AOT_MAX_DEPTH
-struct NumericLeafSpec {
+/// A recursive function with one number parameter whose values are all small integers (such as
+/// `fib(n)`). Its helper with `int64_t` values is the fast path at the start of the helper with
+/// `double` values of the same function (`UnboxedNumSpec`), which does the general cases.
+// @ref LLP 0004#fast-leaf-and-typed-aot -- Only for functions that also have an UnboxedNumSpec: that analysis checks the types of all values
+struct Int64LeafSpec {
     let fnId: Int
-    let numParams: Int
     let numRegs: Int
     let insts: [DecodedInst]
-    /// Global IC indices used for self-calls (all verified at entry to still hold `fp->closure`).
-    let selfGlobalICs: [UInt32]
-    let selfCallRegSources: [Int: UInt32] // pc of CALL -> global IC of callee
-    /// Non-nil when this 1-param leaf is statically proven to be a bounded-depth pure integer
-    /// decreasing recursion with zero 53-bit overflow for integer inputs `p0 in [-32768, maxInput]`.
-    let boundedInt64MaxInput: Int?
+    /// The helper is correct for integers from -32768 to this value, except -0.
+    let maxInput: Int
 }
 
 struct SunkObjProp {
@@ -146,67 +141,13 @@ struct SunkObjLoopSpec {
 }
 
 enum FastLeaf {
-    static func analyze(fn: FunctionBytecode, fnId: Int, atoms: [String]) -> NumericLeafSpec? {
-        guard !fn.isClassConstructor else { return nil }
-        guard fn.numParams >= 1 && fn.numParams <= 4 && fn.numUpvalues == 0 && fn.numRegs <= 24 else {
-            return nil
-        }
-        let insts = decodeInstructions(fn.code)
-        guard insts.count <= 64 else { return nil }
-
-        var globalRegToIC: [Int: (atom: UInt32, ic: UInt32)] = [:]
-        var selfGlobalICs: [UInt32] = []
-        var selfCallMap: [Int: UInt32] = [:]
-
-        for ins in insts {
-            switch ins.op {
-            case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue),
-                 UInt32(CH_OP_MOVE.rawValue), UInt32(CH_OP_ADD.rawValue),
-                 UInt32(CH_OP_SUB.rawValue), UInt32(CH_OP_MUL.rawValue),
-                 UInt32(CH_OP_DIV.rawValue), UInt32(CH_OP_MOD.rawValue),
-                 UInt32(CH_OP_NEG.rawValue), UInt32(CH_OP_BIT_AND.rawValue),
-                 UInt32(CH_OP_BIT_OR.rawValue), UInt32(CH_OP_BIT_XOR.rawValue),
-                 UInt32(CH_OP_SHL.rawValue), UInt32(CH_OP_SHR.rawValue),
-                 UInt32(CH_OP_USHR.rawValue), UInt32(CH_OP_LT.rawValue),
-                 UInt32(CH_OP_LE.rawValue), UInt32(CH_OP_GT.rawValue),
-                 UInt32(CH_OP_GE.rawValue), UInt32(CH_OP_EQ.rawValue),
-                 UInt32(CH_OP_NEQ.rawValue), UInt32(CH_OP_STRICT_EQ.rawValue),
-                 UInt32(CH_OP_STRICT_NEQ.rawValue), UInt32(CH_OP_JMP.rawValue),
-                 UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue),
-                 UInt32(CH_OP_RET.rawValue), UInt32(CH_OP_INC_REG.rawValue),
-                 UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_NOP.rawValue):
-                globalRegToIC.removeValue(forKey: ins.a)
-
-            case UInt32(CH_OP_GET_GLOBAL.rawValue):
-                let atomIdx = Int(ins.extAtom)
-                guard atomIdx < atoms.count && atoms[atomIdx] == fn.name else { return nil }
-                globalRegToIC[ins.a] = (ins.extAtom, ins.extIC)
-                if !selfGlobalICs.contains(ins.extIC) {
-                    selfGlobalICs.append(ins.extIC)
-                }
-
-            case UInt32(CH_OP_CALL.rawValue):
-                guard let info = globalRegToIC[ins.b], ins.c == Int(fn.numParams) else { return nil }
-                selfCallMap[ins.pc] = info.ic
-                globalRegToIC.removeValue(forKey: ins.a)
-
-            default:
-                return nil
-            }
-        }
-
-        // Only worth emitting a specialized numeric leaf if it actually has self-calls
-        guard !selfCallMap.isEmpty else { return nil }
-        let boundedMax = analyzeBoundedInt64Leaf(insts: insts, numParams: Int(fn.numParams))
-        return NumericLeafSpec(
-            fnId: fnId,
-            numParams: Int(fn.numParams),
-            numRegs: Int(fn.numRegs),
-            insts: insts,
-            selfGlobalICs: selfGlobalICs,
-            selfCallRegSources: selfCallMap,
-            boundedInt64MaxInput: boundedMax
-        )
+    /// The analysis of the integer version of `spec`, or nil if a value can be something else than a
+    /// small integer.
+    static func analyzeInt64Leaf(_ spec: UnboxedNumSpec) -> Int64LeafSpec? {
+        guard spec.numParams == 1, spec.directCallees == [spec.fnId], spec.directMathChecks.isEmpty,
+              spec.insts.count <= 64, spec.numRegs <= 24,
+              let maxInput = analyzeBoundedInt64Leaf(insts: spec.insts, numParams: 1) else { return nil }
+        return Int64LeafSpec(fnId: spec.fnId, numRegs: spec.numRegs, insts: spec.insts, maxInput: maxInput)
     }
 
     /// Prove that a 1-parameter self-recursive numeric leaf uses only exact integer operations,
@@ -220,7 +161,7 @@ enum FastLeaf {
             switch ins.op {
             case UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_LOAD_IMM.rawValue),
                  UInt32(CH_OP_MOVE.rawValue), UInt32(CH_OP_ADD.rawValue),
-                 UInt32(CH_OP_SUB.rawValue), UInt32(CH_OP_NEG.rawValue),
+                 UInt32(CH_OP_SUB.rawValue),
                  UInt32(CH_OP_INC_REG.rawValue), UInt32(CH_OP_LT.rawValue),
                  UInt32(CH_OP_LE.rawValue), UInt32(CH_OP_GT.rawValue),
                  UInt32(CH_OP_GE.rawValue), UInt32(CH_OP_EQ.rawValue),
@@ -320,9 +261,6 @@ enum FastLeaf {
                 if isParam0.contains(ins.b), let k = cc, k >= 1 && k <= 32767 { pm = k }
                 clearReg(ins.a)
                 if let pm { paramMinus[ins.a] = pm }
-            case UInt32(CH_OP_NEG.rawValue):
-                guard !undefRegs.contains(ins.b) else { return nil }
-                clearReg(ins.a)
             case UInt32(CH_OP_INC_REG.rawValue):
                 guard !undefRegs.contains(ins.a) else { return nil }
                 constAddSubs += 1
@@ -398,92 +336,7 @@ enum FastLeaf {
         return c + maxDepth
     }
 
-    static func emitHelper(_ spec: NumericLeafSpec, prefix: String, into out: inout String) {
-        if spec.boundedInt64MaxInput != nil {
-            emitBoundedInt64Helper(spec, prefix: prefix, into: &out)
-        }
-        let usesConsts = spec.insts.contains { $0.op == UInt32(CH_OP_LOAD_CONST.rawValue) }
-        let cParam = usesConsts ? "const double *consts, " : ""
-        let cArg = usesConsts ? "consts, " : ""
-        let paramsDecl = (0..<spec.numParams).map { "double p\($0)" }.joined(separator: ", ")
-        out += "static double \(prefix)_numleaf_\(spec.fnId)(\(cParam)\(paramsDecl), int _depth) {\n"
-        out += "    if (__builtin_expect(_depth <= 0, 0)) return NAN;\n"
-        for r in 0..<spec.numRegs {
-            if r < spec.numParams {
-                out += "    double d\(r) = p\(r);\n"
-            } else {
-                out += "    double d\(r) = 0.0;\n"
-            }
-        }
-        var labelPcs: Set<Int> = []
-        for ins in spec.insts {
-            if ins.op == UInt32(CH_OP_JMP.rawValue) ||
-               ins.op == UInt32(CH_OP_JMP_FALSE.rawValue) ||
-               ins.op == UInt32(CH_OP_JMP_TRUE.rawValue) {
-                labelPcs.insert(ins.pc + ins.len + ins.sbx)
-            }
-        }
-        for ins in spec.insts {
-            if labelPcs.contains(ins.pc) {
-                out += "L_nl_\(ins.pc):\n"
-            }
-            switch ins.op {
-            case UInt32(CH_OP_LOAD_CONST.rawValue):
-                out += "    d\(ins.a) = consts[\(ins.bx)];\n"
-            case UInt32(CH_OP_LOAD_INT.rawValue):
-                out += "    d\(ins.a) = (double)\(ins.sbx);\n"
-            case UInt32(CH_OP_LOAD_IMM.rawValue):
-                out += "    d\(ins.a) = NAN;\n"
-            case UInt32(CH_OP_MOVE.rawValue):
-                if ins.a != ins.b { out += "    d\(ins.a) = d\(ins.b);\n" }
-            case UInt32(CH_OP_ADD.rawValue):
-                out += "    d\(ins.a) = d\(ins.b) + d\(ins.c);\n"
-            case UInt32(CH_OP_SUB.rawValue):
-                out += "    d\(ins.a) = d\(ins.b) - d\(ins.c);\n"
-            case UInt32(CH_OP_MUL.rawValue):
-                out += "    d\(ins.a) = d\(ins.b) * d\(ins.c);\n"
-            case UInt32(CH_OP_DIV.rawValue):
-                out += "    d\(ins.a) = d\(ins.b) / d\(ins.c);\n"
-            case UInt32(CH_OP_MOD.rawValue):
-                out += "    d\(ins.a) = fmod(d\(ins.b), d\(ins.c));\n"
-            case UInt32(CH_OP_NEG.rawValue):
-                out += "    d\(ins.a) = -d\(ins.b);\n"
-            case UInt32(CH_OP_LT.rawValue):
-                out += "    d\(ins.a) = (d\(ins.b) < d\(ins.c)) ? 1.0 : 0.0;\n"
-            case UInt32(CH_OP_LE.rawValue):
-                out += "    d\(ins.a) = (d\(ins.b) <= d\(ins.c)) ? 1.0 : 0.0;\n"
-            case UInt32(CH_OP_GT.rawValue):
-                out += "    d\(ins.a) = (d\(ins.b) > d\(ins.c)) ? 1.0 : 0.0;\n"
-            case UInt32(CH_OP_GE.rawValue):
-                out += "    d\(ins.a) = (d\(ins.b) >= d\(ins.c)) ? 1.0 : 0.0;\n"
-            case UInt32(CH_OP_EQ.rawValue), UInt32(CH_OP_STRICT_EQ.rawValue):
-                out += "    d\(ins.a) = (d\(ins.b) == d\(ins.c)) ? 1.0 : 0.0;\n"
-            case UInt32(CH_OP_NEQ.rawValue), UInt32(CH_OP_STRICT_NEQ.rawValue):
-                out += "    d\(ins.a) = (d\(ins.b) != d\(ins.c)) ? 1.0 : 0.0;\n"
-            case UInt32(CH_OP_JMP.rawValue):
-                out += "    goto L_nl_\(ins.pc + ins.len + ins.sbx);\n"
-            case UInt32(CH_OP_JMP_FALSE.rawValue):
-                out += "    if (d\(ins.a) == 0.0 || isnan(d\(ins.a))) goto L_nl_\(ins.pc + ins.len + ins.sbx);\n"
-            case UInt32(CH_OP_JMP_TRUE.rawValue):
-                out += "    if (d\(ins.a) != 0.0 && !isnan(d\(ins.a))) goto L_nl_\(ins.pc + ins.len + ins.sbx);\n"
-            case UInt32(CH_OP_INC_REG.rawValue):
-                out += "    d\(ins.a) += 1.0;\n"
-            case UInt32(CH_OP_GET_GLOBAL.rawValue):
-                break
-            case UInt32(CH_OP_CALL.rawValue):
-                let argList = (0..<ins.c).map { "d\(ins.b + 1 + $0)" }.joined(separator: ", ")
-                out += "    d\(ins.a) = \(prefix)_numleaf_\(spec.fnId)(\(cArg)\(argList), _depth - 1);\n"
-            case UInt32(CH_OP_RET.rawValue):
-                out += "    return d\(ins.a);\n"
-            default:
-                break
-            }
-        }
-        out += "    return NAN;\n"
-        out += "}\n\n"
-    }
-
-    private static func emitBoundedInt64Helper(_ spec: NumericLeafSpec, prefix: String, into out: inout String) {
+    static func emitInt64Helper(_ spec: Int64LeafSpec, prefix: String, into out: inout String) {
         out += "static int64_t \(prefix)_intleaf_\(spec.fnId)(int64_t p0) {\n"
         out += "    int64_t i0 = p0;\n"
         for r in 1..<spec.numRegs {
@@ -512,8 +365,6 @@ enum FastLeaf {
                 out += "    i\(ins.a) = i\(ins.b) + i\(ins.c);\n"
             case UInt32(CH_OP_SUB.rawValue):
                 out += "    i\(ins.a) = i\(ins.b) - i\(ins.c);\n"
-            case UInt32(CH_OP_NEG.rawValue):
-                out += "    i\(ins.a) = -i\(ins.b);\n"
             case UInt32(CH_OP_LT.rawValue):
                 out += "    i\(ins.a) = (i\(ins.b) < i\(ins.c)) ? 1 : 0;\n"
             case UInt32(CH_OP_LE.rawValue):
@@ -546,29 +397,6 @@ enum FastLeaf {
         }
         out += "    return 0;\n"
         out += "}\n\n"
-    }
-
-    static func emitEntryGuard(_ spec: NumericLeafSpec, prefix: String, into out: inout String) {
-        let usesConsts = spec.insts.contains { $0.op == UInt32(CH_OP_LOAD_CONST.rawValue) }
-        let cArg = usesConsts ? "consts, " : ""
-        let paramChecks = (0..<spec.numParams).map { "ch_is_number(r\($0))" }.joined(separator: " && ")
-        out += "    /* Direct native C fast-leaf entry guard (100% sound via global closure PIC check) */\n"
-        out += "    if (__builtin_expect(!vm->hasFuelLimit && \(paramChecks), 1)) {\n"
-        out += "        uint64_t _selfCl = CH_PTAG_CLOSURE | (uint64_t)_curClOff;\n"
-        out += "        uint64_t _gv = CH_ETAG_UNDEFINED;\n"
-        let firstIC = spec.selfGlobalICs[0]
-        out += "        if (__builtin_expect(ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(firstIC)], &_gv) && _gv == _selfCl, 1)) {\n"
-        if let maxIn = spec.boundedInt64MaxInput {
-            out += "            double _p0 = ch_u64_to_f64(r0);\n"
-            out += "            if (__builtin_expect(r0 != UINT64_C(0x8000000000000000) && _p0 >= -32768.0 && _p0 <= (double)\(maxIn) && (double)(int32_t)_p0 == _p0, 1)) {\n"
-            out += "                CH_RET_OK(ch_f64_to_u64((double)\(prefix)_intleaf_\(spec.fnId)((int64_t)(int32_t)_p0)));\n"
-            out += "            }\n"
-        }
-        let argList = (0..<spec.numParams).map { "ch_u64_to_f64(r\($0))" }.joined(separator: ", ")
-        out += "            double _res = \(prefix)_numleaf_\(spec.fnId)(\(cArg)\(argList), 250);\n"
-        out += "            if (__builtin_expect(!isnan(_res), 1)) { CH_RET_OK(ch_f64_to_u64(_res)); }\n"
-        out += "        }\n"
-        out += "    }\n\n"
     }
 
     // MARK: - Speculative Inlined Fast-Leaf Functions (`always_inline`, zero-frame, zero-spill)
