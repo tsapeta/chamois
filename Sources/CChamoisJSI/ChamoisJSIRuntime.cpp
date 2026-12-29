@@ -253,11 +253,11 @@ class ChJsiHandlePool {
       const ChJsiBridgeOps* ops,
       void* swiftVm,
       bool lockedAlloc,
-      uint32_t nurseryEnd) noexcept
+      uint32_t nurseryLimit) noexcept
       : ops_(ops),
         swiftVm_(swiftVm),
         lockedAlloc_(lockedAlloc),
-        nurseryEnd_(nurseryEnd) {
+        nurseryLimit_(nurseryLimit) {
     lock_ = OS_UNFAIR_LOCK_INIT;
   }
 
@@ -324,7 +324,7 @@ class ChJsiHandlePool {
                 slot->kind == HandleKind::Value &&
                 slot->chunkIdx < 65535u &&
                 (chunkHasYoung_[slot->chunkIdx] != 0 ||
-                 ch_as_ptr(rawVal) >= nurseryEnd_),
+                 ch_as_ptr(rawVal) >= nurseryLimit_),
             1)) {
       free_ = slot->nextFree;
       slot->raw = rawVal;
@@ -378,13 +378,13 @@ class ChJsiHandlePool {
       ChJsiRootSlotVisitFn visitSlot) noexcept {
     auto* self = static_cast<ChJsiHandlePool*>(poolPtr);
     os_unfair_lock_lock(&self->lock_);
-    const uint32_t nurseryEnd = self->nurseryEnd_;
+    const uint32_t nurseryLimit = self->nurseryLimit_;
     // Visit stack-borrowed handles from active JSI callback frames.
     for (BorrowedFrame* f = self->borrowedTop_; f != nullptr; f = f->prev) {
       for (uint32_t i = 0; i < f->count; ++i) {
         ChJsiBorrowedHandle& h = f->slots[i];
         if (h.kind == HandleKind::BorrowedValue && isHeapPtrRaw(h.raw) &&
-            (isMajor || ch_as_ptr(h.raw) < nurseryEnd)) {
+            (isMajor || ch_as_ptr(h.raw) < nurseryLimit)) {
           visitSlot(ctx, &h.raw);
         }
       }
@@ -397,7 +397,7 @@ class ChJsiHandlePool {
           ChJsiHandle& h = chunk[i];
           if (h.kind == HandleKind::Value &&
               h.alive.load(std::memory_order_acquire) != 0 &&
-              isHeapPtrRaw(h.raw) && ch_as_ptr(h.raw) < nurseryEnd) {
+              isHeapPtrRaw(h.raw) && ch_as_ptr(h.raw) < nurseryLimit) {
             visitSlot(ctx, &h.raw);
           }
         }
@@ -411,7 +411,7 @@ class ChJsiHandlePool {
             ChJsiHandle& h = chunk[i];
             if (h.kind == HandleKind::Value &&
                 h.alive.load(std::memory_order_acquire) != 0 &&
-                isHeapPtrRaw(h.raw) && ch_as_ptr(h.raw) < nurseryEnd) {
+                isHeapPtrRaw(h.raw) && ch_as_ptr(h.raw) < nurseryLimit) {
               visitSlot(ctx, &h.raw);
             }
           }
@@ -537,7 +537,7 @@ class ChJsiHandlePool {
     slot->raw = rawVal;
     slot->kind = kind;
     if (kind == HandleKind::Value && isHeapPtrRaw(rawVal) &&
-        ch_as_ptr(rawVal) < nurseryEnd_) {
+        ch_as_ptr(rawVal) < nurseryLimit_) {
       uint16_t cIdx = slot->chunkIdx;
       if (__builtin_expect(cIdx < 65535u, 1)) {
         if (__builtin_expect(chunkHasYoung_[cIdx] == 0, 0)) {
@@ -563,7 +563,8 @@ class ChJsiHandlePool {
   const ChJsiBridgeOps* ops_;
   void* swiftVm_;
   const bool lockedAlloc_;
-  const uint32_t nurseryEnd_;
+  // @ref LLP 0008#single-owner-handle-pool-and-teardown -- The end of the largest nursery, not `vm->nurseryEnd`, which changes
+  const uint32_t nurseryLimit_;
   std::atomic<bool> shuttingDown_{false};
   bool runtimeDestroyed_ = false;
   bool overflowChunksHaveYoung_ = false;
@@ -727,7 +728,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     swiftVm_ = ops_.vmCreate(&config);
     vmState_ = ops_.vmGetState(swiftVm_);
     pool_ = new ChJsiHandlePool(
-        &ops_, swiftVm_, threadSafetyMode_ != 0, vmState_->nurseryEnd);
+        &ops_, swiftVm_, threadSafetyMode_ != 0, ops_.nurseryLimit(swiftVm_));
     instrumentation_ = std::make_unique<ChamoisInstrumentation>(&ops_, swiftVm_);
 
     vmState_->jsiHandlePool = pool_;

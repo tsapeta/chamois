@@ -742,6 +742,66 @@ TEST_P(JSITest, ChamoisFastPathParityAndGC) {
   }
 }
 
+TEST_P(JSITest, ChamoisHandlesInGrownNursery) {
+  // The nursery starts with 4 MiB and becomes larger when few cells survive. The handle pool must
+  // then also find the handles to cells above the first 4 MiB (LLP 0008).
+  auto info = [&](const char* key) {
+    return rt.instrumentation().getHeapInfo(false).at(std::string("chamois_") + key);
+  };
+  const std::string text(16 * 1024 - 64, 'x');
+  const int64_t mib = 1024 * 1024;
+  // Fills the nursery up to about `bytes`, or until a minor GC runs.
+  int allocations = 0;
+  auto fill = [&](int64_t bytes) {
+    const int64_t gcs = info("minorGcCount");
+    while (info("minorGcCount") == gcs && info("nurseryUsedBytes") < bytes) {
+      String::createFromAscii(rt, text);
+      allocations++;
+    }
+  };
+
+  // Strings that die at once: the nursery grows, but not in a runtime with GC stress
+  // (one collection for each string).
+  for (int i = 0; i < 16; i++) {
+    fill(1024 * mib);
+  }
+  const int64_t capacity = info("nurseryCapacityBytes");
+  if (allocations > 1000) {
+    EXPECT_TRUE(capacity >= 8 * mib);
+  }
+
+  Function makeObject = eval("(function (i) { return { k: i, s: 'v' + i, a: [i, i + 1] }; })")
+                            .getObject(rt)
+                            .getFunction(rt);
+  Function checkObject =
+      eval("(function (o, i) { return o.k === i && o.s === 'v' + i && o.a.length === 2 && o.a[1] === i + 1; })")
+          .getObject(rt)
+          .getFunction(rt);
+  // Handles to cells in all parts of the nursery, which then move two times.
+  std::vector<Object> kept;
+  std::vector<String> strings;
+  const int parts = 16;
+  for (int part = 0; part < parts; part++) {
+    fill(capacity / parts * part);
+    for (int i = 0; i < 40; i++) {
+      kept.push_back(makeObject.call(rt, static_cast<double>(kept.size())).getObject(rt));
+      strings.push_back(String::createFromAscii(rt, "text " + std::to_string(strings.size())));
+    }
+  }
+  fill(1024 * mib);
+  fill(1024 * mib);
+  int wrong = 0;
+  for (size_t i = 0; i < kept.size(); i++) {
+    if (!checkObject.call(rt, kept[i], static_cast<double>(i)).getBool()) {
+      wrong++;
+    }
+    if (strings[i].utf8(rt) != "text " + std::to_string(i)) {
+      wrong++;
+    }
+  }
+  EXPECT_EQ(wrong, 0);
+}
+
 TEST_P(JSITest, ChamoisDefineLazyProperties) {
   struct ResolverState {
     int countA = 0;

@@ -2070,6 +2070,9 @@ public final class HeapCage {
         off >= nurseryStart && off < spaceAStart
     }
 
+    /// The end of the address range of the nursery. It is constant: `nurseryEnd` can grow up to it.
+    public var nurseryLimit: UInt32 { spaceAStart }
+
     @inlinable @inline(__always)
     public func isInOldFrom(_ off: UInt32) -> Bool {
         off >= oldFromStart && off < oldFromEnd

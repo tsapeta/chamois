@@ -129,6 +129,9 @@ typedef struct ChJsiBridgeOps {
     void* (*vmCreate)(const ChJsiRuntimeConfig* config);
     void (*vmDestroy)(void* swiftVm);
     ChVmState* (*vmGetState)(void* swiftVm);
+    // The end of the address range of the nursery. It is constant, and `vm->nurseryEnd` is not: the
+    // nursery can grow up to this offset.
+    uint32_t (*nurseryLimit)(void* swiftVm);
     int32_t (*collectMinor)(void* swiftVm);
     int32_t (*collectMajor)(void* swiftVm);
     void (*getHeapInfo)(void* swiftVm, ChJsiHeapInfo* outInfo);

@@ -380,6 +380,10 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
         unwrapVM(swiftVm).statePtr
     }
 
+    ops.nurseryLimit = { swiftVm in
+        unwrapVM(swiftVm).heap.nurseryLimit
+    }
+
     ops.collectMinor = { swiftVm in
         let vm = unwrapVM(swiftVm)
         do {
