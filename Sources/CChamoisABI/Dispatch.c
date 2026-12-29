@@ -18581,6 +18581,10 @@ static void ch_interp_fuse_lazy_args(ChFuncMeta *fm) {
     uint32_t *code = (uint32_t *)(uintptr_t)fm->code;
     const uint32_t len = fm->codeLen;
     if (code == NULL || len < 2u || len > 4096u) return;
+    /* Most functions have no such word. This loop has no branches, so the compiler can use vector instructions. */
+    uint32_t matches = 0u;
+    for (uint32_t i = 0u; i < len; i++) matches |= (code[i] & 0xffff00ffu) == (0xffff0000u | CH_OP_LOAD_ARGUMENTS);
+    if (matches == 0u) return;
 
     uint32_t loadPc = UINT32_MAX;
     uint8_t rootReg = 0u;
