@@ -63,6 +63,8 @@ All C11 code (`Dispatch.c`, `GC.c`, `JSON.c`, `RegExp.c`, `Platform.c`, and `AOT
 
 `ch_js_math_pow` is the only power function (`**`, `Math.pow`, constant arguments in compiled code). It computes squares as `x * x` and square roots with `sqrt`, as fdlibm does. The `pow` of a C library can differ from these exact results in the last bit.
 
+`toFixed` takes the larger magnitude when two results are equally near (`(2.5).toFixed(0)` is `3`, and `(-2.5).toFixed(0)` is `-3`). `printf` takes the even result. So `fixedDecimalText` finds these numbers first: a number with `k` bits after the binary point is in the middle of two results only for `k - 1` decimals. The C path of `toFixed` returns to Swift for numbers near the middle.
+
 ## RegExp Tiers
 
 `RegExp.c` runs a pattern in the first tier that accepts it. Each tier must give the same match and the same captures as the backtracking machine (tier 2), which is the reference:

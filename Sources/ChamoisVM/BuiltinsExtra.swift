@@ -2549,7 +2549,7 @@ extension JSVM {
             }
             if !n.isFinite { return try vm.allocString(vm.toDisplayString(.number(n))) }
             if fabs(n) >= 1e21 { return try vm.allocString(vm.toDisplayString(.number(n))) }
-            return try vm.allocString(String(format: "%.\(digits)f", n == 0.0 ? 0.0 : n))
+            return try vm.allocString(fixedDecimalText(n == 0.0 ? 0.0 : n, digits: digits))
         }, name: "toFixed", length: 1)
         setNativeFastKind(toFixedFn, CH_NATIVE_FAST_NUMBER_TO_FIXED)
         try defineBuiltin(numProtoVal, name: "toFixed", value: toFixedFn, attrs: .builtinMethod)
@@ -3588,6 +3588,30 @@ private func shortestDecimalDigits(mag: Double, displayStr: String) -> (digits: 
     }
     if start >= end { return ("0", 0) }
     return (String(rawDigits[start..<end]), exp)
+}
+
+/// The text of a finite number with `digits` decimals. When two results are equally near, JavaScript takes the one
+/// that is farther from zero, and `printf` takes the even one.
+// @ref LLP 0001#number-text -- printf rounds numbers in the middle of two results to the even result
+private func fixedDecimalText(_ n: Double, digits: Int) -> String {
+    // A number with `k` bits after the binary point has exactly `k` decimals, and the last one is 5. So the number is
+    // in the middle of two results only when it has one more bit after the binary point than the result has decimals.
+    let mantissa = n.isNormal ? n.significandBitPattern | (1 << 52) : n.significandBitPattern
+    let lowestBit = max(Int(n.exponentBitPattern), 1) - 1075 + mantissa.trailingZeroBitCount
+    guard mantissa != 0, -lowestBit == digits + 1 else { return String(format: "%.\(digits)f", n) }
+    var text = Array(String(format: "%.\(digits + 1)f", n).utf8.dropLast(digits == 0 ? 2 : 1))
+    var i = text.count - 1
+    while i >= 0 && text[i] != UInt8(ascii: "-") {
+        if text[i] == UInt8(ascii: "9") {
+            text[i] = UInt8(ascii: "0")
+        } else if text[i] != UInt8(ascii: ".") {
+            text[i] += 1
+            return String(decoding: text, as: UTF8.self)
+        }
+        i -= 1
+    }
+    text.insert(UInt8(ascii: "1"), at: i + 1)
+    return String(decoding: text, as: UTF8.self)
 }
 
 private func exactSignificantDigits(mag: Double, count k: Int) -> (digits: [UInt8], exp: Int) {
