@@ -2581,7 +2581,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_method_slow(CH_TC_PARAMS)
                     OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_PROMISE_RESOLVE ||
                     OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_MAP_GET ||
                     OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_MAP_SET || OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_STATIC ||
-                    OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_LEAF) {
+                    OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_LEAF || OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_POLY) {
                     ch_interp_quicken(fm, ip - 2, CH_XOP_CALL_METHOD_MEGA);
                 }
             }
@@ -2956,6 +2956,40 @@ do_set_prop:
 
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_leaf_method(CH_TC_PARAMS);
 
+/* Cold helper: finds the own-inline slot of `extWord`'s property on `oc` (shapeId), checking the
+ * callee's PIC first and falling back to ChShapeStore for untaken branches (e.g. ternary). */
+static inline uint32_t ch_tc_leaf_own_slot(
+    ChVmState *vm,
+    const uint8_t *cage,
+    uint32_t off,
+    ChObjectCell oc,
+    const ChFuncMeta *cfm,
+    uint32_t extWord
+) {
+    const uint32_t shapeId = oc.header.extra;
+    const ChPic4 *lic = &cfm->ics[extWord >> 16];
+    for (int j = 0; j < 4; j++) {
+        const uint32_t lke = lic->entries[j].kindEpoch;
+        if ((lke & 0xffu) == CH_PIC_EMPTY) break;
+        if (lic->entries[j].shapeId == shapeId && (lke & 0xffu) == CH_PIC_OWN_INLINE) {
+            return lic->entries[j].slot;
+        }
+    }
+    if ((oc.header.flags & (CH_FLAG_ARGUMENTS | CH_FLAG_PROTO_HOLDER)) != 0u) return UINT32_MAX;
+    const ChShapeDesc *sd = ch_shape_desc(vm->shapeStore, shapeId);
+    if (sd == NULL || sd->special != 0u) return UINT32_MAX;
+    const uint32_t gAtom = ch_module_atom(vm, cfm, extWord & 0xffffu);
+    if (gAtom == 0u) return UINT32_MAX;
+    const ChPropEntry *pe = ch_shape_find(vm->shapeStore, sd, gAtom);
+    if (pe == NULL || pe->slot >= oc.header.aux) return UINT32_MAX;
+    uint32_t sv;
+    memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)pe->slot * 4u, 4);
+    if (sv == CH_SV_EMPTY || ((sv & CH_STAG_MASK) == CH_STAG_OBJECT && sv != 0u && cage[sv] == CH_CELL_ACCESSOR)) {
+        return UINT32_MAX;
+    }
+    return pe->slot;
+}
+
 /* Cold helper: upgrades a matching CH_PIC_PROTO_METHOD entry at the CALL_METHOD site to a direct
  * CH_PIC_PROTO_LEAF_* entry and quickens CH_OP_CALL_METHOD -> CH_XOP_CALL_METHOD_LEAF, then tail-calls
  * ch_tc_call_leaf_method with bit 0 set on cfm so steady-state execution stays 0-frame / 0-bl. */
@@ -3070,7 +3104,71 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_upgrade_leaf_method(CH
                     } else if (cfm->aotFn == NULL && cfm->pad1 == (uint16_t)vm->padFast &&
                                cfm >= vm->funcs && (uint32_t)(cfm - vm->funcs) < vm->numFuncs) {
                         const uint32_t cfnId = (uint32_t)(cfm - vm->funcs);
-                        if (cfnId < (1u << 20) && cfm->ics != NULL &&
+                        if (lk == CH_LEAF_THIS_TERNARY_PROP && cfnId < (1u << 17) && cfm->ics != NULL) {
+                            const uint32_t sCond = ch_tc_leaf_own_slot(vm, cage, off, oc, cfm, cfm->code[2]);
+                            const uint32_t sTrue = ch_tc_leaf_own_slot(vm, cage, off, oc, cfm, cfm->code[10]);
+                            const uint32_t sFalse = ch_tc_leaf_own_slot(vm, cage, off, oc, cfm, cfm->code[13]);
+                            if (sCond < 32u && sTrue < 32u && sFalse < 32u) {
+                                newKind = CH_PIC_PROTO_LEAF_TERNARY;
+                                newSlot = (sCond << 27) | (sTrue << 22) | (sFalse << 17) | cfnId;
+                            } else {
+                                newKind = CH_PIC_PROTO_LEAF_FN;
+                                newSlot = cfnId;
+                            }
+                        } else if (lk == CH_LEAF_THIS_PROP_CMP_GLOB_PROP && cfnId < (1u << 20) && cfm->ics != NULL) {
+                            const uint32_t sCond = ch_tc_leaf_own_slot(vm, cage, off, oc, cfm, cfm->code[2]);
+                            if (sCond < 4096u) {
+                                newKind = CH_PIC_PROTO_LEAF_CMP_GLOB_PROP;
+                                newSlot = (sCond << 20) | cfnId;
+                            } else {
+                                newKind = CH_PIC_PROTO_LEAF_FN;
+                                newSlot = cfnId;
+                            }
+                        } else if ((lk == CH_LEAF_THIS_DELEGATE_0 || lk == CH_LEAF_THIS_DELEGATE_1) &&
+                                   cfnId < (1u << 20) && cfm->ics != NULL) {
+                            const uint32_t innerIcIdx = (lk == CH_LEAF_THIS_DELEGATE_0)
+                                ? (cfm->code[4] >> 16) : (cfm->code[5] >> 16);
+                            const uint32_t ike = cfm->ics[innerIcIdx].entries[0].kindEpoch;
+                            const uint32_t ikind = ike & 0xffu;
+                            if ((ike >> 8) == epoch &&
+                                (ikind == CH_PIC_PROTO_LEAF_PROP_LEN || ikind == CH_PIC_PROTO_LEAF_PROP_ELEM ||
+                                 ikind == CH_PIC_PROTO_LEAF_PROP || ikind == CH_PIC_PROTO_LEAF_CONST)) {
+                                const uint32_t s0 = ch_tc_leaf_own_slot(vm, cage, off, oc, cfm, cfm->code[2]);
+                                if (s0 < 4096u) {
+                                    newKind = CH_PIC_PROTO_LEAF_DELEGATE;
+                                    newSlot = (s0 << 20) | cfnId;
+                                } else {
+                                    ((ChFuncMeta *)cfm)->leafKind = CH_LEAF_NONE;
+                                }
+                            } else if (ikind == CH_PIC_EMPTY) {
+                                /* Inner function has not run yet; let this call warm its ICs. */
+                            } else if ((ike >> 8) == epoch &&
+                                       (ikind == CH_PIC_PROTO_INLINE || ikind == CH_PIC_PROTO_DEEP_INLINE ||
+                                        ikind == CH_PIC_PROTO_OVERFLOW)) {
+                                /* Inner call has not upgraded to CH_PIC_PROTO_METHOD/LEAF yet; wait 1 call. */
+                            } else if ((ike >> 8) == epoch && ikind == CH_PIC_PROTO_METHOD) {
+                                const uint32_t icl = cfm->ics[innerIcIdx].entries[0].slot;
+                                int willUpgrade = 0;
+                                if (icl != 0u) {
+                                    ChCellHeader ihdr;
+                                    memcpy(&ihdr, cage + icl, sizeof(ihdr));
+                                    if (ihdr.kind == CH_CELL_CLOSURE && (ihdr.extra & CH_UNMAT_FN_BIT) == 0u &&
+                                        ihdr.extra < vm->numFuncs) {
+                                        const uint8_t ilk = vm->funcs[ihdr.extra].leafKind;
+                                        if (ilk == CH_LEAF_THIS_GET_PROP || ilk == CH_LEAF_THIS_GET_PROP_LEN ||
+                                            ilk == CH_LEAF_THIS_GET_PROP_ELEM || ilk == CH_LEAF_RET_IMM ||
+                                            ilk == CH_LEAF_RET_INT) {
+                                            willUpgrade = 1;
+                                        }
+                                    }
+                                }
+                                if (!willUpgrade) {
+                                    ((ChFuncMeta *)cfm)->leafKind = CH_LEAF_NONE;
+                                }
+                            } else {
+                                ((ChFuncMeta *)cfm)->leafKind = CH_LEAF_NONE;
+                            }
+                        } else if (cfnId < (1u << 20) && cfm->ics != NULL &&
                                    (lk == CH_LEAF_THIS_BITOP_GLOBAL_SET ||
                                     (lk == CH_LEAF_THIS_MASK_OR_EQ && cfm->leafAux == 1u) ||
                                     lk == CH_LEAF_THIS_SET_PROP_GLOBAL)) {
@@ -3105,7 +3203,7 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_upgrade_leaf_method(CH
                                 newKind = CH_PIC_PROTO_LEAF_FN;
                                 newSlot = cfnId;
                             }
-                        } else {
+                        } else if (lk != CH_LEAF_THIS_DELEGATE_0 && lk != CH_LEAF_THIS_DELEGATE_1) {
                             newKind = CH_PIC_PROTO_LEAF_FN;
                             newSlot = cfnId;
                         }
@@ -3113,7 +3211,7 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_upgrade_leaf_method(CH
                     if (newKind != 0u) {
                         me->slot = newSlot;
                         me->kindEpoch = (epoch << 8) | newKind;
-                        if (OP_OF(ip[-1]) == CH_OP_CALL_METHOD) {
+                        if (OP_OF(ip[-1]) == CH_OP_CALL_METHOD || OP_OF(ip[-1]) == CH_XOP_CALL_METHOD_POLY) {
                             ch_interp_quicken(fm, ip - 1, CH_XOP_CALL_METHOD_LEAF);
                         }
                     }
@@ -3132,7 +3230,8 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_leaf_method(CH_TC_PARAMS)
     const ChFuncMeta *cfm = (const ChFuncMeta *)(raw & ~(uintptr_t)1u);
     if (__builtin_expect((raw & (uintptr_t)1u) == 0u && vm->jitEnabled == 0u &&
             ics != NULL && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0u &&
-            (OP_OF(ip[-1]) == CH_OP_CALL_METHOD || OP_OF(ip[-1]) == CH_XOP_CALL_METHOD_LEAF), 0)) {
+            (OP_OF(ip[-1]) == CH_OP_CALL_METHOD || OP_OF(ip[-1]) == CH_XOP_CALL_METHOD_LEAF ||
+             OP_OF(ip[-1]) == CH_XOP_CALL_METHOD_POLY), 0)) {
         CH_TC_TAIL(ch_tc_upgrade_leaf_method);
     }
     fp = vm->fp;
@@ -3446,11 +3545,64 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_method_general(CH_TC_PARA
     const uint8_t argc = C_OF(w);
     const uint64_t thisVal = regs[reg];
     uint32_t clOff;
-    const int mres = ch_interp_get_method_closure_off(vm, cage, vm->picEpoch, thisVal, &ics[ip[0] >> 16], &clOff);
+    ChPic4 *const ic = &ics[ip[0] >> 16];
+    const int mres = ch_interp_get_method_closure_off(vm, cage, vm->picEpoch, thisVal, ic, &clOff);
     if (__builtin_expect(mres == 0, 0)) {
         CH_TC_TAIL(ch_tc_call_method_slow);
     }
+    if (mres == 1 && vm->jitEnabled == 0u && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0u &&
+        OP_OF(ip[-1]) == CH_OP_CALL_METHOD &&
+        ic->entries[1].kindEpoch == ((vm->picEpoch << 8) | CH_PIC_PROTO_METHOD)) {
+        ch_interp_quicken(fm, ip - 1, CH_XOP_CALL_METHOD_POLY);
+    }
     CH_TC_PUSH_CLOSURE_OFF_FAST_EX(clOff, thisVal, dst, (uint8_t)(reg + 1u), argc, ip + 1, ch_tc_call_method_slow, ch_tc_call_leaf_method, (uint32_t)(mres == 2));
+}
+
+/* Tail-called from ch_tc_x_call_method_leaf with clOff packed into `fp` (caller's fp is vm->fp)
+ * when a polymorphic site mixes CH_PIC_PROTO_LEAF_* and CH_PIC_PROTO_METHOD entries. */
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_push_method_cl(CH_TC_PARAMS) {
+    const uint32_t clOff = (uint32_t)(uintptr_t)fp;
+    fp = vm->fp;
+    const uint32_t reg = B_OF(w);
+    CH_TC_PUSH_CLOSURE_OFF_FAST_EX(clOff, regs[reg], A_OF(w), reg + 1u, C_OF(w), ip + 1, ch_tc_call_method_slow, ch_tc_call_leaf_method, 0u);
+}
+
+/* Quickened 2..4-way polymorphic prototype method dispatch (CH_PIC_PROTO_METHOD across entries 0..3):
+ * probes all 4 (shapeId, protoOff) entries inline without bouncing through ch_tc_call_method_general. */
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_poly(CH_TC_PARAMS) {
+    if (__builtin_expect(ics == NULL, 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+    const uint32_t reg = B_OF(w);
+    const uint64_t thisVal = regs[reg];
+    CH_TC_OBJECT_OFF(off, thisVal, CH_TC_TAIL(ch_tc_call_method_slow))
+    ChObjectCell oc;
+    memcpy(&oc, cage + off, sizeof(oc));
+    if (__builtin_expect(oc.header.kind != CH_CELL_OBJECT, 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+    const uint64_t wantKey = (uint64_t)oc.header.extra | ((uint64_t)oc.proto << 32);
+    const uint32_t wantKe = (vm->picEpoch << 8) | CH_PIC_PROTO_METHOD;
+    const ChPic4 *const ic = &ics[ip[0] >> 16];
+    const ChPicEntry *e = &ic->entries[0];
+    uint64_t ek;
+    memcpy(&ek, e, 8);
+    if (ek != wantKey) {
+        memcpy(&ek, &ic->entries[1], 8);
+        if (ek == wantKey) {
+            e = &ic->entries[1];
+        } else {
+            memcpy(&ek, &ic->entries[2], 8);
+            if (ek == wantKey) {
+                e = &ic->entries[2];
+            } else {
+                memcpy(&ek, &ic->entries[3], 8);
+                if (ek == wantKey) {
+                    e = &ic->entries[3];
+                } else {
+                    CH_TC_TAIL(ch_tc_call_method_general);
+                }
+            }
+        }
+    }
+    if (__builtin_expect(e->kindEpoch != wantKe, 0)) CH_TC_TAIL(ch_tc_call_method_general);
+    CH_TC_PUSH_CLOSURE_OFF_FAST_EX(e->slot, thisVal, A_OF(w), reg + 1u, C_OF(w), ip + 1, ch_tc_call_method_slow, ch_tc_call_leaf_method, 0u);
 }
 
 /* A call of a prototype method that the first entry of the cache has (CH_PIC_PROTO_METHOD: an old
@@ -4093,22 +4245,21 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_leaf(CH_TC_PARAM
             if (__builtin_expect((((uint64_t)(cfm->pad1 ^ (uint16_t)vm->padFast)) | (uintptr_t)cfm->aotFn) != 0u || cfm->ics == NULL, 0)) {
                 CH_TC_TAIL(ch_tc_call_method_slow);
             }
-            uint32_t sv;
+            uint32_t sv, gSv;
             memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)pSlot * 4u, 4);
-            if (__builtin_expect((sv & CH_STAG_MASK) == CH_STAG_SMI, 1)) {
+            if (__builtin_expect((sv & CH_STAG_MASK) == CH_STAG_SMI &&
+                                 ch_tc_get_global_sv_inline(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv,
+                                                            &cfm->ics[cfm->code[4] >> 16], &gSv) &&
+                                 (gSv & CH_STAG_MASK) == CH_STAG_SMI, 1)) {
                 const int32_t li = (int32_t)sv >> 3;
-                uint64_t gVal;
-                if (__builtin_expect(ch_tc_get_global_inline(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv,
-                                                             &cfm->ics[cfm->code[4] >> 16], &gVal) && ch_is_number(gVal), 1)) {
-                    const int32_t gi = ch_interp_to_i32(ch_u64_to_f64(gVal));
-                    const int32_t res = (cfm->leafAux != 0u) ? (li & gi) : (li | gi);
-                    if (__builtin_expect(((int32_t)((uint32_t)res << 3) >> 3) == res, 1)) {
-                        const uint32_t nsv = ((uint32_t)res << 3) | CH_STAG_SMI;
-                        memcpy(cage + off + sizeof(ChObjectCell) + (size_t)pSlot * 4u, &nsv, 4);
-                        regs[dst] = CH_ETAG_UNDEFINED;
-                        ip++;
-                        CH_TC_DISPATCH();
-                    }
+                const int32_t gi = (int32_t)gSv >> 3;
+                const int32_t res = (cfm->leafAux != 0u) ? (li & gi) : (li | gi);
+                if (__builtin_expect(((int32_t)((uint32_t)res << 3) >> 3) == res, 1)) {
+                    const uint32_t nsv = ((uint32_t)res << 3) | CH_STAG_SMI;
+                    memcpy(cage + off + sizeof(ChObjectCell) + (size_t)pSlot * 4u, &nsv, 4);
+                    regs[dst] = CH_ETAG_UNDEFINED;
+                    ip++;
+                    CH_TC_DISPATCH();
                 }
             }
             CH_TC_TAIL(ch_tc_call_method_slow);
@@ -4119,24 +4270,23 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_leaf(CH_TC_PARAM
             if (__builtin_expect((((uint64_t)(cfm->pad1 ^ (uint16_t)vm->padFast)) | (uintptr_t)cfm->aotFn) != 0u || cfm->ics == NULL, 0)) {
                 CH_TC_TAIL(ch_tc_call_method_slow);
             }
-            uint32_t sv;
+            uint32_t sv, g1Sv, g2Sv;
             memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)pSlot * 4u, 4);
-            if (__builtin_expect((sv & CH_STAG_MASK) == CH_STAG_SMI, 1)) {
-                const int32_t pv = (int32_t)sv >> 3;
-                uint64_t g1Val, g2Val;
-                if (__builtin_expect(ch_tc_get_global_inline(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv,
-                                                             &cfm->ics[cfm->code[4] >> 16], &g1Val) && ch_is_number(g1Val), 1)) {
-                    if ((pv & ch_interp_to_i32(ch_u64_to_f64(g1Val))) != 0) {
-                        regs[dst] = CH_ETAG_TRUE;
-                        ip++;
-                        CH_TC_DISPATCH();
-                    }
-                    if (__builtin_expect(ch_tc_get_global_inline(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv,
-                                                                 &cfm->ics[cfm->code[12] >> 16], &g2Val) && ch_is_number(g2Val), 1)) {
-                        regs[dst] = ((double)pv == ch_u64_to_f64(g2Val)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
-                        ip++;
-                        CH_TC_DISPATCH();
-                    }
+            if (__builtin_expect((sv & CH_STAG_MASK) == CH_STAG_SMI &&
+                                 ch_tc_get_global_sv_inline(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv,
+                                                            &cfm->ics[cfm->code[4] >> 16], &g1Sv) &&
+                                 (g1Sv & CH_STAG_MASK) == CH_STAG_SMI, 1)) {
+                if ((((int32_t)sv >> 3) & ((int32_t)g1Sv >> 3)) != 0) {
+                    regs[dst] = CH_ETAG_TRUE;
+                    ip++;
+                    CH_TC_DISPATCH();
+                }
+                if (__builtin_expect(ch_tc_get_global_sv_inline(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv,
+                                                                &cfm->ics[cfm->code[12] >> 16], &g2Sv) &&
+                                     (g2Sv & CH_STAG_MASK) == CH_STAG_SMI, 1)) {
+                    regs[dst] = (sv == g2Sv) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+                    ip++;
+                    CH_TC_DISPATCH();
                 }
             }
             CH_TC_TAIL(ch_tc_call_method_slow);
@@ -4150,26 +4300,149 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_leaf(CH_TC_PARAM
             if (__builtin_expect((((uint64_t)(cfm->pad1 ^ (uint16_t)vm->padFast)) | (uintptr_t)cfm->aotFn) != 0u || cfm->ics == NULL, 0)) {
                 CH_TC_TAIL(ch_tc_call_method_slow);
             }
-            uint64_t gVal;
-            uint32_t nsv;
-            if (__builtin_expect(ch_tc_get_global_inline(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv,
-                                                         &cfm->ics[cfm->code[2] >> 16], &gVal) &&
-                                 ch_interp_pack_sv_noalloc(gVal, &nsv), 1)) {
-                if (__builtin_expect(!((oc.header.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN &&
-                                       ch_sv_is_barrier_ptr(vm->barrierLimit, nsv)), 1)) {
-                    memcpy(cage + off + sizeof(ChObjectCell) + (size_t)pSlot * 4u, &nsv, 4);
-                    regs[dst] = CH_ETAG_UNDEFINED;
-                    ip++;
-                    CH_TC_DISPATCH();
+            uint32_t gSv;
+            if (__builtin_expect(ch_tc_get_global_sv_inline(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv,
+                                                            &cfm->ics[cfm->code[2] >> 16], &gSv) &&
+                                 gSv != CH_SV_EMPTY && (gSv & CH_STAG_MASK) != CH_STAG_BOXED_DOUBLE &&
+                                 !((oc.header.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN &&
+                                   ch_sv_is_barrier_ptr(vm->barrierLimit, gSv)), 1)) {
+                memcpy(cage + off + sizeof(ChObjectCell) + (size_t)pSlot * 4u, &gSv, 4);
+                regs[dst] = CH_ETAG_UNDEFINED;
+                ip++;
+                CH_TC_DISPATCH();
+            }
+            CH_TC_TAIL(ch_tc_call_method_slow);
+        }
+        case CH_PIC_PROTO_LEAF_TERNARY: {
+            const ChFuncMeta *cfm = &vm->funcs[slot & 0x1ffffu];
+            if (__builtin_expect((((uint64_t)(cfm->pad1 ^ (uint16_t)vm->padFast)) | (uintptr_t)cfm->aotFn) != 0u || cfm->ics == NULL, 0)) {
+                CH_TC_TAIL(ch_tc_call_method_slow);
+            }
+            uint32_t svCond, gSv;
+            memcpy(&svCond, cage + off + sizeof(ChObjectCell) + (size_t)(slot >> 27) * 4u, 4);
+            if (__builtin_expect((svCond & CH_STAG_MASK) == CH_STAG_SMI &&
+                                 ch_tc_get_global_sv_inline(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv,
+                                                            &cfm->ics[cfm->code[4] >> 16], &gSv) &&
+                                 (gSv & CH_STAG_MASK) == CH_STAG_OBJECT && gSv != 0u, 1)) {
+                ChCellHeader gh;
+                memcpy(&gh, cage + gSv, sizeof(gh));
+                const ChPicEntry *ge = &cfm->ics[cfm->code[6] >> 16].entries[0];
+                if (__builtin_expect(gh.kind == CH_CELL_OBJECT && ge->shapeId == gh.extra &&
+                                     (ge->kindEpoch & 0xffu) == CH_PIC_OWN_INLINE, 1)) {
+                    uint32_t svGp;
+                    memcpy(&svGp, cage + gSv + sizeof(ChObjectCell) + (size_t)ge->slot * 4u, 4);
+                    if (__builtin_expect((svGp & CH_STAG_MASK) == CH_STAG_SMI, 1)) {
+                        const int takeTrue = (svCond == svGp) ^ (int)cfm->leafAux;
+                        const uint32_t resSlot = takeTrue ? ((slot >> 22) & 31u) : ((slot >> 17) & 31u);
+                        uint32_t svRes;
+                        memcpy(&svRes, cage + off + sizeof(ChObjectCell) + (size_t)resSlot * 4u, 4);
+                        regs[dst] = ch_unpack_sv_hot(cage, svRes);
+                        ip++;
+                        CH_TC_DISPATCH();
+                    }
+                }
+            }
+            CH_TC_TAIL(ch_tc_call_method_slow);
+        }
+        case CH_PIC_PROTO_LEAF_CMP_GLOB_PROP: {
+            const uint32_t pSlot = slot >> 20;
+            const ChFuncMeta *cfm = &vm->funcs[slot & 0xfffffu];
+            if (__builtin_expect((((uint64_t)(cfm->pad1 ^ (uint16_t)vm->padFast)) | (uintptr_t)cfm->aotFn) != 0u || cfm->ics == NULL, 0)) {
+                CH_TC_TAIL(ch_tc_call_method_slow);
+            }
+            uint32_t svCond, gSv;
+            memcpy(&svCond, cage + off + sizeof(ChObjectCell) + (size_t)pSlot * 4u, 4);
+            if (__builtin_expect((svCond & CH_STAG_MASK) == CH_STAG_SMI &&
+                                 ch_tc_get_global_sv_inline(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv,
+                                                            &cfm->ics[cfm->code[4] >> 16], &gSv) &&
+                                 (gSv & CH_STAG_MASK) == CH_STAG_OBJECT && gSv != 0u, 1)) {
+                ChCellHeader gh;
+                memcpy(&gh, cage + gSv, sizeof(gh));
+                const ChPicEntry *ge = &cfm->ics[cfm->code[6] >> 16].entries[0];
+                if (__builtin_expect(gh.kind == CH_CELL_OBJECT && ge->shapeId == gh.extra &&
+                                     (ge->kindEpoch & 0xffu) == CH_PIC_OWN_INLINE, 1)) {
+                    uint32_t svGp;
+                    memcpy(&svGp, cage + gSv + sizeof(ChObjectCell) + (size_t)ge->slot * 4u, 4);
+                    if (__builtin_expect((svGp & CH_STAG_MASK) == CH_STAG_SMI, 1)) {
+                        const int cond = (svCond == svGp) ^ (int)(cfm->leafAux & 1u);
+                        regs[dst] = cond ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+                        ip++;
+                        CH_TC_DISPATCH();
+                    }
+                }
+            }
+            CH_TC_TAIL(ch_tc_call_method_slow);
+        }
+        case CH_PIC_PROTO_LEAF_DELEGATE: {
+            const uint32_t pSlot = slot >> 20;
+            const ChFuncMeta *cfm = &vm->funcs[slot & 0xfffffu];
+            if (__builtin_expect((((uint64_t)(cfm->pad1 ^ (uint16_t)vm->padFast)) | (uintptr_t)cfm->aotFn) != 0u || cfm->ics == NULL, 0)) {
+                CH_TC_TAIL(ch_tc_call_method_slow);
+            }
+            uint32_t svInner;
+            memcpy(&svInner, cage + off + sizeof(ChObjectCell) + (size_t)pSlot * 4u, 4);
+            if (__builtin_expect((svInner & CH_STAG_MASK) == CH_STAG_OBJECT && svInner != 0u, 1)) {
+                ChObjectCell ioc;
+                memcpy(&ioc, cage + svInner, sizeof(ioc));
+                if (__builtin_expect(ioc.header.kind == CH_CELL_OBJECT, 1)) {
+                    const int isArg1 = (cfm->leafKind == CH_LEAF_THIS_DELEGATE_1);
+                    const uint32_t innerIcIdx = isArg1 ? (cfm->code[5] >> 16) : (cfm->code[4] >> 16);
+                    const ChPicEntry *ie = &cfm->ics[innerIcIdx].entries[0];
+                    uint64_t iek;
+                    memcpy(&iek, ie, 8);
+                    const uint64_t iWantKey = (uint64_t)ioc.header.extra | ((uint64_t)ioc.proto << 32);
+                    const uint32_t ike = ie->kindEpoch;
+                    if (__builtin_expect(iek == iWantKey && (ike >> 8) == vm->picEpoch, 1)) {
+                        const uint32_t ikind = ike & 0xffu;
+                        const uint32_t islot = ie->slot;
+                        if (ikind == CH_PIC_PROTO_LEAF_PROP_LEN) {
+                            uint32_t svArr;
+                            memcpy(&svArr, cage + svInner + sizeof(ChObjectCell) + (size_t)islot * 4u, 4);
+                            if (__builtin_expect((svArr & CH_STAG_MASK) == CH_STAG_OBJECT && svArr != 0u, 1)) {
+                                ChCellHeader ah;
+                                memcpy(&ah, cage + svArr, sizeof(ah));
+                                if (__builtin_expect(ah.kind == CH_CELL_ARRAY, 1)) {
+                                    regs[dst] = ch_f64_to_u64_nonan((double)ah.extra);
+                                    ip++;
+                                    CH_TC_DISPATCH();
+                                }
+                            }
+                        } else if (ikind == CH_PIC_PROTO_LEAF_PROP_ELEM) {
+                            uint32_t svArr;
+                            memcpy(&svArr, cage + svInner + sizeof(ChObjectCell) + (size_t)islot * 4u, 4);
+                            if (__builtin_expect((svArr & CH_STAG_MASK) == CH_STAG_OBJECT && svArr != 0u, 1)) {
+                                const uint64_t idxVal = (isArg1 && C_OF(w) >= 1u)
+                                    ? regs[(uint8_t)(reg + 1u)] : CH_ETAG_UNDEFINED;
+                                uint64_t out;
+                                if (__builtin_expect(ch_get_elem_sv_array_fast(cage, CH_PTAG_OBJECT | (uint64_t)svArr, idxVal, &out), 1)) {
+                                    regs[dst] = out;
+                                    ip++;
+                                    CH_TC_DISPATCH();
+                                }
+                            }
+                        } else if (ikind == CH_PIC_PROTO_LEAF_PROP) {
+                            uint32_t svRes;
+                            memcpy(&svRes, cage + svInner + sizeof(ChObjectCell) + (size_t)islot * 4u, 4);
+                            regs[dst] = ch_unpack_sv_hot(cage, svRes);
+                            ip++;
+                            CH_TC_DISPATCH();
+                        } else if (ikind == CH_PIC_PROTO_LEAF_CONST) {
+                            regs[dst] = ch_unpack_sv_hot(cage, islot);
+                            ip++;
+                            CH_TC_DISPATCH();
+                        }
+                    }
                 }
             }
             CH_TC_TAIL(ch_tc_call_method_slow);
         }
         case CH_PIC_PROTO_METHOD:
+            fp = (ChCallFrame *)(uintptr_t)slot;
+            CH_TC_TAIL(ch_tc_push_method_cl);
         case CH_PIC_PROTO_INLINE:
         case CH_PIC_PROTO_DEEP_INLINE:
         case CH_PIC_PROTO_OVERFLOW:
-            CH_TC_TAIL(ch_tc_call_method);
+            CH_TC_TAIL(ch_tc_call_method_general);
         default:
             CH_TC_TAIL(ch_tc_call_method_slow);
     }
@@ -7633,6 +7906,7 @@ static const ChTcHandler ch_tc_dispatch[CH_XOP_COUNT] = {
     [CH_XOP_CALL_METHOD_MAP_SET] = ch_tc_x_call_method_map_set,
     [CH_XOP_CALL_METHOD_STATIC] = ch_tc_x_call_method_static,
     [CH_XOP_CALL_METHOD_LEAF] = ch_tc_x_call_method_leaf,
+    [CH_XOP_CALL_METHOD_POLY] = ch_tc_x_call_method_poly,
     [CH_XOP_CALL_BUILTIN] = ch_tc_x_call_builtin,
     [CH_XOP_CALL_ASYNC] = ch_tc_x_call_async,
     [CH_XOP_GET_ELEM_BYVAL] = ch_tc_x_get_elem_byval,

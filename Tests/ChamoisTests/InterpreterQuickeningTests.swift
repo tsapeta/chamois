@@ -1800,4 +1800,156 @@ struct InterpreterQuickeningTests {
         canonical[3] = source[3]
         #expect(canonical == source)
     }
+
+    @Test("Inline ternary/cmp-global/delegate leaf methods, polymorphic CALL_METHOD_POLY, and nursery CH_PIC_PROTO_METHOD")
+    func testTernaryDelegateAndPolyMethodQuickening() throws {
+        let js = #"""
+        var Dir = { NONE: 0, FWD: 1, BWD: -1 };
+        function Node(v1, v2, dir) {
+            this.v1 = v1;
+            this.v2 = v2;
+            this.direction = dir;
+        }
+        Node.prototype.input = function() {
+            return (this.direction == Dir.FWD) ? this.v1 : this.v2;
+        };
+        Node.prototype.output = function() {
+            return (this.direction == Dir.FWD) ? this.v2 : this.v1;
+        };
+        Node.prototype.isSatisfied = function() {
+            return this.direction != Dir.NONE;
+        };
+        Node.prototype.isForwardStrict = function() {
+            return this.direction === Dir.FWD;
+        };
+
+        // Warm ternary with ONLY the true branch first (verifies untaken false branch slot lookup).
+        var nFwd = new Node("in1", "out1", Dir.FWD);
+        var nBwd = new Node("in2", "out2", Dir.BWD);
+        var nNone = new Node("in3", "out3", Dir.NONE);
+        function readPair(n) {
+            return n.input() + ":" + n.output() + ":" + n.isSatisfied() + ":" + n.isForwardStrict();
+        }
+        var r1 = "";
+        for (var i = 0; i < 40; i++) r1 = readPair(nFwd);
+        var r2 = readPair(nBwd);
+        var r3 = readPair(nNone);
+
+        // Mutate Dir.FWD to a string (loose == true, strict === false) and then to a boxed float.
+        Dir.FWD = "1";
+        var r4 = readPair(nFwd);
+        Dir.FWD = 1.5;
+        nFwd.direction = 1.5;
+        var r5 = readPair(nFwd);
+        // Replace Dir global completely.
+        Dir = { NONE: 0, FWD: 9, BWD: -1 };
+        nFwd.direction = 9;
+        var r6 = readPair(nFwd);
+
+        // Define an accessor on a new instance (transitions shape, must bypass CH_PIC_PROTO_LEAF_TERNARY).
+        var nAcc = new Node("a", "b", 9);
+        Object.defineProperty(nAcc, "v1", { get: function() { return "getter-v1"; } });
+        var r7 = readPair(nAcc);
+
+        // 1-hop delegating container methods (0-arg, 1-arg, prop, const, and non-leaf fallback).
+        function Bag(arr) { this.elms = arr; this.tag = "bag"; }
+        Bag.prototype.size = function() { return this.elms.length; };
+        Bag.prototype.at = function(idx) { return this.elms[idx]; };
+        Bag.prototype.getTag = function() { return this.tag; };
+        Bag.prototype.kind = function() { return 42; };
+        Bag.prototype.heavy = function(x) { var s = x; for (var k = 0; k < 3; k++) s += k; return s; };
+
+        function Wrapper(bag) { this.v = bag; }
+        Wrapper.prototype.size = function() { return this.v.size(); };
+        Wrapper.prototype.itemAt = function(i) { return this.v.at(i); };
+        Wrapper.prototype.tag = function() { return this.v.getTag(); };
+        Wrapper.prototype.kind = function() { return this.v.kind(); };
+        Wrapper.prototype.wrongArgAt = function() { return this.v.at(); };
+        Wrapper.prototype.heavy = function(x) { return this.v.heavy(x); };
+
+        var w = new Wrapper(new Bag([10, 20, 30]));
+        function runWrapper(wr, i) {
+            return wr.size() + "," + wr.itemAt(i) + "," + wr.tag() + "," + wr.kind() + "," +
+                   String(wr.wrongArgAt(0)) + "," + wr.heavy(i);
+        }
+        var d1 = "";
+        for (var i = 0; i < 40; i++) d1 = runWrapper(w, i % 3);
+        // Mutate inner prototype method after quickening.
+        var origAt = Bag.prototype.at;
+        Bag.prototype.at = function(i) { return this.elms[i] * 100; };
+        var d2 = runWrapper(w, 1);
+        Bag.prototype.at = origAt;
+        // Replace inner object with a different prototype.
+        var w2 = new Wrapper({ size: function() { return 99; }, at: function(i) { return i + 500; },
+                               getTag: function() { return "custom"; }, kind: function() { return -1; },
+                               heavy: function(x) { return x * 2; } });
+        var d3 = runWrapper(w2, 2);
+
+        // Polymorphic 4-way + 5th megamorphic promotion + mixed leaf/non-leaf site (nursery closures).
+        function T1(a) { this.a = a; }
+        T1.prototype.run = function(x) { return this.a + x; };
+        function T2(a, b) { this.a = a; this.b = b; }
+        T2.prototype.run = function(x) { return this.a * 2 + this.b + x; };
+        function T3(a, b, c) { this.a = a; this.b = b; this.c = c; }
+        T3.prototype.run = function(x) { return this.a + this.b + this.c + x; };
+        function T4(a) { this.x = a; }
+        T4.prototype.run = function(x) { return this.x - x; };
+        function T5(a) { this.y = a; }
+        T5.prototype.run = function(x) { return this.y * x; };
+
+        var tasks = [new T1(1), new T2(2, 3), new T3(4, 5, 6), new T4(20)];
+        function dispatchPoly(list) {
+            var sum = 0;
+            for (var i = 0; i < 40; i++) sum += list[i % list.length].run(i & 3);
+            return sum;
+        }
+        var p1 = dispatchPoly(tasks);
+        // 5th shape promotes CH_XOP_CALL_METHOD_POLY -> CH_XOP_CALL_METHOD_MEGA.
+        tasks.push(new T5(7));
+        var p2 = dispatchPoly(tasks);
+
+        // Mixed leaf (empty void return undefined) + non-leaf polymorphic site.
+        function MLeaf() { this.v = 1; }
+        MLeaf.prototype.exec = function() {};
+        function MWork(v) { this.v = v; }
+        MWork.prototype.exec = function() { this.v += 2; return this.v; };
+        var ml = new MLeaf(), mw = new MWork(10);
+        function runMixed(o) { return o.exec(); }
+        var mixSum = 0;
+        for (var i = 0; i < 40; i++) {
+            var r = runMixed((i & 1) === 0 ? ml : mw);
+            if (r !== undefined) mixSum += r;
+        }
+
+        // CH_PIC_PROTO_LEAF_SET_GLOB must NOT alias a boxed double cell (CH_FLAG_BOXED_OWNED).
+        var gBoxed = 1.5;
+        function Holder() { this.val = 0; }
+        Holder.prototype.copyGlobal = function() { this.val = gBoxed; };
+        var h = new Holder();
+        for (var i = 0; i < 40; i++) h.copyGlobal();
+        h.val = 9.25;
+        var boxedOk = (gBoxed === 1.5 && h.val === 9.25);
+
+        [r1, r2, r3, r4, r5, r6, r7, d1, d2, d3, p1, p2, mixSum, boxedOk].join(" | ");
+        """#
+        let expected = [
+            "in1:out1:true:true",
+            "out2:in2:true:false",
+            "out3:in3:false:false",
+            "in1:out1:true:false",
+            "in1:out1:true:true",
+            "in1:out1:true:true",
+            "getter-v1:b:true:true",
+            "3,10,bag,42,undefined,3",
+            "3,2000,bag,42,NaN,4",
+            "99,502,custom,-1,NaN,4",
+            "430",
+            "452",
+            "620",
+            "true",
+        ].joined(separator: " | ")
+        for out in try runModes(js) {
+            #expect(out == expected)
+        }
+    }
 }

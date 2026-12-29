@@ -212,9 +212,12 @@ static inline __attribute__((always_inline)) int ch_interp_array_index(double kd
 #define CH_PIC_PROTO_LEAF_FN         37u
 #define CH_PIC_PROTO_LEAF_SET_ARG0   38u
 #define CH_PIC_PROTO_LEAF_INC_PROP   39u
-#define CH_PIC_PROTO_LEAF_BITOP_GLOB 40u
-#define CH_PIC_PROTO_LEAF_MASK_OR_EQ 41u
-#define CH_PIC_PROTO_LEAF_SET_GLOB   42u
+#define CH_PIC_PROTO_LEAF_BITOP_GLOB    40u
+#define CH_PIC_PROTO_LEAF_MASK_OR_EQ    41u
+#define CH_PIC_PROTO_LEAF_SET_GLOB      42u
+#define CH_PIC_PROTO_LEAF_TERNARY       43u
+#define CH_PIC_PROTO_LEAF_CMP_GLOB_PROP 44u
+#define CH_PIC_PROTO_LEAF_DELEGATE      45u
 
 /* Interpreter-only SmallValue unpack: all 8 tags stay inline so hot preserve_none handlers never
  * emit out-of-line ch_unpack_sv calls, and CH_STAG_BOXED_DOUBLE reads canonical bits directly
@@ -514,10 +517,16 @@ static inline __attribute__((always_inline)) int ch_interp_mega_method_closure_o
     memcpy(&sv, cage + holder + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
     if (__builtin_expect((sv & CH_STAG_MASK) != CH_STAG_CLOSURE, 0)) return 0;
     const uint32_t clOff = sv & ~7u;
-    if (vm->jitEnabled == 0u && clOff != 0u &&
-        (cage[clOff + offsetof(ChCellHeader, flags)] & (CH_FLAG_OLD_GEN | CH_FLAG_CLASS_CTOR)) == CH_FLAG_OLD_GEN) {
-        me->slot = clOff;
-        me->kindEpoch = (epoch << 8) | CH_PIC_PROTO_METHOD;
+    if (vm->jitEnabled == 0u && clOff != 0u) {
+        ChCellHeader ch;
+        memcpy(&ch, cage + clOff, sizeof(ch));
+        if ((ch.flags & CH_FLAG_CLASS_CTOR) == 0u && (ch.extra & CH_UNMAT_FN_BIT) == 0u) {
+            if ((ch.flags & CH_FLAG_OLD_GEN) == 0u) {
+                ((ChVmState *)vm)->hasNurseryMethodInPIC = 1u;
+            }
+            me->slot = clOff;
+            me->kindEpoch = (epoch << 8) | CH_PIC_PROTO_METHOD;
+        }
     }
     *outClOff = clOff;
     return 1;
@@ -616,10 +625,16 @@ static inline __attribute__((always_inline)) int ch_interp_get_method_closure_of
     }
     if (__builtin_expect((sv & CH_STAG_MASK) != CH_STAG_CLOSURE, 0)) return 0;
     const uint32_t clOff = sv & ~7u;
-    if (isProto && vm->jitEnabled == 0u && clOff != 0u &&
-        (cage[clOff + offsetof(ChCellHeader, flags)] & (CH_FLAG_OLD_GEN | CH_FLAG_CLASS_CTOR)) == CH_FLAG_OLD_GEN) {
-        e0->slot = clOff;
-        e0->kindEpoch = (epoch << 8) | CH_PIC_PROTO_METHOD;
+    if (isProto && vm->jitEnabled == 0u && clOff != 0u) {
+        ChCellHeader ch;
+        memcpy(&ch, cage + clOff, sizeof(ch));
+        if ((ch.flags & CH_FLAG_CLASS_CTOR) == 0u && (ch.extra & CH_UNMAT_FN_BIT) == 0u) {
+            if ((ch.flags & CH_FLAG_OLD_GEN) == 0u) {
+                ((ChVmState *)vm)->hasNurseryMethodInPIC = 1u;
+            }
+            e0->slot = clOff;
+            e0->kindEpoch = (epoch << 8) | CH_PIC_PROTO_METHOD;
+        }
     }
     *outClOff = clOff;
     return isProto ? 1 : 2;
@@ -739,10 +754,16 @@ static inline __attribute__((always_inline)) int ch_interp_get_prop_proto_fast(
     }
     if ((sv & CH_STAG_MASK) == CH_STAG_CLOSURE) {
         const uint32_t clOff = sv & ~7u;
-        if (vm->jitEnabled == 0u && clOff != 0u &&
-            (cage[clOff + offsetof(ChCellHeader, flags)] & (CH_FLAG_OLD_GEN | CH_FLAG_CLASS_CTOR)) == CH_FLAG_OLD_GEN) {
-            e0->slot = clOff;
-            e0->kindEpoch = (epoch << 8) | CH_PIC_PROTO_METHOD;
+        if (vm->jitEnabled == 0u && clOff != 0u) {
+            ChCellHeader ch;
+            memcpy(&ch, cage + clOff, sizeof(ch));
+            if ((ch.flags & CH_FLAG_CLASS_CTOR) == 0u && (ch.extra & CH_UNMAT_FN_BIT) == 0u) {
+                if ((ch.flags & CH_FLAG_OLD_GEN) == 0u) {
+                    ((ChVmState *)vm)->hasNurseryMethodInPIC = 1u;
+                }
+                e0->slot = clOff;
+                e0->kindEpoch = (epoch << 8) | CH_PIC_PROTO_METHOD;
+            }
         }
         *outVal = CH_PTAG_CLOSURE | (uint64_t)clOff;
         return 1;
@@ -751,14 +772,15 @@ static inline __attribute__((always_inline)) int ch_interp_get_prop_proto_fast(
     return 1;
 }
 
-/* Always-inline global PIC lookup for spill-free tail-call handlers (ch_tc_get_global and leaves). */
-static inline __attribute__((always_inline)) int ch_tc_get_global_inline(
+/* Always-inline global PIC lookup returning raw SmallValue (no double/tag unpack) for
+ * spill-free leaf handlers in ch_tc_x_call_method_leaf. */
+static inline __attribute__((always_inline)) int ch_tc_get_global_sv_inline(
     const uint8_t *cage,
     uint32_t epoch,
     uint32_t globalOff,
     uint32_t globalLexOff,
     const ChPic4 *ic,
-    uint64_t *outVal
+    uint32_t *outSv
 ) {
     const ChPicEntry *e0 = &ic->entries[0];
     const uint32_t ke = e0->kindEpoch;
@@ -792,6 +814,21 @@ static inline __attribute__((always_inline)) int ch_tc_get_global_inline(
     } else {
         return 0;
     }
+    *outSv = sv;
+    return 1;
+}
+
+/* Always-inline global PIC lookup for spill-free tail-call handlers (ch_tc_get_global and leaves). */
+static inline __attribute__((always_inline)) int ch_tc_get_global_inline(
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint32_t globalOff,
+    uint32_t globalLexOff,
+    const ChPic4 *ic,
+    uint64_t *outVal
+) {
+    uint32_t sv;
+    if (__builtin_expect(!ch_tc_get_global_sv_inline(cage, epoch, globalOff, globalLexOff, ic, &sv), 0)) return 0;
     *outVal = ch_unpack_sv_hot(cage, sv);
     return 1;
 }
@@ -11894,6 +11931,10 @@ enum {
     /* Adaptive runtime-quickened direct leaf prototype method site (CH_OP_CALL_METHOD ->
      * CH_XOP_CALL_METHOD_LEAF): resolves CH_PIC_PROTO_LEAF_* entries inline in 6-10 insns. */
     CH_XOP_CALL_METHOD_LEAF,
+    /* Adaptive runtime-quickened 2..4-way polymorphic prototype method site (CH_OP_CALL_METHOD ->
+     * CH_XOP_CALL_METHOD_POLY): probes all 4 CH_PIC_PROTO_METHOD entries inline without bouncing
+     * through ch_tc_call_method -> ch_tc_call_method_general. */
+    CH_XOP_CALL_METHOD_POLY,
     /* Adaptive runtime-quickened direct C builtin call site (CH_OP_CALL -> CH_XOP_CALL_BUILTIN):
      * dispatches pure C builtins and super() construct helpers directly without bouncing through
      * ch_tc_call -> ch_tc_call_slow -> ch_interp_call_native. */
@@ -11982,6 +12023,8 @@ enum {
  *   22: arg0.p = arg1; return undefined
  *   23: return typeof arg0
  *   24: return new G(arg0, arg1) (when G is a 2-prop CH_LEAF_CTOR_SET_PROPS)
+ *   25: return this.p.m() (1-hop zero-arg delegating container method)
+ *   26: return this.p.m(arg0) (1-hop 1-arg delegating container method)
  * Constructor-only kinds (>= 32, never dispatched by normal CALL / CALL_METHOD leaf paths):
  *   33: forwarding `function() { [return] this.<init>.apply(this, arguments); }` wrapper
  *   34: void initializer safe for direct 1-frame dispatch from CH_LEAF_CTOR_APPLY_INIT
@@ -11993,6 +12036,8 @@ enum {
 #define CH_LEAF_ARG0_SET_PROP_ARG1  22u
 #define CH_LEAF_ARG0_TYPEOF         23u
 #define CH_LEAF_NEW_GLOBAL_CTOR_2   24u
+#define CH_LEAF_THIS_DELEGATE_0     25u
+#define CH_LEAF_THIS_DELEGATE_1     26u
 #define CH_LEAF_CTOR_APPLY_INIT     33u
 #define CH_LEAF_CTOR_INIT_VOID      34u
 #define CH_LEAF_PURE                35u
@@ -12097,6 +12142,7 @@ static inline int ch_interp_reg_dead_soon_static(
         case CH_XOP_CALL_METHOD_MAP_SET:
         case CH_XOP_CALL_METHOD_STATIC:
         case CH_XOP_CALL_METHOD_LEAF:
+        case CH_XOP_CALL_METHOD_POLY:
         case CH_XOP_CALL_APPLY_LAZY_ARGS:
             if (dst >= nb && dst <= (uint32_t)nb + (uint32_t)nc) return 0;
             if (na == dst) return 1;
@@ -13851,6 +13897,7 @@ static int32_t chamois_dispatch_run_impl(
         [CH_XOP_CALL_METHOD_MAP_SET] = &&L_x_call_method_map_set,
         [CH_XOP_CALL_METHOD_STATIC] = &&L_x_call_method_static,
         [CH_XOP_CALL_METHOD_LEAF] = &&L_call_method,
+        [CH_XOP_CALL_METHOD_POLY] = &&L_call_method,
         [CH_XOP_CALL_BUILTIN] = &&L_x_call_builtin,
         [CH_XOP_CALL_ASYNC] = &&L_x_call_builtin,
         [CH_XOP_GET_ELEM_BYVAL] = &&L_x_get_elem_byval,
@@ -18358,11 +18405,27 @@ static void ch_interp_classify_leaf_impl(ChFuncMeta *fm) {
             fm->leafKind = CH_LEAF_THIS_GET_PROP_LEN;
             return;
         }
+        /* 10b. return this.p.m() (1-hop zero-arg delegate, e.g. Plan.prototype.size) */
+        if (len >= 6u && OP_OF(code[3]) == CH_OP_CALL_METHOD && B_OF(code[3]) == r1 &&
+            C_OF(code[3]) == 0u && (code[4] >> 16) < numIcs &&
+            OP_OF(code[5]) == CH_OP_RET && A_OF(code[5]) == A_OF(code[3])) {
+            fm->leafKind = CH_LEAF_THIS_DELEGATE_0;
+            return;
+        }
         /* 11. return this.p[arg0] */
         if (numParams >= 1u && len >= 5u && rT != 0u && r1 != 0u &&
             OP_OF(code[3]) == CH_OP_GET_ELEM && B_OF(code[3]) == r1 && C_OF(code[3]) == 0u &&
             OP_OF(code[4]) == CH_OP_RET && A_OF(code[4]) == A_OF(code[3])) {
             fm->leafKind = CH_LEAF_THIS_GET_PROP_ELEM;
+            return;
+        }
+        /* 11b. return this.p.m(arg0) (1-hop 1-arg delegate, e.g. Plan.prototype.constraintAt) */
+        if (numParams >= 1u && len >= 7u && rT != 0u && r1 != 0u &&
+            OP_OF(code[3]) == CH_OP_MOVE && A_OF(code[3]) == (uint8_t)(r1 + 1u) && B_OF(code[3]) == 0u &&
+            OP_OF(code[4]) == CH_OP_CALL_METHOD && B_OF(code[4]) == r1 && C_OF(code[4]) == 1u &&
+            (code[5] >> 16) < numIcs &&
+            OP_OF(code[6]) == CH_OP_RET && A_OF(code[6]) == A_OF(code[4])) {
+            fm->leafKind = CH_LEAF_THIS_DELEGATE_1;
             return;
         }
         /* 12. return ++this.p */
@@ -19495,6 +19558,7 @@ void chamois_interp_unfuse_copy(const uint32_t *src, uint32_t *dst, uint32_t cod
                     case CH_XOP_CALL_METHOD_MAP_SET:
                     case CH_XOP_CALL_METHOD_STATIC:
                     case CH_XOP_CALL_METHOD_LEAF:
+                    case CH_XOP_CALL_METHOD_POLY:
                     case CH_XOP_CALL_APPLY_LAZY_ARGS:
                         canonOp = CH_OP_CALL_METHOD; break;
                     case CH_XOP_CALL_BUILTIN:
