@@ -57,6 +57,10 @@ extension JSVM {
                vm.shapes.lookupSlot(shapeId: shapeId, atomId: vm.internAtom(JSVM.symRawJSON)) != nil {
                 return -1
             }
+            // The elements of an `arguments` object with links to the parameters are in other cells.
+            if vm.mappedArgAtoms.contains(where: { vm.shapes.lookupSlot(shapeId: shapeId, atomId: $0) != nil }) {
+                return -1
+            }
             let entries = vm.shapes.orderedEntries(of: shapeId, enumerableOnly: true)
             // A descriptor has 16-bit slots. Only a dictionary shape can have a larger slot, and
             // then the generic serializer takes the value.

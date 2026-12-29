@@ -2852,8 +2852,9 @@ static int js_needs_host(JsonStringifier *s, uint64_t v) {
         }
         case CH_CELL_ARRAY:
         case CH_CELL_NATIVE_FN:
-        case CH_CELL_TYPED_ARRAY:
             return 0;
+        case CH_CELL_TYPED_ARRAY:
+            return (hdr.flags & CH_FLAG_TA_HAS_PROPS) != 0; /* also named properties */
         default:
             return 1;
     }

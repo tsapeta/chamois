@@ -3878,13 +3878,7 @@ extension JSVM {
                     if let ks = vm.readString(k), seen.insert(UTF8Key(ks)).inserted {
                         let isEnum: Bool
                         if vm.isProxyValue(vm.tempRoot(at: curIdx)) {
-                            if let desc = try vm.getOwnPropertyDescriptorInfo(vm.tempRoot(at: curIdx), key: ks) {
-                                switch desc {
-                                case .data(_, let a), .accessor(_, _, let a): isEnum = a.contains(.enumerable)
-                                }
-                            } else {
-                                isEnum = false
-                            }
+                            isEnum = true // `__ch_for_in_has` asks the proxy when the loop comes to the key
                         } else if let attrs = vm.getOwnPropertyAttrs(vm.tempRoot(at: curIdx), key: ks) {
                             isEnum = attrs.contains(.enumerable)
                         } else {
@@ -3916,8 +3910,14 @@ extension JSVM {
             var cur = obj
             var steps = 0
             while steps < 64 {
-                if vm.isProxyValue(cur) { return .bool(true) }
-                if vm.hasOwnProperty(cur, key: ks) {
+                if vm.isProxyValue(cur) {
+                    let curIdx = vm.pushTempRoot(cur)
+                    switch try vm.getOwnPropertyDescriptorInfo(cur, key: ks) {
+                    case .data(_, let attrs)?, .accessor(_, _, let attrs)?: return .bool(attrs.contains(.enumerable))
+                    case nil: break
+                    }
+                    cur = vm.tempRoot(at: curIdx)
+                } else if vm.hasOwnProperty(cur, key: ks) {
                     if let attrs = vm.getOwnPropertyAttrs(cur, key: ks) {
                         return .bool(attrs.contains(.enumerable))
                     }
