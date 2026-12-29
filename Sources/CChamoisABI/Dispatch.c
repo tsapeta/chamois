@@ -19761,6 +19761,18 @@ static inline uint32_t ch_aot_ready_closure_fn(const ChVmState *vm, uint64_t tar
     return fnId;
 }
 
+// @ref LLP 0004#linked-aot -- most callees of native code are cold while an app starts
+CH_NOINLINE uint32_t chamois_aot_prepare_callee(ChVmState *vm, uint32_t *clOff, uint64_t *thisVal) {
+    uint64_t roots[2] = { CH_PTAG_CLOSURE | (uint64_t)*clOff, *thisVal };
+    ChRootBlock rb = { vm->cRootChain, roots, 2u, 0u };
+    vm->cRootChain = &rb;
+    const uint32_t fnId = ch_interp_prepare_closure_target(vm, NULL, NULL, *clOff, CH_FLAG_CLASS_CTOR, 1);
+    vm->cRootChain = rb.prev;
+    *clOff = ch_as_ptr(roots[0]);
+    *thisVal = roots[1];
+    return fnId;
+}
+
 #include "AotCalls.h"
 
 static int32_t ch_aot_construct_closure(ChVmState *vm, ChCallFrame *fp, uint64_t target, uint64_t newTarget, const uint64_t *args, uint32_t argc, uint64_t *outRet) {

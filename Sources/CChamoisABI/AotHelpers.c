@@ -56,12 +56,16 @@ static inline __attribute__((always_inline)) int32_t ch_aot_closure_call(
 ) {
     ChCellHeader hdr;
     memcpy(&hdr, vm->cageBase + clOff, sizeof(hdr));
-    const uint32_t calleeFnId = hdr.extra;
+    uint32_t calleeFnId = hdr.extra;
     if (__builtin_expect((hdr.flags & CH_FLAG_CLASS_CTOR) != 0 ||
                          (calleeFnId & CH_UNMAT_FN_BIT) != 0 ||
                          calleeFnId >= vm->numFuncs ||
                          vm->funcs[calleeFnId].pad1 != (uint16_t)vm->padFast, 0)) {
-        return ch_slow_call_native(vm, CH_PTAG_CLOSURE | (uint64_t)clOff, thisVal, args, argc, outRet);
+        vm->fp = fp;
+        calleeFnId = chamois_aot_prepare_callee(vm, &clOff, &thisVal);
+        if (calleeFnId == UINT32_MAX) {
+            return ch_slow_call_native(vm, CH_PTAG_CLOSURE | (uint64_t)clOff, thisVal, args, argc, outRet);
+        }
     }
     ChFuncMeta *cfm = &vm->funcs[calleeFnId];
     ChCallFrame *nxt = fp + 1;

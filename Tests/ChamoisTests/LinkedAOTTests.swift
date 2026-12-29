@@ -239,6 +239,9 @@ private struct Update: CustomTestStringConvertible {
 
 private let nurseries = [(2 * 1024 * 1024, false), (4096, false), (32_768, true)]
 
+nonisolated(unsafe) private var closureCalls = 0
+nonisolated(unsafe) private var swiftCallNative: (@convention(c) (UnsafeMutablePointer<ChVmState>?, UInt64, UInt64, UnsafePointer<UInt64>?, UInt32, UnsafeMutablePointer<UInt64>?) -> Int32)!
+
 @Suite("Linked AOT Code")
 struct LinkedAOTTests {
     /// The library for `linkedScript`, which all tests of the updates share.
@@ -469,5 +472,45 @@ struct LinkedAOTTests {
         #expect(vm.aotFunctionCount(for: otherLoaded) == 0)
         #expect(try vm.run(otherLoaded).asNumber == 3)
         withExtendedLifetime(library) {}
+    }
+
+    @Test("native code calls functions that did not run before without Swift")
+    func callsOfColdFunctions() throws {
+        let module = try JSCompiler.compile(#"""
+            const log = [];
+            const add = (a, b) => a + b, first = function (a) { return a + arguments.length; }, rest = (...r) => r.length;
+            const self = { v: 7, get(x) { return this.v + x; } }, fails = (x) => { throw new RangeError("no " + x); };
+            const late = (x) => { const o = { x }; return [o, x].length + o.x; };
+            class K { constructor(x) { this.x = x; } }
+            function run(i, f, ...more) {
+              let r = add(i, 1) + first(i, 2, 3, 4, 5, 6, 7, 8) + rest(i, i, i) + self.get(i) + late(i);
+              if (f) r += f(i, ...more) + f(i);
+              try { fails(i); } catch (e) { r += e.message; }
+              try { K(i); } catch (e) { r += e.name; }
+              return r;
+            }
+            for (let i = 0; i < 7; i++) log.push(run(i, i % 2 ? (a, b, c) => a + (b ?? 1) + (c ?? 2) : undefined, i, i));
+            log.join("|");
+            """#, moduleName: "cold.js")
+        let mask = module.functions.map { $0.name == "run" || $0.isTopLevel }
+        let library = try Self.compile(module, mask: mask)
+        defer { withExtendedLifetime(library) {} }
+        for (nurseryBytes, gcStress) in nurseries {
+            for trustsBytecode in [false, true] {
+                let vm = makeVM(nurseryBytes, gcStress: gcStress, trustsBytecode: trustsBytecode)
+                let loaded = try vm.loadMappedModule(image(module), sourceURL: "cold.js")
+                try vm.registerAOTModule(library.modulePointer, for: loaded)
+                #expect(vm.aotFunctionCount(for: loaded) == 2)
+                closureCalls = 0
+                swiftCallNative = vm.statePtr.pointee.ops.callNative
+                vm.statePtr.pointee.ops.callNative = { state, callee, this, args, count, out in
+                    closureCalls += JSValue(raw: callee).isClosure ? 1 : 0
+                    return swiftCallNative(state, callee, this, args, count, out)
+                }
+                #expect(vm.readString(try vm.run(loaded)) == "21no 0TypeError|32no 1TypeError|29no 2TypeError|48no 3TypeError|37no 4TypeError|64no 5TypeError|45no 6TypeError")
+                // Only the 7 calls of a class without `new` need Swift, for the error.
+                #expect(closureCalls == 7)
+            }
+        }
     }
 }

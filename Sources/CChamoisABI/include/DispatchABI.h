@@ -2914,6 +2914,11 @@ struct ChAotHelpers {
 typedef int32_t (*ChAotNativeFn)(ChVmState *vm, ChCallFrame *fp, uint32_t fnOff, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out);
 extern const ChAotNativeFn chamois_aot_native_table[256];
 int chamois_coll_size(const ChVmState *vm, uint32_t getterId, uint64_t recv, uint64_t *out);
+/* The dense function id of the closure at `*clOff` for a call from native code, also when the function
+ * did not run before or is in the cold tier, or UINT32_MAX when Swift must do the call (class
+ * constructors, functions of a different realm, code that is not valid). A GC updates `*clOff` and
+ * `*thisVal`. The caller sets vm->fp to its own frame. */
+uint32_t chamois_aot_prepare_callee(ChVmState *vm, uint32_t *clOff, uint64_t *thisVal);
 int32_t chamois_aot_call_closure(ChVmState *vm, ChCallFrame *fp, uint32_t nregs, uint32_t clOff, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet);
 uint32_t chamois_ecma_number_to_ascii(double d, uint8_t *out);
 CH_PRESERVE_MOST int chamois_iter_step(ChVmState *vm, uint64_t helper, uint64_t iterVal, uint64_t next, uint64_t *outVal);
