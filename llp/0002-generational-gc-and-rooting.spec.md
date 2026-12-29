@@ -31,6 +31,15 @@ Automatic old-gen collection (`HeapCage.incrementalGCEnabled == true`, the defau
 - **Segregated free lists (`CH_CELL_FREE`) and bitmap-accelerated lazy sweep:** Free spans carry `ChCellHeader(kind: CH_CELL_FREE, flags: CH_FLAG_OLD_GEN, aux: 0, extra: spanBytes)` (a multiple of 8, `>= 8`); spans `>= 16` link via `uint32_t nextFree` at byte offset 8 into 32 size classes (exact 8-byte classes 16..128 B, log-spaced above). `ch_gc_sweep_slice` skips maximal dead 0-bit runs in `markBitmap` 64 granules (512 B) per word via `__builtin_ctzll` without reading dead cell headers from DRAM. During `.sweeping`, `ch_gc_refill_lab` lazily sweeps fresh `>= 1 KiB` spans before draining small fragments or bumping `oldPtr`, preferring medium LABs (`1 KiB ..< 64 KiB`, largest first), then `>= 64 KiB` spans (smallest first so multi-MiB spans stay intact), then `128 B ..< 1 KiB`, then exact/best-fit. Sweeps are skipped when there are no prior free blocks and `< 10%` of `[markBase ..< markCeiling)` died.
 - **Compacting fallback:** If `oldPtr` approaches `oldFromEnd` with less than `nurseryUsed + hostArena + 4096` contiguous reserve even after finishing sweep, `collectMinor` falls back to `collectMajor` (semi-space compaction) so fragmentation never poisons the heap.
 
+## Launch Nursery
+
+`launchNurseryBytes` (`HeapCage`, `JSVM`, `ChJsiRuntimeConfig`) gives a new VM a larger nursery until its first GC, because most cells of an app launch are alive at a GC in the middle of it.
+
+- The cage needs an mmap-backed old generation that can grow to 64 MiB or more, and it uses at most 1/8 of this size. Only `nurseryEnd` has the larger value: `normalNurseryEnd` and `initialNurseryEnd` keep the normal size, so each end of a GC, a compaction, a checkpoint, and a rollback go back to it.
+- The first GC gives the pages above the normal end back to the OS (`discardLaunchNursery`). The adaptive limit `nurseryMaxEnd` does not depend on the launch size.
+- `setHeapLimit` lowers `nurseryEnd` at once, but not below `nurseryPtr`, because the write barrier takes each cell above `nurseryEnd` as old.
+- Forks and VMs from `.chsnap` data start with the normal size. React Native uses 16 MiB at launch and then 6 MiB.
+
 ## Old-Generation Growth
 
 The cage reserves address space for the largest old generation at creation and never moves (`HeapCage.init(nurseryBytes:oldSemiSpaceBytes:maxOldSemiSpaceBytes:)`). So a 32-bit cage offset stays valid when the old generation becomes larger, and C code, AOT modules, and the JIT need no change.

@@ -21,6 +21,8 @@ typedef struct ChJsiRuntimeConfig {
     uint8_t disallowDynamicCode;    // 0 = eval and the Function constructors compile code (default),
                                     // 1 = they throw an EvalError (JSVMConfiguration.allowsDynamicCode = false)
     size_t maxOldSemiSpaceBytes;    // 0 = default (512 MiB, or oldSemiSpaceBytes when larger)
+    size_t launchNurseryBytes;      // Size of the nursery until the first GC, when larger than nurseryBytes
+                                    // (0 = nurseryBytes; at most 1/8 of maxOldSemiSpaceBytes)
 } ChJsiRuntimeConfig;
 
 typedef struct ChJsiHeapInfo {

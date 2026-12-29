@@ -151,6 +151,7 @@ public struct LockedJSVM: @unchecked Sendable {
         nurseryBytes: Int = 2 * 1024 * 1024,
         oldSemiSpaceBytes: Int = 6 * 1024 * 1024,
         maxOldSemiSpaceBytes: Int? = nil,
+        launchNurseryBytes: Int = 0,
         regStackCapacity: Int = 262_144,
         frameStackCapacity: Int = 8_192,
         validateForeignValues: Bool = false
@@ -159,6 +160,7 @@ public struct LockedJSVM: @unchecked Sendable {
             nurseryBytes: nurseryBytes,
             oldSemiSpaceBytes: oldSemiSpaceBytes,
             maxOldSemiSpaceBytes: maxOldSemiSpaceBytes,
+            launchNurseryBytes: launchNurseryBytes,
             regStackCapacity: regStackCapacity,
             frameStackCapacity: frameStackCapacity,
             configuration: JSVMConfiguration(

@@ -355,6 +355,7 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
             nurseryBytes: nursery,
             oldSemiSpaceBytes: oldSpace,
             maxOldSemiSpaceBytes: maxOldSpace,
+            launchNurseryBytes: cfg.launchNurseryBytes,
             configuration: vmConfig
         )
         // eval and Function compile with ChamoisCompile (JSVMConfiguration.allowsDynamicCode).

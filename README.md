@@ -311,6 +311,8 @@ The old generation starts small and grows on demand. The heap reserves address s
 | `chamois --old-mb <n> --max-old-mb <n>` | 128 MiB | 1,024 MiB |
 | JSI (`ChJsiRuntimeConfig.oldSemiSpaceBytes` / `maxOldSemiSpaceBytes`) | 64 MiB | 512 MiB |
 
+An app that starts with a large script can delay its first collection: `JSVM(launchNurseryBytes:)` and `ChJsiRuntimeConfig.launchNurseryBytes` set the size of the nursery until the first GC. The nursery then has its normal size again, and the other pages go back to the OS. The React Native integration uses 16 MiB.
+
 Pass a maximum equal to the initial size for a fixed heap (a hard memory ceiling for a sandbox). `chamois-bench --gc` measures GC pauses and heap growth. `HeapCage.onGCPause` reports each pause to the host.
 
 ### Opt-in ARM64 JIT

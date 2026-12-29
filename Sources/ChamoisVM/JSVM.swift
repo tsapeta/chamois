@@ -1621,10 +1621,16 @@ public final class JSVM: GCRootVisitor {
     ///   - maxOldSemiSpaceBytes: Largest size of the old generation. The VM reserves this much
     ///     address space for each of the two semi-spaces at creation. `nil` uses
     ///     `HeapCage.defaultMaxOldSemiSpaceBytes` (256 MiB), or `oldSemiSpaceBytes` when larger.
+    ///   - launchNurseryBytes: Size of the nursery until the first GC, when it is larger than
+    ///     `nurseryBytes`. An app that starts with a large script can then show its first screen
+    ///     before the first GC. After this GC, the nursery has its normal size and the VM gives
+    ///     the other pages back to the OS. The VM uses at most 1/8 of `maxOldSemiSpaceBytes`, and
+    ///     it ignores the value when `maxOldSemiSpaceBytes` is less than 64 MiB.
     public convenience init(
         nurseryBytes: Int = 2 * 1024 * 1024,
         oldSemiSpaceBytes: Int = 6 * 1024 * 1024,
         maxOldSemiSpaceBytes: Int? = nil,
+        launchNurseryBytes: Int = 0,
         regStackCapacity: Int = 262_144,
         frameStackCapacity: Int = 8_192,
         configuration: JSVMConfiguration = .init()
@@ -1636,6 +1642,7 @@ public final class JSVM: GCRootVisitor {
             oldSemiSpaceBytes: oldSemiSpaceBytes,
             maxOldSemiSpaceBytes: maxOldSemiSpaceBytes
                 ?? max(oldSemiSpaceBytes, HeapCage.defaultMaxOldSemiSpaceBytes),
+            launchNurseryBytes: launchNurseryBytes,
             nurseryOffsetStagger: stagger,
             separateOffsets: configuration.validateForeignValues
         )

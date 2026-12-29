@@ -742,54 +742,54 @@ TEST_P(JSITest, ChamoisFastPathParityAndGC) {
   }
 }
 
-TEST_P(JSITest, ChamoisHandlesInGrownNursery) {
-  // The nursery starts with 4 MiB and becomes larger when few cells survive. The handle pool must
-  // then also find the handles to cells above the first 4 MiB (LLP 0008).
+// Fills the nursery up to about `bytes`, or until a minor GC runs. Returns the number of new strings.
+static int fillNursery(Runtime& rt, int64_t bytes) {
   auto info = [&](const char* key) {
     return rt.instrumentation().getHeapInfo(false).at(std::string("chamois_") + key);
   };
   const std::string text(16 * 1024 - 64, 'x');
-  const int64_t mib = 1024 * 1024;
-  // Fills the nursery up to about `bytes`, or until a minor GC runs.
-  int allocations = 0;
-  auto fill = [&](int64_t bytes) {
-    const int64_t gcs = info("minorGcCount");
-    while (info("minorGcCount") == gcs && info("nurseryUsedBytes") < bytes) {
-      String::createFromAscii(rt, text);
-      allocations++;
-    }
+  const int64_t gcs = info("minorGcCount");
+  int count = 0;
+  while (info("minorGcCount") == gcs && info("nurseryUsedBytes") < bytes) {
+    String::createFromAscii(rt, text);
+    count++;
+  }
+  return count;
+}
+
+// Makes handles to cells in all parts of the nursery, runs two minor GCs, and returns the number of
+// handles with a wrong value.
+static int countWrongHandlesAfterGC(Runtime& rt, int64_t nurseryBytes) {
+  auto info = [&](const char* key) {
+    return rt.instrumentation().getHeapInfo(false).at(std::string("chamois_") + key);
   };
-
-  // Strings that die at once: the nursery grows, but not in a runtime with GC stress
-  // (one collection for each string).
-  for (int i = 0; i < 16; i++) {
-    fill(1024 * mib);
-  }
-  const int64_t capacity = info("nurseryCapacityBytes");
-  if (allocations > 1000) {
-    EXPECT_TRUE(capacity >= 8 * mib);
-  }
-
-  Function makeObject = eval("(function (i) { return { k: i, s: 'v' + i, a: [i, i + 1] }; })")
+  Function makeObject = rt.evaluateJavaScript(
+                              std::make_shared<StringBuffer>(
+                                  "(function (i) { return { k: i, s: 'v' + i, a: [i, i + 1] }; })"),
+                              "make.js")
                             .getObject(rt)
                             .getFunction(rt);
   Function checkObject =
-      eval("(function (o, i) { return o.k === i && o.s === 'v' + i && o.a.length === 2 && o.a[1] === i + 1; })")
+      rt.evaluateJavaScript(
+            std::make_shared<StringBuffer>(
+                "(function (o, i) { return o.k === i && o.s === 'v' + i && o.a.length === 2 && o.a[1] === i + 1; })"),
+            "check.js")
           .getObject(rt)
           .getFunction(rt);
-  // Handles to cells in all parts of the nursery, which then move two times.
   std::vector<Object> kept;
   std::vector<String> strings;
   const int parts = 16;
   for (int part = 0; part < parts; part++) {
-    fill(capacity / parts * part);
+    fillNursery(rt, nurseryBytes / parts * part);
     for (int i = 0; i < 40; i++) {
       kept.push_back(makeObject.call(rt, static_cast<double>(kept.size())).getObject(rt));
       strings.push_back(String::createFromAscii(rt, "text " + std::to_string(strings.size())));
     }
   }
-  fill(1024 * mib);
-  fill(1024 * mib);
+  const int64_t gcs = info("minorGcCount");
+  while (info("minorGcCount") < gcs + 2) {
+    fillNursery(rt, INT64_MAX);
+  }
   int wrong = 0;
   for (size_t i = 0; i < kept.size(); i++) {
     if (!checkObject.call(rt, kept[i], static_cast<double>(i)).getBool()) {
@@ -799,7 +799,35 @@ TEST_P(JSITest, ChamoisHandlesInGrownNursery) {
       wrong++;
     }
   }
-  EXPECT_EQ(wrong, 0);
+  return wrong;
+}
+
+TEST_P(JSITest, ChamoisHandlesInGrownNursery) {
+  // The nursery starts with 4 MiB and becomes larger when few cells survive. The handle pool must
+  // then also find the handles to cells above the first 4 MiB (LLP 0008).
+  const int64_t mib = 1024 * 1024;
+  auto capacity = [](Runtime& r) {
+    return r.instrumentation().getHeapInfo(false).at("chamois_nurseryCapacityBytes");
+  };
+  // Strings that die at once: the nursery grows, but not in a runtime with GC stress
+  // (one collection for each string).
+  int allocations = 0;
+  for (int i = 0; i < 16; i++) {
+    allocations += fillNursery(rt, INT64_MAX);
+  }
+  if (allocations > 1000) {
+    EXPECT_TRUE(capacity(rt) >= 8 * mib);
+  }
+  EXPECT_EQ(countWrongHandlesAfterGC(rt, capacity(rt)), 0);
+
+  // The larger nursery before the first GC (LLP 0002#launch-nursery).
+  ChJsiRuntimeConfig cfg{};
+  cfg.nurseryBytes = 1 * mib;
+  cfg.launchNurseryBytes = 16 * mib;
+  auto launch = chamois::jsi::makeChamoisJSIRuntime(cfg);
+  EXPECT_EQ(capacity(*launch), 1 * mib);
+  EXPECT_EQ(countWrongHandlesAfterGC(*launch, 15 * mib), 0);
+  EXPECT_TRUE(launch->instrumentation().getHeapInfo(false).at("chamois_nurseryUsedBytes") <= 8 * mib);
 }
 
 TEST_P(JSITest, ChamoisDefineLazyProperties) {
