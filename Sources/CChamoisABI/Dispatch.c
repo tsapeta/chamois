@@ -921,6 +921,8 @@ static inline int ch_is_call_builtin_quicken_kind(uint16_t aux) {
     if (aux == CH_NATIVE_FAST_NONE) return 0;
     switch (aux) {
     case CH_NATIVE_FAST_GEN_NEXT:
+    case CH_NATIVE_FAST_GEN_RETURN:
+    case CH_NATIVE_FAST_GEN_THROW:
     case CH_NATIVE_FAST_ASYNC_GEN_NEXT:
     case CH_NATIVE_FAST_ASYNC_GEN_RESUME:
     case CH_NATIVE_FAST_ASYNC_CALL_METHOD:
@@ -960,7 +962,6 @@ static inline int ch_is_direct_interp_builtin_kind(uint16_t aux) {
 static inline int ch_is_call_this_builtin_quicken_kind(uint16_t aux) {
     if (aux == CH_NATIVE_FAST_NONE) return 0;
     switch (aux) {
-    case CH_NATIVE_FAST_GEN_NEXT:
     case CH_NATIVE_FAST_ASYNC_GEN_NEXT:
     case CH_NATIVE_FAST_ASYNC_GEN_RESUME:
     case CH_NATIVE_FAST_ASYNC_CALL_METHOD:
@@ -1168,11 +1169,10 @@ static inline __attribute__((always_inline)) int ch_interp_byval_set_fast(
 }
 
 /* Predicate for the functions that CH_XOP_CALL_METHOD_BUILTIN calls: all native functions (the
- * handler of kind 0 calls Swift) but construct helpers, bound functions, and generator.next. */
+ * handler of kind 0 calls Swift) but construct helpers, bound functions, and async generators. */
 static inline int ch_is_builtin_quicken_kind(uint16_t aux) {
     switch (aux) {
     case CH_NATIVE_FAST_BOUND:
-    case CH_NATIVE_FAST_GEN_NEXT:
     case CH_NATIVE_FAST_ASYNC_GEN_NEXT:
     case CH_NATIVE_FAST_ASYNC_GEN_RESUME:
     case CH_NATIVE_FAST_ASYNC_CALL_METHOD:
@@ -3003,6 +3003,10 @@ static inline __attribute__((always_inline)) int ch_interp_coll_values_step(cons
 #define CH_FOR_OF_COLL_KEYS   (CH_ETAG_EMPTY | 2u) /* the keys of a Map, or the values of a Set */
 #define CH_FOR_OF_COLL_VALUES (CH_ETAG_EMPTY | 3u) /* the values of a Map */
 #define CH_FOR_OF_ENTRIES     (CH_ETAG_EMPTY | 4u) /* the [key, value] arrays of a Map */
+#define CH_FOR_OF_GEN         (CH_ETAG_EMPTY | 5u) /* the values of a generator */
+/* From the JMP after CH_XOP_FOR_OF_NEXT: `ip + CH_FOR_OF_STEP_END + SBX_OF(ip[0])` is the first word after the
+ * CALL of the step (three MOVEs, then the CALL). */
+#define CH_FOR_OF_STEP_END 5
 
 /* ch_interp_array_values_step for a loop with CH_FOR_OF_ARRAY. The iterator is a cell of an array iterator,
  * but script code can change it: a new property gives it a different shape. */
@@ -10050,6 +10054,15 @@ static int32_t ch_interp_array_sort(ChVmState *vm, ChCallFrame *fp, const uint32
 /* Returned only by ch_interp_call_native: it pushed a callee frame at fp + 1 (not yet active). */
 #define CH_INTERP_FRAME_PUSHED 100
 
+/* ChCallFrame.pad of the frame of a generator step (ch_interp_gen_frame). */
+#define CH_GEN_FRAME_VALUE     1u /* the caller is a CH_XOP_ITER_STEP*: it needs no result object */
+#define CH_GEN_FRAME_DISCARD   2u /* the caller needs no result (__ch_iter_close) */
+#define CH_GEN_FRAME_HAS_VALUE 4u /* the register of RET has the value itself (CH_XOP_STEP_RESULT) */
+#define CH_GEN_FRAME_DONE      8u /* and the generator is at its end */
+static ChCallFrame *ch_interp_gen_call_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint64_t gen, uint32_t cmd, uint64_t arg, uint32_t dst, uint32_t mode);
+static inline void ch_interp_gen_set_state(uint8_t *cage, uint64_t gen, uint32_t state);
+static inline uint32_t ch_interp_gen_result_done(ChVmState *vm, uint8_t *cage, uint64_t res);
+
 /* Calls the closure at clOff (function fnId) with `this` and args on a new frame above vm->fp, as
  * JSVM.callLocked does. The caller has synced vm->fp and checked the call depth, the realm, that
  * the closure is not a class constructor, and that the frame and its registers fit. Arguments
@@ -10370,18 +10383,21 @@ static __attribute__((noinline)) int32_t ch_interp_array_iter(ChVmState *vm, ChC
     return st;
 }
 
-/* Generator.prototype.next fast path in C (shared by interpreter and AOT).
- * Runs pre-shaped generator objects (vm->genShapeId: slot 0 = step closure, slot 1 = state SMI)
- * directly through ch_interp_call_closure_nested without crossing into Swift.
+/* `next`, `return`, or `throw` (`cmd` 0, 1, or 2) of a generator for callers in C, for compiled code, and
+ * for a step that ch_interp_gen_frame cannot do. It runs the step function of a pre-shaped generator object
+ * (vm->genShapeId: slot 0 = step closure, slot 1 = state SMI) in a nested interpreter loop, or its compiled
+ * code. With CH_GEN_FRAME_VALUE in *mode the step can return only the value: *mode then has
+ * CH_GEN_FRAME_HAS_VALUE, and CH_GEN_FRAME_DONE at the end.
  * Returns CH_DISPATCH_OK / CH_DISPATCH_THROW / CH_DISPATCH_OOM, or CH_DISPATCH_FALLBACK with no
  * side effects whenever Swift generatorResume must handle the call. */
-static __attribute__((noinline)) int32_t ch_interp_gen_next(
+static __attribute__((noinline)) int32_t ch_interp_gen_resume(
     ChVmState *vm,
     ChCallFrame *fp,
     const uint32_t *ip,
     uint64_t thisVal,
-    const uint64_t *args,
-    uint32_t argc,
+    uint32_t cmd,
+    uint64_t argVal,
+    uint32_t *mode,
     uint64_t *out
 ) {
     CH_MARK_DIRECT_UNSTAMPED(vm);
@@ -10407,20 +10423,30 @@ static __attribute__((noinline)) int32_t ch_interp_gen_next(
         return CH_DISPATCH_FALLBACK;
     }
     const int32_t state = (int32_t)stateSv >> 3;
-    if (state == 3) {
-        if (vm->gcStress != 0 || vm->objectProto == 0) return CH_DISPATCH_FALLBACK;
-        const uint32_t resSize = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~7u);
-        const uint32_t resOff = vm->nurseryPtr;
-        if (resOff + resSize > vm->nurseryEnd || resOff + resSize < resOff) return CH_DISPATCH_FALLBACK;
-        vm->nurseryPtr = resOff + resSize;
-        ChObjectCell rc = { { CH_CELL_OBJECT, 0, 4u, vm->iterResultShape }, 0, vm->objectProto };
-        memcpy(cage + resOff, &rc, sizeof(rc));
-        const uint32_t resSlots[4] = { CH_SV_UNDEFINED, CH_SV_TRUE, CH_SV_UNDEFINED, CH_SV_UNDEFINED };
-        memcpy(cage + resOff + sizeof(ChObjectCell), resSlots, sizeof(resSlots));
-        *out = CH_PTAG_OBJECT | (uint64_t)resOff;
+    if (state == 3 || (state == 0 && cmd == 1u)) {
+        /* The body does not run: the result is { value: undefined or the argument of `return`, done: true }. */
+        if (cmd == 2u) return CH_DISPATCH_FALLBACK;
+        const uint64_t v = cmd == 0u ? CH_ETAG_UNDEFINED : argVal;
+        if ((*mode & CH_GEN_FRAME_VALUE) != 0u) {
+            *mode |= CH_GEN_FRAME_HAS_VALUE | CH_GEN_FRAME_DONE;
+            *out = v;
+        } else {
+            uint32_t sv;
+            if (vm->gcStress != 0 || vm->objectProto == 0 || !ch_try_pack_sv_fast(vm, v, &sv)) return CH_DISPATCH_FALLBACK;
+            const uint32_t resSize = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~7u);
+            const uint32_t resOff = vm->nurseryPtr;
+            if (resOff + resSize > vm->nurseryEnd || resOff + resSize < resOff) return CH_DISPATCH_FALLBACK;
+            vm->nurseryPtr = resOff + resSize;
+            ChObjectCell rc = { { CH_CELL_OBJECT, 0, 4u, vm->iterResultShape }, 0, vm->objectProto };
+            memcpy(cage + resOff, &rc, sizeof(rc));
+            const uint32_t resSlots[4] = { sv, CH_SV_TRUE, CH_SV_UNDEFINED, CH_SV_UNDEFINED };
+            memcpy(cage + resOff + sizeof(ChObjectCell), resSlots, sizeof(resSlots));
+            *out = CH_PTAG_OBJECT | (uint64_t)resOff;
+        }
+        ch_interp_gen_set_state(cage, thisVal, 3u);
         return CH_DISPATCH_OK;
     }
-    if (state != 0 && state != 2) return CH_DISPATCH_FALLBACK;
+    if (state != 2 && (state != 0 || cmd != 0u)) return CH_DISPATCH_FALLBACK;
     const uint32_t stepOff = stepSv & ~7u;
     if (stepOff == 0) return CH_DISPATCH_FALLBACK;
     ChCellHeader sh;
@@ -10436,14 +10462,10 @@ static __attribute__((noinline)) int32_t ch_interp_gen_next(
     if (cfm->pad1 != (uint16_t)vm->padFast) return CH_DISPATCH_FALLBACK;
     if (cfm->aotFn != NULL && vm->aotDepth >= CH_AOT_MAX_DEPTH) return CH_DISPATCH_FALLBACK;
     const uint32_t stepRegs = cfm->numRegs;
-    const uint32_t extra = 2u > stepRegs ? 2u : 0u;
-    uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
-    if (fp + 1 >= vm->frameEnd || base + extra + stepRegs > vm->regEnd) {
-        return CH_DISPATCH_FALLBACK;
-    }
+    uint64_t *const newRegs = fp->regs + vm->funcs[fp->fnId].numRegs;
+    if (stepRegs < 2u || fp + 1 >= vm->frameEnd || newRegs + stepRegs > vm->regEnd) return CH_DISPATCH_FALLBACK;
 
-    const uint32_t stateRunning = (1u << 3) | CH_STAG_SMI;
-    memcpy(cage + genOff + sizeof(ChObjectCell) + 4u, &stateRunning, 4);
+    ch_interp_gen_set_state(cage, thisVal, 1u);
 
     vm->fp = fp;
     if (ip != NULL) vm->curIp = ip;
@@ -10451,22 +10473,15 @@ static __attribute__((noinline)) int32_t ch_interp_gen_next(
     ChRootBlock block = { vm->cRootChain, roots, 2u, 0 };
     vm->cRootChain = &block;
 
-    const uint64_t argVal = argc > 0u ? args[0] : CH_ETAG_UNDEFINED;
-    uint64_t *newRegs = base + extra;
-    if (extra != 0u) {
-        base[0] = ch_f64_to_u64_nonan(0.0);
-        base[1] = argVal;
-    }
-    if (stepRegs > 0u) newRegs[0] = ch_f64_to_u64_nonan(0.0);
-    if (stepRegs > 1u) newRegs[1] = argVal;
-    const uint32_t copy = 2u < stepRegs ? 2u : stepRegs;
-    ch_fill_undefined_regs(newRegs + copy, stepRegs - copy);
+    newRegs[0] = ch_f64_to_u64_nonan((double)cmd);
+    newRegs[1] = argVal;
+    ch_fill_undefined_regs(newRegs + 2, stepRegs - 2u);
     ChCallFrame *frame = fp + 1;
     const uint32_t *callerIp = vm->curIp;
     frame->savedIp = callerIp; /* for stack traces, see ch_interp_call_closure_nested */
     frame->savedIcs = NULL;
     frame->regs = newRegs;
-    frame->argPtr = extra != 0u ? base : newRegs;
+    frame->argPtr = newRegs;
     frame->fnId = stepFnId;
     frame->closure = stepOff;
     frame->thisVal = CH_ETAG_UNDEFINED;
@@ -10474,7 +10489,7 @@ static __attribute__((noinline)) int32_t ch_interp_gen_next(
     frame->argc = 2u;
     frame->dstReg = 0;
     frame->tryDepth = 0;
-    frame->pad = 0u;
+    frame->pad = *mode & CH_GEN_FRAME_VALUE;
 
     vm->fp = frame;
     vm->hostCallDepth++;
@@ -10492,68 +10507,32 @@ static __attribute__((noinline)) int32_t ch_interp_gen_next(
     vm->fp = fp;
     vm->curIp = callerIp;
     cage = vm->cageBase;
+    vm->cRootChain = block.prev;
     if (__builtin_expect(st != CH_DISPATCH_OK, 0)) {
-        if (ch_is_object(roots[0])) {
-            const uint32_t go = ch_as_ptr(roots[0]);
-            if (go != 0) {
-                const uint32_t stateDone = (3u << 3) | CH_STAG_SMI;
-                memcpy(cage + go + sizeof(ChObjectCell) + 4u, &stateDone, 4);
-            }
-        }
-        vm->cRootChain = block.prev;
-        vm->fp = fp;
+        ch_interp_gen_set_state(cage, roots[0], 3u);
         return st;
     }
-
-    int isDone = 0;
-    int gotDone = 0;
-    if (__builtin_expect(ch_is_object(res), 1)) {
-        const uint32_t resOff = ch_as_ptr(res);
-        if (__builtin_expect(resOff != 0, 1)) {
-            ChCellHeader rh;
-            memcpy(&rh, cage + resOff, sizeof(rh));
-            if (__builtin_expect(rh.kind == CH_CELL_OBJECT && rh.extra == vm->iterResultShape && rh.aux >= 2u, 1)) {
-                uint32_t doneSv;
-                memcpy(&doneSv, cage + resOff + sizeof(ChObjectCell) + 4u, 4);
-                isDone = (doneSv == CH_SV_TRUE) ? 1 : (doneSv == CH_SV_FALSE) ? 0 : ch_inline_truthy_cage(cage, ch_unpack_sv(cage, doneSv));
-                gotDone = 1;
-            }
-        }
+    uint32_t isDone;
+    if ((frame->pad & (CH_FRAME_LIVE_MASK_FLAG | CH_GEN_FRAME_HAS_VALUE)) == CH_GEN_FRAME_HAS_VALUE && aotFn == NULL) {
+        isDone = frame->pad & CH_GEN_FRAME_DONE;
+        *mode |= CH_GEN_FRAME_HAS_VALUE | isDone;
+    } else {
+        isDone = ch_interp_gen_result_done(vm, cage, res);
     }
-    if (__builtin_expect(!gotDone, 0)) {
-        roots[1] = res;
-        vm->fp = fp;
-        if (ip != NULL) vm->curIp = ip;
-        uint64_t doneVal = CH_ETAG_UNDEFINED;
-        const int32_t gst = vm->ops.getElem(vm, res, vm->doneStr, &doneVal);
-        res = roots[1];
-        cage = vm->cageBase;
-        if (gst != CH_DISPATCH_OK) {
-            if (ch_is_object(roots[0])) {
-                const uint32_t go = ch_as_ptr(roots[0]);
-                if (go != 0) {
-                    const uint32_t stateDone = (3u << 3) | CH_STAG_SMI;
-                    memcpy(cage + go + sizeof(ChObjectCell) + 4u, &stateDone, 4);
-                }
-            }
-            vm->cRootChain = block.prev;
-            vm->fp = fp;
-            return gst;
-        }
-        isDone = ch_inline_truthy_cage(cage, doneVal);
-    }
-
-    if (ch_is_object(roots[0])) {
-        const uint32_t go = ch_as_ptr(roots[0]);
-        if (go != 0) {
-            const uint32_t nextStateSv = ((isDone ? 3u : 2u) << 3) | CH_STAG_SMI;
-            memcpy(cage + go + sizeof(ChObjectCell) + 4u, &nextStateSv, 4);
-        }
-    }
-    vm->cRootChain = block.prev;
-    vm->fp = fp;
+    ch_interp_gen_set_state(cage, roots[0], isDone != 0u ? 3u : 2u);
     *out = res;
     return CH_DISPATCH_OK;
+}
+
+/* The commands of a step function: 0 for `next`, 1 for `return`, 2 for `throw`. UINT32_MAX for other kinds. */
+static inline uint32_t ch_interp_gen_cmd(uint32_t kind) {
+    return kind == CH_NATIVE_FAST_GEN_NEXT ? 0u : kind == CH_NATIVE_FAST_GEN_RETURN ? 1u : kind == CH_NATIVE_FAST_GEN_THROW ? 2u : UINT32_MAX;
+}
+
+/* A call of a generator method that gives its result object. */
+static int32_t ch_interp_gen_method(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
+    uint32_t mode = 0u;
+    return ch_interp_gen_resume(vm, fp, ip, thisVal, ch_interp_gen_cmd(kind), argc > 0u ? args[0] : CH_ETAG_UNDEFINED, &mode, out);
 }
 
 /* Map.prototype.forEach and Set.prototype.forEach on a plain Map/Set receiver with a plain closure
@@ -10934,7 +10913,7 @@ static int32_t ch_interp_call_fn(
         ChCellHeader fh;
         memcpy(&fh, vm->cageBase + fOff, sizeof(fh));
         if (fh.kind != CH_CELL_NATIVE_FN || (fh.flags & CH_FLAG_JSI_HOST_FN) != 0) return CH_DISPATCH_FALLBACK;
-        if (fh.aux == CH_NATIVE_FAST_GEN_NEXT) return ch_interp_gen_next(vm, fp, ip, thisVal, args, argc, out);
+        if (ch_interp_gen_cmd(fh.aux) != UINT32_MAX) return ch_interp_gen_method(vm, fp, ip, fh.aux, thisVal, args, argc, out);
         if (fh.aux == CH_NATIVE_FAST_ASYNC_GEN_NEXT) return ch_interp_async_gen_next(vm, fp, ip, thisVal, args, argc, out);
         if (fh.aux != CH_NATIVE_FAST_NONE && ch_is_direct_interp_builtin_kind(fh.aux) &&
             ch_interp_call_builtin(vm, fh.aux, thisVal, args, argc, out)) {
@@ -11047,12 +11026,24 @@ static inline int ch_is_object_or_closure(uint64_t v) {
     return ch_is_object(v) || ch_is_closure(v);
 }
 
-/* GetIterator(target). CH_DISPATCH_FALLBACK = nothing is done, and Swift must do it. */
-static int32_t ch_interp_get_iterator(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint64_t target, uint64_t *out) {
-    if (ch_interp_get_array_iter(vm, target, out)) return CH_DISPATCH_OK;
+/* The kind of the native function `fn`, or CH_NATIVE_FAST_NONE. */
+static inline uint32_t ch_interp_native_kind(const ChVmState *vm, uint64_t fn) {
+    if (!ch_is_object(fn) || ch_as_ptr(fn) == 0u) return CH_NATIVE_FAST_NONE;
+    ChCellHeader h;
+    memcpy(&h, vm->cageBase + ch_as_ptr(fn), sizeof(h));
+    return h.kind == CH_CELL_NATIVE_FN && (h.flags & CH_FLAG_JSI_HOST_FN) == 0 ? h.aux : CH_NATIVE_FAST_NONE;
+}
+
+/* GetIterator(target) after ch_interp_get_array_iter returned 0. CH_DISPATCH_FALLBACK = nothing is done, and
+ * Swift must do it. */
+static int32_t ch_interp_get_iterator_general(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint64_t target, uint64_t *out) {
     uint64_t method;
     if (vm->hasFuelLimit != 0 || ch_mega_get_fast(vm, vm->cageBase, target, vm->iteratorAtom, &method, NULL) != 1) {
         return CH_DISPATCH_FALLBACK;
+    }
+    if (ch_interp_native_kind(vm, method) == CH_NATIVE_FAST_ITER_SELF) {
+        *out = target;
+        return CH_DISPATCH_OK;
     }
     const int32_t st = ch_interp_call_fn(vm, fp, ip, method, target, NULL, 0u, out);
     if (st == CH_DISPATCH_OK && !ch_is_object_or_closure(*out)) {
@@ -11061,17 +11052,43 @@ static int32_t ch_interp_get_iterator(ChVmState *vm, ChCallFrame *fp, const uint
     return st;
 }
 
-/* IteratorStepValue for C loops: the next value of the iterator roots[0] with the `next` method
- * roots[1] (the caller keeps both in a ChRootBlock). *done is 1 at the end. The value is not
- * rooted. */
-static int32_t ch_interp_iter_value(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, const uint64_t *roots, int *done, uint64_t *outVal) {
-    const int r = ch_interp_iter_step_shared(vm, roots[0], roots[1], outVal);
-    if (r >= 0) {
-        *done = r;
-        return CH_DISPATCH_OK;
+/* GetIterator(target). CH_DISPATCH_FALLBACK = nothing is done, and Swift must do it. */
+static int32_t ch_interp_get_iterator(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint64_t target, uint64_t *out) {
+    if (ch_interp_get_array_iter(vm, target, out)) return CH_DISPATCH_OK;
+    return ch_interp_get_iterator_general(vm, fp, ip, target, out);
+}
+
+/* __ch_iter_close(iter) after ch_interp_array_iter_close returned 0. The caller does not use a result
+ * object. */
+static int32_t ch_interp_iter_close(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint64_t iter, uint64_t *out) {
+    uint64_t method, res = CH_ETAG_UNDEFINED;
+    if (vm->hasFuelLimit != 0 || ch_mega_get_fast(vm, vm->cageBase, iter, vm->returnAtom, &method, NULL) != 1) return CH_DISPATCH_FALLBACK;
+    *out = CH_ETAG_UNDEFINED;
+    if (method == CH_ETAG_UNDEFINED || method == CH_ETAG_NULL) return CH_DISPATCH_OK;
+    if (ch_interp_native_kind(vm, method) == CH_NATIVE_FAST_GEN_RETURN) {
+        uint32_t mode = CH_GEN_FRAME_VALUE;
+        return ch_interp_gen_resume(vm, fp, ip, iter, 1u, CH_ETAG_UNDEFINED, &mode, &res);
     }
+    const int32_t st = ch_interp_call_fn(vm, fp, ip, method, iter, NULL, 0u, &res);
+    if (st == CH_DISPATCH_OK && !ch_is_object_or_closure(res)) return ch_interp_iter_op(vm, fp, ip, CH_ITER_OP_BAD_RESULT, res, 0u, &res);
+    return st;
+}
+
+/* ch_interp_iter_value for an iterator that ch_interp_iter_step_shared does not know. */
+static int32_t ch_interp_iter_value_general(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, const uint64_t *roots, int *done, uint64_t *outVal) {
     uint64_t res = CH_ETAG_UNDEFINED;
-    int32_t st = ch_interp_call_fn(vm, fp, ip, roots[1], roots[0], NULL, 0u, &res);
+    int32_t st;
+    if (ch_interp_native_kind(vm, roots[1]) == CH_NATIVE_FAST_GEN_NEXT) {
+        uint32_t mode = CH_GEN_FRAME_VALUE;
+        st = ch_interp_gen_resume(vm, fp, ip, roots[0], 0u, CH_ETAG_UNDEFINED, &mode, &res);
+        if (st == CH_DISPATCH_OK && (mode & CH_GEN_FRAME_HAS_VALUE) != 0u) {
+            *done = (mode & CH_GEN_FRAME_DONE) != 0u;
+            *outVal = res;
+            return st;
+        }
+    } else {
+        st = ch_interp_call_fn(vm, fp, ip, roots[1], roots[0], NULL, 0u, &res);
+    }
     if (st == CH_DISPATCH_FALLBACK) st = ch_interp_iter_op(vm, fp, ip, CH_ITER_OP_CALL, roots[1], roots[0], &res);
     if (st != CH_DISPATCH_OK) return st;
     if (!ch_is_object_or_closure(res)) return ch_interp_iter_op(vm, fp, ip, CH_ITER_OP_BAD_RESULT, res, 0u, outVal);
@@ -11102,6 +11119,18 @@ static int32_t ch_interp_iter_value(ChVmState *vm, ChCallFrame *fp, const uint32
     }
     vm->cRootChain = block.prev;
     return st;
+}
+
+/* IteratorStepValue for C loops: the next value of the iterator roots[0] with the `next` method
+ * roots[1] (the caller keeps both in a ChRootBlock). *done is 1 at the end. The value is not
+ * rooted. */
+static int32_t ch_interp_iter_value(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, const uint64_t *roots, int *done, uint64_t *outVal) {
+    const int r = ch_interp_iter_step_shared(vm, roots[0], roots[1], outVal);
+    if (r >= 0) {
+        *done = r;
+        return CH_DISPATCH_OK;
+    }
+    return ch_interp_iter_value_general(vm, fp, ip, roots, done, outVal);
 }
 
 /* Gives the plain array `arr` room for `more` elements when the nursery has space. */
@@ -11264,14 +11293,6 @@ static void ch_interp_append_ascii_chars(ChVmState *vm, uint64_t arr, uint64_t i
     memcpy(cage + itOff + sizeof(ChObjectCell) + 4u, &it[1], 4);
 }
 
-/* The kind of the native function `fn`, or CH_NATIVE_FAST_NONE. */
-static inline uint32_t ch_interp_native_kind(const ChVmState *vm, uint64_t fn) {
-    if (!ch_is_object(fn) || ch_as_ptr(fn) == 0u) return CH_NATIVE_FAST_NONE;
-    ChCellHeader h;
-    memcpy(&h, vm->cageBase + ch_as_ptr(fn), sizeof(h));
-    return h.kind == CH_CELL_NATIVE_FN && (h.flags & CH_FLAG_JSI_HOST_FN) == 0 ? h.aux : CH_NATIVE_FAST_NONE;
-}
-
 enum { CH_ITER_R_ITER, CH_ITER_R_NEXT, CH_ITER_R_ARR, CH_ITER_R_MAP, CH_ITER_R_THIS, CH_ITER_R_COUNT };
 
 /* Appends the values of the iterator roots[CH_ITER_R_ITER] to the plain array roots[CH_ITER_R_ARR],
@@ -11299,7 +11320,8 @@ static int32_t ch_interp_append_iterator(ChVmState *vm, ChCallFrame *fp, const u
     for (uint32_t k = 0;; k++) {
         int done = 0;
         uint64_t v = CH_ETAG_UNDEFINED;
-        int32_t st = ch_interp_iter_value(vm, fp, ip, roots, &done, &v);
+        int32_t st = kind == CH_NATIVE_FAST_GEN_NEXT ? ch_interp_iter_value_general(vm, fp, ip, roots, &done, &v)
+                                                     : ch_interp_iter_value(vm, fp, ip, roots, &done, &v);
         if (st != CH_DISPATCH_OK || done) return st;
         if (hasMap) {
             const uint64_t args[2] = { v, ch_f64_to_u64_nonan((double)k) };
@@ -11421,6 +11443,7 @@ static inline int ch_is_iteration_builtin_kind(uint16_t aux) {
     switch (aux) {
     case CH_NATIVE_FAST_ITER_STEP:
     case CH_NATIVE_FAST_ITER_STEP_ARG:
+    case CH_NATIVE_FAST_ITER_CLOSE:
     case CH_NATIVE_FAST_GET_ITER:
     case CH_NATIVE_FAST_SPREAD_INTO:
     case CH_NATIVE_FAST_SPREAD_NEW:
@@ -11455,6 +11478,8 @@ static __attribute__((noinline)) int32_t ch_interp_iteration_builtin(
         }
         return st;
     }
+    case CH_NATIVE_FAST_ITER_CLOSE:
+        return argc >= 1u ? ch_interp_iter_close(vm, fp, ip, args[0], out) : CH_DISPATCH_FALLBACK;
     case CH_NATIVE_FAST_GET_ITER:
         return argc >= 1u ? ch_interp_get_iterator(vm, fp, ip, args[0], out) : CH_DISPATCH_FALLBACK;
     case CH_NATIVE_FAST_SPREAD_INTO:
@@ -11516,6 +11541,32 @@ static CH_NOINLINE int ch_interp_json_builtin(ChVmState *vm, ChCallFrame *fp, co
     return 1;
 }
 
+/* The calls that resume a generator, in a frame above `fp` (ch_interp_gen_frame): its methods, `yield*` over
+ * a generator, and the end of a loop over a generator. Returns NULL when `kind` is a different function, and
+ * when the general path must run. */
+static CH_NOINLINE const ChCallFrame *ch_interp_gen_builtin_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint32_t dst) {
+    switch (kind) {
+    case CH_NATIVE_FAST_GEN_NEXT:
+    case CH_NATIVE_FAST_GEN_RETURN:
+    case CH_NATIVE_FAST_GEN_THROW:
+        return ch_interp_gen_call_frame(vm, fp, ip, ics, thisVal, ch_interp_gen_cmd(kind), argc > 0u ? args[0] : CH_ETAG_UNDEFINED, dst, 0u);
+    case CH_NATIVE_FAST_ITER_STEP:
+    case CH_NATIVE_FAST_ITER_STEP_ARG:
+        if (argc < 2u || ch_interp_native_kind(vm, args[1]) != CH_NATIVE_FAST_GEN_NEXT) return NULL;
+        return ch_interp_gen_call_frame(vm, fp, ip, ics, args[0], 0u, kind == CH_NATIVE_FAST_ITER_STEP_ARG && argc > 2u ? args[2] : CH_ETAG_UNDEFINED, dst, 0u);
+    case CH_NATIVE_FAST_ITER_CLOSE: {
+        uint64_t method;
+        if (argc < 1u || ch_mega_get_fast(vm, vm->cageBase, args[0], vm->returnAtom, &method, NULL) != 1 ||
+            ch_interp_native_kind(vm, method) != CH_NATIVE_FAST_GEN_RETURN) {
+            return NULL;
+        }
+        return ch_interp_gen_call_frame(vm, fp, ip, ics, args[0], 1u, CH_ETAG_UNDEFINED, dst, CH_GEN_FRAME_DISCARD);
+    }
+    default:
+        return NULL;
+    }
+}
+
 static __attribute__((noinline)) int32_t ch_interp_call_native(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint32_t dst, uint64_t *out) {
     if (ch_is_object(callee)) {
         const uint32_t off = ch_as_ptr(callee);
@@ -11523,8 +11574,9 @@ static __attribute__((noinline)) int32_t ch_interp_call_native(ChVmState *vm, Ch
             ChCellHeader hdr;
             memcpy(&hdr, vm->cageBase + off, sizeof(hdr));
             if (hdr.kind == CH_CELL_NATIVE_FN && (hdr.flags & CH_FLAG_JSI_HOST_FN) == 0) {
-                if (hdr.aux == CH_NATIVE_FAST_GEN_NEXT) {
-                    const int32_t st = ch_interp_gen_next(vm, fp, ip, thisVal, args, argc, out);
+                if (ch_interp_gen_cmd(hdr.aux) != UINT32_MAX) {
+                    if (ch_interp_gen_builtin_frame(vm, fp, ip, ics, hdr.aux, thisVal, args, argc, dst) != NULL) return CH_INTERP_FRAME_PUSHED;
+                    const int32_t st = ch_interp_gen_method(vm, fp, ip, hdr.aux, thisVal, args, argc, out);
                     if (st != CH_DISPATCH_FALLBACK) return st;
                 } else if (hdr.aux == CH_NATIVE_FAST_ASYNC_GEN_NEXT) {
                     const int32_t st = ch_interp_async_gen_next(vm, fp, ip, thisVal, args, argc, out);
@@ -11552,6 +11604,7 @@ static __attribute__((noinline)) int32_t ch_interp_call_native(ChVmState *vm, Ch
                 } else if (hdr.aux != CH_NATIVE_FAST_NONE && ch_interp_call_builtin(vm, hdr.aux, thisVal, args, argc, out)) {
                     return CH_DISPATCH_OK;
                 } else if (ch_is_iteration_builtin_kind(hdr.aux)) {
+                    if (ch_interp_gen_builtin_frame(vm, fp, ip, ics, hdr.aux, thisVal, args, argc, dst) != NULL) return CH_INTERP_FRAME_PUSHED;
                     const int32_t st = ch_interp_iteration_builtin(vm, fp, ip, hdr.aux, thisVal, args, argc, out);
                     if (st != CH_DISPATCH_FALLBACK) return st;
                 }
@@ -12548,6 +12601,15 @@ enum {
     CH_XOP_GET_PROP2_SUB,
     CH_XOP_GET_PROP2_MUL,
     CH_XOP_GET_PROP_MUL,
+    /* The parts of a step function (LLP 0007#resumable-functions) that each step runs.
+     *   STEP_RESUME: GET_UPVAL t, i; LOAD_CELL t, t; SWITCH_INT t (the start). The handler also runs the
+     *     instructions that restore registers after the jump.
+     *   STEP_SAVE: at least two GET_UPVAL + STORE_CELL pairs with LOAD_INT and LOAD_IMM between them, then RET.
+     *   STEP_RESULT: the NEW_OBJECT_PROPS of { value, done } when only a RET reads the object, directly or
+     *     after a JMP to such a run of pairs. In a frame with CH_GEN_FRAME_VALUE it makes no object. */
+    CH_XOP_STEP_RESUME,
+    CH_XOP_STEP_SAVE,
+    CH_XOP_STEP_RESULT,
     /* Word 0 of a function that has not run yet (see chamois_interp_fuse_on_entry). */
     CH_XOP_FUSE_ENTRY,
     CH_XOP_COUNT
@@ -12884,6 +12946,123 @@ static inline void ch_frame_store_argc_dst(ChCallFrame *f, uint32_t argc, uint8_
 static inline void ch_sync_before_slow(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip) {
     vm->fp = fp;
     vm->curIp = ip;
+}
+
+/* The state of a generator object (slot 1): 0 start, 1 running, 2 suspended, 3 done. */
+#define CH_GEN_STATE_SV(n) (((uint32_t)(n) << 3) | CH_STAG_SMI)
+static inline void ch_interp_gen_set_state(uint8_t *cage, uint64_t gen, uint32_t state) {
+    const uint32_t sv = CH_GEN_STATE_SV(state);
+    memcpy(cage + ch_as_ptr(gen) + sizeof(ChObjectCell) + 4u, &sv, 4);
+}
+
+/* Pushes the frame for a step of the generator `gen` (`cmd`: 0 next, 1 return, 2 throw) at fp + 1, not yet
+ * active, and returns it. The step then runs in the interpreter loop of the caller, like a call of a closure.
+ * `newRegs` is the first register after those of `fp`, and `mode` has CH_GEN_FRAME_* bits. Returns NULL,
+ * with nothing changed, when the general path must run.
+ *
+ * newTarget of the frame is the generator, an object. RET and the unwind code know the frame by it: the
+ * step function is an arrow function, so no script code can read it, and construct frames have a closure
+ * there. */
+// @ref LLP 0007#generator-steps -- each way out of this frame must set the state of the generator
+static inline __attribute__((always_inline)) ChCallFrame *ch_interp_gen_frame(ChVmState *vm, ChCallFrame *fp, uint64_t *newRegs, const uint32_t *ip, ChPic4 *ics, uint64_t gen, uint32_t cmd, uint64_t arg, uint32_t dst, uint32_t mode) {
+    uint8_t *const cage = vm->cageBase;
+    const uint32_t genOff = ch_as_ptr(gen);
+    if (__builtin_expect(!ch_is_object(gen) || genOff == 0u || (vm->hasFuelLimit | vm->debugFlags) != 0u, 0)) return NULL;
+    struct { ChObjectCell cell; uint32_t slots[2]; } g;
+    memcpy(&g, cage + genOff, sizeof(g));
+    if (__builtin_expect(g.cell.header.kind != CH_CELL_OBJECT || g.cell.header.extra != vm->genShapeId || vm->genShapeId == 0u ||
+                         g.cell.header.aux < 2u || (g.cell.header.flags & CH_FLAG_FROZEN) != 0u || vm->iterResultShape == 0u, 0)) {
+        return NULL;
+    }
+    if (__builtin_expect(g.slots[1] != CH_GEN_STATE_SV(2) && (cmd != 0u || g.slots[1] != CH_GEN_STATE_SV(0)), 0)) return NULL;
+    const uint32_t stepOff = g.slots[0] & ~7u;
+    if (__builtin_expect((g.slots[0] & CH_STAG_MASK) != CH_STAG_CLOSURE || stepOff == 0u, 0)) return NULL;
+    ChCellHeader sh;
+    memcpy(&sh, cage + stepOff, sizeof(sh));
+    const uint32_t fnId = sh.extra;
+    if (__builtin_expect(sh.kind != CH_CELL_CLOSURE || (sh.flags & CH_FLAG_CLASS_CTOR) != 0u || fnId >= vm->numFuncs, 0)) return NULL;
+    const ChFuncMeta *cfm = &vm->funcs[fnId];
+    const uint32_t numRegs = cfm->numRegs;
+    ChCallFrame *nxt = fp + 1;
+    if (__builtin_expect(cfm->pad1 != (uint16_t)vm->padFast || cfm->aotFn != NULL || numRegs < 2u ||
+                         nxt >= vm->frameEnd || newRegs + numRegs > vm->regEnd, 0)) {
+        return NULL;
+    }
+    ch_interp_gen_set_state(cage, gen, 1u);
+    newRegs[0] = ch_f64_to_u64_nonan((double)cmd);
+    newRegs[1] = arg;
+    ch_fill_undefined_regs(newRegs + 2, numRegs - 2u);
+    nxt->savedIp = ip;
+    nxt->savedIcs = ics;
+    nxt->regs = newRegs;
+    nxt->argPtr = newRegs;
+    ch_frame_store_ids(nxt, fnId, stepOff);
+    nxt->thisVal = CH_ETAG_UNDEFINED;
+    nxt->newTarget = gen;
+    ch_frame_store_argc_dst(nxt, 2u, (uint8_t)dst);
+    nxt->pad = mode;
+    return nxt;
+}
+
+/* ch_interp_gen_frame for ch_interp_call_native. */
+static CH_NOINLINE ChCallFrame *ch_interp_gen_call_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint64_t gen, uint32_t cmd, uint64_t arg, uint32_t dst, uint32_t mode) {
+    return ch_interp_gen_frame(vm, fp, fp->regs + vm->funcs[fp->fnId].numRegs, ip, ics, gen, cmd, arg, dst, mode);
+}
+
+/* Whether the result object of a step ends the generator. The step function ends with its own object
+ * { value, done: true }. yield* gives the objects of the inner iterator to the caller, but only after it
+ * read a `done` that is not true, and nothing runs between this read and the return. So this function must
+ * run no getter: the caller reads `done` later. */
+static inline __attribute__((always_inline)) uint32_t ch_interp_gen_result_done(ChVmState *vm, uint8_t *cage, uint64_t res) {
+    if (__builtin_expect(!ch_is_object(res) || ch_as_ptr(res) == 0u, 0)) return 0u;
+    const uint32_t off = ch_as_ptr(res);
+    ChCellHeader h;
+    memcpy(&h, cage + off, sizeof(h));
+    if (__builtin_expect(h.kind == CH_CELL_OBJECT && h.extra == vm->iterResultShape && h.aux >= 2u, 1)) {
+        uint32_t sv;
+        memcpy(&sv, cage + off + sizeof(ChObjectCell) + 4u, 4);
+        return sv == CH_SV_TRUE;
+    }
+    uint64_t v = CH_ETAG_UNDEFINED;
+    return ch_mega_get_fast(vm, cage, res, vm->doneAtom, &v, NULL) == 1 && v == CH_ETAG_TRUE;
+}
+
+uint32_t ch_generator_result_is_done(ChVmState *vm, uint64_t res) {
+    return ch_interp_gen_result_done(vm, vm->cageBase, res);
+}
+
+/* `done` and `value` of the result object of a step, for a caller that needs no object. Returns 0 when the
+ * caller must read the properties (an object that yield* got from a different iterator). */
+static inline int ch_interp_gen_result_parts(const ChVmState *vm, const uint8_t *cage, uint64_t res, int *done, uint64_t *value) {
+    if (__builtin_expect(!ch_is_object(res) || ch_as_ptr(res) == 0u, 0)) return 0;
+    const uint32_t off = ch_as_ptr(res);
+    struct { ChObjectCell cell; uint32_t slots[2]; } o;
+    memcpy(&o, cage + off, sizeof(o));
+    if (__builtin_expect(o.cell.header.kind != CH_CELL_OBJECT || o.cell.header.extra != vm->iterResultShape || o.cell.header.aux < 2u ||
+                         (o.slots[1] != CH_SV_TRUE && o.slots[1] != CH_SV_FALSE), 0)) {
+        return 0;
+    }
+    *done = o.slots[1] == CH_SV_TRUE;
+    *value = ch_unpack_sv_hot(cage, o.slots[0]);
+    return 1;
+}
+
+/* CH_XOP_STEP_RESULT (`w`, and the first SET_PROP at `ip`) in a frame whose caller needs no object: puts the
+ * value into the register for the object. Returns 0 when the code must make the object. */
+static inline __attribute__((always_inline)) int ch_interp_step_value(ChCallFrame *fp, uint64_t *regs, uint32_t w, const uint32_t *ip) {
+    if ((fp->pad & CH_FRAME_LIVE_MASK_FLAG) != 0u || (fp->pad & (CH_GEN_FRAME_VALUE | CH_GEN_FRAME_DISCARD)) == 0u) return 0;
+    const uint64_t done = regs[B_OF(ip[2])];
+    if (__builtin_expect(done != CH_ETAG_FALSE && done != CH_ETAG_TRUE, 0)) return 0;
+    fp->pad |= CH_GEN_FRAME_HAS_VALUE | (done == CH_ETAG_TRUE ? CH_GEN_FRAME_DONE : 0u);
+    regs[A_OF(w)] = regs[B_OF(ip[0])];
+    return 1;
+}
+
+/* The frames above `entry` are lost after a fatal status, without RET or the unwind code. */
+static CH_NOINLINE CH_COLD void ch_interp_gen_abandon(ChVmState *vm, const ChCallFrame *entry) {
+    for (const ChCallFrame *f = vm->fp; f > entry; f--) {
+        if (ch_is_object(f->newTarget)) ch_interp_gen_set_state(vm->cageBase, f->newTarget, 3u);
+    }
 }
 
 /* Reuses the current call frame `fp` in place for ES6 Proper Tail Calls (`CH_OP_TAIL_CALL`) when
@@ -14042,6 +14221,9 @@ static int32_t chamois_dispatch_run_impl(
     uint64_t *regs = fp->regs;
     ChPic4 *ics = fm->ics;
     uint8_t *cage = vm->cageBase;
+    /* The result of an iterator step, for L_x_iter_step_finish. */
+    uint64_t stepVal = CH_ETAG_UNDEFINED, stepHow = CH_FOR_OF_NONE;
+    int stepDone = 0;
 
     static const void *dispatchTable[CH_XOP_COUNT] = {
         [CH_OP_NOP] = &&L_nop,
@@ -14264,6 +14446,9 @@ static int32_t chamois_dispatch_run_impl(
         [CH_XOP_POSTINC] = &&L_move,
         [CH_XOP_GET_PROP_NULLISH_JMP] = &&L_get_prop,
         [CH_XOP_NEW_OBJECT_PROPS] = &&L_new_object,
+        [CH_XOP_STEP_RESUME] = &&L_x_upval_load_cell,
+        [CH_XOP_STEP_SAVE] = &&L_x_upval_store_cell,
+        [CH_XOP_STEP_RESULT] = &&L_x_step_result,
         [CH_XOP_ADD_STR3] = &&L_add,
         [CH_XOP_GET_PROP2_ADD] = &&L_get_prop,
         [CH_XOP_GET_PROP2_SUB] = &&L_get_prop,
@@ -16122,6 +16307,7 @@ L_ret: {
  * JSVM.constructValue. */
 L_ret_construct: {
     uint64_t retVal = regs[A_OF(w)];
+    if (ch_is_object(fp->newTarget)) goto L_ret_gen;
     if (!ch_is_object(retVal) && !ch_is_closure(retVal)) {
         if (__builtin_expect(!ch_is_object(fp->thisVal), 0)) {
             ip = fp->savedIp;
@@ -16145,6 +16331,32 @@ L_ret_construct: {
     regs = fp->regs;
     fm = &vm->funcs[fp->fnId];
     regs[dst] = retVal;
+    DISPATCH();
+}
+
+/* RET from a generator step (see ch_interp_gen_frame). */
+L_ret_gen: {
+    const uint64_t res = regs[A_OF(w)];
+    const uint32_t mode = fp->pad;
+    const uint32_t ends = (mode & CH_GEN_FRAME_HAS_VALUE) != 0u ? mode & CH_GEN_FRAME_DONE : ch_interp_gen_result_done(vm, vm->cageBase, res);
+    ch_interp_gen_set_state(vm->cageBase, fp->newTarget, ends != 0u ? 3u : 2u);
+    const uint8_t dst = fp->dstReg;
+    ip = fp->savedIp;
+    ics = fp->savedIcs;
+    fp--;
+    vm->fp = fp;
+    regs = fp->regs;
+    fm = &vm->funcs[fp->fnId];
+    regs[dst] = (mode & CH_GEN_FRAME_DISCARD) != 0u ? CH_ETAG_UNDEFINED : res;
+    if ((mode & CH_GEN_FRAME_VALUE) != 0u) {
+        stepDone = ends != 0u;
+        stepVal = res;
+        if ((mode & CH_GEN_FRAME_HAS_VALUE) != 0u || ch_interp_gen_result_parts(vm, vm->cageBase, res, &stepDone, &stepVal)) {
+            w = ip[-1];
+            stepHow = CH_FOR_OF_GEN;
+            goto L_x_iter_step_finish;
+        }
+    }
     DISPATCH();
 }
 
@@ -16209,6 +16421,7 @@ L_unwind_throw: {
             vm->entryFp = prevEntry;
             return CH_DISPATCH_THROW;
         }
+        if (__builtin_expect(ch_is_object(fp->newTarget), 0)) ch_interp_gen_set_state(vm->cageBase, fp->newTarget, 3u);
         ip = fp->savedIp;
         ics = fp->savedIcs;
         fp--;
@@ -16925,6 +17138,12 @@ L_x_for_of_next: {
             r = ch_interp_for_of_coll(vm, vm->cageBase, regs[A_OF(w)], how, &v);
         } else if (how == CH_FOR_OF_ENTRIES) {
             r = ch_interp_for_of_map_entries(vm, vm->cageBase, regs[A_OF(w)], &v);
+        } else if (how == CH_FOR_OF_GEN) {
+            const uint32_t *const step = ip + CH_FOR_OF_STEP_END + SBX_OF(ip[0]);
+            if (ch_interp_gen_frame(vm, fp, regs + fm->numRegs, step, ics, regs[A_OF(w)], 0u, CH_ETAG_UNDEFINED, A_OF(step[-1]), CH_GEN_FRAME_VALUE) != NULL) {
+                fp->tryDepth--; /* the step is not in the `try` block; ENTER_TRY after it runs again */
+                goto L_x_gen_frame;
+            }
         }
     }
     if (__builtin_expect(r < 0, 0)) goto L_leave_try;
@@ -16944,10 +17163,14 @@ L_x_for_of_next: {
 L_x_iter_step: {
     {
         const uint32_t c = B_OF(w);
-        uint64_t v;
+        uint64_t v = CH_ETAG_UNDEFINED;
         uint64_t how = CH_FOR_OF_NONE;
         const uint32_t nextKind = ch_interp_iter_step_kind(vm, vm->cageBase, &regs[c]);
         int r = -1;
+        if (nextKind == CH_NATIVE_FAST_GEN_NEXT &&
+            ch_interp_gen_frame(vm, fp, regs + fm->numRegs, ip, ics, regs[c + 1u], 0u, CH_ETAG_UNDEFINED, A_OF(w), CH_GEN_FRAME_VALUE) != NULL) {
+            goto L_x_gen_frame;
+        }
         if (nextKind == CH_NATIVE_FAST_ARRAY_ITER_NEXT) {
             r = ch_interp_array_values_step(vm, vm->cageBase, regs[c + 1u], &v);
             if (r == 0) how = CH_FOR_OF_ARRAY;
@@ -16962,39 +17185,62 @@ L_x_iter_step: {
             }
         }
         if (r < 0) r = ch_interp_array_iter_step(vm, regs[c], regs[c + 1u], regs[c + 2u], &v);
-        if (__builtin_expect(r >= 0, 1)) {
-            const uint32_t op = OP_OF(w);
-            const uint32_t wd = ip[0];
-            regs[A_OF(w)] = how;
-            regs[A_OF(wd)] = r != 0 ? CH_ETAG_TRUE : CH_ETAG_FALSE;
-            if (op == CH_XOP_ITER_STEP_NOT) {
-                const uint32_t wn = ip[2], wj = ip[3];
-                regs[A_OF(wn)] = r != 0 ? CH_ETAG_FALSE : CH_ETAG_TRUE;
-                if (r != 0) {
-                    ip = ip + 4 + SBX_OF(wj);
-                    DISPATCH();
-                }
-                ip += 4;
-            } else {
-                const uint32_t wj = ip[2];
-                if (r != 0) {
-                    ip = ip + 3 + SBX_OF(wj);
-                    DISPATCH();
-                }
-                ip += 3;
-            }
-            if (op != CH_XOP_ITER_STEP) {
-                const uint32_t wi = ip[0];
-                const uint32_t k = B_OF(wi);
-                regs[A_OF(wi)] = k == 1 ? CH_ETAG_NULL : k == 2 ? CH_ETAG_FALSE : k == 3 ? CH_ETAG_TRUE : k == 4 ? CH_ETAG_EMPTY : CH_ETAG_UNDEFINED;
-                ip++;
-            }
-            regs[A_OF(ip[0])] = v;
-            ip += 2;
+        if (__builtin_expect(r < 0, 0)) goto L_call;
+        stepDone = r;
+        stepVal = v;
+        stepHow = how;
+    }
+}
+
+/* What a fused iterator step does after the step itself. `w` is its CALL, and `ip` is after it. */
+L_x_iter_step_finish: {
+    const uint32_t op = OP_OF(w);
+    const uint32_t wd = ip[0];
+    regs[A_OF(w)] = stepHow;
+    regs[A_OF(wd)] = stepDone != 0 ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    if (op == CH_XOP_ITER_STEP_NOT) {
+        const uint32_t wn = ip[2], wj = ip[3];
+        regs[A_OF(wn)] = stepDone != 0 ? CH_ETAG_FALSE : CH_ETAG_TRUE;
+        if (stepDone != 0) {
+            ip = ip + 4 + SBX_OF(wj);
             DISPATCH();
         }
+        ip += 4;
+    } else {
+        const uint32_t wj = ip[2];
+        if (stepDone != 0) {
+            ip = ip + 3 + SBX_OF(wj);
+            DISPATCH();
+        }
+        ip += 3;
     }
-    goto L_call;
+    if (op != CH_XOP_ITER_STEP) {
+        const uint32_t wi = ip[0];
+        const uint32_t k = B_OF(wi);
+        regs[A_OF(wi)] = k == 1 ? CH_ETAG_NULL : k == 2 ? CH_ETAG_FALSE : k == 3 ? CH_ETAG_TRUE : k == 4 ? CH_ETAG_EMPTY : CH_ETAG_UNDEFINED;
+        ip++;
+    }
+    regs[A_OF(ip[0])] = stepVal;
+    ip += 2;
+    DISPATCH();
+}
+
+/* The result of a generator step (CH_XOP_STEP_RESULT). */
+L_x_step_result: {
+    if (__builtin_expect(!ch_interp_step_value(fp, regs, w, ip), 0)) goto L_new_object;
+    ip += 4;
+    DISPATCH();
+}
+
+/* Runs the frame that ch_interp_gen_frame pushed. */
+L_x_gen_frame: {
+    fp = fp + 1;
+    vm->fp = fp;
+    fm = &vm->funcs[fp->fnId];
+    ip = fm->code;
+    regs = fp->regs;
+    ics = fm->ics;
+    DISPATCH();
 }
 
 /* Closure creation (CH_XOP_NEW_CLOSURE_UPVALS): allocates the closure as NEW_CLOSURE does, then runs
@@ -17914,7 +18160,9 @@ L_x_call_apply_lazy_args: {
 
 int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet) {
     const uint32_t *startIp = vm->funcs[entryFp->fnId].code;
-    return chamois_dispatch_run_impl(vm, entryFp, entryFp, startIp, outRet);
+    const int32_t st = chamois_dispatch_run_impl(vm, entryFp, entryFp, startIp, outRet);
+    if (__builtin_expect(st != CH_DISPATCH_OK && st != CH_DISPATCH_THROW, 0)) ch_interp_gen_abandon(vm, entryFp);
+    return st;
 }
 
 int32_t chamois_dispatch_resume(
@@ -17924,6 +18172,7 @@ int32_t chamois_dispatch_resume(
     const uint32_t depth = vm->aotDepth;
     vm->aotDepth = ch_interp_resume_depth(vm);
     int32_t st = chamois_dispatch_run_impl(vm, stopFp, startFp, startIp, outRet);
+    if (__builtin_expect(st != CH_DISPATCH_OK && st != CH_DISPATCH_THROW, 0)) ch_interp_gen_abandon(vm, stopFp);
     vm->aotDepth = depth;
     vm->fp = stopFp;
     return st;
@@ -18047,6 +18296,48 @@ static int ch_fuse_for_of_start(const uint32_t *code, uint32_t codeLen, uint32_t
     return ch_fuse_iter_moves(code, codeLen, l, doneAtom, valueAtom, &callPc, &stepOp, &end) == CH_XOP_ITER_MOVE3 && stepOp == CH_XOP_ITER_STEP &&
         end + 1u < codeLen && OP_OF(code[end]) == CH_OP_ENTER_TRY && A_OF(code[l + 7u]) == A_OF(code[l + 3u]) + 1u &&
         B_OF(code[l]) == A_OF(code[pc + 3]) && B_OF(code[l + 1u]) == A_OF(w) && B_OF(code[l + 2u]) == A_OF(code[pc + 1]);
+}
+
+/* Whether the instructions from pc are only LOAD_INT, LOAD_IMM, and GET_UPVAL + STORE_CELL pairs up to a RET,
+ * and none of them reads or writes the register `result` of the RET. *pairs gets the number of pairs. */
+static int ch_fuse_is_step_save(const uint32_t *code, uint32_t codeLen, uint32_t pc, uint32_t *result, uint32_t *pairs) {
+    uint64_t seen[4] = { 0 };
+    uint32_t n = 0u;
+    while (pc < codeLen) {
+        const uint32_t w = code[pc], op = OP_OF(w), a = A_OF(w);
+        if (op == CH_OP_RET) {
+            *result = a;
+            *pairs = n;
+            return (seen[a >> 6] >> (a & 63u) & 1u) == 0u;
+        }
+        seen[a >> 6] |= UINT64_C(1) << (a & 63u);
+        if (op == CH_OP_LOAD_INT || op == CH_OP_LOAD_IMM) {
+            pc++;
+        } else if (op == CH_OP_GET_UPVAL && pc + 1u < codeLen && OP_OF(code[pc + 1u]) == CH_OP_STORE_CELL && A_OF(code[pc + 1u]) == a) {
+            const uint32_t v = B_OF(code[pc + 1u]);
+            seen[v >> 6] |= UINT64_C(1) << (v & 63u);
+            n++;
+            pc += 2u;
+        } else {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/* Whether the two SET_PROPs at pc make { value, done } in the register `obj`, and only a RET reads it (see
+ * CH_XOP_STEP_RESULT). */
+static int ch_fuse_is_step_result(const uint32_t *code, uint32_t codeLen, uint32_t pc, uint32_t obj, uint32_t doneAtom, uint32_t valueAtom) {
+    if (doneAtom == UINT32_MAX || valueAtom == UINT32_MAX || pc + 4u >= codeLen ||
+        (code[pc + 1u] & 0xffffu) != valueAtom || (code[pc + 3u] & 0xffffu) != doneAtom) {
+        return 0;
+    }
+    const uint32_t w = code[pc + 4u];
+    if (OP_OF(w) == CH_OP_RET) return A_OF(w) == obj;
+    const int64_t t = (int64_t)pc + 5 + SBX_OF(w);
+    uint32_t result, pairs;
+    return OP_OF(w) == CH_OP_JMP && t > (int64_t)pc && t < (int64_t)codeLen &&
+        ch_fuse_is_step_save(code, codeLen, (uint32_t)t, &result, &pairs) && result == obj;
 }
 
 /* Handles the jump or ENTER_TRY at pc for chamois_interp_fuse. Returns 1 when it leads to pc 0.
@@ -19480,7 +19771,8 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
                     scan += 2u;
                 }
                 if (count >= 1u) {
-                    code[pc] = (count << 24) | (w1 & 0x00ffff00u) | CH_XOP_NEW_OBJECT_PROPS;
+                    const int isResult = count == 2u && ch_fuse_is_step_result(code, codeLen, pc2, objReg, doneAtom, valueAtom);
+                    code[pc] = (count << 24) | (w1 & 0x00ffff00u) | (isResult ? CH_XOP_STEP_RESULT : CH_XOP_NEW_OBJECT_PROPS);
                     pc = scan;
                     continue;
                 }
@@ -19614,9 +19906,16 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
             break;
         case CH_OP_GET_UPVAL:
             if (op2 == CH_OP_LOAD_CELL && B_OF(w2) == A_OF(w1)) {
-                fused = CH_XOP_UPVAL_LOAD_CELL;
+                const int isResume = A_OF(w2) == A_OF(w1) && fusedEnd < codeLen && OP_OF(code[fusedEnd]) == CH_OP_SWITCH_INT &&
+                    A_OF(code[fusedEnd]) == A_OF(w1);
+                fused = isResume ? CH_XOP_STEP_RESUME : CH_XOP_UPVAL_LOAD_CELL;
             } else if (op2 == CH_OP_STORE_CELL && A_OF(w2) == A_OF(w1)) {
+                uint32_t result, pairs;
                 fused = CH_XOP_UPVAL_STORE_CELL;
+                if (ch_fuse_is_step_save(code, codeLen, pc, &result, &pairs) && pairs >= 2u) {
+                    fused = CH_XOP_STEP_SAVE;
+                    while (OP_OF(code[fusedEnd]) != CH_OP_RET) fusedEnd++;
+                }
             }
             break;
         default:
@@ -19668,7 +19967,7 @@ void chamois_interp_unfuse_copy(const uint32_t *src, uint32_t *dst, uint32_t cod
             } else if (op == CH_XOP_INC_JMP || (op >= CH_XOP_INC_LOOP_KI_LT && op <= CH_XOP_INC_LOOP_UPVAL_LE)) {
                 canonOp = CH_OP_INC_REG;
                 outW = (w & 0xff00u) | canonOp;
-            } else if (op == CH_XOP_NEW_OBJECT_PROPS) {
+            } else if (op == CH_XOP_NEW_OBJECT_PROPS || op == CH_XOP_STEP_RESULT) {
                 canonOp = CH_OP_NEW_OBJECT;
                 outW = (w & 0xffff00u) | canonOp;
             } else if (op == CH_XOP_UNDEF_PROLOGUE) {
@@ -19776,6 +20075,8 @@ void chamois_interp_unfuse_copy(const uint32_t *src, uint32_t *dst, uint32_t cod
                         continue;
                     case CH_XOP_UPVAL_LOAD_CELL:
                     case CH_XOP_UPVAL_STORE_CELL:
+                    case CH_XOP_STEP_RESUME:
+                    case CH_XOP_STEP_SAVE:
                         canonOp = CH_OP_GET_UPVAL; break;
                     case CH_XOP_INC_GET_ELEM:
                     case CH_XOP_INC_GET_ELEM_ADD:

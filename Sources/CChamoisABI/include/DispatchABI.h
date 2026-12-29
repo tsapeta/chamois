@@ -535,7 +535,7 @@ typedef struct {
 #define CH_NATIVE_FAST_STR_STARTS_WITH   60u
 #define CH_NATIVE_FAST_STR_ENDS_WITH     61u
 #define CH_NATIVE_FAST_STR_INCLUDES      62u
-/* Generator.prototype.next on pre-shaped generator objects (ch_interp_gen_next in Dispatch.c). */
+/* Generator.prototype.next on pre-shaped generator objects (ch_interp_gen_resume in Dispatch.c). */
 #define CH_NATIVE_FAST_GEN_NEXT          63u
 /* Compiler __ch_to_prop_key helper for string, symbol, and canonical array-index number keys. */
 #define CH_NATIVE_FAST_TO_PROP_KEY       64u
@@ -705,6 +705,9 @@ typedef struct {
 #define CH_NATIVE_FAST_STR_LOCALE_COMPARE 204u
 #define CH_NATIVE_FAST_PLAIN_ARRAY       205u /* the compiler's __ch_plain_array helper (array patterns) */
 #define CH_NATIVE_FAST_SPREAD_NEW        206u /* the compiler's __ch_spread_new helper ([...src, x]) */
+/* Generator.prototype.return and throw (ch_interp_gen_resume, as CH_NATIVE_FAST_GEN_NEXT) */
+#define CH_NATIVE_FAST_GEN_RETURN        207u
+#define CH_NATIVE_FAST_GEN_THROW         208u
 
 #define CH_FREEZE_CACHE_SIZE                 256u
 #define CH_FREEZE_CACHE_MASK                 255u
@@ -2322,7 +2325,8 @@ struct ChVmState {
     uint32_t setSizeGetterId;
     /* 1 when `a.localeCompare(b)` compares ASCII strings in the root order (JSVM sets it at the first call). */
     uint32_t localeCompareIsAscii;
-    uint32_t tcPad;
+    /* The global atom id of "return", like nextAtom. */
+    uint32_t returnAtom;
 };
 
 /* ChVmState.microtaskCurSwallow: the running closure is the handler of a reaction. Its result or its
@@ -2644,6 +2648,8 @@ int32_t ch_iterator_step_value(ChVmState *vm, const uint64_t *iterAndNext, int32
 /* Appends the values of the iterable `items` to the new plain array `arr`; *out is the array, which
  * can be at a new offset. CH_DISPATCH_FALLBACK = nothing is done, and Swift must do it. */
 int32_t ch_append_iterable(ChVmState *vm, uint64_t arr, uint64_t items, uint64_t *out);
+/* 1 when the result object of a generator step ends the generator. It runs no getter. */
+uint32_t ch_generator_result_is_done(ChVmState *vm, uint64_t res);
 void chamois_interp_unfuse_copy(const uint32_t *src, uint32_t *dst, uint32_t codeLen);
 
 /* Opt-in runtime native JIT (ARM64 on macOS/Linux when CH_ENABLE_JIT=1; stubs elsewhere). */

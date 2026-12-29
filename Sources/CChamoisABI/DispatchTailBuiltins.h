@@ -74,6 +74,27 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_x_call_method_builtin_general(
     CH_TC_BM_ENTER(fnOff);
 }
 
+/* A method that is not on the first prototype: `next` of a generator, methods of typed arrays, methods of a
+ * subclass of Map. */
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_builtin_deep(CH_TC_PARAMS) {
+    const uint64_t recv = CH_TC_BM_THIS;
+    const ChPicEntry *const e0 = &ics[ip[0] >> 16].entries[0];
+    const uint32_t off = ch_as_ptr(recv);
+    if (__builtin_expect(!ch_is_object(recv) || off == 0u, 0)) CH_TC_TAIL(ch_tc_x_call_method_builtin_general);
+    ChObjectCell oc;
+    memcpy(&oc, cage + off, sizeof(oc));
+    if (__builtin_expect(oc.header.kind != CH_CELL_OBJECT || oc.header.extra != e0->shapeId || oc.proto == 0u || oc.proto != e0->aux, 0)) {
+        CH_TC_TAIL(ch_tc_x_call_method_builtin_general);
+    }
+    uint32_t holder = oc.proto, hops = e0->slot >> 16, sv;
+    do {
+        memcpy(&holder, cage + holder + offsetof(ChObjectCell, proto), 4);
+        if (__builtin_expect(holder == 0u, 0)) CH_TC_TAIL(ch_tc_x_call_method_builtin_general);
+    } while (--hops != 0u);
+    memcpy(&sv, cage + holder + sizeof(ChObjectCell) + (size_t)(e0->slot & 0xffffu) * 4u, 4);
+    CH_TC_BM_ENTER(sv);
+}
+
 // @ref LLP 0003#pic-invalidation-and-epochs -- Quickened C builtin method dispatch without bouncing through ch_tc_call_method_slow
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_builtin(CH_TC_PARAMS) {
     if (__builtin_expect(ics == NULL || vm->hasFuelLimit != 0u, 0)) CH_TC_TAIL(ch_tc_call_method_slow);
@@ -120,6 +141,8 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_builtin(CH_TC_PA
             }
             memcpy(&sv, cage + oc.proto + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, 4);
             CH_TC_BM_ENTER(sv);
+        } else if (kind == CH_PIC_PROTO_DEEP_INLINE && (e0->slot >> 16) != 0u) {
+            CH_TC_TAIL(ch_tc_x_call_method_builtin_deep);
         } else {
             CH_TC_TAIL(ch_tc_x_call_method_builtin_general);
         }
@@ -233,8 +256,6 @@ CH_TC_BM_CALL(ch_tc_bm_for_in_has, argc >= 2u && ch_interp_for_in_has(vm, args[0
 CH_TC_BM_CALL(ch_tc_bm_plain_array, (out = argc >= 1u && ch_interp_plain_array(vm, args[0]) ? CH_ETAG_TRUE : CH_ETAG_FALSE, 1))
 CH_TC_BM_CALL(ch_tc_bm_spread_new, argc >= 2u && ch_interp_spread_new(vm, args[0], args[1], &out))
 CH_TC_BM_CALL(ch_tc_bm_spread_into, argc >= 3u && (out = args[0], ch_interp_spread_array(vm, out, args[1], ch_interp_spread_reserve(args[2]))))
-CH_TC_BM_CALL(ch_tc_bm_get_iter, argc >= 1u && ch_interp_get_array_iter(vm, args[0], &out))
-CH_TC_BM_CALL(ch_tc_bm_iter_close, argc >= 1u && ch_interp_array_iter_close(vm, args[0]))
 CH_TC_BM_CALL(ch_tc_bm_priv_get, argc >= 2u && ch_interp_priv_get_byval(vm, cage, args[0], args[1], &out))
 CH_TC_BM_CALL(ch_tc_bm_priv_set, argc >= 3u && ch_interp_priv_set(vm, args[0], args[1], args[2], &out))
 CH_TC_BM_CALL(ch_tc_bm_def_priv, ch_interp_def_priv(vm, args, argc, &out))
@@ -284,6 +305,54 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_bm_apply(CH_TC_PARAMS) {
         CH_TC_TAIL(ch_tc_bm_native);
     }
     CH_TC_BM_ENTER_FRAME();
+}
+
+/* `it.next(v)` of a generator: the step runs in a frame above this one. */
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_bm_gen_next(CH_TC_PARAMS) {
+    if (__builtin_expect(ch_interp_gen_frame(vm, fp, regs + fm->numRegs, ip + 1, ics, CH_TC_BM_THIS_OR_UNDEFINED, 0u,
+                                             C_OF(w) != 0u ? CH_TC_BM_ARGS[0] : CH_ETAG_UNDEFINED, A_OF(w), 0u) == NULL, 0)) {
+        CH_TC_TAIL(ch_tc_bm_native);
+    }
+    CH_TC_BM_ENTER_FRAME();
+}
+
+/* The other calls that resume a generator. */
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_bm_gen(CH_TC_PARAMS) {
+    if (__builtin_expect(ch_interp_gen_builtin_frame(vm, fp, ip + 1, ics, CH_TC_BM_KIND, CH_TC_BM_THIS_OR_UNDEFINED, CH_TC_BM_ARGS, C_OF(w), A_OF(w)) == NULL, 0)) {
+        CH_TC_TAIL(ch_tc_bm_leaf);
+    }
+    CH_TC_BM_ENTER_FRAME();
+}
+
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_bm_iter_close(CH_TC_PARAMS) {
+    if (__builtin_expect(C_OF(w) == 0u || !ch_interp_array_iter_close(vm, CH_TC_BM_ARGS[0]), 0)) CH_TC_TAIL(ch_tc_bm_gen);
+    CH_TC_BM_RET(CH_ETAG_UNDEFINED);
+}
+
+/* The iterator of an object that is no array, Map, or Set. */
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_bm_get_iter_general(CH_TC_PARAMS) {
+    uint64_t out = CH_ETAG_UNDEFINED;
+    const uint8_t dst = A_OF(w);
+    const int32_t st = C_OF(w) != 0u ? ch_interp_get_iterator_general(vm, fp, ip + 1, CH_TC_BM_ARGS[0], &out) : CH_DISPATCH_FALLBACK;
+    if (st == CH_DISPATCH_FALLBACK) CH_TC_TAIL(ch_tc_bm_native);
+    ip++;
+    CH_TC_HANDLE_STATUS(st);
+    CH_TC_RELOAD_SLOW();
+    regs[dst] = out;
+    CH_TC_DISPATCH();
+}
+
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_bm_get_iter(CH_TC_PARAMS) {
+    uint64_t out;
+    CH_MARK_DIRECT_UNSTAMPED(vm);
+    if (__builtin_expect(C_OF(w) == 0u || !ch_interp_get_array_iter(vm, CH_TC_BM_ARGS[0], &out), 0)) CH_TC_TAIL(ch_tc_bm_get_iter_general);
+    CH_TC_BM_RET(out);
+}
+
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_bm_make_generator(CH_TC_PARAMS) {
+    uint64_t out;
+    if (__builtin_expect(ch_interp_make_generator(vm, fp, CH_TC_BM_ARGS, C_OF(w), &out) != CH_DISPATCH_OK, 0)) CH_TC_TAIL(ch_tc_bm_native);
+    CH_TC_BM_RET(out);
 }
 
 /* `super(...)` and `Reflect.construct(...)`. The frame can need a GC, which moves the function, so this
@@ -458,14 +527,19 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_bm_str_replace(CH_TC_PARAMS) {
 #define N ch_tc_bm_native
 #define L8 L, L, L, L, L, L, L, L
 #define L64 L8, L8, L8, L8, L8, L8, L8, L8
-_Static_assert(CH_NATIVE_FAST_SPREAD_NEW < 256u, "ch_tc_bm_table has one entry for each kind");
+_Static_assert(CH_NATIVE_FAST_GEN_THROW < 256u, "ch_tc_bm_table has one entry for each kind");
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Winitializer-overrides"
 static const ChTcHandler ch_tc_bm_table[256] = {
     L64, L64, L64, L64,
     /* These need the general call: it runs script code, pushes a frame, or can run a GC. */
     [CH_NATIVE_FAST_NONE] = N,
-    [CH_NATIVE_FAST_GEN_NEXT] = N,
+    [CH_NATIVE_FAST_GEN_NEXT] = ch_tc_bm_gen_next,
+    [CH_NATIVE_FAST_GEN_RETURN] = ch_tc_bm_gen,
+    [CH_NATIVE_FAST_GEN_THROW] = ch_tc_bm_gen,
+    [CH_NATIVE_FAST_ITER_STEP] = ch_tc_bm_gen,
+    [CH_NATIVE_FAST_ITER_STEP_ARG] = ch_tc_bm_gen,
+    [CH_NATIVE_FAST_MAKE_GENERATOR] = ch_tc_bm_make_generator,
     [CH_NATIVE_FAST_ASYNC_GEN_NEXT] = N,
     [CH_NATIVE_FAST_ASYNC_GEN_RESUME] = N,
     [CH_NATIVE_FAST_ASYNC_CALL_METHOD] = N,

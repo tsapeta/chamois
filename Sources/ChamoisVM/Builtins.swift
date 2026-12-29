@@ -4134,8 +4134,8 @@ extension JSVM {
             do {
                 let res = try vm.call(vm.tempRoot(at: stepIdx), thisVal: .undefined, args: [.number(Double(cmd)), vm.tempRoot(at: argIdx)])
                 let resIdx = vm.pushTempRoot(res)
-                let doneVal = try vm.getPropertyThrowing(vm.tempRoot(at: resIdx), atomId: vm.internAtom("done"))
-                let nextState: Double = vm.isTruthy(doneVal) ? 3.0 : 2.0
+                // Not a read of `done`: `yield*` can return the object of an iterator with a getter.
+                let nextState: Double = ch_generator_result_is_done(vm.statePtr, res.raw) != 0 ? 3.0 : 2.0
                 try vm.setProperty(vm.tempRoot(at: mark), atomId: genStateAtom, value: .number(nextState))
                 return vm.tempRoot(at: resIdx)
             } catch {
@@ -4149,12 +4149,16 @@ extension JSVM {
         }, name: "next", length: 1)
         setNativeFastKind(genNextFn, CH_NATIVE_FAST_GEN_NEXT)
         try defineBuiltin(genProtoVal, name: "next", value: genNextFn, attrs: .builtinMethod)
-        try defineBuiltin(genProtoVal, name: "return", value: try registerNativeFunction({ vm, tv, args in
+        let genReturnFn = try registerNativeFunction({ vm, tv, args in
             try generatorResume(vm, tv, cmd: 1, arg: args.first ?? .undefined, method: "return")
-        }, name: "return", length: 1), attrs: .builtinMethod)
-        try defineBuiltin(genProtoVal, name: "throw", value: try registerNativeFunction({ vm, tv, args in
+        }, name: "return", length: 1)
+        setNativeFastKind(genReturnFn, CH_NATIVE_FAST_GEN_RETURN)
+        try defineBuiltin(genProtoVal, name: "return", value: genReturnFn, attrs: .builtinMethod)
+        let genThrowFn = try registerNativeFunction({ vm, tv, args in
             try generatorResume(vm, tv, cmd: 2, arg: args.first ?? .undefined, method: "throw")
-        }, name: "throw", length: 1), attrs: .builtinMethod)
+        }, name: "throw", length: 1)
+        setNativeFastKind(genThrowFn, CH_NATIVE_FAST_GEN_THROW)
+        try defineBuiltin(genProtoVal, name: "throw", value: genThrowFn, attrs: .builtinMethod)
 
         try setGlobal("__ch_make_generator", try registerNativeFunction { vm, _, args in
             let stepFn = args.first ?? .undefined

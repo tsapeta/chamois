@@ -47,6 +47,17 @@ A closure keeps the value of a variable, or the `ChUpvalCell` of the variable. A
 - **Commands of a generator step function `(cmd, value)`:** 0 is `next` or a fulfilled `await`, 1 is `return`, 2 is `throw`, and 4 is a rejected `await`. The step function of an `async` function gets `(value, isThrow)`.
 - **No suspension point, no step function:** An `async` function without `await` runs its body in place, in a `try` block that gives a rejected promise.
 
+## Generator Steps
+
+A generator is an object with two hidden slots: the step function and the state (0 start, 1 running, 2 suspended, 3 done). The interpreter runs a step in a frame above the frame of the caller, in the same loop (`ch_interp_gen_frame` in `Dispatch.c`). Compiled code, native functions, and frames that this function refuses use a nested run (`ch_interp_gen_resume`), and `generatorResume` in Swift is the general path. All three must agree.
+
+- **The frame.** `newTarget` of the frame is the generator object. `RET` and the unwind code know the frame by it. A step function is an arrow function, so no script code can read this value, and a construct frame has a closure there.
+- **The state.** Each way out of the frame must set the state: `RET` (suspended or done), an exception (done), and a fatal status that ends the run (`ch_interp_gen_abandon`, done). A generator with the state 1 throws a `TypeError` for each call.
+- **Do not read `done` to find the state.** `yield*` returns the result objects of the inner iterator to its caller, and their `done` can be a getter that a script sees. `yield*` returns such an object only after it read a `done` that is not true, so `ch_generator_result_is_done` says "done" only for an object with `iterResultShape`. Swift uses the same function.
+- **No result object.** A caller that reads `done` and `value` in its next instructions needs no object: a loop, a pattern, a spread, and `yield*` (`CH_GEN_FRAME_VALUE`), or the end of a loop (`CH_GEN_FRAME_DISCARD`). `CH_XOP_STEP_RESULT` then puts the value into the register of the object. It does this only for the object that the compiler makes, whose only reader is a `RET`. In all other cases the step returns an object, and the caller reads its properties.
+- **The private instructions** `CH_XOP_STEP_RESUME`, `CH_XOP_STEP_SAVE`, and `CH_XOP_STEP_RESULT` do the start and the end of a step function in one handler each: the jump on the state with the registers that the step restores, the registers that it saves, and the result. The canonical instructions stay in the code after them. A handler that finds a special case (an uninitialized variable, a number that needs a new cell) goes to them.
+- **Internal slots are own properties.** The Swift methods check this with `hasOwnSlot`, because `Object.create(generator)` is no generator. `Object.freeze` does not change hidden slots ([LLP 0003](./0003-shapes-and-inline-caches.spec.md#unique-internal-shapes)), so a frozen generator still works.
+
 ## Array Patterns
 
 The parser changes each array pattern into the statements of the iteration protocol (`Parser.desugarBinding`), and `emitStore` emits them for an assignment pattern. For a plain array, reads of the elements 0, 1, 2, ... give the same values without an iterator object, a `try` block, and one call for each element. `ArrayPatterns.swift` adds this direct path in front of the complete protocol, with the condition `__ch_plain_array(value)`.

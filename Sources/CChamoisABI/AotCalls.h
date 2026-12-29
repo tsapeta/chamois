@@ -80,7 +80,6 @@ CH_AN_CALL(ch_an_object_entries, argc >= 1u && ch_interp_object_entries(vm, args
 CH_AN_CALL(ch_an_object_to_string, ch_interp_object_to_string(vm, thisVal, out))
 CH_AN_CALL(ch_an_in, argc >= 2u && ch_ownkey_has_property(vm, args[0], args[1], out))
 CH_AN_CALL(ch_an_for_in_has, argc >= 2u && ch_interp_for_in_has(vm, args[0], args[1], out))
-CH_AN_CALL(ch_an_iter_close, argc >= 1u && ch_interp_array_iter_close(vm, args[0]))
 CH_AN_CALL(ch_an_iter_next, ch_interp_raw_iter_next(vm, thisVal, ch_an_kind(vm, fnOff), out))
 CH_AN_CALL(ch_an_priv_get, argc >= 2u && ch_interp_priv_get_byval(vm, cage, args[0], args[1], out))
 CH_AN_CALL(ch_an_priv_set, argc >= 3u && ch_interp_priv_set(vm, args[0], args[1], args[2], out))
@@ -92,12 +91,29 @@ CH_AN_CALL(ch_an_regexp, ch_interp_regexp_test_exec(vm, ch_an_kind(vm, fnOff) ==
 CH_AN_CALL(ch_an_str_replace, argc >= 2u && ch_interp_str_replace_fast(vm, thisVal, args[0], args[1], out))
 #undef CH_AN_CALL
 
+/* A step of `for of` or `yield*`. A generator is the most frequent iterator that gets here. */
+static int32_t ch_an_iter_step(CH_AN_PARAMS) {
+    if (fp != NULL && argc >= 2u && ch_interp_native_kind(vm, args[1]) == CH_NATIVE_FAST_GEN_NEXT) {
+        uint32_t mode = 0u;
+        const uint64_t arg = argc > 2u && ch_an_kind(vm, fnOff) == CH_NATIVE_FAST_ITER_STEP_ARG ? args[2] : CH_ETAG_UNDEFINED;
+        const int32_t st = ch_interp_gen_resume(vm, fp, vm->curIp, args[0], 0u, arg, &mode, out);
+        if (st != CH_DISPATCH_FALLBACK) return st;
+    }
+    return ch_an_iteration(CH_AN_ARGS);
+}
+
 /* `[]` in a destructuring pattern, a spread, or `for of`: the iterator of an array, else all iterables. */
 static int32_t ch_an_get_iter(CH_AN_PARAMS) {
     const uint32_t savedNP = vm->nurseryPtr;
     const int ok = argc >= 1u && ch_interp_get_array_iter(vm, args[0], out);
     if (vm->nurseryPtr != savedNP) CH_MARK_DIRECT_UNSTAMPED(vm);
     return __builtin_expect(ok, 1) ? CH_DISPATCH_OK : ch_an_iteration(CH_AN_ARGS);
+}
+
+static int32_t ch_an_iter_close(CH_AN_PARAMS) {
+    if (argc < 1u || !ch_interp_array_iter_close(vm, args[0])) return ch_an_iteration(CH_AN_ARGS);
+    *out = CH_ETAG_UNDEFINED;
+    return CH_DISPATCH_OK;
 }
 
 static int32_t ch_an_spread_new(CH_AN_PARAMS) {
@@ -289,7 +305,7 @@ static int32_t ch_an_construct(CH_AN_PARAMS) {
         } \
         return ch_an_swift(CH_AN_ARGS); \
     }
-CH_AN_RUN(ch_an_gen_next, 1, ch_interp_gen_next(vm, fp, NULL, thisVal, args, argc, out))
+CH_AN_RUN(ch_an_gen_method, 1, ch_interp_gen_method(vm, fp, NULL, ch_an_kind(vm, fnOff), thisVal, args, argc, out))
 CH_AN_RUN(ch_an_async_gen_next, 1, ch_interp_async_gen_next(vm, fp, NULL, thisVal, args, argc, out))
 CH_AN_RUN(ch_an_async_gen_resume, 1, ch_interp_async_gen_resume(vm, fp, NULL, args, argc, out))
 CH_AN_RUN(ch_an_async_call_method, 1, ch_interp_async_call_method(vm, fp, NULL, args, argc, out))
@@ -302,14 +318,16 @@ CH_AN_RUN(ch_an_json, 0, ch_interp_json_builtin(vm, fp, vm->curIp, ch_an_kind(vm
 #define L ch_an_leaf
 #define L8 L, L, L, L, L, L, L, L
 #define L64 L8, L8, L8, L8, L8, L8, L8, L8
-_Static_assert(CH_NATIVE_FAST_SPREAD_NEW < 256u, "chamois_aot_native_table has one entry for each kind");
+_Static_assert(CH_NATIVE_FAST_GEN_THROW < 256u, "chamois_aot_native_table has one entry for each kind");
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Winitializer-overrides"
 const ChAotNativeFn chamois_aot_native_table[256] = {
     L64, L64, L64, L64,
     [CH_NATIVE_FAST_NONE] = ch_an_swift,
     /* A kind that runs script code, pushes a frame, or can run a GC needs an entry here. */
-    [CH_NATIVE_FAST_GEN_NEXT] = ch_an_gen_next,
+    [CH_NATIVE_FAST_GEN_NEXT] = ch_an_gen_method,
+    [CH_NATIVE_FAST_GEN_RETURN] = ch_an_gen_method,
+    [CH_NATIVE_FAST_GEN_THROW] = ch_an_gen_method,
     [CH_NATIVE_FAST_ASYNC_GEN_NEXT] = ch_an_async_gen_next,
     [CH_NATIVE_FAST_ASYNC_GEN_RESUME] = ch_an_async_gen_resume,
     [CH_NATIVE_FAST_ASYNC_CALL_METHOD] = ch_an_async_call_method,
@@ -336,8 +354,8 @@ const ChAotNativeFn chamois_aot_native_table[256] = {
     [CH_NATIVE_FAST_CONSTRUCT_FORWARD] = ch_an_construct,
     [CH_NATIVE_FAST_REFLECT_CONSTRUCT] = ch_an_construct,
     [CH_NATIVE_FAST_GET_ITER] = ch_an_get_iter,
-    [CH_NATIVE_FAST_ITER_STEP] = ch_an_iteration,
-    [CH_NATIVE_FAST_ITER_STEP_ARG] = ch_an_iteration,
+    [CH_NATIVE_FAST_ITER_STEP] = ch_an_iter_step,
+    [CH_NATIVE_FAST_ITER_STEP_ARG] = ch_an_iter_step,
     [CH_NATIVE_FAST_SPREAD_INTO] = ch_an_iteration,
     [CH_NATIVE_FAST_SPREAD_NEW] = ch_an_spread_new,
     [CH_NATIVE_FAST_ARRAY_FROM] = ch_an_iteration,

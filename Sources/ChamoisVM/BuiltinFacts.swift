@@ -56,6 +56,8 @@ struct BuiltinFacts {
     var nextAtom: UInt32 = 0
     var doneAtom: UInt32 = 0
     var valueAtom: UInt32 = 0
+    /// Not in the `.chsnap` file: 0 there, and `apply` looks it up.
+    var returnAtom: UInt32 = 0
     var toPropKeyAtom: UInt32 = 0
     var mapSizeGetterId: UInt32 = CH_NO_ACCESSOR_FN
     var setSizeGetterId: UInt32 = CH_NO_ACCESSOR_FN
@@ -106,6 +108,7 @@ struct BuiltinFacts {
         nextAtom = st.pointee.nextAtom
         doneAtom = st.pointee.doneAtom
         valueAtom = st.pointee.valueAtom
+        returnAtom = st.pointee.returnAtom
         toPropKeyAtom = st.pointee.toPropKeyAtom
         mapSizeGetterId = st.pointee.mapSizeGetterId
         setSizeGetterId = st.pointee.setSizeGetterId
@@ -156,6 +159,7 @@ struct BuiltinFacts {
         st.pointee.nextAtom = nextAtom
         st.pointee.doneAtom = doneAtom
         st.pointee.valueAtom = valueAtom
+        st.pointee.returnAtom = returnAtom != 0 ? returnAtom : vm.internAtom("return")
         st.pointee.toPropKeyAtom = toPropKeyAtom
         st.pointee.mapSizeGetterId = mapSizeGetterId
         st.pointee.setSizeGetterId = setSizeGetterId

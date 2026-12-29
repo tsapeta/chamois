@@ -2016,6 +2016,7 @@ public final class JSVM: GCRootVisitor {
             self.statePtr.pointee.nextAtom = self.internAtom("next")
             self.statePtr.pointee.doneAtom = self.internAtom("done")
             self.statePtr.pointee.valueAtom = self.internAtom("value")
+            self.statePtr.pointee.returnAtom = self.internAtom("return")
             self.statePtr.pointee.asyncAwaitMarkerShapeId = awShape
             self.statePtr.pointee.arrayIterProto = self.arrayIterProto.raw
             self.statePtr.pointee.pristineArrayIterProtoShape = 0

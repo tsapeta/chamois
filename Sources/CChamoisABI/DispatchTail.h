@@ -176,6 +176,7 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_unwind_throw(CH_TC_PAR
 static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_stack_overflow(CH_TC_PARAMS);
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_backedge_slow(CH_TC_PARAMS);
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_ret_construct(CH_TC_PARAMS);
+static CH_PRESERVE_NONE int32_t ch_tc_ret_gen(CH_TC_PARAMS);
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_leaf_method(CH_TC_PARAMS);
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_leaf_call(CH_TC_PARAMS);
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_leaf_this(CH_TC_PARAMS);
@@ -308,6 +309,7 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_unwind_throw(CH_TC_PAR
             }
             return CH_DISPATCH_THROW;
         }
+        if (__builtin_expect(ch_is_object(fp->newTarget), 0)) ch_interp_gen_set_state(vm->cageBase, fp->newTarget, 3u);
         ip = fp->savedIp;
         ics = fp->savedIcs;
         fp--;
@@ -4568,6 +4570,7 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_ret_construct_err(CH_T
 
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_ret_construct(CH_TC_PARAMS) {
     uint64_t retVal = regs[A_OF(w)];
+    if (ch_is_object(fp->newTarget)) CH_TC_TAIL(ch_tc_ret_gen);
     if (!ch_is_object(retVal) && !ch_is_closure(retVal)) {
         if (__builtin_expect(!ch_is_object(fp->thisVal), 0)) {
             CH_TC_TAIL(ch_tc_ret_construct_err);
@@ -5412,6 +5415,133 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_upval_store_cell(CH_TC_PARAM
     CH_TC_DISPATCH();
 }
 
+/* The value of the captured variable `i` when it is in a cell and initialized. */
+#define CH_TC_UPVAL_SV(i) ({ uint32_t _u; memcpy(&_u, upvals + (size_t)(i) * 4u, 4); _u; })
+
+/* The start of a step function: the jump on the state, and then the code that restores registers. An
+ * instruction that this handler does not know, and each special case, runs in its canonical handler. */
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_step_resume(CH_TC_PARAMS) {
+    const uint8_t *const upvals = cage + fp->closure + sizeof(ChClosureCell);
+    const uint32_t stateCell = CH_TC_UPVAL_SV(B_OF(w));
+    uint32_t state;
+    if (__builtin_expect((stateCell & CH_STAG_MASK) != CH_STAG_CELL, 0)) CH_TC_TAIL(ch_tc_x_upval_load_cell);
+    memcpy(&state, cage + (stateCell & ~7u) + offsetof(ChUpvalCell, slot), 4);
+    if (__builtin_expect((state & CH_STAG_MASK) != CH_STAG_SMI, 0)) CH_TC_TAIL(ch_tc_x_upval_load_cell);
+    const int32_t n = (int32_t)state >> 3;
+    regs[A_OF(w)] = ch_f64_to_u64_nonan((double)n);
+    /* ip: LOAD_CELL; SWITCH_INT; the first case; the offset for all other values; the offsets of the cases. */
+    const uint32_t range = BX_OF(ip[1]), k = (uint32_t)n - ip[2];
+    ip += 4u + range + (int32_t)(k < range ? ip[4u + k] : ip[3]);
+    for (;;) {
+        w = *ip++;
+        const uint32_t op = OP_OF(w);
+        if (op == CH_XOP_UPVAL_LOAD_CELL) {
+            const uint32_t cell = CH_TC_UPVAL_SV(B_OF(w));
+            uint32_t sv = CH_SV_EMPTY;
+            if (__builtin_expect((cell & CH_STAG_MASK) == CH_STAG_CELL, 1)) memcpy(&sv, cage + (cell & ~7u) + offsetof(ChUpvalCell, slot), 4);
+            if (__builtin_expect(sv == CH_SV_EMPTY, 0)) CH_TC_TAIL(ch_tc_x_upval_load_cell);
+            regs[A_OF(w)] = CH_PTAG_CELL | (uint64_t)(cell & ~7u);
+            regs[A_OF(ip[0])] = ch_unpack_sv_hot(cage, sv);
+            ip++;
+        } else if (op == CH_OP_JMP) {
+            /* All jumps of this code go forward, so they use no fuel. */
+            ip += SBX_OF(w);
+            w = *ip++;
+            if (OP_OF(w) == CH_OP_JMP_FALSE && regs[A_OF(w)] == 0u) { /* the command 0 */
+                ip += SBX_OF(w);
+                w = *ip++;
+            }
+            break;
+        } else if (op == CH_OP_GET_UPVAL) {
+            regs[A_OF(w)] = ch_unpack_sv(cage, CH_TC_UPVAL_SV(B_OF(w)));
+        } else if (op == CH_OP_ENTER_TRY && fp->tryDepth < CH_MAX_TRY_DEPTH && ch_ip_in_code(fm, ip)) {
+            ChTryHandler *const h = &ch_frame_try_stack(vm, fp)[fp->tryDepth++];
+            h->excReg = A_OF(w);
+            h->catchPc = (uint32_t)((ip - fm->code) + SBX_OF(w));
+        } else {
+            break;
+        }
+    }
+    const ChTcHandler next = ((const ChTcHandler *)tbl)[OP_OF(w)];
+    CH_MUSTTAIL return next(CH_TC_ARGS);
+}
+
+/* The end of a step: stores the registers that the next step needs, and returns. */
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_step_save(CH_TC_PARAMS) {
+    const uint8_t *const upvals = cage + fp->closure + sizeof(ChClosureCell);
+    w = (w & ~0xffu) | CH_OP_GET_UPVAL;
+    for (;;) {
+        const uint32_t op = OP_OF(w);
+        if (op == CH_OP_GET_UPVAL) {
+            const uint32_t ws = ip[0], cell = CH_TC_UPVAL_SV(B_OF(w));
+            const uint32_t cellOff = cell & ~7u;
+            const uint64_t val = regs[B_OF(ws)];
+            uint32_t sv;
+            /* A STORE_CELL with C != 0 checks that the variable is initialized. */
+            if (__builtin_expect((cell & CH_STAG_MASK) != CH_STAG_CELL || C_OF(ws) != 0u, 0)) break;
+            const uint32_t savedNursery = vm->nurseryPtr;
+            if (__builtin_expect(!ch_interp_pack_sv_noalloc(val, &sv), 0)) {
+                if (__builtin_expect(!ch_is_number(val) || vm->gcStress != 0u || vm->nurseryEnd - savedNursery < 16u || savedNursery > vm->nurseryEnd, 0)) break;
+                const ChCellHeader box = { CH_CELL_BOXED_DOUBLE, vm->allocFlags, 0, 0 };
+                memcpy(cage + savedNursery, &box, sizeof(box));
+                memcpy(cage + savedNursery + 8u, &val, sizeof(val));
+                sv = savedNursery | CH_STAG_BOXED_DOUBLE;
+            }
+            const uint8_t flags = cage[cellOff + offsetof(ChCellHeader, flags)];
+            if (__builtin_expect((flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_barrier_ptr(vm->barrierLimit, sv), 0)) {
+                if (__builtin_expect(vm->remBuf == NULL || vm->remCount >= vm->remCap, 0)) break;
+                cage[cellOff + offsetof(ChCellHeader, flags)] = (uint8_t)(flags | CH_FLAG_REMEMBERED);
+                vm->remBuf[vm->remCount++] = cellOff;
+            }
+            if (sv == (savedNursery | CH_STAG_BOXED_DOUBLE)) vm->nurseryPtr = savedNursery + 16u;
+            memcpy(cage + cellOff + offsetof(ChUpvalCell, slot), &sv, 4);
+            ip++;
+        } else if (op == CH_OP_LOAD_INT) {
+            regs[A_OF(w)] = ch_f64_to_u64_nonan((double)SBX_OF(w));
+        } else if (op == CH_OP_LOAD_IMM) {
+            regs[A_OF(w)] = ch_interp_imm_value(B_OF(w));
+        } else {
+            break; /* RET */
+        }
+        w = *ip++;
+    }
+    const ChTcHandler next = ((const ChTcHandler *)tbl)[OP_OF(w)];
+    CH_MUSTTAIL return next(CH_TC_ARGS);
+}
+#undef CH_TC_UPVAL_SV
+
+/* `return { value, done }` of a generator step. */
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_step_result(CH_TC_PARAMS) {
+    if (!ch_interp_step_value(fp, regs, w, ip)) {
+        /* The object of ch_tc_x_new_object_props, which has the shape of all { value, done } objects. */
+        const uint32_t cap = B_OF(w) == 0u ? 4u : 2u, sz = (uint32_t)sizeof(ChObjectCell) + cap * 4u;
+        const uint32_t off = vm->nurseryPtr;
+        const uint64_t done = regs[B_OF(ip[2])];
+        if (__builtin_expect(B_OF(w) > 2u || vm->iterResultShape == 0u || vm->gcStress != 0u || (vm->allocFlags != 0u && vm->barrierLimit > 8u) ||
+                             (done != CH_ETAG_FALSE && done != CH_ETAG_TRUE) || off + sz > vm->nurseryEnd, 0)) {
+            CH_TC_TAIL(ch_tc_x_new_object_props);
+        }
+        struct { ChObjectCell cell; uint32_t slots[4]; } o = {
+            { { CH_CELL_OBJECT, vm->allocFlags, (uint16_t)cap, vm->iterResultShape }, 0, vm->objectProto },
+            { 0u, done == CH_ETAG_TRUE ? CH_SV_TRUE : CH_SV_FALSE, CH_SV_UNDEFINED, CH_SV_UNDEFINED },
+        };
+        vm->nurseryPtr = off + sz;
+        if (__builtin_expect(!ch_tc_pack_sv_owned_inline(vm, cage, regs[B_OF(ip[0])], &o.slots[0]), 0)) {
+            vm->nurseryPtr = off;
+            CH_TC_TAIL(ch_tc_x_new_object_props);
+        }
+        /* The value can have a cell of its own after the object, so the copy must not be longer than it. */
+        if (cap == 4u) memcpy(cage + off, &o, sizeof(o));
+        else memcpy(cage + off, &o, sizeof(ChObjectCell) + 8u);
+        regs[A_OF(w)] = CH_PTAG_OBJECT | (uint64_t)off;
+    }
+    ip += 4;
+    w = *ip++;
+    if (OP_OF(w) == CH_OP_RET) CH_TC_TAIL(ch_tc_ret);
+    ip += SBX_OF(w); /* the JMP to the code that saves the registers, always forward */
+    CH_TC_DISPATCH();
+}
+
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_inc_jmp(CH_TC_PARAMS) {
     uint8_t a = A_OF(w);
     uint64_t v = regs[a];
@@ -5850,6 +5980,50 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_iter_moves(CH_TC_PARAMS) {
     CH_TC_DISPATCH(); \
 } while (0)
 
+/* Runs the frame that ch_interp_gen_frame pushed. */
+#define CH_TC_ENTER_FRAME() do { \
+    fp = fp + 1; \
+    vm->fp = fp; \
+    fm = &vm->funcs[fp->fnId]; \
+    ip = fm->code; \
+    regs = fp->regs; \
+    ics = fm->ics; \
+    CH_TC_DISPATCH(); \
+} while (0)
+
+/* RET from a generator step (see ch_interp_gen_frame). */
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_ret_gen(CH_TC_PARAMS) {
+    uint64_t res = regs[A_OF(w)];
+    const uint32_t mode = fp->pad;
+    uint32_t ends = mode & CH_GEN_FRAME_DONE;
+    if ((mode & CH_GEN_FRAME_HAS_VALUE) == 0u) ends = ch_interp_gen_result_done(vm, cage, res);
+    ch_interp_gen_set_state(cage, fp->newTarget, ends != 0u ? 3u : 2u);
+    const uint8_t dst = fp->dstReg;
+    ip = fp->savedIp;
+    ics = fp->savedIcs;
+    fp--;
+    vm->fp = fp;
+    regs = fp->regs;
+    fm = &vm->funcs[fp->fnId];
+    if ((mode & CH_GEN_FRAME_VALUE) != 0u) {
+        int done = ends != 0u;
+        uint64_t v = res;
+        if ((mode & CH_GEN_FRAME_HAS_VALUE) != 0u || ch_interp_gen_result_parts(vm, cage, res, &done, &v)) {
+            w = ip[-1];
+            CH_TC_ITER_STEP_FINISH(done, v, CH_FOR_OF_GEN);
+        }
+    }
+    regs[dst] = (mode & CH_GEN_FRAME_DISCARD) != 0u ? CH_ETAG_UNDEFINED : res;
+    CH_TC_DISPATCH();
+}
+
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_iter_step_gen(CH_TC_PARAMS) {
+    if (__builtin_expect(ch_interp_gen_frame(vm, fp, regs + fm->numRegs, ip, ics, regs[B_OF(w) + 1u], 0u, CH_ETAG_UNDEFINED, A_OF(w), CH_GEN_FRAME_VALUE) == NULL, 0)) {
+        CH_TC_TAIL(ch_tc_call);
+    }
+    CH_TC_ENTER_FRAME();
+}
+
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_x_iter_step_slow(CH_TC_PARAMS) {
     const uint32_t c = B_OF(w);
     uint64_t v;
@@ -5869,7 +6043,10 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_x_iter_step_entries(CH_TC_PARA
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_x_iter_step_coll(CH_TC_PARAMS) {
     const uint32_t c = B_OF(w), kind = ch_interp_iter_step_kind(vm, cage, &regs[c]);
     uint64_t v;
-    if (__builtin_expect(kind != CH_NATIVE_FAST_MAP_ITER_NEXT && kind != CH_NATIVE_FAST_SET_ITER_NEXT, 0)) CH_TC_TAIL(ch_tc_x_iter_step_slow);
+    if (__builtin_expect(kind != CH_NATIVE_FAST_MAP_ITER_NEXT && kind != CH_NATIVE_FAST_SET_ITER_NEXT, 0)) {
+        if (kind == CH_NATIVE_FAST_GEN_NEXT) CH_TC_TAIL(ch_tc_x_iter_step_gen);
+        CH_TC_TAIL(ch_tc_x_iter_step_slow);
+    }
     if (__builtin_expect(ch_interp_coll_values_step(vm, cage, regs[c + 1u], kind == CH_NATIVE_FAST_SET_ITER_NEXT, &v) != 0, 0)) {
         if (kind == CH_NATIVE_FAST_MAP_ITER_NEXT) CH_TC_TAIL(ch_tc_x_iter_step_entries);
         CH_TC_TAIL(ch_tc_x_iter_step_slow);
@@ -5910,6 +6087,18 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_iter_step(CH_TC_PARAMS) {
     CH_TC_FOR_OF_FINISH(v); \
 } while (0)
 
+/* The step of a generator. It is not in the `try` block of the loop: the ENTER_TRY after the step
+ * (CH_TC_ITER_STEP_FINISH) runs again. The frame returns to the CALL of the step at the start of the loop, so
+ * that stack traces have the line of the loop. */
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_for_of_next_gen(CH_TC_PARAMS) {
+    const uint32_t *const step = ip + CH_FOR_OF_STEP_END + SBX_OF(ip[0]);
+    if (__builtin_expect(ch_interp_gen_frame(vm, fp, regs + fm->numRegs, step, ics, regs[A_OF(w)], 0u, CH_ETAG_UNDEFINED, A_OF(step[-1]), CH_GEN_FRAME_VALUE) == NULL, 0)) {
+        CH_TC_TAIL(ch_tc_x_leave_try_jmp);
+    }
+    fp->tryDepth--;
+    CH_TC_ENTER_FRAME();
+}
+
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_x_for_of_next_entries(CH_TC_PARAMS) {
     uint64_t v;
     if (__builtin_expect(regs[B_OF(w) - 1u] != CH_FOR_OF_ENTRIES || (vm->hasFuelLimit | vm->debugFlags) != 0u, 0)) {
@@ -5922,6 +6111,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_x_for_of_next_coll(CH_TC_PARAM
     const uint64_t how = regs[B_OF(w) - 1u];
     uint64_t v;
     if (__builtin_expect((how != CH_FOR_OF_COLL_KEYS && how != CH_FOR_OF_COLL_VALUES) || (vm->hasFuelLimit | vm->debugFlags) != 0u, 0)) {
+        if (how == CH_FOR_OF_GEN) CH_TC_TAIL(ch_tc_x_for_of_next_gen);
         CH_TC_TAIL(ch_tc_x_for_of_next_entries);
     }
     CH_TC_FOR_OF_STEP(ch_interp_for_of_coll(vm, cage, regs[A_OF(w)], how, &v), v);
@@ -7411,6 +7601,9 @@ static const ChTcHandler ch_tc_dispatch[CH_XOP_COUNT] = {
     [CH_XOP_POSTINC] = ch_tc_x_postinc,
     [CH_XOP_GET_PROP_NULLISH_JMP] = ch_tc_x_get_prop_nullish_jmp,
     [CH_XOP_NEW_OBJECT_PROPS] = ch_tc_x_new_object_props,
+    [CH_XOP_STEP_RESUME] = ch_tc_x_step_resume,
+    [CH_XOP_STEP_SAVE] = ch_tc_x_step_save,
+    [CH_XOP_STEP_RESULT] = ch_tc_x_step_result,
     [CH_XOP_ADD_STR3] = ch_tc_x_add_str3,
     [CH_XOP_GET_PROP2_ADD] = ch_tc_x_get_prop2_add,
     [CH_XOP_GET_PROP2_SUB] = ch_tc_x_get_prop2_sub,
@@ -7500,6 +7693,7 @@ static CH_NOINLINE int32_t chamois_drain_c_microtasks_tail(ChVmState *vm, int32_
         (const void *)ch_tc_dispatch, w
     );
 
+    if (__builtin_expect(st != CH_DISPATCH_OK && st != CH_DISPATCH_MICROTASK_REST, 0)) ch_interp_gen_abandon(vm, frame);
     if (vm->microtaskCurSwallow == CH_MICROTASK_CUR_REACTION && st != CH_DISPATCH_OK) {
         /* Swift does the last step of the reaction: the result, or for a fatal status the rejection. */
         const int isRest = st == CH_DISPATCH_MICROTASK_REST;
@@ -7539,6 +7733,7 @@ static CH_NOINLINE int32_t chamois_dispatch_run_tail(ChVmState *vm, ChCallFrame 
         (const void *)ch_tc_dispatch, w
     );
 
+    if (__builtin_expect(st != CH_DISPATCH_OK && st != CH_DISPATCH_THROW, 0)) ch_interp_gen_abandon(vm, entryFp);
     vm->entryFp = prevEntry;
     vm->dispatchOutRet = prevOutRet;
     return st;
@@ -7564,6 +7759,7 @@ int32_t chamois_dispatch_resume(
         (const void *)ch_tc_dispatch, w
     );
 
+    if (__builtin_expect(st != CH_DISPATCH_OK && st != CH_DISPATCH_THROW, 0)) ch_interp_gen_abandon(vm, stopFp);
     vm->fp = stopFp;
     vm->aotDepth = depth;
     vm->entryFp = prevEntry;
