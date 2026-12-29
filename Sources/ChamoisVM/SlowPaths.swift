@@ -2,9 +2,11 @@ import CChamoisABI
 import ChamoisCore
 import Foundation
 
+/// The VM of a callback from C. The caller of the C code keeps the VM alive, so the callbacks use
+/// `_withUnsafeGuaranteedRef`: a call then has no atomic retain and release of the VM.
 @inline(__always)
-private func recoverVM(_ state: UnsafeMutablePointer<ChVmState>?) -> JSVM {
-    Unmanaged<JSVM>.fromOpaque(state!.pointee.swiftVm!).takeUnretainedValue()
+private func recoverVM(_ state: UnsafeMutablePointer<ChVmState>?) -> Unmanaged<JSVM> {
+    Unmanaged.fromOpaque(state!.pointee.swiftVm!)
 }
 
 @inline(__always)
@@ -46,8 +48,7 @@ extension JSVM {
     /// `ChVmState.iterOp`: the parts of the iteration protocol that the C code does not do.
     static func installIterationOp(_ state: UnsafeMutablePointer<ChVmState>) {
         state.pointee.jsonHost = jsonHostPointer
-        state.pointee.iterOp = { state, op, aRaw, bRaw, outVal in
-            let vm = recoverVM(state)
+        state.pointee.iterOp = { state, op, aRaw, bRaw, outVal in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             let value = JSValue(raw: aRaw)
@@ -70,20 +71,18 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
     }
 
     static func makeSlowOps() -> ChSlowOps {
         var ops = ChSlowOps()
 
-        ops.writeBarrier = { state, objOff, sv in
-            let vm = recoverVM(state)
+        ops.writeBarrier = { state, objOff, sv in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.heap.writeBarrier(container: objOff, stored: SmallValue(raw: sv))
             return CH_DISPATCH_OK
-        }
+        } }
 
-        ops.loadStr = { state, strIdx, outVal in
-            let vm = recoverVM(state)
+        ops.loadStr = { state, strIdx, outVal in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             guard let fp = state!.pointee.fp else { return CH_DISPATCH_THROW }
@@ -103,10 +102,9 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
-        ops.add = { state, lhsRaw, rhsRaw, outVal in
-            let vm = recoverVM(state)
+        ops.add = { state, lhsRaw, rhsRaw, outVal in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             let lhs = JSValue(raw: lhsRaw)
@@ -145,10 +143,9 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
-        ops.toNumber = { state, valRaw, outNum in
-            let vm = recoverVM(state)
+        ops.toNumber = { state, valRaw, outNum in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             do {
@@ -158,10 +155,9 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
-        ops.abstractEq = { state, lhsRaw, rhsRaw in
-            let vm = recoverVM(state)
+        ops.abstractEq = { state, lhsRaw, rhsRaw in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             do {
@@ -172,10 +168,9 @@ extension JSVM {
                 _ = handleSlowError(error, vm: vm, state: state)
                 return -1
             }
-        }
+        } }
 
-        ops.strictEq = { state, lhsRaw, rhsRaw in
-            let vm = recoverVM(state)
+        ops.strictEq = { state, lhsRaw, rhsRaw in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             let a = JSValue(raw: lhsRaw)
             let b = JSValue(raw: rhsRaw)
             if a.isString && b.isString {
@@ -188,10 +183,9 @@ extension JSVM {
                 return na == nb ? 1 : 0
             }
             return a == b ? 1 : 0
-        }
+        } }
 
-        ops.compareLt = { state, lhsRaw, rhsRaw in
-            let vm = recoverVM(state)
+        ops.compareLt = { state, lhsRaw, rhsRaw in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             do {
@@ -202,10 +196,9 @@ extension JSVM {
                 _ = handleSlowError(error, vm: vm, state: state)
                 return -1
             }
-        }
+        } }
 
-        ops.compareLe = { state, lhsRaw, rhsRaw in
-            let vm = recoverVM(state)
+        ops.compareLe = { state, lhsRaw, rhsRaw in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             do {
@@ -216,10 +209,9 @@ extension JSVM {
                 _ = handleSlowError(error, vm: vm, state: state)
                 return -1
             }
-        }
+        } }
 
-        ops.newObject = { state, inlineCap, outVal in
-            let vm = recoverVM(state)
+        ops.newObject = { state, inlineCap, outVal in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             do {
                 let ptr = try vm.allocObjectCell(inlineCap: UInt16(inlineCap))
                 outVal!.pointee = JSValue.object(ptr).raw
@@ -227,10 +219,9 @@ extension JSVM {
             } catch {
                 return CH_DISPATCH_OOM
             }
-        }
+        } }
 
-        ops.newArray = { state, len, elemKind, outVal in
-            let vm = recoverVM(state)
+        ops.newArray = { state, len, elemKind, outVal in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             do {
                 let arr = try vm.allocArray(capacity: max(Int(len), 4), elementsKind: UInt16(elemKind))
                 outVal!.pointee = arr.raw
@@ -238,10 +229,9 @@ extension JSVM {
             } catch {
                 return CH_DISPATCH_OOM
             }
-        }
+        } }
 
-        ops.getProp = { state, objRaw, localAtomId, ic, outVal in
-            let vm = recoverVM(state)
+        ops.getProp = { state, objRaw, localAtomId, ic, outVal in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             let atomId = vm.resolveCurrentModuleAtom(localAtomId)
             vm.hasPendingJSException = false
@@ -253,10 +243,9 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
-        ops.getProtoProp = { state, receiverRaw, protoOff, localAtomId, outVal in
-            let vm = recoverVM(state)
+        ops.getProtoProp = { state, receiverRaw, protoOff, localAtomId, outVal in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             let atomId = vm.resolveCurrentModuleAtom(localAtomId)
             vm.hasPendingJSException = false
@@ -272,10 +261,9 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
-        ops.setProp = { state, objRaw, localAtomId, valRaw, ic in
-            let vm = recoverVM(state)
+        ops.setProp = { state, objRaw, localAtomId, valRaw, ic in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             let isDefine = (localAtomId & 0x8000_0000) != 0
             let atomId = vm.resolveCurrentModuleAtom(localAtomId & 0x7fff_ffff)
@@ -302,10 +290,9 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
-        ops.getElem = { state, objRaw, keyRaw, outVal in
-            let vm = recoverVM(state)
+        ops.getElem = { state, objRaw, keyRaw, outVal in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             let obj = JSValue(raw: objRaw)
@@ -388,10 +375,9 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
-        ops.setElem = { state, objRaw, keyRaw, valRaw in
-            let vm = recoverVM(state)
+        ops.setElem = { state, objRaw, keyRaw, valRaw in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             let obj = JSValue(raw: objRaw)
@@ -494,10 +480,9 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
-        ops.setIndexStrict = { state, objRaw, index, valRaw in
-            let vm = recoverVM(state)
+        ops.setIndexStrict = { state, objRaw, index, valRaw in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             do {
@@ -507,46 +492,45 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
         ops.getLength = { state, objRaw, outVal in
             // Compiled code comes here directly. The interpreter did this lookup before.
             if chamois_cached_length(state, objRaw, outVal) == 1 { return CH_DISPATCH_OK }
-            let vm = recoverVM(state)
-            vm.syncFromC()
-            vm.hasPendingJSException = false
-            let obj = JSValue(raw: objRaw)
-            do {
-                if obj.isNull || obj.isUndefined {
-                    throw VMError.jsException("TypeError: Cannot read properties of \(obj.isNull ? "null" : "undefined") (reading 'length')")
-                }
-                if obj.isString && !vm.isSymbolValue(obj), let ptr = obj.asPtr, !ptr.isNull {
-                    let len = ch_string_utf16_len(vm.statePtr.pointee.cageBase, ptr.raw)
+            return recoverVM(state)._withUnsafeGuaranteedRef { vm in
+                vm.syncFromC()
+                vm.hasPendingJSException = false
+                let obj = JSValue(raw: objRaw)
+                do {
+                    if obj.isNull || obj.isUndefined {
+                        throw VMError.jsException("TypeError: Cannot read properties of \(obj.isNull ? "null" : "undefined") (reading 'length')")
+                    }
+                    if obj.isString && !vm.isSymbolValue(obj), let ptr = obj.asPtr, !ptr.isNull {
+                        let len = ch_string_utf16_len(vm.statePtr.pointee.cageBase, ptr.raw)
+                        vm.syncToC()
+                        outVal!.pointee = JSValue.number(Double(len)).raw
+                        return CH_DISPATCH_OK
+                    }
+                    let val = try vm.getPropertyThrowing(obj, atomId: vm.lengthAtomCached)
                     vm.syncToC()
-                    outVal!.pointee = JSValue.number(Double(len)).raw
+                    outVal!.pointee = val.raw
                     return CH_DISPATCH_OK
+                } catch {
+                    return handleSlowError(error, vm: vm, state: state)
                 }
-                let val = try vm.getPropertyThrowing(obj, atomId: vm.lengthAtomCached)
-                vm.syncToC()
-                outVal!.pointee = val.raw
-                return CH_DISPATCH_OK
-            } catch {
-                return handleSlowError(error, vm: vm, state: state)
             }
         }
 
-        ops.arrayPush = { state, arrRaw, valRaw in
-            let vm = recoverVM(state)
+        ops.arrayPush = { state, arrRaw, valRaw in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             do {
                 try vm.arrayPush(arrayVal: JSValue(raw: arrRaw), element: JSValue(raw: valRaw))
                 return CH_DISPATCH_OK
             } catch {
                 return CH_DISPATCH_OOM
             }
-        }
+        } }
 
-        ops.newClosure = { state, fnId, outVal in
-            let vm = recoverVM(state)
+        ops.newClosure = { state, fnId, outVal in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             do {
                 let cl = try vm.allocClosure(fnId: fnId)
                 outVal!.pointee = cl.raw
@@ -554,10 +538,9 @@ extension JSVM {
             } catch {
                 return CH_DISPATCH_OOM
             }
-        }
+        } }
 
-        ops.newCell = { state, initRaw, outVal in
-            let vm = recoverVM(state)
+        ops.newCell = { state, initRaw, outVal in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             do {
                 let cell = try vm.allocUpvalCell(initial: JSValue(raw: initRaw))
                 outVal!.pointee = cell.raw
@@ -565,10 +548,9 @@ extension JSVM {
             } catch {
                 return CH_DISPATCH_OOM
             }
-        }
+        } }
 
-        ops.boxDouble = { state, num, outSv in
-            let vm = recoverVM(state)
+        ops.boxDouble = { state, num, outSv in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             do {
                 let sv = try vm.heap.packSmallValue(.number(num), roots: vm)
@@ -578,10 +560,9 @@ extension JSVM {
             } catch {
                 return CH_DISPATCH_OOM
             }
-        }
+        } }
 
-        ops.getGlobal = { state, localAtomId, ic, outVal in
-            let vm = recoverVM(state)
+        ops.getGlobal = { state, localAtomId, ic, outVal in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             let atomId = vm.resolveCurrentModuleAtom(localAtomId)
@@ -611,10 +592,9 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
-        ops.setGlobal = { state, localAtomId, valRaw, ic in
-            let vm = recoverVM(state)
+        ops.setGlobal = { state, localAtomId, valRaw, ic in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             let atomId = vm.resolveCurrentModuleAtom(localAtomId)
@@ -650,10 +630,9 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
-        ops.callNative = { state, calleeRaw, thisRaw, argsPtr, argc, outRet in
-            let vm = recoverVM(state)
+        ops.callNative = { state, calleeRaw, thisRaw, argsPtr, argc, outRet in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             let count = Int(argc)
@@ -681,10 +660,9 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
-        ops.construct = { state, calleeRaw, argsPtr, argc, outRet in
-            let vm = recoverVM(state)
+        ops.construct = { state, calleeRaw, argsPtr, argc, outRet in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             let count = Int(argc)
@@ -710,15 +688,14 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
         ops.typeOf = { state, valRaw, outVal in
             outVal!.pointee = ch_typeof_fast(state, state!.pointee.cageBase, valRaw)
             return CH_DISPATCH_OK
         }
 
-        ops.callNativeId = { state, fnId, thisRaw, argsPtr, argc, outRet in
-            let vm = recoverVM(state)
+        ops.callNativeId = { state, fnId, thisRaw, argsPtr, argc, outRet in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             let count = Int(argc)
@@ -745,10 +722,9 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
-        ops.instanceOf = { state, lhsRaw, rhsRaw in
-            let vm = recoverVM(state)
+        ops.instanceOf = { state, lhsRaw, rhsRaw in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             do {
@@ -759,22 +735,19 @@ extension JSVM {
                 _ = handleSlowError(error, vm: vm, state: state)
                 return -1
             }
-        }
+        } }
 
-        ops.setProto = { state, objRaw, protoRaw in
-            let vm = recoverVM(state)
+        ops.setProto = { state, objRaw, protoRaw in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.setProto(JSValue(raw: objRaw), JSValue(raw: protoRaw))
             return CH_DISPATCH_OK
-        }
+        } }
 
-        ops.superInit = { state, instRaw, ctorRaw, outVal in
-            let vm = recoverVM(state)
+        ops.superInit = { state, instRaw, ctorRaw, outVal in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             outVal!.pointee = vm.superInit(instance: JSValue(raw: instRaw), targetCtor: JSValue(raw: ctorRaw)).raw
             return CH_DISPATCH_OK
-        }
+        } }
 
-        ops.newArguments = { state, fp, restStart, outVal in
-            let vm = recoverVM(state)
+        ops.newArguments = { state, fp, restStart, outVal in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             defer { vm.syncToC() }
             guard let fp else {
@@ -848,14 +821,13 @@ extension JSVM {
             } catch {
                 return CH_DISPATCH_OOM
             }
-        }
+        } }
 
         ops.dispatchInterpreted = { state, entryFp, outRet in
             chamois_dispatch_run(state, entryFp, outRet)
         }
 
-        ops.binaryOp = { state, op, lhsRaw, rhsRaw, outVal in
-            let vm = recoverVM(state)
+        ops.binaryOp = { state, op, lhsRaw, rhsRaw, outVal in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             do {
@@ -881,10 +853,9 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
-        ops.boxThis = { state, valRaw, outVal in
-            let vm = recoverVM(state)
+        ops.boxThis = { state, valRaw, outVal in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             do {
@@ -895,32 +866,29 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
-        ops.derivedCtorReturn = { state, retRaw in
-            let vm = recoverVM(state)
+        ops.derivedCtorReturn = { state, retRaw in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             let err: VMError = JSValue(raw: retRaw).isEmpty
                 ? .jsException("ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
                 : .jsException("TypeError: Derived constructors may only return object or undefined")
             return handleSlowError(err, vm: vm, state: state)
-        }
+        } }
 
-        ops.stackOverflow = { state in
-            let vm = recoverVM(state)
+        ops.stackOverflow = { state in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             return handleSlowError(VMError.jsException("RangeError: Maximum call stack size exceeded"), vm: vm, state: state)
-        }
+        } }
 
         ops.rawCodePc = { state, fnId, ip in
             guard let ip else { return 0 }
-            return UInt32(recoverVM(state).rawCodePc(fnId: Int(fnId), ip: ip) ?? 0)
+            return recoverVM(state)._withUnsafeGuaranteedRef { UInt32($0.rawCodePc(fnId: Int(fnId), ip: ip) ?? 0) }
         }
 
-        ops.settleNursery = { state in
-            let vm = recoverVM(state)
+        ops.settleNursery = { state in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             guard vm.statePtr.pointee.nurserySettled == 0,
                   vm.statePtr.pointee.gcStress == 0 else {
                 return
@@ -929,10 +897,9 @@ extension JSVM {
             vm.syncFromC()
             _ = try? vm.heap.collectMinor(roots: vm)
             vm.syncToC()
-        }
+        } }
 
-        ops.prepareFunc = { state, fnId, warm in
-            let vm = recoverVM(state)
+        ops.prepareFunc = { state, fnId, warm in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             do {
@@ -946,10 +913,9 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
-        ops.iterElement = { state, objRaw, index, checkHas, present, outVal in
-            let vm = recoverVM(state)
+        ops.iterElement = { state, objRaw, index, checkHas, present, outVal in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             let mark = vm.pushTempRoot(JSValue(raw: objRaw))
@@ -968,10 +934,9 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
-        ops.flatMapAppend = { state, outArrRaw, mappedRaw in
-            let vm = recoverVM(state)
+        ops.flatMapAppend = { state, outArrRaw, mappedRaw in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             let outIdx = vm.pushTempRoot(JSValue(raw: outArrRaw))
@@ -993,10 +958,9 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
-        ops.newObjBuf = { state, tplIdx, outVal in
-            let vm = recoverVM(state)
+        ops.newObjBuf = { state, tplIdx, outVal in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             guard let fp = state!.pointee.fp,
@@ -1011,10 +975,9 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
-        ops.newArrBuf = { state, tplIdx, outVal in
-            let vm = recoverVM(state)
+        ops.newArrBuf = { state, tplIdx, outVal in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false
             guard let fp = state!.pointee.fp,
@@ -1029,7 +992,7 @@ extension JSVM {
             } catch {
                 return handleSlowError(error, vm: vm, state: state)
             }
-        }
+        } }
 
         return ops
     }

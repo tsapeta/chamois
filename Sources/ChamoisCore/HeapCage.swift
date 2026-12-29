@@ -459,7 +459,7 @@ public final class HeapCage {
     /// Telemetry: number of fallback `ch_gc_stamp_old_gen` sweeps performed on direct windows.
     public private(set) var directStampSweeps: Int = 0
 
-    private var oldFromStart: UInt32
+    @usableFromInline private(set) var oldFromStart: UInt32
     public private(set) var oldFromEnd: UInt32
     public var oldPtr: UInt32
     private var oldToStart: UInt32
@@ -474,7 +474,7 @@ public final class HeapCage {
     /// unless `oldHardLimitBytes` is lowered via `setHeapLimit(_:)`.
     public let initialOldBytes: Int
     /// Start offsets of the two reservations and the bytes that are usable in each of them.
-    private let spaceAStart: UInt32
+    @usableFromInline let spaceAStart: UInt32
     private let spaceBStart: UInt32
     private var committedA: Int
     private var committedB: Int
@@ -575,7 +575,7 @@ public final class HeapCage {
     /// Upper bound synced to `ChVmState.barrierLimit`: `0xFFFF_FFF8` while incremental marking is
     /// active, `8` during a direct old-space allocation window (nursery is empty so no barrier can
     /// fire), and `nurseryEnd` during normal nursery allocation.
-    @inline(__always)
+    @inlinable @inline(__always)
     public var barrierLimit: UInt32 {
         if incrementalPhase == .marking { return 0xFFFF_FFF8 }
         if directWindowActive { return 8 }
@@ -2060,17 +2060,17 @@ public final class HeapCage {
         }
     }
 
-    @inline(__always)
+    @inlinable @inline(__always)
     public func rawPtr(_ ptr: HeapPtr32) -> UnsafeMutableRawPointer {
         base.advanced(by: Int(ptr.raw))
     }
 
-    @inline(__always)
+    @inlinable @inline(__always)
     public func isInNursery(_ off: UInt32) -> Bool {
         off >= nurseryStart && off < spaceAStart
     }
 
-    @inline(__always)
+    @inlinable @inline(__always)
     public func isInOldFrom(_ off: UInt32) -> Bool {
         off >= oldFromStart && off < oldFromEnd
     }
@@ -2174,10 +2174,16 @@ public final class HeapCage {
     }
 
     /// Record old-gen -> nursery reference (and old-gen -> old-gen while incremental marking is active).
-    @inline(__always)
+    @inlinable @inline(__always)
     public func writeBarrier(container off: UInt32, stored sv: SmallValue) {
         guard !isInNursery(off), let target = sv.asPtr else { return }
         if !isIncrementalMarking && !isInNursery(target.raw) { return }
+        remember(container: off)
+    }
+
+    @inline(never)
+    @usableFromInline
+    func remember(container off: UInt32) {
         let hdrPtr = base.advanced(by: Int(off)).assumingMemoryBound(to: ChCellHeader.self)
         if (hdrPtr.pointee.flags & UInt8(CH_FLAG_OLD_GEN)) != 0 &&
            (hdrPtr.pointee.flags & UInt8(CH_FLAG_REMEMBERED)) == 0 {
@@ -2428,7 +2434,7 @@ public final class HeapCage {
         return try? packSmallValue(val, roots: nil)
     }
 
-    @inline(__always)
+    @inlinable @inline(__always)
     public func unpackSmallValue(_ sv: SmallValue) -> JSValue {
         JSValue(raw: ch_unpack_sv(base.assumingMemoryBound(to: UInt8.self), sv.raw))
     }

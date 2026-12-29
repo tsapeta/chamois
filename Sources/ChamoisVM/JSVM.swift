@@ -2373,9 +2373,10 @@ public final class JSVM: GCRootVisitor {
         var cur = protoOff
         var steps = 0
         while cur != 0 && steps < 64 {
-            if picPrototypeHolders.contains(cur) { return }
             let raw = heap.rawPtr(HeapPtr32(unchecked: cur))
             let hdr = raw.load(as: ChCellHeader.self)
+            // An object without the flag is not in the set (see `isPICPrototypeHolder`).
+            if (hdr.flags & UInt8(CH_FLAG_PROTO_HOLDER)) != 0, picPrototypeHolders.contains(cur) { return }
             guard UInt32(hdr.kind) == CH_CELL_OBJECT else { return }
             raw.assumingMemoryBound(to: ChCellHeader.self).pointee.flags |= UInt8(CH_FLAG_PROTO_HOLDER)
             picPrototypeHolders.insert(cur)
