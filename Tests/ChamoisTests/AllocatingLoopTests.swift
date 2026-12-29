@@ -378,15 +378,161 @@ private let allocatingLoopsExpected = #"""
     r59 [[['<de00>','',0],{a:297,b:true},'0.5,1.5,2,33'272,{a:1,b:2}],0,null,'',0.5]
     """#
 
+/// Loops where the second version often fails: the called function changes, or the objects have different shapes.
+private let failingLoops = #"""
+    const out = [];
+    function checker(limit) {
+      const names = ["a", "b"];
+      return (o, path) => {
+        for (let i = 0; i < names.length; i++) if (o[names[i]] > limit) return { ok: false, path };
+        return { ok: true, value: o };
+      };
+    }
+    const minus = (a, b) => a - b, first = (o, path) => o.a, pair = (o, path) => ({ ok: true, value: o });
+    const check = checker(900), checks = [check, first, minus, pair, (o, path) => o.b + path.length];
+    const items = [];
+    for (let i = 0; i < 3000; i++) items.push(i % 7 === 6 ? { b: i, a: i & 1023 } : { a: i & 1023, b: i % 13 });
+
+    // A function that the compiler does not know: the small functions with two parameters are only guesses.
+    function unknown() {
+      let ok = 0, sum = 0;
+      for (let i = 0; i < items.length; i++) {
+        const r = check(items[i], "root");
+        if (r.ok) { ok++; sum += r.value.a; }
+      }
+      return ok + ":" + sum;
+    }
+    // The function changes after 1, 3, 40, ... steps, so the fast loop can run again after many failures.
+    let seen = null, limit = 9;
+    function changing(steps) {
+      let changes = 0;
+      for (let i = 0; i < 2600; i++) {
+        const f = checks[steps[i >> 2]];
+        const r = f(items[i], "abc");
+        if (r === seen) changes += 1; else if (r !== limit) changes += i;
+        if (r < limit) changes += 2;
+        seen = r;
+      }
+      return changes + ":" + JSON.stringify(seen);
+    }
+    // Objects with a second shape in some steps or in all steps.
+    let kept = null;
+    function shapes(from, to) {
+      let n = 0;
+      for (let i = from; i < to; i++) { const o = { v: items[i].a, w: i }; n += o.v; if (o !== kept) kept = o; }
+      return n + ":" + kept.v + ":" + kept.w;
+    }
+    function text(list) {
+      let n = 0;
+      for (let i = 0; i < list.length; i++) n += (list[i] + "ab").length;
+      return n;
+    }
+    // The same loop runs again and again inside another loop, and some of the runs have no steps.
+    function nested() {
+      let s = 0;
+      for (let k = 0; k < 40; k++) {
+        const f = checks[k % 5], n = (k * 37) % 90;
+        for (let i = 0; i < n; i++) { const r = f(items[i], "k"); if (r === seen) s += i; if (r < limit) s++; seen = r; }
+      }
+      return s + ":" + JSON.stringify(seen);
+    }
+    function pattern(kind, i) {
+      switch (kind) {
+        case 0: return 1;
+        case 1: return 0;
+        case 2: return i < 40 ? 0 : 1;
+        case 3: return i < 300 ? 0 : 4;
+        case 4: return i < 300 ? 1 : 0;
+        case 5: return i % 5;
+        case 6: return i & 64 ? 1 : 0;
+        case 7: return i < 600 ? 3 : 1;
+        case 8: return i % 100 === 99 ? 0 : 1;
+        default: return i % 100 === 99 ? 1 : 3;
+      }
+    }
+    for (let round = 0; round < 3; round++) {
+      out.push(unknown());
+      for (let kind = 0; kind < 10; kind++) {
+        const steps = [];
+        for (let i = 0; i < 650; i++) steps.push(pattern(kind, i));
+        out.push(changing(steps));
+      }
+      const mixed = [];
+      for (let i = 0; i < 2000; i++) mixed.push(i < 900 ? "\u00e9" + i : i % 300 === 0 ? i : "x" + i);
+      out.push(shapes(0, 3000), shapes(0, 6), shapes(6, 7), shapes(5, 9), text(mixed), text(["a"]), text([]), nested());
+    }
+    """#
+
+private let failingLoopsExpected = #"""
+    2445:1099992
+    3375655:551
+    3378700:{"ok":true,"value":{"a":551,"b":12}}
+    3375646:551
+    3203629:15
+    3377694:{"ok":true,"value":{"a":551,"b":12}}
+    3335636:15
+    3378700:{"ok":true,"value":{"a":551,"b":12}}
+    3378700:551
+    3375655:551
+    3378700:{"ok":true,"value":{"a":551,"b":12}}
+    1500228:951:2999
+    15:5:5
+    6:6:6
+    26:8:8
+    12886
+    3
+    0
+    361:3
+    2445:1099992
+    3375655:551
+    3378700:{"ok":true,"value":{"a":551,"b":12}}
+    3375646:551
+    3203629:15
+    3377694:{"ok":true,"value":{"a":551,"b":12}}
+    3335636:15
+    3378700:{"ok":true,"value":{"a":551,"b":12}}
+    3378700:551
+    3375655:551
+    3378700:{"ok":true,"value":{"a":551,"b":12}}
+    1500228:951:2999
+    15:5:5
+    6:6:6
+    26:8:8
+    12886
+    3
+    0
+    361:3
+    2445:1099992
+    3375655:551
+    3378700:{"ok":true,"value":{"a":551,"b":12}}
+    3375646:551
+    3203629:15
+    3377694:{"ok":true,"value":{"a":551,"b":12}}
+    3335636:15
+    3378700:{"ok":true,"value":{"a":551,"b":12}}
+    3378700:551
+    3375655:551
+    3378700:{"ok":true,"value":{"a":551,"b":12}}
+    1500228:951:2999
+    15:5:5
+    6:6:6
+    26:8:8
+    12886
+    3
+    0
+    361:3
+    """#
+
 /// Where the variables of the program are: in the global object, or captured from a function.
 enum AllocatingLoopForm: String, CaseIterable, Sendable {
     case script, wrapper, module
 
-    fileprivate var source: String {
+    /// `loops` writes its results to the array `out`.
+    fileprivate func source(_ loops: String) -> String {
         switch self {
-        case .script: allocatingLoops + "\nout.join('\\n');"
-        case .wrapper: "(function () {\n" + allocatingLoops + "\nreturn out.join('\\n');\n})();"
-        case .module: allocatingLoops + "\nglobalThis.result = out.join('\\n');\nexport {};"
+        case .script: loops + "\nout.join('\\n');"
+        case .wrapper: "(function () {\n" + loops + "\nreturn out.join('\\n');\n})();"
+        case .module: loops + "\nglobalThis.result = out.join('\\n');\nexport {};"
         }
     }
 }
@@ -398,7 +544,10 @@ struct AllocatingLoopTests {
     @Test("loops of scripts and function wrappers match Node.js",
           arguments: [AllocatingLoopForm.script, .wrapper], ["interpreter", "mapped image", "JIT", "AOT with UBSan", "linked AOT with UBSan"])
     func matchesNode(form: AllocatingLoopForm, mode: String) throws {
-        let bytecode = try JSCompiler.compile(form.source, moduleName: "loops.js")
+        try expect(allocatingLoopsExpected, from: JSCompiler.compile(form.source(allocatingLoops), moduleName: "loops.js"), mode: mode)
+    }
+
+    private func expect(_ expected: String, from bytecode: BytecodeModule, mode: String) throws {
         let linked = mode == "linked AOT with UBSan"
         let aotLib = linked || mode == "AOT with UBSan"
             ? try ClangAOTDriver.compileAndLoad(bytecode, options: AOTEmitOptions(linked: linked), ubsan: true) : nil
@@ -412,9 +561,20 @@ struct AllocatingLoopTests {
                 ? try vm.loadMappedModule(image.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }, sourceURL: "loops.js")
                 : try vm.loadModule(bytecode, sourceURL: "loops.js")
             if let aotLib { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
-            let difference = textDifference(vm.readString(try vm.run(loaded)), allocatingLoopsExpected)
+            let difference = textDifference(vm.readString(try vm.run(loaded)), expected)
             #expect(difference == nil, "nursery: \(nurseryBytes), GC stress: \(gcStress)")
         }
+    }
+
+    @Test("loops that fail in many steps match Node.js",
+          arguments: [AllocatingLoopForm.script, .wrapper], ["interpreter", "mapped image", "JIT", "AOT with UBSan", "linked AOT with UBSan"])
+    func failingSteps(form: AllocatingLoopForm, mode: String) throws {
+        let bytecode = try JSCompiler.compile(form.source(failingLoops), moduleName: "loops.js")
+        try expect(failingLoopsExpected, from: bytecode, mode: mode)
+        let code = try AOTEmitter.emitCModule(bytecode)
+        #expect(code.components(separatedBy: "Fast hoisted allocating loop").count == 6)
+        // Each loop waits after a failed try.
+        #expect(code.components(separatedBy: "= 0u, _fl_last_").count == 6)
     }
 
     @Test("loops of ES modules match Node.js", arguments: ["interpreter", "JIT", "AOT with UBSan"])
@@ -425,7 +585,7 @@ struct AllocatingLoopTests {
             vm.jitEnabled = mode == "JIT"
             vm.heap.gcStress = gcStress
             let loader = JSModuleLoader(options: JSModuleLoaderOptions(aot: aot, aotUBSan: aot))
-            try vm.evaluateModule(AllocatingLoopForm.module.source, virtualPath: "/loops/main.mjs", loader: loader)
+            try vm.evaluateModule(AllocatingLoopForm.module.source(allocatingLoops), virtualPath: "/loops/main.mjs", loader: loader)
             let difference = textDifference(vm.readString(try vm.evaluate("result")), allocatingLoopsExpected)
             #expect(difference == nil, "nursery: \(nurseryBytes), GC stress: \(gcStress)")
         }

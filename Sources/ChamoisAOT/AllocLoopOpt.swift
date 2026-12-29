@@ -1010,6 +1010,12 @@ enum AllocLoopOpt {
 
     // MARK: - C11 Code Generation
 
+    /// The variables of `emitFastLoop` that must live longer than one try of the loop: how many steps the general
+    /// loop does before the next try, and the last wait.
+    static func emitRetryState(loopTopPc tid: Int, into out: inout String) {
+        out += "    uint32_t _fl_wait_\(tid) = 0u, _fl_last_\(tid) = 0u;\n"
+    }
+
     static func emitFastLoop(
         _ loop: FastAllocLoop,
         curFnId: Int,
@@ -1023,6 +1029,13 @@ enum AllocLoopOpt {
         let tid = loop.loopTopPc
         out += "    /* Fast hoisted allocating loop @pc \(loop.loopTopPc) -> \(loop.afterPc) */\n"
         out += "    do {\n"
+        // The general loop comes here before each step. After a try without a completed step, it waits longer each
+        // time (1, 3, 7, ... 1,023 steps): a wrong guess of the called function would cost time in all steps.
+        // @ref LLP 0004#alloc-and-array-loop-bailouts -- a fast loop that always fails must not cost time in each step
+        out += "        if (_fl_wait_\(tid) != 0u) { _fl_wait_\(tid)--; break; }\n"
+        out += "        _fl_last_\(tid) = _fl_last_\(tid) * 2u + 1u;\n"
+        out += "        if (_fl_last_\(tid) > 1023u) _fl_last_\(tid) = 1023u;\n"
+        out += "        _fl_wait_\(tid) = _fl_last_\(tid);\n"
         out += "        if (__builtin_expect(vm->hasFuelLimit || vm->gcStress != 0, 0)) break;\n"
         out += "        uint8_t * const __restrict _cage = vm->cageBase;\n"
         out += "        const uint32_t _epoch = vm->picEpoch;\n"
@@ -2016,6 +2029,7 @@ enum AllocLoopOpt {
         if loop.hasBackJumpTarget {
             out += "        \(contLbl): ;\n"
         }
+        out += "            _fl_wait_\(tid) = 0u; _fl_last_\(tid) = 0u;\n"
         out += "        }\n"
 
         // `fp->pad = 0` makes the GC read all registers of the frame, so the dead ones must not have an old pointer.
@@ -2087,6 +2101,7 @@ enum AllocLoopOpt {
 
         // 8. Normal loop exit: flush nurseryPtr, deferred upval cells, mutable globals, and unboxed int registers -> goto L_pc_<after>
         out += "        \(exitLbl): ;\n"
+        out += "        _fl_wait_\(tid) = 0u; _fl_last_\(tid) = 0u;\n"
         out += "        vm->nurseryPtr = _nPtr;\n"
         if deferUpvalCellStores {
             for cr in loop.upvalCells {

@@ -2012,6 +2012,7 @@ public enum AOTEmitter {
             }
         }
         hasPropCache = propSlotCount > 0
+        for pc in allocLoops.keys.sorted() { AllocLoopOpt.emitRetryState(loopTopPc: pc, into: &out) }
         if hasPropCache {
             out += "    uint32_t _propValidMask = 0u;\n"
             for k in 0..<propSlotCount {
