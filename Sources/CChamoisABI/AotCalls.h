@@ -100,6 +100,13 @@ static int32_t ch_an_get_iter(CH_AN_PARAMS) {
     return __builtin_expect(ok, 1) ? CH_DISPATCH_OK : ch_an_iteration(CH_AN_ARGS);
 }
 
+static int32_t ch_an_spread_new(CH_AN_PARAMS) {
+    const uint32_t savedNP = vm->nurseryPtr;
+    const int ok = argc >= 2u && ch_interp_spread_new(vm, args[0], args[1], out);
+    if (vm->nurseryPtr != savedNP) CH_MARK_DIRECT_UNSTAMPED(vm);
+    return __builtin_expect(ok, 1) ? CH_DISPATCH_OK : ch_an_iteration(CH_AN_ARGS);
+}
+
 /* The most frequent argument is the result. */
 #define CH_AN_SAME(name, test) \
     static int32_t name(CH_AN_PARAMS) { \
@@ -295,7 +302,7 @@ CH_AN_RUN(ch_an_json, 0, ch_interp_json_builtin(vm, fp, vm->curIp, ch_an_kind(vm
 #define L ch_an_leaf
 #define L8 L, L, L, L, L, L, L, L
 #define L64 L8, L8, L8, L8, L8, L8, L8, L8
-_Static_assert(CH_NATIVE_FAST_PLAIN_ARRAY < 256u, "chamois_aot_native_table has one entry for each kind");
+_Static_assert(CH_NATIVE_FAST_SPREAD_NEW < 256u, "chamois_aot_native_table has one entry for each kind");
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Winitializer-overrides"
 const ChAotNativeFn chamois_aot_native_table[256] = {
@@ -332,6 +339,7 @@ const ChAotNativeFn chamois_aot_native_table[256] = {
     [CH_NATIVE_FAST_ITER_STEP] = ch_an_iteration,
     [CH_NATIVE_FAST_ITER_STEP_ARG] = ch_an_iteration,
     [CH_NATIVE_FAST_SPREAD_INTO] = ch_an_iteration,
+    [CH_NATIVE_FAST_SPREAD_NEW] = ch_an_spread_new,
     [CH_NATIVE_FAST_ARRAY_FROM] = ch_an_iteration,
     [CH_NATIVE_FAST_MAKE_GENERATOR] = ch_an_iteration,
     /* Functions without a safepoint. */

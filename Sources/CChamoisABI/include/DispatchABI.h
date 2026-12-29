@@ -704,6 +704,7 @@ typedef struct {
 #define CH_NATIVE_FAST_STR_MATCH         203u
 #define CH_NATIVE_FAST_STR_LOCALE_COMPARE 204u
 #define CH_NATIVE_FAST_PLAIN_ARRAY       205u /* the compiler's __ch_plain_array helper (array patterns) */
+#define CH_NATIVE_FAST_SPREAD_NEW        206u /* the compiler's __ch_spread_new helper ([...src, x]) */
 
 #define CH_FREEZE_CACHE_SIZE                 256u
 #define CH_FREEZE_CACHE_MASK                 255u

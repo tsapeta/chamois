@@ -1334,7 +1334,7 @@ extension JSVM {
             let thisArg = args.count > 1 ? args[1] : .undefined
             let argsArr = args.count > 2 ? args[2] : .undefined
             guard vm.isCallable(fn) else {
-                throw VMError.jsException("TypeError: \(try vm.toJSString(fn)) is not a function")
+                throw VMError.jsException("TypeError: \(vm.toDisplayString(fn)) is not a function")
             }
             let mark = vm.pushTempRoot(fn)
             let thisIdx = vm.pushTempRoot(thisArg)
@@ -1352,6 +1352,8 @@ extension JSVM {
             return try vm.call(vm.tempRoot(at: mark), thisVal: vm.tempRoot(at: thisIdx), args: callArgs)
         }, name: "__ch_call_with_this", length: 3)
         try defineBuiltin(.object(globalObject), name: "__ch_call_with_this", value: callWithThisFn, attrs: .builtinMethod)
+        // The same steps as Reflect.apply for closure targets and array argument lists.
+        setNativeFastKind(callWithThisFn, CH_NATIVE_FAST_REFLECT_APPLY)
     }
 
     // MARK: - 2. Explicit Resource Management (SuppressedError, DisposableStack, AsyncDisposableStack, using)

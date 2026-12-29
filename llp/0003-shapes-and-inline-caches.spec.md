@@ -135,6 +135,17 @@ Spread, `Array.from`, destructuring, `for of`, `yield*`, and the builtins that r
 
 String iterators step over WTF-8 bytes: slot 0 is the string and slot 1 is the byte position. A surrogate pair that the string keeps as two halves of three bytes is one code point of four bytes. `iterOp` in `ChVmState` does the rare parts in Swift (getters, proxies, errors). The caller keeps its values in a `ChRootBlock` during each call.
 
+## Spread
+
+The compiler writes two helpers for spread. `ch_interp_spread_new` and `ch_interp_spread_array` do them for arrays, Maps, and Sets that have the builtin iterator, and `ch_interp_spread_iterable` for all other iterables.
+
+- `__ch_spread_new(source, reserve)` makes the array of a literal that starts with a spread. `reserve` is the number of later elements that are not spreads. The new storage has exactly this free space, so the later `ARRAY_PUSH` instructions need no larger storage. An array of doubles stays an array of doubles.
+- `__ch_spread_into(target, source, reserve)` is for the other spreads of a literal. It also makes room for `reserve` more elements.
+- `f(...list)` is `__ch_call_with_this(f, this, __ch_spread_new(list, -1))`. With `-1`, the helper gives `list` itself when it is a packed array without holes: the call copies the elements to the registers of the function before other code runs. A target that is a native function must also read all elements first (`a.push(...a)`).
+- **Do not use the property `apply` for these calls.** A script can change `apply` of one function or of `Function.prototype`, and a proxy sees the read. `__ch_call_with_this` has the same kind as `Reflect.apply`, so all tiers push a frame for it.
+
+`ch_interp_array_push_one` adds one element of a literal, and `ch_interp_array_run` a run of variables and constants.
+
 ## For-Of Loops in the Interpreter
 
 The compiler emits a `for...of` loop as the calls and property reads of the iteration protocol: `__ch_get_iter`, `next`, `__ch_iter_step`, `done`, `value`, and a `try` block that closes the iterator. The interpreter has two private instructions that do these steps in one handler, in the code copy of a warm function (`chamois_interp_fuse`). AOT and JIT code does not use them (see the last paragraph of this section).

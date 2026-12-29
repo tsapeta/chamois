@@ -4225,6 +4225,19 @@ extension JSVM {
             return vm.tempRoot(at: mark)
         })
         setNativeFastKind(getGlobal("__ch_spread_into"), CH_NATIVE_FAST_SPREAD_INTO)
+        // __ch_spread_new(src, reserve): the new array [...src], which gets about `reserve` more elements.
+        try setGlobal("__ch_spread_new", try registerNativeFunction { vm, _, args in
+            guard args.count >= 2 else { return .undefined }
+            let mark = vm.pushTempRoot(args[0])
+            defer { vm.popTempRoots(to: mark) }
+            if args[0].isUndefined || args[0].isNull {
+                throw VMError.jsException("TypeError: Cannot spread null or undefined")
+            }
+            let arrayIdx = vm.pushTempRoot(try vm.allocArray(elementsKind: UInt16(CH_ELEM_PACKED_SV)))
+            try vm.appendIterable(itemsIdx: mark, arrayIdx: arrayIdx, notIterable: "Spread syntax requires iterable")
+            return vm.tempRoot(at: arrayIdx)
+        })
+        setNativeFastKind(getGlobal("__ch_spread_new"), CH_NATIVE_FAST_SPREAD_NEW)
         try setGlobal("__ch_obj_rest", try registerNativeFunction { vm, _, args in
             guard let src = args.first, !src.isUndefined && !src.isNull else {
                 throw VMError.jsException("TypeError: Cannot destructure null or undefined")

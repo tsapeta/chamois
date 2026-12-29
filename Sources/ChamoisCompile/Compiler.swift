@@ -5672,22 +5672,41 @@ public final class JSCompiler {
             return false
         }
         let elemKind: UInt8 = (allNumeric && !allSmiInt) ? UInt8(CH_ELEM_PACKED_DOUBLE) : UInt8(CH_ELEM_PACKED_SV)
-        let initCap = UInt8(min(max(elems.count, 4), 64))
-        fb.emit(Insn.abc(CH_OP_NEW_ARRAY, a: dst, b: initCap, c: elemKind))
+        // The elements after the current one that are not spreads. The helpers make space for them.
+        var others = elems.reduce(into: 0) { if case .spread = $1 {} else { $0 += 1 } }
+        var rest = elems[...]
+        if case .spread(let source)? = elems.first {
+            try emitSpreadHelper("__ch_spread_new", target: nil, source: source, reserve: others, into: dst, fb: fb)
+            rest = elems.dropFirst()
+        } else {
+            let initCap = UInt8(min(max(others, 4), 64))
+            fb.emit(Insn.abc(CH_OP_NEW_ARRAY, a: dst, b: initCap, c: elemKind))
+        }
+        if rest.isEmpty { return }
         let valReg = try fb.allocReg()
-        for e in elems {
-            if case .spread(let inner) = e {
-                let base = try fb.allocContiguous(3)
-                try emitExpr(.identifier("__ch_spread_into"), into: base, fb: fb)
-                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: dst))
-                try emitExpr(inner, into: base &+ 2, fb: fb)
-                fb.emit(Insn.abc(CH_OP_CALL, a: valReg, b: base, c: 2))
-                fb.nextReg = valReg &+ 1
+        for e in rest {
+            if case .spread(let source) = e {
+                try emitSpreadHelper("__ch_spread_into", target: dst, source: source, reserve: others, into: valReg, fb: fb)
             } else {
                 try emitExpr(e, into: valReg, fb: fb)
                 fb.emit(Insn.abc(CH_OP_ARRAY_PUSH, a: dst, b: valReg))
+                others -= 1
             }
         }
+    }
+
+    /// `__ch_spread_new(source, reserve)` or `__ch_spread_into(target, source, reserve)`.
+    private func emitSpreadHelper(_ name: String, target: UInt8?, source: Expr, reserve: Int, into dst: UInt8, fb: FuncBuilder) throws {
+        let savedReg = fb.nextReg
+        let count = target == nil ? 2 : 3
+        let base = try fb.allocContiguous(1 + count)
+        let reserveReg = base &+ UInt8(count)
+        try emitExpr(.identifier(name), into: base, fb: fb)
+        if let target { fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: target)) }
+        try emitExpr(source, into: reserveReg &- 1, fb: fb)
+        fb.emit(Insn.asbx(CH_OP_LOAD_INT, a: reserveReg, sbx: Int16(min(reserve, Int(Int16.max)))))
+        fb.emit(Insn.abc(CH_OP_CALL, a: dst, b: base, c: UInt8(count)))
+        fb.nextReg = savedReg
     }
 
     /// Emits a long left-nested chain such as `s + a + b + ... + z` left to right through one
@@ -6663,7 +6682,7 @@ public final class JSCompiler {
         case .newExpr(let callee, let args):
             let hasSpread = args.contains { if case .spread = $0 { return true }; return false }
             if hasSpread {
-                try emitExpr(.call(.identifier("__ch_construct"), [callee, .array(args)]), into: dst, fb: fb)
+                try emitExpr(.call(.identifier("__ch_construct"), [callee, Self.argumentList(args)]), into: dst, fb: fb)
             } else {
                 let base = try fb.allocContiguous(1 + args.count)
                 try emitExpr(callee, into: base, fb: fb)
@@ -7187,7 +7206,7 @@ public final class JSCompiler {
         } else {
             let hasSpread = args.contains { if case .spread = $0 { return true }; return false }
             if hasSpread || args.count > 200 {
-                try emitExpr(.call(.identifier("__ch_construct"), [liveSuperCtorExpr, .array(args), .newTarget]), into: superInstReg, fb: fb)
+                try emitExpr(.call(.identifier("__ch_construct"), [liveSuperCtorExpr, Self.argumentList(args), .newTarget]), into: superInstReg, fb: fb)
             } else {
                 // The arguments go straight to the call, so no argument array is made.
                 try emitExpr(.call(.identifier("__ch_construct_args"), [liveSuperCtorExpr, .newTarget] + args), into: superInstReg, fb: fb)
@@ -7780,14 +7799,10 @@ public final class JSCompiler {
                         fb.emit(Insn.abc(CH_OP_CALL_THIS, a: curReg, b: callBase, c: UInt8(args.count)))
                     }
                 } else {
-                    let argsReg = try fb.allocReg()
-                    try emitExpr(.array(args), into: argsReg, fb: fb)
-                    let callBase = try fb.allocContiguous(4)
-                    try emitExpr(.identifier("__ch_call_with_this"), into: callBase, fb: fb)
+                    let callBase = try emitListCallBase(fb: fb)
                     fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 1, b: curReg))
                     fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 2, b: recvReg))
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 3, b: argsReg))
-                    fb.emit(Insn.abc(CH_OP_CALL, a: curReg, b: callBase, c: 3))
+                    try emitListCall(base: callBase, args: args, into: curReg, fb: fb, savedReg: fb.nextReg)
                     if isLastTail {
                         fb.emit(Insn.abc(CH_OP_RET, a: curReg))
                     }
@@ -7918,6 +7933,30 @@ public final class JSCompiler {
             let r = try emitExprRead(expr, fb: fb, allowDirectLocal: true)
             fb.emit(Insn.abc(CH_OP_RET, a: r))
         }
+    }
+
+    /// The array with the arguments of a call with spread, or of a call with very many arguments. For
+    /// `f(...list)`, the helper gives `list` itself when that is a plain array, because the call reads the
+    /// elements before it runs other code.
+    private static func argumentList(_ args: [Expr]) -> Expr {
+        guard args.count == 1, case .spread(let source) = args[0] else { return .array(args) }
+        return .call(.identifier("__ch_spread_new"), [source, .number(-1)])
+    }
+
+    /// Starts a call with an argument list, `__ch_call_with_this(function, this, list)`. The caller puts the
+    /// function and `this` into the registers `base + 1` and `base + 2`. A read of the property `apply` is
+    /// not correct here: a program can change it.
+    private func emitListCallBase(fb: FuncBuilder) throws -> UInt8 {
+        let base = try fb.allocContiguous(4)
+        try emitExpr(.identifier("__ch_call_with_this"), into: base, fb: fb)
+        return base
+    }
+
+    private func emitListCall(base: UInt8, args: [Expr], into dst: UInt8, fb: FuncBuilder, savedReg: UInt8) throws {
+        fb.nextReg = base &+ 4
+        try emitExpr(Self.argumentList(args), into: base &+ 3, fb: fb)
+        fb.emit(Insn.abc(CH_OP_CALL, a: dst, b: base, c: 3))
+        fb.nextReg = savedReg
     }
 
     private func emitTailCallExpr(callee: Expr, args: [Expr], fb: FuncBuilder, savedReg: UInt8) throws {
@@ -8172,26 +8211,28 @@ public final class JSCompiler {
         let hasSpread = args.contains { if case .spread = $0 { return true }; return false }
         if case .privateMember(let receiver, let pName) = callee {
             let mKeyExpr = try resolvePrivateKey(pName)
-            let recvReg = try fb.allocReg()
+            let direct = !hasSpread && args.count <= 200
+            let base = try fb.allocContiguous(direct ? 2 + args.count : 4)
+            let end = fb.nextReg, fnReg = direct ? base : base &+ 1, recvReg = fnReg &+ 1
+            if !direct { try emitExpr(.identifier("__ch_call_with_this"), into: base, fb: fb) }
             try emitExpr(receiver, into: recvReg, fb: fb)
-            let fnReg = try fb.allocReg()
+            fb.nextReg = end
             let getBase = try fb.allocContiguous(3)
             try emitExpr(.identifier("__ch_priv_get"), into: getBase, fb: fb)
             fb.emit(Insn.abc(CH_OP_MOVE, a: getBase &+ 1, b: recvReg))
             try emitExpr(mKeyExpr, into: getBase &+ 2, fb: fb)
             fb.emit(Insn.abc(CH_OP_CALL, a: fnReg, b: getBase, c: 2))
-            fb.nextReg = fnReg &+ 1
-            let argsReg = try fb.allocReg()
-            try emitExpr(.array(args), into: argsReg, fb: fb)
-            let callBase = try fb.allocContiguous(3)
-            fb.emit(Insn.abc(CH_OP_MOVE, a: callBase, b: fnReg))
-            fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 1, b: recvReg))
-            fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 2, b: argsReg))
-            let applyAtom = internAtom("apply")
-            let icA = fb.allocIC()
-            fb.emit(Insn.abc(CH_OP_CALL_METHOD, a: dst, b: callBase, c: 2))
-            fb.emit(Insn.propExt(atomId: applyAtom, icIdx: icA))
-            fb.nextReg = savedReg
+            fb.nextReg = end
+            if direct {
+                for (i, arg) in args.enumerated() {
+                    try emitExpr(arg, into: base &+ UInt8(2 + i), fb: fb)
+                    fb.nextReg = end
+                }
+                fb.emit(Insn.abc(CH_OP_CALL_THIS, a: dst, b: base, c: UInt8(args.count)))
+                fb.nextReg = savedReg
+            } else {
+                try emitListCall(base: base, args: args, into: dst, fb: fb, savedReg: savedReg)
+            }
         } else if case .superMember(let prop) = callee, !hasSpread && args.count <= 200 {
             try emitSuperMethodCall(key: .string(prop), args: args, into: dst, fb: fb)
             fb.nextReg = savedReg
@@ -8203,13 +8244,13 @@ public final class JSCompiler {
                 throw CompileError.codegenError("'super' method call used outside class/method")
             }
             let fnExpr = Expr.call(.identifier("__ch_super_get"), [homeObj, .this, .string(prop)])
-            try emitExpr(.call(.member(fnExpr, "apply"), [.this, .array(args)]), into: dst, fb: fb)
+            try emitExpr(.call(.identifier("__ch_call_with_this"), [fnExpr, .this, Self.argumentList(args)]), into: dst, fb: fb)
         } else if case .superIndex(let idx) = callee {
             guard let homeObj = fb.homeObjectExpr else {
                 throw CompileError.codegenError("'super' method call used outside class/method")
             }
             let fnExpr = Expr.call(.identifier("__ch_super_get"), [homeObj, .this, idx])
-            try emitExpr(.call(.member(fnExpr, "apply"), [.this, .array(args)]), into: dst, fb: fb)
+            try emitExpr(.call(.identifier("__ch_call_with_this"), [fnExpr, .this, Self.argumentList(args)]), into: dst, fb: fb)
         } else if case .index(let receiver, let idx) = callee {
             if !hasSpread && args.count <= 200 {
                 let base = try fb.allocContiguous(2 + args.count)
@@ -8224,23 +8265,12 @@ public final class JSCompiler {
                 fb.emit(Insn.abc(CH_OP_CALL_THIS, a: dst, b: base, c: UInt8(args.count)))
                 fb.nextReg = savedReg
             } else {
-                let recvReg = try fb.allocReg()
-                try emitExpr(receiver, into: recvReg, fb: fb)
+                let base = try emitListCallBase(fb: fb)
+                try emitExpr(receiver, into: base &+ 2, fb: fb)
                 let keyReg = try fb.allocReg()
                 try emitExpr(idx, into: keyReg, fb: fb)
-                let fnReg = try fb.allocReg()
-                fb.emit(Insn.abc(CH_OP_GET_ELEM, a: fnReg, b: recvReg, c: keyReg))
-                let argsReg = try fb.allocReg()
-                try emitExpr(.array(args), into: argsReg, fb: fb)
-                let callBase = try fb.allocContiguous(3)
-                fb.emit(Insn.abc(CH_OP_MOVE, a: callBase, b: fnReg))
-                fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 1, b: recvReg))
-                fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 2, b: argsReg))
-                let applyAtom = internAtom("apply")
-                let icA = fb.allocIC()
-                fb.emit(Insn.abc(CH_OP_CALL_METHOD, a: dst, b: callBase, c: 2))
-                fb.emit(Insn.propExt(atomId: applyAtom, icIdx: icA))
-                fb.nextReg = savedReg
+                fb.emit(Insn.abc(CH_OP_GET_ELEM, a: base &+ 1, b: base &+ 2, c: keyReg))
+                try emitListCall(base: base, args: args, into: dst, fb: fb, savedReg: savedReg)
             }
         } else if case .optionalChain(let optBase, let optOps) = callee {
             if !hasSpread && args.count <= 200 {
@@ -8256,24 +8286,15 @@ public final class JSCompiler {
                 fb.emit(Insn.abc(CH_OP_CALL_THIS, a: dst, b: callBase, c: UInt8(args.count)))
                 fb.nextReg = savedReg
             } else {
-                let fnReg = try fb.allocReg()
-                let recvReg = try fb.allocReg()
-                try emitOptionalChainWithReceiver(base: optBase, ops: optOps, curReg: fnReg, recvReg: recvReg, fb: fb)
-                let argsReg = try fb.allocReg()
-                try emitExpr(.array(args), into: argsReg, fb: fb)
-                let callBase = try fb.allocContiguous(4)
-                try emitExpr(.identifier("__ch_call_with_this"), into: callBase, fb: fb)
-                fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 1, b: fnReg))
-                fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 2, b: recvReg))
-                fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 3, b: argsReg))
-                fb.emit(Insn.abc(CH_OP_CALL, a: dst, b: callBase, c: 3))
-                fb.nextReg = savedReg
+                let base = try emitListCallBase(fb: fb)
+                try emitOptionalChainWithReceiver(base: optBase, ops: optOps, curReg: base &+ 1, recvReg: base &+ 2, fb: fb)
+                try emitListCall(base: base, args: args, into: dst, fb: fb, savedReg: savedReg)
             }
         } else if case .identifier("eval") = callee {
             try emitDirectEvalCall(args: args, hasSpread: hasSpread, into: dst, fb: fb, savedReg: savedReg)
         } else if case .identifier(let name) = callee, let minDepth = fb.withMinDepth(for: name) {
-            let objReg = try fb.allocReg()
-            let fnReg = try fb.allocReg()
+            let base = try emitListCallBase(fb: fb)
+            let fnReg = base &+ 1, objReg = base &+ 2
             try emitWithFind(name: name, minDepth: minDepth, into: objReg, fb: fb)
             let jFallback = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: objReg, sbx: 0))
             try emitWithGet(objReg: objReg, name: name, into: fnReg, fb: fb)
@@ -8281,38 +8302,20 @@ public final class JSCompiler {
             fb.patchJump(at: jFallback, target: fb.code.count)
             try emitPlainIdentifierLoad(name, into: fnReg, fb: fb, savedReg: fb.nextReg)
             fb.patchJump(at: jAfterFn, target: fb.code.count)
-            let argsReg = try fb.allocReg()
-            try emitExpr(.array(args), into: argsReg, fb: fb)
-            let callBase = try fb.allocContiguous(4)
-            try emitExpr(.identifier("__ch_call_with_this"), into: callBase, fb: fb)
-            fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 1, b: fnReg))
-            fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 2, b: objReg))
-            fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 3, b: argsReg))
-            fb.emit(Insn.abc(CH_OP_CALL, a: dst, b: callBase, c: 3))
-            fb.nextReg = savedReg
+            try emitListCall(base: base, args: args, into: dst, fb: fb, savedReg: savedReg)
         } else if hasSpread {
+            let base = try emitListCallBase(fb: fb)
             if case .member(let receiver, let method) = callee {
-                let recvReg = try fb.allocReg()
-                try emitExpr(receiver, into: recvReg, fb: fb)
-                let fnReg = try fb.allocReg()
+                try emitExpr(receiver, into: base &+ 2, fb: fb)
                 let atom = internAtom(method)
                 let ic = fb.allocIC()
-                fb.emit(Insn.abc(CH_OP_GET_PROP, a: fnReg, b: recvReg))
+                fb.emit(Insn.abc(CH_OP_GET_PROP, a: base &+ 1, b: base &+ 2))
                 fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
-                let argsReg = try fb.allocReg()
-                try emitExpr(.array(args), into: argsReg, fb: fb)
-                let base = try fb.allocContiguous(3)
-                fb.emit(Insn.abc(CH_OP_MOVE, a: base, b: fnReg))
-                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: recvReg))
-                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 2, b: argsReg))
-                let applyAtom = internAtom("apply")
-                let icA = fb.allocIC()
-                fb.emit(Insn.abc(CH_OP_CALL_METHOD, a: dst, b: base, c: 2))
-                fb.emit(Insn.propExt(atomId: applyAtom, icIdx: icA))
-                fb.nextReg = savedReg
             } else {
-                try emitExpr(.call(.member(callee, "apply"), [.undefined, .array(args)]), into: dst, fb: fb)
+                try emitExpr(callee, into: base &+ 1, fb: fb)
+                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 2, b: 0))
             }
+            try emitListCall(base: base, args: args, into: dst, fb: fb, savedReg: savedReg)
         } else if case .member(let receiver, let method) = callee {
             if !args.isEmpty && !args.allSatisfy({ Self.isEffectFreeArgument($0) }) {
                 // ES 13.3.6.1: evaluate receiver & look up property BEFORE evaluating side-effecting arguments

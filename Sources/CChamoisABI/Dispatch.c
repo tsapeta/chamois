@@ -915,7 +915,8 @@ found:;
 }
 
 /* Predicate for CH_CELL_NATIVE_FN fast kinds eligible for adaptive CH_XOP_CALL_BUILTIN
- * quickening on CH_OP_CALL: pure C builtins, bound functions, and Reflect.construct / super(). */
+ * quickening on CH_OP_CALL: pure C builtins, bound functions, calls with an argument list
+ * (__ch_call_with_this), and Reflect.construct / super(). */
 static inline int ch_is_call_builtin_quicken_kind(uint16_t aux) {
     if (aux == CH_NATIVE_FAST_NONE) return 0;
     switch (aux) {
@@ -925,7 +926,6 @@ static inline int ch_is_call_builtin_quicken_kind(uint16_t aux) {
     case CH_NATIVE_FAST_ASYNC_CALL_METHOD:
     case CH_NATIVE_FAST_FN_CALL:
     case CH_NATIVE_FAST_FN_APPLY:
-    case CH_NATIVE_FAST_REFLECT_APPLY:
     case CH_NATIVE_FAST_ARRAY_FOR_EACH:
     case CH_NATIVE_FAST_ARRAY_MAP:
     case CH_NATIVE_FAST_ARRAY_FILTER:
@@ -949,6 +949,7 @@ static inline int ch_is_call_builtin_quicken_kind(uint16_t aux) {
 static inline int ch_is_direct_interp_builtin_kind(uint16_t aux) {
     return ch_is_call_builtin_quicken_kind(aux) &&
            aux != CH_NATIVE_FAST_BOUND &&
+           aux != CH_NATIVE_FAST_REFLECT_APPLY &&
            aux != CH_NATIVE_FAST_REFLECT_CONSTRUCT &&
            aux != CH_NATIVE_FAST_CONSTRUCT_ARGS &&
            aux != CH_NATIVE_FAST_CONSTRUCT_FORWARD;
@@ -1672,10 +1673,51 @@ static int ch_interp_array_iter_close(const ChVmState *vm, uint64_t iterVal) {
     return op.header.extra == vm->pristineObjectProtoShape && op.proto == 0;
 }
 
-/* Interpreter-only __ch_spread_into(target, src) when `src` is a plain Array or pristine Set
- * and `target` is a plain PACKED_SV Array with no own named properties. Appends all elements
- * in one nursery bump or changes nothing and returns 0. */
-static int ch_interp_spread_array(ChVmState *vm, uint64_t target, uint64_t src) {
+_Static_assert(sizeof(ChSmallValueArrayCell) == sizeof(ChDoubleArrayCell) && offsetof(ChSmallValueArrayCell, len) == offsetof(ChDoubleArrayCell, len),
+               "the spread functions use one struct for both kinds of array storage");
+
+/* Copies `n` elements of a packed array to new storage. Returns 0 at a hole. */
+static inline int ch_interp_copy_svs(uint8_t *cage, uint8_t *restrict to, const uint8_t *restrict from, uint32_t n) {
+    uint32_t holes = 0u, boxes = 0u;
+    for (uint32_t i = 0; i < n; i++) {
+        /* With the checked memcpy of the system headers, Clang does not use vector instructions here. */
+        uint32_t sv;
+        __builtin_memcpy(&sv, from + (size_t)i * 4u, 4);
+        __builtin_memcpy(to + (size_t)i * 4u, &sv, 4);
+        holes |= (uint32_t)(sv == CH_SV_EMPTY);
+        boxes |= (uint32_t)((sv & CH_STAG_MASK) == CH_STAG_BOXED_DOUBLE);
+    }
+    if (holes != 0u) return 0;
+    for (uint32_t i = 0; boxes != 0u && i < n; i++) {
+        uint32_t sv;
+        memcpy(&sv, from + (size_t)i * 4u, 4);
+        ch_unshare_boxed_double(cage, sv);
+    }
+    return 1;
+}
+
+static inline int ch_interp_svs_have_hole(const uint8_t *el, uint32_t n) {
+    uint32_t holes = 0u;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t sv;
+        __builtin_memcpy(&sv, el + (size_t)i * 4u, 4);
+        holes |= (uint32_t)(sv == CH_SV_EMPTY);
+    }
+    return holes != 0u;
+}
+
+/* The last argument of __ch_spread_new and __ch_spread_into, which the compiler writes: the number of
+ * elements after the spread (0 to 32767). For __ch_spread_new it is -1 when the program cannot see the
+ * new array and nothing changes it. */
+static inline uint32_t ch_interp_spread_reserve(uint64_t v) {
+    uint32_t sv;
+    return ch_try_pack_sv_noalloc(v, &sv) && (sv & CH_STAG_MASK) == CH_STAG_SMI && (sv >> 3) <= 32767u ? sv >> 3 : 0u;
+}
+
+/* __ch_spread_into(target, src, reserve) when `src` is a plain Array or pristine Set and `target` is a
+ * plain Array with no own named properties. Appends all elements in one nursery bump or changes nothing
+ * and returns 0. After it, the storage has free space for `reserve` more elements. */
+static int ch_interp_spread_array(ChVmState *vm, uint64_t target, uint64_t src, uint32_t reserve) {
     if (vm->gcStress != 0 || !ch_is_object(target) || !ch_is_object(src)) return 0;
     uint8_t *cage = vm->cageBase;
     const uint32_t tOff = ch_as_ptr(target);
@@ -1683,7 +1725,7 @@ static int ch_interp_spread_array(ChVmState *vm, uint64_t target, uint64_t src) 
     if (tOff == 0 || sOff == 0) return 0;
     ChArrayCell tc;
     memcpy(&tc, cage + tOff, sizeof(tc));
-    if (tc.header.kind != CH_CELL_ARRAY || tc.header.aux != CH_ELEM_PACKED_SV || tc.storage == 0 || tc.proto != vm->arrayProto ||
+    if (tc.header.kind != CH_CELL_ARRAY || (tc.header.aux != CH_ELEM_PACKED_SV && tc.header.aux != CH_ELEM_PACKED_DOUBLE) || tc.storage == 0 || tc.proto != vm->arrayProto ||
         (tc.header.flags & (CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) != 0) {
         return 0;
     }
@@ -1696,7 +1738,7 @@ static int ch_interp_spread_array(ChVmState *vm, uint64_t target, uint64_t src) 
     memcpy(&sh, cage + sOff, sizeof(sh));
     if (sh.kind == CH_CELL_OBJECT) {
         /* Fast path for [...set] when Set.prototype[@@iterator] and %SetIteratorPrototype%.next are pristine. */
-        if (!ch_interp_coll_has_intrinsic_iter(vm, cage, src, 1u) ||
+        if (tc.header.aux != CH_ELEM_PACKED_SV || !ch_interp_coll_has_intrinsic_iter(vm, cage, src, 1u) ||
             !ch_interp_coll_iter_next_is_intrinsic(vm, cage, 1u)) {
             return 0;
         }
@@ -1715,9 +1757,8 @@ static int ch_interp_spread_array(ChVmState *vm, uint64_t target, uint64_t src) 
             uint32_t sv;
             if (!ch_try_pack_sv_noalloc(st->entries[i].key, &sv)) boxes++;
         }
-        const uint32_t total = t0 + n;
-        const int needNew = total > ts.header.extra;
-        const uint32_t newCap = total < 4u ? 4u : total;
+        const uint32_t total = t0 + n, newCap = total + reserve;
+        const int needNew = newCap > ts.header.extra;
         const uint32_t stBytes = needNew ? (uint32_t)((sizeof(ChSmallValueArrayCell) + (size_t)newCap * 4u + 7u) & ~(size_t)7u) : 0u;
         const uint32_t need = stBytes + boxes * 16u;
         const uint32_t base = vm->nurseryPtr;
@@ -1766,79 +1807,114 @@ static int ch_interp_spread_array(ChVmState *vm, uint64_t target, uint64_t src) 
     const uint32_t t0 = tc.header.extra;
     if (n == 0) return 1;
     if (sc.storage == 0 || t0 >= CH_ARRAY_DENSE_LIMIT || n > CH_ARRAY_DENSE_LIMIT - t0) return 0;
-    ChSmallValueArrayCell ts;
+    /* The cells of both kinds of storage have the same first fields. */
+    ChSmallValueArrayCell ts, ss;
     memcpy(&ts, cage + tc.storage, sizeof(ts));
-    if (ts.len != t0) return 0;
-    const int srcDouble = sc.header.aux == CH_ELEM_PACKED_DOUBLE;
+    memcpy(&ss, cage + sc.storage, sizeof(ss));
+    if (ts.len != t0 || ss.len < n) return 0;
+    const int srcDouble = sc.header.aux == CH_ELEM_PACKED_DOUBLE, dstDouble = tc.header.aux == CH_ELEM_PACKED_DOUBLE;
+    if (!srcDouble && (sc.header.aux != CH_ELEM_PACKED_SV || dstDouble)) return 0;
+    const uint8_t *const from = cage + sc.storage + sizeof(ChSmallValueArrayCell);
     uint32_t boxes = 0;
-    if (srcDouble) {
-        ChDoubleArrayCell ds;
-        memcpy(&ds, cage + sc.storage, sizeof(ds));
-        if (ds.len < n) return 0;
+    if (srcDouble && !dstDouble) {
         for (uint32_t i = 0; i < n; i++) {
-            double d;
-            memcpy(&d, cage + sc.storage + sizeof(ChDoubleArrayCell) + (size_t)i * 8u, 8);
+            uint64_t bits;
             uint32_t sv;
-            const uint64_t bits = ch_f64_to_u64(d);
+            memcpy(&bits, from + (size_t)i * 8u, 8);
             if (!(bits < CH_FIRST_TAG_BITS && ch_try_pack_sv_noalloc(bits, &sv))) boxes++;
         }
-    } else if (sc.header.aux == CH_ELEM_PACKED_SV) {
-        ChSmallValueArrayCell ss;
-        memcpy(&ss, cage + sc.storage, sizeof(ss));
-        if (ss.len < n) return 0;
-        for (uint32_t i = 0; i < n; i++) {
-            uint32_t sv;
-            memcpy(&sv, cage + sc.storage + sizeof(ChSmallValueArrayCell) + (size_t)i * 4u, 4);
-            if (sv == CH_SV_EMPTY) return 0;
-        }
-    } else {
-        return 0;
     }
-    const uint32_t total = t0 + n;
-    const int needNew = total > ts.header.extra;
-    const uint32_t newCap = total < 4u ? 4u : total;
-    const uint32_t stBytes = needNew ? (uint32_t)((sizeof(ChSmallValueArrayCell) + (size_t)newCap * 4u + 7u) & ~(size_t)7u) : 0u;
-    const uint32_t need = stBytes + boxes * 16u;
+    const uint32_t total = t0 + n, newCap = total + reserve;
+    const int needNew = newCap > ts.header.extra;
+    const uint32_t size = dstDouble ? 8u : 4u;
+    const uint64_t stBytes = needNew ? (sizeof(ChSmallValueArrayCell) + (uint64_t)newCap * size + 7u) & ~(uint64_t)7u : 0u;
     const uint32_t base = vm->nurseryPtr;
-    if (base + need > vm->nurseryEnd || base + need < base) return 0;
-    vm->nurseryPtr = base + need;
-    uint32_t dst = tc.storage;
-    if (needNew) {
-        dst = base;
-        ChSmallValueArrayCell nst = { { CH_CELL_SV_ARRAY, 0u, 0, newCap }, total, 0 };
-        memcpy(cage + dst, &nst, sizeof(nst));
-        if (t0 > 0) {
-            memcpy(cage + dst + sizeof(ChSmallValueArrayCell), cage + tc.storage + sizeof(ChSmallValueArrayCell), (size_t)t0 * 4u);
-        }
-    }
-    uint32_t boxOff = base + stBytes;
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t sv;
-        if (srcDouble) {
-            double d;
-            memcpy(&d, cage + sc.storage + sizeof(ChDoubleArrayCell) + (size_t)i * 8u, 8);
-            const uint64_t bits = ch_f64_to_u64(d);
+    const uint64_t end = base + stBytes + (uint64_t)boxes * 16u;
+    if (end > vm->nurseryEnd) return 0;
+    const uint32_t dst = needNew ? base : tc.storage;
+    uint8_t *const to = cage + dst + sizeof(ChSmallValueArrayCell) + (size_t)t0 * size;
+    if (dstDouble) {
+        memcpy(to, from, (size_t)n * 8u);
+    } else if (!srcDouble) {
+        if (!ch_interp_copy_svs(cage, to, from, n)) return 0;
+    } else {
+        uint32_t boxOff = base + (uint32_t)stBytes;
+        for (uint32_t i = 0; i < n; i++) {
+            uint64_t bits;
+            uint32_t sv;
+            memcpy(&bits, from + (size_t)i * 8u, 8);
             if (!(bits < CH_FIRST_TAG_BITS && ch_try_pack_sv_noalloc(bits, &sv))) {
-                ChCellHeader dh = { CH_CELL_BOXED_DOUBLE, 0, 0, 0 };
+                const ChCellHeader dh = { CH_CELL_BOXED_DOUBLE, 0, 0, 0 };
                 memcpy(cage + boxOff, &dh, sizeof(dh));
                 memcpy(cage + boxOff + 8u, &bits, sizeof(bits));
                 sv = boxOff | CH_STAG_BOXED_DOUBLE;
                 boxOff += 16u;
             }
-        } else {
-            memcpy(&sv, cage + sc.storage + sizeof(ChSmallValueArrayCell) + (size_t)i * 4u, 4);
-            ch_unshare_boxed_double(cage, sv);
+            memcpy(to + (size_t)i * 4u, &sv, 4);
         }
-        memcpy(cage + dst + sizeof(ChSmallValueArrayCell) + (size_t)(t0 + i) * 4u, &sv, 4);
-        if (!needNew) ch_check_write_barrier(vm, dst, sv);
     }
+    vm->nurseryPtr = (uint32_t)end;
     if (needNew) {
+        const ChSmallValueArrayCell nst = { { dstDouble ? CH_CELL_DOUBLE_ARRAY : CH_CELL_SV_ARRAY, 0u, 0, newCap }, total, 0 };
+        memcpy(cage + dst, &nst, sizeof(nst));
+        memcpy(cage + dst + sizeof(nst), cage + tc.storage + sizeof(nst), (size_t)t0 * size);
         memcpy(cage + tOff + offsetof(ChArrayCell, storage), &dst, 4u);
         ch_check_write_barrier(vm, tOff, dst | CH_STAG_OBJECT);
     } else {
+        if (!dstDouble && (ts.header.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN) {
+            for (uint32_t i = 0; i < n; i++) {
+                uint32_t sv;
+                memcpy(&sv, to + (size_t)i * 4u, 4);
+                ch_check_write_barrier(vm, dst, sv);
+            }
+        }
         memcpy(cage + dst + offsetof(ChSmallValueArrayCell, len), &total, 4u);
     }
     memcpy(cage + tOff + offsetof(ChArrayCell, header.extra), &total, 4u);
+    return 1;
+}
+
+static int ch_interp_spread_new_coll(ChVmState *vm, uint64_t src, uint32_t reserve, uint64_t *out);
+
+/* __ch_spread_new(src, reserve) for an array, Map, or Set with the builtin iterator: a copy in the
+ * nursery, with free space for `reserve` more elements. When `reserve` is -1, a packed array is its own
+ * copy. Returns 0, with nothing changed, in every other case (ch_interp_spread_iterable). */
+static int ch_interp_spread_new(ChVmState *vm, uint64_t src, uint64_t reserve, uint64_t *out) {
+    const uint32_t sOff = ch_as_ptr(src);
+    if (__builtin_expect(vm->gcStress != 0 || !ch_is_object(src) || sOff == 0u, 0)) return 0;
+    uint8_t *const cage = vm->cageBase;
+    ChArrayCell sc;
+    memcpy(&sc, cage + sOff, sizeof(sc));
+    if (sc.header.kind == CH_CELL_OBJECT) return ch_interp_spread_new_coll(vm, src, ch_interp_spread_reserve(reserve), out);
+    if (!ch_interp_array_has_intrinsic_iter(vm, cage, &sc) || !ch_interp_array_iter_next_is_intrinsic(vm, cage)) return 0;
+    const uint32_t n = sc.header.extra;
+    const int isDouble = sc.header.aux == CH_ELEM_PACKED_DOUBLE;
+    if (sc.storage == 0u || n > CH_ARRAY_DENSE_LIMIT || (!isDouble && sc.header.aux != CH_ELEM_PACKED_SV)) return 0;
+    uint32_t len;
+    memcpy(&len, cage + sc.storage + offsetof(ChSmallValueArrayCell, len), 4);
+    if (len < n) return 0;
+    if (reserve == ch_f64_to_u64_nonan(-1.0) && (isDouble || !ch_interp_svs_have_hole(cage + sc.storage + sizeof(ChSmallValueArrayCell), n))) {
+        *out = src;
+        return 1;
+    }
+    const uint32_t want = n + ch_interp_spread_reserve(reserve), cap = want < 4u ? 4u : want;
+    const uint32_t stOff = vm->nurseryPtr;
+    const uint64_t arrOff = stOff + ((sizeof(ChSmallValueArrayCell) + (uint64_t)cap * (isDouble ? 8u : 4u) + 7u) & ~(uint64_t)7u);
+    const uint64_t end = arrOff + ((sizeof(ChArrayCell) + 7u) & ~(size_t)7u);
+    if (__builtin_expect(end > vm->nurseryEnd, 0)) return 0;
+    uint8_t *const to = cage + stOff + sizeof(ChSmallValueArrayCell);
+    const uint8_t *const from = cage + sc.storage + sizeof(ChSmallValueArrayCell);
+    if (isDouble) {
+        memcpy(to, from, (size_t)n * 8u);
+    } else if (!ch_interp_copy_svs(cage, to, from, n)) {
+        return 0;
+    }
+    vm->nurseryPtr = (uint32_t)end;
+    const ChSmallValueArrayCell st = { { isDouble ? CH_CELL_DOUBLE_ARRAY : CH_CELL_SV_ARRAY, 0u, 0u, cap }, n, 0u };
+    memcpy(cage + stOff, &st, sizeof(st));
+    const ChArrayCell ac = { { CH_CELL_ARRAY, 0u, sc.header.aux, n }, stOff, vm->arrayProto };
+    memcpy(cage + arrOff, &ac, sizeof(ac));
+    *out = CH_PTAG_OBJECT | arrOff;
     return 1;
 }
 
@@ -8993,7 +9069,7 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
     case CH_NATIVE_FAST_FN_CALL:
     case CH_NATIVE_FAST_REFLECT_APPLY: {
         /* apply / call on a builtin that has its own C fast path (for example `Math.max(...xs)`,
-         * which the compiler emits as Math.max.apply(Math, xs)). Closure targets push a frame in
+         * which the compiler emits as __ch_call_with_this(Math.max, Math, xs)). Closure targets push a frame in
          * ch_interp_apply_frame instead. */
         uint64_t target, thisArg, list;
         const uint64_t *raw;
@@ -9483,9 +9559,11 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
         *out = CH_ETAG_UNDEFINED;
         return 1;
     case CH_NATIVE_FAST_SPREAD_INTO:
-        if (argc < 2 || !ch_interp_spread_array(vm, args[0], args[1])) return 0;
+        if (argc < 2 || !ch_interp_spread_array(vm, args[0], args[1], argc > 2u ? ch_interp_spread_reserve(args[2]) : 0u)) return 0;
         *out = args[0];
         return 1;
+    case CH_NATIVE_FAST_SPREAD_NEW:
+        return argc >= 2u && ch_interp_spread_new(vm, args[0], args[1], out);
     case CH_NATIVE_FAST_OBJ_REST:
         return argc >= 2u && ch_obj_rest_fast(vm, args[0], args[1], out);
     case CH_NATIVE_FAST_TO_NUMERIC:
@@ -10951,7 +11029,7 @@ int32_t ch_promise_construct(ChVmState *vm, ChCallFrame *fp, uint32_t ctorOff, c
 
 /* ---- The iteration protocol in C ---------------------------------------------------------------
  *
- * The helpers of the compiler (__ch_get_iter, __ch_iter_step, __ch_spread_into) and Array.from for
+ * The helpers of the compiler (__ch_get_iter, __ch_iter_step, __ch_spread_new, __ch_spread_into) and Array.from for
  * all iterables. ch_interp_call_builtin does the cases that run no script code. The functions here
  * can call `[Symbol.iterator]()`, `next()`, and map functions. They find methods through the shared
  * property cache (megaGetCache), so a change to a prototype needs no guard. The rare parts
@@ -11082,41 +11160,74 @@ static uint32_t ch_interp_iter_remaining(const ChVmState *vm, uint64_t iter) {
     return len > pos ? len - pos : 0u;
 }
 
-/* The keys or the values of a Map or Set iterator, as many as fit in the storage of the array `arr`
- * and in the nursery. The iterator then points at the next entry. */
-static void ch_interp_append_coll(ChVmState *vm, uint64_t arr, uint64_t iter, uint32_t isSet) {
+/* Appends keys, values, or entries (`what` is 0, 1, or 2) of a Map or Set to the array at `arrOff`, from
+ * the table entry `idx` on, as many as fit in the storage of the array and in the nursery. Returns the
+ * index of the next table entry. */
+static uint32_t ch_interp_append_table(ChVmState *vm, uint32_t arrOff, const ChCollTable *t, uint32_t idx, uint32_t isSet, uint32_t what) {
     uint8_t *cage = vm->cageBase;
-    const uint32_t itOff = ch_as_ptr(iter), off = ch_as_ptr(arr);
-    ChCellHeader ih;
-    memcpy(&ih, cage + itOff, sizeof(ih));
-    if (ih.kind != CH_CELL_OBJECT || ih.extra != (isSet ? vm->setIterShape : vm->mapIterShape) || ih.extra == 0u || ih.aux < 4u) return;
-    uint32_t it[4];
-    memcpy(it, cage + itOff + sizeof(ChObjectCell), sizeof(it));
-    if ((it[0] & CH_STAG_MASK) != CH_STAG_OBJECT || !ch_interp_coll_iter_is_valid(it) || (it[2] != CH_STAG_SMI && it[2] != ((1u << 3) | CH_STAG_SMI))) {
-        return;
-    }
-    ChCollTable *t = ch_interp_coll_table(vm, CH_PTAG_OBJECT | (uint64_t)(it[0] & ~CH_STAG_MASK), isSet);
     ChArrayCell ac;
-    memcpy(&ac, cage + off, sizeof(ac));
-    if (t == NULL || ac.header.aux != CH_ELEM_PACKED_SV || ac.storage == 0u) return;
+    memcpy(&ac, cage + arrOff, sizeof(ac));
+    if (ac.header.aux != CH_ELEM_PACKED_SV || ac.storage == 0u) return idx;
     ChSmallValueArrayCell sa;
     memcpy(&sa, cage + ac.storage, sizeof(sa));
-    if (sa.len != ac.header.extra) return;
-    const int keys = isSet || it[2] == CH_STAG_SMI;
+    if (sa.len != ac.header.extra) return idx;
     uint8_t *el = cage + ac.storage + sizeof(ChSmallValueArrayCell);
-    uint32_t idx = ch_coll_seek(t, ch_interp_coll_iter_order(it)), len = sa.len;
+    uint32_t len = sa.len;
     for (; idx < t->count && len < sa.header.extra; idx++) {
         const ChCollEntry *e = &t->entries[idx];
         if (!e->alive) continue;
+        const uint64_t key = e->key, value = isSet ? key : e->value;
+        uint64_t v = what == 0u ? key : value;
         uint32_t sv;
-        if (!ch_try_pack_sv_fast(vm, keys ? e->key : e->value, &sv)) break;
+        if (what == 2u && !ch_interp_new_pair(vm, key, value, &v)) break;
+        if (!ch_try_pack_sv_fast(vm, v, &sv)) break;
         memcpy(el + (size_t)len * 4u, &sv, 4);
         ch_check_write_barrier(vm, ac.storage, sv);
         len++;
     }
     memcpy(cage + ac.storage + offsetof(ChSmallValueArrayCell, len), &len, 4);
-    memcpy(cage + off + offsetof(ChArrayCell, header.extra), &len, 4);
+    memcpy(cage + arrOff + offsetof(ChArrayCell, header.extra), &len, 4);
+    return idx;
+}
+
+/* The values of a Map or Set iterator, as many as ch_interp_append_table appends to the array `arr`. The
+ * iterator then points at the next entry. */
+static void ch_interp_append_coll(ChVmState *vm, uint64_t arr, uint64_t iter, uint32_t isSet) {
+    uint8_t *cage = vm->cageBase;
+    const uint32_t itOff = ch_as_ptr(iter);
+    ChCellHeader ih;
+    memcpy(&ih, cage + itOff, sizeof(ih));
+    if (ih.kind != CH_CELL_OBJECT || ih.extra != (isSet ? vm->setIterShape : vm->mapIterShape) || ih.extra == 0u || ih.aux < 4u) return;
+    uint32_t it[4];
+    memcpy(it, cage + itOff + sizeof(ChObjectCell), sizeof(it));
+    if ((it[0] & CH_STAG_MASK) != CH_STAG_OBJECT || !ch_interp_coll_iter_is_valid(it) || (it[2] & CH_STAG_MASK) != CH_STAG_SMI || (it[2] >> 3) > 2u) {
+        return;
+    }
+    ChCollTable *t = ch_interp_coll_table(vm, CH_PTAG_OBJECT | (uint64_t)(it[0] & ~CH_STAG_MASK), isSet);
+    if (t == NULL) return;
+    const uint32_t idx = ch_interp_append_table(vm, ch_as_ptr(arr), t, ch_coll_seek(t, ch_interp_coll_iter_order(it)), isSet, it[2] >> 3);
     ch_interp_coll_iter_set_order(cage, itOff, ch_coll_order(t, idx));
+}
+
+/* ch_interp_spread_new for a Map or Set with the builtin iterator. */
+static CH_NOINLINE int ch_interp_spread_new_coll(ChVmState *vm, uint64_t src, uint32_t reserve, uint64_t *out) {
+    const uint8_t *const cage = vm->cageBase;
+    const uint32_t isSet = (uint32_t)ch_interp_coll_has_intrinsic_iter(vm, cage, src, 1u);
+    if (isSet == 0u && !ch_interp_coll_has_intrinsic_iter(vm, cage, src, 0u)) return 0;
+    const ChCollTable *const t = ch_interp_coll_table(vm, src, isSet);
+    if (t == NULL || t->liveCount > CH_ARRAY_DENSE_LIMIT || !ch_interp_coll_iter_next_is_intrinsic(vm, cage, isSet)) return 0;
+    const uint32_t savedNursery = vm->nurseryPtr, cap = t->liveCount + reserve;
+    uint64_t arr;
+    if ((uint64_t)savedNursery + (uint64_t)cap * 4u > vm->nurseryEnd || !ch_new_array_fast(vm, cap, CH_ELEM_PACKED_SV, &arr)) return 0;
+    ch_interp_append_table(vm, ch_as_ptr(arr), t, 0u, isSet, isSet ? 1u : 2u);
+    uint32_t len;
+    memcpy(&len, cage + ch_as_ptr(arr) + offsetof(ChArrayCell, header.extra), 4);
+    if (len != t->liveCount) {
+        vm->nurseryPtr = savedNursery;
+        return 0;
+    }
+    *out = arr;
+    return 1;
 }
 
 /* The first characters of a string iterator, as long as they are ASCII and fit in the storage of the
@@ -11165,8 +11276,8 @@ enum { CH_ITER_R_ITER, CH_ITER_R_NEXT, CH_ITER_R_ARR, CH_ITER_R_MAP, CH_ITER_R_T
 
 /* Appends the values of the iterator roots[CH_ITER_R_ITER] to the plain array roots[CH_ITER_R_ARR],
  * through the map function roots[CH_ITER_R_MAP] when it is not undefined. The roots are in a
- * ChRootBlock. */
-static int32_t ch_interp_append_iterator(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint64_t *roots) {
+ * ChRootBlock. The caller adds `reserve` more elements after it. */
+static int32_t ch_interp_append_iterator(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint64_t *roots, uint32_t reserve) {
     if (ch_mega_get_fast(vm, vm->cageBase, roots[CH_ITER_R_ITER], vm->nextAtom, &roots[CH_ITER_R_NEXT], NULL) != 1) {
         uint64_t next = CH_ETAG_UNDEFINED;
         const int32_t st = ch_interp_iter_op(vm, fp, ip, CH_ITER_OP_GET, roots[CH_ITER_R_ITER], vm->nextAtom, &next);
@@ -11177,7 +11288,7 @@ static int32_t ch_interp_append_iterator(ChVmState *vm, ChCallFrame *fp, const u
     const uint32_t kind = ch_interp_native_kind(vm, roots[CH_ITER_R_NEXT]);
     if (kind == CH_NATIVE_FAST_ARRAY_ITER_NEXT || kind == CH_NATIVE_FAST_MAP_ITER_NEXT ||
         kind == CH_NATIVE_FAST_SET_ITER_NEXT || kind == CH_NATIVE_FAST_STRING_ITER_NEXT) {
-        ch_interp_array_reserve(vm, roots[CH_ITER_R_ARR], ch_interp_iter_remaining(vm, roots[CH_ITER_R_ITER]));
+        ch_interp_array_reserve(vm, roots[CH_ITER_R_ARR], ch_interp_iter_remaining(vm, roots[CH_ITER_R_ITER]) + reserve);
         if (!hasMap && (kind == CH_NATIVE_FAST_MAP_ITER_NEXT || kind == CH_NATIVE_FAST_SET_ITER_NEXT)) {
             ch_interp_append_coll(vm, roots[CH_ITER_R_ARR], roots[CH_ITER_R_ITER], kind == CH_NATIVE_FAST_SET_ITER_NEXT ? 1u : 0u);
         }
@@ -11212,13 +11323,17 @@ static int32_t ch_interp_append_iterator(ChVmState *vm, ChCallFrame *fp, const u
     }
 }
 
-/* __ch_spread_into(target, src): appends the values of the iterable `src` to the new array `target`. */
-static __attribute__((noinline)) int32_t ch_interp_spread_iterable(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint64_t target, uint64_t src, uint64_t *out) {
+/* Appends the values of the iterable `src` to the new array `target` (__ch_spread_into), or to an array
+ * that it makes when `target` is undefined (__ch_spread_new). */
+static __attribute__((noinline)) int32_t ch_interp_spread_iterable(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint64_t target, uint64_t src, uint32_t reserve, uint64_t *out) {
     CH_MARK_DIRECT_UNSTAMPED(vm);
-    if (fp == NULL || !ch_is_object(target) || ch_as_ptr(target) == 0u) return CH_DISPATCH_FALLBACK;
-    ChCellHeader th;
-    memcpy(&th, vm->cageBase + ch_as_ptr(target), sizeof(th));
-    if (th.kind != CH_CELL_ARRAY) return CH_DISPATCH_FALLBACK;
+    if (fp == NULL) return CH_DISPATCH_FALLBACK;
+    if (target != CH_ETAG_UNDEFINED) {
+        if (!ch_is_object(target) || ch_as_ptr(target) == 0u) return CH_DISPATCH_FALLBACK;
+        ChCellHeader th;
+        memcpy(&th, vm->cageBase + ch_as_ptr(target), sizeof(th));
+        if (th.kind != CH_CELL_ARRAY) return CH_DISPATCH_FALLBACK;
+    }
     uint64_t roots[CH_ITER_R_COUNT] = { CH_ETAG_UNDEFINED, CH_ETAG_UNDEFINED, target, CH_ETAG_UNDEFINED, CH_ETAG_UNDEFINED };
     ChRootBlock block = { vm->cRootChain, roots, CH_ITER_R_COUNT, 0 };
     vm->cRootChain = &block;
@@ -11226,8 +11341,15 @@ static __attribute__((noinline)) int32_t ch_interp_spread_iterable(ChVmState *vm
     int32_t st = ch_interp_get_iterator(vm, fp, ip, src, &iter);
     if (st == CH_DISPATCH_OK) {
         roots[CH_ITER_R_ITER] = iter;
-        st = ch_interp_append_iterator(vm, fp, ip, roots);
+        if (target == CH_ETAG_UNDEFINED) {
+            uint64_t arr = CH_ETAG_UNDEFINED;
+            vm->fp = fp;
+            if (ip != NULL) vm->curIp = ip;
+            st = ch_interp_iter_new_result(vm, 4u, 0, &arr);
+            roots[CH_ITER_R_ARR] = arr;
+        }
     }
+    if (st == CH_DISPATCH_OK) st = ch_interp_append_iterator(vm, fp, ip, roots, reserve);
     vm->cRootChain = block.prev;
     if (st == CH_DISPATCH_OK) *out = roots[CH_ITER_R_ARR];
     return st;
@@ -11260,7 +11382,7 @@ static __attribute__((noinline)) int32_t ch_interp_array_from(ChVmState *vm, ChC
     }
     if (st == CH_DISPATCH_OK) {
         roots[CH_ITER_R_ARR] = arr;
-        st = ch_interp_append_iterator(vm, fp, ip, roots);
+        st = ch_interp_append_iterator(vm, fp, ip, roots, 0u);
     }
     vm->cRootChain = block.prev;
     if (st == CH_DISPATCH_OK) *out = roots[CH_ITER_R_ARR];
@@ -11301,6 +11423,7 @@ static inline int ch_is_iteration_builtin_kind(uint16_t aux) {
     case CH_NATIVE_FAST_ITER_STEP_ARG:
     case CH_NATIVE_FAST_GET_ITER:
     case CH_NATIVE_FAST_SPREAD_INTO:
+    case CH_NATIVE_FAST_SPREAD_NEW:
     case CH_NATIVE_FAST_ARRAY_FROM:
     case CH_NATIVE_FAST_MAKE_GENERATOR:
         return 1;
@@ -11335,7 +11458,9 @@ static __attribute__((noinline)) int32_t ch_interp_iteration_builtin(
     case CH_NATIVE_FAST_GET_ITER:
         return argc >= 1u ? ch_interp_get_iterator(vm, fp, ip, args[0], out) : CH_DISPATCH_FALLBACK;
     case CH_NATIVE_FAST_SPREAD_INTO:
-        return argc >= 2u ? ch_interp_spread_iterable(vm, fp, ip, args[0], args[1], out) : CH_DISPATCH_FALLBACK;
+        return argc >= 2u ? ch_interp_spread_iterable(vm, fp, ip, args[0], args[1], argc > 2u ? ch_interp_spread_reserve(args[2]) : 0u, out) : CH_DISPATCH_FALLBACK;
+    case CH_NATIVE_FAST_SPREAD_NEW:
+        return argc >= 2u ? ch_interp_spread_iterable(vm, fp, ip, CH_ETAG_UNDEFINED, args[0], ch_interp_spread_reserve(args[1]), out) : CH_DISPATCH_FALLBACK;
     case CH_NATIVE_FAST_ARRAY_FROM:
         return ch_interp_array_from(vm, fp, ip, thisVal, args, argc, out);
     case CH_NATIVE_FAST_MAKE_GENERATOR:
@@ -11358,11 +11483,11 @@ int32_t ch_iterator_step_value(ChVmState *vm, const uint64_t *iterAndNext, int32
 
 int32_t ch_append_iterable(ChVmState *vm, uint64_t arr, uint64_t items, uint64_t *out) {
     if (vm->fp == NULL || vm->hasFuelLimit != 0) return CH_DISPATCH_FALLBACK;
-    if (ch_interp_spread_array(vm, arr, items)) {
+    if (ch_interp_spread_array(vm, arr, items, 0u)) {
         *out = arr;
         return CH_DISPATCH_OK;
     }
-    return ch_interp_spread_iterable(vm, vm->fp, vm->curIp, arr, items, out);
+    return ch_interp_spread_iterable(vm, vm->fp, vm->curIp, arr, items, 0u, out);
 }
 
 /* JSON.parse(text) and JSON.stringify(value) for a site in the interpreter. Returns 0 when the caller
@@ -13748,6 +13873,41 @@ static __attribute__((noinline)) uint32_t ch_interp_array_run(uint8_t *cage, uin
     return ((uint32_t)(ip - ip0) << 1) | done;
 }
 
+/* One ARRAY_PUSH whose value is not from the instruction before it (that is ch_interp_array_run), for
+ * storage with free space. Returns 0, with nothing changed, when ch_interp_array_push_slow must run. */
+static inline __attribute__((always_inline)) int ch_interp_array_push_one(uint8_t *cage, uint32_t barrierLimit, uint64_t arr, uint64_t v) {
+    const uint32_t off = ch_as_ptr(arr);
+    if (__builtin_expect(!ch_is_object(arr) || off == 0u, 0)) return 0;
+    ChArrayCell ac;
+    ChSmallValueArrayCell st;
+    memcpy(&ac, cage + off, sizeof(ac));
+    if (__builtin_expect(ac.header.kind != CH_CELL_ARRAY || ac.storage == 0u, 0)) return 0;
+    memcpy(&st, cage + ac.storage, sizeof(st));
+    const uint32_t len = ac.header.extra;
+    if (__builtin_expect(len >= st.header.extra, 0)) return 0;
+    uint8_t *const el = cage + ac.storage + sizeof(st);
+    if (__builtin_expect(ac.header.aux == CH_ELEM_PACKED_SV, 1)) {
+        uint32_t sv;
+        if (__builtin_expect(!ch_interp_pack_sv_noalloc(v, &sv), 0)) return 0;
+        if (__builtin_expect((st.header.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_barrier_ptr(barrierLimit, sv), 0)) return 0;
+        memcpy(el + (size_t)len * 4u, &sv, 4);
+    } else {
+        if (__builtin_expect(ac.header.aux != CH_ELEM_PACKED_DOUBLE || !ch_is_number(v), 0)) return 0;
+        memcpy(el + (size_t)len * 8u, &v, 8);
+    }
+    const uint32_t newLen = len + 1u;
+    memcpy(cage + off + offsetof(ChCellHeader, extra), &newLen, 4);
+    memcpy(cage + ac.storage + offsetof(ChSmallValueArrayCell, len), &newLen, 4);
+    return 1;
+}
+
+/* ARRAY_PUSH that needs a heap double, the write barrier, or larger storage. Returns 0, with nothing
+ * changed, when Swift must run. */
+static CH_NOINLINE int ch_interp_array_push_slow(ChVmState *vm, uint64_t arr, uint64_t v) {
+    uint64_t len;
+    return ch_array_push_fast(vm, arr, v) || ch_try_array_append_fast(vm, vm->cageBase, arr, v, &len);
+}
+
 /* Cold helper: resolves a CH_LEAF_CTOR_SET_PROPS (or single-prop setter ctor) into a cached
  * ChCtorPlanEntry keyed by (fnId, protoOff, picEpoch, cap) so steady-state construction skips
  * bytecode decoding and per-property PIC probing. Returns NULL if any IC is cold or mismatched. */
@@ -15329,10 +15489,8 @@ L_get_length: {
     DISPATCH();
 }
 
-/* ARRAY_PUSH and the array items (see CH_XOP_KI_ARRAY_PUSH): ch_interp_array_run appends the run
- * of values. When it stops before a value that it does not take, that instruction runs here
- * canonically. */
-L_array_push:
+/* The array items (see CH_XOP_KI_ARRAY_PUSH): ch_interp_array_run appends the run of values. When it
+ * stops before a value that it does not take, that instruction runs here canonically. */
 L_x_ki_array_push:
 L_x_kc_array_push:
 L_x_mv_array_push:
@@ -15355,11 +15513,17 @@ L_x_str_array_push: {
         case 4u: goto L_load_str;
         default: break;
     }
-    if (__builtin_expect(ch_array_push_fast(vm, regs[A_OF(w)], regs[B_OF(w)]), 1)) {
+    goto L_array_push;
+}
+
+L_array_push: {
+    if (__builtin_expect(ch_interp_array_push_one(cage, vm->barrierLimit, regs[A_OF(w)], regs[B_OF(w)]) ||
+                         ch_interp_array_push_slow(vm, regs[A_OF(w)], regs[B_OF(w)]), 1)) {
         DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
     HANDLE_STATUS(vm->ops.arrayPush(vm, regs[A_OF(w)], regs[B_OF(w)]));
+    cage = vm->cageBase;
     DISPATCH();
 }
 
@@ -17529,6 +17693,16 @@ L_x_call_builtin: {
                         cage = vm->cageBase;
                         fm = &vm->funcs[fp->fnId];
                         ics = fm->ics;
+                    } else if (bKind == CH_NATIVE_FAST_REFLECT_APPLY &&
+                               ch_interp_apply_frame(vm, fp, ip, ics, bKind, CH_ETAG_UNDEFINED, &regs[reg + 1u], argc, dst) != NULL) {
+                        fp = fp + 1;
+                        vm->fp = fp;
+                        cage = vm->cageBase;
+                        fm = &vm->funcs[fp->fnId];
+                        ip = fm->code;
+                        regs = fp->regs;
+                        ics = fm->ics;
+                        DISPATCH();
                     } else {
                         uint64_t out = CH_ETAG_UNDEFINED;
                         if (__builtin_expect(ch_interp_call_builtin(vm, bKind, CH_ETAG_UNDEFINED, &regs[reg + 1u], argc, &out), 1)) {

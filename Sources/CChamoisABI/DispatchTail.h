@@ -1821,7 +1821,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_get_length(CH_TC_PARAMS) {
 }
 
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_array_push_slow(CH_TC_PARAMS) {
-    if (__builtin_expect(ch_array_push_fast(vm, regs[A_OF(w)], regs[B_OF(w)]), 1)) {
+    if (__builtin_expect(ch_interp_array_push_slow(vm, regs[A_OF(w)], regs[B_OF(w)]), 1)) {
         CH_TC_DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
@@ -1831,6 +1831,14 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_array_push_slow(CH_TC_PARAMS) 
 }
 
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_array_push(CH_TC_PARAMS) {
+    if (__builtin_expect(ch_interp_array_push_one(cage, vm->barrierLimit, regs[A_OF(w)], regs[B_OF(w)]), 1)) {
+        CH_TC_DISPATCH();
+    }
+    CH_TC_TAIL(ch_tc_array_push_slow);
+}
+
+/* CH_XOP_*_ARRAY_PUSH: a run of array items. */
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_array_push_run(CH_TC_PARAMS) {
     const uint32_t r = ch_interp_array_run(cage, vm->barrierLimit, regs, ip, w, fm);
     ip += r >> 1;
     if (__builtin_expect((r & 1u) != 0, 1)) {
@@ -1846,6 +1854,18 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_array_push(CH_TC_PARAMS) {
         default: break;
     }
     CH_TC_TAIL(ch_tc_array_push_slow);
+}
+
+/* CH_XOP_MV_ARRAY_PUSH: one variable, as in [...list, item], or the first item of a run. */
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_mv_array_push(CH_TC_PARAMS) {
+    const uint64_t v = regs[B_OF(w)];
+    if (__builtin_expect(OP_OF(ip[1]) - CH_XOP_KI_ARRAY_PUSH < 5u ||
+                         !ch_interp_array_push_one(cage, vm->barrierLimit, regs[A_OF(ip[0])], v), 0)) {
+        CH_TC_TAIL(ch_tc_x_array_push_run);
+    }
+    regs[A_OF(w)] = v;
+    ip++;
+    CH_TC_DISPATCH();
 }
 
 /* ---- Closures, upvalues, cells, globals ---- */
@@ -7338,11 +7358,11 @@ static const ChTcHandler ch_tc_dispatch[CH_XOP_COUNT] = {
     [CH_XOP_MOVE2] = ch_tc_x_move2,
     [CH_XOP_MOVE_CALL] = ch_tc_x_move_call,
     [CH_XOP_MOVE_CALL_METHOD] = ch_tc_x_move_call_method,
-    [CH_XOP_KI_ARRAY_PUSH] = ch_tc_array_push,
-    [CH_XOP_KC_ARRAY_PUSH] = ch_tc_array_push,
-    [CH_XOP_MV_ARRAY_PUSH] = ch_tc_array_push,
-    [CH_XOP_IMM_ARRAY_PUSH] = ch_tc_array_push,
-    [CH_XOP_STR_ARRAY_PUSH] = ch_tc_array_push,
+    [CH_XOP_KI_ARRAY_PUSH] = ch_tc_x_array_push_run,
+    [CH_XOP_KC_ARRAY_PUSH] = ch_tc_x_array_push_run,
+    [CH_XOP_MV_ARRAY_PUSH] = ch_tc_x_mv_array_push,
+    [CH_XOP_IMM_ARRAY_PUSH] = ch_tc_x_array_push_run,
+    [CH_XOP_STR_ARRAY_PUSH] = ch_tc_x_array_push_run,
     [CH_XOP_KI_GET_ELEM] = ch_tc_x_ki_get_elem,
     [CH_XOP_INC_GET_ELEM] = ch_tc_x_inc_get_elem,
     [CH_XOP_POSTINC_GET_ELEM] = ch_tc_x_postinc_get_elem,

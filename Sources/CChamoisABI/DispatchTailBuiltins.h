@@ -231,6 +231,8 @@ CH_TC_BM_CALL(ch_tc_bm_object_keys, argc >= 1u && ch_interp_object_keys(vm, args
 CH_TC_BM_CALL(ch_tc_bm_in, argc >= 2u && ch_ownkey_has_property(vm, args[0], args[1], &out))
 CH_TC_BM_CALL(ch_tc_bm_for_in_has, argc >= 2u && ch_interp_for_in_has(vm, args[0], args[1], &out))
 CH_TC_BM_CALL(ch_tc_bm_plain_array, (out = argc >= 1u && ch_interp_plain_array(vm, args[0]) ? CH_ETAG_TRUE : CH_ETAG_FALSE, 1))
+CH_TC_BM_CALL(ch_tc_bm_spread_new, argc >= 2u && ch_interp_spread_new(vm, args[0], args[1], &out))
+CH_TC_BM_CALL(ch_tc_bm_spread_into, argc >= 3u && (out = args[0], ch_interp_spread_array(vm, out, args[1], ch_interp_spread_reserve(args[2]))))
 CH_TC_BM_CALL(ch_tc_bm_get_iter, argc >= 1u && ch_interp_get_array_iter(vm, args[0], &out))
 CH_TC_BM_CALL(ch_tc_bm_iter_close, argc >= 1u && ch_interp_array_iter_close(vm, args[0]))
 CH_TC_BM_CALL(ch_tc_bm_priv_get, argc >= 2u && ch_interp_priv_get_byval(vm, cage, args[0], args[1], &out))
@@ -271,7 +273,16 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_bm_apply(CH_TC_PARAMS) {
     const ChCallFrame *const nxt = kind == CH_NATIVE_FAST_BOUND
         ? ch_interp_bound_frame(vm, fp, ip + 1, ics, CH_TC_BM_CALLEE, CH_TC_BM_ARGS, C_OF(w), A_OF(w))
         : ch_interp_apply_frame(vm, fp, ip + 1, ics, kind, CH_TC_BM_THIS_OR_UNDEFINED, CH_TC_BM_ARGS, C_OF(w), A_OF(w));
-    if (__builtin_expect(nxt == NULL, 0)) CH_TC_TAIL(ch_tc_bm_native);
+    if (__builtin_expect(nxt == NULL, 0)) {
+        /* The target can be a builtin with a C function, such as in Math.max(...list). */
+        uint64_t out = CH_ETAG_UNDEFINED;
+        CH_MARK_DIRECT_UNSTAMPED(vm);
+        if (kind != CH_NATIVE_FAST_BOUND &&
+            ch_interp_call_builtin(vm, kind, CH_TC_BM_THIS_OR_UNDEFINED, CH_TC_BM_ARGS, C_OF(w), &out)) {
+            CH_TC_BM_RET(out);
+        }
+        CH_TC_TAIL(ch_tc_bm_native);
+    }
     CH_TC_BM_ENTER_FRAME();
 }
 
@@ -447,7 +458,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_bm_str_replace(CH_TC_PARAMS) {
 #define N ch_tc_bm_native
 #define L8 L, L, L, L, L, L, L, L
 #define L64 L8, L8, L8, L8, L8, L8, L8, L8
-_Static_assert(CH_NATIVE_FAST_PLAIN_ARRAY < 256u, "ch_tc_bm_table has one entry for each kind");
+_Static_assert(CH_NATIVE_FAST_SPREAD_NEW < 256u, "ch_tc_bm_table has one entry for each kind");
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Winitializer-overrides"
 static const ChTcHandler ch_tc_bm_table[256] = {
@@ -511,6 +522,8 @@ static const ChTcHandler ch_tc_bm_table[256] = {
     [CH_NATIVE_FAST_FOR_IN_HAS] = ch_tc_bm_for_in_has,
     [CH_NATIVE_FAST_GET_ITER] = ch_tc_bm_get_iter,
     [CH_NATIVE_FAST_PLAIN_ARRAY] = ch_tc_bm_plain_array,
+    [CH_NATIVE_FAST_SPREAD_INTO] = ch_tc_bm_spread_into,
+    [CH_NATIVE_FAST_SPREAD_NEW] = ch_tc_bm_spread_new,
     [CH_NATIVE_FAST_ITER_CLOSE] = ch_tc_bm_iter_close,
     [CH_NATIVE_FAST_PRIV_GET] = ch_tc_bm_priv_get,
     [CH_NATIVE_FAST_PRIV_SET] = ch_tc_bm_priv_set,
