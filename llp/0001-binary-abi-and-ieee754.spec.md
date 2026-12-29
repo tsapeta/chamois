@@ -77,6 +77,8 @@ There is one machine for ASCII strings, one for WTF-8 (all characters up to U+FF
 - When a class has explicit code units that are not ASCII, or the flag `i` is used with a letter that is not ASCII, the masks of the first program do not have enough information. `ch_re_compile` then makes a second program (`ChRegex.wide`), whose classes have ranges of code units (`RE_NA_RANGES`). Only the UTF-16 machine runs it. The first program still runs for ASCII strings.
 - `re_case_runs` is the Canonicalize operation of ECMA-262 for the flag `i` without `u`. A class gets all code units that have the same canonical code unit as one of its members (`ranges_close_over_case`), so the machine needs no case conversion.
 
+- **A quantifier after a lookahead** (Annex B, only without `u` and `v`): an optional iteration that matches no characters fails, so `(?=a)*` and `(?=a)?` match nothing and set no capture, and `(?=a)+` and `(?=a){2}` are `(?=a)`. The C parser and the translation for ICU (which refuses such a quantifier) both use this rule.
+
 ICU runs only the patterns that the C compiler refuses (mainly with `u` or `v`), and matches that reach `CH_RE_DEFAULT_MAX_STEPS` or `CH_RE_MAX_BACKTRACK`. These limits are high on purpose: ICU is not faster for a match with many steps, and at its own stack limit it finds no match.
 
 ## Source Positions and Debugger Markers

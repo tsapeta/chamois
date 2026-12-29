@@ -1157,8 +1157,7 @@ static int32_t parser_parse_atom(ReParser *p, int depth, int *quantifiable) {
                     p->nodes[la].child = inner;
                     p->nodes[la].val = (q == '=') ? 1 : 0;
                 }
-                /* Annex B allows quantifying lookaheads in non-unicode mode; decline if quantified */
-                *quantifiable = 0;
+                *quantifiable = 0; /* parser_parse_seq has the rule for a quantifier here */
                 return la;
             } else if (q == '<') {
                 if (p->pos < p->len && (p->pat[p->pos] == '=' || p->pat[p->pos] == '!')) {
@@ -1407,8 +1406,10 @@ static int32_t parser_parse_seq(ReParser *p, int depth) {
             else if (q == '{') { has_q = parser_try_brace_quant(p, &qmin, &qmax); }
             if (p->failed) return -1;
             if (has_q) {
-                if (!quantifiable) {
-                    /* Annex B quantified lookahead -> decline to ICU */
+                /* Annex B permits a quantifier after a lookahead without the flags u and v. */
+                const int lookahead = !quantifiable && p->nodes[item].kind == NODE_LOOKAHEAD &&
+                    (p->flags & (CH_RE_FLAG_UNICODE | CH_RE_FLAG_UNICODE_SETS)) == 0;
+                if (!quantifiable && !lookahead) {
                     p->failed = 1;
                     return -1;
                 }
@@ -1417,7 +1418,11 @@ static int32_t parser_parse_seq(ReParser *p, int depth) {
                     p->pos++;
                     greedy = 0;
                 }
-                if (qmin == 0 && qmax == 0) {
+                if (lookahead) {
+                    /* An optional iteration that matches no characters fails (RepeatMatcher), so only the
+                     * required iterations count, and all of them give the same result. */
+                    if (qmin == 0) item = parser_alloc_node(p, NODE_EMPTY);
+                } else if (qmin == 0 && qmax == 0) {
                     item = parser_alloc_node(p, NODE_EMPTY);
                 } else if (!(qmin == 1 && qmax == 1)) {
                     int32_t qn = parser_alloc_node(p, NODE_QUANT);
@@ -2863,8 +2868,13 @@ static int linear_compile(ChReLinear *out, const ReParser *p, int32_t root) {
     ChReLinear l;
     memset(&l, 0, sizeof(l));
     l.ascii_only = 1;
+    memset(l.first, 0xFF, sizeof(l.first));
     uint32_t lazy = 0;
     if (!linear_add(&l, &lazy, p, root) || l.count == 0) return 0;
+    /* A group with the count {0} has no steps, and its capture is undefined. */
+    for (int32_t c = 0; c < p->total_captures; c++) {
+        if (l.first[c] == 0xFF) return 0;
+    }
     /* The DFA reports "always matches" for these patterns (`ch_re_inline_fast_info`). */
     if (p->nodes[root].can_empty && !l.eol) return 0;
 

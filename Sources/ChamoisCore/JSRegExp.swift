@@ -703,6 +703,16 @@ public enum JSRegExpCompiler {
             var canQuantify: Bool = false
             var lastWasAssertion: Bool = false
             var lastWasQuantifiableLookahead: Bool = false
+            /// The UTF-8 offset in `out` of the last group.
+            var lastGroupStart: Int = 0
+
+            /// Applies a quantifier to the last lookahead, which ICU does not permit. An optional iteration that
+            /// matches no characters fails, so only the required iterations count, and all give the same result.
+            mutating func quantifyLookahead(isOptional: Bool) {
+                guard isOptional else { return }
+                out.insert(contentsOf: "(?:(?!)", at: out.utf8.index(out.startIndex, offsetBy: lastGroupStart))
+                out.append(")?")
+            }
         }
 
         private mutating func translateSequence(
@@ -748,6 +758,7 @@ public enum JSRegExpCompiler {
                         closedCaptures.insert(cid)
                     }
                     let parent = stack.count - 1
+                    stack[parent].lastGroupStart = stack[parent].out.utf8.count
                     stack[parent].out.append(finished.prefix)
                     stack[parent].out.append(finished.out)
                     stack[parent].out.append(")")
@@ -805,10 +816,15 @@ public enum JSRegExpCompiler {
                     if stack[top].lastWasAssertion && (isUnicode || !stack[top].lastWasQuantifiableLookahead) {
                         throw JSRegExpError.invalidPattern("Cannot quantify assertion")
                     }
-                    stack[top].out.append(Character(UnicodeScalar(u)!))
+                    let onLookahead = stack[top].lastWasQuantifiableLookahead
+                    if onLookahead {
+                        stack[top].quantifyLookahead(isOptional: u != 0x2B)
+                    } else {
+                        stack[top].out.append(Character(UnicodeScalar(u)!))
+                    }
                     pos += 1
                     if pos < units.count && units[pos] == 0x3F { // lazy '?'
-                        stack[top].out.append("?")
+                        if !onLookahead { stack[top].out.append("?") }
                         pos += 1
                     }
                     stack[top].canQuantify = false
@@ -826,10 +842,17 @@ public enum JSRegExpCompiler {
                         if stack[top].lastWasAssertion && (isUnicode || !stack[top].lastWasQuantifiableLookahead) {
                             throw JSRegExpError.invalidPattern("Cannot quantify assertion")
                         }
-                        stack[top].out.append(qStr)
+                        let onLookahead = stack[top].lastWasQuantifiableLookahead
+                        if onLookahead {
+                            // The minimum is 0 when it has only the digit 0.
+                            let minimum = qStr.dropFirst().prefix { $0 != "," && $0 != "}" }
+                            stack[top].quantifyLookahead(isOptional: minimum.allSatisfy { $0 == "0" })
+                        } else {
+                            stack[top].out.append(qStr)
+                        }
                         pos = nextPos
                         if pos < units.count && units[pos] == 0x3F {
-                            stack[top].out.append("?")
+                            if !onLookahead { stack[top].out.append("?") }
                             pos += 1
                         }
                         stack[top].canQuantify = false
