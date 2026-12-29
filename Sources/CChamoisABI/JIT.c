@@ -16792,7 +16792,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                         e_cmp64(b, 0, R_TAGBASE);
                         uint32_t brSlow = e_bcond_raw(b, A64_HS, 0);
                         jc_add_fixup(&jc, 0, brSlow, FIX_BC19, TGT_COLD, coldIdx);
-                        kn_set(&jc, b2);
+                        /* No kn_set(b2): the cold code also compares other values (`true < 3`) and comes back. */
                     }
                     e_fmov_d_x(b, 0, 0);
                     if (sbx == 0) {
