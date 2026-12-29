@@ -47,6 +47,17 @@ public final class MappedBytecodeImage: @unchecked Sendable {
         public static let isNonConstructor = FunctionFlags(rawValue: 1 << 4)
         public static let hasNonSimpleParams = FunctionFlags(rawValue: 1 << 5)
         public static let hasSourceText = FunctionFlags(rawValue: 1 << 6)
+
+        /// The flags of a function that change how its code runs (all but `hasSourceText`).
+        init(_ fn: FunctionBytecode) {
+            self = []
+            if fn.isStrict { insert(.isStrict) }
+            if fn.isClassConstructor { insert(.isClassConstructor) }
+            if fn.isDerivedConstructor { insert(.isDerivedConstructor) }
+            if fn.isTopLevel { insert(.isTopLevel) }
+            if fn.isNonConstructor { insert(.isNonConstructor) }
+            if fn.hasNonSimpleParams { insert(.hasNonSimpleParams) }
+        }
     }
 
     public struct FuncDesc: Sendable {
@@ -137,6 +148,8 @@ public final class MappedBytecodeImage: @unchecked Sendable {
     public let litObjEntriesPtr: UnsafePointer<ChLitObjEntry>?
     public let litArrEntriesPtr: UnsafePointer<UInt32>?
     public let litDoublesPtr: UnsafePointer<Double>?
+    /// The optional section with one hash for each function (`BytecodeModule.functionHashes`), or nil.
+    public let functionHashesPtr: UnsafePointer<UInt64>?
     private let cleanup: (() -> Void)?
 
     /// Maps a `.chbc` v2 file read-only via `mmap(PROT_READ, MAP_PRIVATE)` (POSIX) or
@@ -353,6 +366,7 @@ public final class MappedBytecodeImage: @unchecked Sendable {
         // 2. Optional DebugSection   ("CHBCDBG\x01"): per-function SourcePositionTables
         // 3. Optional LitSection     ("CHBCLIT\x02"): compact constant object/array literal templates
         // 4. Optional LocalsSection  ("CHBCLOC\x01"): per-function DebugScopeTables (locals + upvalues)
+        // 5. Optional HashSection    ("CHBCFNH\x01"): one hash per function
         var fOverflowPtr: UnsafeRawPointer? = nil
         var fOverflowCount = 0
         var uNamesPtr: UnsafeRawPointer? = nil
@@ -607,11 +621,21 @@ public final class MappedBytecodeImage: @unchecked Sendable {
                     locBlob = base.advanced(by: Int(blobOff))
                     locBlobSize = Int(blobSize)
                 }
+                cursor = (blobOff + blobSize + 7) & ~UInt64(7)
             }
         }
         self.debugLocalsOffsetsPtr = locOffsets
         self.debugLocalsBlobPtr = locBlob
         self.debugLocalsBlobSize = locBlobSize
+
+        var hashes: UnsafePointer<UInt64>? = nil
+        if cursor >= utf8Off, cursor &+ 16 <= payloadEnd,
+           loadU64(Int(cursor)) == BytecodeModule.functionHashSectionMagic,
+           Int(loadU32(Int(cursor) + 8)) == fnCount, fnCount > 0,
+           cursor + 16 + UInt64(fnCount) * 8 <= payloadEnd {
+            hashes = UnsafeRawPointer(rawBasePtr.advanced(by: Int(cursor) + 16)).assumingMemoryBound(to: UInt64.self)
+        }
+        self.functionHashesPtr = hashes
 
         self.cleanup = cleanup
         committed = true
@@ -1006,6 +1030,12 @@ public final class MappedBytecodeImage: @unchecked Sendable {
 ///     16  u32  blobOffsets[functionCount + 1]  (function i has blob bytes [i] ..< [i + 1])
 ///     ..  blob (blobSize bytes: one encoded `SourcePositionTable` per function), padded to 8
 ///
+///   Optional HashSection (8-byte aligned, the last section; ignored by a reader that does not know it):
+///     0   8B   magic ("CHBCFNH\x01")
+///     8   u32  functionCount (the same value as in the header)
+///     12  u32  0
+///     16  u64  hashes[functionCount] (`BytecodeModule.functionHashes`)
+///
 ///   Trailer (8 bytes):
 ///     fileChecksum (chamois_chbc_checksum over all preceding bytes)
 extension BytecodeModule {
@@ -1017,6 +1047,9 @@ extension BytecodeModule {
     public static let debugLocalsSectionMagic: UInt64 = 0x0143_4F4C_4342_4843
     /// "CHBCLIT\x02" as a little-endian `u64` (compact constant object/array literal template section).
     public static let litSectionMagic: UInt64 = 0x0254_494C_4342_4843
+
+    /// "CHBCFNH\x01" as a little-endian `u64` (one hash per function).
+    public static let functionHashSectionMagic: UInt64 = 0x0148_4E46_4342_4843
 
     public static let fileMagic: [UInt8] = [0x43, 0x48, 0x42, 0x43, 0x00, 0x0D, 0x0A, 0x1A]  // "CHBC\0\r\n\x1A"
     public static let fileVersion: UInt32 = 3
@@ -1157,13 +1190,7 @@ extension BytecodeModule {
         smallWords.reserveCapacity(functions.count)
         var largeDescs: [PreparedLargeDesc] = []
         for (i, fn) in functions.enumerated() {
-            var flags: MappedBytecodeImage.FunctionFlags = []
-            if fn.isStrict { flags.insert(.isStrict) }
-            if fn.isClassConstructor { flags.insert(.isClassConstructor) }
-            if fn.isDerivedConstructor { flags.insert(.isDerivedConstructor) }
-            if fn.isTopLevel { flags.insert(.isTopLevel) }
-            if fn.isNonConstructor { flags.insert(.isNonConstructor) }
-            if fn.hasNonSimpleParams { flags.insert(.hasNonSimpleParams) }
+            var flags = MappedBytecodeImage.FunctionFlags(fn)
             if fn.sourceText != nil { flags.insert(.hasSourceText) }
 
             let cwOff = UInt32(totalCodeWords)
@@ -1270,7 +1297,11 @@ extension BytecodeModule {
         let debugLocalsSecBytes = hasDebugLocalsSection
             ? Self.align8(16 + (functions.count + 1) * 4 + debugLocalsBlobSize)
             : 0
-        let totalBytes = debugLocalsSecOff + debugLocalsSecBytes + 8
+        // @ref LLP 0004#function-hashes -- native code of an older bundle finds its functions with these hashes
+        let hashSecOff = debugLocalsSecOff + debugLocalsSecBytes
+        let hashes = functions.isEmpty ? [] : functionHashes()
+        let hashSecBytes = hashes.isEmpty ? 0 : 16 + hashes.count * 8
+        let totalBytes = hashSecOff + hashSecBytes + 8
 
         return [UInt8](unsafeUninitializedCapacity: totalBytes) { buf, initialized in
             let raw = UnsafeMutableRawPointer(buf.baseAddress!)
@@ -1487,6 +1518,14 @@ extension BytecodeModule {
                     }
                 }
                 putU32(offsetsOff + functions.count * 4, UInt32(cur))
+            }
+
+            // Optional HashSection ("CHBCFNH\x01")
+            if !hashes.isEmpty {
+                putU64(hashSecOff, Self.functionHashSectionMagic)
+                putU32(hashSecOff + 8, UInt32(hashes.count))
+                putU32(hashSecOff + 12, 0)
+                for (i, hash) in hashes.enumerated() { putU64(hashSecOff + 16 + i * 8, hash) }
             }
 
             // Trailing full-file checksum

@@ -69,6 +69,15 @@ A small function that returns `{ ok: true, value }` is a frequent form in valida
 - `--pgo <file.cpuprofile>` filters compilation to hot functions via `buildPGOCompileMask` (cold functions stay in the bytecode interpreter).
 - `--aot-size` (`sizeMode: true`) emits `#define CH_AOT_SIZE_MODE 1`, compiles with `-Os`, and outlines shared inline PIC helpers to shrink binary footprint. Standard `-O3` builds on Apple arm64 pass `-mno-outline` and `-falign-functions=32` so Clang's MachineOutliner does not pull hot-path sequences into distant stubs and function entry alignment stays stable across large bundles.
 
+## Function Hashes
+
+A `.chbc` file has one 64-bit hash for each function (the optional section `CHBCFNH`, `BytecodeModule.functionHashes`, about 8 bytes for each function). The hash says if the native code of a function from one bundle can run as the function of a different bundle, for example after an over-the-air update.
+
+- **The hash covers everything that changes the native code of the function:** the registers, parameters, flags, constants, and instructions, and the text of all names, strings, and literals that the instructions use. `NEW_CLOSURE` adds the flags, the parameters, and the number of captured variables of the closure, because the native code of the creator uses them. A new dependency of the emitter must go into the hash, and then `FunctionHashInput.version` must change.
+- **The hash does not depend on the rest of the module.** Indexes of tables and ids of functions are not in it. The code of other functions is not in it either: native code that has the body of a callee checks the function id of the callee before it runs that body.
+- **Names, source text, positions, and TypeScript type hints are not in it.** Native code reads the names and positions of the module that runs, and it checks the type hints (the `.chbc` file does not have them).
+- **Two functions can have the same hash.** They have the same code, so each can use the native code of the other.
+
 ## Opt-In ARM64 Runtime JIT
 
 `Sources/CChamoisABI/JIT.c` provides a strictly opt-in ARM64 runtime JIT compiler that tiers up warm functions directly from bytecode and live `ChPic4` inline caches:
