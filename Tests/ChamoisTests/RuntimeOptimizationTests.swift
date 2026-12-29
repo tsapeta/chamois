@@ -54,6 +54,35 @@ struct RuntimeOptimizationTests {
         return baseline
     }
 
+    @Test("The text of Error.stack", arguments: [false, true], ["app.js", ""])
+    func errorStackText(isStripped: Bool, sourceURL: String) throws {
+        let source = """
+            const o = { "\u{17c}": () => new TypeError("a\\nb").stack };
+            function outer() { return [1].map(() => o["\u{17c}"]())[0]; }
+            outer() + "|" + new Error().stack;
+            """
+        let bytecode = try JSCompiler.compile(source, moduleName: "module")
+        let vm = JSVM()
+        let module = try vm.loadModule(isStripped ? bytecode.withoutSourcePositions() : bytecode, sourceURL: sourceURL)
+        let text = try #require(vm.readString(try vm.run(module)))
+        let url = sourceURL.isEmpty ? "<anonymous>" : sourceURL
+        // Without positions, the column is the address of the instruction plus 1.
+        let addresses = text.split(separator: ":1:").dropFirst().map { $0.prefix { $0.isNumber } }
+        let places = isStripped ? addresses.map { "address at \(url):1:\($0)" } : ["1:25", "2:41", "2:20", "3:1", "3:1"].map { "\(url):\($0)" }
+        try #require(places.count == 5)
+        let last = isStripped ? ["global (\(places[3]))", "global (\(places[4]))"] : [places[3], places[4]]
+        let expected = """
+            TypeError: a
+            b
+                at \u{17c} (\(places[0]))
+                at <anonymous> (\(places[1]))
+                at outer (\(places[2]))
+                at \(last[0])|Error
+                at \(last[1])
+            """
+        #expect(textDifference(text, expected) == nil)
+    }
+
     @Test("Lazy Error.stack materializes accurately across frozen errors, AggregateError, SuppressedError, GC, checkpoints, and .chsnap")
     func testLazyErrorStack() throws {
         let js = """

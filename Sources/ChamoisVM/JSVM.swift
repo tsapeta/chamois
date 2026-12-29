@@ -6863,47 +6863,59 @@ public final class JSVM: GCRootVisitor {
         return .number(Double(id))
     }
 
-    func formatLazyErrorStack(_ entry: LazyErrorStack) -> String {
-        var lines: [String] = [entry.header]
-        lines.reserveCapacity(entry.frames.count + 1)
+    /// The text of `entry`. An app makes many errors while it starts, so this works with bytes.
+    func formatLazyErrorStack(_ entry: LazyErrorStack) -> WTF8Builder {
+        var text = WTF8Builder()
+        text.reserveCapacity(entry.header.utf8.count + entry.frames.count * 96)
+        text.append(entry.header)
         for f in entry.frames {
-            let fnId = Int(f.fnId)
-            var fnName = "<anonymous>"
-            var url = ""
+            text.append("\n    at ")
+            guard let (mod, localId) = resolveFunctionOrigin(f.fnId), localId >= 0, localId < mod.functionCount else {
+                text.append("<anonymous>")
+                continue
+            }
             var position: SourcePosition? = nil
             var codeAddress: Int? = nil
-            var isTopLevel = false
-            if let (mod, localId) = resolveFunctionOrigin(fnId) {
-                url = mod.sourceURL
-                if localId >= 0 && localId < mod.functionCount {
-                    let raw = mod.functionName(localId: localId)
-                    if !raw.isEmpty { fnName = raw }
-                    isTopLevel = localId == Int(mod.entryFunctionId)
-                    if f.pc >= 0 {
-                        let pc = Int(f.pc)
-                        if mod.hasSourcePositions {
-                            position = mod.sourcePosition(localId: localId, pc: pc)
-                        } else {
-                            codeAddress = mod.codeAddress(localId: localId, pc: pc)
-                        }
-                    }
+            if f.pc >= 0 {
+                if mod.hasSourcePositions {
+                    position = mod.sourcePosition(localId: localId, pc: Int(f.pc))
+                } else {
+                    codeAddress = mod.codeAddress(localId: localId, pc: Int(f.pc))
                 }
             }
-            var location = url
+            let hasLocation = position != nil || codeAddress != nil || !mod.sourceURL.isEmpty
+            // The top level of a script has no name. Only a code address needs a word before it.
+            let isTopLevel = hasLocation && localId == Int(mod.entryFunctionId)
+            if !isTopLevel {
+                let isASCII = mod.withFunctionNameBytes(localId: localId) { name in
+                    guard !name.isEmpty, name.allSatisfy({ $0 < 0x80 }) else { return false }
+                    text.append(name)
+                    return true
+                }
+                if !isASCII {
+                    let name = mod.functionName(localId: localId)
+                    text.append(name.isEmpty ? "<anonymous>" : name)
+                }
+            } else if codeAddress != nil {
+                text.append("global")
+            }
+            guard hasLocation else { continue }
+            let hasParentheses = !isTopLevel || codeAddress != nil
+            if hasParentheses { text.append(" (") }
+            if codeAddress != nil { text.append("address at ") }
+            text.append(mod.sourceURL.isEmpty ? "<anonymous>" : mod.sourceURL)
             if let position {
-                location = "\(url.isEmpty ? "<anonymous>" : url):\(position.line):\(position.column)"
+                text.append(":")
+                text.append(Int64(position.line), width: 1)
+                text.append(":")
+                text.append(Int64(position.column), width: 1)
             } else if let codeAddress {
-                location = "address at \(url.isEmpty ? "<anonymous>" : url):1:\(codeAddress + 1)"
+                text.append(":1:")
+                text.append(Int64(codeAddress) + 1, width: 1)
             }
-            if location.isEmpty {
-                lines.append("    at \(fnName)")
-            } else if isTopLevel {
-                lines.append(codeAddress != nil && position == nil ? "    at global (\(location))" : "    at \(location)")
-            } else {
-                lines.append("    at \(fnName) (\(location))")
-            }
+            if hasParentheses { text.append(")") }
         }
-        return lines.joined(separator: "\n")
+        return text
     }
 
     func writeOwnInternalSlot(_ val: JSValue, atomId: UInt32, value: JSValue) throws {
@@ -6969,58 +6981,6 @@ public final class JSVM: GCRootVisitor {
             popTempRoots(to: mark)
             lazyErrorStacks.removeValue(forKey: id)
         }
-    }
-
-    func captureStackTrace(header: String) -> String {
-        var lines: [String] = [header]
-        if let topFp = statePtr.pointee.fp {
-            var cur = topFp
-            var above: UnsafeMutablePointer<ChCallFrame>? = nil
-            var count = 0
-            while cur >= frameStack && count < 64 {
-                let fnId = Int(cur.pointee.fnId)
-                var fnName = "<anonymous>"
-                var url = ""
-                var position: SourcePosition? = nil
-                var codeAddress: Int? = nil
-                var isTopLevel = false
-                if let (mod, localId) = resolveFunctionOrigin(fnId) {
-                    url = mod.sourceURL
-                    if localId >= 0 && localId < mod.functionCount {
-                        let raw = mod.functionName(localId: localId)
-                        if !raw.isEmpty { fnName = raw }
-                        isTopLevel = localId == Int(mod.entryFunctionId)
-                        if let pc = framePc(cur, above: above) {
-                            if mod.hasSourcePositions {
-                                position = mod.sourcePosition(localId: localId, pc: pc)
-                            } else {
-                                codeAddress = mod.codeAddress(localId: localId, pc: pc)
-                            }
-                        }
-                    }
-                }
-                var location = url
-                if let position {
-                    location = "\(url.isEmpty ? "<anonymous>" : url):\(position.line):\(position.column)"
-                } else if let codeAddress {
-                    location = "address at \(url.isEmpty ? "<anonymous>" : url):1:\(codeAddress + 1)"
-                }
-                if location.isEmpty {
-                    lines.append("    at \(fnName)")
-                } else if isTopLevel {
-                    // Top-level code has the module's name. V8 prints its location alone, and
-                    // Hermes prints `global` before an address.
-                    lines.append(codeAddress != nil && position == nil ? "    at global (\(location))" : "    at \(location)")
-                } else {
-                    lines.append("    at \(fnName) (\(location))")
-                }
-                if cur == frameStack { break }
-                above = cur
-                cur = cur.advanced(by: -1)
-                count += 1
-            }
-        }
-        return lines.joined(separator: "\n")
     }
 
     /// Returns the source URL of the active script or module on the call stack, skipping `<eval>` frames.
