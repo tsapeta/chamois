@@ -192,7 +192,7 @@ private let jsonDepthScript = """
           length([nest(n - 1, (v) => ({ a: v }), 1)]),
         ].join(" ")).join(", "),
         ["RangeError", 601].includes(length(nest(100, getter, 1))), length(nest(20, getter, 1)), length(nest(400, (v) => ({ a: [v] }), 1)),
-        ["RangeError", 1801].includes(length(nest(300, getter, 1))), length(nest(3000, getter, 1)),
+        ["RangeError", 1801].includes(length(nest(300, getter, 1))), length(nest(3000, getter, 1)), length(nest(200, (v) => ({ a: v }), 1)),
       ].join("; ");
     })()
     """
@@ -230,7 +230,13 @@ struct JSONNestingTests {
         }
         #expect(ran)
         let error = "RangeError RangeError RangeError RangeError"
-        let expected = "3061 1021 1701 3057, 3067 1023 1707 3063, 3073 1025 1709 3069, \(error), \(error), \(error), \(error), \(error); true; 121; RangeError; true; RangeError"
-        #expect(results == [expected, expected])
+        let written = "3061 1021 1701 3057, 3067 1023 1707 3063, 3073 1025 1709 3069"
+        func expected(_ upTo512: String) -> String {
+            "\(upTo512), \(error), \(error), \(error), \(error), \(error); true; 121; RangeError; true; RangeError; 1201"
+        }
+        // Without optimization, the C writer uses 5,056 bytes of the native stack for 8 levels (448 with -O3).
+        // So a thread with 512 KiB can be too small for 512 levels, and then the result is a RangeError.
+        let small = stackKiB == 512 ? [expected(written), expected("\(error), \(error), \(error)")] : [expected(written)]
+        #expect(results.count == 2 && results.allSatisfy { small.contains($0 ?? "") }, "\(results)")
     }
 }

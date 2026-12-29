@@ -1,7 +1,7 @@
 name: macOS
 
 # Builds and tests Chamois on macOS in parallel jobs:
-# - Swift tests sharded into 3 exact-partition shards (core 1/2, core 2/2, and all other suites)
+# - Swift tests sharded into 4 exact-partition shards (core 1/2, core 2/2, and all other suites in 2 parts)
 #   so each runner stays well below timeout headroom even under runner contention.
 # - Release CLI smoke test, C11 AOT, standalone builder, Test262 conformance (default + small
 #   nurseries), and React Native JSI conformance tests.
@@ -36,8 +36,11 @@ jobs:
           - shard: core 2/2
             filter_args: --filter '^ChamoisTests\.ChamoisTests/[tT]'
             check_refs: false
-          - shard: suites
-            filter_args: --skip '^ChamoisTests\.ChamoisTests/'
+          - shard: suites A-H
+            filter_args: --filter '^ChamoisTests\.[A-H]' --skip '^ChamoisTests\.ChamoisTests/'
+            check_refs: false
+          - shard: suites I-Z
+            filter_args: --skip '^ChamoisTests\.[A-H]'
             check_refs: false
     steps:
       - name: Checkout

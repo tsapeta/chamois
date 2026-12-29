@@ -1,7 +1,8 @@
 name: Linux
 
-# Builds and tests Chamois on Linux (x64 and arm64) inside the glibc 2.34 UBI 9 Swift 6.4 container,
-# builds a stripped static-stdlib release CLI, and verifies it inside clean Linux distros with no Swift toolchain.
+# Builds and tests Chamois on Linux (x64 and arm64) inside the glibc 2.34 UBI 9 Swift 6.4 container
+# (two jobs for each architecture, which run different test suites), builds a stripped static-stdlib
+# release CLI, and verifies it inside clean Linux distros with no Swift toolchain.
 
 on:
   push:
@@ -20,7 +21,7 @@ defaults:
 
 jobs:
   linux:
-    name: Build & test (Linux ${{ matrix.arch }})
+    name: Build & test (Linux ${{ matrix.arch }}, ${{ matrix.shard }})
     runs-on: ${{ matrix.runner }}
     # Red Hat UBI 9 ships glibc 2.34, giving broad compatibility across modern Linux distros.
     container: swift:6.4.0-rhel-ubi9@sha256:802a003f1eacbca9c20664a8ba79621d13f4538c3d329e745b7f8d53c70604a3
@@ -34,9 +35,27 @@ jobs:
           - arch: x64
             runner: ubuntu-24.04
             elf_machine: 'X86-64'
+            shard: suites A-F
+            filter_args: --filter '^ChamoisTests\.[A-F]'
+            cli: false
+          - arch: x64
+            runner: ubuntu-24.04
+            elf_machine: 'X86-64'
+            shard: suites G-Z and CLI
+            filter_args: --skip '^ChamoisTests\.[A-F]'
+            cli: true
           - arch: arm64
             runner: ubuntu-24.04-arm
             elf_machine: 'AArch64'
+            shard: suites A-F
+            filter_args: --filter '^ChamoisTests\.[A-F]'
+            cli: false
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            elf_machine: 'AArch64'
+            shard: suites G-Z and CLI
+            filter_args: --skip '^ChamoisTests\.[A-F]'
+            cli: true
     steps:
       - name: Checkout
         env:
@@ -59,9 +78,10 @@ jobs:
       - name: Test
         env:
           CHAMOIS_AOT_CONCURRENCY: 3
-        run: swift test
+        run: swift test ${{ matrix.filter_args }}
 
       - name: Build and strip release CLI
+        if: matrix.cli
         run: |
           swift build -c release --product chamois -Xswiftc -static-stdlib -Xlinker --gc-sections
           bin_dir="$(swift build -c release --product chamois -Xswiftc -static-stdlib -Xlinker --gc-sections --show-bin-path)"
@@ -77,6 +97,7 @@ jobs:
           cp Sources/CChamoisABI/include/*.h dist/include/
 
       - name: Verify release CLI binary
+        if: matrix.cli
         run: |
           bin="dist/bin/chamois"
 
@@ -113,6 +134,7 @@ jobs:
           rm -rf "$tmp"
 
       - name: Upload stripped CLI for distro checks
+        if: matrix.cli
         uses: actions/upload-artifact@v4
         with:
           name: ci-linux-${{ matrix.arch }}-cli

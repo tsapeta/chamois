@@ -1,6 +1,7 @@
 name: Windows
 
-# Builds and tests Chamois on Windows (x64 and arm64) with Swift 6.4, stages a self-contained
+# Builds and tests Chamois on Windows (x64 and arm64) with Swift 6.4 (two jobs for each architecture,
+# which run different test suites), stages a self-contained
 # release bundle (stripped PE binaries + required non-system Swift runtime DLLs), and verifies
 # execution with a clean Windows-only PATH as well as C11 AOT and standalone PE bundling.
 
@@ -17,7 +18,7 @@ concurrency:
 
 jobs:
   windows:
-    name: Build & test (Windows ${{ matrix.arch }})
+    name: Build & test (Windows ${{ matrix.arch }}, ${{ matrix.shard }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -27,9 +28,27 @@ jobs:
           - arch: x64
             runner: windows-latest
             build_arch: amd64
+            shard: suites A-F
+            filter_args: --filter '^ChamoisTests\.[A-F]'
+            cli: false
+          - arch: x64
+            runner: windows-latest
+            build_arch: amd64
+            shard: suites G-Z and CLI
+            filter_args: --skip '^ChamoisTests\.[A-F]'
+            cli: true
           - arch: arm64
             runner: windows-11-arm
             build_arch: arm64
+            shard: suites A-F
+            filter_args: --filter '^ChamoisTests\.[A-F]'
+            cli: false
+          - arch: arm64
+            runner: windows-11-arm
+            build_arch: arm64
+            shard: suites G-Z and CLI
+            filter_args: --skip '^ChamoisTests\.[A-F]'
+            cli: true
     steps:
       - name: Checkout
         shell: pwsh
@@ -75,10 +94,11 @@ jobs:
         env:
           CHAMOIS_AOT_CONCURRENCY: 3
         run: |
-          swift test
+          swift test ${{ matrix.filter_args }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build, stage, and verify self-contained release CLI
+        if: matrix.cli
         shell: pwsh
         run: |
           $pkgVer = (Get-Content "npm/chamois/package.json" -Raw | ConvertFrom-Json).version
