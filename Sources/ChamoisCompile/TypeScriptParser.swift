@@ -1193,7 +1193,8 @@ extension Parser {
             if !name.hasPrefix("__ch_") && !name.hasPrefix("$ch_") { out.append(name) }
         case .classDecl(let name, _, _, _, _, _):
             if !name.hasPrefix("__ch_") && !name.hasPrefix("$ch_") { out.append(name) }
-        case .seq(let list):
+        // An array pattern declares its names in a `try` block without a scope.
+        case .seq(let list), .tryCatch(let list, _, _, _, keepOuterScope: true):
             for s in list { collectTSBoundNames(s, into: &out) }
         default:
             break

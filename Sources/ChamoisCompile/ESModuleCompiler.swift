@@ -761,7 +761,8 @@ extension Parser {
             case .varDecl(_, let n, _): allDeclared.insert(n)
             case .funcDecl(let n, _, _, _, _, _, _, _, _): allDeclared.insert(n)
             case .classDecl(let n, _, _, _, _, _): allDeclared.insert(n)
-            case .seq(let list): for sub in list { collectAllTopDecls(sub) }
+            // An array pattern declares its names in a `try` block without a scope.
+            case .seq(let list), .tryCatch(let list, _, _, _, keepOuterScope: true): for sub in list { collectAllTopDecls(sub) }
             case .block(let list):
                 // Only var declarations hoist out of blocks
                 for sub in list { collectHoistedVarNames(sub) }
@@ -975,8 +976,7 @@ extension JSCompiler {
                 if let name, !isArrow && hasExp { nextSh.insert(name) }
                 for p in params { nextSh.insert(p) }
                 if let rp { nextSh.insert(rp) }
-                collectBlockDecls(body, into: &nextSh)
-                return .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: body.map { rwStmt($0, shadowed: nextSh) }, isArrow: isArrow, isNonConstructor: isNC, isMethod: isM, hasExplicitName: hasExp, hasNonSimpleParams: nonSimple, generatorKind: genK, sourceText: srcText, typeHints: hints)
+                return .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: rwBody(body, shadowed: nextSh), isArrow: isArrow, isNonConstructor: isNC, isMethod: isM, hasExplicitName: hasExp, hasNonSimpleParams: nonSimple, generatorKind: genK, sourceText: srcText, typeHints: hints)
             case .classExpr(let name, let sc, let ctor, let methods, let fields, let sbs):
                 var nextSh = shadowed
                 if let name { nextSh.insert(name) }
@@ -986,10 +986,7 @@ extension JSCompiler {
                 let rwFields = fields.map { f in
                     ClassField(name: f.name, keyExpr: f.keyExpr.map { rwExpr($0, shadowed: nextSh) }, isPrivate: f.isPrivate, isStatic: f.isStatic, initExpr: f.initExpr.map { rwExpr($0, shadowed: nextSh) }, staticBlockIndex: f.staticBlockIndex, methodsBefore: f.methodsBefore)
                 }
-                let rwSbs = sbs.map { b -> [Stmt] in
-                    var sbSh = nextSh; collectBlockDecls(b, into: &sbSh)
-                    return b.map { rwStmt($0, shadowed: sbSh) }
-                }
+                let rwSbs = sbs.map { rwBody($0, shadowed: nextSh) }
                 return .classExpr(name: name, superClass: rwSc, constructor: rwCtor, methods: rwMethods, fields: rwFields, staticBlocks: rwSbs)
             default:
                 return e
@@ -1000,7 +997,6 @@ extension JSCompiler {
             var mSh = shadowed
             for p in m.params { mSh.insert(p) }
             if let rp = m.restParam { mSh.insert(rp) }
-            collectBlockDecls(m.body, into: &mSh)
             return ClassMethod(
                 name: m.name,
                 keyExpr: m.keyExpr.map { rwExpr($0, shadowed: shadowed) },
@@ -1009,7 +1005,7 @@ extension JSCompiler {
                 params: m.params,
                 formalLength: m.formalLength,
                 restParam: m.restParam,
-                body: m.body.map { rwStmt($0, shadowed: mSh) },
+                body: rwBody(m.body, shadowed: mSh),
                 isStatic: m.isStatic,
                 hasNonSimpleParams: m.hasNonSimpleParams,
                 generatorKind: m.generatorKind,
@@ -1024,9 +1020,29 @@ extension JSCompiler {
                 case .funcDecl(let n, _, _, _, _, _, _, _, _): sh.insert(n)
                 case .classDecl(let n, _, _, _, _, _): sh.insert(n)
                 case .seq(let list): collectBlockDecls(list, into: &sh)
+                // An array pattern: its `try` block declares names in the scope around it.
+                case .tryCatch(let list, _, _, _, keepOuterScope: true): collectBlockDecls(list, into: &sh)
                 default: break
                 }
             }
+        }
+
+        /// Rewrites a function body. The declarations of the body, with the `var`s of nested blocks, hide
+        /// imports in the body, but not in the default values of the parameters before it.
+        func rwBody(_ body: [Stmt], shadowed: Set<String>) -> [Stmt] {
+            if importMap.isEmpty { return body }
+            func declared(_ stmts: ArraySlice<Stmt>, in shadowed: Set<String>) -> Set<String> {
+                var names = shadowed
+                collectBlockDecls(Array(stmts), into: &names)
+                return names.union(JSCompiler.collectHoistedVars(in: Array(stmts)))
+            }
+            let split = body.firstIndex {
+                if case .varDecl(.varKind, "__ch_param_body_split", nil) = $0 { return true }
+                return false
+            } ?? 0
+            let inParams = split == 0 ? shadowed : declared(body[..<split], in: shadowed)
+            let inBody = declared(body[split...], in: inParams)
+            return body[..<split].map { rwStmt($0, shadowed: inParams) } + body[split...].map { rwStmt($0, shadowed: inBody) }
         }
 
         func rwStmt(_ s: Stmt, shadowed: Set<String>) -> Stmt {
@@ -1074,11 +1090,10 @@ extension JSCompiler {
                 var fSh = shadowed
                 for p in ps { fSh.insert(p) }
                 if let rp { fSh.insert(rp) }
-                collectBlockDecls(body, into: &fSh)
-                return .funcDecl(name: n, params: ps, formalLength: fl, restParam: rp, body: body.map { rwStmt($0, shadowed: fSh) }, isNonConstructor: isNC, hasNonSimpleParams: nonSimple, generatorKind: genK, typeHints: hints)
+                return .funcDecl(name: n, params: ps, formalLength: fl, restParam: rp, body: rwBody(body, shadowed: fSh), isNonConstructor: isNC, hasNonSimpleParams: nonSimple, generatorKind: genK, typeHints: hints)
             case .classDecl(let n, let sc, let ctor, let methods, let fields, let sbs):
                 var cSh = shadowed; cSh.insert(n)
-                return .classDecl(name: n, superClass: sc.map { rwExpr($0, shadowed: shadowed) }, constructor: ctor.map { rwMethod($0, shadowed: cSh) }, methods: methods.map { rwMethod($0, shadowed: cSh) }, fields: fields.map { ClassField(name: $0.name, keyExpr: $0.keyExpr.map { rwExpr($0, shadowed: cSh) }, isPrivate: $0.isPrivate, isStatic: $0.isStatic, initExpr: $0.initExpr.map { rwExpr($0, shadowed: cSh) }, staticBlockIndex: $0.staticBlockIndex, methodsBefore: $0.methodsBefore) }, staticBlocks: sbs.map { b in var sbSh = cSh; collectBlockDecls(b, into: &sbSh); return b.map { rwStmt($0, shadowed: sbSh) } })
+                return .classDecl(name: n, superClass: sc.map { rwExpr($0, shadowed: shadowed) }, constructor: ctor.map { rwMethod($0, shadowed: cSh) }, methods: methods.map { rwMethod($0, shadowed: cSh) }, fields: fields.map { ClassField(name: $0.name, keyExpr: $0.keyExpr.map { rwExpr($0, shadowed: cSh) }, isPrivate: $0.isPrivate, isStatic: $0.isStatic, initExpr: $0.initExpr.map { rwExpr($0, shadowed: cSh) }, staticBlockIndex: $0.staticBlockIndex, methodsBefore: $0.methodsBefore) }, staticBlocks: sbs.map { rwBody($0, shadowed: cSh) })
             default:
                 return s
             }
