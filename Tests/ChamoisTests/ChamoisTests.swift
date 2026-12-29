@@ -12433,7 +12433,7 @@ struct ChamoisTests {
         let emittedC = try AOTEmitter.emitCModule(bytecode)
         #expect(emittedC.contains("_unboxed_"))
         #expect(emittedC.contains("TypeScript : number entry guard"))
-        #expect(emittedC.contains("Specialized hoisted TypeScript UnboxedNumSpec call loop"))
+        #expect(emittedC.contains("Specialized hoisted call loop"))
 
         // Interpreter baseline
         let ivm = JSVM()
