@@ -5,7 +5,9 @@
  * non-ASCII inputs or unsupported Unicode/lookbehind patterns):
  *   Tier 0: Literal / icase-literal / class+ / never-match fast paths (memchr/memmem),
  *           and linear patterns, which need no backtracking (`ChReLinear`).
- *   Tier 1: Bounded 64-state pre-compiled ASCII DFA (O(N) table lookup).
+ *   Tier 1: Bounded 255-state pre-compiled ASCII DFA (O(N) table lookup), with a
+ *           64-state bit-parallel Glushkov NFA fallback (zero DFA state explosion,
+ *           supports lazy quantifiers and larger bounded repeats in O(N) time).
  *   Tier 2: Compact bytecode backtracking VM with fused repeat loops,
  *           required-literal / first-byte pre-filters, and exact ECMA-262
  *           leftmost-first, capture-reset, and zero-length RepeatMatcher semantics.
@@ -1881,6 +1883,9 @@ static int32_t dfa_lower(DfaBuilder *b, const ReParser *p, int32_t id, int32_t n
             b->ok = 0;
             return -1;
         }
+        /* A variable-count quantifier introduces a backtracking choice (e.g. /(?:a)?(?:ab)?/ on "ab"
+         * matches "a" in ECMA-262, not the longest match "ab"), so exact_end requires prefix-free or EOF-only. */
+        if (n->min_rep != n->max_rep) b->has_alt = 1;
         int32_t cur_next = next_id;
         if (n->max_rep == CH_RE_INF) {
             /* Optional loop */
@@ -2121,6 +2126,699 @@ static int32_t dfa_search(
 }
 
 /* ============================================================================
+ * 64-State Bit-Parallel Glushkov NFA (Tier 1b)
+ * ============================================================================
+ * Fallback when Tier-1 subset-construction DFA cannot be built (state explosion
+ * past 255 states, lazy quantifiers, or bounded repeats beyond DFA limits), as
+ * long as the pattern has at most 64 character-consuming positions and uses no
+ * lookarounds, backreferences, multiline anchors, or word boundaries.
+ *
+ * Uses a position (Glushkov) automaton with zero runtime epsilon transitions:
+ *   - Sequential edges (i -> i + 1) advance via `(active & shift_mask) << 1`.
+ *   - Self-loops (i -> i) advance via `active & self_mask`.
+ *   - Only non-trivial jumps consult `jump_follow[]`.
+ * Unanchored search runs strictly in O(N) time (forward scan with NEON/memchr
+ * first-byte skipping when idle, plus reverse Glushkov scan for exact leftmost
+ * start when needed). */
+
+#define CH_RE_BIT_NFA_MAX_POS 64
+
+typedef struct {
+    uint64_t char_mask[256];     /* bit i set iff position i matches byte c (128..255 are 0) */
+    uint64_t first;              /* starting positions */
+    uint64_t last;               /* accepting positions (non-EOF) */
+    uint64_t last_eof;           /* additional accepting positions at EOF ($) */
+    uint64_t shift_mask;         /* bits i where (i + 1) in follow[i] */
+    uint64_t self_mask;          /* bits i where i in follow[i] */
+    uint64_t common_jump_src;    /* bits i sharing one common extra_follow target (e.g. a.{0,12}Z) */
+    uint64_t common_jump_dst;    /* shared target bitmask for common_jump_src */
+    uint64_t jump_mask;          /* remaining bits i where extra_follow[i] != 0 */
+    uint64_t rev_shift_mask;     /* bits i where (i - 1) in rev_follow[i] */
+    uint64_t rev_jump_mask;      /* bits i where rev_extra_follow[i] != 0 */
+    uint64_t first_char_mask[2]; /* 128-bit ASCII mask for NEON skipping */
+    int32_t first_single_byte;   /* -1 or single ASCII byte for memchr skipping */
+    int32_t last_single_byte;    /* -1 or single ASCII byte required at match end (non-EOF) */
+    int32_t fixed_len;           /* >= 0 if every match has exact length fixed_len, else -1 */
+    int32_t max_len;             /* >= 0 if finite maximum match length, else -1 */
+    uint8_t num_pos;             /* 1..64 */
+    uint8_t anchored_start;      /* 1 if pattern starts with ^ (non-m) */
+    uint8_t can_empty;           /* 1 if pattern matches "" anywhere */
+    uint8_t can_empty_eof;       /* 1 if pattern matches "" at EOF ($) */
+    uint8_t exact_end;           /* 1 if bit_nfa_match_at end equals ECMA-262 end */
+    uint8_t ascii_only;          /* 1 if no non-ASCII char can match (safe on WTF-8) */
+    uint8_t skip_first_mask;     /* 1 if first_char_mask is sparse enough for NEON skipping */
+    uint8_t pad_;
+    uint64_t jump_follow[CH_RE_BIT_NFA_MAX_POS];
+    uint64_t rev_jump_follow[CH_RE_BIT_NFA_MAX_POS];
+} ChRegexBitNfa;
+
+typedef struct {
+    uint64_t first;
+    uint64_t last;
+    uint64_t last_eof;
+    uint8_t nullable;
+    uint8_t nullable_eof;
+    int32_t fixed_len;
+    int32_t max_len;
+} BpFrag;
+
+typedef struct {
+    uint64_t char_mask[128];
+    uint64_t follow[CH_RE_BIT_NFA_MAX_POS];
+    int32_t num_pos;
+    int ok;
+    int has_bol;
+    int has_eol;
+    int has_non_ascii;
+} BpBuilder;
+
+static inline BpFrag bp_frag_empty(void) {
+    BpFrag f = { 0ULL, 0ULL, 0ULL, 1u, 0u, 0, 0 };
+    return f;
+}
+
+static inline BpFrag bp_frag_dead(void) {
+    BpFrag f = { 0ULL, 0ULL, 0ULL, 0u, 0u, -1, -1 };
+    return f;
+}
+
+static BpFrag bp_seq_combine(BpBuilder *b, BpFrag a, BpFrag c) {
+    BpFrag r;
+    int a_can_enter_c = (a.last != 0ULL || a.nullable != 0u);
+    if (!a_can_enter_c) {
+        r.first = a.first;
+        r.last = 0ULL;
+        r.last_eof = (c.nullable || c.nullable_eof) ? a.last_eof : 0ULL;
+        r.nullable = 0u;
+        r.nullable_eof = (a.nullable_eof && (c.nullable || c.nullable_eof)) ? 1u : 0u;
+        if (r.last_eof == 0ULL && !r.nullable_eof) {
+            r.fixed_len = -1;
+            r.max_len = -1;
+        } else {
+            r.fixed_len = (a.fixed_len >= 0 && c.fixed_len >= 0) ? (a.fixed_len + c.fixed_len) : -1;
+            r.max_len = (a.max_len >= 0 && c.max_len >= 0) ? (a.max_len + c.max_len) : -1;
+        }
+        return r;
+    }
+    if (c.first != 0ULL) {
+        for (uint64_t t = a.last; t; t &= t - 1u) {
+            b->follow[__builtin_ctzll(t)] |= c.first;
+        }
+    }
+    r.first = a.first | (a.nullable ? c.first : 0ULL);
+    r.last = c.last | (c.nullable ? a.last : 0ULL);
+    r.last_eof = c.last_eof |
+                 ((c.nullable || c.nullable_eof) ? a.last_eof : 0ULL) |
+                 (c.nullable_eof ? a.last : 0ULL);
+    r.nullable = (a.nullable && c.nullable) ? 1u : 0u;
+    r.nullable_eof = ((a.nullable && c.nullable_eof) ||
+                      (a.nullable_eof && (c.nullable || c.nullable_eof))) ? 1u : 0u;
+    r.fixed_len = (a.fixed_len >= 0 && c.fixed_len >= 0) ? (a.fixed_len + c.fixed_len) : -1;
+    r.max_len = (a.max_len >= 0 && c.max_len >= 0) ? (a.max_len + c.max_len) : -1;
+    return r;
+}
+
+static BpFrag bp_add_pos(BpBuilder *b, const uint64_t mask[2]) {
+    if (!b->ok || b->num_pos >= CH_RE_BIT_NFA_MAX_POS) {
+        b->ok = 0;
+        return bp_frag_dead();
+    }
+    int32_t pos = b->num_pos++;
+    uint64_t bit = (uint64_t)1u << (unsigned)pos;
+    for (uint64_t m = mask[0]; m; m &= m - 1u) {
+        b->char_mask[__builtin_ctzll(m)] |= bit;
+    }
+    for (uint64_t m = mask[1]; m; m &= m - 1u) {
+        b->char_mask[64 + __builtin_ctzll(m)] |= bit;
+    }
+    BpFrag f = { bit, bit, 0ULL, 0u, 0u, 1, 1 };
+    return f;
+}
+
+static BpFrag bit_nfa_lower(BpBuilder *b, const ReParser *p, int32_t id, int at_start, int depth) {
+    if (!b->ok || depth > 64) {
+        b->ok = 0;
+        return bp_frag_dead();
+    }
+    const ReNode *n = &p->nodes[id];
+    int icase = (p->flags & CH_RE_FLAG_ICASE) != 0;
+    int dotall = (p->flags & CH_RE_FLAG_DOTALL) != 0;
+    int multiline = (p->flags & CH_RE_FLAG_MULTILINE) != 0;
+
+    switch (n->kind) {
+    case NODE_EMPTY:
+        return bp_frag_empty();
+    case NODE_FAIL:
+        b->ok = 0;
+        return bp_frag_dead();
+    case NODE_BOL:
+        if (multiline || !at_start) { b->ok = 0; return bp_frag_dead(); }
+        b->has_bol = 1;
+        return bp_frag_empty();
+    case NODE_EOL:
+        if (multiline) { b->ok = 0; return bp_frag_dead(); }
+        b->has_eol = 1;
+        {
+            BpFrag f = { 0ULL, 0ULL, 0ULL, 0u, 1u, 0, 0 };
+            return f;
+        }
+    case NODE_WB:
+    case NODE_NWB:
+    case NODE_BACKREF:
+    case NODE_LOOKAHEAD:
+    case NODE_LOOKBEHIND:
+        b->ok = 0;
+        return bp_frag_dead();
+    case NODE_CHAR: {
+        if (n->val >= 128) { b->ok = 0; return bp_frag_dead(); }
+        uint64_t m[2] = { 0ULL, 0ULL };
+        mask_add_char(m, (uint32_t)n->val, icase);
+        return bp_add_pos(b, m);
+    }
+    case NODE_DOT: {
+        uint64_t m[2] = { 0ULL, 0ULL };
+        mask_add_dot(m, dotall);
+        b->has_non_ascii = 1;
+        return bp_add_pos(b, m);
+    }
+    case NODE_CLASS: {
+        if (p->masks[n->val].non_ascii_mode != 0) b->has_non_ascii = 1;
+        return bp_add_pos(b, p->masks[n->val].m);
+    }
+    case NODE_CAPTURE:
+        return bit_nfa_lower(b, p, n->child, at_start, depth + 1);
+    case NODE_SEQ: {
+        BpFrag cur = bp_frag_empty();
+        int first_item = 1;
+        for (int32_t c = n->child; c >= 0; c = p->nodes[c].next) {
+            BpFrag item = bit_nfa_lower(b, p, c, at_start && first_item, depth + 1);
+            if (!b->ok) return bp_frag_dead();
+            cur = first_item ? item : bp_seq_combine(b, cur, item);
+            first_item = 0;
+        }
+        return cur;
+    }
+    case NODE_ALT: {
+        BpFrag acc = bp_frag_dead();
+        int first_branch = 1;
+        for (int32_t c = n->child; c >= 0; c = p->nodes[c].next) {
+            BpFrag br = bit_nfa_lower(b, p, c, at_start, depth + 1);
+            if (!b->ok) return bp_frag_dead();
+            if (first_branch) {
+                acc = br;
+                first_branch = 0;
+            } else {
+                acc.first |= br.first;
+                acc.last |= br.last;
+                acc.last_eof |= br.last_eof;
+                acc.nullable = (acc.nullable || br.nullable) ? 1u : 0u;
+                acc.nullable_eof = (acc.nullable_eof || br.nullable_eof) ? 1u : 0u;
+                if (acc.fixed_len != br.fixed_len) acc.fixed_len = -1;
+                if (acc.max_len < 0 || br.max_len < 0) acc.max_len = -1;
+                else if (br.max_len > acc.max_len) acc.max_len = br.max_len;
+            }
+        }
+        if (first_branch) return bp_frag_empty();
+        if (acc.nullable) acc.nullable_eof = 0u;
+        return acc;
+    }
+    case NODE_QUANT: {
+        if (n->max_rep == 0u) return bp_frag_empty();
+        if (n->min_rep > CH_RE_BIT_NFA_MAX_POS) { b->ok = 0; return bp_frag_dead(); }
+        if (n->max_rep != CH_RE_INF && n->max_rep > CH_RE_BIT_NFA_MAX_POS) { b->ok = 0; return bp_frag_dead(); }
+
+        if (n->max_rep == CH_RE_INF) {
+            BpFrag cur = bp_frag_empty();
+            int has_cur = 0;
+            if (n->min_rep >= 2u) {
+                for (uint32_t k = 0; k < n->min_rep - 1u; k++) {
+                    BpFrag rep = bit_nfa_lower(b, p, n->child, at_start && k == 0u, depth + 1);
+                    if (!b->ok) return bp_frag_dead();
+                    cur = has_cur ? bp_seq_combine(b, cur, rep) : rep;
+                    has_cur = 1;
+                }
+            }
+            BpFrag loop = bit_nfa_lower(b, p, n->child, 0, depth + 1);
+            if (!b->ok) return bp_frag_dead();
+            if (loop.first != 0ULL) {
+                for (uint64_t t = loop.last; t; t &= t - 1u) {
+                    b->follow[__builtin_ctzll(t)] |= loop.first;
+                }
+            }
+            if (n->min_rep == 0u) {
+                loop.nullable = 1u;
+                loop.nullable_eof = 0u;
+            }
+            loop.fixed_len = -1;
+            loop.max_len = -1;
+            return has_cur ? bp_seq_combine(b, cur, loop) : loop;
+        }
+
+        /* Bounded repeat: min_rep mandatory copies + (max_rep - min_rep) right-nested optional copies. */
+        BpFrag cur = bp_frag_empty();
+        int has_cur = 0;
+        for (uint32_t k = 0; k < n->min_rep; k++) {
+            BpFrag rep = bit_nfa_lower(b, p, n->child, at_start && k == 0u, depth + 1);
+            if (!b->ok) return bp_frag_dead();
+            cur = has_cur ? bp_seq_combine(b, cur, rep) : rep;
+            has_cur = 1;
+        }
+        uint32_t opt = n->max_rep - n->min_rep;
+        if (opt > 0u) {
+            BpFrag opt_frags[CH_RE_BIT_NFA_MAX_POS];
+            for (uint32_t k = 0; k < opt; k++) {
+                opt_frags[k] = bit_nfa_lower(b, p, n->child, 0, depth + 1);
+                if (!b->ok) return bp_frag_dead();
+            }
+            BpFrag tail = opt_frags[opt - 1u];
+            tail.nullable = 1u;
+            tail.nullable_eof = 0u;
+            tail.fixed_len = -1;
+            for (uint32_t k = opt - 1u; k > 0u; k--) {
+                tail = bp_seq_combine(b, opt_frags[k - 1u], tail);
+                tail.nullable = 1u;
+                tail.nullable_eof = 0u;
+                tail.fixed_len = -1;
+            }
+            cur = has_cur ? bp_seq_combine(b, cur, tail) : tail;
+            cur.fixed_len = -1;
+        }
+        return cur;
+    }
+    }
+    b->ok = 0;
+    return bp_frag_dead();
+}
+
+static ChRegexBitNfa *bit_nfa_build(const ReParser *p, int32_t root) {
+    BpBuilder b;
+    memset(&b, 0, sizeof(b));
+    b.ok = 1;
+
+    BpFrag frag = bit_nfa_lower(&b, p, root, 1, 0);
+    if (!b.ok || b.num_pos <= 0 || frag.first == 0ULL) return NULL;
+    if (b.has_bol && !ast_starts_with_bol(p, root)) return NULL;
+    if (frag.last == 0ULL && frag.last_eof == 0ULL && !frag.nullable && !frag.nullable_eof) return NULL;
+
+    ChRegexBitNfa *bp = (ChRegexBitNfa *)calloc(1, sizeof(ChRegexBitNfa));
+    if (!bp) return NULL;
+
+    memcpy(bp->char_mask, b.char_mask, sizeof(b.char_mask));
+    bp->first = frag.first;
+    bp->last = frag.last;
+    bp->last_eof = frag.last_eof;
+    bp->num_pos = (uint8_t)b.num_pos;
+    bp->anchored_start = b.has_bol ? 1u : 0u;
+    bp->can_empty = frag.nullable;
+    bp->can_empty_eof = (!frag.nullable && frag.nullable_eof) ? 1u : 0u;
+    bp->ascii_only = b.has_non_ascii ? 0u : 1u;
+    bp->fixed_len = frag.fixed_len;
+    bp->max_len = frag.max_len;
+
+    /* exact_end is provably equal to ECMA-262 backtracking if every match has a fixed length
+     * or if acceptance occurs exclusively at EOF ($). Otherwise bit_nfa acts as an O(N) boolean
+     * test and leftmost-start accelerator for Tier 2. */
+    bp->exact_end = (frag.fixed_len >= 0 || (frag.last == 0ULL && !frag.nullable)) ? 1u : 0u;
+
+    /* Compute forward shift/self/jump decomposition and reverse follow sets. */
+    uint64_t rev_follow[CH_RE_BIT_NFA_MAX_POS];
+    memset(rev_follow, 0, sizeof(rev_follow));
+    for (int32_t i = 0; i < b.num_pos; i++) {
+        uint64_t f = b.follow[i];
+        uint64_t self_bit = (uint64_t)1u << (unsigned)i;
+        uint64_t next_bit = (i + 1 < CH_RE_BIT_NFA_MAX_POS) ? ((uint64_t)1u << (unsigned)(i + 1)) : 0ULL;
+        if (f & self_bit) bp->self_mask |= self_bit;
+        if (next_bit && (f & next_bit)) bp->shift_mask |= self_bit;
+        uint64_t extra = f & ~(self_bit | next_bit);
+        if (extra) {
+            bp->jump_mask |= self_bit;
+            bp->jump_follow[i] = extra;
+        }
+        for (uint64_t t = f; t; t &= t - 1u) {
+            rev_follow[__builtin_ctzll(t)] |= self_bit;
+        }
+    }
+    /* Fold the most common shared extra_follow target (e.g. all optional positions jumping to a
+     * common suffix in /a.{0,12}Z/ or /(foo|bar|baz)X/) into a single branchless O(1) mask op. */
+    if (bp->jump_mask != 0ULL) {
+        uint64_t best_dst = 0ULL;
+        int best_cnt = 0;
+        for (uint64_t t = bp->jump_mask; t; t &= t - 1u) {
+            uint64_t cand = bp->jump_follow[__builtin_ctzll(t)];
+            int cnt = 0;
+            for (uint64_t u = bp->jump_mask; u; u &= u - 1u) {
+                if (bp->jump_follow[__builtin_ctzll(u)] == cand) cnt++;
+            }
+            if (cnt > best_cnt) {
+                best_cnt = cnt;
+                best_dst = cand;
+            }
+        }
+        if (best_cnt >= 1) {
+            uint64_t src = 0ULL;
+            for (uint64_t t = bp->jump_mask; t; t &= t - 1u) {
+                int bit = __builtin_ctzll(t);
+                if (bp->jump_follow[bit] == best_dst) {
+                    src |= (uint64_t)1u << (unsigned)bit;
+                    bp->jump_follow[bit] = 0ULL;
+                }
+            }
+            bp->common_jump_src = src;
+            bp->common_jump_dst = best_dst;
+            bp->jump_mask &= ~src;
+        }
+    }
+    bp->rev_shift_mask = bp->shift_mask << 1;
+    for (int32_t i = 0; i < b.num_pos; i++) {
+        uint64_t rf = rev_follow[i];
+        uint64_t self_bit = (uint64_t)1u << (unsigned)i;
+        uint64_t prev_bit = (i > 0) ? ((uint64_t)1u << (unsigned)(i - 1)) : 0ULL;
+        uint64_t extra = rf & ~(self_bit | prev_bit);
+        if (extra) {
+            bp->rev_jump_mask |= self_bit;
+            bp->rev_jump_follow[i] = extra;
+        }
+    }
+
+    /* Precompute 128-bit ASCII mask of bytes matching any starting position. */
+    uint64_t fcm[2] = { 0ULL, 0ULL };
+    for (uint32_t c = 0; c < 128u; c++) {
+        if (bp->char_mask[c] & bp->first) mask_set(fcm, (uint8_t)c);
+    }
+    bp->first_char_mask[0] = fcm[0];
+    bp->first_char_mask[1] = fcm[1];
+    bp->first_single_byte = mask_single_byte(fcm);
+    int fcm_pop = __builtin_popcountll(fcm[0]) + __builtin_popcountll(fcm[1]);
+    bp->skip_first_mask = (fcm_pop <= 16) ? 1u : 0u;
+
+    /* Precompute required single ending byte when every match ends at bp->last (not EOF / empty). */
+    bp->last_single_byte = -1;
+    if (bp->last != 0ULL && bp->last_eof == 0ULL && !bp->can_empty && !bp->can_empty_eof) {
+        uint64_t lcm[2] = { 0ULL, 0ULL };
+        for (uint32_t c = 0; c < 128u; c++) {
+            if (bp->char_mask[c] & bp->last) mask_set(lcm, (uint8_t)c);
+        }
+        bp->last_single_byte = mask_single_byte(lcm);
+    }
+    return bp;
+}
+
+static inline uint64_t bit_nfa_step_fwd(const ChRegexBitNfa *bp, uint64_t active) {
+    uint64_t next = ((active & bp->shift_mask) << 1) | (active & bp->self_mask);
+    if (active & bp->common_jump_src) next |= bp->common_jump_dst;
+    uint64_t j = active & bp->jump_mask;
+    while (j) {
+        int bit = __builtin_ctzll(j);
+        j &= j - 1u;
+        next |= bp->jump_follow[bit];
+    }
+    return next;
+}
+
+static inline uint64_t bit_nfa_step_rev(const ChRegexBitNfa *bp, uint64_t active) {
+    uint64_t prev = ((active & bp->rev_shift_mask) >> 1) | (active & bp->self_mask);
+    uint64_t j = active & bp->rev_jump_mask;
+    while (j) {
+        int bit = __builtin_ctzll(j);
+        j &= j - 1u;
+        prev |= bp->rev_jump_follow[bit];
+    }
+    return prev;
+}
+
+/* Run bit-parallel NFA starting at exact offset pos. Returns longest match end (>= pos) or -1.
+ * Non-ASCII bytes map to char_mask[c] == 0, so ascii_only patterns run safely on WTF-8 bytes. */
+static inline int32_t bit_nfa_match_at(const ChRegexBitNfa *bp, const uint8_t *s, size_t len, size_t pos) {
+    int32_t last_acc = bp->can_empty ? (int32_t)pos : -1;
+    if (pos == len) {
+        if (bp->can_empty_eof) return (int32_t)len;
+        return last_acc;
+    }
+    const uint64_t *const cm = bp->char_mask;
+    uint64_t active = bp->first & cm[s[pos]];
+    if (active == 0ULL) return last_acc;
+    size_t i = pos + 1u;
+    if (active & bp->last) last_acc = (int32_t)i;
+    while (i < len) {
+        active = bit_nfa_step_fwd(bp, active) & cm[s[i]];
+        if (active == 0ULL) return last_acc;
+        i++;
+        if (active & bp->last) last_acc = (int32_t)i;
+    }
+    if (active & bp->last_eof) last_acc = (int32_t)len;
+    return last_acc;
+}
+
+/* Check whether any match starts at exact offset pos and accepts at or before limit. */
+static inline int bit_nfa_exists_bounded(
+    const ChRegexBitNfa *bp,
+    const uint8_t *s,
+    size_t pos,
+    size_t limit,
+    int at_eof
+) {
+    const uint64_t *const cm = bp->char_mask;
+    uint64_t active = bp->first & cm[s[pos]];
+    if (active == 0ULL) return 0;
+    if (active & bp->last) return 1;
+    if (bp->jump_mask == 0ULL) {
+        const uint64_t sm = bp->shift_mask;
+        const uint64_t sf = bp->self_mask;
+        const uint64_t cjs = bp->common_jump_src;
+        const uint64_t cjd = bp->common_jump_dst;
+        const uint64_t last = bp->last;
+        for (size_t i = pos + 1u; i < limit; i++) {
+            uint64_t next = ((active & sm) << 1) | (active & sf);
+            if (active & cjs) next |= cjd;
+            active = next & cm[s[i]];
+            if (active == 0ULL) return 0;
+            if (active & last) return 1;
+        }
+    } else {
+        const uint64_t last = bp->last;
+        for (size_t i = pos + 1u; i < limit; i++) {
+            active = bit_nfa_step_fwd(bp, active) & cm[s[i]];
+            if (active == 0ULL) return 0;
+            if (active & last) return 1;
+        }
+    }
+    return (at_eof && (active & bp->last_eof) != 0ULL) ? 1 : 0;
+}
+
+/* O(N) unanchored / anchored search using the bit-parallel Glushkov NFA.
+ * Writes exact leftmost start (*out_start) and longest match end (*out_end) when non-NULL. */
+static int32_t bit_nfa_search(
+    const ChRegexBitNfa *bp,
+    const uint8_t *s,
+    size_t len,
+    size_t start_pos,
+    int32_t sticky,
+    int32_t *out_start,
+    int32_t *out_end
+) {
+    if (bp->anchored_start) {
+        if (start_pos > 0u) return 0;
+        if (!out_start && !out_end && bp->can_empty) return 1;
+        int32_t end = bit_nfa_match_at(bp, s, len, 0u);
+        if (end >= 0) {
+            if (out_start) *out_start = 0;
+            if (out_end) *out_end = end;
+            return 1;
+        }
+        return 0;
+    }
+    if (sticky) {
+        if (!out_start && !out_end && bp->can_empty) return 1;
+        int32_t end = bit_nfa_match_at(bp, s, len, start_pos);
+        if (end >= 0) {
+            if (out_start) *out_start = (int32_t)start_pos;
+            if (out_end) *out_end = end;
+            return 1;
+        }
+        return 0;
+    }
+    if (bp->can_empty) {
+        if (out_start) *out_start = (int32_t)start_pos;
+        if (out_end) *out_end = bit_nfa_match_at(bp, s, len, start_pos);
+        return 1;
+    }
+
+    /* Fast single-ending-byte pre-check: if every match ends at one ASCII byte, memchr rejects
+     * non-matching slices in O(N/16) and narrows start_pos for bounded-length patterns. */
+    if (bp->last_single_byte >= 0 && (len - start_pos) >= 32u) {
+        const uint8_t *last_hit = (const uint8_t *)memchr(s + start_pos, bp->last_single_byte, len - start_pos);
+        if (!last_hit) return 0;
+        if (bp->max_len > 0) {
+            size_t hit_off = (size_t)(last_hit - s);
+            if (hit_off + 1u > (size_t)bp->max_len) {
+                size_t min_start = hit_off + 1u - (size_t)bp->max_len;
+                if (min_start > start_pos) start_pos = min_start;
+            }
+        }
+    }
+
+    const uint64_t *const cm = bp->char_mask;
+    const uint64_t first = bp->first;
+    const uint64_t last = bp->last;
+    const int single = bp->first_single_byte;
+    const int skip_mask = bp->skip_first_mask;
+
+    uint64_t active = 0ULL;
+    size_t epoch_start = start_pos;
+    uint64_t multi_start = 0ULL;
+    size_t i = start_pos;
+    size_t first_end = 0u;
+    int found = 0;
+    int found_eof = 0;
+
+    if (bp->jump_mask == 0ULL && single < 0 && !skip_mask) {
+        /* Dense first-byte, jump-free fast loop: zero NEON setup thrashing, branchless step. */
+        const uint64_t sm = bp->shift_mask;
+        const uint64_t sf = bp->self_mask;
+        const uint64_t cjs = bp->common_jump_src;
+        const uint64_t cjd = bp->common_jump_dst;
+        while (i < len) {
+            uint64_t mask = cm[s[i]];
+            if (__builtin_expect(active == 0ULL, 0)) {
+                epoch_start = i;
+                multi_start = 0ULL;
+                active = first & mask;
+            } else {
+                multi_start |= (first & mask);
+                uint64_t next = first | ((active & sm) << 1) | (active & sf) | ((active & cjs) ? cjd : 0ULL);
+                active = next & mask;
+            }
+            i++;
+            if (__builtin_expect((active & last) != 0ULL, 0)) {
+                first_end = i;
+                found = 1;
+                break;
+            }
+        }
+    } else if (bp->jump_mask == 0ULL) {
+        const uint64_t sm = bp->shift_mask;
+        const uint64_t sf = bp->self_mask;
+        const uint64_t cjs = bp->common_jump_src;
+        const uint64_t cjd = bp->common_jump_dst;
+        while (i < len) {
+            if (__builtin_expect(active == 0ULL, 0)) {
+                if (single >= 0) {
+                    const uint8_t *hit = (const uint8_t *)memchr(s + i, single, len - i);
+                    if (!hit) { i = len; break; }
+                    i = (size_t)(hit - s);
+                } else {
+                    i = ch_re_find_mask(bp->first_char_mask, s, len, i);
+                    if (i >= len) break;
+                }
+                epoch_start = i;
+                multi_start = 0ULL;
+                active = first & cm[s[i]];
+            } else {
+                uint64_t mask = cm[s[i]];
+                multi_start |= (first & mask);
+                uint64_t next = first | ((active & sm) << 1) | (active & sf) | ((active & cjs) ? cjd : 0ULL);
+                active = next & mask;
+            }
+            i++;
+            if (__builtin_expect((active & last) != 0ULL, 0)) {
+                first_end = i;
+                found = 1;
+                break;
+            }
+        }
+    } else {
+        while (i < len) {
+            if (__builtin_expect(active == 0ULL, 0)) {
+                if (single >= 0) {
+                    const uint8_t *hit = (const uint8_t *)memchr(s + i, single, len - i);
+                    if (!hit) { i = len; break; }
+                    i = (size_t)(hit - s);
+                } else if (skip_mask) {
+                    i = ch_re_find_mask(bp->first_char_mask, s, len, i);
+                    if (i >= len) break;
+                }
+                epoch_start = i;
+                multi_start = 0ULL;
+                active = first & cm[s[i]];
+            } else {
+                uint64_t mask = cm[s[i]];
+                multi_start |= (first & mask);
+                active = (first | bit_nfa_step_fwd(bp, active)) & mask;
+            }
+            i++;
+            if (__builtin_expect((active & last) != 0ULL, 0)) {
+                first_end = i;
+                found = 1;
+                break;
+            }
+        }
+    }
+
+    if (!found) {
+        if (active & bp->last_eof) {
+            first_end = len;
+            found = 1;
+            found_eof = 1;
+        } else if (bp->can_empty_eof) {
+            if (out_start) *out_start = (int32_t)len;
+            if (out_end) *out_end = (int32_t)len;
+            return 1;
+        } else {
+            return 0;
+        }
+    }
+
+    /* Existence-only test(): complete in a single O(N) forward pass. */
+    if (!out_start && !out_end) return 1;
+
+    /* Fixed-length patterns immediately determine both start and end. */
+    if (bp->fixed_len > 0) {
+        if (out_start) *out_start = (int32_t)(first_end - (size_t)bp->fixed_len);
+        if (out_end) *out_end = (int32_t)first_end;
+        return 1;
+    }
+
+    size_t ms;
+    if (multi_start == 0ULL || epoch_start + 1u == first_end ||
+        bit_nfa_exists_bounded(bp, s, epoch_start, first_end, found_eof && first_end == len)) {
+        ms = epoch_start;
+    } else {
+        /* Step 2: advance existing active states (without injecting new starts) to find the last
+         * end reachable from any match that began in [epoch_start, first_end - 1]. */
+        size_t last_accept_end = first_end;
+        int last_accept_eof = found_eof;
+        if (!found_eof) {
+            uint64_t tail = active;
+            size_t j = first_end;
+            while (tail != 0ULL && j < len) {
+                tail = bit_nfa_step_fwd(bp, tail) & cm[s[j]];
+                if (tail == 0ULL) break;
+                j++;
+                if (tail & last) last_accept_end = j;
+            }
+            if (j == len && (tail & bp->last_eof)) {
+                last_accept_end = len;
+                last_accept_eof = 1;
+            }
+        }
+        /* Step 3: reverse Glushkov NFA from last_accept_end down to epoch_start to find exact leftmost start. */
+        uint64_t rev_active = 0ULL;
+        ms = first_end - 1u;
+        for (size_t k = last_accept_end; k > epoch_start; ) {
+            k--;
+            uint64_t seed = last;
+            if (last_accept_eof && k + 1u == len) seed |= bp->last_eof;
+            rev_active = (seed | bit_nfa_step_rev(bp, rev_active)) & cm[s[k]];
+            if (rev_active & first) ms = k;
+        }
+    }
+
+    if (out_start) *out_start = (int32_t)ms;
+    if (out_end) *out_end = bit_nfa_match_at(bp, s, len, ms);
+    return 1;
+}
+
+/* ============================================================================
  * Bytecode ISA & Compiler (Tier 2)
  * ============================================================================ */
 
@@ -2244,6 +2942,9 @@ struct ChRegex {
 
     /* Tier-1 DFA (optional) */
     ChRegexDfa *dfa;
+
+    /* Tier-1b 64-state bit-parallel Glushkov NFA (optional, fallback when DFA cannot build) */
+    ChRegexBitNfa *bit_nfa;
 
     /* Equivalence-class ASCII alphabet (256 bytes, identity on 128..255, optional, immutable after compile) */
     uint8_t *alphabet;
@@ -3290,10 +3991,13 @@ ChRegex *ch_re_compile(const uint8_t *pattern, size_t pattern_len, uint8_t flags
         }
     }
 
-    /* Tier 1 DFA (when Tier 0 didn't already specialize it) */
+    /* Tier 1 DFA, with Tier 1b bit-parallel Glushkov NFA fallback (when Tier 0 didn't specialize it) */
     if (re->fast_kind == CH_RE_FAST_NONE && !re->linear && !p.has_modifiers && !p.has_non_ascii_char &&
         !p.has_lookbehind) {
         re->dfa = dfa_build(&p, root);
+        if (!re->dfa) {
+            re->bit_nfa = bit_nfa_build(&p, root);
+        }
     }
 
     /* Tier 2 bytecode program */
@@ -3315,6 +4019,7 @@ void ch_re_free(ChRegex *re) {
     if (!re) return;
     free(re->linear);
     free(re->dfa);
+    free(re->bit_nfa);
     free(re->alphabet);
     free(re->code);
     free_masks(re->masks, re->mask_count);
@@ -3484,7 +4189,8 @@ void ch_re_inline_fast_info(
     memset(out_lit, 0, 6);
     if (!re) return;
     if (re->fast_kind == CH_RE_FAST_NONE) {
-        if (re->dfa && dfa_bit_test(re->dfa->accept, 0) && !re->dfa->anchored_start) {
+        if ((re->dfa && dfa_bit_test(re->dfa->accept, 0) && !re->dfa->anchored_start) ||
+            (re->bit_nfa && re->bit_nfa->can_empty && !re->bit_nfa->anchored_start)) {
             *out_kind = CH_RE_INLINE_ALWAYS_EMPTY;
         }
         return;
@@ -5261,6 +5967,7 @@ int32_t ch_re_exec_ascii(
     size_t dfa_search_start = start_pos;
     if (!sticky && !re->anchored_start && re->req_lit_len >= 2u &&
         !(re->dfa && re->dfa->anchored_start) &&
+        !(re->bit_nfa && re->bit_nfa->anchored_start) &&
         (input_len - start_pos) >= 24u) {
         const uint8_t *hit = ch_re_find_lit(
             input + start_pos, input_len - start_pos,
@@ -5277,7 +5984,7 @@ int32_t ch_re_exec_ascii(
         }
     }
 
-    /* Tier 1 pure DFA fast path (exact_end && num_captures == 1): already O(N) table lookup */
+    /* Tier 1 pure DFA / Tier 1b bit-parallel NFA fast path (exact_end && num_captures == 1) */
     if (re->dfa && re->dfa->exact_end && re->num_captures == 1) {
         int32_t ms = 0, me = 0;
         int32_t r = dfa_search(re->dfa, input, input_len, dfa_search_start, sticky, &ms, &me);
@@ -5295,13 +6002,43 @@ int32_t ch_re_exec_ascii(
         }
         return r;
     }
+    if (re->bit_nfa && re->bit_nfa->exact_end && re->num_captures == 1) {
+        int32_t ms = 0, me = 0;
+        int32_t r = bit_nfa_search(re->bit_nfa, input, input_len, dfa_search_start, sticky, &ms, &me);
+        if (short_cache_active && r >= 0) {
+            int32_t bp_caps[2] = { ms, me };
+            ch_re_short_store(
+                short_cache, short_slot, re->id, short_tag,
+                short_key_ptr, (uint8_t)input_len, r,
+                r == 1 ? bp_caps : NULL, 1
+            );
+        }
+        if (r == 1 && out_caps && out_caps_len >= 2) {
+            out_caps[0] = ms;
+            out_caps[1] = me;
+        }
+        return r;
+    }
 
-    /* Tier 1 DFA leftmost-start accelerator for multi-capture / non-exact-end patterns */
+    /* Tier 1 DFA / Tier 1b bit-parallel NFA leftmost-start accelerator for multi-capture / non-exact-end patterns */
     size_t dfa_exact_start = 0;
     int has_dfa_start = 0;
     if (re->dfa && !sticky) {
         int32_t ms = 0;
         int32_t r = dfa_search(re->dfa, input, input_len, dfa_search_start, 0, &ms, NULL);
+        if (r == 0) {
+            if (short_cache_active) {
+                ch_re_short_store(short_cache, short_slot, re->id, short_tag, short_key_ptr, (uint8_t)input_len, 0, NULL, re->num_captures);
+            }
+            return 0;
+        }
+        if (r == 1) {
+            dfa_exact_start = (size_t)ms;
+            has_dfa_start = 1;
+        }
+    } else if (re->bit_nfa && !sticky) {
+        int32_t ms = 0;
+        int32_t r = bit_nfa_search(re->bit_nfa, input, input_len, dfa_search_start, 0, &ms, NULL);
         if (r == 0) {
             if (short_cache_active) {
                 ch_re_short_store(short_cache, short_slot, re->id, short_tag, short_key_ptr, (uint8_t)input_len, 0, NULL, re->num_captures);
@@ -5442,14 +6179,19 @@ int32_t ch_re_test_ascii(
         return r;
     }
 
-    /* For non-global/non-sticky boolean test, DFA is exact even if exact_end == 0 or captures > 1! */
-    if (re->dfa && !sticky && !out_start && !out_end) {
-        /* If DFA start state accepts empty without needing EOF, every ASCII input matches at start_pos. */
-        if (dfa_bit_test(re->dfa->accept, 0) && (!re->dfa->anchored_start || start_pos == 0u)) {
+    /* For non-global/non-sticky boolean test, DFA and bit-parallel NFA are exact even if exact_end == 0 or captures > 1! */
+    if ((re->dfa || re->bit_nfa) && !sticky && !out_start && !out_end) {
+        /* If start state accepts empty without needing EOF, every ASCII input matches at start_pos. */
+        if (re->dfa) {
+            if (dfa_bit_test(re->dfa->accept, 0) && (!re->dfa->anchored_start || start_pos == 0u)) {
+                return 1;
+            }
+        } else if (re->bit_nfa->can_empty && (!re->bit_nfa->anchored_start || start_pos == 0u)) {
             return 1;
         }
         size_t test_start = start_pos;
-        if (!re->dfa->anchored_start && !re->anchored_start && re->req_lit_len >= 2u &&
+        int anchored = re->dfa ? re->dfa->anchored_start : re->bit_nfa->anchored_start;
+        if (!anchored && !re->anchored_start && re->req_lit_len >= 2u &&
             (input_len - start_pos) >= 24u) {
             const uint8_t *hit = ch_re_find_lit(
                 input + start_pos, input_len - start_pos,
@@ -5484,14 +6226,18 @@ int32_t ch_re_test_ascii(
                 if (ch_re_short_lookup(sc, re->id, tag, kptr, (uint8_t)input_len, h, &slot)) {
                     return (int32_t)sc->entries[slot].matched;
                 }
-                int32_t r = dfa_search(re->dfa, input, input_len, test_start, 0, NULL, NULL);
+                int32_t r = re->dfa
+                    ? dfa_search(re->dfa, input, input_len, test_start, 0, NULL, NULL)
+                    : bit_nfa_search(re->bit_nfa, input, input_len, test_start, 0, NULL, NULL);
                 if (r >= 0) {
                     ch_re_short_store(sc, slot, re->id, tag, kptr, (uint8_t)input_len, r, NULL, 0);
                 }
                 return r;
             }
         }
-        return dfa_search(re->dfa, input, input_len, test_start, 0, NULL, NULL);
+        return re->dfa
+            ? dfa_search(re->dfa, input, input_len, test_start, 0, NULL, NULL)
+            : bit_nfa_search(re->bit_nfa, input, input_len, test_start, 0, NULL, NULL);
     }
     int32_t caps[2] = {-1, -1};
     int32_t r = ch_re_exec_ascii(re, input, input_len, start_pos, sticky, caps, 2, max_steps);
@@ -5664,7 +6410,8 @@ int32_t ch_re_replace_ascii(
         }
         if (re->fast_kind == CH_RE_FAST_NONE && !re->anchored_start &&
             re->req_lit_len >= 2u && input_len >= 24u &&
-            !(re->dfa && re->dfa->anchored_start)) {
+            !(re->dfa && re->dfa->anchored_start) &&
+            !(re->bit_nfa && re->bit_nfa->anchored_start)) {
             if (!ch_re_find_lit(input, input_len, re->req_lit, re->req_lit_len, re->req_lit_icase)) {
                 return 0;
             }
@@ -5702,10 +6449,14 @@ int32_t ch_re_replace_ascii(
             *out_matched = 1;
             return 0;
         }
-        if (re->fast_kind == CH_RE_FAST_NONE && re->dfa && re->dfa->exact_end) {
+        if (re->fast_kind == CH_RE_FAST_NONE &&
+            ((re->dfa && re->dfa->exact_end) || (re->bit_nfa && re->bit_nfa->exact_end))) {
             const ChRegexDfa *dfa = re->dfa;
+            const ChRegexBitNfa *bp = re->bit_nfa;
             int32_t m0 = 0, m1 = 0;
-            int32_t r = dfa_search(dfa, input, input_len, 0u, 0, &m0, &m1);
+            int32_t r = dfa
+                ? dfa_search(dfa, input, input_len, 0u, 0, &m0, &m1)
+                : bit_nfa_search(bp, input, input_len, 0u, 0, &m0, &m1);
             if (r < 0) return -1;
             if (r == 0) return 0;
             ChReBuf dout = { inline_buf, 0, inline_buf ? inline_cap : 0, 0 };
@@ -5725,7 +6476,9 @@ int32_t ch_re_replace_ascii(
                 }
                 size_t next_pos = (s1 == s0) ? (s0 + 1u) : s1;
                 if (next_pos > input_len) break;
-                r = dfa_search(dfa, input, input_len, next_pos, 0, &m0, &m1);
+                r = dfa
+                    ? dfa_search(dfa, input, input_len, next_pos, 0, &m0, &m1)
+                    : bit_nfa_search(bp, input, input_len, next_pos, 0, &m0, &m1);
                 if (r < 0) {
                     if (dout.is_heap) free(dout.buf);
                     return -1;
@@ -5970,20 +6723,25 @@ int32_t ch_re_replace_discard_ascii(
         }
         if (re->fast_kind == CH_RE_FAST_NONE && !re->anchored_start &&
             re->req_lit_len >= 2u && input_len >= 24u &&
-            !(re->dfa && re->dfa->anchored_start)) {
+            !(re->dfa && re->dfa->anchored_start) &&
+            !(re->bit_nfa && re->bit_nfa->anchored_start)) {
             if (!ch_re_find_lit(input, input_len, re->req_lit, re->req_lit_len, re->req_lit_icase)) {
                 return 0;
             }
         }
-        if (re->fast_kind == CH_RE_FAST_NONE && re->dfa && re->dfa->exact_end) {
+        if (re->fast_kind == CH_RE_FAST_NONE &&
+            ((re->dfa && re->dfa->exact_end) || (re->bit_nfa && re->bit_nfa->exact_end))) {
             const ChRegexDfa *dfa = re->dfa;
+            const ChRegexBitNfa *bp = re->bit_nfa;
             size_t search_pos = 0u;
             size_t next_copy = 0u;
             uint64_t total_len = 0u;
             int matched_any = 0;
             for (;;) {
                 int32_t m0 = 0, m1 = 0;
-                int32_t r = dfa_search(dfa, input, input_len, search_pos, 0, &m0, &m1);
+                int32_t r = dfa
+                    ? dfa_search(dfa, input, input_len, search_pos, 0, &m0, &m1)
+                    : bit_nfa_search(bp, input, input_len, search_pos, 0, &m0, &m1);
                 if (r < 0) return -1;
                 if (r == 0) break;
                 matched_any = 1;
@@ -6765,6 +7523,22 @@ static int32_t ch_re_exec_utf8(
             dfa_start = (size_t)ms;
             has_dfa_start = 1;
         }
+    } else if (re->bit_nfa && re->bit_nfa->ascii_only) {
+        if (re->bit_nfa->exact_end && re->num_captures == 1) {
+            int32_t ms = 0, me = 0;
+            const int32_t r = bit_nfa_search(re->bit_nfa, input, input_len, start_pos, sticky, &ms, &me);
+            if (r == 1 && out_caps && out_caps_len >= 2) {
+                out_caps[0] = ms;
+                out_caps[1] = me;
+            }
+            return r;
+        }
+        if (!sticky) {
+            int32_t ms = 0;
+            if (bit_nfa_search(re->bit_nfa, input, input_len, start_pos, 0, &ms, NULL) == 0) return 0;
+            dfa_start = (size_t)ms;
+            has_dfa_start = 1;
+        }
     }
 
     /* Quick required-literal pre-check on raw UTF-8 bytes */
@@ -6897,7 +7671,8 @@ int32_t ch_re_replace_utf8(
         }
         if (re->fast_kind == CH_RE_FAST_NONE && !re->anchored_start &&
             re->req_lit_len >= 2u && input_len >= 24u &&
-            !(re->dfa && re->dfa->anchored_start)) {
+            !(re->dfa && re->dfa->anchored_start) &&
+            !(re->bit_nfa && re->bit_nfa->anchored_start)) {
             if (!ch_re_find_lit(input, input_len, re->req_lit, re->req_lit_len, re->req_lit_icase)) {
                 return 0;
             }
@@ -6935,10 +7710,15 @@ int32_t ch_re_replace_utf8(
             *out_matched = 1;
             return 0;
         }
-        if (re->fast_kind == CH_RE_FAST_NONE && re->dfa && re->dfa->exact_end && re->dfa->ascii_only) {
+        if (re->fast_kind == CH_RE_FAST_NONE &&
+            ((re->dfa && re->dfa->exact_end && re->dfa->ascii_only) ||
+             (re->bit_nfa && re->bit_nfa->exact_end && re->bit_nfa->ascii_only))) {
             const ChRegexDfa *dfa = re->dfa;
+            const ChRegexBitNfa *bp = re->bit_nfa;
             int32_t m0 = 0, m1 = 0;
-            int32_t r = dfa_search(dfa, input, input_len, 0u, 0, &m0, &m1);
+            int32_t r = dfa
+                ? dfa_search(dfa, input, input_len, 0u, 0, &m0, &m1)
+                : bit_nfa_search(bp, input, input_len, 0u, 0, &m0, &m1);
             if (r < 0) return -1;
             if (r == 0) return 0;
             ChReBuf dout = { inline_buf, 0, inline_buf ? inline_cap : 0, 0 };
@@ -6967,7 +7747,9 @@ int32_t ch_re_replace_utf8(
                     }
                     next_pos = s0 + (size_t)size;
                 }
-                r = dfa_search(dfa, input, input_len, next_pos, 0, &m0, &m1);
+                r = dfa
+                    ? dfa_search(dfa, input, input_len, next_pos, 0, &m0, &m1)
+                    : bit_nfa_search(bp, input, input_len, next_pos, 0, &m0, &m1);
                 if (r < 0) {
                     if (dout.is_heap) free(dout.buf);
                     return -1;
@@ -7755,8 +8537,13 @@ int32_t ch_re_has_match(
     if (encoding == CH_RE_SUBJECT_ASCII) {
         return ch_re_test_ascii(re, input, len, start_pos, sticky, NULL, NULL, max_steps);
     }
-    if (re && re->utf8_safe && re->dfa && re->dfa->ascii_only && start_pos <= len && len <= (size_t)INT32_MAX) {
-        return dfa_search(re->dfa, input, len, start_pos, sticky, NULL, NULL);
+    if (re && re->utf8_safe && start_pos <= len && len <= (size_t)INT32_MAX) {
+        if (re->dfa && re->dfa->ascii_only) {
+            return dfa_search(re->dfa, input, len, start_pos, sticky, NULL, NULL);
+        }
+        if (re->bit_nfa && re->bit_nfa->ascii_only) {
+            return bit_nfa_search(re->bit_nfa, input, len, start_pos, sticky, NULL, NULL);
+        }
     }
     return ch_re_exec_utf8(re, input, len, start_pos, sticky, NULL, 0, max_steps);
 }
