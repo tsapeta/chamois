@@ -7842,7 +7842,7 @@ static __attribute__((noinline)) int ch_interp_number_to_fixed(
     if (off + sz > vm->nurseryEnd || off + sz < off) return 0;
     vm->nurseryPtr = off + sz;
     uint8_t *cage = vm->cageBase;
-    ChStringInlineCell sc = { { CH_CELL_STRING_INLINE, CH_FLAG_ASCII, 0, len }, 0, 0 };
+    ChStringInlineCell sc = { { CH_CELL_STRING_INLINE, (uint8_t)(CH_FLAG_ASCII | vm->allocFlags), 0, len }, 0, 0 };
     memcpy(cage + off, &sc, sizeof(sc));
     uint8_t *dst = cage + off + sizeof(ChStringInlineCell);
     for (uint32_t i = 0u; i < len; i++) {
@@ -8958,8 +8958,10 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
 static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
     const uint32_t savedNP = vm->nurseryPtr;
     const int ok = ch_interp_call_builtin_body(vm, kind, thisVal, args, argc, out);
-    /* ch_interp_to_string_fast stamps vm->allocFlags on its one cell. */
-    if (__builtin_expect(vm->nurseryPtr != savedNP, 0) && kind != CH_NATIVE_FAST_TO_STRING) CH_MARK_DIRECT_UNSTAMPED(vm);
+    /* ch_interp_to_string_fast and ch_interp_number_to_fixed stamp vm->allocFlags on their one cell. */
+    if (__builtin_expect(vm->nurseryPtr != savedNP, 0) && kind != CH_NATIVE_FAST_TO_STRING && kind != CH_NATIVE_FAST_NUMBER_TO_FIXED) {
+        CH_MARK_DIRECT_UNSTAMPED(vm);
+    }
     return ok;
 }
 static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
