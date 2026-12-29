@@ -19,8 +19,9 @@ private func fmtNs(_ ns: UInt64) -> String {
 }
 
 private func medianNs(runs: Int = 7, _ body: () throws -> Void) rethrows -> UInt64 {
-    try body() // warmup 1
-    try body() // warmup 2 (ensures PICs are warm)
+    // Some bodies need less than 0.1 ms, so the samples must not start before the CPU reaches its full clock rate.
+    let start = ChamoisPlatform.monotonicNanoseconds()
+    repeat { try body() } while ChamoisPlatform.monotonicNanoseconds() &- start < 100_000_000
     var samples: [UInt64] = []
     samples.reserveCapacity(runs)
     for _ in 0..<runs {
