@@ -267,6 +267,8 @@ public extension JSVM {
         case CH_CELL_OBJECT:
             return shapes.isValidShapeId(hdr.extra)
         case CH_CELL_CLOSURE:
+            // A closure of a `.chbc` function that did not run yet has no function entry.
+            if hdr.extra & CH_UNMAT_FN_BIT != 0 { return Int(hdr.extra & ~CH_UNMAT_FN_BIT) < mappedSlotCount }
             return Int(hdr.extra) < registeredFunctionCount
         case CH_CELL_NATIVE_FN:
             if (hdr.flags & UInt8(CH_FLAG_JSI_HOST_FN)) != 0 {

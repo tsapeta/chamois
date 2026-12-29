@@ -47,6 +47,25 @@ struct ForeignValueTests {
         }
     }
 
+    @Test("A VM accepts the closures of a .chbc file before and after their functions run")
+    func testAcceptsClosuresOfMappedModules() throws {
+        let bytes = try JSCompiler.compile("globalThis.f = (x) => x + 1; globalThis.f", moduleName: "closure.js").serialized()
+        func load(on vm: JSVM) throws -> JSValue {
+            let image = try bytes.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }
+            return try vm.run(vm.loadMappedModule(image, sourceURL: "closure.js"))
+        }
+        let vm = makeVM(), other = makeVM()
+        let closure = vm.pinRoot(try load(on: vm)), foreign = try load(on: other)
+        #expect(!vm.isValidValue(foreign))
+        for _ in 0..<3 {
+            #expect(vm.isValidValue(vm.getRoot(closure)))
+            try vm.setGlobal("g", vm.getRoot(closure))
+            #expect(try vm.call(vm.getRoot(closure), args: [.number(4)]).asNumber == 5)
+            #expect(try vm.evaluate("g(6)").asNumber == 7)
+            try vm.collectMinorGC()
+        }
+    }
+
     @Test("The offset range of a VM is free again after the VM ends")
     func testOffsetRangesAreReused() throws {
         // Far more VMs than ranges: without the release, the later VMs start at offset 0.
