@@ -523,4 +523,33 @@ struct ArrayElementStorageTests {
             #expect(vm.readString(try vm.run(loaded)) == expected, "\(mode)")
         }
     }
+
+    @Test("push of more than one value sees a property of a prototype at each new index", arguments: [false, true])
+    func pushWithIndexOnPrototype(gcStress: Bool) throws {
+        let source = """
+            const pushes = [() => { const r = []; r.push(5, 6); return r; }, () => { const r = []; r.push(...[5, 6]); return r; }, () => { const r = [1]; r.push(5); return r; }, () => { const r = [1, 2]; r.push(5, 6); return r; }];
+            const run = (f) => { try { return Object.keys(f()).join(""); } catch (e) { return e.name; } };
+            const log = [];
+            for (const o of [Object.prototype, Array.prototype]) for (const d of [{ get: () => 9 }, { value: 9 }]) for (const f of pushes) {
+              const before = run(f);
+              Object.defineProperty(o, 1, { configurable: true, ...d });
+              const changed = run(f);
+              delete o[1];
+              log.push([before, changed, run(f)].join());
+            }
+            [...new Set(log)].join("|");
+            """
+        let expected = "01,TypeError,01|0123,0123,0123"
+        let bytecode = try JSCompiler.compile(source, moduleName: "push.js")
+        let aotLib = try ClangAOTDriver.compileAndLoad(bytecode, ubsan: true)
+        defer { withExtendedLifetime(aotLib) {} }
+        for mode in ["interpreter", "JIT", "AOT"] {
+            let vm = JSVM(nurseryBytes: 64 * 1024, oldSemiSpaceBytes: 8 * 1024 * 1024)
+            vm.jitEnabled = mode == "JIT"
+            vm.heap.gcStress = gcStress
+            let loaded = try vm.loadModule(bytecode, sourceURL: "push.js")
+            if mode == "AOT" { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
+            #expect(vm.readString(try vm.run(loaded)) == expected, "\(mode)")
+        }
+    }
 }

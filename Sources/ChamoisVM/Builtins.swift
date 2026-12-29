@@ -1136,7 +1136,8 @@ extension JSVM {
                     && (ac0.header.flags & UInt8(CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) == 0
                     && vm.isArrayLengthWritable(p0)
                     && (argCount == 0 || vm.arrayStoresDensely(p0, index: Int(ac0.header.extra) + argCount - 1))
-                    && !vm.arrayProtoChainHasIndex(Int(ac0.header.extra))
+                    && (vm.numberKeysAbsent(on: vm.arrayProto)
+                        || !(0..<argCount).contains { vm.arrayProtoChainHasIndex(Int(ac0.header.extra) + $0) })
                 if fastOk {
                     for i in 0..<argCount {
                         try vm.arrayPush(arrayVal: vm.tempRoot(at: mark), element: vm.tempRoot(at: mark + 1 + i))
