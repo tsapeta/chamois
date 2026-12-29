@@ -71,8 +71,11 @@ typedef struct {
     } key;
 } ChJsonTransEntry;
 
+typedef struct ChJsonShapeSlot ChJsonShapeSlot;
+
 typedef struct {
-    uint8_t *quotedKey;    /* "\"escaped_key\":" (no trailing space) */
+    uint8_t *quotedKey;    /* "\"escaped_key\":" (no trailing space), and at least 15 bytes more */
+    ChJsonShapeSlot *child; /* the entry of the last plain object that js_write_compact found here */
     uint32_t quotedLen;
     uint32_t atomId;
     uint16_t slot;
@@ -84,7 +87,7 @@ typedef struct {
     ChJsonPropDesc *props;
     uint32_t propCount;
     uint32_t propCap;
-    uint32_t minKeyBytes;  /* sum of (quotedLen + 1) + 2 */
+    uint32_t shapeId;
     uint8_t populated;
     uint8_t allAsciiKeys;
     uint8_t hasToJson;     /* the shape has a property `toJSON`, also one that is not enumerable */
@@ -94,11 +97,22 @@ typedef struct {
 /* Direct-mapped descriptor cache for shared shapes (caps memory at ~20 KiB regardless of how
  * many shapes exist in the VM, instead of a dense shapeId-indexed array). */
 #define CH_JSON_SHAPE_CACHE_CAP 512u
-typedef struct {
+#define CH_JSON_SHAPE_INDEX(shapeId) (((shapeId) * 2654435761u) >> 23)
+struct ChJsonShapeSlot {
     uint32_t shapeId;      /* valid when desc.populated != 0 (shapeId 0 is valid) */
     uint32_t useEpoch;     /* the JSON.stringify call (ChJsonCache.dictDescEpoch) that last used it */
     ChJsonShapeDesc desc;
-} ChJsonShapeSlot;
+    /* The same id as shapeId when the shape has no `toJSON`, else CH_JSON_NO_SHAPE. Correct only for an entry
+     * that had a descriptor before: only such an entry is in ChJsonPropDesc.child. */
+    uint32_t plainShapeId;
+    uint32_t pad;
+};
+
+/* Not a shape id. */
+#define CH_JSON_NO_SHAPE UINT32_MAX
+
+/* The first value of ChJsonPropDesc.child. */
+static ChJsonShapeSlot ch_json_no_slot = { .plainShapeId = CH_JSON_NO_SHAPE };
 
 /* Descriptors of dictionary shapes (CH_SHAPE_IS_DICT). A dictionary id is not an index, so
  * these are in a small direct-mapped table. A dictionary shape gets a new id for each change
@@ -2052,9 +2066,6 @@ static const char CH_DIGITS2[201] =
 
 static const char CH_HEX_LOWER[17] = "0123456789abcdef";
 
-/* js_push_stack compares a new object with this number of stack entries at once. */
-#define CH_JSON_NEAR_DEPTH 8u
-
 typedef struct {
     ChVmState *vm;
     const ChJsonHostOps *host;
@@ -2064,7 +2075,6 @@ typedef struct {
     size_t len;
     size_t cap;
     uint8_t isAscii;
-    uint8_t inlineBuf[16384];
 
     const uint8_t *space;
     uint32_t spaceLen;
@@ -2075,8 +2085,13 @@ typedef struct {
     uint32_t hostCalls;
     /* Prototypes (cage offsets) without `toJSON` in their chain. A host call empties the table. */
     uint32_t cleanProtos[CH_JSON_CLEAN_PROTOS];
+    /* The last ones for an object and for an array, or 0: without a prototype there is no `toJSON`. */
+    uint32_t lastCleanProto;
+    uint32_t lastCleanArrayProto;
 
-    /* Cycle detection & GC-rooted stack (stores tagged object values so GC updates offsets) */
+    uintptr_t stackLimit; /* the lowest address for the native stack of a writer, or 0 before the first check */
+    /* Cycle detection & GC-rooted stack (stores tagged object values so GC updates offsets). All entries are
+     * different. js_write_compact adds its objects only when it needs them here (js_sync_stack). */
     uint64_t *stack;
     uint32_t stackCount;
     uint32_t stackCap;
@@ -2085,6 +2100,8 @@ typedef struct {
     char *errBuf;
     uint32_t errBufLen;
     int32_t status;
+
+    uint8_t inlineBuf[16384]; /* the last field, so that the offsets of the other fields are small */
 } JsonStringifier;
 
 static void js_set_err(JsonStringifier *s, int32_t code, const char *msg) {
@@ -2210,6 +2227,27 @@ static inline int js_write_i64(JsonStringifier *s, int64_t v) {
     return js_write_u64(s, (uint64_t)v);
 }
 
+/* Writes a number with 5 to 20 digits. */
+static __attribute__((noinline)) uint8_t *js_emit_long_u64(uint8_t *dst, uint64_t v) {
+    uint32_t digits = 5u;
+    for (uint64_t limit = 100000u; digits < 20u && v >= limit; limit *= 10u) digits++;
+    uint8_t *const end = dst + digits;
+    uint8_t *p = end;
+    while (v >= 100u) {
+        const uint32_t r = (uint32_t)(v % 100u) * 2u;
+        v /= 100u;
+        *--p = (uint8_t)CH_DIGITS2[r + 1u];
+        *--p = (uint8_t)CH_DIGITS2[r];
+    }
+    if (v >= 10u) {
+        *--p = (uint8_t)CH_DIGITS2[v * 2u + 1u];
+        *--p = (uint8_t)CH_DIGITS2[v * 2u];
+    } else {
+        *--p = (uint8_t)('0' + v);
+    }
+    return end;
+}
+
 static inline uint8_t *js_emit_u64_unchecked(uint8_t *dst, uint64_t v) {
     if (v < 10u) {
         *dst++ = (uint8_t)('0' + v);
@@ -2235,25 +2273,7 @@ static inline uint8_t *js_emit_u64_unchecked(uint8_t *dst, uint64_t v) {
         dst[1] = (uint8_t)CH_DIGITS2[r * 2u + 1u];
         return dst + 2u;
     }
-    char tmp[24];
-    char *end = tmp + sizeof(tmp);
-    char *p = end;
-    while (v >= 100u) {
-        uint32_t r = (uint32_t)(v % 100u) * 2u;
-        v /= 100u;
-        *--p = CH_DIGITS2[r + 1u];
-        *--p = CH_DIGITS2[r];
-    }
-    if (v >= 10u) {
-        uint32_t r = (uint32_t)v * 2u;
-        *--p = CH_DIGITS2[r + 1u];
-        *--p = CH_DIGITS2[r];
-    } else {
-        *--p = (char)('0' + v);
-    }
-    size_t n = (size_t)(end - p);
-    memcpy(dst, p, n);
-    return dst + n;
+    return js_emit_long_u64(dst, v);
 }
 
 static inline uint8_t *js_emit_i64_unchecked(uint8_t *dst, int64_t v) {
@@ -2560,12 +2580,12 @@ static void ch_json_add_shape_prop(void *ctx, const uint8_t *keyBytes, uint32_t 
 
     ChJsonPropDesc *pd = &desc->props[desc->propCount++];
     pd->quotedKey = qbuf;
+    pd->child = &ch_json_no_slot;
     pd->quotedLen = qi;
     pd->atomId = atomId;
     pd->slot = (uint16_t)slot; /* the host gives no descriptor to a shape with a slot above 65,535 */
     pd->isAscii = isAscii;
     if (!isAscii) desc->allAsciiKeys = 0;
-    desc->minKeyBytes += qi + 1u;
 }
 
 /* NULL when this file cannot write an object with the shape: the general serializer of the host
@@ -2595,7 +2615,7 @@ static __attribute__((noinline)) ChJsonShapeDesc *js_get_shape_desc_slow(JsonStr
         e->useEpoch = c->dictDescEpoch;
         e->desc.hasToJson = 0;
         e->desc.allAsciiKeys = 1;
-        e->desc.minKeyBytes = 2u;
+        e->desc.shapeId = shapeId;
         if (s->host->shapeDescribe(s->vm, shapeId, &e->desc, ch_json_add_shape_prop, &e->desc.hasToJson) != 0) {
             ch_json_free_desc_props(&e->desc);
             return NULL;
@@ -2611,7 +2631,7 @@ static __attribute__((noinline)) ChJsonShapeDesc *js_get_shape_desc_slow(JsonStr
             return NULL;
         }
     }
-    ChJsonShapeSlot *e = &c->shapeCache[(shapeId * 2654435761u) >> 23];
+    ChJsonShapeSlot *e = &c->shapeCache[CH_JSON_SHAPE_INDEX(shapeId)];
     if (e->desc.populated && e->shapeId == shapeId) {
         e->useEpoch = c->dictDescEpoch;
         return &e->desc;
@@ -2626,19 +2646,21 @@ static __attribute__((noinline)) ChJsonShapeDesc *js_get_shape_desc_slow(JsonStr
     e->useEpoch = c->dictDescEpoch;
     e->desc.hasToJson = 0;
     e->desc.allAsciiKeys = 1;
-    e->desc.minKeyBytes = 2u;
+    e->desc.shapeId = shapeId;
+    e->plainShapeId = CH_JSON_NO_SHAPE;
     if (s->host->shapeDescribe(s->vm, shapeId, &e->desc, ch_json_add_shape_prop, &e->desc.hasToJson) != 0) {
         ch_json_free_desc_props(&e->desc);
         return NULL;
     }
     e->desc.populated = 1;
+    if (!e->desc.hasToJson) e->plainShapeId = shapeId;
     return &e->desc;
 }
 
 static __attribute__((always_inline)) inline ChJsonShapeDesc *js_get_shape_desc(JsonStringifier *s, uint32_t shapeId) {
     ChJsonCache *c = s->cache;
     if (__builtin_expect(!CH_SHAPE_IS_DICT(shapeId) && c->shapeCache != NULL, 1)) {
-        ChJsonShapeSlot *e = &c->shapeCache[(shapeId * 2654435761u) >> 23];
+        ChJsonShapeSlot *e = &c->shapeCache[CH_JSON_SHAPE_INDEX(shapeId)];
         if (__builtin_expect(e->desc.populated && e->shapeId == shapeId, 1)) {
             e->useEpoch = c->dictDescEpoch;
             return &e->desc;
@@ -2649,17 +2671,20 @@ static __attribute__((always_inline)) inline ChJsonShapeDesc *js_get_shape_desc(
 
 /* True when the thread has less native stack left than script code in a host call needs. The limit is
  * the same as in JSVM.nativeStackIsLow. */
-static __attribute__((noinline)) int js_native_stack_is_low(void) {
-    uintptr_t low = 0;
-    size_t size = 0;
-    if (!ch_thread_stack_bounds(&low, &size) || size == 0) return 0;
+static __attribute__((noinline)) int js_native_stack_is_low(JsonStringifier *s) {
+    if (s->stackLimit == 0) {
+        uintptr_t low = 0;
+        size_t size = 0;
+        s->stackLimit = 1u;
+        if (ch_thread_stack_bounds(&low, &size) && size != 0) {
+            s->stackLimit = low + (size / 4u < ((size_t)256u << 10) ? size / 4u : ((size_t)256u << 10));
+        }
+    }
     uint8_t marker = 0;
-    size_t reserve = size / 4u < ((size_t)256u << 10) ? size / 4u : ((size_t)256u << 10);
-    return (uintptr_t)(void *)&marker < low + reserve;
+    return (uintptr_t)(void *)&marker < s->stackLimit;
 }
 
-/* js_push_stack for more than CH_JSON_NEAR_DEPTH objects, and for a possible cycle. */
-static __attribute__((noinline)) int js_push_stack_general(JsonStringifier *s, uint64_t objVal) {
+static __attribute__((noinline)) int js_push_stack(JsonStringifier *s, uint64_t objVal) {
     /* Cycle detection: compare heap pointer offsets */
     uint32_t off = (uint32_t)objVal;
     for (uint32_t i = 0; i < s->stackCount; i++) {
@@ -2669,7 +2694,7 @@ static __attribute__((noinline)) int js_push_stack_general(JsonStringifier *s, u
         }
     }
     if (__builtin_expect(s->stackCount >= CH_JSON_MAX_DEPTH, 0) ||
-        __builtin_expect(s->stackCount % 32u == 31u && js_native_stack_is_low(), 0)) {
+        __builtin_expect(s->stackCount % 32u == 31u && js_native_stack_is_low(s), 0)) {
         js_set_err(s, CH_JSON_ERR_DEPTH, "Maximum call stack size exceeded");
         return 0;
     }
@@ -2687,16 +2712,6 @@ static __attribute__((noinline)) int js_push_stack_general(JsonStringifier *s, u
         s->stack = next;
         s->stackCap = newCap;
     }
-    s->stack[s->stackCount++] = objVal;
-    return 1;
-}
-
-static __attribute__((always_inline)) inline int js_push_stack(JsonStringifier *s, uint64_t objVal) {
-    /* Compares with all near entries, also with entries of objects that are complete: a loop with a constant
-     * count has no branches. An equal entry can be old, so the general function looks again. */
-    uint64_t equal = 0;
-    for (uint32_t i = 0; i < CH_JSON_NEAR_DEPTH; i++) equal |= (uint64_t)(s->stack[i] == objVal);
-    if (__builtin_expect(equal != 0 || s->stackCount >= CH_JSON_NEAR_DEPTH, 0)) return js_push_stack_general(s, objVal);
     s->stack[s->stackCount++] = objVal;
     return 1;
 }
@@ -2772,9 +2787,12 @@ static __attribute__((noinline)) int js_proto_is_clean_slow(JsonStringifier *s, 
     return 1;
 }
 
-static __attribute__((always_inline)) inline int js_proto_is_clean(JsonStringifier *s, uint32_t proto) {
-    if (__builtin_expect(s->cleanProtos[CH_JSON_CLEAN_PROTO_INDEX(proto)] == proto, 1)) return 1;
-    return js_proto_is_clean_slow(s, proto);
+/* `last` is the prototype of the last object of the same kind that the call found clean. */
+static __attribute__((always_inline)) inline int js_proto_is_clean(JsonStringifier *s, uint32_t *last, uint32_t proto) {
+    if (__builtin_expect(*last == proto, 1)) return 1;
+    if (s->cleanProtos[CH_JSON_CLEAN_PROTO_INDEX(proto)] != proto && !js_proto_is_clean_slow(s, proto)) return 0;
+    *last = proto;
+    return 1;
 }
 
 /* The descriptor of an object that this file can write and that has no `toJSON`, or NULL. */
@@ -2783,27 +2801,28 @@ static __attribute__((always_inline)) inline ChJsonShapeDesc *js_plain_object_de
     if (__builtin_expect(desc == NULL || desc->hasToJson, 0)) return NULL;
     uint32_t proto;
     memcpy(&proto, s->vm->cageBase + objOff + offsetof(ChObjectCell, proto), sizeof(proto));
-    return __builtin_expect(js_proto_is_clean(s, proto), 1) ? desc : NULL;
+    return __builtin_expect(js_proto_is_clean(s, &s->lastCleanProto, proto), 1) ? desc : NULL;
 }
 
-static __attribute__((always_inline)) inline int js_is_plain_array(JsonStringifier *s, uint32_t arrOff, uint8_t flags) {
+static __attribute__((always_inline)) inline int js_is_plain_array(JsonStringifier *s, const uint8_t *cage, uint32_t arrOff, uint8_t flags) {
     if (__builtin_expect((flags & CH_FLAG_ARRAY_HAS_PROPS) != 0, 0)) return 0;
     uint32_t proto;
-    memcpy(&proto, s->vm->cageBase + arrOff + offsetof(ChArrayCell, proto), sizeof(proto));
-    return js_proto_is_clean(s, proto);
+    memcpy(&proto, cage + arrOff + offsetof(ChArrayCell, proto), sizeof(proto));
+    return js_proto_is_clean(s, &s->lastCleanArrayProto, proto);
 }
 
 /* True for a closure without own properties, and without a `toJSON` from Function.prototype. */
 static __attribute__((always_inline)) inline int js_is_plain_closure(JsonStringifier *s, uint32_t closureOff) {
     ChClosureCell cl;
     memcpy(&cl, s->vm->cageBase + closureOff, sizeof(cl));
-    return cl.pad == 0 && js_proto_is_clean(s, s->vm->functionProto);
+    return cl.pad == 0 && (s->cleanProtos[CH_JSON_CLEAN_PROTO_INDEX(s->vm->functionProto)] == s->vm->functionProto || js_proto_is_clean_slow(s, s->vm->functionProto));
 }
 
 /* Call this before each host callback that can run script code or a GC. */
 static void js_begin_host_call(JsonStringifier *s) {
     s->hostCalls++;
     memset(s->cleanProtos, 0, sizeof(s->cleanProtos));
+    s->lastCleanProto = s->lastCleanArrayProto = 0;
     s->vm->cTempRoots = s->stack;
     s->vm->cTempRootCount = s->stackCount;
 }
@@ -3119,7 +3138,7 @@ static __attribute__((noinline)) int js_write_array_elements(JsonStringifier *s,
                     continue;
                 }
                 if (s->status != CH_JSON_OK) return 0;
-            } else if (ehdr.kind == CH_CELL_ARRAY && js_is_plain_array(s, eoff, ehdr.flags)) {
+            } else if (ehdr.kind == CH_CELL_ARRAY && js_is_plain_array(s, cage, eoff, ehdr.flags)) {
                 if (!js_write_array(s, CH_PTAG_OBJECT | (uint64_t)eoff)) return 0;
                 continue;
             } else if (ehdr.kind == CH_CELL_ACCESSOR) {
@@ -3137,11 +3156,11 @@ static __attribute__((noinline)) int js_write_array_elements(JsonStringifier *s,
     return 1;
 }
 
-static uint8_t *js_write_array_compact(JsonStringifier *s, uint8_t *dst, uint32_t off);
+static uint8_t *js_write_compact(JsonStringifier *s, uint8_t *dst, uint32_t off, const ChJsonShapeDesc *desc);
 
 static int js_write_array(JsonStringifier *s, uint64_t arrVal) {
     if (__builtin_expect(s->spaceLen == 0, 1)) {
-        uint8_t *const end = js_write_array_compact(s, s->buf + s->len, (uint32_t)arrVal);
+        uint8_t *const end = js_write_compact(s, s->buf + s->len, (uint32_t)arrVal, NULL);
         if (__builtin_expect(end == NULL, 0)) return 0;
         s->len = (size_t)(end - s->buf);
         return 1;
@@ -3199,7 +3218,7 @@ static __attribute__((always_inline)) inline JsonChildKind js_classify_child(Jso
         return __builtin_expect(*outDesc != NULL, 1) ? CH_JSON_CHILD_OBJECT : CH_JSON_CHILD_GENERAL;
     }
     if (hdr.kind == CH_CELL_ARRAY) {
-        return js_is_plain_array(s, off, hdr.flags) ? CH_JSON_CHILD_ARRAY : CH_JSON_CHILD_GENERAL;
+        return js_is_plain_array(s, cage, off, hdr.flags) ? CH_JSON_CHILD_ARRAY : CH_JSON_CHILD_GENERAL;
     }
     if (hdr.kind == CH_CELL_CLOSURE) {
         return js_is_plain_closure(s, off) ? CH_JSON_CHILD_SKIP : CH_JSON_CHILD_GENERAL;
@@ -3269,248 +3288,496 @@ static __attribute__((noinline)) int js_write_props_indented(JsonStringifier *s,
     return js_putc(s, '}');
 }
 
-/* The free bytes that js_write_object_compact makes sure of before each property, more than the key: the
- * comma, the 16 bytes of the key copy, and the longest number. */
+/* The free bytes that js_write_compact makes sure of before each property (more than the key) and before each
+ * element. A value that it writes itself, with a comma, needs at most 37. Each end of an object or an array
+ * after it needs one byte more, for at most CH_JSON_FRAMES objects. */
 #define CH_JSON_PROP_ROOM 64u
+#define CH_JSON_FRAMES    8u
+
+/* An object or an array that js_write_compact is in the middle of. */
+typedef struct {
+    const void *at;              /* the next property (ChJsonPropDesc) or the next element (uint32_t) */
+    const void *end;
+    const ChJsonShapeDesc *desc; /* NULL for an array */
+    uint32_t off;
+    uint32_t len;                /* the length of an array */
+} JsonFrame;
 
 /* Sets s->len to `dst`, makes room for `need` bytes, and returns the new `dst`, or NULL. */
-static __attribute__((noinline)) uint8_t *js_make_room(JsonStringifier *s, uint8_t *dst, size_t need) {
+static uint8_t *js_make_room(JsonStringifier *s, uint8_t *dst, size_t need) {
     s->len = (size_t)(dst - s->buf);
     return js_reserve(s, need) ? s->buf + s->len : NULL;
 }
 
-/* Writes a string that js_write_object_compact does not write itself: not ASCII, long, or with an escape. */
-static __attribute__((noinline)) uint8_t *js_write_string_at(JsonStringifier *s, uint8_t *dst, uint32_t sv) {
-    s->len = (size_t)(dst - s->buf);
-    return js_write_sv(s, sv) ? s->buf + s->len : NULL;
+/* Adds the objects of the frames up to `last` to s->stack, from index `base`, which finds a cycle. An entry that is
+ * there already, above equal entries, was compared with the entries below it before. */
+static __attribute__((noinline)) int js_sync_stack(JsonStringifier *s, const JsonFrame *frames, uint32_t base, const JsonFrame *last) {
+    const uint32_t level = (uint32_t)(last - frames);
+    uint32_t i = 0;
+    while (i <= level && base + i < s->stackCount && s->stack[base + i] == (CH_PTAG_OBJECT | (uint64_t)frames[i].off)) i++;
+    s->stackCount = base + i;
+    for (; i <= level; i++) {
+        if (!js_push_stack(s, CH_PTAG_OBJECT | (uint64_t)frames[i].off)) return 0;
+    }
+    return 1;
 }
 
-/* Writes a property with a function, a symbol, an accessor, or an object that is not plain. The caller did
- * not write the comma and the key. */
-static __attribute__((noinline)) uint8_t *js_write_special_at(
-    JsonStringifier *s, uint32_t stackIdx, uint8_t *dst, uint32_t sv, const ChJsonPropDesc *pd, uint8_t *wroteAny
+/* js_make_room for js_write_compact. The search for a cycle is here too, because the text of a cycle grows. */
+static __attribute__((noinline)) uint8_t *js_make_room_in(
+    JsonStringifier *s, uint8_t *dst, size_t need, const JsonFrame *frames, uint32_t base, const JsonFrame *last
 ) {
+    return js_sync_stack(s, frames, base, last) ? js_make_room(s, dst, need) : NULL;
+}
+
+/* The functions with the name js_write_..._at write one value and a comma for js_write_compact. */
+
+/* Writes a string that is not ASCII, that is long, or that has an escape. */
+static __attribute__((noinline)) uint8_t *js_write_string_at(JsonStringifier *s, uint8_t *dst, uint32_t sv) {
+    s->len = (size_t)(dst - s->buf);
+    return js_write_sv(s, sv) && js_putc(s, ',') ? s->buf + s->len : NULL;
+}
+
+/* Writes a property with a function, a symbol, an accessor, or an object that is not plain, also its key. It
+ * is the property before the next one of the last frame. */
+static __attribute__((noinline)) uint8_t *js_write_special_at(
+    JsonStringifier *s, uint8_t *dst, const JsonFrame *frames, uint32_t base, const JsonFrame *last, uint32_t sv
+) {
+    const ChJsonPropDesc *const pd = (const ChJsonPropDesc *)last->at - 1;
     ChJsonShapeDesc *childDesc = NULL;
     const JsonChildKind child = js_classify_child(s, s->vm->cageBase, sv, &childDesc);
     if (s->status != CH_JSON_OK) return NULL;
+    if (child == CH_JSON_CHILD_SKIP) return dst;
+    if (!js_sync_stack(s, frames, base, last)) return NULL;
     s->len = (size_t)(dst - s->buf);
-    int ok = 1;
-    if (child == CH_JSON_CHILD_ACCESSOR) {
-        ok = js_write_named(s, stackIdx, pd, wroteAny);
-    } else if (child == CH_JSON_CHILD_GENERAL) {
-        ok = js_write_general(s, ch_unpack_sv(s->vm->cageBase, sv), pd->atomId, CH_JSON_KEY_ATOM, pd, wroteAny);
-    }
-    return ok ? s->buf + s->len : NULL;
-}
-
-/* Writes a plain object without indentation at `dst`. Returns the end of the text, or NULL for an error.
- * s->len is not correct while this function runs: the functions with a `dst` parameter set it. */
-static __attribute__((noinline)) uint8_t *js_write_object_compact(
-    JsonStringifier *s, uint8_t *dst, uint32_t off, const ChJsonShapeDesc *desc
-) {
-    if (__builtin_expect(!js_push_stack(s, CH_PTAG_OBJECT | (uint64_t)off), 0)) return NULL;
-    const uint32_t stackIdx = s->stackCount - 1u;
-    const uint32_t hostCalls = s->hostCalls;
-    if (__builtin_expect(!desc->allAsciiKeys, 0)) s->isAscii = 0;
-    if (__builtin_expect((size_t)(s->buf + s->cap - dst) < CH_JSON_PROP_ROOM, 0) &&
-        (dst = js_make_room(s, dst, CH_JSON_PROP_ROOM)) == NULL) {
-        return NULL;
-    }
-    *dst++ = '{';
     uint8_t wroteAny = 0;
-    const uint8_t *const cage = s->vm->cageBase;
-    ChObjectCell cell;
-    memcpy(&cell, cage + off, sizeof(cell));
-    const ChJsonPropDesc *pd = desc->props;
-    for (const ChJsonPropDesc *const end = pd + desc->propCount; pd != end; pd++) {
-        const uint32_t sv = js_read_obj_slot(cage, off, &cell, pd->slot), tag = sv & CH_STAG_MASK;
-        const ChJsonShapeDesc *childDesc = NULL;
-        if (tag == CH_STAG_IMMEDIATE) {
-            if (__builtin_expect(sv == CH_SV_UNDEFINED || sv == CH_SV_EMPTY, 0)) continue;
-        } else if (tag == CH_STAG_OBJECT || tag == CH_STAG_CLOSURE || tag == CH_STAG_CELL) {
-            const uint32_t childOff = sv & ~7u;
-            ChCellHeader ch;
-            memcpy(&ch, cage + childOff, sizeof(ch));
-            if (ch.kind == CH_CELL_OBJECT) childDesc = js_plain_object_desc(s, childOff, ch.extra);
-            if (__builtin_expect(childDesc == NULL && !(ch.kind == CH_CELL_ARRAY && js_is_plain_array(s, childOff, ch.flags)), 0)) {
-                dst = js_write_special_at(s, stackIdx, dst, sv, pd, &wroteAny);
-                goto afterChild;
-            }
-        }
-
-        const uint32_t quotedLen = pd->quotedLen;
-        if (__builtin_expect((size_t)(s->buf + s->cap - dst) < (size_t)quotedLen + CH_JSON_PROP_ROOM, 0)) {
-            dst = js_make_room(s, dst, (size_t)quotedLen + CH_JSON_PROP_ROOM);
-            if (dst == NULL) return NULL;
-        }
-        *dst = ',';
-        dst += wroteAny;
-        wroteAny = 1;
-        if (__builtin_expect(quotedLen <= 16u, 1)) {
-            uint64_t k0, k1;
-            memcpy(&k0, pd->quotedKey, 8u);
-            memcpy(&k1, pd->quotedKey + 8u, 8u);
-            memcpy(dst, &k0, 8u);
-            memcpy(dst + 8u, &k1, 8u);
-        } else {
-            memcpy(dst, pd->quotedKey, quotedLen);
-        }
-        dst += quotedLen;
-
-        if (tag == CH_STAG_STRING) {
-            ChStringInlineCell str;
-            const uint8_t *const at = cage + (sv & ~7u);
-            memcpy(&str, at, sizeof(str));
-            const uint32_t len = str.header.extra;
-            uint32_t escPos;
-            uint8_t *next = NULL;
-            /* CH_JSON_PROP_ROOM still has room for a string of 32 bytes. */
-            if (__builtin_expect(str.header.kind == CH_CELL_STRING_INLINE && (str.header.flags & CH_FLAG_ASCII) != 0 && len <= 32u, 1)) {
-                next = js_emit_quoted_ascii_unchecked(dst, at + sizeof(str), len, &escPos);
-            }
-            if (__builtin_expect(next == NULL, 0) && (next = js_write_string_at(s, dst, sv)) == NULL) return NULL;
-            dst = next;
-        } else if (tag == CH_STAG_SMI) {
-            dst = js_emit_i64_unchecked(dst, (int64_t)(((int32_t)sv) >> 3));
-        } else if (tag == CH_STAG_BOXED_DOUBLE) {
-            double d;
-            memcpy(&d, cage + (sv & ~7u) + 8u, sizeof(d));
-            dst = js_emit_double_unchecked(dst, d);
-        } else if (childDesc != NULL) {
-            dst = js_write_object_compact(s, dst, sv & ~7u, childDesc);
-            goto afterChild;
-        } else if (tag == CH_STAG_OBJECT) {
-            dst = js_write_array_compact(s, dst, sv & ~7u);
-            goto afterChild;
-        } else if (sv == CH_SV_TRUE) {
-            memcpy(dst, "true", 4u);
-            dst += 4u;
-        } else if (sv == CH_SV_FALSE) {
-            memcpy(dst, "false", 5u);
-            dst += 5u;
-        } else { /* null, or a host value */
-            memcpy(dst, "null", 4u);
-            dst += 4u;
-        }
-        continue;
-
-    afterChild:
-        if (__builtin_expect(dst == NULL, 0)) return NULL;
-        if (__builtin_expect(s->hostCalls != hostCalls, 0)) {
-            s->len = (size_t)(dst - s->buf);
-            if (!js_write_props_general(s, stackIdx, desc, cell.header.extra, (uint32_t)(pd - desc->props) + 1u, &wroteAny)) return NULL;
-            dst = s->buf + s->len;
-            break;
-        }
-    }
-    js_pop_stack(s);
-    if (__builtin_expect(dst == s->buf + s->cap, 0) && (dst = js_make_room(s, dst, 1u)) == NULL) return NULL;
-    *dst = '}';
-    return dst + 1u;
+    const int ok = child == CH_JSON_CHILD_ACCESSOR
+        ? js_write_named(s, s->stackCount - 1u, pd, &wroteAny)
+        : js_write_general(s, ch_unpack_sv(s->vm->cageBase, sv), pd->atomId, CH_JSON_KEY_ATOM, pd, &wroteAny);
+    return ok && (!wroteAny || js_putc(s, ',')) ? s->buf + s->len : NULL;
 }
 
-/* Writes a plain array without indentation at `dst`, as js_write_object_compact writes an object. An element
- * that needs the host, and a host call in an element, go on in js_write_array_elements. */
-static __attribute__((noinline)) uint8_t *js_write_array_compact(JsonStringifier *s, uint8_t *dst, uint32_t off) {
-    if (__builtin_expect(!js_push_stack(s, CH_PTAG_OBJECT | (uint64_t)off), 0)) return NULL;
-    const uint32_t stackIdx = s->stackCount - 1u, hostCalls = s->hostCalls;
+/* Writes the elements [start, len) of the array of the last frame, when js_write_compact cannot write them:
+ * numbers in a packed array, or an element that needs the host. */
+static __attribute__((noinline)) uint8_t *js_write_elements_at(
+    JsonStringifier *s, uint8_t *dst, const JsonFrame *frames, uint32_t base, const JsonFrame *last, uint32_t start
+) {
     const uint8_t *const cage = s->vm->cageBase;
-    if (__builtin_expect((size_t)(s->buf + s->cap - dst) < CH_JSON_PROP_ROOM, 0) &&
-        (dst = js_make_room(s, dst, CH_JSON_PROP_ROOM)) == NULL) {
-        return NULL;
-    }
-    *dst++ = '[';
+    const uint32_t len = last->len;
     ChArrayCell arr;
-    memcpy(&arr, cage + off, sizeof(arr));
-    const uint32_t len = arr.header.extra;
-    uint32_t i = 0;
-    const uint32_t *const slots = js_dense_elements(s, off, len);
-    const double *doubles = NULL;
-    if (slots == NULL && arr.storage != 0 && arr.header.aux == CH_ELEM_PACKED_DOUBLE && (arr.header.flags & CH_FLAG_ARRAY_HAS_PROPS) == 0) {
+    memcpy(&arr, cage + last->off, sizeof(arr));
+    if (arr.storage != 0 && arr.header.aux == CH_ELEM_PACKED_DOUBLE && (arr.header.flags & CH_FLAG_ARRAY_HAS_PROPS) == 0) {
         uint32_t stLen;
         memcpy(&stLen, cage + arr.storage + offsetof(ChDoubleArrayCell, len), sizeof(stLen));
-        if (stLen >= len) doubles = (const double *)(cage + arr.storage + sizeof(ChDoubleArrayCell));
-    }
-    const uint32_t direct = slots != NULL || doubles != NULL ? len : 0u;
-    for (; i < direct; i++) {
-        if (__builtin_expect((size_t)(s->buf + s->cap - dst) < CH_JSON_PROP_ROOM, 0) &&
-            (dst = js_make_room(s, dst, CH_JSON_PROP_ROOM)) == NULL) {
-            return NULL;
-        }
-        uint8_t *const start = dst;
-        *dst = ',';
-        dst += i != 0u;
-        if (doubles != NULL) {
-            dst = js_emit_double_unchecked(dst, doubles[i]);
-            continue;
-        }
-        const uint32_t sv = slots[i], tag = sv & CH_STAG_MASK;
-        if (tag == CH_STAG_SMI) {
-            dst = js_emit_i64_unchecked(dst, (int64_t)(((int32_t)sv) >> 3));
-        } else if (tag == CH_STAG_OBJECT || tag == CH_STAG_CLOSURE || tag == CH_STAG_CELL) {
-            const uint32_t childOff = sv & ~7u;
-            ChCellHeader ch;
-            memcpy(&ch, cage + childOff, sizeof(ch));
-            ChJsonShapeDesc *childDesc = NULL;
-            if (ch.kind == CH_CELL_OBJECT) childDesc = js_plain_object_desc(s, childOff, ch.extra);
-            if (__builtin_expect(childDesc != NULL, 1)) {
-                dst = js_write_object_compact(s, dst, childOff, childDesc);
-            } else if (ch.kind == CH_CELL_ARRAY && js_is_plain_array(s, childOff, ch.flags)) {
-                dst = js_write_array_compact(s, dst, childOff);
-            } else {
-                dst = start;
-                break;
+        if (stLen >= len) {
+            const double *const values = (const double *)(cage + arr.storage + sizeof(ChDoubleArrayCell));
+            for (uint32_t i = start; i < len; i++) {
+                if (__builtin_expect((size_t)(s->buf + s->cap - dst) < CH_JSON_PROP_ROOM, 0) &&
+                    (dst = js_make_room(s, dst, CH_JSON_PROP_ROOM)) == NULL) {
+                    return NULL;
+                }
+                dst = js_emit_double_unchecked(dst, values[i]);
+                *dst++ = ',';
             }
-            if (__builtin_expect(dst == NULL, 0)) return NULL;
-            if (__builtin_expect(s->hostCalls != hostCalls, 0)) {
-                i++;
-                break;
-            }
-        } else if (tag == CH_STAG_STRING) {
-            ChStringInlineCell str;
-            const uint8_t *const at = cage + (sv & ~7u);
-            memcpy(&str, at, sizeof(str));
-            const uint32_t strLen = str.header.extra;
-            uint32_t escPos;
-            uint8_t *next = NULL;
-            /* CH_JSON_PROP_ROOM has room for a string of 32 bytes. */
-            if (__builtin_expect(str.header.kind == CH_CELL_STRING_INLINE && (str.header.flags & CH_FLAG_ASCII) != 0 && strLen <= 32u, 1)) {
-                next = js_emit_quoted_ascii_unchecked(dst, at + sizeof(str), strLen, &escPos);
-            }
-            if (__builtin_expect(next == NULL, 0) && (next = js_write_string_at(s, dst, sv)) == NULL) return NULL;
-            dst = next;
-        } else if (tag == CH_STAG_BOXED_DOUBLE) {
-            double d;
-            memcpy(&d, cage + (sv & ~7u) + 8u, sizeof(d));
-            dst = js_emit_double_unchecked(dst, d);
-        } else if (sv == CH_SV_TRUE) {
-            memcpy(dst, "true", 4u);
-            dst += 4u;
-        } else if (sv == CH_SV_FALSE) {
-            memcpy(dst, "false", 5u);
-            dst += 5u;
-        } else if (__builtin_expect(sv == CH_SV_EMPTY, 0) && !js_hole_is_undefined(s, off, i)) {
-            dst = start;
-            break;
-        } else { /* null or undefined */
-            memcpy(dst, "null", 4u);
-            dst += 4u;
+            return dst;
         }
     }
-    if (__builtin_expect(i < len, 0)) {
-        s->len = (size_t)(dst - s->buf);
-        if (!js_write_array_elements(s, stackIdx, i, len)) return NULL;
-        dst = s->buf + s->len;
+    if (!js_sync_stack(s, frames, base, last)) return NULL;
+    s->len = (size_t)(dst - s->buf) - (start != 0u); /* js_write_array_elements writes the comma again */
+    return js_write_array_elements(s, s->stackCount - 1u, start, len) && js_putc(s, ',') ? s->buf + s->len : NULL;
+}
+
+/* Writes an object or an array inside the last of CH_JSON_FRAMES frames. */
+static __attribute__((noinline)) uint8_t *js_write_nested_at(
+    JsonStringifier *s, uint8_t *dst, const JsonFrame *frames, uint32_t base, const JsonFrame *last, uint32_t off, const ChJsonShapeDesc *desc
+) {
+    if (!js_sync_stack(s, frames, base, last)) return NULL;
+    dst = js_write_compact(s, dst, off, desc);
+    if (dst == NULL) return NULL;
+    s->len = (size_t)(dst - s->buf);
+    return js_putc(s, ',') ? s->buf + s->len : NULL;
+}
+
+/* Writes the other properties and elements of all frames after a host call, which possibly changed the
+ * objects. s->stack has the objects: the offsets in the frames are not correct after a GC. */
+static __attribute__((noinline)) uint8_t *js_finish_compact(
+    JsonStringifier *s, uint8_t *dst, const JsonFrame *frames, uint32_t base, const JsonFrame *last
+) {
+    s->len = (size_t)(dst - s->buf);
+    for (const JsonFrame *f = last;; f--) {
+        const uint32_t level = (uint32_t)(f - frames);
+        if (f->desc != NULL) {
+            uint8_t wroteAny = 0; /* the comma is there already */
+            const uint32_t next = (uint32_t)((const ChJsonPropDesc *)f->at - f->desc->props);
+            if (!js_write_props_general(s, base + level, f->desc, f->desc->shapeId, next, &wroteAny)) return NULL;
+        } else if (f->at != f->end) {
+            const uint32_t left = (uint32_t)((const uint32_t *)f->end - (const uint32_t *)f->at);
+            s->len--; /* js_write_array_elements writes the comma again */
+            if (!js_write_array_elements(s, base + level, f->len - left, f->len)) return NULL;
+        }
+        s->len -= s->buf[s->len - 1u] == ',';
+        if (!js_putc(s, f->desc != NULL ? '}' : ']')) return NULL;
+        s->stackCount = base + level;
+        if (level == 0u) return s->buf + s->len;
+        if (!js_putc(s, ',')) return NULL;
     }
-    js_pop_stack(s);
-    if (__builtin_expect(dst == s->buf + s->cap, 0) && (dst = js_make_room(s, dst, 1u)) == NULL) return NULL;
-    *dst = ']';
+}
+
+/* The descriptor of a plain object in a property or an element, as js_plain_object_desc. `known` is the entry
+ * of the last object there: most of the time, the next object has the same shape. */
+static __attribute__((noinline)) ChJsonShapeDesc *js_child_desc_slow(JsonStringifier *s, ChJsonShapeSlot **known, uint32_t shapeId) {
+    ChJsonShapeDesc *const desc = js_get_shape_desc(s, shapeId);
+    if (desc == NULL || desc->hasToJson) return NULL;
+    if (!CH_SHAPE_IS_DICT(shapeId)) *known = &s->cache->shapeCache[CH_JSON_SHAPE_INDEX(shapeId)];
+    return desc;
+}
+
+static __attribute__((always_inline)) inline ChJsonShapeDesc *js_child_desc(
+    JsonStringifier *s, const uint8_t *cage, ChJsonShapeSlot **known, uint32_t off, uint32_t shapeId
+) {
+    ChJsonShapeSlot *const slot = *known;
+    ChJsonShapeDesc *desc;
+    if (__builtin_expect(slot->plainShapeId == shapeId, 1)) {
+        slot->useEpoch = s->cache->dictDescEpoch;
+        desc = &slot->desc;
+    } else if ((desc = js_child_desc_slow(s, known, shapeId)) == NULL) {
+        return NULL;
+    }
+    uint32_t proto;
+    memcpy(&proto, cage + off + offsetof(ChObjectCell, proto), sizeof(proto));
+    return __builtin_expect(js_proto_is_clean(s, &s->lastCleanProto, proto), 1) ? desc : NULL;
+}
+
+/* Writes a number that is not a small integer. */
+static __attribute__((noinline)) uint8_t *js_emit_boxed_double(uint8_t *dst, const uint8_t *cell) {
+    double d;
+    memcpy(&d, cell + 8u, sizeof(d));
+    return js_emit_double_unchecked(dst, d);
+}
+
+#if CH_JSON_NEON
+static const uint8_t js_iota[32] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+};
+
+static __attribute__((always_inline)) inline uint8x16_t js_needs_escape(uint8x16_t text) {
+    return vorrq_u8(vorrq_u8(vceqq_u8(text, vdupq_n_u8('"')), vceqq_u8(text, vdupq_n_u8('\\'))), vcltq_u8(text, vdupq_n_u8(0x20u)));
+}
+#endif
+
+/* Writes a string of at most 32 ASCII bytes without an escape, and a comma. NULL for all other strings. It can
+ * write 16 bytes after the first quote for a shorter string. */
+static __attribute__((always_inline)) inline uint8_t *js_emit_short_string(uint8_t *dst, const uint8_t *cell) {
+    ChCellHeader header;
+    memcpy(&header, cell, sizeof(header));
+    if (__builtin_expect(header.kind != CH_CELL_STRING_INLINE || (header.flags & CH_FLAG_ASCII) == 0 || header.extra > 32u, 0)) {
+        return NULL;
+    }
+    const uint32_t len = header.extra;
+    const uint8_t *const bytes = cell + sizeof(ChStringInlineCell);
+#if CH_JSON_NEON
+    /* The last 16 bytes of the string. A shorter string has the 16 bytes of the cell header before it. */
+    _Static_assert(sizeof(ChStringInlineCell) >= 16u, "the load of a short string starts in its cell");
+    uint8x16_t last = vld1q_u8(bytes + len - 16);
+    if (len <= 16u) {
+        last = vqtbx1q_u8(vdupq_n_u8(' '), last, vld1q_u8(js_iota + 16u - len));
+        if (__builtin_expect(vmaxvq_u8(js_needs_escape(last)) != 0u, 0)) return NULL;
+        vst1q_u8(dst + 1u, last);
+    } else {
+        const uint8x16_t first = vld1q_u8(bytes);
+        if (__builtin_expect(vmaxvq_u8(vorrq_u8(js_needs_escape(first), js_needs_escape(last))) != 0u, 0)) return NULL;
+        vst1q_u8(dst + 1u, first);
+        vst1q_u8(dst + 1u + len - 16u, last);
+    }
+    dst[0] = '"';
+    memcpy(dst + 1u + len, "\",", 2u);
+    return dst + len + 3u;
+#else
+    uint32_t escPos;
+    dst = js_emit_quoted_ascii_unchecked(dst, bytes, len, &escPos);
+    if (__builtin_expect(dst == NULL, 0)) return NULL;
+    *dst = ',';
     return dst + 1u;
+#endif
+}
+
+/* Writes a small integer. It can write 4 bytes after the sign. */
+static __attribute__((always_inline)) inline uint8_t *js_emit_smi(uint8_t *dst, uint32_t sv) {
+    const int32_t i = (int32_t)sv >> 3;
+    const uint32_t v = i < 0 ? 0u - (uint32_t)i : (uint32_t)i;
+    *dst = '-';
+    dst += i < 0;
+    if (__builtin_expect(v >= 10000u, 0)) return js_emit_long_u64(dst, v);
+    uint16_t high, low;
+    memcpy(&high, CH_DIGITS2 + v / 100u * 2u, 2u);
+    memcpy(&low, CH_DIGITS2 + v % 100u * 2u, 2u);
+    /* No branch for the number of digits, because it changes from one number to the next. */
+    const uint32_t digits = 1u + (v > 9u) + (v > 99u) + (v > 999u);
+    const uint32_t text = ((uint32_t)high | ((uint32_t)low << 16)) >> (32u - digits * 8u);
+    memcpy(dst, &text, 4u);
+    return dst + digits;
+}
+
+/* The text of the values with the tag CH_STAG_IMMEDIATE, by number: no value, undefined, null, false, true. */
+static const char js_immediate_text[8][8] = { "null,", "null,", "null,", "false,", "true,", "null,", "null,", "null," };
+
+static __attribute__((always_inline)) inline uint8_t *js_emit_immediate(uint8_t *dst, uint32_t sv) {
+    memcpy(dst, js_immediate_text[(sv >> 3) & 7u], 8u);
+    return dst + 5u + (sv == CH_SV_FALSE);
+}
+
+static inline uint32_t js_read_overflow_slot(const uint8_t *cage, uint32_t objOff, uint32_t index) {
+    uint32_t overflow, len, sv = CH_SV_EMPTY;
+    memcpy(&overflow, cage + objOff + offsetof(ChObjectCell, overflow), sizeof(overflow));
+    if (overflow == 0) return sv;
+    memcpy(&len, cage + overflow + offsetof(ChSmallValueArrayCell, len), sizeof(len));
+    if (index < len) memcpy(&sv, cage + overflow + sizeof(ChSmallValueArrayCell) + index * 4u, sizeof(sv));
+    return sv;
+}
+
+/* True when the buffer is still the same and has room for the next value after `dst`. */
+static __attribute__((always_inline)) inline int js_has_same_room(const JsonStringifier *s, const uint8_t *dst, const uint8_t *limit) {
+    return dst != NULL && limit == s->buf + s->cap - CH_JSON_PROP_ROOM && dst <= limit;
+}
+
+/* Writes a plain object, or a plain array when `desc` is NULL, without indentation at `dst`. Returns the end of
+ * the text, or NULL for an error. The plain objects and arrays inside it get a frame and no call.
+ *
+ * The text always has a comma after a value, and the end of the object or the array replaces it. s->len and
+ * s->stack are not correct while this function runs: the functions that it calls set them. After a host call,
+ * js_finish_compact writes everything that is left.
+ * @ref LLP 0003#json-stringify -- why the search for a cycle can be late */
+static __attribute__((noinline)) uint8_t *js_write_compact(JsonStringifier *s, uint8_t *dst, uint32_t off, const ChJsonShapeDesc *desc) {
+    const uint32_t base = s->stackCount, hostCalls = s->hostCalls;
+    if (__builtin_expect(base >= CH_JSON_MAX_DEPTH || (base >= 24u && js_native_stack_is_low(s)), 0)) {
+        /* js_push_stack finds a cycle first, and it also has a limit for the native stack. */
+        if (js_push_stack(s, CH_PTAG_OBJECT | (uint64_t)off)) js_set_err(s, CH_JSON_ERR_DEPTH, "Maximum call stack size exceeded");
+        return NULL;
+    }
+    JsonFrame frames[CH_JSON_FRAMES];
+    JsonFrame *f = frames;
+    JsonFrame *const lastFrame = frames + (CH_JSON_MAX_DEPTH - base < CH_JSON_FRAMES ? CH_JSON_MAX_DEPTH - base : CH_JSON_FRAMES) - 1u;
+    const uint8_t *const cage = s->vm->cageBase;
+    if (__builtin_expect((size_t)(s->buf + s->cap - dst) < CH_JSON_PROP_ROOM, 0) &&
+        (dst = js_make_room(s, dst, CH_JSON_PROP_ROOM)) == NULL) {
+        return NULL;
+    }
+    uint8_t *limit = s->buf + s->cap - CH_JSON_PROP_ROOM;
+    ChJsonShapeSlot *elementSlot = &ch_json_no_slot;
+    ChJsonPropDesc *pd, *pdEnd;
+    const uint32_t *slots, *el, *elEnd;
+    uint32_t inlineCount, sv, childOff;
+    const ChJsonShapeDesc *childDesc;
+
+open:
+    if (desc == NULL) goto openArray;
+    if (__builtin_expect(!desc->allAsciiKeys, 0)) s->isAscii = 0;
+    *dst++ = '{';
+    pd = desc->props;
+    pdEnd = pd + desc->propCount;
+
+properties: {
+    ChCellHeader header;
+    memcpy(&header, cage + off, sizeof(header));
+    inlineCount = header.aux;
+    slots = (const uint32_t *)(cage + off + sizeof(ChObjectCell));
+}
+    for (; pd != pdEnd; pd++) {
+        const uint32_t quotedLen = pd->quotedLen;
+        if (__builtin_expect(dst + quotedLen > limit, 0)) {
+            f->off = off;
+            dst = js_make_room_in(s, dst, (size_t)quotedLen + CH_JSON_PROP_ROOM, frames, base, f);
+            if (dst == NULL) return NULL;
+            limit = s->buf + s->cap - CH_JSON_PROP_ROOM;
+        }
+        /* The key comes first, but it counts only when JSON does not leave out the value. */
+        const uint8_t *const key = pd->quotedKey;
+        memcpy(dst, key, 16u);
+        for (uint32_t i = 16u; __builtin_expect(i < quotedLen, 0); i += 16u) memcpy(dst + i, key + i, 16u);
+        uint8_t *const at = dst + quotedLen;
+        const uint32_t slot = pd->slot;
+        if (__builtin_expect(slot < inlineCount, 1)) {
+            memcpy(&sv, slots + slot, sizeof(sv));
+        } else {
+            sv = js_read_overflow_slot(cage, off, slot - inlineCount);
+        }
+        switch (sv & CH_STAG_MASK) {
+            case CH_STAG_SMI:
+                dst = js_emit_smi(at, sv);
+                break;
+            case CH_STAG_STRING: {
+                uint8_t *const next = js_emit_short_string(at, cage + (sv & ~7u));
+                if (__builtin_expect(next == NULL, 0)) {
+                    dst = js_write_string_at(s, at, sv);
+                    if (__builtin_expect(js_has_same_room(s, dst, limit), 1)) continue;
+                    goto afterProperty;
+                }
+                dst = next;
+                continue;
+            }
+            case CH_STAG_BOXED_DOUBLE:
+                dst = js_emit_boxed_double(at, cage + (sv & ~7u));
+                break;
+            case CH_STAG_IMMEDIATE:
+                if (sv != CH_SV_UNDEFINED && sv != CH_SV_EMPTY) dst = js_emit_immediate(at, sv);
+                continue;
+            case CH_STAG_HOST_CAP:
+                dst = js_emit_immediate(at, CH_SV_NULL);
+                continue;
+            case CH_STAG_OBJECT: {
+                ChCellHeader child;
+                memcpy(&child, cage + sv, sizeof(child));
+                childOff = sv;
+                childDesc = NULL;
+                if (__builtin_expect(child.kind == CH_CELL_OBJECT, 1)) childDesc = js_child_desc(s, cage, &pd->child, sv, child.extra);
+                if (__builtin_expect(childDesc != NULL || (child.kind == CH_CELL_ARRAY && js_is_plain_array(s, cage, sv, child.flags)), 1)) {
+                    dst = at;
+                    f->at = pd + 1;
+                    f->end = pdEnd;
+                    f->desc = desc;
+                    f->off = off;
+                    goto descend;
+                }
+            } /* fall through */
+            default:
+                f->at = pd + 1;
+                f->off = off;
+                dst = js_write_special_at(s, dst, frames, base, f, sv);
+                goto afterProperty;
+        }
+        *dst++ = ',';
+        continue;
+
+    afterProperty:
+        f->at = pd + 1;
+        f->end = pdEnd;
+        f->desc = desc;
+        f->off = off;
+        goto written;
+    }
+    dst -= dst[-1] == ',';
+    *dst++ = '}';
+
+closed:
+    if (f == frames) {
+        s->stackCount = base;
+        return dst;
+    }
+    *dst++ = ',';
+    f--;
+resume:
+    off = f->off;
+    desc = f->desc;
+    if (desc != NULL) {
+        pd = (ChJsonPropDesc *)(uintptr_t)f->at;
+        pdEnd = (ChJsonPropDesc *)(uintptr_t)f->end;
+        goto properties;
+    }
+    el = (const uint32_t *)f->at;
+    elEnd = (const uint32_t *)f->end;
+    goto elements;
+
+descend: /* The object or array at `childOff` needs a frame. *f is complete. */
+    if (__builtin_expect(f == lastFrame, 0)) {
+        dst = js_write_nested_at(s, dst, frames, base, f, childOff, childDesc);
+        goto written;
+    }
+    f++;
+    off = childOff;
+    desc = childDesc;
+    goto open;
+
+written: /* A function wrote a value of the object or the array in *f. */
+    if (__builtin_expect(dst == NULL, 0)) return NULL;
+    if (__builtin_expect(s->hostCalls != hostCalls, 0)) return js_finish_compact(s, dst, frames, base, f);
+    if (__builtin_expect(!js_has_same_room(s, dst, limit), 0)) {
+        dst = js_make_room_in(s, dst, CH_JSON_PROP_ROOM, frames, base, f);
+        if (dst == NULL) return NULL;
+        limit = s->buf + s->cap - CH_JSON_PROP_ROOM;
+    }
+    goto resume;
+
+openArray: {
+    uint32_t len;
+    memcpy(&len, cage + off + offsetof(ChCellHeader, extra), sizeof(len));
+    *dst++ = '[';
+    f->desc = NULL;
+    f->off = off;
+    f->len = len;
+    el = elEnd = (const uint32_t *)cage;
+    if (__builtin_expect(len != 0u, 1)) {
+        el = js_dense_elements(s, off, len);
+        if (__builtin_expect(el == NULL, 0)) {
+            f->at = f->end = cage;
+            dst = js_write_elements_at(s, dst, frames, base, f, 0u);
+            goto written;
+        }
+        elEnd = el + len;
+    }
+}
+
+elements:
+    for (; el != elEnd; el++) {
+        if (__builtin_expect(dst > limit, 0)) {
+            dst = js_make_room_in(s, dst, CH_JSON_PROP_ROOM, frames, base, f);
+            if (dst == NULL) return NULL;
+            limit = s->buf + s->cap - CH_JSON_PROP_ROOM;
+        }
+        memcpy(&sv, el, sizeof(sv));
+        switch (sv & CH_STAG_MASK) {
+            case CH_STAG_SMI:
+                dst = js_emit_smi(dst, sv);
+                break;
+            case CH_STAG_STRING: {
+                uint8_t *const next = js_emit_short_string(dst, cage + (sv & ~7u));
+                if (__builtin_expect(next == NULL, 0)) {
+                    dst = js_write_string_at(s, dst, sv);
+                    if (__builtin_expect(js_has_same_room(s, dst, limit), 1)) continue;
+                    f->at = el + 1;
+                    f->end = elEnd;
+                    goto written;
+                }
+                dst = next;
+                continue;
+            }
+            case CH_STAG_BOXED_DOUBLE:
+                dst = js_emit_boxed_double(dst, cage + (sv & ~7u));
+                break;
+            case CH_STAG_IMMEDIATE:
+                if (__builtin_expect(sv == CH_SV_EMPTY, 0) && !js_hole_is_undefined(s, off, f->len - (uint32_t)(elEnd - el))) goto otherElements;
+                dst = js_emit_immediate(dst, sv);
+                continue;
+            case CH_STAG_HOST_CAP:
+                dst = js_emit_immediate(dst, CH_SV_NULL);
+                continue;
+            case CH_STAG_OBJECT: {
+                ChCellHeader child;
+                memcpy(&child, cage + sv, sizeof(child));
+                childOff = sv;
+                childDesc = NULL;
+                if (__builtin_expect(child.kind == CH_CELL_OBJECT, 1)) childDesc = js_child_desc(s, cage, &elementSlot, sv, child.extra);
+                if (__builtin_expect(childDesc != NULL || (child.kind == CH_CELL_ARRAY && js_is_plain_array(s, cage, sv, child.flags)), 1)) {
+                    f->at = el + 1;
+                    f->end = elEnd;
+                    goto descend;
+                }
+                if (s->status != CH_JSON_OK) return NULL;
+            } /* fall through */
+            default:
+            otherElements:
+                f->at = f->end = cage;
+                dst = js_write_elements_at(s, dst, frames, base, f, f->len - (uint32_t)(elEnd - el));
+                goto written;
+        }
+        *dst++ = ',';
+    }
+    dst -= dst[-1] == ',';
+    *dst++ = ']';
+    goto closed;
 }
 
 static int js_write_object_desc(JsonStringifier *s, uint64_t objVal, ChJsonShapeDesc *desc) {
     if (__builtin_expect(s->spaceLen == 0, 1)) {
-        uint8_t *const end = js_write_object_compact(s, s->buf + s->len, (uint32_t)objVal, desc);
+        uint8_t *const end = js_write_compact(s, s->buf + s->len, (uint32_t)objVal, desc);
         if (__builtin_expect(end == NULL, 0)) return 0;
         s->len = (size_t)(end - s->buf);
         return 1;
@@ -3662,8 +3929,9 @@ int32_t ch_json_stringify(
     s.depth = 0;
     s.hostCalls = 0;
     memset(s.cleanProtos, 0, sizeof(s.cleanProtos));
+    s.lastCleanProto = s.lastCleanArrayProto = 0;
+    s.stackLimit = 0;
     s.stack = s.inlineStack;
-    memset(s.inlineStack, 0, CH_JSON_NEAR_DEPTH * sizeof(uint64_t));
     s.stackCount = 0;
     s.stackCap = 64u;
     s.errBuf = errBuf;
@@ -3703,7 +3971,7 @@ int32_t ch_json_stringify(
         if (desc) {
             wroteRoot = 1;
             (void)js_write_object_desc(&s, rootVal, desc);
-        } else if (hdr.kind == CH_CELL_ARRAY && js_is_plain_array(&s, (uint32_t)rootVal, hdr.flags)) {
+        } else if (hdr.kind == CH_CELL_ARRAY && js_is_plain_array(&s, vm->cageBase, (uint32_t)rootVal, hdr.flags)) {
             wroteRoot = 1;
             (void)js_write_array(&s, rootVal);
         } else if (s.status == CH_JSON_OK) {

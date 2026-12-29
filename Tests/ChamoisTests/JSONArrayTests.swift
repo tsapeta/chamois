@@ -5,7 +5,7 @@ import ChamoisCore
 import ChamoisVM
 import Testing
 
-// `JSON.stringify` of arrays, which the C writer writes directly (`js_write_array_compact`): random trees with
+// `JSON.stringify` of arrays, which the C writer writes directly (`js_write_compact`): random trees with
 // elements of all kinds, against a second writer in JavaScript, each place in the output buffer, cycles, arrays
 // that `toJSON` methods change in the middle, and holes. The expected string comes from Node.js.
 private let jsonArrayScript = #"""

@@ -74,9 +74,16 @@ For all other values, `js_write_general` calls the host (`ChJsonHostOps`): `getP
 
 Script code in a host call can change each object that a writer is in the middle of, and a GC can move it. After a host call, a writer reads its object again from the rooted stack. When the shape of the object is different, the slots of the descriptor are not correct (a dictionary shape uses the slot of a deleted property again), so the writer reads the other properties by name. When an array is not dense now, the writer reads its other elements by index.
 
-Two functions write the text without indentation: `js_write_object_compact` and `js_write_array_compact`. They keep the end of the text in a register, and they write numbers, strings, and plain objects and arrays without a call for each value. `js_write_array_compact` stops at the first element that needs the host, and after an element whose text needed a host call. Then `js_write_array_elements` writes the other elements, because it reads the array again after each host call. A hole is `null` only when no prototype has an element with that index (`ch_number_key_absent`), else the host reads it.
+`js_write_compact` writes the text without indentation. Plain objects and arrays inside each other need no call: the function has 8 frames (`JsonFrame`), and it calls itself only for the next level. Its rules are:
 
-Each object and array that a writer is in is on the stack `JsonStringifier.stack`, for the search for cycles and as a GC root. `js_push_stack` compares a new object with the first 8 entries at once, also with entries that are not in use now. So an equal entry is not always a cycle, and `js_push_stack_general` looks at the used entries again.
+1. The end of the text is in a register. Before each property and each element, the buffer has room for the key, for the longest value that the function writes itself, and for the ends of all its frames (`CH_JSON_PROP_ROOM`).
+2. Each value has a comma after it, and the end of the object or the array replaces the last comma. The key comes before the check of the value: a value that JSON leaves out does not move the end of the text, so the next key replaces its key.
+3. `ChJsonPropDesc.child` keeps the cache entry of the last plain object in a property. When the next object there has the same shape (`plainShapeId`), it needs no search in the cache. The entry can get a different shape later, so the id is compared each time.
+4. An element that needs the host ends the direct path of its array, and `js_write_array_elements` writes the other elements, because it reads the array again after each host call. After a host call in a value, `js_finish_compact` writes everything that is left in all frames with the general functions.
+
+A hole is `null` only when no prototype has an element with that index (`ch_number_key_absent`), else the host reads it.
+
+The objects and arrays that a writer is in are on the stack `JsonStringifier.stack`, for the search for cycles and as GC roots. The general functions add each of them (`js_push_stack`). `js_write_compact` adds its frames only when something needs them (`js_sync_stack`): before a host call, before it calls itself, and when the buffer grows. So it finds a cycle late, and it can write a part of the text some times before. This is correct, because the text is not used after the error, and because the search always comes before the next host call: script code never runs a second time for the same object.
 
 ## JSON in C
 
