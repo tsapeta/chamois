@@ -480,7 +480,7 @@ public enum ClangAOTDriver {
         extern "C" {
         #endif
 
-        /* Matches .chbc bytecode hash 0x\(String(moduleHash, radix: 16)) (\(functionCount) functions). */
+        /* Compiled from the bytecode with the hash 0x\(String(moduleHash, radix: 16)) (\(functionCount) functions). */
         extern const ChAotModule \(symbolPrefix)_module;
 
         #ifdef __cplusplus

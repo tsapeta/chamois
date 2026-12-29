@@ -119,7 +119,7 @@ enum AllocLoopOpt {
                     case .object(_, let ep, _, _, _): endPc = ep
                     case .doubleArray(_, let ep, _, _, _): endPc = ep
                     case .svArray(_, let ep, _, _, _): endPc = ep
-                    case .closure(_, let ep, _, _, _, _): endPc = ep
+                    case .closure(_, let ep, _, _, _, _, _): endPc = ep
                     }
                     // Skip all instructions covered by the fused literal
                     while k < jmpIdx && insts[k].pc < endPc { k += 1 }
@@ -270,7 +270,7 @@ enum AllocLoopOpt {
                             }
                             allRead.insert(e.valReg)
                         }
-                    case .closure(_, _, let dstReg, _, _, let upvals):
+                    case .closure(_, _, let dstReg, _, _, _, let upvals):
                         allWritten.insert(dstReg)
                         for u in upvals { allRead.insert(u.srcReg) }
                     }
@@ -644,7 +644,7 @@ enum AllocLoopOpt {
                                 if loopCarriedSet.contains(ci.a) && disqualified.insert(ci.a).inserted { changed = true }
                             }
                         }
-                    case .closure(_, _, let dstReg, let fnId, _, let upvals):
+                    case .closure(_, _, let dstReg, _, let fnId, _, let upvals):
                         regIsInt.remove(dstReg)
                         knownCl[dstReg] = (fnId, upvals.map { $0.srcReg })
                         if loopCarriedSet.contains(dstReg) && disqualified.insert(dstReg).inserted { changed = true }
@@ -737,6 +737,7 @@ enum AllocLoopOpt {
     static func emitFastLoop(
         _ loop: FastAllocLoop,
         curFnId: Int,
+        linked: Bool,
         nregs: Int,
         liveAfter: AOTEmitter.RegSet,
         liveAtStart: AOTEmitter.RegSet,
@@ -822,9 +823,17 @@ enum AllocLoopOpt {
                     out += "        if (__builtin_expect(ics[\(f.icIdx)].entries[0].kindEpoch != _addKe || ics[\(f.icIdx)].entries[0].shapeId != _fsh_\(spc) || ics[\(f.icIdx)].entries[0].slot != \(fi)u, 0)) break;\n"
                     out += "        _fsh_\(spc) = ics[\(f.icIdx)].entries[0].aux;\n"
                 }
-            } else if case .closure(let spc, _, _, let localFnId, _, let upvals) = loop.fusedLiterals[ins.pc] {
-                out += "        const uint32_t _clGfn_\(spc) = (_curFnId - \(curFnId)u) + \(localFnId)u;\n"
-                out += "        if (__builtin_expect(vm->funcs[_clGfn_\(spc)].numUpvalues != \(upvals.count)u, 0)) break;\n"
+            } else if case .closure(let spc, _, _, let bx, let localFnId, _, let upvals) = loop.fusedLiterals[ins.pc] {
+                if linked {
+                    out += "        const uint32_t _clGfn_\(spc) = ch_aot_closure_target(vm, _curFnId, \(bx)u);\n"
+                    // The loop can contain the code of the closure (`knownClosure`), without a check at the call.
+                    if loop.inlineLeaves.contains(where: { $0.fnId == localFnId }) {
+                        out += "        if (__builtin_expect(_clGfn_\(spc) != (_curFnId - \(curFnId)u) + \(localFnId)u, 0)) break;\n"
+                    }
+                } else {
+                    out += "        const uint32_t _clGfn_\(spc) = (_curFnId - \(curFnId)u) + \(localFnId)u;\n"
+                    out += "        if (__builtin_expect(vm->funcs[_clGfn_\(spc)].numUpvalues != \(upvals.count)u, 0)) break;\n"
+                }
             }
         }
 
@@ -919,7 +928,7 @@ enum AllocLoopOpt {
                 if loop.internalLabels.contains(ins.pc) { simCl.removeAll() }
                 if let fused = loop.fusedLiterals[ins.pc] {
                     switch fused {
-                    case .closure(_, _, let dstReg, let fnId, _, let upvals):
+                    case .closure(_, _, let dstReg, _, let fnId, _, let upvals):
                         simCl[dstReg] = (fnId, upvals.map { $0.srcReg })
                     case .object(_, _, let objReg, _, _): simCl.removeValue(forKey: objReg)
                     case .doubleArray(_, _, let arrReg, _, _), .svArray(_, _, let arrReg, _, _): simCl.removeValue(forKey: arrReg)
@@ -1038,7 +1047,7 @@ enum AllocLoopOpt {
                     into: &out
                 )
                 writeGeneral(dstReg)
-                if case .closure(_, _, _, let localFnId, _, let upvals) = fused {
+                if case .closure(_, _, _, _, let localFnId, _, let upvals) = fused {
                     knownClosure[dstReg] = (localFnId, upvals.map { $0.srcReg })
                 }
                 idx += 1
@@ -2061,7 +2070,7 @@ enum AllocLoopOpt {
             out += "            }\n"
             return arrReg
 
-        case .closure(let spc, _, let dstReg, _, let clFlags, let upvals):
+        case .closure(let spc, _, let dstReg, _, _, let clFlags, let upvals):
             out += "            {\n"
             out += "                uint32_t _usvs[\(max(upvals.count, 1))];\n"
             // An upvalue read from dstReg is the new closure itself (SET_CL_UPVAL runs after

@@ -113,7 +113,7 @@ extension JSVM {
     /// active keeps its ip in the raw code (`ch_ip_in_code` in `Dispatch.c`). The copy has the
     /// same length and the same instruction starts, so the index is valid for the two.
     func rawCodePc(fnId: Int, ip: UnsafePointer<UInt32>) -> Int? {
-        guard let (mod, localId) = resolveFunctionOrigin(fnId),
+        guard fnId >= 0, let (mod, localId) = resolveFunctionCode(UInt32(truncatingIfNeeded: fnId)),
               case .mapped(let img) = mod.backing,
               localId >= 0 && localId < mod.functionCount else { return nil }
         let d = img.funcDesc(at: localId)

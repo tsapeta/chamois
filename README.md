@@ -119,7 +119,8 @@ swift run -c release chamois --old-mb 16 --max-old-mb 512 examples/typed_aot.ts
 # Refuse `eval` and the `Function` constructors (they are on by default)
 swift run -c release chamois --disallow-code-generation-from-strings examples/typed_aot.ts
 
-# Build a statically linked C11 AOT archive with PGO and size optimization
+# Build a statically linked C11 AOT archive with PGO and size optimization.
+# It also works with later versions of app.chbc (over-the-air updates): functions that did not change run natively.
 swift run -c release chamois compile-aot examples/typed_aot.ts -o libapp_aot.a --pgo app.cpuprofile --aot-size --emit-chbc
 
 # Inspect generated C11 AOT code or start the interactive REPL

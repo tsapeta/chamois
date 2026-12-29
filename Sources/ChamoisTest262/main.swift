@@ -1448,6 +1448,7 @@ func runSingleTest(
     relPath: String,
     compiledHarness: [String: BytecodeModule],
     useAOT: Bool,
+    linkedAOT: Bool,
     useJIT: Bool,
     fuelLimit: Int64
 ) -> TestOutcome {
@@ -1578,10 +1579,13 @@ func runSingleTest(
             }
         } else if let bc {
             let canonicalPath = URL(fileURLWithPath: path).standardizedFileURL.path
-            let loaded = try vm.loadModule(bc, sourceURL: canonicalPath)
+            // Linked AOT code attaches only to file-mapped modules.
+            let loaded = try linkedAOT
+                ? vm.loadMappedModule(bc.serialized().withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: false) }, sourceURL: canonicalPath)
+                : vm.loadModule(bc, sourceURL: canonicalPath)
             if useAOT {
                 let sym = "t262_" + String(abs(relPath.hashValue))
-                let lib = try ClangAOTDriver.compileAndLoad(bc, options: AOTEmitOptions(symbolPrefix: sym))
+                let lib = try ClangAOTDriver.compileAndLoad(bc, options: AOTEmitOptions(symbolPrefix: sym, linked: linkedAOT))
                 keepAotLib = lib
                 try vm.registerAOTModule(lib.modulePointer, for: loaded)
                 _ = try vm.run(loaded)
@@ -1678,6 +1682,7 @@ var filterSubstr: String? = nil
 var showTopFailures = 15
 var showSampleFails = 0
 var useAOT = false
+var linkedAOT = false
 var useJIT = false
 var fuelLimit: Int64 = 80_000_000
 var excludeSubstrs: [String] = []
@@ -1700,6 +1705,9 @@ while argIdx < args.count {
         argIdx += 1; if argIdx < args.count { showSampleFails = Int(args[argIdx]) ?? 10 }
     case "--aot":
         useAOT = true
+    case "--aot-linked":
+        useAOT = true
+        linkedAOT = true
     case "--jit":
         useJIT = true
     case "--fuel":
@@ -1759,6 +1767,7 @@ if let hFiles = try? fm.contentsOfDirectory(atPath: harnessDir) {
 let testBase = (test262Root as NSString).appendingPathComponent("test")
 let finalHarness = compiledHarness
 let finalUseAOT = useAOT
+let finalLinkedAOT = linkedAOT
 let finalUseJIT = useJIT
 let finalFuel = fuelLimit
 
@@ -1807,6 +1816,7 @@ for suite in suites {
             relPath: snapshotFiles[i].rel,
             compiledHarness: finalHarness,
             useAOT: finalUseAOT,
+            linkedAOT: finalLinkedAOT,
             useJIT: finalUseJIT,
             fuelLimit: finalFuel
         )

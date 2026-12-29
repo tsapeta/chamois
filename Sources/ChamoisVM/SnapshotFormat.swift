@@ -1671,8 +1671,10 @@ private extension JSVM {
             w.writeU32(orig.modIndex)
             w.writeU32(orig.localId)
             w.writeU32(fm.codeLen)
-            w.writeU32(fm.numStrings)
-            w.writeU32(fm.atomMapCount)
+            // The restored VM has no native code, and runs the code of the module that has the function.
+            // @ref LLP 0004#linked-aot -- the entry can have the tables of an AOT library
+            w.writeU32(UInt32(loadedModules[Int(orig.modIndex)].stringCount))
+            w.writeU32(UInt32(loadedModules[Int(orig.modIndex)].atomCount))
             w.writeU16(fm.numRegs)
             w.writeU16(fm.numParams)
             w.writeU16(fm.numUpvalues)
@@ -2605,6 +2607,7 @@ private extension JSVM {
         }
 
         loadedModules = restoredModules
+        linkedModules = []
         let mappedModIdxs = try r.readU32Array()
         mappedModules = mappedModIdxs.compactMap { idx in
             Int(idx) < restoredModules.count ? restoredModules[Int(idx)] : nil

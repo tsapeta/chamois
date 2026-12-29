@@ -86,7 +86,7 @@ extension JSVM {
             vm.syncFromC()
             vm.hasPendingJSException = false
             guard let fp = state!.pointee.fp else { return CH_DISPATCH_THROW }
-            guard let (mod, _) = vm.resolveFunctionOrigin(fp.pointee.fnId) else { return CH_DISPATCH_THROW }
+            guard let (mod, _) = vm.resolveFunctionCode(fp.pointee.fnId) else { return CH_DISPATCH_THROW }
             let i = Int(strIdx)
             guard i >= 0 && i < mod.stringCount else { return CH_DISPATCH_THROW }
             let cached = mod.strPoolBuf[i]
@@ -964,7 +964,7 @@ extension JSVM {
             vm.syncFromC()
             vm.hasPendingJSException = false
             guard let fp = state!.pointee.fp,
-                  let (mod, _) = vm.resolveFunctionOrigin(fp.pointee.fnId) else {
+                  let (mod, _) = vm.resolveFunctionCode(fp.pointee.fnId) else {
                 return CH_DISPATCH_THROW
             }
             do {
@@ -981,7 +981,7 @@ extension JSVM {
             vm.syncFromC()
             vm.hasPendingJSException = false
             guard let fp = state!.pointee.fp,
-                  let (mod, _) = vm.resolveFunctionOrigin(fp.pointee.fnId) else {
+                  let (mod, _) = vm.resolveFunctionCode(fp.pointee.fnId) else {
                 return CH_DISPATCH_THROW
             }
             do {

@@ -1428,7 +1428,7 @@ typedef struct {
 /* Returned only by chamois_jsi_call_fast: the call was not started; take the Swift call path. */
 #define CH_DISPATCH_FALLBACK    (-1)
 
-#define CH_AOT_ABI_VERSION      7u
+#define CH_AOT_ABI_VERSION      8u
 #define CH_AOT_MAX_DEPTH        256u
 /* Values that stay free above `regEnd`: a call can write this many values above the registers of the
  * callee, because it copies arguments and fills registers four at a time (`ch_tc_init_call_regs`). */
@@ -2575,6 +2575,17 @@ void ch_json_drop_dict_descs(ChVmState *vm);
 /* Fast ARM64 NEON UTF-8 -> UTF-16 code unit length (caches result in ChStringInlineCell.pad) */
 uint32_t ch_string_utf16_len(uint8_t *cage, uint32_t strOff);
 
+/* Connects the functions of an AOT module to single functions of a bundle. Entry i of the lists is for
+ * entry i of ChAotModule.functions. */
+// @ref LLP 0004#linked-aot -- native code that stays usable when an update changes other functions
+typedef struct {
+    const uint64_t *image;           /* the compiled functions with their tables and hashes, as a .chbc file */
+    uint64_t imageSize;              /* in bytes */
+    uint32_t sourceFunctionCount;    /* the number of functions of the bundle that was compiled */
+    const uint32_t *sourceFunctions; /* the ids of the functions in that bundle */
+    const uint32_t *hashRanks;       /* how many functions with a smaller id in that bundle have the same hash */
+} ChAotLinkInfo;
+
 /* Descriptor exported by every AOT-compiled C11 module */
 typedef struct {
     uint32_t abiVersion;
@@ -2582,6 +2593,7 @@ typedef struct {
     uint64_t moduleHash;
     const ChAotFn *functions;
     const ChAotRegFn *regFunctions;
+    const ChAotLinkInfo *link;       /* NULL when the ids of the functions are those of the bundle */
 } ChAotModule;
 
 /* Process-wide registry for statically linked AOT modules (zero-dlopen iOS / embedded AOT).
@@ -2591,6 +2603,8 @@ void chamois_register_static_aot_module(const ChAotModule *mod);
 void chamois_unregister_static_aot_module(const ChAotModule *mod);
 const ChAotModule *chamois_find_static_aot_module(uint64_t moduleHash, uint32_t numFunctions);
 uint32_t chamois_static_aot_module_count(void);
+/* Writes up to `cap` registered modules to `out` and returns their number. */
+uint32_t chamois_list_static_aot_modules(const ChAotModule **out, uint32_t cap);
 
 /* C interpreter entry point (tail-call threaded on Clang arm64/x86_64, computed-goto fallback) */
 int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet);
@@ -3497,6 +3511,47 @@ static inline int ch_sv_to_f64_fast(const uint8_t *cage, uint32_t sv, double *ou
         return 1;
     }
     return 0;
+}
+
+/* Resolves a possibly-unmaterialized closure fnId to its dense vm->funcs index if already
+ * materialized, without writing or invoking Swift. Returns UINT32_MAX if still unmaterialized. */
+static inline uint32_t ch_resolve_dense_fn_id(const ChVmState *vm, uint32_t fnId) {
+    if (__builtin_expect((fnId & CH_UNMAT_FN_BIT) == 0u, 1)) {
+        return fnId < vm->numFuncs ? fnId : UINT32_MAX;
+    }
+    const uint32_t mappedIdx = fnId & ~CH_UNMAT_FN_BIT;
+    if (__builtin_expect(mappedIdx < vm->mappedSlotCount && vm->mappedFuncSlots != NULL, 1)) {
+        const uint32_t slot = vm->mappedFuncSlots[mappedIdx];
+        if (slot != 0u) return slot - 1u;
+    }
+    return UINT32_MAX;
+}
+
+/* The function id for a closure that `NEW_CLOSURE` with operand `bx` makes in the function `curFnId`: the
+ * dense id when the function has one, as in ch_new_closure_fast. */
+static inline uint32_t ch_aot_closure_target(const ChVmState *vm, uint32_t curFnId, uint32_t bx) {
+    const uint32_t fnId = vm->funcs[curFnId].closureBase + bx;
+    const uint32_t dense = ch_resolve_dense_fn_id(vm, fnId);
+    return dense != UINT32_MAX ? dense : fnId;
+}
+
+static inline int ch_mapped_closure_info(const ChVmState *vm, uint32_t localId, uint16_t *outNuv, uint8_t *outFlags) {
+    const uint8_t *p = vm->mappedFuncTable + (size_t)localId * 16u;
+    uint32_t w0;
+    memcpy(&w0, p, 4);
+    if (__builtin_expect((w0 & 0x80000000u) == 0u, 1)) {
+        uint32_t w3;
+        memcpy(&w3, p + 12, 4);
+        *outNuv = (uint16_t)((w3 >> 24) & 0x3Fu);
+        *outFlags = (uint8_t)((w0 >> 24) & 0x7Fu);
+        return 1;
+    }
+    const uint32_t ovIdx = w0 & 0x7FFFFFFFu;
+    if (__builtin_expect(vm->mappedFuncOverflow == NULL || ovIdx >= vm->mappedFuncOverflowCount, 0)) return 0;
+    const uint8_t *lp = vm->mappedFuncOverflow + (size_t)ovIdx * 48u;
+    memcpy(outNuv, lp + 42u, sizeof(uint16_t));
+    *outFlags = lp[46u];
+    return 1;
 }
 
 #if !defined(CH_AOT_MODULE)
@@ -4461,20 +4516,6 @@ static inline int ch_global_cache_get_fast(const ChVmState *vm, const uint8_t *c
     return 1;
 }
 
-/* Resolves a possibly-unmaterialized closure fnId to its dense vm->funcs index if already
- * materialized, without writing or invoking Swift. Returns UINT32_MAX if still unmaterialized. */
-static inline uint32_t ch_resolve_dense_fn_id(const ChVmState *vm, uint32_t fnId) {
-    if (__builtin_expect((fnId & CH_UNMAT_FN_BIT) == 0u, 1)) {
-        return fnId < vm->numFuncs ? fnId : UINT32_MAX;
-    }
-    const uint32_t mappedIdx = fnId & ~CH_UNMAT_FN_BIT;
-    if (__builtin_expect(mappedIdx < vm->mappedSlotCount && vm->mappedFuncSlots != NULL, 1)) {
-        const uint32_t slot = vm->mappedFuncSlots[mappedIdx];
-        if (slot != 0u) return slot - 1u;
-    }
-    return UINT32_MAX;
-}
-
 static inline int ch_mapped_is_plain_fn(const ChVmState *vm, uint32_t localId) {
     const uint8_t *p = vm->mappedFuncTable + (size_t)localId * 16u;
     uint32_t w0;
@@ -4487,25 +4528,6 @@ static inline int ch_mapped_is_plain_fn(const ChVmState *vm, uint32_t localId) {
     const uint32_t ovIdx = w0 & 0x7FFFFFFFu;
     if (vm->mappedFuncOverflow == NULL || ovIdx >= vm->mappedFuncOverflowCount) return 0;
     return vm->mappedFuncOverflow[(size_t)ovIdx * 48u + 47u] == 0u;
-}
-
-static inline int ch_mapped_closure_info(const ChVmState *vm, uint32_t localId, uint16_t *outNuv, uint8_t *outFlags) {
-    const uint8_t *p = vm->mappedFuncTable + (size_t)localId * 16u;
-    uint32_t w0;
-    memcpy(&w0, p, 4);
-    if (__builtin_expect((w0 & 0x80000000u) == 0u, 1)) {
-        uint32_t w3;
-        memcpy(&w3, p + 12, 4);
-        *outNuv = (uint16_t)((w3 >> 24) & 0x3Fu);
-        *outFlags = (uint8_t)((w0 >> 24) & 0x7Fu);
-        return 1;
-    }
-    const uint32_t ovIdx = w0 & 0x7FFFFFFFu;
-    if (__builtin_expect(vm->mappedFuncOverflow == NULL || ovIdx >= vm->mappedFuncOverflowCount, 0)) return 0;
-    const uint8_t *lp = vm->mappedFuncOverflow + (size_t)ovIdx * 48u;
-    memcpy(outNuv, lp + 42u, sizeof(uint16_t));
-    *outFlags = lp[46u];
-    return 1;
 }
 
 /* Reads logical slot `slot` (inline < aux, else overflow[slot - aux]) from a CH_CELL_OBJECT. */
@@ -6200,7 +6222,6 @@ static inline int ch_new_closure_fast(ChVmState *vm, uint32_t fnId, uint64_t *ou
         nuv = vm->funcs[fnId].numUpvalues;
         cFlags = vm->funcs[fnId].closureFlags;
     } else {
-#if !defined(CH_AOT_MODULE)
         const uint32_t mappedIdx = fnId & ~CH_UNMAT_FN_BIT;
         const uint32_t slot = (mappedIdx < vm->mappedSlotCount && vm->mappedFuncSlots != NULL)
             ? vm->mappedFuncSlots[mappedIdx] : 0u;
@@ -6220,9 +6241,6 @@ static inline int ch_new_closure_fast(ChVmState *vm, uint32_t fnId, uint64_t *ou
             if (__builtin_expect(nuv > 255u, 0)) return 0;
             cFlags = (uint8_t)(((dFlags & 2u) ? CH_FLAG_CLASS_CTOR : 0u) | ((dFlags & 16u) ? CH_FLAG_NON_CTOR : 0u));
         }
-#else
-        return 0;
-#endif
     }
     uint32_t sz = (uint32_t)(((sizeof(ChClosureCell) + (size_t)nuv * 4u) + 7u) & ~7u);
     uint32_t off = vm->nurseryPtr;

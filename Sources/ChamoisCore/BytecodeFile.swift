@@ -1086,6 +1086,12 @@ extension BytecodeModule {
 
     /// Serializes this module into a zero-copy-ready `.chbc` v2 binary image.
     public func serialized() -> [UInt8] {
+        serialized(functionHashes: functionHashes())
+    }
+
+    /// Serializes this module with the given hashes, one for each function (`functionHashes()`).
+    public func serialized(functionHashes hashes: [UInt64]) -> [UInt8] {
+        precondition(hashes.count == functions.count)
         let doneLocalAtom = atoms.firstIndex(of: "done").map { UInt32($0) } ?? UInt32.max
         let valueLocalAtom = atoms.firstIndex(of: "value").map { UInt32($0) } ?? UInt32.max
 
@@ -1299,7 +1305,6 @@ extension BytecodeModule {
             : 0
         // @ref LLP 0004#function-hashes -- native code of an older bundle finds its functions with these hashes
         let hashSecOff = debugLocalsSecOff + debugLocalsSecBytes
-        let hashes = functions.isEmpty ? [] : functionHashes()
         let hashSecBytes = hashes.isEmpty ? 0 : 16 + hashes.count * 8
         let totalBytes = hashSecOff + hashSecBytes + 8
 

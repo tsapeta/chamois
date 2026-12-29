@@ -25,6 +25,7 @@ public final class VMCheckpoint: @unchecked Sendable {
 
     // Cloned loaded modules & function metadata rebased onto this checkpoint's cloned modules.
     let modules: [LoadedModule]
+    let linkedModules: [LoadedModule]
     let mappedModuleIndices: [Int]
     let funcMetas: [ChFuncMeta]
     let funcOrigins: [ChFuncOrigin]
@@ -214,16 +215,9 @@ public final class VMCheckpoint: @unchecked Sendable {
         self.shapeSnapshot = vm.shapes.captureSnapshot()
 
         // Clone every loaded module and rebase ChFuncMeta pointers onto the cloned modules.
-        var clonedModules: [LoadedModule] = []
-        var cloneResults: [LoadedModule.CloneResult] = []
-        clonedModules.reserveCapacity(vm.loadedModules.count)
-        cloneResults.reserveCapacity(vm.loadedModules.count)
-        for mod in vm.loadedModules {
-            let res = try mod.cloneForSnapshot()
-            clonedModules.append(res.module)
-            cloneResults.append(res)
-        }
-        self.modules = clonedModules
+        let clones = try ClonedModules(vm.loadedModules, linkedModules: vm.linkedModules)
+        self.modules = clones.modules
+        self.linkedModules = clones.linkedModules
 
         var mappedIdxList: [Int] = []
         mappedIdxList.reserveCapacity(vm.mappedModules.count)
@@ -246,17 +240,7 @@ public final class VMCheckpoint: @unchecked Sendable {
                 fm.aotFn = nil
                 fm.pad0 &= ~UInt8(CH_FUNC_FLAG_JIT)
             }
-            let modIdx = Int(orig.modIndex)
-            if modIdx < cloneResults.count {
-                let cr = cloneResults[modIdx]
-                fm.code = cr.rebaseCode(fm.code)
-                fm.consts = cr.rebaseConsts(fm.consts)
-                fm.ics = cr.rebaseICs(fm.ics)
-                fm.strPool = UnsafePointer(cr.module.strPoolBuf)
-                fm.atomMap = UnsafePointer(cr.module.atomMapBuf)
-                fm.litBuf = cr.module.litBufPtr.map { UnsafePointer($0) }
-            }
-            metas.append(fm)
+            metas.append(clones.rebase(fm, id: i, origin: orig))
         }
         self.funcMetas = metas
         self.funcOrigins = origins
@@ -579,16 +563,10 @@ extension JSVM {
             .assumingMemoryBound(to: UInt32.self)
 
         // 4. Clone checkpoint modules into this VM and rebase ChFuncMeta pointers.
-        var restoredModules: [LoadedModule] = []
-        var cloneResults: [LoadedModule.CloneResult] = []
-        restoredModules.reserveCapacity(cp.modules.count)
-        cloneResults.reserveCapacity(cp.modules.count)
-        for mod in cp.modules {
-            let res = try mod.cloneForSnapshot()
-            restoredModules.append(res.module)
-            cloneResults.append(res)
-        }
+        let clones = try ClonedModules(cp.modules, linkedModules: cp.linkedModules)
+        let restoredModules = clones.modules
         loadedModules = restoredModules
+        linkedModules = clones.linkedModules
         mappedModules = cp.mappedModuleIndices.compactMap { idx in
             idx < restoredModules.count ? restoredModules[idx] : nil
         }
@@ -601,17 +579,7 @@ extension JSVM {
         for i in 0..<fCount {
             let orig = cp.funcOrigins[i]
             funcOriginsPtr[i] = orig
-            var fm = cp.funcMetas[i]
-            let modIdx = Int(orig.modIndex)
-            if modIdx < cloneResults.count {
-                let cr = cloneResults[modIdx]
-                fm.code = cr.rebaseCode(fm.code)
-                fm.consts = cr.rebaseConsts(fm.consts)
-                fm.ics = cr.rebaseICs(fm.ics)
-                fm.strPool = UnsafePointer(cr.module.strPoolBuf)
-                fm.atomMap = UnsafePointer(cr.module.atomMapBuf)
-                fm.litBuf = cr.module.litBufPtr.map { UnsafePointer($0) }
-            }
+            let fm = clones.rebase(cp.funcMetas[i], id: i, origin: orig)
             funcMetaPtr[i] = fm
             if let regPtr = funcAotRegFnsPtr, i < funcAotRegFnsCap, fm.aotFn == nil {
                 regPtr[i] = nil

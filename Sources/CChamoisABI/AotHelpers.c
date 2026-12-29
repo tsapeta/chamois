@@ -858,14 +858,24 @@ const ChAotModule *chamois_find_static_aot_module(uint64_t moduleHash, uint32_t 
     const ChAotModule *found = NULL;
     for (uint32_t i = 0; i < g_static_aot_len; i++) {
         const ChAotModule *m = g_static_aot_mods[i];
-        if (m && m->abiVersion == CH_AOT_ABI_VERSION &&
-            m->moduleHash == moduleHash && m->numFunctions == numFunctions) {
+        if (m && m->abiVersion == CH_AOT_ABI_VERSION && m->moduleHash == moduleHash &&
+            (m->link != NULL ? m->link->sourceFunctionCount : m->numFunctions) == numFunctions) {
             found = m;
             break;
         }
     }
     CH_STATIC_AOT_UNLOCK();
     return found;
+}
+
+uint32_t chamois_list_static_aot_modules(const ChAotModule **out, uint32_t cap) {
+    CH_STATIC_AOT_LOCK();
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < g_static_aot_len && n < cap; i++) {
+        if (g_static_aot_mods[i]->abiVersion == CH_AOT_ABI_VERSION) out[n++] = g_static_aot_mods[i];
+    }
+    CH_STATIC_AOT_UNLOCK();
+    return n;
 }
 
 uint32_t chamois_static_aot_module_count(void) {

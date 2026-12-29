@@ -901,7 +901,8 @@ enum StandaloneBuilder {
                     for: bytecode,
                     sourceURL: absEntry,
                     options: options,
-                    symbolPrefix: prefix
+                    symbolPrefix: prefix,
+                    linked: true
                 )
                 if emitOpts.compileMask == nil || emitOpts.compileMask!.contains(true) {
                     let dylibURL = tmpDir.appendingPathComponent("mod_0.\(ClangAOTDriver.sharedLibraryExtension)")

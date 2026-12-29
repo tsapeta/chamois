@@ -700,6 +700,9 @@ public final class JSVM: GCRootVisitor {
         set { statePtr.pointee.numFuncs = UInt32(newValue) }
     }
     var mappedModules: [LoadedModule] = []
+    /// The images of linked AOT modules, with the dense ids of their functions as `baseFnId`. Their
+    /// functions are functions of `loadedModules`, but take their code and tables from here.
+    var linkedModules: [LoadedModule] = []
     var mappedSlotCount: Int = 0
     var mappedFuncSlotsCap: Int = 0
     private var mappedFuncSlotsMmapBytes: Int = 0
@@ -2069,6 +2072,7 @@ public final class JSVM: GCRootVisitor {
         ch_json_cache_destroy(statePtr)
         hostObjects.removeAll()
         loadedModules.removeAll()
+        linkedModules.removeAll()
         statePtr.pointee.byValGet = nil
         if let buf = byValGetBuf { free(buf) }
         statePtr.pointee.byValSet = nil
@@ -3071,14 +3075,14 @@ public final class JSVM: GCRootVisitor {
                 statePtr.pointee.mappedStrMaxIdx = 0
             }
         }
-        if let ctx {
-            for mod in loadedModules where mod.minMaterializedStr <= mod.maxMaterializedStr {
-                let start = mod.minMaterializedStr
-                let count = mod.maxMaterializedStr - start + 1
-                ch_gc_evacuate_val_slice(ctx, mod.strPoolBuf.advanced(by: start), UInt32(count))
-            }
-        } else {
-            for mod in loadedModules where mod.minMaterializedStr <= mod.maxMaterializedStr {
+        for modules in [loadedModules, linkedModules] {
+            for mod in modules where mod.minMaterializedStr <= mod.maxMaterializedStr {
+                if let ctx {
+                    let start = mod.minMaterializedStr
+                    let count = mod.maxMaterializedStr - start + 1
+                    ch_gc_evacuate_val_slice(ctx, mod.strPoolBuf.advanced(by: start), UInt32(count))
+                    continue
+                }
                 for i in mod.minMaterializedStr...mod.maxMaterializedStr {
                     let raw = mod.strPoolBuf[i]
                     if raw != 0 {
@@ -3123,7 +3127,7 @@ public final class JSVM: GCRootVisitor {
 
     @inline(__always)
     func resolveCurrentModuleAtom(_ localAtomId: UInt32) -> UInt32 {
-        if let fp = statePtr.pointee.fp, let (mod, _) = resolveFunctionOrigin(fp.pointee.fnId) {
+        if let fp = statePtr.pointee.fp, let (mod, _) = resolveFunctionCode(fp.pointee.fnId) {
             let i = Int(localAtomId)
             if i < mod.atomCount {
                 return resolveModuleAtomLocked(mod, localAtomId: i)
@@ -3339,9 +3343,7 @@ public final class JSVM: GCRootVisitor {
         try withBoundary {
             let loaded = try loadModuleLocked(module, sourceURL: sourceURL)
             if configuration.autoAttachStaticAOT && chamois_static_aot_module_count() > 0 {
-                if let staticMod = chamois_find_static_aot_module(loaded.contentHash, UInt32(loaded.functionCount)) {
-                    try registerAOTModule(staticMod, for: loaded)
-                }
+                try attachStaticAOTIfAvailable(for: loaded)
             }
             return loaded
         }
@@ -3353,9 +3355,7 @@ public final class JSVM: GCRootVisitor {
         try withBoundary {
             let loaded = try loadMappedModuleLocked(image, sourceURL: sourceURL)
             if configuration.autoAttachStaticAOT && chamois_static_aot_module_count() > 0 {
-                if let staticMod = chamois_find_static_aot_module(loaded.contentHash, UInt32(loaded.functionCount)) {
-                    try registerAOTModule(staticMod, for: loaded)
-                }
+                try attachStaticAOTIfAvailable(for: loaded)
             }
             return loaded
         }
@@ -3617,6 +3617,19 @@ public final class JSVM: GCRootVisitor {
         }
         let d = img.funcDesc(at: localId)
         try img.validateDescBounds(d)
+        let denseIdx = funcCount
+        ensureFuncMetaCapacity(denseIdx + 1)
+        funcCount = denseIdx + 1
+        funcOriginsPtr[denseIdx] = ChFuncOrigin(modIndex: mod.moduleIndex, localId: UInt32(localId))
+        funcMetaPtr[denseIdx] = makeFuncMeta(d, image: img, module: mod)
+        let denseId = UInt32(denseIdx)
+        slots[mappedIdx] = denseId + 1
+        statePtr.pointee.numFuncs = UInt32(funcCount)
+        return denseId
+    }
+
+    /// The entry of a function of `img` that did not run yet, with the tables of `mod`.
+    func makeFuncMeta(_ d: MappedBytecodeImage.FuncDesc, image img: MappedBytecodeImage, module mod: LoadedModule) -> ChFuncMeta {
         var cFlags: UInt8 = 0
         if d.flags.contains(.isClassConstructor) { cFlags |= UInt8(CH_FLAG_CLASS_CTOR) }
         if d.flags.contains(.isNonConstructor) { cFlags |= UInt8(CH_FLAG_NON_CTOR) }
@@ -3629,11 +3642,7 @@ public final class JSVM: GCRootVisitor {
             fFlags |= UInt8(CH_FUNC_FLAG_UNMAPPED_ARGS)
         }
         if d.generatorKind == 0 { fFlags |= UInt8(CH_FUNC_FLAG_PLAIN_FN_PROTO) }
-        let denseIdx = funcCount
-        ensureFuncMetaCapacity(denseIdx + 1)
-        funcCount = denseIdx + 1
-        funcOriginsPtr[denseIdx] = ChFuncOrigin(modIndex: mod.moduleIndex, localId: UInt32(localId))
-        funcMetaPtr[denseIdx] = ChFuncMeta(
+        return ChFuncMeta(
             code: d.codeLen == 0 ? chamois_interp_empty_code_ptr() : chamois_interp_prep_stub_ptr(),
             ics: nil,
             consts: img.constPointer(for: d),
@@ -3657,10 +3666,6 @@ public final class JSVM: GCRootVisitor {
             nameVal: 0,
             litBuf: mod.litBufPtr.map { UnsafePointer($0) }
         )
-        let denseId = UInt32(denseIdx)
-        slots[mappedIdx] = denseId + 1
-        statePtr.pointee.numFuncs = UInt32(funcCount)
-        return denseId
     }
 
     private func verifyAndInternAtomsLocked(
@@ -3773,7 +3778,7 @@ public final class JSVM: GCRootVisitor {
         } else {
             if !isUnprepared && !isCold { return }
         }
-        guard let (mod, localId) = resolveFunctionOrigin(denseId) else {
+        guard let (mod, localId) = resolveFunctionCode(denseId) else {
             throw VMError.runtimeError("Missing module for function id \(denseId)")
         }
         guard localId >= 0 && localId < mod.functionCount else {
@@ -4058,10 +4063,18 @@ public final class JSVM: GCRootVisitor {
 
     /// Attach a compiled C11 AOT module (`ChAotModule`) onto a loaded bytecode module.
     /// Non-null function slots run natively; `nil` slots stay interpreted (transparent mixed-mode).
+    ///
+    /// A module that was compiled with `AOTEmitOptions.linked` attaches to each function of the `.chbc` file
+    /// `loaded` that has the same code as one of its functions. Call this before the functions run.
+    /// `aotFunctionCount(for:)` gives the number of functions with native code.
     public func registerAOTModule(_ aotMod: UnsafePointer<ChAotModule>, for loaded: LoadedModule) throws {
         try withBoundary {
             guard aotMod.pointee.abiVersion == CH_AOT_ABI_VERSION else {
                 throw VMError.aotMismatch("ABI version mismatch")
+            }
+            if let link = aotMod.pointee.link {
+                try attachLinkedAOTLocked(aotMod, link.pointee, to: loaded)
+                return
             }
             guard aotMod.pointee.moduleHash == loaded.contentHash else {
                 throw VMError.aotMismatch("Module content hash mismatch")
@@ -4131,13 +4144,16 @@ public final class JSVM: GCRootVisitor {
         try registerAOTModule(aotMod, for: loaded)
     }
 
-    /// Attach a matching statically linked `ChAotModule` from the process-wide registry if present.
+    /// Attach a matching statically linked `ChAotModule` from the process-wide registry if present: the module
+    /// that was compiled from `loaded`, or else the linked module that has the most functions of `loaded`.
     @discardableResult
     public func attachStaticAOTIfAvailable(for loaded: LoadedModule) throws -> Bool {
         try withBoundary {
             guard let staticMod = chamois_find_static_aot_module(loaded.contentHash, UInt32(loaded.functionCount)) else {
-                return false
+                return try attachStaticAOTByHashLocked(to: loaded)
             }
+            // A linked module cannot attach to an in-memory module.
+            guard staticMod.pointee.link == nil || loaded.isMappedZeroCopy else { return false }
             try registerAOTModule(staticMod, for: loaded)
             return true
         }

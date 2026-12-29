@@ -48,6 +48,7 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `PropertyStore.swift`: The Swift side of the property entries in `ShapeStore.c` (`LLP 0003#shared-property-store`).
   - `DictionaryShapes.swift`: VM side of dictionary shapes: the delete rule, the GC sweep hooks, and the cache reset before a dictionary shape id is used again.
   - `LazyProperties.swift`, `NativeClass.swift`, `BatchProperties.swift`: Native lazy properties on plain objects (`defineLazyProperties`, deferred built-in groups), native JS class constructors (`createClass`), and batched property/method installation (`createObjectWithProperties`, `defineProperties` with batch shape transitions).
+  - `LinkedAOT.swift`: Attaches the native code of a linked AOT module to single functions of a `.chbc` module (`LLP 0004#linked-aot`), and copies such modules for checkpoints and forks.
   - `CollectionDirectory.swift`: The Swift side of `Collections.c`: views of the tables, new collections, and the copies of all tables for checkpoints.
   - `CollectionConstructors.swift`: `new Map(items)` and the other collection constructors for the items that `ch_coll_construct` in C does not do (iterables, subclasses, changed prototypes).
   - `ArrayDenseStorage.swift`: The rules for array elements: dense storage or the expando object (`arrayStoresDensely`), and sparse or index iteration in builtins (`iteratesSparsely`).
@@ -86,6 +87,7 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `ModuleResolver.swift`: Cross-platform Node.js `node_modules` and `package.json` `exports`/`imports` resolver with order-preserving JSON parsing and lexical ESM detection.
 - `Sources/ChamoisAOT/`:
   - `AOTEmitter.swift`: Bytecode -> GNU C11 code generator (includes `DispatchABI.h` directly).
+  - `LinkedModule.swift`: The functions and tables of a module in the order of linked native code, and the `.chbc` image that the AOT library contains (`LLP 0004#linked-aot`).
   - `AllocLoopOpt.swift`: Allocating-loop versioning with LICM and scalar promotion.
   - `ArrayLoopOpt.swift`: Untyped JS array loop versioning (`PACKED_DOUBLE` flat `double *` and `PACKED_SV` exact `int64_t`/`double` loops with exact mid-loop bailout).
   - `LoopOpt.swift`: Counted-loop detection, `int64_t` specialization, chunked NEON `Uint8Array` summation, hoisted leaf-call loops.
@@ -100,7 +102,7 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `JsonBenchSuite.swift`: Standalone `JSON.parse` and `JSON.stringify` benchmark suite (`--json`).
   - `AppSeamSuite.swift`: Real-world Swift <-> JS timeline hydration and 1 MiB binary frame seam benchmarks (`--app-seam`).
   - `GcBenchSuite.swift`: GC pause and old-generation growth benchmark (`--gc`, optional `--filter`, `--nursery-mb`, `--old-mb`, `--max-old-mb`, `--jit`).
-- `Sources/ChamoisTest262/main.swift`: Parallel Test262 conformance runner (`--suite`, `--filter`, `--exclude`, `--failures`, `--samples`, `--aot`, `--jit`, `--fuel`, `--nursery-kb`, `--vm new|fork|snapshot`, `--expect-failures`, `--write-failures`, `--debug-statements`, `--debug-hook`).
+- `Sources/ChamoisTest262/main.swift`: Parallel Test262 conformance runner (`--suite`, `--filter`, `--exclude`, `--failures`, `--samples`, `--aot`, `--aot-linked`, `--jit`, `--fuel`, `--nursery-kb`, `--vm new|fork|snapshot`, `--expect-failures`, `--write-failures`, `--debug-statements`, `--debug-hook`).
 - `Tests/test262-expected-failures.txt`: The Test262 tests that fail now. The CI gate fails when a different test fails, or when a test of the list passes (then remove it from the list).
 - `scripts/fetch-test262.sh`: Clones pinned `tc39/test262` checkout into `.test262/` (git-ignored).
 - `Tests/ChamoisTests/ChamoisTests.swift`: Swift Testing suite covering interpreter, AOT parity, UBSan, `gcStress`, Swift classes, seam types, and JSON.
@@ -131,6 +133,7 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
 - `Tests/ChamoisTests/ArrayPatternTests.swift`: Array patterns (`LLP 0007#array-patterns`): declarations, parameters, loops, `catch`, and assignments, each with about 55 values, the order of steps, names before their declaration, and changed parts of the iteration protocol. A second test checks that a pattern makes no iterator objects. The runs use the interpreter, a mapped image, the JIT, AOT code with UBSan, code with debugger statements, small nurseries, and `gcStress`. The expected string comes from Node.js.
 - `Tests/ChamoisTests/CapturedVariableTests.swift`: Variables that closures use, and names that nested functions and blocks declare again (`LLP 0007#captured-variables`): about 45 fixed programs, 70 random programs, async functions, functions that the lazy mode cannot defer (`LLP 0007#lazy-dev-function-compilation`), and a test that counts the cells in the bytecode. The runs use the interpreter, a mapped image, the JIT, AOT code with UBSan, code with debugger statements, small nurseries, and `gcStress`. The expected strings come from Node.js.
 - `Tests/ChamoisTests/FunctionHashTests.swift`: The hash of each function (`LLP 0004#function-hashes`): changes of a function and of the rest of the module, names and positions, and the section of the `.chbc` file.
+- `Tests/ChamoisTests/LinkedAOTTests.swift`: Native code that attaches to single functions (`LLP 0004#linked-aot`): a library of one script in 9 new versions of it (changed, new, removed, and moved functions, equal functions, new captured variables), random selections of functions, the ids and indexes in the generated code, names and source text, checkpoints, forks, and snapshots, the registry of static modules, and functions that ran before. The runs use AOT code with UBSan, small nurseries, and `gcStress`. The expected strings come from Node.js.
 - `Tests/ChamoisTests/TaggedTemplateTests.swift`: Tagged templates (`LLP 0007#tagged-templates`): which uses share one template object (loops, `finally` copies, classes, default values, generators, `eval`, `Function`), modules with equal templates, a second realm, forks, rollback, and snapshots. The runs use the interpreter, a mapped image, lazy compilation, the JIT, AOT code with UBSan, code with debugger statements, small nurseries, and `gcStress`. The expected string comes from Node.js.
 - `Tests/ChamoisTests/WithStatementTests.swift`: Writes of names inside `with` blocks: patterns, heads of loops, `var`, functions in blocks, closures, and direct `eval`. The runs use the interpreter, a mapped image, the JIT, AOT code with UBSan, code with debugger statements, small nurseries, and `gcStress`. The expected string comes from Node.js.
 - `Tests/ChamoisTests/ModuleBindingTests.swift`: Names in modules (`LLP 0007#es-module-graph-and-top-level-await`): about 60 declarations that hide an import or that a default value cannot see, exports from patterns, and exports of TypeScript namespaces. The runs use the interpreter, the JIT, AOT code with UBSan, code with debugger statements, small nurseries, and `gcStress`. The expected string comes from Node.js.
@@ -187,6 +190,8 @@ swift run -c release chamois-test262
 swift run -c release chamois-test262 --suite built-ins/JSON --suite language/types --suite built-ins/Math --suite language/statements --suite language/expressions --failures 20
 swift run -c release chamois-test262 --suite built-ins/JSON --filter parse --samples 15 --fuel 5000000
 swift run -c release chamois-test262 --suite built-ins/Math --filter abs --aot
+# AOT code that attaches to single functions of a file-mapped module (LLP 0004#linked-aot)
+swift run -c release chamois-test262 --suite built-ins/Math --filter abs --aot-linked
 
 # Benchmarks (always run in release mode)
 swift run -c release chamois-bench

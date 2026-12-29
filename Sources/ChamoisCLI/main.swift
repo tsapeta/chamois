@@ -121,12 +121,14 @@ struct CLIOptions {
     var isStandalone = false
 }
 
+/// `linked` makes native code that attaches to single functions of a file-mapped `.chbc` module.
 func resolveAOTEmitOptions(
     for module: BytecodeModule,
     sourceURL: String?,
     options: CLIOptions,
     symbolPrefix: String = "chamois_aot",
-    autoRegisterStatic: Bool = false
+    autoRegisterStatic: Bool = false,
+    linked: Bool = false
 ) throws -> AOTEmitOptions {
     var mask: [Bool]? = nil
     if let pgoPath = options.pgoProfilePath {
@@ -137,7 +139,8 @@ func resolveAOTEmitOptions(
         symbolPrefix: symbolPrefix,
         compileMask: mask,
         sizeMode: options.aotSize,
-        autoRegisterStatic: autoRegisterStatic
+        autoRegisterStatic: autoRegisterStatic,
+        linked: linked
     )
 }
 
@@ -787,40 +790,25 @@ private func runEmbeddedBundle(_ bundle: LoadedEmbeddedBundle) throws {
         throw StandaloneBuildError.corruptBundle("missing entry module '\(entryPath)'")
     }
 
-    if entry.aotDylibLength > 0, let lib = try bundle.loadAOTLibrary(for: entry) {
-        let rawBuf = UnsafeRawBufferPointer(start: bcPtr, count: entry.payloadLength)
-        let bytecode = try BytecodeModule(serialized: rawBuf)
-        _ = try vm.withBoundary {
-            let loaded = try vm.loadModule(bytecode, sourceURL: entryPath)
-            try vm.registerAOTModule(lib.modulePointer, for: loaded)
-            let res = try vm.run(loaded)
-            let resPin = vm.pinRoot(res)
-            defer { vm.unpinRoot(resPin) }
-            try timers.drain(on: vm)
-            return vm.getRoot(resPin)
-        }
-        let exitCode = try NodeBuiltins.finishProcess(on: vm, timers: timers)
-        withExtendedLifetime(lib) {}
-        if exitCode != 0 { ChamoisPlatform.exitProcess(exitCode) }
-    } else {
-        let image = try MappedBytecodeImage(
-            pinnedBase: bcPtr,
-            count: entry.payloadLength,
-            verifyChecksum: false,
-            release: nil
-        )
-        _ = try vm.withBoundary {
-            let loaded = try vm.loadMappedModule(image, sourceURL: entryPath)
-            let res = try vm.run(loaded)
-            let resPin = vm.pinRoot(res)
-            defer { vm.unpinRoot(resPin) }
-            try timers.drain(on: vm)
-            return vm.getRoot(resPin)
-        }
-        let exitCode = try NodeBuiltins.finishProcess(on: vm, timers: timers)
-        withExtendedLifetime(image) {}
-        if exitCode != 0 { ChamoisPlatform.exitProcess(exitCode) }
+    let aotLibrary = try bundle.loadAOTLibrary(for: entry)
+    let image = try MappedBytecodeImage(
+        pinnedBase: bcPtr,
+        count: entry.payloadLength,
+        verifyChecksum: false,
+        release: nil
+    )
+    _ = try vm.withBoundary {
+        let loaded = try vm.loadMappedModule(image, sourceURL: entryPath)
+        if let aotLibrary { try vm.registerAOTModule(aotLibrary.modulePointer, for: loaded) }
+        let res = try vm.run(loaded)
+        let resPin = vm.pinRoot(res)
+        defer { vm.unpinRoot(resPin) }
+        try timers.drain(on: vm)
+        return vm.getRoot(resPin)
     }
+    let exitCode = try NodeBuiltins.finishProcess(on: vm, timers: timers)
+    withExtendedLifetime((aotLibrary, image)) {}
+    if exitCode != 0 { ChamoisPlatform.exitProcess(exitCode) }
 }
 
 private func runBuild(inputPath: String, outputPath: String, options: CLIOptions) throws {
@@ -977,10 +965,10 @@ private func runFile(path: String, options: CLIOptions) throws {
     if isBytecode {
         if options.aot {
             let bytecode = try data.withUnsafeBytes { try BytecodeModule(serialized: $0) }
-            let emitOpts = try resolveAOTEmitOptions(for: bytecode, sourceURL: path, options: options)
+            let emitOpts = try resolveAOTEmitOptions(for: bytecode, sourceURL: path, options: options, linked: true)
             let lib = try ClangAOTDriver.compileAndLoad(bytecode, options: emitOpts)
             result = try vm.withBoundary {
-                let loaded = try vm.loadModule(bytecode, sourceURL: path)
+                let loaded = try vm.loadMappedModule(MappedBytecodeImage(contentsOfFile: path), sourceURL: path)
                 try vm.registerAOTModule(lib.modulePointer, for: loaded)
                 let res = try vm.run(loaded)
                 let resPin = vm.pinRoot(res)
@@ -1153,7 +1141,8 @@ private func runEmitC(inputPath: String, options: CLIOptions) throws {
         sourceURL: inputPath,
         options: options,
         symbolPrefix: prefix,
-        autoRegisterStatic: options.emitStatic
+        autoRegisterStatic: options.emitStatic,
+        linked: options.emitStatic
     )
     let cSource = try AOTEmitter.emitCModule(module, options: emitOpts)
     if let outPath = options.outputPath {
@@ -1179,7 +1168,8 @@ private func runCompileAOT(inputPath: String, outputPath: String, options: CLIOp
         sourceURL: inputPath,
         options: options,
         symbolPrefix: prefix,
-        autoRegisterStatic: true
+        autoRegisterStatic: true,
+        linked: true
     )
 
     let makeArchive = options.staticArchive || outURL.pathExtension.lowercased() == "a"
