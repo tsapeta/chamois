@@ -4067,7 +4067,7 @@ public final class JSCompiler {
             index = fb.locals.index(of: name)
             if let outer = index, fb.locals[outer].declKind == .varKind { break }
         }
-        try emitStore(target: .identifier(name), valueReg: valueReg, fb: fb)
+        try emitStore(target: .identifier(name), valueReg: valueReg, fb: fb, skipWithLookup: true)
         fb.locals = locals
     }
 
@@ -5266,42 +5266,6 @@ public final class JSCompiler {
             fb.emit(Insn.abc(CH_OP_GET_GLOBAL, a: dst))
             fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
         }
-    }
-
-    private func storeToTarget(_ target: Expr, from valReg: UInt8, fb: FuncBuilder) throws {
-        let saved = fb.nextReg
-        switch target {
-        case .identifier(let name):
-            if let minDepth = fb.withMinDepth(for: name) {
-                let objReg = try fb.allocReg()
-                try emitWithFind(name: name, minDepth: minDepth, into: objReg, fb: fb)
-                let jFallback = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: objReg, sbx: 0))
-                try emitWithSet(objReg: objReg, name: name, valReg: valReg, fb: fb)
-                let jDone = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
-                fb.patchJump(at: jFallback, target: fb.code.count)
-                try emitStore(target: .identifier(name), valueReg: valReg, fb: fb)
-                fb.patchJump(at: jDone, target: fb.code.count)
-                fb.nextReg = saved
-                return
-            }
-            try emitStore(target: .identifier(name), valueReg: valReg, fb: fb)
-        case .member(let obj, let prop):
-            let objReg = try fb.allocReg()
-            try emitExpr(obj, into: objReg, fb: fb)
-            let atom = internAtom(prop)
-            let ic = fb.allocIC()
-            fb.emit(Insn.abc(CH_OP_SET_PROP, a: objReg, b: valReg))
-            fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
-        case .index(let obj, let idx):
-            let objReg = try fb.allocReg()
-            let idxReg = try fb.allocReg()
-            try emitExpr(obj, into: objReg, fb: fb)
-            try emitExpr(idx, into: idxReg, fb: fb)
-            fb.emit(Insn.abc(CH_OP_SET_ELEM, a: objReg, b: idxReg, c: valReg))
-        default:
-            throw CompileError.codegenError("Invalid for-in/of assignment target")
-        }
-        fb.nextReg = saved
     }
 
     private func emitNewClosure(fnId: Int, into dst: UInt8, fb: FuncBuilder) throws {
@@ -8761,7 +8725,7 @@ public final class JSCompiler {
                 try emitWithSet(objReg: objReg, name: name, valReg: valReg, fb: fb)
                 let jDone = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
                 fb.patchJump(at: jFallback, target: fb.code.count)
-                try emitStore(target: target, valueReg: valReg, fb: fb)
+                try emitStore(target: target, valueReg: valReg, fb: fb, skipWithLookup: true)
                 fb.patchJump(at: jDone, target: fb.code.count)
             case .identifier(let name) where fb.needsEvarLookup(name):
                 let minEvar = fb.evarMinDepth(for: name)!
@@ -8932,7 +8896,7 @@ public final class JSCompiler {
                 try emitWithSet(objReg: objReg, name: name, valReg: srcReg, fb: fb)
                 let jDone = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
                 fb.patchJump(at: jFallback, target: fb.code.count)
-                try emitStore(target: target, valueReg: srcReg, fb: fb)
+                try emitStore(target: target, valueReg: srcReg, fb: fb, skipWithLookup: true)
                 fb.patchJump(at: jDone, target: fb.code.count)
             case .evarIdent(let evReg, let name):
                 let jFallback = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: evReg, sbx: 0))
@@ -9120,7 +9084,7 @@ public final class JSCompiler {
             try emitWithSet(objReg: objReg, name: name, valReg: newReg, fb: fb)
             let jAfterSet = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
             fb.patchJump(at: jFallback2, target: fb.code.count)
-            try emitStore(target: target, valueReg: newReg, fb: fb)
+            try emitStore(target: target, valueReg: newReg, fb: fb, skipWithLookup: true)
             fb.patchJump(at: jAfterSet, target: fb.code.count)
         default:
             try emitExpr(target, into: oldReg, fb: fb)
@@ -9134,12 +9098,24 @@ public final class JSCompiler {
         fb.nextReg = savedReg
     }
 
-    func emitStore(target: Expr, valueReg: UInt8, fb: FuncBuilder, allowConstInit: Bool = false, skipEvarLookup: Bool = false) throws {
+    func emitStore(target: Expr, valueReg: UInt8, fb: FuncBuilder, allowConstInit: Bool = false, skipEvarLookup: Bool = false, skipWithLookup: Bool = false) throws {
         let savedReg = fb.nextReg
         switch target {
         case .identifier(let name):
             if fb.isStrict && !name.hasPrefix("__ch_") && (name == "eval" || name == "arguments") {
                 throw CompileError.codegenError("SyntaxError: Assignment to eval or arguments is not allowed in strict mode")
+            }
+            if !skipWithLookup, let minDepth = fb.withMinDepth(for: name) {
+                let objReg = try fb.allocReg()
+                try emitWithFind(name: name, minDepth: minDepth, into: objReg, fb: fb)
+                let jFallback = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: objReg, sbx: 0))
+                try emitWithSet(objReg: objReg, name: name, valReg: valueReg, fb: fb)
+                let jDone = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
+                fb.patchJump(at: jFallback, target: fb.code.count)
+                try emitStore(target: target, valueReg: valueReg, fb: fb, allowConstInit: allowConstInit, skipEvarLookup: skipEvarLookup, skipWithLookup: true)
+                fb.patchJump(at: jDone, target: fb.code.count)
+                fb.nextReg = savedReg
+                return
             }
             func emitStaticOrGlobalStore() throws {
                 if let local = fb.lookupLocal(name) {
