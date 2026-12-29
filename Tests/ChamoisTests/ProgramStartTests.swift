@@ -83,6 +83,16 @@ struct ProgramStartTests {
         }
     }
 
+    @Test("The iterator of process.stdin does not read before the first next()")
+    func stdinIterator() throws {
+        // The input of the test process can be a pipe that stays open: then a read does not end.
+        let (vm, loop) = try makeVM(lazy: true)
+        #expect(try run("""
+            const it = process.stdin[Symbol.asyncIterator](); out.push(Boolean(process.stdin._reading), process.stdin.listenerCount('data'));
+            it.return().then(r => { out.push(r.done); return it.next(); }).then(r => out.push(r.done, Boolean(process.stdin._reading)));
+            """, on: vm, loop) == "false|0|true|true|false")
+    }
+
     @Test("Both functions can run more than one time and in each order")
     func repeatedInstall() throws {
         for order in [[true, true], [true, false], [false, true]] {

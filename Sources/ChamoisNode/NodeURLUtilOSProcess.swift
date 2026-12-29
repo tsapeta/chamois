@@ -1213,7 +1213,8 @@ enum NodeProcess {
             var stream = this;
             var queue = [];
             var waiters = [];
-            var ended = Boolean(stream._ended);
+            var started = false;
+            var ended = false;
             var errObj = null;
 
             function onData(chunk) {
@@ -1237,12 +1238,19 @@ enum NodeProcess {
                     waiters.shift().reject(err);
                 }
             }
-            stream.on("data", onData);
-            stream.once("end", onEnd);
-            stream.once("error", onError);
+            // The first `next()` starts to read, as in Node.js. A program that only makes the iterator
+            // must not wait for the end of the input.
+            function start() {
+                started = true;
+                if (stream._ended) { ended = true; return; }
+                stream.on("data", onData);
+                stream.once("end", onEnd);
+                stream.once("error", onError);
+            }
 
             return {
                 next: function() {
+                    if (!started) start();
                     if (queue.length > 0) {
                         return Promise.resolve({ value: queue.shift(), done: false });
                     }
@@ -1261,7 +1269,7 @@ enum NodeProcess {
                     stream.off("data", onData);
                     stream.off("end", onEnd);
                     stream.off("error", onError);
-                    ended = true;
+                    started = ended = true;
                     return Promise.resolve({ value: undefined, done: true });
                 },
                 [Symbol.asyncIterator]: function() { return this; }
