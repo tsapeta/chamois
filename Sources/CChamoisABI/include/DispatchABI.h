@@ -1725,8 +1725,8 @@ typedef struct {
 /* 8-byte constant object literal descriptor (zero-copy in .chbc mmap). */
 typedef struct {
     uint32_t entryOffset; /* index into objEntries */
-    uint16_t count;       /* 2..255 constant own properties */
-    uint8_t  inlineCap;   /* exact ChObjectCell.header.aux (>= count, <= 255) */
+    uint16_t count;       /* 2..65535 constant own properties */
+    uint8_t  inlineCap;   /* exact ChObjectCell.header.aux: >= count, or 255 when `count` is larger */
     uint8_t  flags;       /* CH_LIT_OBJ_HAS_DOUBLE */
 } ChLitObjDesc;
 
@@ -2962,7 +2962,9 @@ static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_new_object
 static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_new_array(ChVmState *vm, uint32_t len, uint32_t elemKind, uint64_t *outVal) {
     return vm->ops.newArray(vm, len, elemKind, outVal);
 }
+static int ch_new_large_obj_buf(ChVmState *vm, const ChFuncMeta *fm, uint32_t tplIdx, uint64_t *outVal);
 static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_new_obj_buf(ChVmState *vm, uint32_t tplIdx, uint64_t *outVal) {
+    if (vm->fp != NULL && ch_new_large_obj_buf(vm, &vm->funcs[vm->fp->fnId], tplIdx, outVal)) return CH_DISPATCH_OK;
     return vm->ops.newObjBuf(vm, tplIdx, outVal);
 }
 static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_new_arr_buf(ChVmState *vm, uint32_t tplIdx, uint64_t *outVal) {
@@ -5880,7 +5882,67 @@ static inline int ch_new_array_fast(ChVmState *vm, uint32_t reqCap, uint32_t ele
     return 1;
 }
 
-static inline int ch_new_obj_buf_fast(ChVmState *vm, const ChFuncMeta *fm, uint32_t tplIdx, uint64_t *outVal) {
+/* An object of a literal with more properties than inline slots. Returns 0 for other literals, before the first
+ * use of the literal, and when the nursery is full. */
+// @ref LLP 0007#constant-literal-buffers -- JSVM.newObjBufSlowLocked makes the same object
+static CH_NOINLINE CH_UNUSED int ch_new_large_obj_buf(ChVmState *vm, const ChFuncMeta *fm, uint32_t tplIdx, uint64_t *outVal) {
+    const ChLitBufTable *tbl = fm->litBuf;
+    if (vm->gcStress != 0u || tbl == NULL || tplIdx >= tbl->objCount || tbl->objCache[tplIdx].shapeId == 0u) return 0;
+    const ChLitObjDesc desc = tbl->objs[tplIdx];
+    if (desc.count <= desc.inlineCap) return 0;
+    const ChLitObjEntry *entries = tbl->objEntries + desc.entryOffset;
+    const uint32_t count = desc.count, inlineCap = desc.inlineCap, rest = count - inlineCap;
+    uint32_t doubles = 0u;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t kind = entries[i].packed & 7u, index = entries[i].packed >> 3;
+        if (kind == CH_LIT_DOUBLE) {
+            if (index >= tbl->doubleCount) return 0;
+            doubles++;
+        } else if (kind == CH_LIT_STR_IDX && (index >= fm->numStrings || fm->strPool[index] == 0u)) {
+            return 0;
+        }
+    }
+    /* The object, its overflow array, and the cells of the doubles. */
+    const uint32_t objectBytes = (uint32_t)((sizeof(ChObjectCell) + (size_t)inlineCap * 4u + 7u) & ~(size_t)7u);
+    const uint32_t restBytes = (uint32_t)((sizeof(ChSmallValueArrayCell) + (size_t)rest * 4u + 7u) & ~(size_t)7u);
+    const uint32_t off = vm->nurseryPtr, bytes = objectBytes + restBytes + doubles * (uint32_t)sizeof(ChBoxedDoubleCell);
+    if (bytes > vm->nurseryEnd - off) return 0;
+    vm->nurseryPtr = off + bytes;
+    uint8_t *const cage = vm->cageBase;
+    const ChObjectCell object = { { CH_CELL_OBJECT, vm->allocFlags, (uint16_t)inlineCap, tbl->objCache[tplIdx].shapeId }, off + objectBytes, vm->objectProto };
+    const ChSmallValueArrayCell overflow = { { CH_CELL_SV_ARRAY, vm->allocFlags, 0u, rest }, rest, 0u };
+    memcpy(cage + off, &object, sizeof(object));
+    memcpy(cage + off + objectBytes, &overflow, sizeof(overflow));
+    uint8_t *const inlineSlots = cage + off + sizeof(object);
+    uint8_t *const restSlots = cage + off + objectBytes + sizeof(overflow);
+    uint32_t boxOff = off + objectBytes + restBytes;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t packed = entries[i].packed;
+        uint32_t sv;
+        switch (packed & 7u) {
+            case CH_LIT_SMI: sv = packed; break;
+            case CH_LIT_STR_IDX: sv = ch_as_ptr(fm->strPool[packed >> 3]) | CH_STAG_STRING; break;
+            case CH_LIT_FALSE: sv = CH_SV_FALSE; break;
+            case CH_LIT_TRUE: sv = CH_SV_TRUE; break;
+            case CH_LIT_NULL: sv = CH_SV_NULL; break;
+            case CH_LIT_DOUBLE: {
+                ChBoxedDoubleCell box = { { CH_CELL_BOXED_DOUBLE, (uint8_t)(CH_FLAG_BOXED_OWNED | vm->allocFlags), 0u, 0u }, 0 };
+                memcpy(&box.value, &tbl->doubles[packed >> 3], sizeof(box.value));
+                memcpy(cage + boxOff, &box, sizeof(box));
+                sv = boxOff | CH_STAG_BOXED_DOUBLE;
+                boxOff += (uint32_t)sizeof(box);
+                break;
+            }
+            default: sv = CH_SV_UNDEFINED; break;
+        }
+        memcpy(i < inlineCap ? inlineSlots + (size_t)i * 4u : restSlots + (size_t)(i - inlineCap) * 4u, &sv, 4u);
+    }
+    *outVal = CH_PTAG_OBJECT | (uint64_t)off;
+    return 1;
+}
+
+/* The interpreter needs this inline: the loop over the properties is slower in a function of its own. */
+static inline __attribute__((always_inline)) int ch_new_obj_buf_inline(ChVmState *vm, const ChFuncMeta *fm, uint32_t tplIdx, uint64_t *outVal) {
     if (__builtin_expect(vm->gcStress != 0, 0)) return 0;
     const ChLitBufTable *tbl = fm->litBuf;
     if (__builtin_expect(tbl == NULL || tplIdx >= tbl->objCount, 0)) return 0;
@@ -5890,6 +5952,7 @@ static inline int ch_new_obj_buf_fast(ChVmState *vm, const ChFuncMeta *fm, uint3
     const ChLitObjDesc desc = tbl->objs[tplIdx];
     const uint32_t count = desc.count;
     const uint32_t cap = desc.inlineCap;
+    if (__builtin_expect(count > cap, 0)) return 0;
     const uint32_t objSz = (uint32_t)(((sizeof(ChObjectCell) + (size_t)cap * 4u) + 7u) & ~7u);
     uint32_t curPtr = vm->nurseryPtr;
     if (__builtin_expect((uint64_t)curPtr + (uint64_t)objSz > (uint64_t)vm->nurseryEnd, 0)) return 0;
@@ -5953,6 +6016,10 @@ static inline int ch_new_obj_buf_fast(ChVmState *vm, const ChFuncMeta *fm, uint3
     vm->nurseryPtr = curPtr;
     *outVal = CH_PTAG_OBJECT | (uint64_t)objOff;
     return 1;
+}
+
+static inline int ch_new_obj_buf_fast(ChVmState *vm, const ChFuncMeta *fm, uint32_t tplIdx, uint64_t *outVal) {
+    return ch_new_obj_buf_inline(vm, fm, tplIdx, outVal);
 }
 
 static inline int ch_new_arr_buf_fast(ChVmState *vm, const ChFuncMeta *fm, uint32_t tplIdx, uint64_t *outVal) {

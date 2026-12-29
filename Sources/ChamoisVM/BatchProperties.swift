@@ -286,7 +286,7 @@ extension JSVM {
 
     /// Pre-allocates the overflow array once so adding `neededTotalSlots` properties performs zero
     /// intermediate overflow resizes.
-    private func preallocateOverflowIfNeededNoSyncLocked(objIdx: Int, neededTotalSlots: Int) throws {
+    func preallocateOverflowIfNeededNoSyncLocked(objIdx: Int, neededTotalSlots: Int) throws {
         let ptr = tempRoot(at: objIdx).asPtr!
         let raw = heap.rawPtr(ptr)
         let hdr = raw.load(as: ChCellHeader.self)
@@ -332,7 +332,7 @@ extension JSVM {
 
     /// Writes `sv` into a slot whose inline or overflow storage is guaranteed to exist.
     @inline(__always)
-    private func writePreallocatedSlot(objPtr: HeapPtr32, inlineCap: UInt16, slot: UInt32, sv: SmallValue) {
+    func writePreallocatedSlot(objPtr: HeapPtr32, inlineCap: UInt16, slot: UInt32, sv: SmallValue) {
         let raw = heap.rawPtr(objPtr)
         if slot < inlineCap {
             raw.advanced(by: MemoryLayout<ChObjectCell>.stride + Int(slot) * 4).storeBytes(of: sv.raw, as: UInt32.self)

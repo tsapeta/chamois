@@ -220,6 +220,51 @@ uint32_t ch_shape_add_property(ChShapeStore *store, uint32_t shapeId, uint32_t a
     return target;
 }
 
+uint32_t ch_shape_of_literal(ChShapeStore *store, const uint32_t *atoms, uint32_t count, uint32_t inlineCap) {
+    if (count == 0u || count > CH_SHAPE_MAX_SLOTS) return CH_SHAPE_NONE;
+    uint64_t hash = 14695981039346656037ull ^ (count > inlineCap ? inlineCap : UINT32_MAX);
+    for (uint32_t i = 0; i < count; i++) hash = (hash ^ atoms[i]) * 1099511628211ull;
+    uint32_t key = (uint32_t)(hash ^ (hash >> 32));
+    if (key == CH_SHAPE_NONE) key = 0u;
+    const uint8_t tag = ch_shape_edge_tag(CH_SHAPE_LITERAL, CH_PROP_DEFAULT_ATTRS, 0, count > inlineCap);
+    const uint32_t known = ch_shape_edge(store, 0u, key, tag);
+    if (known != CH_SHAPE_NONE) {
+        const ChShapeDesc *s = ch_shape_at(store, known);
+        const ChPropEntry *e = ch_prop_entries(store, s->table);
+        uint32_t i = s->tableCount == count ? 0u : count + 1u;
+        while (i < count && e[i].atom == atoms[i]) i++;
+        if (i == count) return known;
+    }
+    const uint32_t table = ch_prop_table_new(store, count);
+    ChPropEntry *entries = ch_prop_entries(store, table);
+    uint8_t special = 0u;
+    for (uint32_t i = 0; i < count; i++) {
+        entries[i] = (ChPropEntry){atoms[i], (uint16_t)i, CH_PROP_DEFAULT_ATTRS, 0u};
+        if (atoms[i] == store->symPrimAtom) special |= CH_SHAPE_HAS_SYM_PRIM;
+        if (atoms[i] == store->lazyPropsAtom) special |= CH_SHAPE_HAS_LAZY_PROPS;
+        if (atoms[i] == store->watchedAtom && store->watchedAtomFlag != NULL) *store->watchedAtomFlag = 1u;
+    }
+    store->tables[table].count = count;
+    ch_prop_table_index(store, table);
+    for (uint32_t i = 0; i < count; i++) {
+        if (ch_prop_find(store, table, count, atoms[i]) == (int32_t)i) continue;
+        /* Only a damaged file has a name two times. */
+        const ChPropTable t = store->tables[table];
+        if (t.buckets != 0u) ch_prop_release_range(store, t.buckets, (uint32_t)t.bucketsLog2 - 1u);
+        ch_prop_release_range(store, t.entries, t.entriesLog2);
+        store->tableCount--;
+        return CH_SHAPE_NONE;
+    }
+    const ChShapeDesc shape = {
+        .parent = 0u, .atomId = 0u, .slot = 0u, .propCount = (uint16_t)count, .table = table, .tableCount = count,
+        .firstEdgeAtom = CH_SHAPE_NONE, .firstEdgeTarget = 0u, .firstEdgeMeta = 0u, .defaultAttrsOnly = 1u,
+        .special = special, .simple = CH_SHAPE_SIMPLE_UNKNOWN,
+    };
+    const uint32_t target = ch_shape_append(store, shape);
+    if (known == CH_SHAPE_NONE) ch_shape_record_edge(store, 0u, key, tag, target);
+    return target;
+}
+
 /* ---- The store ---- */
 
 ChShapeStore *ch_shape_store_new(void) {

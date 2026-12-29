@@ -57,6 +57,15 @@ While an app starts, most functions run a small number of times. A cold function
 - **Lazy 512-slot cache (`batchCache`):** Allocated only on first batch call, keyed by FNV-1a hash over `(startShape, effectiveInlineKey, addCount, (atom, attrs, isAccessor)...)` plus `accMask`, and verified entry-by-entry against the target shape's table on hit.
 - **Non-cacheable fallbacks:** Dictionary shapes, shapes with deleted holes (`propCount != tableCount`), batches exceeding `ShapeTable.sharedSlotLimit`, or batches overwriting an existing property return `nil` so the caller falls back to per-property transitions. Shapes with `hasLazyProps` (or batches adding `lazyPropsAtom`) or accessors at index `>= 64` skip `batchCache` while still creating the target shape directly.
 
+## Shapes of Large Literals
+
+An object literal with more than 255 constant properties (`LLP 0007#constant-literal-buffers`) gets its shape from `ch_shape_of_literal` (`ShapeStore.c`). It adds one shape with all names. With a normal transition for each name, a literal with 7,448 names would add 7,448 shapes that no object keeps.
+
+- **Sharing:** Literals with the same names in the same order get the same shape, in all modules of a VM. The shape is the target of a transition from shape 0. The transition has the kind `CH_SHAPE_LITERAL`, and its atom is a hash of all names, so no property add can find it. The function compares all names before it uses a known shape. When two lists of names have the same hash, the second list gets a new shape for each literal that asks for it.
+- **Inline slots:** The hash includes the number of inline slots, and the tag of the transition says that the shape has overflow slots. `ShapeTable.shapeOfLiteral` calls the same function, so C code and Swift get the same shape.
+- **No path of parents:** The parent of such a shape is shape 0. An object that gets the same properties one after the other has a different shape, which is correct: only the speed of the caches depends on it.
+- **Damaged files:** The function returns `CH_SHAPE_NONE` when a name occurs two times, and the literal throws an error.
+
 ## Unique Internal Shapes
 
 Shapes whose `shapeId` identifies an internal exotic or host kind (`Date`, `Promise`, `Map`, `Set`, `WeakMap`, `WeakSet`, `RegExp`, iterators, `arguments`, `Intl` objects, Swift host classes) must be created with `unique: true`. This prevents ordinary script property transitions from ever producing a plain object that aliases an internal shape ID.

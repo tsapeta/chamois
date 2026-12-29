@@ -1013,7 +1013,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_new_obj_buf_slow(CH_TC_PARAMS)
 
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_new_obj_buf(CH_TC_PARAMS) {
     uint64_t out = CH_ETAG_UNDEFINED;
-    if (__builtin_expect(ch_new_obj_buf_fast(vm, fm, BX_OF(w), &out), 1)) {
+    if (__builtin_expect(ch_new_obj_buf_inline(vm, fm, BX_OF(w), &out), 1)) {
         regs[A_OF(w)] = out;
         CH_TC_DISPATCH();
     }

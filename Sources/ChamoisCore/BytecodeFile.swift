@@ -535,7 +535,7 @@ public final class MappedBytecodeImage: @unchecked Sendable {
                 }
                 for i in 0..<Int(oc) {
                     let d = pObjs[i]
-                    guard d.count >= 2 && d.count <= 255 && UInt16(d.inlineCap) >= d.count else {
+                    guard d.count >= 2 && (UInt16(d.inlineCap) >= d.count || d.inlineCap == 255) else {
                         throw BytecodeFileError.invalid("literal object descriptor \(i)")
                     }
                     guard UInt64(d.entryOffset) + UInt64(d.count) <= oec else {

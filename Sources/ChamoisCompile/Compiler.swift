@@ -5543,8 +5543,12 @@ public final class JSCompiler {
         }
     }
 
+    /// The most properties that one object of the literal buffer can have: the slots of a shared shape.
+    private static let maxLiteralProperties = 65_535
+
     private func internLiteralObjectTemplate(pairs: [(String, Expr)], inlineCap: UInt16) -> UInt16? {
-        guard pairs.count >= 2 && pairs.count <= 255 && inlineCap >= UInt16(pairs.count) && inlineCap <= 255 else {
+        guard pairs.count >= 2 && pairs.count <= Self.maxLiteralProperties && inlineCap <= 255 &&
+            (Int(inlineCap) >= pairs.count || inlineCap == 255) else {
             return nil
         }
         var entries: [LiteralObjEntry] = []
@@ -7258,7 +7262,7 @@ public final class JSCompiler {
             var seenKeys = Set<UTF8Key>()
             seenKeys.reserveCapacity(min(entries.count, 255))
             for (k, v) in entries {
-                if prefixCount >= 255 { break }
+                if prefixCount >= Self.maxLiteralProperties { break }
                 guard Self.isSafeLiteralPropKey(k), Self.isConstantLiteralExpr(v) else { break }
                 let rk = UTF8Key(k)
                 if !seenKeys.insert(rk).inserted { break }
@@ -7361,7 +7365,7 @@ public final class JSCompiler {
         if items.count >= 2 {
             var seenKeys = Set<UTF8Key>()
             for item in items {
-                if prefixPairs.count >= 255 { break }
+                if prefixPairs.count >= Self.maxLiteralProperties { break }
                 guard case .staticProp(let k, let v) = item,
                       Self.isSafeLiteralPropKey(k),
                       Self.isConstantLiteralExpr(v) else { break }

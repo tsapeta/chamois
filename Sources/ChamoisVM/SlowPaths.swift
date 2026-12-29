@@ -1009,7 +1009,7 @@ extension JSVM {
         let count = Int(desc.count)
         let cap = UInt16(desc.inlineCap)
         let entryBase = Int(desc.entryOffset)
-        guard count >= 2, count <= 255, cap >= desc.count, cap <= 255,
+        guard count >= 2, cap >= desc.count || cap == 255,
               UInt64(desc.entryOffset) + UInt64(desc.count) <= UInt64(tblPtr.pointee.objEntryCount) else {
             throw VMError.runtimeError("Invalid literal object template \(tplIdx)")
         }
@@ -1031,17 +1031,23 @@ extension JSVM {
         // Lazily build and cache the shared ShapeId with the exact inlineCap of the object.
         var shapeId = cache[Int(tplIdx)].shapeId
         if shapeId == 0 {
-            var cur: UInt32 = 0
-            for i in 0..<count {
+            let atoms = try (0..<count).map { i in
                 let localAtom = Int(entries[entryBase + i].atomIdx)
-                guard localAtom >= 0 && localAtom < mod.atomCount else {
+                guard localAtom < mod.atomCount else {
                     throw VMError.runtimeError("Literal object atom index \(localAtom) out of range")
                 }
-                let globalAtom = resolveModuleAtomLocked(mod, localAtomId: localAtom)
-                let (nextShape, _) = shapes.transitionAdd(from: cur, atomId: globalAtom, inlineCap: cap)
-                cur = nextShape
+                return resolveModuleAtomLocked(mod, localAtomId: localAtom)
             }
-            shapeId = cur
+            if count > Int(cap) {
+                guard let shape = shapes.shapeOfLiteral(atoms, inlineCap: cap) else {
+                    throw VMError.runtimeError("Invalid literal object template \(tplIdx)")
+                }
+                shapeId = shape
+            } else {
+                for atom in atoms {
+                    shapeId = shapes.transitionAdd(from: shapeId, atomId: atom, inlineCap: cap).nextShape
+                }
+            }
             if !ShapeTable.isDictionary(shapeId) {
                 cache[Int(tplIdx)].shapeId = shapeId
             }
@@ -1051,13 +1057,13 @@ extension JSVM {
         let mark = tempRoots.count
         let objRootIdx = pushTempRoot(.object(objPtr))
         defer { popTempRoots(to: mark) }
+        // All slots have a value (undefined) before the next allocation.
+        try preallocateOverflowIfNeededNoSyncLocked(objIdx: objRootIdx, neededTotalSlots: count)
 
         for i in 0..<count {
             let packed = entries[entryBase + i].packed
             let sv: SmallValue
             switch packed & 7 {
-            case UInt32(CH_LIT_UNDEFINED):
-                continue
             case UInt32(CH_LIT_NULL):
                 sv = .null
             case UInt32(CH_LIT_FALSE):
@@ -1082,11 +1088,7 @@ extension JSVM {
             default:
                 sv = .undefined
             }
-            let curObj = tempRoot(at: objRootIdx).asPtr!
-            heap.rawPtr(curObj)
-                .advanced(by: MemoryLayout<ChObjectCell>.stride + i * 4)
-                .storeBytes(of: sv.raw, as: UInt32.self)
-            heap.writeBarrier(container: curObj.raw, stored: sv)
+            writePreallocatedSlot(objPtr: tempRoot(at: objRootIdx).asPtr!, inlineCap: cap, slot: UInt32(i), sv: sv)
         }
         return tempRoot(at: objRootIdx)
     }

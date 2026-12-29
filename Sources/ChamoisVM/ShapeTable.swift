@@ -1061,6 +1061,13 @@ public final class ShapeTable {
         return (UInt32(e.slot), PropAttrs(rawValue: e.attrs))
     }
 
+    /// The shape of a large object literal with the names `atoms`. `nil` when a name occurs two times.
+    // @ref LLP 0003#shapes-of-large-literals -- C code and Swift must get the same shape
+    func shapeOfLiteral(_ atoms: [UInt32], inlineCap: UInt16) -> UInt32? {
+        let shape = ch_shape_of_literal(store, atoms, UInt32(atoms.count), UInt32(inlineCap))
+        return shape == CH_SHAPE_NONE ? nil : shape
+    }
+
     /// Resolve or create a single target shape adding `entries` (all unique atoms not yet in
     /// `startShape`) in one shot without allocating intermediate shapes or transition edges.
     /// Returns `nil` when `startShape` is a dictionary shape, contains deleted holes, exceeds the

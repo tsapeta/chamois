@@ -82,6 +82,7 @@ uint32_t ch_shape_append(ChShapeStore *store, ChShapeDesc shape);
 #define CH_SHAPE_ADD       0u
 #define CH_SHAPE_SET_ATTRS 1u
 #define CH_SHAPE_DELETE    2u
+#define CH_SHAPE_LITERAL   3u /* from shape 0 to the shape of a large literal: the atom is a hash of all names */
 static inline uint8_t ch_shape_edge_tag(uint32_t kind, uint32_t attrs, int accessor, int overflow) {
     return (uint8_t)(kind | ((attrs & 7u) << 2) | (accessor ? 0x20u : 0u) | (overflow ? 0x40u : 0u));
 }
@@ -125,6 +126,12 @@ static inline uint32_t ch_shape_with_property(ChShapeStore *store, uint32_t shap
     if (target != CH_SHAPE_NONE || slot >= CH_SHAPE_MAX_SLOTS) return target;
     return ch_shape_add_property(store, shapeId, atom, attrs, tag, 0);
 }
+
+/* The shape of a large object literal: a new object that gets the properties `atoms[0 ..< count]` in this order, with
+ * default attributes. Unlike `count` calls of ch_shape_with_property, it adds one shape. Two literals with the same
+ * names get the same shape. Returns CH_SHAPE_NONE when an atom occurs two times or `count` is too large. */
+// @ref LLP 0003#shapes-of-large-literals -- literals of the same names must share the shape
+uint32_t ch_shape_of_literal(ChShapeStore *store, const uint32_t *atoms, uint32_t count, uint32_t inlineCap);
 
 #ifdef __cplusplus
 }
