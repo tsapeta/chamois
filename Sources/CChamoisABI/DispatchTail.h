@@ -999,8 +999,12 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_new_array(CH_TC_PARAMS) {
 }
 
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_new_obj_buf_slow(CH_TC_PARAMS) {
-    ch_sync_before_slow(vm, fp, ip);
     uint64_t out = CH_ETAG_UNDEFINED;
+    if (ch_interp_new_obj_buf_first(vm, fm, BX_OF(w), &out)) {
+        regs[A_OF(w)] = out;
+        CH_TC_DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
     CH_TC_HANDLE_STATUS(vm->ops.newObjBuf(vm, BX_OF(w), &out));
     CH_TC_RELOAD_SLOW();
     regs[A_OF(w)] = out;
@@ -1017,8 +1021,12 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_new_obj_buf(CH_TC_PARAMS) {
 }
 
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_new_arr_buf_slow(CH_TC_PARAMS) {
-    ch_sync_before_slow(vm, fp, ip);
     uint64_t out = CH_ETAG_UNDEFINED;
+    if (ch_interp_new_arr_buf_first(vm, fm, BX_OF(w), &out)) {
+        regs[A_OF(w)] = out;
+        CH_TC_DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
     CH_TC_HANDLE_STATUS(vm->ops.newArrBuf(vm, BX_OF(w), &out));
     CH_TC_RELOAD_SLOW();
     regs[A_OF(w)] = out;

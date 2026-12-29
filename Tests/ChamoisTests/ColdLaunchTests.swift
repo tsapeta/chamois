@@ -3,6 +3,126 @@ import Chamois
 import Foundation
 import Testing
 
+/// Makes three values from each literal, and changes the first one.
+private let literalProgram = #"""
+    (function () {
+      const makers = [
+        () => ({ a: 1, b: "text" }),
+        () => ({ b: "text", a: 1 }),
+        () => ({ a: 1.5, b: -0, c: null, d: undefined, e: true, f: false }),
+        () => ({ type: "undefined", kind: "number", of: "string", is: "object", or: "function" }),
+        () => ({ one: "x", empty: "", space: " ", digit: "7" }),
+        () => ({ long: "0123456789012345678901234567890123456789012345678901234567890123456789", after: "end" }),
+        () => ({ city: "\u017b\u00f3\u0142w", b: 1 }),
+        () => ({ "\u017c": 1, b: "after a name that is not ASCII" }),
+        () => ({ a: "first", b: "second", c: { a: "inner", b: "inner 2" }, d: ["x", 1.25] }),
+        () => ({ a1: "p", a2: "q", a3: "r", a4: "s", a5: "t", a6: "u", a7: "v", a8: "w", a9: "x", a10: "y" }),
+        () => ({ a: "own", b: "own", __proto__: { c: "inherited" } }),
+        () => ({ a: "start", b: 2, ...{ c: "spread" }, d: "tail" }),
+        () => ({ a: "x", b: "y", get c() { return this.a + this.b; } }),
+        () => ({ a: "same", b: "same", a: "again" }),
+        () => ({ toString: "own", valueOf: "own", constructor: "own" }),
+        () => ({ 1: "index", 0: "zero", b: "name" }),
+        () => ["a", "b", "c"],
+        () => ["only strings that no other code uses", "number", "", "\u00e9"],
+        () => [1, "two", 3.5, null, undefined, true, false, -0, "long 0123456789012345678901234567890123456789012345678901234567890123456789"],
+        () => [1.5, 2.5, -0, 1e300],
+        () => [1, 2, 3, 4, 5],
+        () => [["x", "y", "z"], ["u", "v", { p: "q", r: "s" }]],
+      ];
+      const text = (v) => typeof v === "string" ? JSON.stringify(v) : Object.is(v, -0) ? "-0"
+        : Array.isArray(v) ? "[" + v.map(text).join() + "]"
+        : v !== null && typeof v === "object" ? "{" + Object.entries(v).map(([k, x]) => k + ":" + text(x)).join() + "}" + (v.c ?? "")
+        : String(v);
+      const out = [];
+      for (let i = 0; i < makers.length; i++) {
+        const first = makers[i](), second = makers[i]();
+        if (Array.isArray(first)) { first[0] = "changed"; first.push(i); } else { first.b = "changed"; first.added = i; }
+        out.push(text(first), text(second), text(makers[i]()));
+      }
+      // The shape of a literal is the shape of an object that gets the same properties one after the other.
+      const slow = {}; slow.a = 1; slow.b = "text"; slow.z = 1;
+      const fast = makers[0](); fast.z = 2;
+      out.push(text(slow), text(fast));
+      return out.join("\n");
+    })()
+    """#
+
+private let literalExpected = #"""
+    {a:1,b:"changed",added:0}
+    {a:1,b:"text"}
+    {a:1,b:"text"}
+    {b:"changed",a:1,added:1}
+    {b:"text",a:1}
+    {b:"text",a:1}
+    {a:1.5,b:"changed",c:null,d:undefined,e:true,f:false,added:2}
+    {a:1.5,b:-0,c:null,d:undefined,e:true,f:false}
+    {a:1.5,b:-0,c:null,d:undefined,e:true,f:false}
+    {type:"undefined",kind:"number",of:"string",is:"object",or:"function",b:"changed",added:3}
+    {type:"undefined",kind:"number",of:"string",is:"object",or:"function"}
+    {type:"undefined",kind:"number",of:"string",is:"object",or:"function"}
+    {one:"x",empty:"",space:" ",digit:"7",b:"changed",added:4}
+    {one:"x",empty:"",space:" ",digit:"7"}
+    {one:"x",empty:"",space:" ",digit:"7"}
+    {long:"0123456789012345678901234567890123456789012345678901234567890123456789",after:"end",b:"changed",added:5}
+    {long:"0123456789012345678901234567890123456789012345678901234567890123456789",after:"end"}
+    {long:"0123456789012345678901234567890123456789012345678901234567890123456789",after:"end"}
+    {city:"Żółw",b:"changed",added:6}
+    {city:"Żółw",b:1}
+    {city:"Żółw",b:1}
+    {ż:1,b:"changed",added:7}
+    {ż:1,b:"after a name that is not ASCII"}
+    {ż:1,b:"after a name that is not ASCII"}
+    {a:"first",b:"changed",c:{a:"inner",b:"inner 2"},d:["x",1.25],added:8}[object Object]
+    {a:"first",b:"second",c:{a:"inner",b:"inner 2"},d:["x",1.25]}[object Object]
+    {a:"first",b:"second",c:{a:"inner",b:"inner 2"},d:["x",1.25]}[object Object]
+    {a1:"p",a2:"q",a3:"r",a4:"s",a5:"t",a6:"u",a7:"v",a8:"w",a9:"x",a10:"y",b:"changed",added:9}
+    {a1:"p",a2:"q",a3:"r",a4:"s",a5:"t",a6:"u",a7:"v",a8:"w",a9:"x",a10:"y"}
+    {a1:"p",a2:"q",a3:"r",a4:"s",a5:"t",a6:"u",a7:"v",a8:"w",a9:"x",a10:"y"}
+    {a:"own",b:"changed",added:10}inherited
+    {a:"own",b:"own"}inherited
+    {a:"own",b:"own"}inherited
+    {a:"start",b:"changed",c:"spread",d:"tail",added:11}spread
+    {a:"start",b:2,c:"spread",d:"tail"}spread
+    {a:"start",b:2,c:"spread",d:"tail"}spread
+    {a:"x",b:"changed",c:"xchanged",added:12}xchanged
+    {a:"x",b:"y",c:"xy"}xy
+    {a:"x",b:"y",c:"xy"}xy
+    {a:"again",b:"changed",added:13}
+    {a:"again",b:"same"}
+    {a:"again",b:"same"}
+    {toString:"own",valueOf:"own",constructor:"own",b:"changed",added:14}
+    {toString:"own",valueOf:"own",constructor:"own"}
+    {toString:"own",valueOf:"own",constructor:"own"}
+    {0:"zero",1:"index",b:"changed",added:15}
+    {0:"zero",1:"index",b:"name"}
+    {0:"zero",1:"index",b:"name"}
+    ["changed","b","c",16]
+    ["a","b","c"]
+    ["a","b","c"]
+    ["changed","number","","é",17]
+    ["only strings that no other code uses","number","","é"]
+    ["only strings that no other code uses","number","","é"]
+    ["changed","two",3.5,null,undefined,true,false,-0,"long 0123456789012345678901234567890123456789012345678901234567890123456789",18]
+    [1,"two",3.5,null,undefined,true,false,-0,"long 0123456789012345678901234567890123456789012345678901234567890123456789"]
+    [1,"two",3.5,null,undefined,true,false,-0,"long 0123456789012345678901234567890123456789012345678901234567890123456789"]
+    ["changed",2.5,-0,1e+300,19]
+    [1.5,2.5,-0,1e+300]
+    [1.5,2.5,-0,1e+300]
+    ["changed",2,3,4,5,20]
+    [1,2,3,4,5]
+    [1,2,3,4,5]
+    ["changed",["u","v",{p:"q",r:"s"}],21]
+    [["x","y","z"],["u","v",{p:"q",r:"s"}]]
+    [["x","y","z"],["u","v",{p:"q",r:"s"}]]
+    {a:1,b:"text",z:1}
+    {a:1,b:"text",z:2}
+    """#
+
+nonisolated(unsafe) private var swiftLiterals = 0
+nonisolated(unsafe) private var swiftNewObject: (@convention(c) (UnsafeMutablePointer<ChVmState>?, UInt32, UnsafeMutablePointer<UInt64>?) -> Int32)!
+nonisolated(unsafe) private var swiftNewArray: (@convention(c) (UnsafeMutablePointer<ChVmState>?, UInt32, UnsafeMutablePointer<UInt64>?) -> Int32)!
+
 @Suite("Cold Launch: Constant Literal Buffers and Lazy Dev Compilation")
 struct ColdLaunchTests {
     private func countOpcode(_ bc: BytecodeModule, _ targetOp: UInt32) -> Int {
@@ -167,6 +287,52 @@ struct ColdLaunchTests {
         try snapVm.saveSnapshot(to: tmpURL)
         let restored = try JSVM(snapshotURL: tmpURL)
         #expect(restored.readString(try restored.evaluate("runAll()")) == expected)
+    }
+
+    @Test(
+        "The first object or array of each literal matches Node.js",
+        arguments: ["interpreter", "mapped image", "trusted mapped image", "JIT", "AOT with UBSan"]
+    )
+    func firstUseOfLiterals(mode: String) throws {
+        let bytecode = try JSCompiler.compile(literalProgram, moduleName: "literals.js")
+        let aotLib = mode == "AOT with UBSan" ? try ClangAOTDriver.compileAndLoad(bytecode, ubsan: true) : nil
+        defer { withExtendedLifetime(aotLib) {} }
+        let image = bytecode.serialized(), trusted = mode == "trusted mapped image"
+        for (nurseryBytes, gcStress) in [(2 * 1024 * 1024, false), (4096, false), (8192, false), (32_768, true)] {
+            let vm = JSVM(
+                nurseryBytes: nurseryBytes,
+                oldSemiSpaceBytes: 8 * 1024 * 1024,
+                configuration: JSVMConfiguration(skipBytecodeChecksum: trusted)
+            )
+            vm.jitEnabled = mode == "JIT"
+            vm.heap.gcStress = gcStress
+            let loaded = mode.hasSuffix("mapped image")
+                ? try vm.loadMappedModule(image.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: !trusted) }, sourceURL: "literals.js")
+                : try vm.loadModule(bytecode, sourceURL: "literals.js")
+            if let aotLib { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
+            let difference = textDifference(try #require(vm.readString(try vm.run(loaded))), literalExpected)
+            #expect(difference == nil, "\(mode), nursery: \(nurseryBytes), GC stress: \(gcStress)")
+        }
+    }
+
+    @Test("The first object or array of a literal in a mapped image does not call Swift")
+    func firstUseOfLiteralsStaysInC() throws {
+        let image = try JSCompiler.compile(literalProgram, moduleName: "literals.js").serialized()
+        let vm = JSVM(configuration: JSVMConfiguration(skipBytecodeChecksum: true))
+        let loaded = try vm.loadMappedModule(image.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: false) }, sourceURL: "literals.js")
+        swiftNewObject = vm.statePtr.pointee.ops.newObjBuf
+        swiftNewArray = vm.statePtr.pointee.ops.newArrBuf
+        vm.statePtr.pointee.ops.newObjBuf = { state, index, out in
+            swiftLiterals += 1
+            return swiftNewObject(state, index, out)
+        }
+        vm.statePtr.pointee.ops.newArrBuf = { state, index, out in
+            swiftLiterals += 1
+            return swiftNewArray(state, index, out)
+        }
+        #expect(vm.readString(try vm.run(loaded)) == literalExpected)
+        // Only the object and the array with a string that is not ASCII need Swift, one time each.
+        #expect(swiftLiterals == 2, "\(swiftLiterals) literals")
     }
 
     @Test("Lazy dev function compilation defers uncalled bodies, matches eager semantics and stack traces, and survives checkpoints and .chsnap")

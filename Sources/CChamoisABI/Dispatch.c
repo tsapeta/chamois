@@ -12863,6 +12863,57 @@ static __attribute__((noinline)) int ch_interp_load_mapped_str(
     return 1;
 }
 
+/* Loads the strings of literal entries that no code needed before. Returns 0 when Swift must do it. */
+static int ch_interp_load_literal_strings(ChVmState *vm, const ChFuncMeta *fm, uint32_t packed) {
+    if ((packed & 7u) != CH_LIT_STR_IDX) return 1;
+    const uint32_t idx = packed >> 3;
+    if (idx >= fm->numStrings) return 0;
+    uint64_t value;
+    return fm->strPool[idx] != 0u || ch_interp_load_mapped_str(vm, fm, idx, &value);
+}
+
+/* The first object of a literal: loads the strings, and finds or adds the shape. Returns 0 when Swift must do it. */
+static CH_NOINLINE int ch_interp_new_obj_buf_first(ChVmState *vm, const ChFuncMeta *fm, uint32_t tplIdx, uint64_t *outVal) {
+    const ChLitBufTable *tbl = fm->litBuf;
+    if (vm->gcStress != 0u || tbl == NULL || tplIdx >= tbl->objCount || tbl->objCache == NULL || fm->strPool == NULL) return 0;
+    const ChLitObjDesc desc = tbl->objs[tplIdx];
+    if (desc.count < 2u || desc.inlineCap < desc.count || desc.inlineCap > 255u ||
+        (uint64_t)desc.entryOffset + (uint64_t)desc.count > (uint64_t)tbl->objEntryCount) {
+        return 0;
+    }
+    const ChLitObjEntry *entries = tbl->objEntries + desc.entryOffset;
+    for (uint32_t i = 0; i < desc.count; i++) {
+        if (!ch_interp_load_literal_strings(vm, fm, entries[i].packed)) return 0;
+    }
+    if (tbl->objCache[tplIdx].shapeId == 0u) {
+        uint32_t shape = 0u;
+        for (uint32_t i = 0; i < desc.count; i++) {
+            if (entries[i].atomIdx >= fm->atomMapCount) return 0;
+            const uint32_t atom = ch_module_atom(vm, fm, entries[i].atomIdx);
+            if (atom == 0u || ch_shape_find(vm->shapeStore, ch_shape_desc(vm->shapeStore, shape), atom) != NULL) return 0;
+            shape = ch_shape_with_property(vm->shapeStore, shape, atom, CH_PROP_DEFAULT_ATTRS, 0, desc.inlineCap);
+            if (shape == CH_SHAPE_NONE) return 0;
+        }
+        tbl->objCache[tplIdx].shapeId = shape;
+    }
+    return ch_new_obj_buf_fast(vm, fm, tplIdx, outVal);
+}
+
+/* The first array of a literal: loads the strings. Returns 0 when Swift must do it. */
+static CH_NOINLINE int ch_interp_new_arr_buf_first(ChVmState *vm, const ChFuncMeta *fm, uint32_t tplIdx, uint64_t *outVal) {
+    const ChLitBufTable *tbl = fm->litBuf;
+    if (vm->gcStress != 0u || tbl == NULL || tplIdx >= tbl->arrCount || fm->strPool == NULL) return 0;
+    const ChLitArrDesc desc = tbl->arrs[tplIdx];
+    if (desc.elemKind != CH_ELEM_PACKED_SV || desc.count > 4096u ||
+        (uint64_t)desc.entryOffset + (uint64_t)desc.count > (uint64_t)tbl->arrEntryCount) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < desc.count; i++) {
+        if (!ch_interp_load_literal_strings(vm, fm, tbl->arrEntries[desc.entryOffset + i])) return 0;
+    }
+    return ch_new_arr_buf_fast(vm, fm, tplIdx, outVal);
+}
+
 static inline uint32_t ch_interp_prepare_closure_target(
     ChVmState *vm,
     ChCallFrame *fp,
@@ -14642,7 +14693,7 @@ L_new_obj_buf: {
     uint8_t a = A_OF(w);
     uint32_t tplIdx = BX_OF(w);
     uint64_t out = CH_ETAG_UNDEFINED;
-    if (__builtin_expect(ch_new_obj_buf_fast(vm, fm, tplIdx, &out), 1)) {
+    if (__builtin_expect(ch_new_obj_buf_fast(vm, fm, tplIdx, &out), 1) || ch_interp_new_obj_buf_first(vm, fm, tplIdx, &out)) {
         regs[a] = out;
         DISPATCH();
     }
@@ -14659,7 +14710,7 @@ L_new_arr_buf: {
     uint8_t a = A_OF(w);
     uint32_t tplIdx = BX_OF(w);
     uint64_t out = CH_ETAG_UNDEFINED;
-    if (__builtin_expect(ch_new_arr_buf_fast(vm, fm, tplIdx, &out), 1)) {
+    if (__builtin_expect(ch_new_arr_buf_fast(vm, fm, tplIdx, &out), 1) || ch_interp_new_arr_buf_first(vm, fm, tplIdx, &out)) {
         regs[a] = out;
         DISPATCH();
     }
