@@ -4101,7 +4101,7 @@ extension JSVM {
             let mark = vm.pushTempRoot(thisVal)
             let argIdx = vm.pushTempRoot(arg)
             defer { vm.popTempRoots(to: mark) }
-            let stepFn = vm.getProperty(vm.tempRoot(at: mark), atomId: genStepAtom)
+            let stepFn = vm.hasOwnSlot(thisVal, atomId: genStepAtom) ? vm.getProperty(vm.tempRoot(at: mark), atomId: genStepAtom) : .undefined
             guard stepFn.isClosure || vm.isNativeFunction(stepFn) else {
                 throw VMError.jsException("TypeError: Method Generator.prototype.\(method) called on incompatible receiver")
             }
@@ -6167,7 +6167,7 @@ extension JSVM {
             let mark = vm.pushTempRoot(thisVal)
             let argIdx = vm.pushTempRoot(arg)
             defer { vm.popTempRoots(to: mark) }
-            guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull,
+            guard vm.hasOwnSlot(thisVal, atomId: genHeadAtom),
                   vm.isCallable(vm.getProperty(thisVal, atomId: genStepAtom)),
                   vm.getProperty(thisVal, atomId: genHeadAtom).isNumber,
                   let stateNum = vm.getProperty(thisVal, atomId: genStateAtom).asNumber else {

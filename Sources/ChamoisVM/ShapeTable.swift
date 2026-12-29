@@ -1730,21 +1730,26 @@ public final class ShapeTable {
     }
 
     /// Transitions a plain shared shape (no lazy properties, not a dictionary) to an identical-layout
-    /// frozen shape where every slot is non-writable and non-configurable (preserving enumerability).
+    /// frozen shape where every slot is non-writable and non-configurable (preserving enumerability), except the
+    /// slots of hidden properties (`JSVM.isHiddenAtom`).
     /// Cached per source shapeId so repeated `Object.freeze` calls share one shape transition.
-    public func transitionFreeze(from shapeId: UInt32) -> UInt32? {
+    func transitionFreeze(from shapeId: UInt32, isHidden: (UInt32) -> Bool) -> UInt32? {
         if shapeId == 0 || Self.isDictionary(shapeId) { return nil }
         if let cached = freezeTransitions[shapeId] { return cached }
         let s = shapes[Int(shapeId)]
         if s.hasLazyProps { return nil }
         let count = Int(s.tableCount)
         let thawed = PropAttrs.writable.rawValue | PropAttrs.configurable.rawValue
-        if !(0..<count).contains(where: { (properties.entry(s.table, $0).attrs & thawed) != 0 }) {
+        let changes = (0..<count).filter {
+            let entry = properties.entry(s.table, $0)
+            return (entry.attrs & thawed) != 0 && !isHidden(entry.atom)
+        }
+        if changes.isEmpty {
             freezeTransitions[shapeId] = shapeId
             return shapeId
         }
         let table = properties.addTable(copying: s.table, count: count)
-        for i in 0..<count {
+        for i in changes {
             properties.updateAttrs(table, i, properties.entry(table, i).attrs & ~thawed)
         }
         properties.buildIndexIfNeeded(table)

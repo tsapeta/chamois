@@ -9024,7 +9024,7 @@ public final class JSVM: GCRootVisitor {
         }
 
         if UInt32(hdr.kind) == CH_CELL_ARRAY {
-            if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 {
+            if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 && !isHiddenAtom(atomId) {
                 if strict {
                     throw VMError.jsException("TypeError: Cannot assign to read only property '\(atomName(atomId))' of array")
                 }
@@ -9188,7 +9188,7 @@ public final class JSVM: GCRootVisitor {
                 syncToC()
                 return
             }
-            if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 || !shapes.attrs(of: oldShape, atomId: atomId).contains(.writable) {
+            if ((hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 && !isHiddenAtom(atomId)) || !shapes.attrs(of: oldShape, atomId: atomId).contains(.writable) {
                 syncToC()
                 if strict {
                     throw VMError.jsException("TypeError: Cannot assign to read only property '\(atomName(atomId))'")
@@ -12332,6 +12332,22 @@ public final class JSVM: GCRootVisitor {
         return true
     }
 
+    /// Whether the name of a property is hidden from script code: a private field or an internal slot (for example
+    /// the state of a generator). `Object.freeze` and `Object.seal` do not change such properties.
+    func isHiddenAtom(_ id: UInt32) -> Bool {
+        // JSVM.privPrefix (U+E001) and JSVM.internalPrefix (U+E002) in UTF-8.
+        guard let b = atomTable.bytes(of: id), b.count >= 3 else { return false }
+        return b[0] == 0xEE && b[1] == 0x80 && (b[2] == 0x81 || b[2] == 0x82)
+    }
+
+    /// Whether `val` is a plain object that has the property itself. For internal slots, which an object must not
+    /// get from its prototype.
+    func hasOwnSlot(_ val: JSValue, atomId: UInt32) -> Bool {
+        guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return false }
+        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        return UInt32(hdr.kind) == CH_CELL_OBJECT && shapes.lookupSlot(shapeId: hdr.extra, atomId: atomId) != nil
+    }
+
     func sealObject(_ val: JSValue) throws {
         guard (val.isObject || val.isClosure), let ptr = val.asPtr, !ptr.isNull else { return }
         let mark = pushTempRoot(val)
@@ -12361,7 +12377,7 @@ public final class JSVM: GCRootVisitor {
             }
             let curShape = heap.rawPtr(tempRoot(at: mark).asPtr!).load(as: ChCellHeader.self).extra
             let entries = shapes.orderedEntries(of: curShape, enumerableOnly: false)
-            for (atomId, _) in entries {
+            for (atomId, _) in entries where !isHiddenAtom(atomId) {
                 let oldAttrs = shapes.attrs(of: heap.rawPtr(tempRoot(at: mark).asPtr!).load(as: ChCellHeader.self).extra, atomId: atomId)
                 var newAttrs = oldAttrs
                 newAttrs.remove(.configurable)
@@ -12397,7 +12413,7 @@ public final class JSVM: GCRootVisitor {
                     heap.rawPtr(HeapPtr32(unchecked: storage)).assumingMemoryBound(to: ChSmallValueArrayCell.self).pointee.len = 0
                 }
                 let eHdr = heap.rawPtr(tempRoot(at: expIdx).asPtr!).load(as: ChCellHeader.self)
-                for (atomId, _) in shapes.orderedEntries(of: eHdr.extra, enumerableOnly: false) {
+                for (atomId, _) in shapes.orderedEntries(of: eHdr.extra, enumerableOnly: false) where !isHiddenAtom(atomId) {
                     let oldA = shapes.attrs(of: heap.rawPtr(tempRoot(at: expIdx).asPtr!).load(as: ChCellHeader.self).extra, atomId: atomId)
                     var newA = oldA
                     newA.remove(.configurable)
@@ -12501,7 +12517,7 @@ public final class JSVM: GCRootVisitor {
                         }
                     }
                 }
-                if !hasAccessor, let frozenShape = shapes.transitionFreeze(from: curShape) {
+                if !hasAccessor, let frozenShape = shapes.transitionFreeze(from: curShape, isHidden: isHiddenAtom) {
                     heap.rawPtr(curPtr0).assumingMemoryBound(to: ChCellHeader.self).pointee.extra = frozenShape
                     if curOc0.overflow == 0 && pCount <= inlineCap &&
                         (curOc0.header.flags & UInt8(CH_FLAG_PROTO_HOLDER | CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0 {
@@ -12518,7 +12534,7 @@ public final class JSVM: GCRootVisitor {
             }
             if !usedBatchFreeze {
                 let entries = shapes.orderedEntries(of: curShape, enumerableOnly: false)
-                for (atomId, _) in entries {
+                for (atomId, _) in entries where !isHiddenAtom(atomId) {
                     let curPtr = tempRoot(at: mark).asPtr!
                     let oldAttrs = shapes.attrs(of: heap.rawPtr(curPtr).load(as: ChCellHeader.self).extra, atomId: atomId)
                     var newAttrs = oldAttrs
@@ -12590,7 +12606,7 @@ public final class JSVM: GCRootVisitor {
             if shapes.hasLazyProps(hdr.extra) && !pendingLazySatisfiesIntegrity(objPtr: ptr, shapeId: hdr.extra, checkWritable: false) {
                 return false
             }
-            for (atomId, _) in shapes.orderedEntries(of: hdr.extra, enumerableOnly: false) {
+            for (atomId, _) in shapes.orderedEntries(of: hdr.extra, enumerableOnly: false) where !isHiddenAtom(atomId) {
                 if shapes.attrs(of: hdr.extra, atomId: atomId).contains(.configurable) { return false }
             }
             return true
@@ -12600,7 +12616,7 @@ public final class JSVM: GCRootVisitor {
             let expVal = readArrayExpando(ptr)
             if let expVal, let ep = expVal.asPtr {
                 let eHdr = heap.rawPtr(ep).load(as: ChCellHeader.self)
-                for (atomId, _) in shapes.orderedEntries(of: eHdr.extra, enumerableOnly: false) {
+                for (atomId, _) in shapes.orderedEntries(of: eHdr.extra, enumerableOnly: false) where !isHiddenAtom(atomId) {
                     if shapes.attrs(of: eHdr.extra, atomId: atomId).contains(.configurable) { return false }
                 }
             }
@@ -12631,7 +12647,7 @@ public final class JSVM: GCRootVisitor {
             }
             if !arrayExpandos.isEmpty, let expVal = arrayExpandos[ptr.raw], let ep = expVal.asPtr {
                 let eHdr = heap.rawPtr(ep).load(as: ChCellHeader.self)
-                for (atomId, _) in shapes.orderedEntries(of: eHdr.extra, enumerableOnly: false) {
+                for (atomId, _) in shapes.orderedEntries(of: eHdr.extra, enumerableOnly: false) where !isHiddenAtom(atomId) {
                     if shapes.attrs(of: eHdr.extra, atomId: atomId).contains(.configurable) { return false }
                 }
             }
@@ -12642,7 +12658,7 @@ public final class JSVM: GCRootVisitor {
             guard cl.pad != 0 else { return false } // name/length still configurable
             let pPtr = HeapPtr32(unchecked: cl.pad)
             let pHdr = heap.rawPtr(pPtr).load(as: ChCellHeader.self)
-            for (atomId, _) in shapes.orderedEntries(of: pHdr.extra, enumerableOnly: false) {
+            for (atomId, _) in shapes.orderedEntries(of: pHdr.extra, enumerableOnly: false) where !isHiddenAtom(atomId) {
                 if shapes.attrs(of: pHdr.extra, atomId: atomId).contains(.configurable) { return false }
             }
             return true
@@ -12652,7 +12668,7 @@ public final class JSVM: GCRootVisitor {
             guard nf.hostId != 0 else { return false }
             let pPtr = HeapPtr32(unchecked: nf.hostId)
             let pHdr = heap.rawPtr(pPtr).load(as: ChCellHeader.self)
-            for (atomId, _) in shapes.orderedEntries(of: pHdr.extra, enumerableOnly: false) {
+            for (atomId, _) in shapes.orderedEntries(of: pHdr.extra, enumerableOnly: false) where !isHiddenAtom(atomId) {
                 if shapes.attrs(of: pHdr.extra, atomId: atomId).contains(.configurable) { return false }
             }
             return true
@@ -12691,7 +12707,7 @@ public final class JSVM: GCRootVisitor {
             if shapes.hasLazyProps(hdr.extra) && !pendingLazySatisfiesIntegrity(objPtr: ptr, shapeId: hdr.extra, checkWritable: true) {
                 return false
             }
-            for (atomId, _) in shapes.orderedEntries(of: hdr.extra, enumerableOnly: false) {
+            for (atomId, _) in shapes.orderedEntries(of: hdr.extra, enumerableOnly: false) where !isHiddenAtom(atomId) {
                 let a = shapes.attrs(of: hdr.extra, atomId: atomId)
                 if a.contains(.configurable) { return false }
                 if lookupOwnAccessor(ptr, atomId: atomId) == nil && a.contains(.writable) { return false }
@@ -12704,7 +12720,7 @@ public final class JSVM: GCRootVisitor {
             let expVal = readArrayExpando(ptr)
             if let expVal, let ep = expVal.asPtr {
                 let eHdr = heap.rawPtr(ep).load(as: ChCellHeader.self)
-                for (atomId, _) in shapes.orderedEntries(of: eHdr.extra, enumerableOnly: false) {
+                for (atomId, _) in shapes.orderedEntries(of: eHdr.extra, enumerableOnly: false) where !isHiddenAtom(atomId) {
                     let a = shapes.attrs(of: eHdr.extra, atomId: atomId)
                     if a.contains(.configurable) { return false }
                     if lookupOwnAccessor(ep, atomId: atomId) == nil && a.contains(.writable) { return false }
@@ -12736,7 +12752,7 @@ public final class JSVM: GCRootVisitor {
             }
             if !arrayExpandos.isEmpty, let expVal = arrayExpandos[ptr.raw], let ep = expVal.asPtr {
                 let eHdr = heap.rawPtr(ep).load(as: ChCellHeader.self)
-                for (atomId, _) in shapes.orderedEntries(of: eHdr.extra, enumerableOnly: false) {
+                for (atomId, _) in shapes.orderedEntries(of: eHdr.extra, enumerableOnly: false) where !isHiddenAtom(atomId) {
                     let a = shapes.attrs(of: eHdr.extra, atomId: atomId)
                     if a.contains(.configurable) { return false }
                     if lookupOwnAccessor(ep, atomId: atomId) == nil && a.contains(.writable) { return false }
@@ -12752,7 +12768,7 @@ public final class JSVM: GCRootVisitor {
             guard cl.pad != 0 else { return false }
             let pPtr = HeapPtr32(unchecked: cl.pad)
             let pHdr = heap.rawPtr(pPtr).load(as: ChCellHeader.self)
-            for (atomId, _) in shapes.orderedEntries(of: pHdr.extra, enumerableOnly: false) {
+            for (atomId, _) in shapes.orderedEntries(of: pHdr.extra, enumerableOnly: false) where !isHiddenAtom(atomId) {
                 let a = shapes.attrs(of: pHdr.extra, atomId: atomId)
                 if a.contains(.configurable) { return false }
                 if lookupOwnAccessor(pPtr, atomId: atomId) == nil && a.contains(.writable) { return false }
@@ -12764,7 +12780,7 @@ public final class JSVM: GCRootVisitor {
             guard nf.hostId != 0 else { return false }
             let pPtr = HeapPtr32(unchecked: nf.hostId)
             let pHdr = heap.rawPtr(pPtr).load(as: ChCellHeader.self)
-            for (atomId, _) in shapes.orderedEntries(of: pHdr.extra, enumerableOnly: false) {
+            for (atomId, _) in shapes.orderedEntries(of: pHdr.extra, enumerableOnly: false) where !isHiddenAtom(atomId) {
                 let a = shapes.attrs(of: pHdr.extra, atomId: atomId)
                 if a.contains(.configurable) { return false }
                 if lookupOwnAccessor(pPtr, atomId: atomId) == nil && a.contains(.writable) { return false }

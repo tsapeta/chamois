@@ -36,6 +36,8 @@ The entries of all shared shapes are in one `PropertyStore` (`Sources/ChamoisVM/
 
 Shapes whose `shapeId` identifies an internal exotic or host kind (`Date`, `Promise`, `Map`, `Set`, `WeakMap`, `WeakSet`, `RegExp`, iterators, `arguments`, `Intl` objects, Swift host classes) must be created with `unique: true`. This prevents ordinary script property transitions from ever producing a plain object that aliases an internal shape ID.
 
+The names of internal slots start with U+E002, and the names of private fields with U+E001 (`JSVM.isHiddenAtom`). `Object.freeze` and `Object.seal` do not change these properties, and `Object.isFrozen` and `Object.isSealed` do not look at them: a method can still write a private field of a frozen object, and a frozen generator can still run. So a write path that tests `CH_FLAG_FROZEN` of an object must permit writes of hidden properties, or go to `setProperty`, which does.
+
 ## Dictionary Shapes
 
 A shared shape is immutable, and many objects can have it. It has at most 65,535 slots (`ShapeTable.sharedSlotLimit`), so every 16-bit slot field in a PIC, a JIT instruction, or a cache entry stays valid. A delete from a shared shape makes a new shared shape and does not use the slot again.
