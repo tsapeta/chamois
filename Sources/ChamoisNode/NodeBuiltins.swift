@@ -154,6 +154,44 @@ public enum NodeBuiltins {
         }
     }
 
+    /// Installs the same modules and globals as `install(on:loader:options:)`, but as lazy properties of the global
+    /// object: the first read of `Buffer` or `process` makes it, and so does the first import of a module that needs it.
+    ///
+    /// `process` is a plain object of the host with its own `argv` or `env`. It becomes the global `process`.
+    /// A VM with a global that no code has read cannot be written to a `.chsnap` file, because host resolvers of lazy
+    /// properties are not serializable. Use `install(on:loader:options:)` for it.
+    // @ref LLP 0006#program-start -- most programs do not use these globals
+    @_spi(ChamoisInternal)
+    public static func installLazily(
+        on vm: JSVM,
+        loader: JSModuleLoader? = nil,
+        options: NodeBuiltinsOptions = .default,
+        process: JSValue? = nil
+    ) throws {
+        let targetLoader = loader ?? vm.defaultModuleLoader
+        targetLoader.setAsActiveLoader(on: vm)
+        try vm.withBoundary {
+            let mark = vm.pushTempRoot(process ?? .undefined)
+            defer { vm.popTempRoots(to: mark) }
+            guard options.installGlobals else {
+                throw VMError.runtimeError("installLazily needs options.installGlobals")
+            }
+            try vm.defineLazyProperty(on: .object(vm.globalObject), name: "Buffer") { vm, _, _ in
+                try NodeBuffer.ensureInstalled(on: vm, installGlobal: false)
+            }
+            if options.enableProcess {
+                try NodeProcess.prepareLazily(on: vm, process: vm.tempRoot(at: mark))
+                try vm.defineLazyProperty(on: .object(vm.globalObject), name: "process") { vm, _, _ in
+                    try NodeProcess.ensureInstalled(on: vm, options: options, installGlobal: false)
+                }
+            }
+        }
+        registerModules(on: targetLoader, options: options)
+        if options.enableWorkers {
+            NodeWorkerThreads.configureWorkerOptions(for: vm, nodeOptions: options)
+        }
+    }
+
     /// Registers Node.js built-in module providers onto `loader` without touching a VM yet.
     /// Useful when creating a fresh `JSModuleLoader` for a VM whose globals are already installed.
     public static func registerModules(

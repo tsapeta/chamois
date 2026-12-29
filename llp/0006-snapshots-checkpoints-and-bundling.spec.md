@@ -49,7 +49,8 @@
 
 The CLI and standalone programs make a VM with the Web globals, the worker globals, and the Node.js library for each start. This work must not compile or run JavaScript source, because most programs do not use these parts:
 - **Worker globals:** `JSWorkers.installLazily` makes `Worker`, `MessageChannel`, `MessagePort`, `BroadcastChannel`, `MessageEvent`, and `ErrorEvent` lazy properties of the global object (`LLP 0003#lazy-properties`). The first read compiles the code of the group. A program that writes a `.chsnap` file uses `JSWorkers.install`, because `serializeSnapshot` rejects host resolvers of lazy properties.
+- **`Buffer`, `process`, and `Chamois`:** `NodeBuiltins.installLazily` makes `Buffer` and `process` lazy properties, and the CLI does the same with `Chamois` and with the copy of the environment (`Chamois.env` and `process.env` are one object). A lazy global runs in the middle of a program. So its code must not read a global that the program can change: `process` uses the object that `installLazily` keeps for it, and `Buffer` takes `Uint8Array` from the prototype of a new array. `finishProcess` does not make `process` only to send `exit` to no listener. A program that writes a `.chsnap` file uses `NodeBuiltins.install`.
 - **`process.stdin[Symbol.asyncIterator]`** is a native function that compiles the iterator at the first call.
 - **The default locale:** `IntlTagEngine.bestAvailableLocale` compares with the system locale before it reads the table of all locales, which `Locale.availableIdentifiers` fills one time in each process.
 
-`ProgramStartTests` checks that the first two parts load no module.
+`ProgramStartTests` checks that these parts load no module, and that programs see the same globals as after the other installers.

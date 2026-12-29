@@ -20,11 +20,11 @@ enum NodeBuffer {
             return existing
         }
 
-        let u8Ctor = vm.getGlobal("Uint8Array")
-        let u8Mark = vm.pushTempRoot(u8Ctor)
-        defer { vm.popTempRoots(to: u8Mark) }
-        let u8Proto = try vm.getPropertyThrowing(vm.tempRoot(at: u8Mark), atomId: vm.internAtom("prototype"))
-        let u8ProtoIdx = vm.pushTempRoot(u8Proto)
+        // A lazy `Buffer` can run after the program changed the global `Uint8Array`, so this does not read the global.
+        let emptyArray = try vm.allocTypedArray(kind: UInt16(CH_TA_UINT8), length: 0).typedArray
+        let u8ProtoIdx = vm.pushTempRoot(try vm.getPrototypeOfThrowing(emptyArray))
+        defer { vm.popTempRoots(to: u8ProtoIdx) }
+        let u8Mark = vm.pushTempRoot(try vm.getPropertyThrowing(vm.tempRoot(at: u8ProtoIdx), atomId: vm.internAtom("constructor")))
 
         guard let u8ProtoPtr = vm.tempRoot(at: u8ProtoIdx).asPtr else {
             throw VMError.jsException("Error: Uint8Array.prototype is unavailable")

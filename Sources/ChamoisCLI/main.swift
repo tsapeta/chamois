@@ -1,6 +1,6 @@
 import CChamoisABI
 @_spi(ChamoisInternal) import Chamois
-import ChamoisNode
+@_spi(ChamoisInternal) import ChamoisNode
 import ChamoisInspector
 import Foundation
 
@@ -144,8 +144,8 @@ func resolveAOTEmitOptions(
     )
 }
 
-/// `forSnapshot` installs the Web Worker globals at once: a VM with lazy host properties cannot be
-/// written to a `.chsnap` file.
+/// `forSnapshot` installs the globals of the CLI, Node.js, and Web Workers at once: a VM with lazy host properties
+/// cannot be written to a `.chsnap` file.
 func makeVM(options: CLIOptions, entryScriptName: String? = nil, forSnapshot: Bool = false) throws -> (vm: JSVM, timers: JSTimerScheduler) {
     let vm = JSVM(
         nurseryBytes: max(1, options.nurseryMB) * 1024 * 1024,
@@ -178,14 +178,20 @@ func makeVM(options: CLIOptions, entryScriptName: String? = nil, forSnapshot: Bo
         }, name: "print", length: 1, snapshotKey: "chamois.cli.print")
         try vm.setGlobal("print", printFn)
 
-        try installCLIHostGlobals(vm: vm, options: options, entryScriptName: entryScriptName)
+        let nodeOptions = NodeBuiltinsOptions(allowProcessExit: true)
+        let process = vm.pushTempRoot(try installCLIHostGlobals(
+            vm: vm, options: options, entryScriptName: entryScriptName, lazily: !forSnapshot))
+        defer { vm.popTempRoots(to: process) }
         let loop = try vm.installWebGlobals()
-        if forSnapshot { try vm.installWebWorkers() } else { try JSWorkers.installLazily(on: vm) }
-        try NodeBuiltins.install(
-            on: vm,
-            loader: vm.defaultModuleLoader,
-            options: NodeBuiltinsOptions(allowProcessExit: true)
-        )
+        if forSnapshot {
+            try vm.installWebWorkers()
+            try vm.setGlobal("process", vm.tempRoot(at: process))
+            try NodeBuiltins.install(on: vm, loader: vm.defaultModuleLoader, options: nodeOptions)
+        } else {
+            try JSWorkers.installLazily(on: vm)
+            try NodeBuiltins.installLazily(
+                on: vm, loader: vm.defaultModuleLoader, options: nodeOptions, process: vm.tempRoot(at: process))
+        }
         return loop.timers
     }
     if let fuel = options.fuel {
@@ -238,54 +244,25 @@ func refreshCLIProcessGlobals(vm: JSVM, options: CLIOptions, entryScriptName: St
         writeStderr("\(line)\n")
     }
     try vm.withBoundary {
-        let exePath = CommandLine.arguments.first ?? "chamois"
-
-        let envObj = JSValue.object(try vm.allocObjectCell(inlineCap: 8))
-        let envPin = vm.pinRoot(envObj)
-        defer { vm.unpinRoot(envPin) }
-        for (k, v) in ProcessInfo.processInfo.environment {
-            let valStr = try vm.allocString(v)
-            let valPin = vm.pinRoot(valStr)
-            let atom = vm.internAtom(k)
-            try vm.setProperty(vm.getRoot(envPin), atomId: atom, value: vm.getRoot(valPin))
-            vm.unpinRoot(valPin)
-        }
-
-        let argsArr = try vm.allocSVArray(capacity: options.scriptArgs.count)
-        let argsPin = vm.pinRoot(argsArr)
-        defer { vm.unpinRoot(argsPin) }
-        for a in options.scriptArgs {
-            let s = try vm.allocString(a)
-            let sPin = vm.pinRoot(s)
-            try vm.arrayPush(arrayVal: vm.getRoot(argsPin), element: vm.getRoot(sPin))
-            vm.unpinRoot(sPin)
-        }
-
-        let argvList: [String] = [exePath, entryScriptName ?? exePath] + options.scriptArgs
-        let argvArr = try vm.allocSVArray(capacity: argvList.count)
-        let argvPin = vm.pinRoot(argvArr)
-        defer { vm.unpinRoot(argvPin) }
-        for a in argvList {
-            let s = try vm.allocString(a)
-            let sPin = vm.pinRoot(s)
-            try vm.arrayPush(arrayVal: vm.getRoot(argvPin), element: vm.getRoot(sPin))
-            vm.unpinRoot(sPin)
-        }
+        let envIdx = vm.pushTempRoot(try makeEnvironmentObject(vm: vm))
+        defer { vm.popTempRoots(to: envIdx) }
+        let argsIdx = vm.pushTempRoot(try makeStringArray(options.scriptArgs, vm: vm))
+        let argvIdx = vm.pushTempRoot(try makeStringArray(processArguments(options, entryScriptName), vm: vm))
 
         let chamoisVal = vm.getGlobal("Chamois")
         if chamoisVal.isObject {
             let cPin = vm.pinRoot(chamoisVal)
             defer { vm.unpinRoot(cPin) }
             try vm.setProperty(vm.getRoot(cPin), atomId: vm.internAtom("isStandalone"), value: .bool(options.isStandalone))
-            try vm.setProperty(vm.getRoot(cPin), atomId: vm.internAtom("args"), value: vm.getRoot(argsPin))
-            try vm.setProperty(vm.getRoot(cPin), atomId: vm.internAtom("env"), value: vm.getRoot(envPin))
+            try vm.setProperty(vm.getRoot(cPin), atomId: vm.internAtom("args"), value: vm.tempRoot(at: argsIdx))
+            try vm.setProperty(vm.getRoot(cPin), atomId: vm.internAtom("env"), value: vm.tempRoot(at: envIdx))
         }
         let processVal = vm.getGlobal("process")
         if processVal.isObject {
             let pPin = vm.pinRoot(processVal)
             defer { vm.unpinRoot(pPin) }
-            try vm.setProperty(vm.getRoot(pPin), atomId: vm.internAtom("argv"), value: vm.getRoot(argvPin))
-            try vm.setProperty(vm.getRoot(pPin), atomId: vm.internAtom("env"), value: vm.getRoot(envPin))
+            try vm.setProperty(vm.getRoot(pPin), atomId: vm.internAtom("argv"), value: vm.tempRoot(at: argvIdx))
+            try vm.setProperty(vm.getRoot(pPin), atomId: vm.internAtom("env"), value: vm.tempRoot(at: envIdx))
         }
     }
     if let fuel = options.fuel {
@@ -439,11 +416,50 @@ func buildWarmedSnapshotVM(
     return (vm, false)
 }
 
-private func installCLIHostGlobals(vm: JSVM, options: CLIOptions, entryScriptName: String?) throws {
+/// `process.argv` of a program.
+private func processArguments(_ options: CLIOptions, _ entryScriptName: String?) -> [String] {
     let exePath = CommandLine.arguments.first ?? "chamois"
+    return [exePath, entryScriptName ?? exePath] + options.scriptArgs
+}
 
-    // Shared `exit(code)` and `cwd()` native helpers
-    let exitFn = try vm.registerNativeFunction({ _, _, args in
+private func makeStringArray(_ strings: [String], vm: JSVM) throws -> JSValue {
+    let array = vm.pushTempRoot(try vm.allocSVArray(capacity: strings.count))
+    defer { vm.popTempRoots(to: array) }
+    for string in strings {
+        let value = vm.pushTempRoot(try vm.allocString(string))
+        try vm.arrayPush(arrayVal: vm.tempRoot(at: array), element: vm.tempRoot(at: value))
+        vm.popTempRoots(to: value)
+    }
+    return vm.tempRoot(at: array)
+}
+
+private func makeEnvironmentObject(vm: JSVM) throws -> JSValue {
+    let object = vm.pushTempRoot(.object(try vm.allocObjectCell(inlineCap: 8)))
+    defer { vm.popTempRoots(to: object) }
+    for (name, string) in ProcessInfo.processInfo.environment {
+        let value = vm.pushTempRoot(try vm.allocString(string))
+        try vm.setProperty(vm.tempRoot(at: object), atomId: vm.internAtom(name), value: vm.tempRoot(at: value))
+        vm.popTempRoots(to: value)
+    }
+    return vm.tempRoot(at: object)
+}
+
+/// The global `Chamois`, without `env`.
+private func makeChamoisObject(vm: JSVM, options: CLIOptions) throws -> JSValue {
+    let object = vm.pushTempRoot(.object(try vm.allocObjectCell(inlineCap: 8)))
+    defer { vm.popTempRoots(to: object) }
+    func set(_ name: String, _ value: JSValue) throws {
+        let mark = vm.pushTempRoot(value)
+        defer { vm.popTempRoots(to: mark) }
+        try vm.setProperty(vm.tempRoot(at: object), atomId: vm.internAtom(name), value: vm.tempRoot(at: mark))
+    }
+    try set("version", vm.allocString(chamoisVersion))
+    try set("isStandalone", .bool(options.isStandalone))
+    try set("args", makeStringArray(options.scriptArgs, vm: vm))
+    try set("cwd", vm.registerNativeFunction({ vm, _, _ in
+        try vm.allocString(FileManager.default.currentDirectoryPath)
+    }, name: "cwd", length: 0, snapshotKey: "chamois.cli.cwd"))
+    try set("exit", vm.registerNativeFunction({ _, _, args in
         let code: Int32
         if let first = args.first, let num = first.asNumber, num.isFinite {
             code = Int32(truncatingIfNeeded: Int(num))
@@ -453,95 +469,44 @@ private func installCLIHostGlobals(vm: JSVM, options: CLIOptions, entryScriptNam
         ChamoisPlatform.flushStdout()
         ChamoisPlatform.flushStderr()
         ChamoisPlatform.exitProcess(code)
-    }, name: "exit", length: 1, snapshotKey: "chamois.cli.exit")
-    let exitPin = vm.pinRoot(exitFn)
-    defer { vm.unpinRoot(exitPin) }
+    }, name: "exit", length: 1, snapshotKey: "chamois.cli.exit"))
+    return vm.tempRoot(at: object)
+}
 
-    let cwdFn = try vm.registerNativeFunction({ vm, _, _ in
-        try vm.allocString(FileManager.default.currentDirectoryPath)
-    }, name: "cwd", length: 0, snapshotKey: "chamois.cli.cwd")
-    let cwdPin = vm.pinRoot(cwdFn)
-    defer { vm.unpinRoot(cwdPin) }
+private let environmentGlobalName = "__ch_cli_env"
 
-    // Build `env` object
-    let envObj = JSValue.object(try vm.allocObjectCell(inlineCap: 8))
-    let envPin = vm.pinRoot(envObj)
-    defer { vm.unpinRoot(envPin) }
-    for (k, v) in ProcessInfo.processInfo.environment {
-        let valStr = try vm.allocString(v)
-        let valPin = vm.pinRoot(valStr)
-        let atom = vm.internAtom(k)
-        try vm.setProperty(vm.getRoot(envPin), atomId: atom, value: vm.getRoot(valPin))
-        vm.unpinRoot(valPin)
+/// Installs the global `Chamois`. The result is an object with the parts of `process` that the CLI knows: `argv` and `env`.
+/// `Chamois.env` and `process.env` are the same object. With `lazily`, the first read of `Chamois` or `env` makes it.
+private func installCLIHostGlobals(vm: JSVM, options: CLIOptions, entryScriptName: String?, lazily: Bool) throws -> JSValue {
+    let process = vm.pushTempRoot(.object(try vm.allocObjectCell(inlineCap: 24)))
+    defer { vm.popTempRoots(to: process) }
+    let arguments = try makeStringArray(processArguments(options, entryScriptName), vm: vm)
+    try vm.setProperty(vm.tempRoot(at: process), atomId: vm.internAtom("argv"), value: arguments)
+    if lazily {
+        let global = JSValue.object(vm.globalObject)
+        try vm.defineLazyProperty(on: global, name: environmentGlobalName, attrs: .builtinMeta) { vm, _, _ in
+            try makeEnvironmentObject(vm: vm)
+        }
+        try vm.defineLazyProperty(on: vm.tempRoot(at: process), name: "env") { vm, _, _ in
+            vm.getGlobal(environmentGlobalName)
+        }
+        try vm.defineLazyProperty(on: global, name: "Chamois") { vm, _, _ in
+            let object = vm.pushTempRoot(try makeChamoisObject(vm: vm, options: options))
+            defer { vm.popTempRoots(to: object) }
+            try vm.defineLazyProperty(on: vm.tempRoot(at: object), name: "env") { vm, _, _ in
+                vm.getGlobal(environmentGlobalName)
+            }
+            return vm.tempRoot(at: object)
+        }
+    } else {
+        let object = vm.pushTempRoot(try makeChamoisObject(vm: vm, options: options))
+        let environment = vm.pushTempRoot(try makeEnvironmentObject(vm: vm))
+        for target in [object, process] {
+            try vm.setProperty(vm.tempRoot(at: target), atomId: vm.internAtom("env"), value: vm.tempRoot(at: environment))
+        }
+        try vm.setGlobal("Chamois", vm.tempRoot(at: object))
     }
-
-    // Build `Chamois.args` (just the script's arguments)
-    let argsArr = try vm.allocSVArray(capacity: options.scriptArgs.count)
-    let argsPin = vm.pinRoot(argsArr)
-    defer { vm.unpinRoot(argsPin) }
-    for a in options.scriptArgs {
-        let s = try vm.allocString(a)
-        let sPin = vm.pinRoot(s)
-        try vm.arrayPush(arrayVal: vm.getRoot(argsPin), element: vm.getRoot(sPin))
-        vm.unpinRoot(sPin)
-    }
-
-    // Build `process.argv` ([exePath, entryName, ...scriptArgs])
-    let argvList: [String] = [exePath, entryScriptName ?? exePath] + options.scriptArgs
-    let argvArr = try vm.allocSVArray(capacity: argvList.count)
-    let argvPin = vm.pinRoot(argvArr)
-    defer { vm.unpinRoot(argvPin) }
-    for a in argvList {
-        let s = try vm.allocString(a)
-        let sPin = vm.pinRoot(s)
-        try vm.arrayPush(arrayVal: vm.getRoot(argvPin), element: vm.getRoot(sPin))
-        vm.unpinRoot(sPin)
-    }
-
-    // Build `Chamois` global object
-    let chamoisObj = JSValue.object(try vm.allocObjectCell(inlineCap: 8))
-    let chamoisPin = vm.pinRoot(chamoisObj)
-    defer { vm.unpinRoot(chamoisPin) }
-    let verVal = try vm.allocString(chamoisVersion)
-    let verPin = vm.pinRoot(verVal)
-    defer { vm.unpinRoot(verPin) }
-    try vm.setProperty(vm.getRoot(chamoisPin), atomId: vm.internAtom("version"), value: vm.getRoot(verPin))
-    try vm.setProperty(vm.getRoot(chamoisPin), atomId: vm.internAtom("isStandalone"), value: .bool(options.isStandalone))
-    try vm.setProperty(vm.getRoot(chamoisPin), atomId: vm.internAtom("args"), value: vm.getRoot(argsPin))
-    try vm.setProperty(vm.getRoot(chamoisPin), atomId: vm.internAtom("env"), value: vm.getRoot(envPin))
-    try vm.setProperty(vm.getRoot(chamoisPin), atomId: vm.internAtom("cwd"), value: vm.getRoot(cwdPin))
-    try vm.setProperty(vm.getRoot(chamoisPin), atomId: vm.internAtom("exit"), value: vm.getRoot(exitPin))
-    try vm.setGlobal("Chamois", vm.getRoot(chamoisPin))
-
-    // Build `process` global object (Node/Bun-compatible subset for CLI apps)
-    let processObj = JSValue.object(try vm.allocObjectCell(inlineCap: 8))
-    let processPin = vm.pinRoot(processObj)
-    defer { vm.unpinRoot(processPin) }
-    #if os(macOS)
-    let platName = "darwin"
-    #elseif os(Windows)
-    let platName = "win32"
-    #else
-    let platName = "linux"
-    #endif
-    #if arch(arm64)
-    let archName = "arm64"
-    #else
-    let archName = "x64"
-    #endif
-    let platVal = try vm.allocString(platName)
-    let platPin = vm.pinRoot(platVal)
-    defer { vm.unpinRoot(platPin) }
-    let archVal = try vm.allocString(archName)
-    let archPin = vm.pinRoot(archVal)
-    defer { vm.unpinRoot(archPin) }
-    try vm.setProperty(vm.getRoot(processPin), atomId: vm.internAtom("argv"), value: vm.getRoot(argvPin))
-    try vm.setProperty(vm.getRoot(processPin), atomId: vm.internAtom("env"), value: vm.getRoot(envPin))
-    try vm.setProperty(vm.getRoot(processPin), atomId: vm.internAtom("cwd"), value: vm.getRoot(cwdPin))
-    try vm.setProperty(vm.getRoot(processPin), atomId: vm.internAtom("exit"), value: vm.getRoot(exitPin))
-    try vm.setProperty(vm.getRoot(processPin), atomId: vm.internAtom("platform"), value: vm.getRoot(platPin))
-    try vm.setProperty(vm.getRoot(processPin), atomId: vm.internAtom("arch"), value: vm.getRoot(archPin))
-    try vm.setGlobal("process", vm.getRoot(processPin))
+    return vm.tempRoot(at: process)
 }
 
 func parseLanguage(path: String?, override: SourceLanguage?) -> SourceLanguage {

@@ -1007,7 +1007,15 @@ private let nodeProcessStartNs: UInt64 = ch_monotonic_ns()
 
 enum NodeProcess {
     private static let internalObjName = "__ch_node_process"
+    /// The plain object that becomes `process` when the global is lazy.
+    private static let pendingObjName = "__ch_node_process_pending"
     private static let stdinAsyncIterKey = "__ch_node_process_stdinAsyncIter"
+
+    /// Keeps `process` (or a new object) for the first call of `ensureInstalled`.
+    static func prepareLazily(on vm: JSVM, process: JSValue) throws {
+        let object = process.isObject ? process : .object(try vm.allocObjectCell(inlineCap: 24))
+        try vm.defineBuiltin(.object(vm.globalObject), name: pendingObjName, value: object, attrs: .builtinMeta)
+    }
 
     @discardableResult
     static func ensureInstalled(
@@ -1031,8 +1039,10 @@ enum NodeProcess {
         let eeProto = try vm.getPropertyThrowing(vm.tempRoot(at: eeMark), atomId: vm.internAtom("prototype"))
         let eeProtoIdx = vm.pushTempRoot(eeProto)
 
-        // Reuse any existing globalThis.process (e.g. created by CLI) or allocate a fresh one.
-        let existingGlobal = vm.getGlobal("process")
+        // Reuse any existing globalThis.process (e.g. created by CLI) or allocate a fresh one. A lazy global has its
+        // own object: a read of `process` here would call this function again, or find a variable of the program.
+        let pending = vm.getGlobal(pendingObjName)
+        let existingGlobal = pending.isObject ? pending : vm.getGlobal("process")
         let procObj: JSValue
         if existingGlobal.isObject {
             procObj = existingGlobal
@@ -1070,8 +1080,9 @@ enum NodeProcess {
         try NodeHelper.setStringProp(on: p(), name: "argv0", value: argvList.first ?? "chamois", vm: vm)
         try NodeHelper.setStringProp(on: p(), name: "execPath", value: execPath, vm: vm)
 
-        // env
-        let curEnv = try vm.getPropertyThrowing(p(), atomId: vm.internAtom("env"))
+        // env (the object of a lazy `process` can have a lazy `env`, which a read would make)
+        let keepsLazyEnv = pending.isObject && vm.hasPropertyIn(p(), key: "env")
+        let curEnv = keepsLazyEnv ? p() : try vm.getPropertyThrowing(p(), atomId: vm.internAtom("env"))
         if options.env != nil || !curEnv.isObject {
             let envSource = options.env ?? ProcessInfo.processInfo.environment
             let envObj = JSValue.object(try vm.allocObjectCell(inlineCap: 8))
@@ -1313,9 +1324,29 @@ enum NodeProcess {
 
     /// Emits `beforeExit` (draining any newly scheduled work) and `exit` on `process`,
     /// returning the final exit code from `process.exitCode` (default `0`).
+    /// Runs the timers and tasks that are left. Returns `false` when there were none.
+    private static func drain(_ vm: JSVM, _ timers: JSTimerScheduler?) throws -> Bool {
+        guard let timers else { return try vm.drainMicrotasks() }
+        let pending = timers.hasPending || (vm.attachedEventLoop?.hasPendingWork ?? false)
+        try timers.drain(on: vm)
+        return pending
+    }
+
     static func finishProcess(on vm: JSVM, timers: JSTimerScheduler? = nil) throws -> Int32 {
         try vm.withBoundary {
-            let procVal = vm.getGlobal(internalObjName)
+            var procVal = vm.getGlobal(internalObjName)
+            if !procVal.isObject, vm.getGlobal(pendingObjName).isObject {
+                // No code has read the lazy `process`, so nothing listens to its events. The work that is left can read it.
+                for _ in 0..<8 where !procVal.isObject {
+                    guard try drain(vm, timers) else { break }
+                    procVal = vm.getGlobal(internalObjName)
+                }
+                guard procVal.isObject else {
+                    ChamoisPlatform.flushStdout()
+                    ChamoisPlatform.flushStderr()
+                    return 0
+                }
+            }
             let proc = procVal.isObject ? procVal : vm.getGlobal("process")
             guard proc.isObject else { return 0 }
             let pMark = vm.pushTempRoot(proc)
@@ -1345,15 +1376,7 @@ enum NodeProcess {
                         args: [vm.tempRoot(at: evIdx), .number(Double(code))]
                     )
                     vm.popTempRoots(to: evIdx)
-                    let hadWork: Bool
-                    if let timers {
-                        let pending = timers.hasPending || (vm.attachedEventLoop?.hasPendingWork ?? false)
-                        try timers.drain(on: vm)
-                        hadWork = pending
-                    } else {
-                        hadWork = try vm.drainMicrotasks()
-                    }
-                    if !hadWork { break }
+                    if try !drain(vm, timers) { break }
                 }
 
                 // Emit exit once
