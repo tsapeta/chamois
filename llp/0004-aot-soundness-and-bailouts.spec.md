@@ -66,7 +66,7 @@ A small function that returns `{ ok: true, value }` is a frequent form in valida
 
 - `chamois compile-aot` compiles C11 AOT into linkable `.o` / `.a` archives with `-DCH_AOT_STATIC_OBJECT=1` and a `__attribute__((constructor))` initializer calling `chamois_register_static_aot_module(&<prefix>_module)` (stored in a thread-safe linked registry in `AotHelpers.c`).
 - `JSVM.loadMappedModule` attaches registered static AOT modules automatically (`attachStaticAOTIfAvailable`), requiring zero `dlopen` on App Store iOS/macOS. It takes the module that was compiled from this `.chbc` file (`contentHash`), or else the one that has the most functions of this file (`#linked-aot`).
-- `--pgo <file.cpuprofile>` filters compilation to hot functions via `buildPGOCompileMask` (cold functions stay in the bytecode interpreter).
+- `--pgo <file.cpuprofile>` filters compilation to hot functions via `buildPGOCompileMask` (cold functions stay in the bytecode interpreter). It finds the functions of the profile by name and position, because a minified bundle has thousands of functions without a name. When most positions of the profile are not in the module (a different version, or a profile of V8), the functions with one name share its hits equally.
 - `--aot-size` (`sizeMode: true`) emits `#define CH_AOT_SIZE_MODE 1`, compiles with `-Os`, and outlines shared inline PIC helpers to shrink binary footprint. Standard `-O3` builds on Apple arm64 pass `-mno-outline` and `-falign-functions=32` so Clang's MachineOutliner does not pull hot-path sequences into distant stubs and function entry alignment stays stable across large bundles.
 
 ## Function Hashes

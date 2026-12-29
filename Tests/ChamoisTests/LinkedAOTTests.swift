@@ -513,4 +513,38 @@ struct LinkedAOTTests {
             }
         }
     }
+
+    @Test("a profile selects functions by their positions, and by name for a different version of the script")
+    func profileSelection() throws {
+        let cold = (0..<200).map { "a[\($0)]=()=>\($0);" }.joined()
+        let script = "const a=[];\(cold)a.hot=(n)=>{let s=0;for(let i=0;i<n;i++)s+=i;return s};function t(n){return a.hot(n)}function u(){return t(9)}u();"
+        let module = try JSCompiler.compile(script, moduleName: "app.js")
+        let hot = try #require(module.functions.firstIndex { $0.formalLength == 1 && $0.name != "t" })
+        let caller = try #require(module.functions.firstIndex { $0.name == "t" })
+        func frame(_ i: Int, url: String = "https://host/app.js", shift: Int = 0) throws -> CPUProfileCallFrame {
+            let position = try #require(module.functions[i].positions.withUnsafeBytes { SourcePositionTable.first($0) })
+            let name = module.functions[i].name
+            return CPUProfileCallFrame(
+                functionName: name.isEmpty ? "(anonymous)" : name, scriptId: "1", url: url,
+                lineNumber: position.line - 1, columnNumber: position.column - 1 + shift
+            )
+        }
+        func selected(shift: Int = 0, url: String = "https://host/app.js", module: BytecodeModule) throws -> Set<Int> {
+            let root = CPUProfileCallFrame(functionName: "(root)", scriptId: "0", url: "", lineNumber: -1, columnNumber: -1)
+            let profile = try CPUProfile(nodes: [
+                CPUProfileNode(id: 1, callFrame: root, hitCount: 0, children: [2, 4]),
+                CPUProfileNode(id: 2, callFrame: frame(caller, url: url, shift: shift), hitCount: 1, children: [3]),
+                CPUProfileNode(id: 3, callFrame: frame(hot, url: url, shift: shift), hitCount: 98, children: []),
+                CPUProfileNode(id: 4, callFrame: frame(hot, url: "other.js", shift: shift), hitCount: 1, children: []),
+            ], startTime: 0, endTime: 1, samples: [], timeDeltas: [])
+            let mask = profile.buildPGOCompileMask(for: module, sourceURL: "/build/app.js")
+            #expect(mask.count == module.functions.count)
+            return Set(mask.indices.filter { mask[$0] })
+        }
+        #expect(try selected(module: module) == [hot, caller])
+        // Positions of a different version: 201 functions without a name share the hits of one of them.
+        #expect(try selected(shift: 50, module: module) == [caller])
+        // The frames of a different script do not count as positions of this one.
+        #expect(try selected(url: "https://host/lib.js", module: module) == [caller])
+    }
 }

@@ -56,9 +56,12 @@ public struct CPUProfile: Codable, Sendable {
     /// Build a PGO-guided selective AOT compile mask directly from a saved `.cpuprofile`
     /// without needing the live `VMProfilerSession`.
     ///
-    /// Matches observed hot call-frame names (and optional `sourceURL` path/basename when present)
-    /// against `module.functions`. Functions meeting `minSamplePercent` (of total hits) and
-    /// `minHitCount` are selected for C11 AOT; cold functions stay `false` (interpreted).
+    /// Matches the call frames of the profile against `module.functions` by name and position, or only
+    /// by name when the positions are of a different version of the script or of a different engine
+    /// (V8 gives the start of a function, and Chamois the start of its first statement). Without
+    /// positions, the functions that have the same name share its hits equally. `sourceURL`
+    /// limits the frames to the script with this file name. Functions meeting `minSamplePercent` (of
+    /// total hits) and `minHitCount` are selected for C11 AOT; cold functions stay `false` (interpreted).
     public func buildPGOCompileMask(
         for module: BytecodeModule,
         sourceURL: String? = nil,
@@ -67,6 +70,26 @@ public struct CPUProfile: Codable, Sendable {
     ) -> [Bool] {
         var mask = [Bool](repeating: false, count: module.functions.count)
         guard !nodes.isEmpty else { return mask }
+        let targetBase: String? = sourceURL.flatMap { s in
+            s.isEmpty ? nil : URL(fileURLWithPath: s).lastPathComponent
+        }
+
+        /// A function in the profile. Minified bundles have many functions with the same name or without one.
+        struct Frame: Hashable {
+            let name: String, line: Int, column: Int
+        }
+        var hitsByFrame: [Frame: Int] = [:]
+        var baseOfURL: [String: String] = [:]
+        /// The base name of the URL of `frame`, and the key of `frame` when it can be in this script.
+        func identify(_ frame: CPUProfileCallFrame) -> (base: String, frame: Frame?) {
+            let base = baseOfURL[frame.url] ?? {
+                let name = frame.url.isEmpty ? "" : URL(fileURLWithPath: frame.url).lastPathComponent
+                baseOfURL[frame.url] = name
+                return name
+            }()
+            guard targetBase == nil || base.isEmpty || base == targetBase else { return (base, nil) }
+            return (base, Frame(name: frame.functionName, line: frame.lineNumber, column: frame.columnNumber))
+        }
 
         var hitsByName: [String: Int] = [:]
         var hitsByBaseAndName: [String: Int] = [:]
@@ -90,22 +113,23 @@ public struct CPUProfile: Codable, Sendable {
             if fnName == "(root)" || fnName == "(idle)" || fnName == "(program)" { continue }
             totalHits += n.hitCount
             hitsByName[fnName, default: 0] += n.hitCount
-            if !n.callFrame.url.isEmpty {
-                let base = URL(fileURLWithPath: n.callFrame.url).lastPathComponent
-                hitsByBaseAndName["\(base)::\(fnName)", default: 0] += n.hitCount
-            }
+            let (base, frame) = identify(n.callFrame)
+            if !base.isEmpty { hitsByBaseAndName["\(base)::\(fnName)", default: 0] += n.hitCount }
+            if let frame { hitsByFrame[frame, default: 0] += n.hitCount }
             // Credit immediate JS caller in call stack so outer hot loops calling a leaf
             // function are also selected for AOT.
             var cur = parentOf[n.id]
             var seenNames: Set<String> = [fnName]
+            var seenFrames: Set<Frame> = frame.map { [$0] } ?? []
             var depth = 0
             while let pid = cur, let pNode = nodeById[pid], depth < 4 {
                 let pName = pNode.callFrame.functionName
-                if pName != "(root)" && pName != "(idle)" && pName != "(program)" && pName != "<main>" && seenNames.insert(pName).inserted {
-                    hitsByName[pName, default: 0] += n.hitCount
-                    if !pNode.callFrame.url.isEmpty {
-                        let base = URL(fileURLWithPath: pNode.callFrame.url).lastPathComponent
-                        hitsByBaseAndName["\(base)::\(pName)", default: 0] += n.hitCount
+                if pName != "(root)" && pName != "(idle)" && pName != "(program)" && pName != "<main>" {
+                    let (base, frame) = identify(pNode.callFrame)
+                    if let frame, seenFrames.insert(frame).inserted { hitsByFrame[frame, default: 0] += n.hitCount }
+                    if seenNames.insert(pName).inserted {
+                        hitsByName[pName, default: 0] += n.hitCount
+                        if !base.isEmpty { hitsByBaseAndName["\(base)::\(pName)", default: 0] += n.hitCount }
                     }
                 }
                 cur = parentOf[pid]
@@ -114,18 +138,27 @@ public struct CPUProfile: Codable, Sendable {
         }
 
         guard totalHits > 0 else { return mask }
-        let targetBase: String? = sourceURL.flatMap { s in
-            s.isEmpty ? nil : URL(fileURLWithPath: s).lastPathComponent
+
+        // The frames that `JSVM.makeProfileCallFrame` makes for the functions of this module.
+        let frames = module.functions.enumerated().map { i, fn in
+            let position = fn.positions.withUnsafeBytes { SourcePositionTable.first($0) }
+            return Frame(
+                name: fn.name.isEmpty ? "(anonymous)" : fn.name,
+                line: position.map { max(0, $0.line - 1) } ?? i, column: position.map { max(0, $0.column - 1) } ?? 0
+            )
         }
+        let functionsWithName = Dictionary(frames.map { ($0.name, 1) }, uniquingKeysWith: +)
+        let usesPositions = Set(frames).intersection(hitsByFrame.keys).count * 2 > hitsByFrame.count
 
         for i in 0..<module.functions.count {
-            let rawName = module.functions[i].name
-            let fnName = rawName.isEmpty ? "(anonymous)" : rawName
+            let fnName = frames[i].name
             // Skip cold top-level `<main>` unless it explicitly dominates samples.
             let isMain = (i == Int(module.entryFunctionId)) || fnName == "<main>"
 
             let hits: Int
-            if let base = targetBase, let exact = hitsByBaseAndName["\(base)::\(fnName)"] {
+            if usesPositions {
+                hits = hitsByFrame[frames[i]] ?? 0
+            } else if let base = targetBase, let exact = hitsByBaseAndName["\(base)::\(fnName)"] {
                 hits = exact
             } else if let byName = hitsByName[fnName] {
                 hits = byName
@@ -133,7 +166,8 @@ public struct CPUProfile: Codable, Sendable {
                 hits = 0
             }
 
-            let pct = Double(hits) * 100.0 / Double(totalHits)
+            let sharedBy = usesPositions ? 1 : functionsWithName[fnName]!
+            let pct = Double(hits) * 100.0 / Double(totalHits) / Double(sharedBy)
             if hits >= minHitCount && pct >= (isMain ? max(minSamplePercent, 25.0) : minSamplePercent) {
                 mask[i] = true
             }
