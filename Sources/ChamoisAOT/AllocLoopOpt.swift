@@ -24,11 +24,53 @@ import Foundation
 ///    re-enter the fast loop.
 // @ref LLP 0004#alloc-and-array-loop-bailouts -- Roll back uncommitted nursery watermark and materialize scalars on bailout
 enum AllocLoopOpt {
-    struct HoistedGlobal {
-        let atomId: UInt32
-        let repIC: UInt32
+    /// A variable outside the registers that the fast loop keeps in a C variable (`_gv_<id>`).
+    struct HoistedVariable {
+        enum Place {
+            case global(ic: UInt32)
+            /// A captured variable that is never written after its capture.
+            case upvalue(Int)
+            /// A captured variable in a cell.
+            case upvalueCell(Int)
+            /// A variable of this function that other functions capture: the register holds the cell.
+            case registerCell(Int)
+
+            var isCell: Bool {
+                switch self {
+                case .upvalueCell, .registerCell: true
+                case .global, .upvalue: false
+                }
+            }
+        }
+
+        /// The atom of a global variable, or an id from `VariableId`.
+        let id: UInt32
+        let place: Place
         let isWritten: Bool
         let usedAsArray: Bool
+
+        /// The register with the cell, which must have its value when the loop writes the variable back.
+        var cellRegister: Int? {
+            if case .registerCell(let r) = place { return r }
+            return nil
+        }
+    }
+
+    /// The ids of variables that are not global. Atoms of instructions have 16 bits, so all ids differ.
+    /// In the instructions of a loop, GET_GLOBAL and SET_GLOBAL with such an id read and write the variable.
+    enum VariableId {
+        static func upvalueCell(_ u: Int) -> UInt32 { 0x1_0000 + UInt32(u) }
+        static func upvalue(_ u: Int) -> UInt32 { 0x2_0000 + UInt32(u) }
+        static func registerCell(_ r: Int) -> UInt32 { 0x3_0000 + UInt32(r) }
+
+        static func place(_ id: UInt32, ic: UInt32) -> HoistedVariable.Place {
+            switch id >> 16 {
+            case 0: .global(ic: ic)
+            case 1: .upvalueCell(Int(id & 0xffff))
+            case 2: .upvalue(Int(id & 0xffff))
+            default: .registerCell(Int(id & 0xffff))
+            }
+        }
     }
 
     struct FastAllocLoop {
@@ -41,9 +83,10 @@ enum AllocLoopOpt {
         let fusedLiterals: [Int: AOTEmitter.FusedLiteral]
         let inlineLeaves: [InlineLeafSpec]
         let internalLabels: Set<Int>
-        let globals: [HoistedGlobal]
+        let variables: [HoistedVariable]
         let getPropICs: [UInt32]
-        let upvalCells: [Int]       // registers holding loop-invariant ChUpvalCells
+        let upvalCells: [Int]       // registers holding loop-invariant ChUpvalCells with integers
+        let integerCallPcs: Set<Int> // calls of closures from the loop that only compute integers (`analyzeInt64UpvalLeaf`)
         let renewedCells: Set<Int>  // upval cell registers that get a fresh cell per iteration (`for (let ...)` copies)
         let intRegs: Set<Int>       // loop-carried integer registers (unboxed to int64_t)
         let loopCarriedRegs: [Int]  // written registers that are live at loopTopPc (snapshotted)
@@ -52,6 +95,8 @@ enum AllocLoopOpt {
         let nregs: Int
     }
 
+    /// Finds the loops. Loops that use captured variables match only with `capturedVariables`: the caller
+    /// asks for them after the other loop passes, which also know such variables.
     static func detectLoops(
         insts: [DecodedInst],
         consts: [Double],
@@ -59,6 +104,7 @@ enum AllocLoopOpt {
         existingLoopPcs: Set<Int>,
         inlineLeaves: [InlineLeafSpec],
         nregs: Int,
+        capturedVariables: Bool,
         labelPcs: inout Set<Int>
     ) -> [Int: FastAllocLoop] {
         guard nregs <= 24 else { return [:] }
@@ -93,7 +139,33 @@ enum AllocLoopOpt {
             }
             if hasExternalEntry { continue }
 
-            // Walk loop instructions (treating fused literals as atomic) and validate opcodes
+            // The instructions of the loop. A fused literal is one instruction.
+            var loopInsts: [DecodedInst] = []
+            var k = topIdx
+            while k < jmpIdx {
+                let ins = insts[k]
+                loopInsts.append(ins)
+                guard let fused = fusedLiterals[ins.pc] else {
+                    k += 1
+                    continue
+                }
+                let endPc: Int
+                switch fused {
+                case .object(_, let ep, _, _, _): endPc = ep
+                case .doubleArray(_, let ep, _, _, _): endPc = ep
+                case .svArray(_, let ep, _, _, _): endPc = ep
+                case .closure(_, let ep, _, _, _, _, _): endPc = ep
+                }
+                while k < jmpIdx && insts[k].pc < endPc { k += 1 }
+            }
+            guard loopInsts.count <= 64 else { continue }
+            var literals = fusedLiterals
+            if capturedVariables {
+                let labels = Set(externalTargetsFor.map(\.toPc))
+                (loopInsts, literals) = replaceCapturedVariables(in: loopInsts, literals: fusedLiterals, labels: labels)
+            }
+
+            // Validate the opcodes.
             var bodyInsts: [DecodedInst] = []
             var internalLabels: Set<Int> = []
             var globalAtoms: [UInt32: (repIC: UInt32, isWritten: Bool)] = [:]
@@ -108,25 +180,34 @@ enum AllocLoopOpt {
             var hasWorthwhileOp = false
             var valid = true
 
-            var k = topIdx
-            while k < jmpIdx {
-                let ins = insts[k]
-                if let fused = fusedLiterals[ins.pc] {
+            for ins in loopInsts {
+                if let fused = literals[ins.pc] {
                     hasWorthwhileOp = true
                     bodyInsts.append(ins)
-                    let endPc: Int
-                    switch fused {
-                    case .object(_, let ep, _, _, _): endPc = ep
-                    case .doubleArray(_, let ep, _, _, _): endPc = ep
-                    case .svArray(_, let ep, _, _, _): endPc = ep
-                    case .closure(_, let ep, _, _, _, _, _): endPc = ep
+                    for ci in computes(of: fused) {
+                        switch ci.op {
+                        case UInt32(CH_OP_GET_GLOBAL.rawValue):
+                            if globalAtoms[ci.extAtom] == nil { globalAtoms[ci.extAtom] = (ci.extIC, false) }
+                        case UInt32(CH_OP_LOAD_CELL.rawValue):
+                            cellRegs.insert(ci.b)
+                        case UInt32(CH_OP_GET_UPVAL.rawValue):
+                            if !capturedVariables { valid = false }
+                        default:
+                            break
+                        }
+                        globalRegMap.removeValue(forKey: ci.a)
                     }
-                    // Skip all instructions covered by the fused literal
-                    while k < jmpIdx && insts[k].pc < endPc { k += 1 }
+                    globalRegMap.removeValue(forKey: ins.a)
+                    if !valid { break }
                     continue
                 }
 
                 switch ins.op {
+                case UInt32(CH_OP_GET_UPVAL.rawValue):
+                    // The cell of a captured variable: `replaceCapturedVariables` leaves only these.
+                    if !capturedVariables { valid = false }
+                    globalRegMap.removeValue(forKey: ins.a)
+
                 case UInt32(CH_OP_LOAD_CONST.rawValue),
                      UInt32(CH_OP_LOAD_INT.rawValue),
                      UInt32(CH_OP_LOAD_IMM.rawValue),
@@ -195,7 +276,7 @@ enum AllocLoopOpt {
                 case UInt32(CH_OP_NEW_CELL.rawValue):
                     // Only the per-iteration copy of a `for (let ...)` binding: `LOAD_CELL t, r; NEW_CELL r, t`.
                     guard let prev = bodyInsts.last, prev.op == UInt32(CH_OP_LOAD_CELL.rawValue),
-                          fusedLiterals[prev.pc] == nil, prev.a == ins.b, prev.b == ins.a,
+                          literals[prev.pc] == nil, prev.a == ins.b, prev.b == ins.a,
                           !internalLabels.contains(ins.pc) else {
                         valid = false
                         break
@@ -239,10 +320,9 @@ enum AllocLoopOpt {
 
                 if !valid { break }
                 bodyInsts.append(ins)
-                k += 1
             }
 
-            guard valid && hasExitToAfter && hasWorthwhileOp && bodyInsts.count <= 64 else { continue }
+            guard valid && hasExitToAfter && hasWorthwhileOp else { continue }
             let bodyPcSet = Set(bodyInsts.map(\.pc))
             guard internalLabels.isSubset(of: bodyPcSet) else { continue }
 
@@ -251,29 +331,10 @@ enum AllocLoopOpt {
             var allRead: Set<Int> = []
             var copyWritten: Set<Int> = []
             for ins in bodyInsts {
-                if let fused = fusedLiterals[ins.pc] {
-                    switch fused {
-                    case .object(_, _, let objReg, _, let fields):
-                        allWritten.insert(objReg)
-                        for f in fields {
-                            for ci in f.compute {
-                                collectRegUse(ci, read: &allRead, written: &allWritten)
-                            }
-                            allRead.insert(f.valReg)
-                        }
-                    case .doubleArray(_, _, let arrReg, _, let elems),
-                         .svArray(_, _, let arrReg, _, let elems):
-                        allWritten.insert(arrReg)
-                        for e in elems {
-                            for ci in e.compute {
-                                collectRegUse(ci, read: &allRead, written: &allWritten)
-                            }
-                            allRead.insert(e.valReg)
-                        }
-                    case .closure(_, _, let dstReg, _, _, _, let upvals):
-                        allWritten.insert(dstReg)
-                        for u in upvals { allRead.insert(u.srcReg) }
-                    }
+                if let fused = literals[ins.pc] {
+                    allWritten.insert(ins.a)
+                    for ci in computes(of: fused) { collectRegUse(ci, read: &allRead, written: &allWritten) }
+                    allRead.formUnion(values(of: fused))
                 } else if ins.op == UInt32(CH_OP_NEW_CELL.rawValue) {
                     // Checked above: the per-iteration copy of a cell register.
                     allRead.insert(ins.b)
@@ -282,9 +343,32 @@ enum AllocLoopOpt {
                     collectRegUse(ins, read: &allRead, written: &allWritten)
                 }
             }
+            let hoistedCellRegs = globalAtoms.keys.compactMap { id -> Int? in
+                if case .registerCell(let r) = VariableId.place(id, ic: 0) { return r }
+                return nil
+            }
+            if !allWritten.isDisjoint(with: hoistedCellRegs) { continue }
             // Cell registers may only be rewritten by their per-iteration copies.
             if !cellRegs.isDisjoint(with: allWritten) { continue }
             allWritten.formUnion(copyWritten)
+
+            // The functions that the loop calls read the variables from the heap, and not from the C
+            // variables. So they must not read a variable that the loop writes.
+            let integerCallPcs = integerCalls(
+                bodyInsts: bodyInsts, fusedLiterals: literals, inlineLeaves: readOnlyLeaves,
+                upvalCells: cellRegs, internalLabels: internalLabels
+            )
+            let writtenIds = Set(globalAtoms.filter { $0.value.isWritten }.keys)
+            guard writtenIds.count <= 32 else { continue }
+            let writesCell = writtenIds.contains { $0 > 0xffff }
+            let callReadsWrittenVariable = bodyInsts.contains { ins in
+                guard ins.op == UInt32(CH_OP_CALL.rawValue), literals[ins.pc] == nil, !integerCallPcs.contains(ins.pc) else { return false }
+                return readOnlyLeaves.contains { leaf in
+                    leaf.numParams == ins.c && (!leaf.readAtoms.isDisjoint(with: writtenIds)
+                        || (writesCell && (leaf.passLevel > 1 || leaf.insts.contains { $0.op == UInt32(CH_OP_LOAD_CELL.rawValue) })))
+                }
+            }
+            if callReadsWrittenVariable { continue }
 
             // Snapshot only registers that are BOTH written in the loop AND live at loopTopPc.
             // Dead written registers are cleared to undefined on bailout so no rolled-back nursery ptr survives.
@@ -303,20 +387,20 @@ enum AllocLoopOpt {
             let intRegs = findLoopIntRegs(
                 bodyInsts: bodyInsts,
                 consts: consts,
-                fusedLiterals: fusedLiterals,
+                fusedLiterals: literals,
                 inlineLeaves: readOnlyLeaves,
                 upvalCells: cellRegs,
                 internalLabels: internalLabels,
                 loopCarriedSet: Set(loopCarried)
             )
 
-            let hoistedGlobals = globalAtoms.keys.sorted().map { atom -> HoistedGlobal in
-                let info = globalAtoms[atom]!
-                return HoistedGlobal(
-                    atomId: atom,
-                    repIC: info.repIC,
+            let variables = globalAtoms.keys.sorted().map { id -> HoistedVariable in
+                let info = globalAtoms[id]!
+                return HoistedVariable(
+                    id: id,
+                    place: VariableId.place(id, ic: info.repIC),
                     isWritten: info.isWritten,
-                    usedAsArray: !info.isWritten && globalUsedAsArray.contains(atom)
+                    usedAsArray: !info.isWritten && globalUsedAsArray.contains(id)
                 )
             }
 
@@ -329,12 +413,13 @@ enum AllocLoopOpt {
                 afterPc: afterPc,
                 bodyInsts: bodyInsts,
                 consts: consts,
-                fusedLiterals: fusedLiterals,
+                fusedLiterals: literals,
                 inlineLeaves: readOnlyLeaves,
                 internalLabels: internalLabels,
-                globals: hoistedGlobals,
+                variables: variables,
                 getPropICs: getPropICs,
                 upvalCells: Array(cellRegs).sorted(),
+                integerCallPcs: integerCallPcs,
                 renewedCells: renewedCells,
                 intRegs: intRegs,
                 loopCarriedRegs: loopCarried,
@@ -344,6 +429,196 @@ enum AllocLoopOpt {
             )
         }
 
+        return result
+    }
+
+    /// The instructions that compute the values of a fused literal, in their order.
+    private static func computes(of fused: AOTEmitter.FusedLiteral) -> [DecodedInst] {
+        switch fused {
+        case .object(_, _, _, _, let fields): fields.flatMap(\.compute)
+        case .doubleArray(_, _, _, _, let elems), .svArray(_, _, _, _, let elems): elems.flatMap(\.compute)
+        case .closure: []
+        }
+    }
+
+    /// The registers that a fused literal stores.
+    private static func values(of fused: AOTEmitter.FusedLiteral) -> [Int] {
+        switch fused {
+        case .object(_, _, _, _, let fields): fields.map(\.valReg)
+        case .doubleArray(_, _, _, _, let elems), .svArray(_, _, _, _, let elems): elems.map(\.valReg)
+        case .closure(_, _, _, _, _, _, let upvals): upvals.map(\.srcReg)
+        }
+    }
+
+    /// Writes the reads and writes of captured variables as GET_GLOBAL and SET_GLOBAL with an id from
+    /// `VariableId`, so that the rest of the pass has one kind of variable.
+    ///
+    /// - `GET_UPVAL t, u; LOAD_CELL d, t` and `GET_UPVAL t, u; STORE_CELL t, v`: a captured variable in a
+    ///   cell. The GET_UPVAL stays: it gives the cell to a closure that the loop makes.
+    /// - Other `GET_UPVAL d, u`: a captured variable that is never written.
+    /// - `LOAD_CELL d, r` and `STORE_CELL r, v` with a register `r` that the loop does not write: a variable
+    ///   of this function that other functions capture. When its values are integers, the loop keeps it as an
+    ///   `int64_t` (`upvalCells`), and the instructions stay as they are.
+    private static func replaceCapturedVariables(
+        in insts: [DecodedInst],
+        literals: [Int: AOTEmitter.FusedLiteral],
+        labels: Set<Int>
+    ) -> (insts: [DecodedInst], literals: [Int: AOTEmitter.FusedLiteral]) {
+        let getUpval = UInt32(CH_OP_GET_UPVAL.rawValue)
+        let loadCell = UInt32(CH_OP_LOAD_CELL.rawValue)
+        let storeCell = UInt32(CH_OP_STORE_CELL.rawValue)
+
+        // Which captured variables are in cells, and which cells in registers can have other values than integers.
+        var upvalueCells: Set<Int> = []
+        var otherCells: Set<Int> = []
+        var integerCells: Set<Int> = []
+        var upvalueInReg: [Int: Int] = [:]
+        var notInteger: Set<Int> = [] // registers with a value that is certainly no integer
+        func scan(_ ins: DecodedInst, isIntegerUse: (Int) -> Bool) {
+            if ins.op == loadCell {
+                if let u = upvalueInReg[ins.b] { upvalueCells.insert(u) } else if !isIntegerUse(ins.a) { otherCells.insert(ins.b) }
+            } else if ins.op == storeCell {
+                if let u = upvalueInReg[ins.a] { upvalueCells.insert(u) } else if notInteger.contains(ins.b) { otherCells.insert(ins.a) }
+                return
+            } else if ins.op == UInt32(CH_OP_NEW_CELL.rawValue) {
+                integerCells.insert(ins.a)
+            }
+            var read: Set<Int> = []
+            var written: Set<Int> = []
+            collectRegUse(ins, read: &read, written: &written)
+            for r in written {
+                upvalueInReg.removeValue(forKey: r)
+                notInteger.remove(r)
+            }
+            switch ins.op {
+            case getUpval:
+                upvalueInReg[ins.a] = ins.b
+            case UInt32(CH_OP_NEW_OBJECT.rawValue), UInt32(CH_OP_LOAD_STR.rawValue), UInt32(CH_OP_LOAD_IMM.rawValue),
+                 UInt32(CH_OP_NOT.rawValue), UInt32(CH_OP_STRICT_EQ.rawValue), UInt32(CH_OP_STRICT_NEQ.rawValue),
+                 UInt32(CH_OP_LT.rawValue), UInt32(CH_OP_LE.rawValue), UInt32(CH_OP_GT.rawValue), UInt32(CH_OP_GE.rawValue):
+                notInteger.insert(ins.a)
+            case UInt32(CH_OP_MOVE.rawValue):
+                if read.isSubset(of: notInteger) { notInteger.insert(ins.a) }
+            default:
+                break
+            }
+        }
+        for (i, ins) in insts.enumerated() {
+            if labels.contains(ins.pc) {
+                upvalueInReg.removeAll()
+                notInteger.removeAll()
+            }
+            if let fused = literals[ins.pc] {
+                for ci in computes(of: fused) { scan(ci, isIntegerUse: { _ in false }) }
+                if case .closure = fused { integerCells.formUnion(values(of: fused)) }
+                upvalueInReg.removeValue(forKey: ins.a)
+                notInteger.insert(ins.a)
+                continue
+            }
+            scan(ins) { reg in
+                if i + 1 < insts.count, insts[i + 1].op == UInt32(CH_OP_INC_REG.rawValue), insts[i + 1].a == reg { return true }
+                if i + 1 < insts.count, insts[i + 1].op == UInt32(CH_OP_NEW_CELL.rawValue), insts[i + 1].b == reg { return true }
+                return isNextConsumedAsInt(bodyInsts: insts, from: i + 1, reg: reg, internalLabels: labels)
+            }
+        }
+        otherCells.subtract(integerCells)
+
+        upvalueInReg.removeAll()
+        func replace(_ ins: DecodedInst) -> DecodedInst {
+            func access(_ op: ChOpcode, _ reg: Int, _ id: UInt32) -> DecodedInst {
+                DecodedInst(pc: ins.pc, len: ins.len, op: UInt32(op.rawValue), a: reg, b: 0, c: 0, bx: 0, sbx: 0, extAtom: id, extIC: 0)
+            }
+            var result = ins
+            if ins.op == loadCell {
+                if let u = upvalueInReg[ins.b] {
+                    result = access(CH_OP_GET_GLOBAL, ins.a, VariableId.upvalueCell(u))
+                } else if otherCells.contains(ins.b) {
+                    result = access(CH_OP_GET_GLOBAL, ins.a, VariableId.registerCell(ins.b))
+                }
+            } else if ins.op == storeCell {
+                if let u = upvalueInReg[ins.a] {
+                    return access(CH_OP_SET_GLOBAL, ins.b, VariableId.upvalueCell(u))
+                }
+                return otherCells.contains(ins.a) ? access(CH_OP_SET_GLOBAL, ins.b, VariableId.registerCell(ins.a)) : ins
+            } else if ins.op == getUpval, !upvalueCells.contains(ins.b) {
+                result = access(CH_OP_GET_GLOBAL, ins.a, VariableId.upvalue(ins.b))
+            }
+            var read: Set<Int> = []
+            var written: Set<Int> = []
+            collectRegUse(ins, read: &read, written: &written)
+            for r in written { upvalueInReg.removeValue(forKey: r) }
+            if ins.op == getUpval { upvalueInReg[ins.a] = ins.b }
+            return result
+        }
+        func replace(_ fields: [AOTEmitter.FusedField]) -> [AOTEmitter.FusedField] {
+            fields.map { .init(compute: $0.compute.map { replace($0) }, valReg: $0.valReg, icIdx: $0.icIdx) }
+        }
+        var newLiterals: [Int: AOTEmitter.FusedLiteral] = [:]
+        var newInsts: [DecodedInst] = []
+        for ins in insts {
+            if labels.contains(ins.pc) { upvalueInReg.removeAll() }
+            guard let fused = literals[ins.pc] else {
+                newInsts.append(replace(ins))
+                continue
+            }
+            switch fused {
+            case .object(let start, let end, let reg, let cap, let fields):
+                newLiterals[ins.pc] = .object(startPc: start, endPc: end, objReg: reg, inlineCap: cap, fields: replace(fields))
+            case .doubleArray(let start, let end, let reg, let cap, let elems):
+                newLiterals[ins.pc] = .doubleArray(startPc: start, endPc: end, arrReg: reg, cap: cap, elems: replace(elems))
+            case .svArray(let start, let end, let reg, let cap, let elems):
+                newLiterals[ins.pc] = .svArray(startPc: start, endPc: end, arrReg: reg, cap: cap, elems: replace(elems))
+            case .closure:
+                newLiterals[ins.pc] = fused
+            }
+            upvalueInReg.removeValue(forKey: ins.a)
+            newInsts.append(ins)
+        }
+        return (newInsts, newLiterals)
+    }
+
+    /// The calls of closures that the loop makes and that only compute integers from their captured
+    /// variables. The loop runs their code with its own C variables.
+    private static func integerCalls(
+        bodyInsts: [DecodedInst],
+        fusedLiterals: [Int: AOTEmitter.FusedLiteral],
+        inlineLeaves: [InlineLeafSpec],
+        upvalCells: Set<Int>,
+        internalLabels: Set<Int>
+    ) -> Set<Int> {
+        var leafById: [Int: Int64UpvalLeaf] = [:]
+        for spec in inlineLeaves {
+            if let leaf = analyzeInt64UpvalLeaf(spec) { leafById[spec.fnId] = leaf }
+        }
+        var result: Set<Int> = []
+        var closures: [Int: (fnId: Int, upvals: [Int])] = [:]
+        for ins in bodyInsts {
+            if internalLabels.contains(ins.pc) { closures.removeAll() }
+            if let fused = fusedLiterals[ins.pc] {
+                for ci in computes(of: fused) { closures.removeValue(forKey: ci.a) }
+                closures.removeValue(forKey: ins.a)
+                if case .closure(_, _, let dstReg, _, let fnId, _, let upvals) = fused {
+                    closures[dstReg] = (fnId, upvals.map(\.srcReg))
+                }
+                continue
+            }
+            if ins.op == UInt32(CH_OP_MOVE.rawValue) {
+                if let known = closures[ins.b] { closures[ins.a] = known } else { closures.removeValue(forKey: ins.a) }
+                continue
+            }
+            if ins.op == UInt32(CH_OP_CALL.rawValue), ins.c == 0, let known = closures[ins.b],
+               let leaf = leafById[known.fnId], leaf.accepts(upvalSrcs: known.upvals, upvalCells: upvalCells) {
+                result.insert(ins.pc)
+            }
+            var read: Set<Int> = []
+            var written: Set<Int> = []
+            collectRegUse(ins, read: &read, written: &written)
+            for r in written { closures.removeValue(forKey: r) }
+            if ins.op == UInt32(CH_OP_NEW_CELL.rawValue) {
+                // Closures made before a per-iteration copy keep the old cell.
+                closures = closures.filter { !$0.value.upvals.contains(ins.a) }
+            }
+        }
         return result
     }
 
@@ -468,7 +743,8 @@ enum AllocLoopOpt {
         switch ins.op {
         case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue),
              UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_LOAD_STR.rawValue),
-             UInt32(CH_OP_NEW_OBJECT.rawValue), UInt32(CH_OP_GET_GLOBAL.rawValue):
+             UInt32(CH_OP_NEW_OBJECT.rawValue), UInt32(CH_OP_GET_GLOBAL.rawValue),
+             UInt32(CH_OP_GET_UPVAL.rawValue):
             written.insert(ins.a)
         case UInt32(CH_OP_INC_REG.rawValue):
             read.insert(ins.a)
@@ -754,8 +1030,9 @@ enum AllocLoopOpt {
         out += "        const uint32_t _arrProto = vm->arrayProto;\n"
         out += "        (void)_epoch; (void)_objProto; (void)_arrProto;\n"
 
-        // 1. Validate & hoist all GET_GLOBAL / SET_GLOBAL slots ONCE (supports both globalObj and globalLexEnv)
-        if !loop.globals.isEmpty {
+        // 1. Validate & hoist all variables ONCE: globals (globalObj and globalLexEnv) and captured variables.
+        let hasGlobals = loop.variables.contains { if case .global = $0.place { true } else { false } }
+        if hasGlobals {
             out += "        const uint32_t _globalOff = vm->globalObj;\n"
             out += "        const uint32_t _globalLexOff = vm->globalLexEnv;\n"
             out += "        ChCellHeader _gHdr; memcpy(&_gHdr, _cage + _globalOff, sizeof(_gHdr));\n"
@@ -765,17 +1042,35 @@ enum AllocLoopOpt {
             out += "        const uint32_t _gOwnKe = (_epoch << 8) | CH_PIC_OWN_INLINE;\n"
             out += "        const uint32_t _gLexKe = (_epoch << 8) | CH_PIC_GLOBAL_LEX_INLINE;\n"
             out += "        (void)_glHdr; (void)_gLexKe;\n"
-            for g in loop.globals {
-                let a = g.atomId
-                out += "        const ChPicEntry *_ge_\(a) = &ics[\(g.repIC)].entries[0];\n"
-                out += "        uint32_t _gbase_\(a) = 0;\n"
-                out += "        if (_ge_\(a)->kindEpoch == _gOwnKe && _ge_\(a)->shapeId == _gHdr.extra) {\n"
-                out += "            _gbase_\(a) = _globalOff;\n"
-                out += "        } else if (_ge_\(a)->kindEpoch == _gLexKe && _globalLexOff != 0 && _ge_\(a)->shapeId == _glHdr.extra) {\n"
-                out += "            _gbase_\(a) = _globalLexOff;\n"
-                out += "        } else { break; }\n"
-                out += "        const uint32_t _gslot_\(a) = _ge_\(a)->slot;\n"
-                out += "        uint32_t _ginitSv_\(a); memcpy(&_ginitSv_\(a), _cage + _gbase_\(a) + sizeof(ChObjectCell) + (size_t)_gslot_\(a) * 4u, 4);\n"
+        }
+        do {
+            // `_gbase_<id>` is the cell that has the variable, for the write barrier, and `_gaddr_<id>` the place of its value.
+            for g in loop.variables {
+                let a = g.id
+                switch g.place {
+                case .global(let ic):
+                    out += "        const ChPicEntry *_ge_\(a) = &ics[\(ic)].entries[0];\n"
+                    out += "        uint32_t _gbase_\(a) = 0;\n"
+                    out += "        if (_ge_\(a)->kindEpoch == _gOwnKe && _ge_\(a)->shapeId == _gHdr.extra) {\n"
+                    out += "            _gbase_\(a) = _globalOff;\n"
+                    out += "        } else if (_ge_\(a)->kindEpoch == _gLexKe && _globalLexOff != 0 && _ge_\(a)->shapeId == _glHdr.extra) {\n"
+                    out += "            _gbase_\(a) = _globalLexOff;\n"
+                    out += "        } else { break; }\n"
+                    out += "        const uint32_t _gaddr_\(a) = _gbase_\(a) + (uint32_t)sizeof(ChObjectCell) + (uint32_t)_ge_\(a)->slot * 4u;\n"
+                case .upvalue(let u):
+                    out += "        const uint32_t _gaddr_\(a) = _curClOff + (uint32_t)sizeof(ChClosureCell) + \(u)u * 4u;\n"
+                case .upvalueCell(let u):
+                    out += "        uint32_t _gcell_\(a); memcpy(&_gcell_\(a), _cage + _curClOff + sizeof(ChClosureCell) + \(u)u * 4u, 4);\n"
+                    out += "        if (__builtin_expect((_gcell_\(a) & CH_STAG_MASK) != CH_STAG_CELL || (_gcell_\(a) & ~CH_STAG_MASK) == 0u, 0)) break;\n"
+                    out += "        const uint32_t _gbase_\(a) = _gcell_\(a) & ~CH_STAG_MASK;\n"
+                    out += "        const uint32_t _gaddr_\(a) = _gbase_\(a) + (uint32_t)offsetof(ChUpvalCell, slot);\n"
+                case .registerCell(let r):
+                    out += "        if (__builtin_expect(!ch_is_cell(r\(r)) || ch_as_ptr(r\(r)) == 0u, 0)) break;\n"
+                    out += "        const uint32_t _gbase_\(a) = ch_as_ptr(r\(r));\n"
+                    out += "        const uint32_t _gaddr_\(a) = _gbase_\(a) + (uint32_t)offsetof(ChUpvalCell, slot);\n"
+                }
+                out += "        uint32_t _ginitSv_\(a); memcpy(&_ginitSv_\(a), _cage + _gaddr_\(a), 4);\n"
+                // No value yet (`let` before its declaration): the general loop throws the error.
                 out += "        if (__builtin_expect(_ginitSv_\(a) == CH_SV_EMPTY, 0)) break;\n"
                 if g.isWritten {
                     out += "        uint64_t _gv_\(a) = ch_unpack_sv(_cage, _ginitSv_\(a));\n"
@@ -787,7 +1082,9 @@ enum AllocLoopOpt {
                     out += "        if (__builtin_expect(ch_is_object(_gv_\(a)) && ch_as_ptr(_gv_\(a)) != 0, 1)) {\n"
                     out += "            ChArrayCell _gac; memcpy(&_gac, _cage + ch_as_ptr(_gv_\(a)), sizeof(_gac));\n"
                     out += "            if (_gac.header.kind == CH_CELL_ARRAY && _gac.header.aux == CH_ELEM_PACKED_SV && _gac.storage != 0) {\n"
-                    out += "                _garrLen_\(a) = _gac.header.extra;\n"
+                    // The elements in the storage, not `length` (LLP 0001#array-element-storage).
+                    out += "                ChSmallValueArrayCell _gsa; memcpy(&_gsa, _cage + _gac.storage, sizeof(_gsa));\n"
+                    out += "                _garrLen_\(a) = _gsa.len;\n"
                     out += "                _garrData_\(a) = _cage + _gac.storage + sizeof(ChSmallValueArrayCell);\n"
                     out += "            }\n"
                     out += "        }\n"
@@ -859,6 +1156,17 @@ enum AllocLoopOpt {
             out += "        int64_t _cellVal_\(cr) = (int64_t)((int32_t)_cellInitSv_\(cr) >> 3);\n"
         }
 
+        // Different variables have different cells. The fast loop writes each one back on its own, so check it.
+        let cells = loop.variables.filter { $0.place.isCell }
+        for (i, x) in cells.enumerated() {
+            for y in cells[(i + 1)...] where x.isWritten || y.isWritten {
+                out += "        if (__builtin_expect(_gbase_\(x.id) == _gbase_\(y.id), 0)) break;\n"
+            }
+            for cr in loop.upvalCells where x.isWritten {
+                out += "        if (__builtin_expect(_gbase_\(x.id) == _cellOff_\(cr), 0)) break;\n"
+            }
+        }
+
         // 4b. Hoist function table base if loop contains inlined calls
         let hasCalls = loop.bodyInsts.contains { $0.op == UInt32(CH_OP_CALL.rawValue) }
         if hasCalls {
@@ -887,8 +1195,8 @@ enum AllocLoopOpt {
         for r in loop.loopCarriedRegs where !loop.intRegs.contains(r) {
             out += "        uint64_t _snap_r\(r) = r\(r);\n"
         }
-        for g in loop.globals where g.isWritten {
-            out += "        uint64_t _snap_gv_\(g.atomId) = _gv_\(g.atomId);\n"
+        for g in loop.variables where g.isWritten {
+            out += "        uint64_t _snap_gv_\(g.id) = _gv_\(g.id);\n"
         }
         for cr in loop.upvalCells {
             out += "        uint32_t _snap_cell_\(cr) = _cellInitSv_\(cr);\n"
@@ -904,8 +1212,8 @@ enum AllocLoopOpt {
         for r in loop.loopCarriedRegs where !loop.intRegs.contains(r) {
             out += "            _snap_r\(r) = r\(r);\n"
         }
-        for g in loop.globals where g.isWritten {
-            out += "            _snap_gv_\(g.atomId) = _gv_\(g.atomId);\n"
+        for g in loop.variables where g.isWritten {
+            out += "            _snap_gv_\(g.id) = _gv_\(g.id);\n"
         }
         for cr in loop.upvalCells {
             out += "            _snap_cell_\(cr) = ((uint32_t)(int32_t)_cellVal_\(cr) << 3) | CH_STAG_SMI;\n"
@@ -914,45 +1222,15 @@ enum AllocLoopOpt {
             out += "            _snap_cellOff_\(cr) = _cellOff_\(cr);\n"
         }
 
-        // Pre-compute Int64UpvalLeaf table & whether EVERY CALL in the loop is provably inlined via register upval cells
-        // (if so, STORE_CELL updates to upval cells can be deferred until loop exit/bailout!).
+        // When the loop runs the code of all its calls with its own C variables, no code reads the cells
+        // during the loop. Then the loop writes them only at its end.
         var upvalLeafById: [Int: Int64UpvalLeaf] = [:]
         for spec in loop.inlineLeaves {
             if let ul = analyzeInt64UpvalLeaf(spec) { upvalLeafById[spec.fnId] = ul }
         }
-        let upvalCellSet = Set(loop.upvalCells)
-        let deferUpvalCellStores: Bool = {
-            guard !loop.upvalCells.isEmpty else { return false }
-            var simCl: [Int: (fnId: Int, upvals: [Int])] = [:]
-            for ins in loop.bodyInsts {
-                if loop.internalLabels.contains(ins.pc) { simCl.removeAll() }
-                if let fused = loop.fusedLiterals[ins.pc] {
-                    switch fused {
-                    case .closure(_, _, let dstReg, _, let fnId, _, let upvals):
-                        simCl[dstReg] = (fnId, upvals.map { $0.srcReg })
-                    case .object(_, _, let objReg, _, _): simCl.removeValue(forKey: objReg)
-                    case .doubleArray(_, _, let arrReg, _, _), .svArray(_, _, let arrReg, _, _): simCl.removeValue(forKey: arrReg)
-                    }
-                    continue
-                }
-                if ins.op == UInt32(CH_OP_MOVE.rawValue) {
-                    if let kc = simCl[ins.b] { simCl[ins.a] = kc } else { simCl.removeValue(forKey: ins.a) }
-                } else if ins.op == UInt32(CH_OP_CALL.rawValue) {
-                    guard ins.c == 0, let kc = simCl[ins.b], let ul = upvalLeafById[kc.fnId],
-                          ul.accepts(upvalSrcs: kc.upvals, upvalCells: upvalCellSet) else { return false }
-                    simCl.removeValue(forKey: ins.a)
-                } else {
-                    var r: Set<Int> = []
-                    var w: Set<Int> = []
-                    collectRegUse(ins, read: &r, written: &w)
-                    for wr in w { simCl.removeValue(forKey: wr) }
-                    if ins.op == UInt32(CH_OP_NEW_CELL.rawValue) {
-                        simCl = simCl.filter { !$0.value.upvals.contains(ins.a) }
-                    }
-                }
-            }
-            return true
-        }()
+        let deferUpvalCellStores = !loop.upvalCells.isEmpty && loop.bodyInsts.allSatisfy {
+            $0.op != UInt32(CH_OP_CALL.rawValue) || loop.integerCallPcs.contains($0.pc)
+        }
 
         // Track basic-block integer shadows & known global-array sources for zero-overhead codegen
         var intShadow: [Int: String] = [:]
@@ -1029,6 +1307,15 @@ enum AllocLoopOpt {
             return "L_fl_\(tid)_pc_\(targetPc)"
         }
 
+        /// `_eq = _la === _lb`. The usual case comes first: two objects (`o !== last`).
+        func emitEquality(_ indent: String) {
+            out += "\(indent)if (__builtin_expect(!ch_is_number(_la) && !ch_is_number(_lb) && !ch_is_string(_la) && !ch_is_string(_lb), 1)) {\n"
+            out += "\(indent)    _eq = (_la == _lb) || (__builtin_expect(ch_is_cell(_la) && ch_is_cell(_lb), 0) && ch_bigint_eq_fast(_cage, _la, _lb));\n"
+            out += "\(indent)} else if (ch_is_number(_la) && ch_is_number(_lb)) { _eq = (ch_u64_to_f64(_la) == ch_u64_to_f64(_lb)); }\n"
+            out += "\(indent)else if (ch_is_string(_la) && ch_is_string(_lb)) { _eq = ch_str_eq_fast(_cage, _la, _lb); }\n"
+            out += "\(indent)else { _eq = 0; }\n"
+        }
+
         var idx = 0
         while idx < loop.bodyInsts.count {
             let ins = loop.bodyInsts[idx]
@@ -1046,6 +1333,7 @@ enum AllocLoopOpt {
                     consts: loop.consts,
                     into: &out
                 )
+                for ci in computes(of: fused) { writeGeneral(ci.a) }
                 writeGeneral(dstReg)
                 if case .closure(_, _, _, _, let localFnId, _, let upvals) = fused {
                     knownClosure[dstReg] = (localFnId, upvals.map { $0.srcReg })
@@ -1054,12 +1342,17 @@ enum AllocLoopOpt {
                 continue
             }
 
-            // Lookahead: fuse compare + JMP_FALSE/JMP_TRUE to eliminate CH_ETAG_TRUE/FALSE materialization
+            // Lookahead: fuse compare + JMP_FALSE/JMP_TRUE to eliminate CH_ETAG_TRUE/FALSE materialization,
+            // when no later code reads the result (`const b = x < y; if (b) ...; f(b)` does).
             if idx + 1 < loop.bodyInsts.count {
                 let nxt = loop.bodyInsts[idx + 1]
+                func isDead(at pc: Int) -> Bool {
+                    guard let live = loop.liveInByPc[pc] else { return false }
+                    return (live & (UInt32(1) << UInt32(ins.a))) == 0
+                }
                 if !loop.internalLabels.contains(nxt.pc) &&
                    (nxt.op == UInt32(CH_OP_JMP_FALSE.rawValue) || nxt.op == UInt32(CH_OP_JMP_TRUE.rawValue)) &&
-                   nxt.a == ins.a {
+                   nxt.a == ins.a && isDead(at: nxt.pc + nxt.len) && isDead(at: nxt.pc + nxt.len + nxt.sbx) {
                     let targetPc = nxt.pc + nxt.len + nxt.sbx
                     let targetLbl = branchLabel(targetPc)
                     let jumpOnFalse = nxt.op == UInt32(CH_OP_JMP_FALSE.rawValue)
@@ -1084,15 +1377,11 @@ enum AllocLoopOpt {
                     if ins.op == UInt32(CH_OP_STRICT_NEQ.rawValue) || ins.op == UInt32(CH_OP_STRICT_EQ.rawValue) {
                         let rb = readU64(ins.b)
                         let rc = readU64(ins.c)
-                        // Fast non-string / non-number pointer equality (e.g. `o !== last`)
                         let isNeq = ins.op == UInt32(CH_OP_STRICT_NEQ.rawValue)
                         let jumpIfEq = (isNeq && jumpOnFalse) || (!isNeq && !jumpOnFalse)
                         out += "            { uint64_t _la = \(rb), _lb = \(rc);\n"
                         out += "              int _eq;\n"
-                        out += "              if (__builtin_expect(!ch_is_number(_la) && !ch_is_number(_lb) && !ch_is_string(_la) && !ch_is_string(_lb), 1)) { _eq = (_la == _lb); }\n"
-                        out += "              else if (ch_is_number(_la) && ch_is_number(_lb)) { _eq = (ch_u64_to_f64(_la) == ch_u64_to_f64(_lb)); }\n"
-                        out += "              else if (ch_is_string(_la) && ch_is_string(_lb)) { _eq = ch_str_eq_fast(_cage, _la, _lb); }\n"
-                        out += "              else { _eq = 0; }\n"
+                        emitEquality("              ")
                         out += "              if (\(jumpIfEq ? "_eq" : "!_eq")) {\n"
                         emitFlushShadowForTarget(targetPc, indent: "                  ")
                         out += "                  goto \(targetLbl);\n"
@@ -1270,6 +1559,7 @@ enum AllocLoopOpt {
                                     if (__builtin_expect(_lo == 0 || _ro == 0, 0)) \(bail);
                                     ChCellHeader _lh, _rh; memcpy(&_lh, _cage + _lo, sizeof(_lh)); memcpy(&_rh, _cage + _ro, sizeof(_rh));
                                     if (__builtin_expect(_lh.kind != CH_CELL_STRING_INLINE || _rh.kind != CH_CELL_STRING_INLINE, 0)) \(bail);
+                                    if (__builtin_expect(((_lh.flags | _rh.flags) & CH_FLAG_ASCII) == 0, 0)) \(bail); /* can meet at a surrogate pair */
                                     uint32_t _ll = _lh.extra, _rl = _rh.extra, _tl = _ll + _rl;
                                     uint8_t _fl = (_lh.flags & _rh.flags) & CH_FLAG_ASCII;
                                     uint32_t _off = _nPtr;
@@ -1323,15 +1613,17 @@ enum AllocLoopOpt {
                     let lb = intShadow[ins.b]
                     let rc = intShadow[ins.c]
                     if let lb {
-                        out += "            if (__builtin_expect(!ch_is_number(r\(ins.c)), 0)) \(bail);\n"
-                        out += "            double _rd_\(ins.pc) = ch_u64_to_f64(r\(ins.c));\n"
+                        let other = readU64(ins.c)
+                        out += "            if (__builtin_expect(!ch_is_number(\(other)), 0)) \(bail);\n"
+                        out += "            double _rd_\(ins.pc) = ch_u64_to_f64(\(other));\n"
                         out += "            if (__builtin_expect(!(_rd_\(ins.pc) >= -1000000000.0 && _rd_\(ins.pc) <= 1000000000.0 && trunc(_rd_\(ins.pc)) == _rd_\(ins.pc)), 0)) \(bail);\n"
                         out += "            int64_t _ms_\(ins.pc) = (\(lb)) + (int64_t)_rd_\(ins.pc);\n"
                         out += "            if (__builtin_expect(_ms_\(ins.pc) > 1000000000000LL || _ms_\(ins.pc) < -1000000000000LL, 0)) \(bail);\n"
                         writeInt(ins.a, expr: "_ms_\(ins.pc)", pc: ins.pc)
                     } else if let rc {
-                        out += "            if (__builtin_expect(!ch_is_number(r\(ins.b)), 0)) \(bail);\n"
-                        out += "            double _ld_\(ins.pc) = ch_u64_to_f64(r\(ins.b));\n"
+                        let other = readU64(ins.b)
+                        out += "            if (__builtin_expect(!ch_is_number(\(other)), 0)) \(bail);\n"
+                        out += "            double _ld_\(ins.pc) = ch_u64_to_f64(\(other));\n"
                         out += "            if (__builtin_expect(!(_ld_\(ins.pc) >= -1000000000.0 && _ld_\(ins.pc) <= 1000000000.0 && trunc(_ld_\(ins.pc)) == _ld_\(ins.pc)), 0)) \(bail);\n"
                         out += "            int64_t _ms_\(ins.pc) = (int64_t)_ld_\(ins.pc) + (\(rc));\n"
                         out += "            if (__builtin_expect(_ms_\(ins.pc) > 1000000000000LL || _ms_\(ins.pc) < -1000000000000LL, 0)) \(bail);\n"
@@ -1392,7 +1684,6 @@ enum AllocLoopOpt {
                 case UInt32(CH_OP_GT.rawValue): ">"
                 default: ">="
                 }
-                writeGeneral(ins.a)
                 if let lb = intShadow[ins.b], let rc = intShadow[ins.c] {
                     out += "            r\(ins.a) = ((\(lb)) \(sym) (\(rc))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
                 } else {
@@ -1400,6 +1691,7 @@ enum AllocLoopOpt {
                     out += "            if (__builtin_expect(!ch_is_number(\(rb)) || !ch_is_number(\(rc)), 0)) \(bail);\n"
                     out += "            r\(ins.a) = (ch_u64_to_f64(\(rb)) \(sym) ch_u64_to_f64(\(rc))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
                 }
+                writeGeneral(ins.a)
 
             case UInt32(CH_OP_STRICT_EQ.rawValue), UInt32(CH_OP_STRICT_NEQ.rawValue):
                 let rb = readU64(ins.b), rc = readU64(ins.c)
@@ -1407,9 +1699,8 @@ enum AllocLoopOpt {
                 let tVal = ins.op == UInt32(CH_OP_STRICT_EQ.rawValue) ? "CH_ETAG_TRUE" : "CH_ETAG_FALSE"
                 let fVal = ins.op == UInt32(CH_OP_STRICT_EQ.rawValue) ? "CH_ETAG_FALSE" : "CH_ETAG_TRUE"
                 out += "            { uint64_t _la = \(rb), _lb = \(rc);\n"
-                out += "              int _eq = (!ch_is_number(_la) && !ch_is_number(_lb) && !ch_is_string(_la) && !ch_is_string(_lb)) ? (_la == _lb)\n"
-                out += "                  : (ch_is_number(_la) && ch_is_number(_lb)) ? (ch_u64_to_f64(_la) == ch_u64_to_f64(_lb))\n"
-                out += "                  : (ch_is_string(_la) && ch_is_string(_lb)) ? ch_str_eq_fast(_cage, _la, _lb) : 0;\n"
+                out += "              int _eq;\n"
+                emitEquality("              ")
                 out += "              r\(ins.a) = _eq ? \(tVal) : \(fVal);\n"
                 out += "            }\n"
 
@@ -1455,10 +1746,15 @@ enum AllocLoopOpt {
                 out += "                r\(ins.a) = CH_PTAG_OBJECT | (uint64_t)_off;\n"
                 out += "            }\n"
 
+            case UInt32(CH_OP_GET_UPVAL.rawValue):
+                // The cell of a captured variable, which closures of the loop can capture too.
+                writeGeneral(ins.a)
+                out += "            r\(ins.a) = CH_PTAG_CELL | (uint64_t)_gbase_\(VariableId.upvalueCell(ins.b));\n"
+
             case UInt32(CH_OP_GET_GLOBAL.rawValue):
                 writeGeneral(ins.a)
                 out += "            r\(ins.a) = _gv_\(ins.extAtom);\n"
-                if loop.globals.first(where: { $0.atomId == ins.extAtom })?.usedAsArray == true {
+                if loop.variables.first(where: { $0.id == ins.extAtom })?.usedAsArray == true {
                     globalArrSource[ins.a] = ins.extAtom
                 }
 
@@ -1529,7 +1825,9 @@ enum AllocLoopOpt {
                         svShadow[ins.a] = "_esv_\(ins.pc)"
                         globalStrArrElem[ins.a] = (gAtom, "_eidx_\(ins.pc)")
                     } else {
+                        // The general loop reads a hole from the prototype.
                         writeGeneral(ins.a)
+                        out += "            if (__builtin_expect(_esv_\(ins.pc) == CH_SV_EMPTY, 0)) \(bail);\n"
                         out += "            r\(ins.a) = ch_unpack_sv(_cage, _esv_\(ins.pc));\n"
                     }
                 } else {
@@ -1541,7 +1839,9 @@ enum AllocLoopOpt {
                     out += "                uint64_t _arr = \(rb);\n"
                     out += "                if (__builtin_expect(!ch_is_object(_arr) || ch_as_ptr(_arr) == 0, 0)) \(bail);\n"
                     out += "                ChArrayCell _ac; memcpy(&_ac, _cage + ch_as_ptr(_arr), sizeof(_ac));\n"
-                    out += "                if (__builtin_expect(_ac.header.kind != CH_CELL_ARRAY || _ac.header.aux != CH_ELEM_PACKED_SV || _ac.storage == 0 || (uint64_t)_ei >= (uint64_t)_ac.header.extra, 0)) \(bail);\n"
+                    out += "                if (__builtin_expect(_ac.header.kind != CH_CELL_ARRAY || _ac.header.aux != CH_ELEM_PACKED_SV || _ac.storage == 0, 0)) \(bail);\n"
+                    out += "                ChSmallValueArrayCell _sa; memcpy(&_sa, _cage + _ac.storage, sizeof(_sa));\n"
+                    out += "                if (__builtin_expect((uint64_t)_ei >= (uint64_t)_sa.len, 0)) \(bail);\n"
                     out += "                memcpy(&_esv_\(ins.pc), _cage + _ac.storage + sizeof(ChSmallValueArrayCell) + (size_t)_ei * 4u, 4);\n"
                     out += "            }\n"
                     if consumedAsInt {
@@ -1558,7 +1858,9 @@ enum AllocLoopOpt {
                         writeGeneral(ins.a)
                         svShadow[ins.a] = "_esv_\(ins.pc)"
                     } else {
+                        // The general loop reads a hole from the prototype.
                         writeGeneral(ins.a)
+                        out += "            if (__builtin_expect(_esv_\(ins.pc) == CH_SV_EMPTY, 0)) \(bail);\n"
                         out += "            r\(ins.a) = ch_unpack_sv(_cage, _esv_\(ins.pc));\n"
                     }
                 }
@@ -1567,14 +1869,20 @@ enum AllocLoopOpt {
                 if let knownLen = knownAsciiStrLen[ins.b] {
                     out += "            if (__builtin_expect(\(knownLen) == 0xFFFFFFFFu, 0)) \(bail);\n"
                     writeInt(ins.a, expr: "(int64_t)\(knownLen)", pc: ins.pc)
+                } else if intShadow[ins.b] != nil {
+                    // The `length` of a number.
+                    out += "            \(bail);\n"
+                    writeGeneral(ins.a)
                 } else {
+                    let rb = readU64(ins.b)
                     out += "            uint32_t _glen_\(ins.pc) = 0;\n"
-                    out += "            if (ch_is_string(r\(ins.b)) && ch_as_ptr(r\(ins.b)) != 0) {\n"
-                    out += "                ChCellHeader _h; memcpy(&_h, _cage + ch_as_ptr(r\(ins.b)), sizeof(_h));\n"
+                    out += "            const uint64_t _gobj_\(ins.pc) = \(rb);\n"
+                    out += "            if (ch_is_string(_gobj_\(ins.pc)) && ch_as_ptr(_gobj_\(ins.pc)) != 0) {\n"
+                    out += "                ChCellHeader _h; memcpy(&_h, _cage + ch_as_ptr(_gobj_\(ins.pc)), sizeof(_h));\n"
                     out += "                if (__builtin_expect(!(_h.flags & CH_FLAG_ASCII), 0)) \(bail);\n"
                     out += "                _glen_\(ins.pc) = _h.extra;\n"
-                    out += "            } else if (ch_is_object(r\(ins.b)) && ch_as_ptr(r\(ins.b)) != 0) {\n"
-                    out += "                uint32_t _goff_\(ins.pc) = ch_as_ptr(r\(ins.b));\n"
+                    out += "            } else if (ch_is_object(_gobj_\(ins.pc)) && ch_as_ptr(_gobj_\(ins.pc)) != 0) {\n"
+                    out += "                uint32_t _goff_\(ins.pc) = ch_as_ptr(_gobj_\(ins.pc));\n"
                     out += "                ChCellHeader _h; memcpy(&_h, _cage + _goff_\(ins.pc), sizeof(_h));\n"
                     out += "                if (__builtin_expect(_h.kind == CH_CELL_ARRAY, 1)) {\n"
                     out += "                    _glen_\(ins.pc) = _h.extra;\n"
@@ -1633,8 +1941,7 @@ enum AllocLoopOpt {
                 }
 
             case UInt32(CH_OP_CALL.rawValue):
-                if ins.c == 0, let kc = knownClosure[ins.b], let uleaf = upvalLeafById[kc.fnId],
-                   uleaf.accepts(upvalSrcs: kc.upvals, upvalCells: upvalCellSet) {
+                if loop.integerCallPcs.contains(ins.pc), let kc = knownClosure[ins.b], let uleaf = upvalLeafById[kc.fnId] {
                     // Direct register-only int64 inlining of known freshly-allocated closure (zero cage loads, zero boxing!)
                     let pfx = "_ul_\(tid)_\(ins.pc)"
                     out += "            int64_t \(pfx)_ret = 0;\n"
@@ -1678,9 +1985,11 @@ enum AllocLoopOpt {
                     writeInt(ins.a, expr: "\(pfx)_ret", pc: ins.pc)
                 } else {
                     let matching = loop.inlineLeaves.filter { $0.numParams == ins.c }
+                    let callee = readU64(ins.b)
+                    let arguments = (0..<ins.c).map { readU64(ins.b + 1 + $0) }
                     writeGeneral(ins.a)
                     out += "            {\n"
-                    out += "                uint64_t _callee = r\(ins.b);\n"
+                    out += "                uint64_t _callee = \(callee);\n"
                     out += "                if (__builtin_expect(!ch_is_closure(_callee), 0)) \(bail);\n"
                     out += "                uint32_t _clOff = ch_as_ptr(_callee);\n"
                     out += "                ChCellHeader _ch; memcpy(&_ch, _cage + _clOff, sizeof(_ch));\n"
@@ -1689,7 +1998,7 @@ enum AllocLoopOpt {
                     out += "                int _ok = 0;\n"
                     for spec in matching {
                         var argStr = "vm, _cage, &_funcs[_ch.extra], _clOff, CH_ETAG_UNDEFINED"
-                        for ai in 0..<ins.c { argStr += ", \(readU64(ins.b + 1 + ai))" }
+                        for argument in arguments { argStr += ", \(argument)" }
                         argStr += ", &_inlRet"
                         out += "                if (_localId == \(spec.fnId)u) { _ok = \(prefix)_inl_\(spec.fnId)(\(argStr)); }\n"
                     }
@@ -1718,6 +2027,64 @@ enum AllocLoopOpt {
             for r in 0..<nregs where live.contains(r) { out += "                r\(r) = fregs[\(r)];\n" }
         }
 
+        /// Stores the variables that the loop writes. A number that needs a cell can start a GC when the
+        /// nursery is full, and the GC does not know the C variables. So this first stores all values that
+        /// need no GC, which includes all pointers. Then only numbers are left.
+        // @ref LLP 0002#c-rooting-and-initialization -- no pointer may stay in a C variable across a GC
+        func emitWriteBack(_ prefix: String, _ live: AOTEmitter.RegSet) {
+            let written = loop.variables.filter(\.isWritten)
+            guard !written.isEmpty else { return }
+            out += "        {\n"
+            out += "            uint32_t _gpending = 0u;\n"
+            for (i, g) in written.enumerated() {
+                let a = g.id
+                out += "            { uint32_t _gsv;\n"
+                out += "              if (__builtin_expect(ch_try_pack_sv_fast(vm, \(prefix)\(a), &_gsv), 1)) {\n"
+                out += "                  memcpy(_cage + _gaddr_\(a), &_gsv, 4);\n"
+                out += "                  ch_check_write_barrier(vm, _gbase_\(a), _gsv);\n"
+                out += "              } else { _gpending |= \(UInt32(1) << UInt32(i))u; } }\n"
+            }
+            out += "            if (__builtin_expect(_gpending != 0u, 0)) {\n"
+            var roots = live
+            for g in written { if let r = g.cellRegister { roots.insert(r) } }
+            out += "                CH_ENSURE_FRAME();\n"
+            out += "                fp->pad = 0u;\n"
+            emitSpill(roots)
+            out += "                vm->fp = fp;\n"
+            out += "                int32_t _st = CH_DISPATCH_OK;\n"
+            for (i, g) in written.enumerated() {
+                let a = g.id
+                out += "                if (_st == CH_DISPATCH_OK && (_gpending & \(UInt32(1) << UInt32(i))u) != 0u) {\n"
+                if case .global(let ic) = g.place {
+                    out += "                    _st = ch_slow_set_global(vm, \(a)u, \(prefix)\(a), &ics[\(ic)]);\n"
+                } else {
+                    out += "                    uint32_t _gsv = CH_SV_UNDEFINED;\n"
+                    out += "                    _st = ch_slow_box_double(vm, ch_u64_to_f64(\(prefix)\(a)), &_gsv);\n"
+                    out += "                    if (_st == CH_DISPATCH_OK) {\n"
+                    switch g.place {
+                    case .registerCell(let r):
+                        out += "                        const uint32_t _gc = ch_as_ptr(fregs[\(r)]);\n"
+                    case .upvalueCell(let u):
+                        out += "                        uint32_t _gc; memcpy(&_gc, vm->cageBase + fp->closure + sizeof(ChClosureCell) + \(u)u * 4u, 4);\n"
+                        out += "                        _gc &= ~CH_STAG_MASK;\n"
+                    case .global, .upvalue:
+                        break
+                    }
+                    out += "                        memcpy(vm->cageBase + _gc + offsetof(ChUpvalCell, slot), &_gsv, 4);\n"
+                    out += "                        ch_check_write_barrier(vm, _gc, _gsv);\n"
+                    out += "                    }\n"
+                }
+                out += "                }\n"
+            }
+            out += "                cage = vm->cageBase;\n"
+            out += "                _curClOff = fp->closure;\n"
+            out += "                CH_RELOAD_THIS();\n"
+            emitReload(live)
+            out += "                if (__builtin_expect(_st != CH_DISPATCH_OK, 0)) { if (_st == CH_DISPATCH_THROW) goto L_unwind_throw; CH_RET_ST(_st); }\n"
+            out += "            }\n"
+            out += "        }\n"
+        }
+
         // 8. Normal loop exit: flush nurseryPtr, deferred upval cells, mutable globals, and unboxed int registers -> goto L_pc_<after>
         out += "        \(exitLbl): ;\n"
         out += "        vm->nurseryPtr = _nPtr;\n"
@@ -1729,27 +2096,7 @@ enum AllocLoopOpt {
         for r in sortedIntRegs {
             out += "        r\(r) = ch_f64_to_u64_nonan((double)_ir\(r));\n"
         }
-        for g in loop.globals where g.isWritten {
-            let a = g.atomId
-            out += "        {\n"
-            out += "            uint32_t _gsv;\n"
-            out += "            if (__builtin_expect(ch_try_pack_sv_fast(vm, _gv_\(a), &_gsv), 1)) {\n"
-            out += "                memcpy(_cage + _gbase_\(a) + sizeof(ChObjectCell) + (size_t)_gslot_\(a) * 4u, &_gsv, 4);\n"
-            out += "                ch_check_write_barrier(vm, _gbase_\(a), _gsv);\n"
-            out += "            } else {\n"
-            out += "                CH_ENSURE_FRAME();\n"
-            out += "                fp->pad = 0u;\n"
-            emitSpill(liveAfter)
-            out += "                vm->fp = fp;\n"
-            out += "                int32_t _st = ch_slow_set_global(vm, \(a)u, _gv_\(a), &ics[\(g.repIC)]);\n"
-            out += "                cage = vm->cageBase;\n"
-            out += "                _curClOff = fp->closure;\n"
-            out += "                CH_RELOAD_THIS();\n"
-            emitReload(liveAfter)
-            out += "                if (__builtin_expect(_st != CH_DISPATCH_OK, 0)) { if (_st == CH_DISPATCH_THROW) goto L_unwind_throw; CH_RET_ST(_st); }\n"
-            out += "            }\n"
-            out += "        }\n"
-        }
+        emitWriteBack("_gv_", liveAfter)
         out += "        goto L_pc_\(loop.afterPc);\n"
 
         // 9. Bailout (nursery full or dynamic guard failure): roll back current iteration & fall through to general loop!
@@ -1770,27 +2117,7 @@ enum AllocLoopOpt {
         for cr in loop.upvalCells {
             out += "        memcpy(_cage + _cellOff_\(cr) + offsetof(ChUpvalCell, slot), &_snap_cell_\(cr), 4);\n"
         }
-        for g in loop.globals where g.isWritten {
-            let a = g.atomId
-            out += "        {\n"
-            out += "            uint32_t _gsv;\n"
-            out += "            if (__builtin_expect(ch_try_pack_sv_fast(vm, _snap_gv_\(a), &_gsv), 1)) {\n"
-            out += "                memcpy(_cage + _gbase_\(a) + sizeof(ChObjectCell) + (size_t)_gslot_\(a) * 4u, &_gsv, 4);\n"
-            out += "                ch_check_write_barrier(vm, _gbase_\(a), _gsv);\n"
-            out += "            } else {\n"
-            out += "                CH_ENSURE_FRAME();\n"
-            out += "                fp->pad = 0u;\n"
-            emitSpill(liveAtStart)
-            out += "                vm->fp = fp;\n"
-            out += "                int32_t _st = ch_slow_set_global(vm, \(a)u, _snap_gv_\(a), &ics[\(g.repIC)]);\n"
-            out += "                cage = vm->cageBase;\n"
-            out += "                _curClOff = fp->closure;\n"
-            out += "                CH_RELOAD_THIS();\n"
-            emitReload(liveAtStart)
-            out += "                if (__builtin_expect(_st != CH_DISPATCH_OK, 0)) { if (_st == CH_DISPATCH_THROW) goto L_unwind_throw; CH_RET_ST(_st); }\n"
-            out += "            }\n"
-            out += "        }\n"
-        }
+        emitWriteBack("_snap_gv_", liveAtStart)
         out += "    } while (0);\n"
     }
 
@@ -1877,70 +2204,86 @@ enum AllocLoopOpt {
         return false
     }
 
-    private static func emitFusedFieldCompute(
-        _ compute: [DecodedInst],
-        valReg: Int,
+    /// The value of a literal property or element, after its instructions.
+    private enum FieldValue {
+        case constant(UInt32)
+        /// A C expression with an `int64_t`.
+        case integer(String)
+        /// A C expression with a JavaScript value.
+        case any(String)
+    }
+
+    /// Emits the instructions that compute one value of a literal. `ints` has the registers whose value is an
+    /// integer in a C expression and not in `r<n>`. It stays correct from one value of the literal to the next.
+    private static func emitFieldValue(
+        _ field: AOTEmitter.FusedField,
         tid: Int,
         fieldTag: String,
         bail: String,
-        intShadow: [Int: String],
+        ints: inout [Int: String],
         consts: [Double],
         into out: inout String
-    ) -> (intExpr: String?, staticSV: UInt32?) {
-        // Fast check for pure constant field (no compute needed!)
-        if compute.count == 1 && compute[0].a == valReg {
-            let c = compute[0]
-            if c.op == UInt32(CH_OP_LOAD_INT.rawValue) {
-                let sv = (UInt32(bitPattern: Int32(c.sbx)) &<< 3) | UInt32(CH_STAG_SMI)
-                return ("\(c.sbx)LL", sv)
-            }
-            if c.op == UInt32(CH_OP_LOAD_IMM.rawValue) {
-                let sv: UInt32 = switch c.b {
-                case 1: UInt32(CH_SV_NULL)
-                case 2: UInt32(CH_SV_FALSE)
-                case 3: UInt32(CH_SV_TRUE)
-                case 4: UInt32(CH_SV_EMPTY)
-                default: UInt32(CH_SV_UNDEFINED)
-                }
-                return (nil, sv)
+    ) -> FieldValue {
+        let compute = field.compute
+        func boxed(_ reg: Int) -> String {
+            ints[reg].map { "ch_f64_to_u64_nonan((double)(\($0)))" } ?? "r\(reg)"
+        }
+        func immediate(_ b: Int) -> (tag: String, sv: UInt32) {
+            switch b {
+            case 1: ("CH_ETAG_NULL", UInt32(CH_SV_NULL))
+            case 2: ("CH_ETAG_FALSE", UInt32(CH_SV_FALSE))
+            case 3: ("CH_ETAG_TRUE", UInt32(CH_SV_TRUE))
+            case 4: ("CH_ETAG_EMPTY", UInt32(CH_SV_EMPTY))
+            default: ("CH_ETAG_UNDEFINED", UInt32(CH_SV_UNDEFINED))
             }
         }
-        var localInt: [Int: String] = intShadow
         for (ciIdx, ci) in compute.enumerated() {
             let vName = "_fi_\(tid)_\(fieldTag)_\(ciIdx)"
             switch ci.op {
             case UInt32(CH_OP_LOAD_INT.rawValue):
-                localInt[ci.a] = "\(ci.sbx)LL"
+                ints[ci.a] = "\(ci.sbx)LL"
             case UInt32(CH_OP_LOAD_CONST.rawValue):
                 let d = consts[ci.bx]
                 if d.isFinite && d == trunc(d) && abs(d) <= 1_000_000_000.0 && !(d == 0.0 && d.sign == .minus) {
-                    localInt[ci.a] = "\(Int64(d))LL"
+                    ints[ci.a] = "\(Int64(d))LL"
                 } else {
-                    localInt.removeValue(forKey: ci.a)
+                    ints.removeValue(forKey: ci.a)
                     out += "                r\(ci.a) = ch_f64_to_u64(consts[\(ci.bx)]);\n"
                 }
             case UInt32(CH_OP_LOAD_IMM.rawValue):
-                localInt.removeValue(forKey: ci.a)
-                let tag = ci.b == 1 ? "CH_ETAG_NULL" : (ci.b == 2 ? "CH_ETAG_FALSE" : (ci.b == 3 ? "CH_ETAG_TRUE" : (ci.b == 4 ? "CH_ETAG_EMPTY" : "CH_ETAG_UNDEFINED")))
-                out += "                r\(ci.a) = \(tag);\n"
+                ints.removeValue(forKey: ci.a)
+                out += "                r\(ci.a) = \(immediate(ci.b).tag);\n"
             case UInt32(CH_OP_LOAD_STR.rawValue):
-                localInt.removeValue(forKey: ci.a)
+                ints.removeValue(forKey: ci.a)
                 out += "                if (__builtin_expect(fm->strPool == NULL || \(ci.bx)u >= fm->numStrings || fm->strPool[\(ci.bx)] == 0u, 0)) \(bail);\n"
                 out += "                r\(ci.a) = fm->strPool[\(ci.bx)];\n"
             case UInt32(CH_OP_MOVE.rawValue):
-                if let s = localInt[ci.b] { localInt[ci.a] = s }
-                else { localInt.removeValue(forKey: ci.a); out += "                r\(ci.a) = r\(ci.b);\n" }
+                if let s = ints[ci.b] {
+                    ints[ci.a] = s
+                } else {
+                    ints.removeValue(forKey: ci.a)
+                    out += "                r\(ci.a) = r\(ci.b);\n"
+                }
+            case UInt32(CH_OP_GET_GLOBAL.rawValue):
+                ints.removeValue(forKey: ci.a)
+                out += "                r\(ci.a) = _gv_\(ci.extAtom);\n"
+            case UInt32(CH_OP_GET_UPVAL.rawValue):
+                ints.removeValue(forKey: ci.a)
+                out += "                r\(ci.a) = CH_PTAG_CELL | (uint64_t)_gbase_\(VariableId.upvalueCell(ci.b));\n"
+            case UInt32(CH_OP_LOAD_CELL.rawValue):
+                out += "                int64_t \(vName) = _cellVal_\(ci.b);\n"
+                ints[ci.a] = vName
             case UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue), UInt32(CH_OP_BIT_XOR.rawValue):
                 let sym = ci.op == UInt32(CH_OP_BIT_AND.rawValue) ? "&" : (ci.op == UInt32(CH_OP_BIT_OR.rawValue) ? "|" : "^")
-                let lb = localInt[ci.b].map { "(int32_t)(\($0))" } ?? "ch_f64_to_i32(ch_u64_to_f64(r\(ci.b)))"
-                let rc = localInt[ci.c].map { "(int32_t)(\($0))" } ?? "ch_f64_to_i32(ch_u64_to_f64(r\(ci.c)))"
-                if localInt[ci.b] == nil { out += "                if (__builtin_expect(!ch_is_number(r\(ci.b)), 0)) \(bail);\n" }
-                if localInt[ci.c] == nil { out += "                if (__builtin_expect(!ch_is_number(r\(ci.c)), 0)) \(bail);\n" }
+                let lb = ints[ci.b].map { "(int32_t)(\($0))" } ?? "ch_f64_to_i32(ch_u64_to_f64(r\(ci.b)))"
+                let rc = ints[ci.c].map { "(int32_t)(\($0))" } ?? "ch_f64_to_i32(ch_u64_to_f64(r\(ci.c)))"
+                if ints[ci.b] == nil { out += "                if (__builtin_expect(!ch_is_number(r\(ci.b)), 0)) \(bail);\n" }
+                if ints[ci.c] == nil { out += "                if (__builtin_expect(!ch_is_number(r\(ci.c)), 0)) \(bail);\n" }
                 out += "                int64_t \(vName) = (int64_t)((\(lb)) \(sym) (\(rc)));\n"
-                localInt[ci.a] = vName
+                ints[ci.a] = vName
             case UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue), UInt32(CH_OP_MUL.rawValue):
                 let sym = ci.op == UInt32(CH_OP_ADD.rawValue) ? "+" : (ci.op == UInt32(CH_OP_SUB.rawValue) ? "-" : "*")
-                if let lb = localInt[ci.b], let rc = localInt[ci.c] {
+                if let lb = ints[ci.b], let rc = ints[ci.c] {
                     if ci.op == UInt32(CH_OP_MUL.rawValue) {
                         out += "                int64_t \(vName)_l = (\(lb)), \(vName)_r = (\(rc));\n"
                         out += "                if (__builtin_expect(\(vName)_l < -1000000LL || \(vName)_l > 1000000LL || \(vName)_r < -1000000LL || \(vName)_r > 1000000LL || (\(vName)_l == 0 && \(vName)_r < 0) || (\(vName)_r == 0 && \(vName)_l < 0), 0)) \(bail);\n"
@@ -1949,19 +2292,24 @@ enum AllocLoopOpt {
                         out += "                int64_t \(vName) = (\(lb)) \(sym) (\(rc));\n"
                         out += "                if (__builtin_expect(\(vName) > 1000000000000LL || \(vName) < -1000000000000LL, 0)) \(bail);\n"
                     }
-                    localInt[ci.a] = vName
+                    ints[ci.a] = vName
                 } else {
-                    localInt.removeValue(forKey: ci.a)
-                    let rb = localInt[ci.b].map { "ch_f64_to_u64_nonan((double)(\($0)))" } ?? "r\(ci.b)"
-                    let rc = localInt[ci.c].map { "ch_f64_to_u64_nonan((double)(\($0)))" } ?? "r\(ci.c)"
+                    let rb = boxed(ci.b), rc = boxed(ci.c)
                     out += "                if (__builtin_expect(!ch_is_number(\(rb)) || !ch_is_number(\(rc)), 0)) \(bail);\n"
                     out += "                r\(ci.a) = ch_f64_to_u64(ch_u64_to_f64(\(rb)) \(sym) ch_u64_to_f64(\(rc)));\n"
+                    ints.removeValue(forKey: ci.a)
                 }
             default:
                 out += "                \(bail);\n"
             }
         }
-        return (localInt[valReg], nil)
+        if let last = compute.last, compute.count == 1, last.a == field.valReg {
+            if last.op == UInt32(CH_OP_LOAD_INT.rawValue) {
+                return .constant((UInt32(bitPattern: Int32(last.sbx)) &<< 3) | UInt32(CH_STAG_SMI))
+            }
+            if last.op == UInt32(CH_OP_LOAD_IMM.rawValue) { return .constant(immediate(last.b).sv) }
+        }
+        return ints[field.valReg].map { .integer($0) } ?? .any("r\(field.valReg)")
     }
 
     private static func emitFusedInFastLoop(
@@ -1973,28 +2321,33 @@ enum AllocLoopOpt {
         consts: [Double],
         into out: inout String
     ) -> Int {
-        func readU64(_ reg: Int) -> String {
-            if let s = intShadow[reg] {
-                return "ch_f64_to_u64_nonan((double)(\(s)))"
+        var ints = intShadow
+        /// Emits `target = value` for a SmallValue slot of the literal.
+        func emitSlot(_ field: AOTEmitter.FusedField, tag: String, target: String) {
+            switch emitFieldValue(field, tid: tid, fieldTag: tag, bail: bail, ints: &ints, consts: consts, into: &out) {
+            case .constant(let sv):
+                out += "                \(target) = \(sv)u;\n"
+            case .integer(let ie):
+                out += "                if (__builtin_expect((\(ie)) < -268435456LL || (\(ie)) > 268435455LL, 0)) \(bail);\n"
+                out += "                \(target) = ((uint32_t)(int32_t)(\(ie)) << 3) | CH_STAG_SMI;\n"
+            case .any(let value):
+                out += "                if (__builtin_expect(!ch_try_pack_sv_noalloc(\(value), &\(target)), 0)) \(bail);\n"
             }
-            return "r\(reg)"
+        }
+        /// After the literal, `r<n>` has the values of all registers that its instructions wrote. The C
+        /// variables with the integers are only visible inside the literal.
+        func emitWrittenRegisters() {
+            for r in Set(computes(of: fused).map(\.a)).sorted() {
+                if let ie = ints[r] { out += "                r\(r) = ch_f64_to_u64_nonan((double)(\(ie)));\n" }
+            }
         }
         switch fused {
         case .object(let spc, _, let objReg, let inlineCap, let fields):
             let cap = max(inlineCap, 4)
             out += "            {\n"
             out += "                uint32_t _svs[\(fields.count)];\n"
-            for (fi, f) in fields.enumerated() {
-                let res = emitFusedFieldCompute(f.compute, valReg: f.valReg, tid: tid, fieldTag: "o\(spc)_\(fi)", bail: bail, intShadow: intShadow, consts: consts, into: &out)
-                if let sv = res.staticSV {
-                    out += "                _svs[\(fi)] = \(sv)u;\n"
-                } else if let ie = res.intExpr {
-                    out += "                if (__builtin_expect((\(ie)) < -268435456LL || (\(ie)) > 268435455LL, 0)) \(bail);\n"
-                    out += "                _svs[\(fi)] = ((uint32_t)(int32_t)(\(ie)) << 3) | CH_STAG_SMI;\n"
-                } else {
-                    out += "                if (__builtin_expect(!ch_try_pack_sv_noalloc(\(readU64(f.valReg)), &_svs[\(fi)]), 0)) \(bail);\n"
-                }
-            }
+            for (fi, f) in fields.enumerated() { emitSlot(f, tag: "o\(spc)_\(fi)", target: "_svs[\(fi)]") }
+            emitWrittenRegisters()
             out += "                const uint32_t _sz = (uint32_t)(((sizeof(ChObjectCell) + (size_t)\(cap)u * 4u) + 7u) & ~7u);\n"
             out += "                uint32_t _off = _nPtr, _next = _off + _sz;\n"
             out += "                if (__builtin_expect(_next > _nEnd, 0)) \(bail);\n"
@@ -2014,17 +2367,8 @@ enum AllocLoopOpt {
             let actualCap = max(cap, max(elems.count, 4))
             out += "            {\n"
             out += "                uint32_t _svs[\(elems.count)];\n"
-            for (ei, e) in elems.enumerated() {
-                let res = emitFusedFieldCompute(e.compute, valReg: e.valReg, tid: tid, fieldTag: "a\(spc)_\(ei)", bail: bail, intShadow: intShadow, consts: consts, into: &out)
-                if let sv = res.staticSV {
-                    out += "                _svs[\(ei)] = \(sv)u;\n"
-                } else if let ie = res.intExpr {
-                    out += "                if (__builtin_expect((\(ie)) < -268435456LL || (\(ie)) > 268435455LL, 0)) \(bail);\n"
-                    out += "                _svs[\(ei)] = ((uint32_t)(int32_t)(\(ie)) << 3) | CH_STAG_SMI;\n"
-                } else {
-                    out += "                if (__builtin_expect(!ch_try_pack_sv_noalloc(\(readU64(e.valReg)), &_svs[\(ei)]), 0)) \(bail);\n"
-                }
-            }
+            for (ei, e) in elems.enumerated() { emitSlot(e, tag: "a\(spc)_\(ei)", target: "_svs[\(ei)]") }
+            emitWrittenRegisters()
             out += "                const uint32_t _arrSz = (uint32_t)((sizeof(ChArrayCell) + 7u) & ~7u);\n"
             out += "                const uint32_t _stSz = (uint32_t)(((sizeof(ChSmallValueArrayCell) + (size_t)\(actualCap)u * 4u) + 7u) & ~7u);\n"
             out += "                uint32_t _arrOff = _nPtr, _stOff = _arrOff + _arrSz, _next = _stOff + _stSz;\n"
@@ -2047,15 +2391,18 @@ enum AllocLoopOpt {
             out += "            {\n"
             out += "                double _ds[\(elems.count)];\n"
             for (ei, e) in elems.enumerated() {
-                let res = emitFusedFieldCompute(e.compute, valReg: e.valReg, tid: tid, fieldTag: "d\(spc)_\(ei)", bail: bail, intShadow: intShadow, consts: consts, into: &out)
-                if let ie = res.intExpr {
+                let value = emitFieldValue(e, tid: tid, fieldTag: "d\(spc)_\(ei)", bail: bail, ints: &ints, consts: consts, into: &out)
+                if let ie = ints[e.valReg] {
                     out += "                _ds[\(ei)] = (double)(\(ie));\n"
-                } else {
-                    let v = readU64(e.valReg)
+                } else if case .any(let v) = value {
                     out += "                if (__builtin_expect(!ch_is_number(\(v)), 0)) \(bail);\n"
                     out += "                _ds[\(ei)] = ch_u64_to_f64(\(v));\n"
+                } else {
+                    // A constant that is no number.
+                    out += "                \(bail);\n"
                 }
             }
+            emitWrittenRegisters()
             out += "                const uint32_t _arrSz = (uint32_t)((sizeof(ChArrayCell) + 7u) & ~7u);\n"
             out += "                const uint32_t _stSz = (uint32_t)(((sizeof(ChDoubleArrayCell) + (size_t)\(actualCap)u * 8u) + 7u) & ~7u);\n"
             out += "                uint32_t _arrOff = _nPtr, _stOff = _arrOff + _arrSz, _next = _stOff + _stSz;\n"
@@ -2082,7 +2429,7 @@ enum AllocLoopOpt {
                     out += "                if (__builtin_expect((\(ie)) < -268435456LL || (\(ie)) > 268435455LL, 0)) \(bail);\n"
                     out += "                _usvs[\(ui)] = ((uint32_t)(int32_t)(\(ie)) << 3) | CH_STAG_SMI;\n"
                 } else {
-                    out += "                if (__builtin_expect(!ch_try_pack_sv_noalloc(\(readU64(u.srcReg)), &_usvs[\(ui)]), 0)) \(bail);\n"
+                    out += "                if (__builtin_expect(!ch_try_pack_sv_noalloc(r\(u.srcReg), &_usvs[\(ui)]), 0)) \(bail);\n"
                 }
             }
             out += "                const uint32_t _sz = (uint32_t)(((sizeof(ChClosureCell) + (size_t)\(upvals.count)u * 4u) + 7u) & ~7u);\n"

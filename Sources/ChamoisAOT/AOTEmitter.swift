@@ -1336,7 +1336,7 @@ public enum AOTEmitter {
         let fusedLiterals = detectFusedLiterals(insts: decodedInsts, module: module, closureTarget: { closureTargets.id(fn, $0) }, labelPcs: &labelPcs)
         let fusedOnlyExitPcs = labelPcs.subtracting(preFusedLabelPcs)
         // Detect allocating / global-accessing hot loops for zero-clobber LICM + unboxed int64 fast loop versioning
-        let allocLoops = useFullScalarRegs
+        var allocLoops = useFullScalarRegs
             ? AllocLoopOpt.detectLoops(
                 insts: decodedInsts,
                 consts: fn.consts,
@@ -1344,6 +1344,7 @@ public enum AOTEmitter {
                 existingLoopPcs: Set(specializedLoops.keys),
                 inlineLeaves: inlineLeaves,
                 nregs: nregs,
+                capturedVariables: false,
                 labelPcs: &labelPcs
             )
             : [:]
@@ -1407,6 +1408,25 @@ public enum AOTEmitter {
             )
         } else {
             [:]
+        }
+
+        // The loops that no other pass has can use captured variables (all code of ES modules and of bundles does).
+        if useFullScalarRegs, hasBackJump {
+            var otherLoops = Set(specializedLoops.keys).union(allocLoops.keys).union(gridStencils.keys)
+            otherLoops.formUnion(arrayLoops.keys)
+            otherLoops.formUnion(objLoops.keys)
+            otherLoops.formUnion(ptrLoops.keys)
+            let capturedLoops = AllocLoopOpt.detectLoops(
+                insts: decodedInsts,
+                consts: fn.consts,
+                fusedLiterals: fusedLiterals,
+                existingLoopPcs: otherLoops,
+                inlineLeaves: inlineLeaves,
+                nregs: nregs,
+                capturedVariables: true,
+                labelPcs: &labelPcs
+            )
+            allocLoops.merge(capturedLoops) { old, _ in old }
         }
 
         // Detect sunk-result + lazy-arg callsites (zero wrapper allocation, skip dead path concat)
