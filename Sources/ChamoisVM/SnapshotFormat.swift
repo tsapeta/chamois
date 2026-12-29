@@ -243,7 +243,7 @@ private final class BuiltinNativeTable: @unchecked Sendable {
             h ^= v
             h &*= 0x100000001b3
         }
-        mix(4) // format ABI epoch
+        mix(5) // format ABI epoch
         mix(UInt64(MemoryLayout<ChVmState>.stride))
         mix(UInt64(MemoryLayout<ChCellHeader>.stride))
         mix(UInt64(MemoryLayout<ChObjectCell>.stride))
@@ -1709,7 +1709,9 @@ private extension JSVM {
 
         w.writeU32(UInt32(templateSites.count))
         for k in templateSites.keys.sorted() {
-            w.writeU64(k)
+            w.writeU32(k.realm)
+            w.writeU32(k.module)
+            w.writeU64(k.site)
             w.writeJSValue(templateSites[k]!)
         }
         w.writeU64(nextPrivateKeyId)
@@ -2972,8 +2974,8 @@ private extension JSVM {
         templateSites.removeAll(keepingCapacity: true)
         let tsCount = Int(try r.readU32())
         for _ in 0..<tsCount {
-            let k = try r.readU64()
-            templateSites[k] = try r.readJSValue()
+            let key = TemplateSiteKey(realm: try r.readU32(), module: try r.readU32(), site: try r.readU64())
+            templateSites[key] = try r.readJSValue()
         }
         nextPrivateKeyId = try r.readU64()
 

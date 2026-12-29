@@ -25,6 +25,24 @@ public enum VMError: Error, CustomStringConvertible {
 /// Native Swift function callable directly from JS (interpreter or AOT).
 public typealias NativeFunction = (_ vm: JSVM, _ thisVal: JSValue, _ args: UnsafeBufferPointer<JSValue>) throws -> JSValue
 
+/// One tagged template of one loaded module, in one realm (`JSVM.templateSites`).
+struct TemplateSiteKey: Hashable, Comparable {
+    let realm: UInt32
+    /// The index in `JSVM.loadedModules`.
+    let module: UInt32
+    /// The id that the parser gives the template (`Parser.templateSiteId`).
+    let site: UInt64
+
+    // One value for the hasher: each run of a tagged template looks up its object.
+    func hash(into hasher: inout Hasher) {
+        hasher.combine((UInt64(realm) << 32 | UInt64(module)) &* 0x9e37_79b9_7f4a_7c15 ^ site)
+    }
+
+    static func < (a: TemplateSiteKey, b: TemplateSiteKey) -> Bool {
+        (a.realm, a.module, a.site) < (b.realm, b.module, b.site)
+    }
+}
+
 /// Loaded module pinned in memory so C interpreter and AOT code execute its code & constants in place.
 ///
 /// Supports both compiled-in-memory `BytecodeModule`s and zero-copy read-only `MappedBytecodeImage`s
@@ -875,12 +893,28 @@ public final class JSVM: GCRootVisitor {
     /// The shortest result of `a + b` that gets an append buffer (`concatStringValues`). Shorter
     /// results are inline cells. Tests set a small value to put more strings in append buffers.
     public var appendBufferMinBytes = 1024
-    var templateSites: [UInt64: JSValue] = [:]
+    /// The template objects of the tagged templates that ran (ECMA-262 GetTemplateObject).
+    // @ref LLP 0007#tagged-templates -- an id of the compiler is unique only in one module
+    var templateSites: [TemplateSiteKey: JSValue] = [:]
     /// The keys of `templateSites` whose object can be in the nursery. A minor GC visits only these
     /// entries; a major GC visits all entries.
-    var nurseryTemplateSiteKeys: [UInt64] = []
+    var nurseryTemplateSiteKeys: [TemplateSiteKey] = []
 
-    func setTemplateSite(_ key: UInt64, _ value: JSValue) {
+    /// The key for a tagged template in the function that runs now.
+    func templateSiteKey(siteId: UInt64) -> TemplateSiteKey {
+        var module = UInt32.max
+        if let fp = statePtr.pointee.fp {
+            let fnId = fp.pointee.fnId
+            if (fnId & CH_UNMAT_FN_BIT) == 0 {
+                if Int(fnId) < funcCount { module = funcOriginsPtr[Int(fnId)].modIndex }
+            } else if let origin = resolveFunctionOrigin(fnId) {
+                module = origin.mod.moduleIndex
+            }
+        }
+        return TemplateSiteKey(realm: activeRealmId, module: module, site: siteId)
+    }
+
+    func setTemplateSite(_ key: TemplateSiteKey, _ value: JSValue) {
         templateSites[key] = value
         if value.isHeapPtr, let ptr = value.asPtr, !ptr.isNull, heap.isInNursery(ptr.raw) {
             nurseryTemplateSiteKeys.append(key)

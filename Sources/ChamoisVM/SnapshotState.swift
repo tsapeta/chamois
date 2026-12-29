@@ -57,7 +57,7 @@ public final class VMCheckpoint: @unchecked Sendable {
     let realms: [JSRealmState]
 
     // VM-wide roots, registries, and shape metadata
-    let templateSites: [UInt64: JSValue]
+    let templateSites: [TemplateSiteKey: JSValue]
     let nextPrivateKeyId: UInt64
     let argumentsShapes: [UInt64: UInt32]
     let mappedArgTransitions: [UInt64: (shape: UInt32, slot: UInt32)]

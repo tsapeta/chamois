@@ -24,14 +24,25 @@ public struct EvalParseContext: Sendable {
 }
 
 public struct Parser {
-    private static let templateSiteCounter = ChamoisLock<UInt64>(initialState: 1)
+    /// The ids that this parse gave to its tagged templates.
+    private var templateSiteIds: Set<UInt64> = []
 
-    private static func nextTemplateSiteId() -> UInt64 {
-        templateSiteCounter.withLock { id in
-            let cur = id
-            id &+= 1
-            return cur
+    /// The id of a tagged template, unique in one parse. It comes from the text of the template, so
+    /// the bytecode of a function does not depend on the other templates of the program, and one
+    /// source gives the same bytecode in each process. The compiler can emit one template more than
+    /// one time (the copies of a `finally` block): the copies have the same id and get one object.
+    // @ref LLP 0007#tagged-templates -- the VM adds the module and the realm to the id
+    private mutating func templateSiteId(raw: [String]) -> UInt64 {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for part in raw {
+            for byte in part.utf8 { hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3 }
+            hash = (hash ^ 0xff) &* 0x100_0000_01b3
         }
+        // The id is a number constant in the bytecode, so it must be an exact integer.
+        let mask: UInt64 = (1 << 53) - 1
+        var id = (hash ^ (hash >> 53)) & mask
+        while !templateSiteIds.insert(id).inserted { id = (id + 1) & mask }
+        return id
     }
     var tokens: [Token]
     let sourceText: String
@@ -4158,7 +4169,7 @@ public struct Parser {
 
     private mutating func parseTaggedTemplate(tag: Expr) throws -> Expr {
         let parts = try parseTemplateParts(isTagged: true)
-        let siteId = Self.nextTemplateSiteId()
+        let siteId = templateSiteId(raw: parts.raw)
         let cookedExprs: [Expr] = parts.cooked.map { c in
             if let s = c { return .string(s) }
             return .undefined

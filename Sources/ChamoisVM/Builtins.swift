@@ -3505,7 +3505,7 @@ extension JSVM {
         try setGlobal("__ch_template_site", try registerNativeFunction { vm, _, args in
             guard args.count >= 3 else { return .undefined }
             let siteId = UInt64(max(0.0, trunc(args[0].asNumber ?? 0.0)))
-            let key = (UInt64(vm.activeRealmId) << 40) | siteId
+            let key = vm.templateSiteKey(siteId: siteId)
             if let cached = vm.templateSites[key] {
                 return cached
             }

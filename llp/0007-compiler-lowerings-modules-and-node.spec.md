@@ -23,6 +23,14 @@
 - **Unboxed write-before-capture and self-bound closures (`Compiler.swift`):** In non-top-level, non-eval functions with simple parameters, `findSelfBoundVarFuncs` identifies single-assignment unnamed plain function expressions executed at most once per invocation (never written inside `try`, nested closures, or loops unless unconditionally exiting with no intervening `break`/`continue`) and binds their own name via `CH_OP_LOAD_THIS (b=2)` instead of boxing in a `ChUpvalCell`. `mayWriteAfterCapture` performs conservative forward AST dataflow (with a unified labeled/loop/switch control stack, sequential `switch` case test threading, and `try`/`finally` abrupt-completion capture propagation) so locals that are never mutated after their first closure capture are captured by value in `ChClosureCell` slots.
 - **Guaranteed primitive property keys (`isGuaranteedNumOrStringKey`):** `emitToPropKey` skips `__ch_to_prop_key` (while still emitting `RequireObjectCoercible` when required) when the key expression is guaranteed to evaluate to a JS Number or String (literals, unary `+`/`typeof`, `>>>`, string-literal `+`, or arithmetic/bitwise ops with a number-literal operand).
 
+## Tagged Templates
+
+ECMA-262 keeps one template object for each template of a parse (`GetTemplateObject`). The parser lowers ``tag`...` `` to `tag(__ch_template_site(id, [cooked], [raw]), ...)`, and `__ch_template_site` keeps the object in `JSVM.templateSites`.
+
+- **The id comes from the text of the template (`Parser.templateSiteId`).** It is a 53-bit hash of the raw strings, and a second template with the same text gets the next free id. So one source gives the same bytecode in each process, and a change of one function does not change the bytecode of the functions that have other templates. A counter for the process does not have these properties.
+- **The key in the VM has the realm, the index of the loaded module, and the id (`TemplateSiteKey`).** Two modules can have equal ids: two `.chbc` files, or the code of `eval` and its caller. The module is that of the function that runs (`fp->fnId`), also for functions that the lazy mode compiles later.
+- **Copies of one template have one id.** The compiler emits a `finally` block more than one time. The id is in the syntax tree, so all copies give the same object.
+
 ## Captured Variables
 
 A closure keeps the value of a variable, or the `ChUpvalCell` of the variable. A cell is necessary when code can write the variable after the capture. All reads and writes of such a variable then go through memory, also in the loops of the function that declares it. `findCapturedNames` in `Compiler.swift` finds the variables that need a cell before the compiler emits the function.
