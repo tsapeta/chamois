@@ -665,6 +665,7 @@ enum FastLeaf {
         atoms: [String] = [],
         globalCandidates: [String: [Int]] = [:],
         propCandidates: [String: [Int]] = [:],
+        upvalCandidates: [Int: [Int]] = [:],
         ctorLeavesById: [Int: InlineCtorLeafSpec] = [:],
         forwardingWrappers: [Int: ForwardingCtorWrapperSpec] = [:]
     ) -> InlineLeafSpec? {
@@ -862,6 +863,12 @@ enum FastLeaf {
                 freshObjRegs.removeAll()
                 knownStrings.removeAll()
                 regCalleeHint.removeAll()
+            case UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue):
+                // A captured variable, or the cell of one.
+                let cands = ins.op == UInt32(CH_OP_GET_UPVAL.rawValue) ? upvalCandidates[ins.b] : regCalleeHint[ins.b]
+                freshObjRegs.remove(ins.a)
+                knownStrings.remove(ins.a)
+                if let cands { regCalleeHint[ins.a] = cands } else { regCalleeHint.removeValue(forKey: ins.a) }
             case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue),
                  UInt32(CH_OP_LOAD_IMM.rawValue),
                  UInt32(CH_OP_LOAD_THIS.rawValue), UInt32(CH_OP_TYPEOF.rawValue),
@@ -878,7 +885,6 @@ enum FastLeaf {
                  UInt32(CH_OP_STRICT_NEQ.rawValue),
                  UInt32(CH_OP_GET_ELEM.rawValue),
                  UInt32(CH_OP_INSTANCEOF.rawValue),
-                 UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue),
                  UInt32(CH_OP_GET_LENGTH.rawValue), UInt32(CH_OP_INC_REG.rawValue),
                  UInt32(CH_OP_DEC_REG.rawValue), UInt32(CH_OP_BIT_NOT.rawValue):
                 freshObjRegs.remove(ins.a)
@@ -1077,6 +1083,7 @@ enum FastLeaf {
         fnParamCounts: [Int] = [],
         globalCandidates: [String: [Int]] = [:],
         propCandidates: [String: [Int]],
+        upvalCandidates: [Int: [Int]] = [:],
         baseLeavesById: [Int: InlineLeafSpec],
         ctorLeavesById: [Int: InlineCtorLeafSpec] = [:],
         forwardingWrappers: [Int: ForwardingCtorWrapperSpec] = [:],
@@ -1163,6 +1170,11 @@ enum FastLeaf {
                 } else {
                     regCalleeHint.removeValue(forKey: ins.a)
                 }
+            case UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue):
+                // A captured variable, or the cell of one.
+                let cands = ins.op == UInt32(CH_OP_GET_UPVAL.rawValue) ? upvalCandidates[ins.b] : regCalleeHint[ins.b]
+                freshObjRegs.remove(ins.a)
+                if let cands { regCalleeHint[ins.a] = cands } else { regCalleeHint.removeValue(forKey: ins.a) }
             case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue),
                  UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_LOAD_STR.rawValue),
                  UInt32(CH_OP_LOAD_THIS.rawValue), UInt32(CH_OP_TYPEOF.rawValue),
@@ -1179,7 +1191,6 @@ enum FastLeaf {
                  UInt32(CH_OP_STRICT_NEQ.rawValue),
                  UInt32(CH_OP_GET_ELEM.rawValue),
                  UInt32(CH_OP_INSTANCEOF.rawValue),
-                 UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue),
                  UInt32(CH_OP_GET_LENGTH.rawValue), UInt32(CH_OP_INC_REG.rawValue),
                  UInt32(CH_OP_DEC_REG.rawValue), UInt32(CH_OP_BIT_NOT.rawValue):
                 freshObjRegs.remove(ins.a)
@@ -1362,6 +1373,7 @@ enum FastLeaf {
         atoms: [String] = [],
         globalCandidates: [String: [Int]] = [:],
         propCandidates: [String: [Int]] = [:],
+        upvalCandidates: [Int: [Int]] = [:],
         baseCtorLeavesById: [Int: InlineCtorLeafSpec] = [:],
         forwardingWrappers: [Int: ForwardingCtorWrapperSpec] = [:]
     ) -> InlineCtorLeafSpec? {
@@ -1493,6 +1505,12 @@ enum FastLeaf {
                 } else {
                     return nil
                 }
+            case UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue):
+                // A captured variable, or the cell of one.
+                let cands = ins.op == UInt32(CH_OP_GET_UPVAL.rawValue) ? upvalCandidates[ins.b] : regCalleeHint[ins.b]
+                freshObjRegs.remove(ins.a)
+                regGlobalName.removeValue(forKey: ins.a)
+                if let cands { regCalleeHint[ins.a] = cands } else { regCalleeHint.removeValue(forKey: ins.a) }
             case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue),
                  UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_LOAD_STR.rawValue),
                  UInt32(CH_OP_TYPEOF.rawValue),
@@ -1509,7 +1527,6 @@ enum FastLeaf {
                  UInt32(CH_OP_STRICT_NEQ.rawValue),
                  UInt32(CH_OP_GET_ELEM.rawValue),
                  UInt32(CH_OP_INSTANCEOF.rawValue),
-                 UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue),
                  UInt32(CH_OP_GET_LENGTH.rawValue), UInt32(CH_OP_INC_REG.rawValue),
                  UInt32(CH_OP_DEC_REG.rawValue), UInt32(CH_OP_BIT_NOT.rawValue):
                 freshObjRegs.remove(ins.a)

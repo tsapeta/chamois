@@ -28,7 +28,11 @@ struct PlannedModuleLayouts {
 
     static let empty = PlannedModuleLayouts(layouts: [])
 
-    static func analyzeModule(_ module: BytecodeModule, globalCandidates: [String: [Int]] = [:]) -> PlannedModuleLayouts {
+    static func analyzeModule(
+        _ module: BytecodeModule,
+        globalCandidates: [String: [Int]] = [:],
+        upvalCandidates: [Int: [Int: [Int]]] = [:]
+    ) -> PlannedModuleLayouts {
         var collected: [Layout] = []
         var seenSignatures = Set<[UInt32]>()
 
@@ -330,8 +334,8 @@ struct PlannedModuleLayouts {
         }
 
         // 3. Second pass for simple `Super.call(this, ...); this.c = ...; this.d = ...;` constructors
-        //    where `Super` is a unique global candidate with a known entry layout.
-        if !ctorOwnKeys.isEmpty && !globalCandidates.isEmpty {
+        //    where `Super` is a global or captured variable with one candidate that has a known entry layout.
+        if !ctorOwnKeys.isEmpty && !(globalCandidates.isEmpty && upvalCandidates.isEmpty) {
             for id in 0..<nf where ctorOwnKeys[id] == nil {
                 let fn = module.functions[id]
                 guard !fn.isTopLevel && fn.generatorKind == 0 else { continue }
@@ -345,7 +349,7 @@ struct PlannedModuleLayouts {
                     }
                 }
                 var thisRegs = Set<Int>()
-                var regGlobal: [Int: String] = [:]
+                var regCallee: [Int: [Int]] = [:]
                 var keys: [UInt32] = []
                 var seen = Set<UInt32>()
                 var resolvedSuper = false
@@ -355,22 +359,26 @@ struct PlannedModuleLayouts {
                     switch ins.op {
                     case UInt32(CH_OP_LOAD_THIS.rawValue):
                         if ins.b <= 1 { thisRegs.insert(ins.a) } else { thisRegs.remove(ins.a) }
-                        regGlobal.removeValue(forKey: ins.a)
+                        regCallee[ins.a] = nil
                     case UInt32(CH_OP_GET_GLOBAL.rawValue):
                         thisRegs.remove(ins.a)
                         let ai = Int(ins.extAtom)
-                        if ai < module.atoms.count { regGlobal[ins.a] = module.atoms[ai] }
-                        else { regGlobal.removeValue(forKey: ins.a) }
+                        regCallee[ins.a] = ai < module.atoms.count ? globalCandidates[module.atoms[ai]] : nil
+                    case UInt32(CH_OP_GET_UPVAL.rawValue):
+                        thisRegs.remove(ins.a)
+                        regCallee[ins.a] = upvalCandidates[id]?[ins.b]
+                    case UInt32(CH_OP_LOAD_CELL.rawValue):
+                        thisRegs.remove(ins.a)
+                        regCallee[ins.a] = regCallee[ins.b]
                     case UInt32(CH_OP_MOVE.rawValue):
                         if thisRegs.contains(ins.b) { thisRegs.insert(ins.a) } else { thisRegs.remove(ins.a) }
-                        if let g = regGlobal[ins.b] { regGlobal[ins.a] = g } else { regGlobal.removeValue(forKey: ins.a) }
+                        regCallee[ins.a] = regCallee[ins.b]
                     case UInt32(CH_OP_CALL_METHOD.rawValue):
                         thisRegs.remove(ins.a)
                         let ai = Int(ins.extAtom)
                         if !resolvedSuper && keys.isEmpty && ai < module.atoms.count && module.atoms[ai] == "call" &&
                            ins.c >= 1 && thisRegs.contains(ins.b + 1),
-                           let gName = regGlobal[ins.b],
-                           let cands = globalCandidates[gName], cands.count == 1,
+                           let cands = regCallee[ins.b], cands.count == 1,
                            let superKeys = ctorOwnKeys[cands[0]] {
                             for sk in superKeys where seen.insert(sk).inserted {
                                 keys.append(sk)
@@ -379,7 +387,7 @@ struct PlannedModuleLayouts {
                         } else {
                             ok = false
                         }
-                        regGlobal.removeValue(forKey: ins.a)
+                        regCallee[ins.a] = nil
                     case UInt32(CH_OP_SET_PROP.rawValue):
                         if thisRegs.contains(ins.a) {
                             if !resolvedSuper { ok = false; break }
@@ -399,7 +407,7 @@ struct PlannedModuleLayouts {
                         break
                     default:
                         thisRegs.remove(ins.a)
-                        regGlobal.removeValue(forKey: ins.a)
+                        regCallee[ins.a] = nil
                     }
                     if !ok { break }
                 }

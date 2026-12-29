@@ -155,6 +155,7 @@ public enum AOTEmitter {
                 atoms: module.atoms,
                 globalCandidates: calleeHints.globalCandidates,
                 propCandidates: calleeHints.propCandidates,
+                upvalCandidates: calleeHints.upvalCandidates[id] ?? [:],
                 baseCtorLeavesById: baseCtorLeavesById,
                 forwardingWrappers: rawWrappers
             ) {
@@ -186,6 +187,7 @@ public enum AOTEmitter {
                 atoms: module.atoms,
                 globalCandidates: calleeHints.globalCandidates,
                 propCandidates: calleeHints.propCandidates,
+                upvalCandidates: calleeHints.upvalCandidates[id] ?? [:],
                 ctorLeavesById: ctorLeavesById,
                 forwardingWrappers: forwardingWrappers
             ) {
@@ -212,6 +214,7 @@ public enum AOTEmitter {
                     fnParamCounts: fnParamCounts,
                     globalCandidates: calleeHints.globalCandidates,
                     propCandidates: calleeHints.propCandidates,
+                    upvalCandidates: calleeHints.upvalCandidates[id] ?? [:],
                     baseLeavesById: prevLeavesById,
                     ctorLeavesById: ctorLeavesById,
                     forwardingWrappers: forwardingWrappers,
@@ -225,7 +228,7 @@ public enum AOTEmitter {
         let activeSunkLoops = (!options.sizeMode && sunkObjLoops.count <= 4) ? sunkObjLoops : []
         let plannedLayouts = options.sizeMode
             ? PlannedModuleLayouts.empty
-            : PlannedModuleLayouts.analyzeModule(module, globalCandidates: calleeHints.globalCandidates)
+            : PlannedModuleLayouts.analyzeModule(module, globalCandidates: calleeHints.globalCandidates, upvalCandidates: calleeHints.upvalCandidates)
         let sraModule = options.sizeMode
             ? SraModuleInfo.empty
             : ReturnSraOpt.analyzeModule(
@@ -664,6 +667,7 @@ public enum AOTEmitter {
         return false
     }
 
+    // @ref LLP 0004#static-callee-hints -- only a guess: each use must compare the function id at run time
     private struct StaticCalleeHints {
         let globalCandidates: [String: [Int]]
         let propCandidates: [String: [Int]]
@@ -672,7 +676,12 @@ public enum AOTEmitter {
         let widePropCandidates: [String: [Int]]
         /// Maps `enclosingFnId -> upvalIdx -> [candidateCalleeFnId]` for IIFE / closure-captured functions and classes.
         let upvalCandidates: [Int: [Int: [Int]]]
+        /// The functions that a `LOAD_CELL` of a cell of the same function can read: function id, then pc.
+        let cellReadCandidates: [Int: [Int: [Int]]]
     }
+
+    /// The first element of a property path that starts at a captured variable: this bit and the index of the variable.
+    private static let capturedVariableRoot: UInt32 = 0x8000_0000
 
     private static func analyzeStaticCalleeHints(module: BytecodeModule, compiled: [Bool], closureTargets: ClosureTargets) -> StaticCalleeHints {
         var globalMap: [String: [Int]] = [:]
@@ -755,6 +764,7 @@ public enum AOTEmitter {
             }
         }
 
+        var cellReadMap: [Int: [Int: [Int]]] = [:]
         var paramMap: [Int: [Int: [Int]]] = [:]
         func recordParam(_ targetFn: Int, _ paramIdx: Int, _ argFn: Int) {
             var byP = paramMap[targetFn] ?? [:]
@@ -785,6 +795,10 @@ public enum AOTEmitter {
                 var clRegToFnIds: [Int: [Int]] = paramMap[id] ?? [:]
                 var cellIdAtReg: [Int: Int] = [:]
                 var cellFnIds: [Int: [Int]] = [:]
+                // A function with many variables keeps some of their cells in an array (`planSpill` in
+                // Compiler.swift): the register of the array, then the cell of each element.
+                var cellsOfArray: [Int: [Int]] = [:]
+                var regInt: [Int: Int] = [:]
                 var upvalCellLinks: [(childFn: Int, uvIdx: Int, cellId: Int)] = []
                 var regGlobalName: [Int: String] = [:]
                 var regConstStr: [Int: String] = [:]
@@ -794,7 +808,9 @@ public enum AOTEmitter {
                         clRegToFnIds.removeAll()
                         regGlobalName.removeAll()
                         regConstStr.removeAll()
+                        regInt.removeAll()
                     }
+                    if ins.op == UInt32(CH_OP_LOAD_INT.rawValue) { regInt[ins.a] = ins.sbx }
                     switch ins.op {
                     case UInt32(CH_OP_NEW_CLOSURE.rawValue):
                         let tid = closureTargets.id(fn, ins.bx)
@@ -840,8 +856,30 @@ public enum AOTEmitter {
                         }
                         cellIdAtReg.removeValue(forKey: ins.a)
                         regConstStr.removeValue(forKey: ins.a)
+                    case UInt32(CH_OP_NEW_ARRAY.rawValue):
+                        cellsOfArray[ins.a] = []
+                        clRegToFnIds.removeValue(forKey: ins.a)
+                        cellIdAtReg.removeValue(forKey: ins.a)
+                        regGlobalName.removeValue(forKey: ins.a)
+                        regConstStr.removeValue(forKey: ins.a)
+                    case UInt32(CH_OP_ARRAY_PUSH.rawValue):
+                        if cellsOfArray[ins.a] != nil {
+                            if let cid = cellIdAtReg[ins.b] { cellsOfArray[ins.a]!.append(cid) } else { cellsOfArray[ins.a] = nil }
+                        }
+                    case UInt32(CH_OP_GET_ELEM.rawValue):
+                        if let cells = cellsOfArray[ins.b], let i = regInt[ins.c], i >= 0 && i < cells.count {
+                            cellIdAtReg[ins.a] = cells[i]
+                        } else {
+                            cellIdAtReg.removeValue(forKey: ins.a)
+                        }
+                        clRegToFnIds.removeValue(forKey: ins.a)
+                        regGlobalName.removeValue(forKey: ins.a)
+                        regConstStr.removeValue(forKey: ins.a)
                     case UInt32(CH_OP_LOAD_CELL.rawValue):
-                        if let cands = clRegToFnIds[ins.b] {
+                        if let cid = cellIdAtReg[ins.b], let cands = cellFnIds[cid] {
+                            clRegToFnIds[ins.a] = cands
+                            cellReadMap[id, default: [:]][ins.pc] = cands
+                        } else if let cands = clRegToFnIds[ins.b] {
                             clRegToFnIds[ins.a] = cands
                         } else {
                             clRegToFnIds.removeValue(forKey: ins.a)
@@ -920,6 +958,11 @@ public enum AOTEmitter {
                            valCands.count == 1, let tid = valCands.first {
                             record(&globalMap, name: declName, fnId: tid, limit: 4)
                         }
+                        // A method of a class: `__ch_def_method(target, name, closure)`.
+                        if ins.op == UInt32(CH_OP_CALL.rawValue), regGlobalName[ins.b] == "__ch_def_method", ins.c == 3,
+                           let methodName = regConstStr[argBase + 1], let cands = clRegToFnIds[argBase + 2] {
+                            for tid in cands { record(&propMap, name: methodName, fnId: tid, limit: 16) }
+                        }
                         if let cands = clRegToFnIds[ins.b], cands.count == 1, let fid = cands.first {
                             if fid < nf {
                                 let maxP = min(ins.c, Int(module.functions[fid].numParams))
@@ -955,7 +998,7 @@ public enum AOTEmitter {
                     case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_JMP.rawValue),
                          UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue),
                          UInt32(CH_OP_ENTER_TRY.rawValue), UInt32(CH_OP_LEAVE_TRY.rawValue),
-                         UInt32(CH_OP_SET_ELEM.rawValue), UInt32(CH_OP_ARRAY_PUSH.rawValue),
+                         UInt32(CH_OP_SET_ELEM.rawValue),
                          UInt32(CH_OP_SET_PROTO.rawValue), UInt32(CH_OP_RET.rawValue),
                          UInt32(CH_OP_THROW.rawValue), UInt32(CH_OP_SWITCH_INT.rawValue),
                          UInt32(CH_OP_SWITCH_STR.rawValue):
@@ -987,7 +1030,8 @@ public enum AOTEmitter {
             globalCandidates: filteredGlobals,
             propCandidates: filteredProps,
             widePropCandidates: filteredWideProps,
-            upvalCandidates: filteredUpvals
+            upvalCandidates: filteredUpvals,
+            cellReadCandidates: cellReadMap.mapValues { $0.filter { $0.value.count <= 4 } }
         )
     }
 
@@ -1561,7 +1605,7 @@ public enum AOTEmitter {
             case UInt32(CH_OP_LOAD_CELL.rawValue):
                 regGlobalName.removeValue(forKey: ins.a)
                 regPropName.removeValue(forKey: ins.a)
-                if let cands = regCalleeHint[ins.b] {
+                if let cands = calleeHints.cellReadCandidates[fnId]?[ins.pc] ?? regCalleeHint[ins.b] {
                     regCalleeHint[ins.a] = cands
                 } else {
                     regCalleeHint.removeValue(forKey: ins.a)
@@ -1815,16 +1859,24 @@ public enum AOTEmitter {
             var getCounts: [UInt64: Int] = [:]
             var setKeys: Set<UInt64> = []
             var orderedKeys: [UInt64] = []
-            // Also detect repeated chained global paths (e.g. `Flog.RayTracer.Vector.prototype`)
-            // across different temporary registers within the same CSE-valid segment (between
-            // control-flow labels and property/global writes).
+            // Also detect repeated chained paths from a global or captured variable (e.g.
+            // `Flog.RayTracer.Vector.prototype`) across different temporary registers within the same
+            // CSE-valid segment (between control-flow labels and property/variable writes).
             var scanRegPath: [Int: [UInt32]] = [:]
             var pathAtPc: [Int: [UInt32]] = [:]
             var pathCounts: [[UInt32]: Int] = [:]
             var segPathCounts: [[UInt32]: Int] = [:]
             var maxSegPathCounts: [[UInt32]: Int] = [:]
             var orderedPaths: [[UInt32]] = []
-            for ins in decodedInsts {
+            func countPath(_ p: [UInt32], at pc: Int) {
+                pathAtPc[pc] = p
+                if pathCounts[p] == nil { orderedPaths.append(p) }
+                pathCounts[p, default: 0] += 1
+                let sc = (segPathCounts[p] ?? 0) + 1
+                segPathCounts[p] = sc
+                if sc > (maxSegPathCounts[p] ?? 0) { maxSegPathCounts[p] = sc }
+            }
+            for (idx, ins) in decodedInsts.enumerated() {
                 if labelPcs.contains(ins.pc) {
                     scanRegPath.removeAll(keepingCapacity: true)
                     segPathCounts.removeAll(keepingCapacity: true)
@@ -1836,12 +1888,7 @@ public enum AOTEmitter {
                     if let parent = scanRegPath[ins.b], parent.count < 4 {
                         let p = parent + [ins.extAtom]
                         scanRegPath[ins.a] = p
-                        pathAtPc[ins.pc] = p
-                        if pathCounts[p] == nil { orderedPaths.append(p) }
-                        pathCounts[p, default: 0] += 1
-                        let sc = (segPathCounts[p] ?? 0) + 1
-                        segPathCounts[p] = sc
-                        if sc > (maxSegPathCounts[p] ?? 0) { maxSegPathCounts[p] = sc }
+                        countPath(p, at: ins.pc)
                     } else {
                         scanRegPath.removeValue(forKey: ins.a)
                     }
@@ -1853,12 +1900,21 @@ public enum AOTEmitter {
                 } else if ins.op == UInt32(CH_OP_GET_GLOBAL.rawValue) {
                     let p = [ins.extAtom]
                     scanRegPath[ins.a] = p
-                    pathAtPc[ins.pc] = p
-                    if pathCounts[p] == nil { orderedPaths.append(p) }
-                    pathCounts[p, default: 0] += 1
-                    let sc = (segPathCounts[p] ?? 0) + 1
-                    segPathCounts[p] = sc
-                    if sc > (maxSegPathCounts[p] ?? 0) { maxSegPathCounts[p] = sc }
+                    countPath(p, at: ins.pc)
+                } else if ins.op == UInt32(CH_OP_GET_UPVAL.rawValue) {
+                    // The path starts at the variable: at this read, or at the read of its cell.
+                    let p = [Self.capturedVariableRoot | UInt32(ins.b)]
+                    scanRegPath[ins.a] = p
+                    let readsCell = idx + 1 < decodedInsts.count && decodedInsts[idx + 1].b == ins.a &&
+                        decodedInsts[idx + 1].op == UInt32(CH_OP_LOAD_CELL.rawValue)
+                    if !readsCell { countPath(p, at: ins.pc) }
+                } else if ins.op == UInt32(CH_OP_LOAD_CELL.rawValue) {
+                    if let p = scanRegPath[ins.b], p.count == 1, p[0] & Self.capturedVariableRoot != 0 {
+                        scanRegPath[ins.a] = p
+                        countPath(p, at: ins.pc)
+                    } else {
+                        scanRegPath.removeValue(forKey: ins.a)
+                    }
                 } else if ins.op == UInt32(CH_OP_MOVE.rawValue) {
                     if let p = scanRegPath[ins.b] { scanRegPath[ins.a] = p } else { scanRegPath.removeValue(forKey: ins.a) }
                 } else {
@@ -1884,8 +1940,7 @@ public enum AOTEmitter {
                          UInt32(CH_OP_GE.rawValue), UInt32(CH_OP_EQ.rawValue),
                          UInt32(CH_OP_NEQ.rawValue), UInt32(CH_OP_STRICT_EQ.rawValue),
                          UInt32(CH_OP_STRICT_NEQ.rawValue), UInt32(CH_OP_TYPEOF.rawValue),
-                         UInt32(CH_OP_GET_ELEM.rawValue), UInt32(CH_OP_GET_LENGTH.rawValue),
-                         UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue):
+                         UInt32(CH_OP_GET_ELEM.rawValue), UInt32(CH_OP_GET_LENGTH.rawValue):
                         scanRegPath.removeValue(forKey: ins.a)
                     case UInt32(CH_OP_CONSTRUCT.rawValue):
                         scanRegPath.removeValue(forKey: ins.a)
@@ -1926,7 +1981,8 @@ public enum AOTEmitter {
             // same CSE-valid segment (`maxSegPathCounts >= 2`), together with ancestor prefixes so each
             // step verifies parent purity via `_propValidMask`.
             var wantedPaths = Set<[UInt32]>()
-            for p in orderedPaths where (maxSegPathCounts[p] ?? 0) >= 2 {
+            // The read of a captured variable is as fast as a check of the cache, so it gets a slot only as a parent.
+            for p in orderedPaths where (maxSegPathCounts[p] ?? 0) >= 2 && (p.count > 1 || p[0] & Self.capturedVariableRoot == 0) {
                 for len in 1...p.count {
                     wantedPaths.insert(Array(p.prefix(len)))
                 }
@@ -1964,6 +2020,12 @@ public enum AOTEmitter {
             out += "    (void)_propValidMask;\n"
         }
         var mayBeCached: Set<Int> = []
+        // A captured variable is the start of a property path. The slot tells the next step that nothing
+        // cleared the cache since this read. A write of a cell clears the cache.
+        func emitCapturedPathRoot(at pc: Int, reg: Int) {
+            guard let slot = propPathAtPc[pc]?.slot else { return }
+            out += "        _pcv_\(slot) = r\(reg); _propValidMask |= \(UInt32(1) << UInt32(slot))u;\n"
+        }
         var lastCallWasPureFast = false
 
         // Planned multi-field shape-view spans (module-wide layout inference + runtime PIC verifier):
@@ -3627,6 +3689,7 @@ public enum AOTEmitter {
                 } else {
                     out += "        r\(a) = ch_aot_unpack_sv(cage, _sv);\n"
                 }
+                emitCapturedPathRoot(at: pc, reg: a)
                 out += "    }\n"
 
             case UInt32(CH_OP_NEW_CELL.rawValue):
@@ -3650,6 +3713,7 @@ public enum AOTEmitter {
                 out += "        memcpy(&_sv, cage + ch_as_ptr(r\(b)) + offsetof(ChUpvalCell, slot), 4);\n"
                 out += "        if (__builtin_expect(_sv == CH_SV_EMPTY, 0)) goto L_tdz_throw;\n"
                 out += "        r\(a) = ch_aot_unpack_sv(cage, _sv);\n"
+                emitCapturedPathRoot(at: pc, reg: a)
                 out += "    }\n"
 
             case UInt32(CH_OP_STORE_CELL.rawValue):
