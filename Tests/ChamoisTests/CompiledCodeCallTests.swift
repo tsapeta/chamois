@@ -120,6 +120,27 @@ private let compiledCodeScript = #"""
       const c = new ArrayBuffer(4), d = new Uint8Array(c); write(d, 1, 9); r.push(read(d, 1)); c.transfer(); r.push(read(d, 1), write(d, 1, 3), d.length); return r;
     });
     function sums(a, n) { let s = 0; for (let k = 0; k < n; k++) { const v = a[k]; if (v === undefined) s += 0.5; else s += v; a[k] = v + 1; } return s; }
+    // Computed names on shared access sites, while the prototypes and the shapes of the objects change.
+    const at = (o, k) => o[k];
+    const names = ["id", "name", "kind", "a long name with more than 32 bytes in it", "\u017c\u00f3\u0142w", "extra", "toString", "none", "12"];
+    function record(i) { const o = { id: i, name: "n" + i, kind: i & 1 }; o["a long name with more than 32 bytes in it"] = 4; o["\u017c\u00f3\u0142w"] = 5; for (let k = 0; k < 7; k++) o["more" + k] = k; o.extra = "e"; return o; }
+    function Base(i) { this.id = i; } Base.prototype.name = "base";
+    let records = []; for (let i = 0; i < 6; i++) records.push(i % 3 === 2 ? new Base(i) : record(i));
+    runs("computed names", 40, (i) => {
+      switch (i) {
+        case 4: Object.prototype.none = "inherited"; break;
+        case 8: delete Object.prototype.none; break;
+        case 12: Base.prototype.kind = "added"; break;
+        case 16: Object.defineProperty(records[0], "name", { get() { return "getter"; }, configurable: true, enumerable: true }); break;
+        case 20: BigInt(5); Object.prototype[12] = "twelve"; break;
+        case 24: delete Object.prototype[12]; delete records[1].kind; break;
+        case 28: Object.setPrototypeOf(records[2], { name: "other", none: 0 }); break;
+        case 32: Object.setPrototypeOf(records[3], null); records[3].none = -0; break;
+        case 36: records = records.map((r) => ({ ...r })); break;
+      }
+      let last; for (let round = 0; round < 3; round++) last = records.map((r) => names.map((k) => { const v = at(r, k); return typeof v === "function" ? "function" : v; }));
+      return last;
+    });
     runs("one loop for arrays of all kinds", 66, (i) => { const k = i % 11, a = k < 9 ? new kinds[k]([250, 2, 3]) : k === 9 ? [1, 2.5, 3] : [1, 2, 3]; return [sums(a, k < 9 ? 5 : 3), a.join()]; });
     out.join("\n");
     """#
@@ -141,6 +162,7 @@ private let compiledCodeExpected = #"""
     typed array views [[-56,-55,undefined],"1,2,3,4,5,6,7,8,200,65,202,203,204,205,206,207,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*1 [[200,201,undefined],"1,2,3,4,5,6,7,8,200,65,202,203,204,205,206,207,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*2 [[-13880,-13366,undefined],"1,2,3,4,5,6,7,8,200,201,65,0,204,205,206,207,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*1 [[51656,52170,undefined],"1,2,3,4,5,6,7,8,200,201,65,0,204,205,206,207,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*1 [[-875902520,-808530484,undefined],"1,2,3,4,5,6,7,8,200,201,202,203,65,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*1 [[3419064776,3486436812,undefined],"1,2,3,4,5,6,7,8,200,201,202,203,65,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*1 [[-26579856,-6939187200,undefined],"1,2,3,4,5,6,7,8,200,201,202,203,0,0,130,66,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*1 [[-2.786600511251514e+76,0,undefined],"1,2,3,4,5,6,7,8,200,201,202,203,204,205,206,207,0,0,0,0,0,64,80,64,0,0,0,0,0,0,0,0"]*1 [[-56,-55,undefined],"1,2,3,4,5,6,7,8,200,65,202,203,204,205,206,207,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*1 [[200,201,undefined],"1,2,3,4,5,6,7,8,200,65,202,203,204,205,206,207,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*2 [[-13880,-13366,undefined],"1,2,3,4,5,6,7,8,200,201,65,0,204,205,206,207,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*1 [[51656,52170,undefined],"1,2,3,4,5,6,7,8,200,201,65,0,204,205,206,207,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*1 [[-875902520,-808530484,undefined],"1,2,3,4,5,6,7,8,200,201,202,203,65,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*1 [[3419064776,3486436812,undefined],"1,2,3,4,5,6,7,8,200,201,202,203,65,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*1 [[-26579856,-6939187200,undefined],"1,2,3,4,5,6,7,8,200,201,202,203,0,0,130,66,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*1 [[-2.786600511251514e+76,0,undefined],"1,2,3,4,5,6,7,8,200,201,202,203,204,205,206,207,0,0,0,0,0,64,80,64,0,0,0,0,0,0,0,0"]*1 [[-56,-55,undefined],"1,2,3,4,5,6,7,8,200,65,202,203,204,205,206,207,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*1 [[200,201,undefined],"1,2,3,4,5,6,7,8,200,65,202,203,204,205,206,207,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*2 [[-13880,-13366,undefined],"1,2,3,4,5,6,7,8,200,201,65,0,204,205,206,207,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*1 [[51656,52170,undefined],"1,2,3,4,5,6,7,8,200,201,65,0,204,205,206,207,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*1 [[-875902520,-808530484,undefined],"1,2,3,4,5,6,7,8,200,201,202,203,65,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*1 [[3419064776,3486436812,undefined],"1,2,3,4,5,6,7,8,200,201,202,203,65,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*1 [[-26579856,-6939187200,undefined],"1,2,3,4,5,6,7,8,200,201,202,203,0,0,130,66,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"]*1 [[-2.786600511251514e+76,0,undefined],"1,2,3,4,5,6,7,8,200,201,202,203,204,205,206,207,0,0,0,0,0,64,80,64,0,0,0,0,0,0,0,0"]*1
     BigInt arrays [18446744073709551611n,2n,undefined,undefined,0]*1 [-5n,-2n,undefined,undefined,0]*1 TypeError*2 [18446744073709551611n,2n,undefined,undefined,0]*1 [-5n,-2n,undefined,undefined,0]*1 TypeError*2 [18446744073709551611n,2n,undefined,undefined,0]*1 [-5n,-2n,undefined,undefined,0]*1 TypeError*2 [18446744073709551611n,2n,undefined,undefined,0]*1 [-5n,-2n,undefined,undefined,0]*1 TypeError*2 [18446744073709551611n,2n,undefined,undefined,0]*1 [-5n,-2n,undefined,undefined,0]*1 TypeError*2
     detached and resized buffers [77,77,19712,12,16,77,undefined,5,12,0,undefined,undefined,0,undefined,undefined,undefined,0,0,0,9,undefined,undefined,0]*30
+    computed names [[0,"n0",0,4,5,"e","function",undefined,undefined],[1,"n1",1,4,5,"e","function",undefined,undefined],[2,"base",undefined,undefined,undefined,undefined,"function",undefined,undefined],[3,"n3",1,4,5,"e","function",undefined,undefined],[4,"n4",0,4,5,"e","function",undefined,undefined],[5,"base",undefined,undefined,undefined,undefined,"function",undefined,undefined]]*4 [[0,"n0",0,4,5,"e","function","inherited",undefined],[1,"n1",1,4,5,"e","function","inherited",undefined],[2,"base",undefined,undefined,undefined,undefined,"function","inherited",undefined],[3,"n3",1,4,5,"e","function","inherited",undefined],[4,"n4",0,4,5,"e","function","inherited",undefined],[5,"base",undefined,undefined,undefined,undefined,"function","inherited",undefined]]*4 [[0,"n0",0,4,5,"e","function",undefined,undefined],[1,"n1",1,4,5,"e","function",undefined,undefined],[2,"base",undefined,undefined,undefined,undefined,"function",undefined,undefined],[3,"n3",1,4,5,"e","function",undefined,undefined],[4,"n4",0,4,5,"e","function",undefined,undefined],[5,"base",undefined,undefined,undefined,undefined,"function",undefined,undefined]]*4 [[0,"n0",0,4,5,"e","function",undefined,undefined],[1,"n1",1,4,5,"e","function",undefined,undefined],[2,"base","added",undefined,undefined,undefined,"function",undefined,undefined],[3,"n3",1,4,5,"e","function",undefined,undefined],[4,"n4",0,4,5,"e","function",undefined,undefined],[5,"base","added",undefined,undefined,undefined,"function",undefined,undefined]]*4 [[0,"getter",0,4,5,"e","function",undefined,undefined],[1,"n1",1,4,5,"e","function",undefined,undefined],[2,"base","added",undefined,undefined,undefined,"function",undefined,undefined],[3,"n3",1,4,5,"e","function",undefined,undefined],[4,"n4",0,4,5,"e","function",undefined,undefined],[5,"base","added",undefined,undefined,undefined,"function",undefined,undefined]]*4 [[0,"getter",0,4,5,"e","function",undefined,"twelve"],[1,"n1",1,4,5,"e","function",undefined,"twelve"],[2,"base","added",undefined,undefined,undefined,"function",undefined,"twelve"],[3,"n3",1,4,5,"e","function",undefined,"twelve"],[4,"n4",0,4,5,"e","function",undefined,"twelve"],[5,"base","added",undefined,undefined,undefined,"function",undefined,"twelve"]]*4 [[0,"getter",0,4,5,"e","function",undefined,undefined],[1,"n1",undefined,4,5,"e","function",undefined,undefined],[2,"base","added",undefined,undefined,undefined,"function",undefined,undefined],[3,"n3",1,4,5,"e","function",undefined,undefined],[4,"n4",0,4,5,"e","function",undefined,undefined],[5,"base","added",undefined,undefined,undefined,"function",undefined,undefined]]*4 [[0,"getter",0,4,5,"e","function",undefined,undefined],[1,"n1",undefined,4,5,"e","function",undefined,undefined],[2,"other",undefined,undefined,undefined,undefined,"function",0,undefined],[3,"n3",1,4,5,"e","function",undefined,undefined],[4,"n4",0,4,5,"e","function",undefined,undefined],[5,"base","added",undefined,undefined,undefined,"function",undefined,undefined]]*4 [[0,"getter",0,4,5,"e","function",undefined,undefined],[1,"n1",undefined,4,5,"e","function",undefined,undefined],[2,"other",undefined,undefined,undefined,undefined,"function",0,undefined],[3,"n3",1,4,5,"e",undefined,-0,undefined],[4,"n4",0,4,5,"e","function",undefined,undefined],[5,"base","added",undefined,undefined,undefined,"function",undefined,undefined]]*4 [[0,"getter",0,4,5,"e","function",undefined,undefined],[1,"n1",undefined,4,5,"e","function",undefined,undefined],[2,undefined,undefined,undefined,undefined,undefined,"function",undefined,undefined],[3,"n3",1,4,5,"e","function",-0,undefined],[4,"n4",0,4,5,"e","function",undefined,undefined],[5,undefined,undefined,undefined,undefined,undefined,"function",undefined,undefined]]*4
     one loop for arrays of all kinds [0,"-5,3,4"]*1 [256,"251,3,4"]*8 [6.5,"2,3.5,4"]*1 [6,"2,3,4"]*1 [0,"-5,3,4"]*1 [256,"251,3,4"]*8 [6.5,"2,3.5,4"]*1 [6,"2,3,4"]*1 [0,"-5,3,4"]*1 [256,"251,3,4"]*8 [6.5,"2,3.5,4"]*1 [6,"2,3,4"]*1 [0,"-5,3,4"]*1 [256,"251,3,4"]*8 [6.5,"2,3.5,4"]*1 [6,"2,3,4"]*1 [0,"-5,3,4"]*1 [256,"251,3,4"]*8 [6.5,"2,3.5,4"]*1 [6,"2,3,4"]*1 [0,"-5,3,4"]*1 [256,"251,3,4"]*8 [6.5,"2,3.5,4"]*1 [6,"2,3,4"]*1
     """#
 
@@ -204,5 +226,44 @@ struct CompiledCodeCallTests {
             #expect(globalSlowCalls < 60, "\(mode), \(change)")
         }
         #expect(try vm.evaluate("count").asNumber == 12_000)
+    }
+
+    // Compiled code looks for a computed name only in `byValGet` before its slow path. A change of `picEpoch` empties this
+    // cache and `megaGetCache`. A hit in `megaGetCache` must fill `byValGet` again, or each later read takes the slow path.
+    @Test("computed names get back into the first cache after a change of the epoch", arguments: ["JIT", "AOT"])
+    func computedNamesKeepCache(mode: String) throws {
+        let bytecode = try JSCompiler.compile(#"""
+            const names = ["id", "name", "kind", "a long name with 29 bytes in", "extra"];
+            const record = { id: 1, name: 2, kind: 3, "a long name with 29 bytes in": 4 };
+            for (let i = 0; i < 12; i++) record["more" + i] = i;
+            record.extra = 5;
+            function read(k) { return record[k]; }
+            function work(n) { let s = 0; for (let i = 0; i < n; i++) s += read(names[i % 5]); return s; }
+            // Fills megaGetCache, but not byValGet.
+            function direct(o) { return o.id + o.name + o.kind + o["a long name with 29 bytes in"] + o.extra; }
+            function warm() { let s = 0; for (let i = 0; i < 40; i++) s += direct(i % 8 === 7 ? record : { ["x" + i % 8]: 0, id: 0, name: 0, kind: 0, "a long name with 29 bytes in": 0, extra: 0 }); return s; }
+            """#, moduleName: "computednames.js")
+        let aotLib = mode == "AOT" ? try ClangAOTDriver.compileAndLoad(bytecode, ubsan: false) : nil
+        defer { withExtendedLifetime(aotLib) {} }
+        let vm = JSVM(nurseryBytes: 256 * 1024, oldSemiSpaceBytes: 8 * 1024 * 1024)
+        vm.jitEnabled = mode == "JIT"
+        let loaded = try vm.loadModule(bytecode, sourceURL: "computednames.js")
+        if let aotLib { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
+        _ = try vm.run(loaded)
+        #expect(try vm.evaluate("work(2000)").asNumber == 6000)
+        for change in ["Object.prototype.added = 1", "delete Object.prototype.added", "BigInt(5)"] {
+            try vm.evaluate(change)
+            vm.invalidatePICs()
+            #expect(try vm.evaluate("warm()").asNumber == 75)
+            #expect(try vm.evaluate("work(2000)").asNumber == 6000)
+            for name in ["id", "name", "kind", "a long name with 29 bytes in", "extra"] {
+                let object = try vm.evaluate("record"), key = try vm.evaluate("names[names.indexOf('\(name)')]")
+                let state = vm.statePtr.pointee
+                let shape = UnsafeRawPointer(try #require(state.cageBase)).load(fromByteOffset: Int(ch_as_ptr(object.raw)), as: ChCellHeader.self).extra
+                var lo: UInt64 = 0, hi: UInt64 = 0, hi2: UInt64 = 0, hi3: UInt64 = 0, length: UInt32 = 0, index: UInt32 = 0
+                #expect(ch_byval_pack_key(state.cageBase, key.raw, &lo, &hi, &hi2, &hi3, &length, &index, shape) != 0)
+                #expect(ch_byval_find(state.byValGet, index, shape, lo, hi, hi2, hi3, length, state.picEpoch) != nil, "\(mode), \(change), \(name)")
+            }
+        }
     }
 }

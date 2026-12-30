@@ -9721,6 +9721,28 @@ static inline __attribute__((always_inline)) int ch_aot_fixed_typed_array_index(
     return buffer != 0u && (cage[buffer + offsetof(ChCellHeader, flags)] & (CH_FLAG_DETACHED | CH_FLAG_AB_RESIZABLE)) == 0;
 }
 
+/* Writes the own data property `atom` of the plain object `obj`, which ch_mega_get_fast just found, to
+ * byValGet under the text of `key`. Each new picEpoch empties both caches. Without this entry, a hit in
+ * megaGetCache hides the slow path that fills byValGet (JSVM.recordByValGet), and compiled code, which
+ * looks only in byValGet before its cold path, would stay slow until the end of the program. */
+// @ref LLP 0003#pic-invalidation-and-epochs -- a hit in the second cache must fill the first one
+static CH_UNUSED void ch_byval_fill_from_mega(const ChVmState *vm, const uint8_t *cage, uint64_t obj, uint64_t key, uint32_t atom) {
+    if (vm->byValGet == NULL || !ch_is_string(key) || !ch_is_object(obj)) return;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + ch_as_ptr(obj), sizeof(hdr));
+    if (hdr.kind != CH_CELL_OBJECT || (hdr.flags & CH_FLAG_ARGUMENTS) != 0) return;
+    const ChMegaGetEntry *e = &vm->megaGetCache[CH_MEGA_GET_INDEX(hdr.extra, atom)];
+    const uint32_t kind = e->kindEpoch & 0xffu;
+    if (e->shapeId != hdr.extra || e->atomId != atom || (e->kindEpoch >> 8) != vm->picEpoch ||
+        (kind != CH_PIC_OWN_INLINE && kind != CH_PIC_OWN_OVERFLOW)) {
+        return;
+    }
+    ChByValEntry n = { 0, 0, 0, 0, hdr.extra, 0, e->slot, e->kindEpoch, 0, 0 };
+    uint32_t idx;
+    if (!ch_byval_pack_key(cage, key, &n.keyLo, &n.keyHi, &n.keyHi2, &n.keyHi3, &n.keyLen, &idx, hdr.extra)) return;
+    ch_byval_store(vm->byValGet, idx, &n);
+}
+
 /* The other cases of ch_aot_get_elem_cold. */
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_elem_general(
     const ChVmState *vm,
@@ -9739,6 +9761,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_elem_general(
     const uint32_t atom = ch_elem_key_atom(vm, cage, objVal, keyVal);
     if (atom != 0u) {
         if (ch_mega_get_fast(vm, cage, objVal, atom, outVal, NULL) == 1) {
+            ch_byval_fill_from_mega(vm, cage, objVal, keyVal, atom);
             return 1;
         }
         if (ch_absent_cache_hit(vm, cage, objVal, atom)) {
