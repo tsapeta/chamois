@@ -65,7 +65,7 @@ struct ArrayPatternDeclaration {
 extension JSCompiler {
     /// Emits `pattern` with a direct path for plain arrays. Returns false, with nothing emitted, when a name
     /// is not a variable of this function (a global, or a variable that `eval` or `with` can hide).
-    func emitArrayPatternDeclaration(_ pattern: ArrayPatternDeclaration, fb: FuncBuilder, completionReg: UInt8?) throws -> Bool {
+    func emitArrayPatternDeclaration(_ pattern: ArrayPatternDeclaration, fb: FuncBuilder) throws -> Bool {
         // The two paths declare the same names. Each `let` or `const` must be uninitialized at the start of both.
         var lexical: [Int] = []
         for case .varDecl(let kind, let name, _)? in pattern.elements.map(\.binding) {
@@ -103,7 +103,7 @@ extension JSCompiler {
         for index in lexical { fb.locals[index].isUninitialized = true }
         try emitStmt(.varDecl(kind: .varKind, name: pattern.iteratorName, initExpr: .call(.identifier("__ch_get_iter"), [source])), fb: fb)
         for s in pattern.protocolStatements {
-            try emitStmt(s, fb: fb, completionReg: completionReg)
+            try emitStmt(s, fb: fb)
         }
         fb.patchJump(at: endJump, target: fb.code.count)
         return true

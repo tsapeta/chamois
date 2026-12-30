@@ -75,6 +75,7 @@ The parser changes each array pattern into the statements of the iteration proto
 - **Two paths declare the same names.** Each `let` and `const` is marked as uninitialized again before the second path, so both paths make the first write.
 - An assignment pattern reads from a copy of the array in a register, because a target can be the variable of the array (`[a, list] = list`).
 - A hole does the step of the iterator and reads `done`, but it does not read `value`. A script can see the difference.
+- **When the iterator throws, it does not close.** The pattern marks the iterator as done before each step and as open only after the read of `value`. A rest element adds the values with `__ch_array_push`, for which the compiler emits `ARRAY_PUSH`: a script can change `push` and can add setters to `Array.prototype`.
 - The statements of a pattern in a declaration are one `.seq`, so the compiler can find them. The names are in a `try` block without a scope (`keepOuterScope`). Code that collects declared names must look into it.
 
 ## Postfix Updates

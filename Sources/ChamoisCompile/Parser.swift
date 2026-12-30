@@ -1452,7 +1452,7 @@ public struct Parser {
                 tryStmts.append(.varDecl(kind: .varKind, name: itemTmp, initExpr: .undefined))
                 // A hole does not read `value`.
                 let readValue: [Stmt] = subPat == nil ? [] : [.expr(.assign(.identifier(itemTmp), .assign, .member(.identifier(stepTmp), "value")))]
-                // Set done = true before step() so if next() or step.done throws, IteratorClose is NOT invoked per ES6
+                // done = true during the step: when next(), step.done, or step.value throws, the iterator does not close.
                 tryStmts.append(.ifStmt(
                     cond: .unary(.not, doneId),
                     thenBranch: .block([
@@ -1460,7 +1460,7 @@ public struct Parser {
                         .varDecl(kind: .varKind, name: stepTmp, initExpr: .call(.identifier("__ch_iter_step"), [iterId, nextId])),
                         .ifStmt(
                             cond: .unary(.not, .member(.identifier(stepTmp), "done")),
-                            thenBranch: .block([.expr(.assign(doneId, .assign, .bool(false)))] + readValue),
+                            thenBranch: .block(readValue + [.expr(.assign(doneId, .assign, .bool(false)))]),
                             elseBranch: nil
                         ),
                     ]),
@@ -1481,6 +1481,7 @@ public struct Parser {
             if let rest {
                 let restTmp = "__ch_brs\(depth)"
                 let stepTmp = "__ch_bst\(depth)"
+                let itemTmp = "__ch_bel\(depth)"
                 tryStmts.append(.varDecl(kind: .varKind, name: restTmp, initExpr: .array([])))
                 tryStmts.append(.whileStmt(
                     cond: .unary(.not, doneId),
@@ -1490,8 +1491,9 @@ public struct Parser {
                         .ifStmt(
                             cond: .unary(.not, .member(.identifier(stepTmp), "done")),
                             thenBranch: .block([
+                                .varDecl(kind: .varKind, name: itemTmp, initExpr: .member(.identifier(stepTmp), "value")),
                                 .expr(.assign(doneId, .assign, .bool(false))),
-                                .expr(.call(.member(.identifier(restTmp), "push"), [.member(.identifier(stepTmp), "value")])),
+                                .expr(.call(.identifier("__ch_array_push"), [.identifier(restTmp), .identifier(itemTmp)])),
                             ]),
                             elseBranch: nil
                         ),

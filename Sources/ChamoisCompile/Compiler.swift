@@ -4195,9 +4195,10 @@ public final class JSCompiler {
             try emitVarDeclStmt(kind: kind, name: name, initExpr: initExpr, fb: fb, savedReg: savedReg)
 
         case .seq(let stmts):
-            if let pattern = ArrayPatternDeclaration(stmts), try emitArrayPatternDeclaration(pattern, fb: fb, completionReg: completionReg) { break }
+            // Declarations, also with patterns: they have no completion value.
+            if let pattern = ArrayPatternDeclaration(stmts), try emitArrayPatternDeclaration(pattern, fb: fb) { break }
             for s in stmts {
-                try emitStmt(s, fb: fb, completionReg: completionReg)
+                try emitStmt(s, fb: fb)
             }
 
         case .block(let stmts):
@@ -6669,6 +6670,14 @@ public final class JSCompiler {
             // Pattern desugaring (Parser): the helper only throws, so test `value == null` inline.
             try emitExpr(args[0], into: dst, fb: fb)
             try emitRequireObjectCoercible(valueReg: dst, into: nil, fb: fb)
+            fb.nextReg = savedReg
+
+        case .call(.identifier("__ch_array_push"), let args) where args.count == 2:
+            // The rest element of an array pattern (Parser). It is no call of `push`, which scripts can change.
+            let array = try fb.allocReg()
+            try emitExpr(args[0], into: array, fb: fb)
+            try emitExpr(args[1], into: dst, fb: fb)
+            fb.emit(Insn.abc(CH_OP_ARRAY_PUSH, a: array, b: dst))
             fb.nextReg = savedReg
 
         case .call(let callee, let args):
@@ -9352,7 +9361,7 @@ public final class JSCompiler {
                     fb.emit(Insn.abc(CH_OP_NEW_ARRAY, a: restArrReg, b: 0))
                     let loopTop = fb.code.count
                     let jDoneLoop = fb.emit(Insn.asbx(CH_OP_JMP_TRUE, a: doneReg, sbx: 0))
-                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: doneReg, b: 3)) // true before step()
+                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: doneReg, b: 3)) // true during the step, also when `value` throws
                     let cBase = try fb.allocContiguous(3)
                     fb.emit(Insn.abc(CH_OP_MOVE, a: cBase, b: stepHelperReg))
                     fb.emit(Insn.abc(CH_OP_MOVE, a: cBase &+ 1, b: iterReg))
@@ -9364,10 +9373,10 @@ public final class JSCompiler {
                     fb.emit(Insn.abc(CH_OP_GET_PROP, a: dFlag, b: stepReg))
                     fb.emit(Insn.propExt(atomId: doneAtom, icIdx: icD))
                     let jBreak = fb.emit(Insn.asbx(CH_OP_JMP_TRUE, a: dFlag, sbx: 0))
-                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: doneReg, b: 2)) // false
                     let icV = fb.allocIC()
                     fb.emit(Insn.abc(CH_OP_GET_PROP, a: itemReg, b: stepReg))
                     fb.emit(Insn.propExt(atomId: valAtom, icIdx: icV))
+                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: doneReg, b: 2)) // false
                     fb.emit(Insn.abc(CH_OP_ARRAY_PUSH, a: restArrReg, b: itemReg))
                     let jBack = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
                     fb.patchJump(at: jBack, target: loopTop)
@@ -9394,7 +9403,7 @@ public final class JSCompiler {
                 // Advance iterator (including for elisions!)
                 fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: itemReg, b: 0)) // undefined
                 let jSkipStep = fb.emit(Insn.asbx(CH_OP_JMP_TRUE, a: doneReg, sbx: 0))
-                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: doneReg, b: 3)) // true before step()
+                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: doneReg, b: 3)) // true during the step, also when `value` throws
                 let cBase = try fb.allocContiguous(3)
                 fb.emit(Insn.abc(CH_OP_MOVE, a: cBase, b: stepHelperReg))
                 fb.emit(Insn.abc(CH_OP_MOVE, a: cBase &+ 1, b: iterReg))
@@ -9406,12 +9415,12 @@ public final class JSCompiler {
                 fb.emit(Insn.abc(CH_OP_GET_PROP, a: dFlag, b: stepReg))
                 fb.emit(Insn.propExt(atomId: doneAtom, icIdx: icD))
                 let jStepDone = fb.emit(Insn.asbx(CH_OP_JMP_TRUE, a: dFlag, sbx: 0))
-                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: doneReg, b: 2)) // false
                 if preTarget != nil { // a hole does not read `value`
                     let icV = fb.allocIC()
                     fb.emit(Insn.abc(CH_OP_GET_PROP, a: itemReg, b: stepReg))
                     fb.emit(Insn.propExt(atomId: valAtom, icIdx: icV))
                 }
+                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: doneReg, b: 2)) // false
                 let afterStep = fb.code.count
                 fb.patchJump(at: jSkipStep, target: afterStep)
                 fb.patchJump(at: jStepDone, target: afterStep)
