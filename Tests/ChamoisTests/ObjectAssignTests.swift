@@ -8,7 +8,7 @@ import Testing
 // @ref LLP 0003#inline-slot-invariance -- the copy of an object can have a different shape than its source
 
 /// `Object.assign` with targets and sources that have the same properties but a different number of
-/// inline slots, in loops that use the caches of `ch_interp_object_assign_multi`: each result is
+/// inline slots, in loops that use `assignMergeCache`: each result is
 /// compared with a copy that a plain loop makes. Also sources with accessors, index keys, symbols, and
 /// 300 properties, and setters that appear on `Object.prototype` after the loop is warm.
 private let objectAssignScript = #"""
@@ -120,11 +120,160 @@ private let objectAssignExpected = #"""
     s0=0,s1=1,s2=2,s3=3,s4=4,s5=5,s6=6
     """#
 
+/// Calls with up to 9 sources, and object literals with several spreads, at sites that see the same shapes many times:
+/// numbers that change in the copy or in the source, old targets, constructors, the target as a source, getters that
+/// read the target, errors in the middle, and properties of the target that get a setter or are read-only.
+private let manySourcesScript = #"""
+    (function () {
+    const out = [];
+    let seed = 11;
+    const rnd = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return (seed >>> 8) % n; };
+    const show = (o) => Object.keys(o).map((k) => k + "=" + o[k]).join();
+    const hash = (h, text) => { for (let i = 0; i < text.length; i++) h = (Math.imul(h, 31) + text.charCodeAt(i)) | 0; return h; };
+    // Each call site sees the same shapes many times, so the copies use the merge cache.
+    const s1 = { flex: 1, padding: 8.5, color: "#fff" }, s2 = { padding: 16, radius: 8, opacity: 0.1 }, s3 = { top: 12, alpha: 0.95 };
+    const ten = { a0: 0, a1: 1.5, a2: "2", a3: null, a4: 4, a5: [5], a6: 6, a7: undefined, a8: 8, a9: 9 }, over = { a3: 0.25, a9: "x", a12: 1 };
+    const seventeen = {}; for (let i = 0; i < 17; i++) seventeen["a" + i] = i + 0.5;
+    const dictionary = {}; for (let i = 0; i < 40; i++) dictionary["d" + i] = i; for (let i = 0; i < 36; i++) delete dictionary["d" + i];
+    const forms = [
+      () => Object.assign({}, s1, s2, s3), () => Object.assign({}, s3, s2, s1), () => Object.assign({}, s1, s1, s1), () => Object.assign({}, null, s1, undefined, s2, null),
+      () => Object.assign({}, {}, s1, {}, s3), () => Object.assign({ padding: 1 }, s1, s2, s3), () => Object.assign({}, ten, over, s1, s2, s3), () => Object.assign({}, over, ten, over),
+      () => Object.assign({}, s1, seventeen, s2), () => Object.assign({}, seventeen, ten, over), () => Object.assign({}, s1, dictionary, s2), () => Object.assign({}, s1, "ab", s2, [7], s3),
+      () => Object.assign({}, s1, s2, s3, ten, over, seventeen, s1), () => Object.assign({}, undefined), () => Object.assign({}, null, s3, undefined),
+      () => ({ ...s1, ...s2, ...s3 }), () => ({ ...s1, own: 1, ...s2, ...null, padding: 0.5, ...s3 }), () => ({ ...ten, ...over, ...s1, ...s2 }), () => ({ ...s1, ...seventeen, ..."ab", ...s3 }),
+      () => ({ ...{}, ...s1, ...dictionary, ...s2 }), () => ({ flex: 0, ...s1, ...s1, ...s2 }),
+    ];
+    let sum = 0;
+    const kept = [];
+    for (let round = 0; round < 40; round++) {
+      for (let f = 0; f < forms.length; f++) {
+        const r = forms[f]();
+        sum = hash(sum, show(r));
+        if (round === 0) out.push(show(r));
+        // A number with a fraction can have its own cell. A change in the copy must not change the source or the next copy.
+        for (const k in r) if (typeof r[k] === "number") r[k] += 0.125;
+        r["n" + (round & 3)] = round;
+        sum = hash(sum, show(r));
+        if (kept.push(r) > 60) kept[rnd(60)] = kept.pop();
+      }
+      s1.padding += 0.25; s2.opacity *= 1.5; s3.alpha -= 0.125; over.a3 += 1; ten.a1 += 0.5; seventeen["a" + (round % 17)] += 0.25;
+      sum = hash(sum, show(kept[rnd(kept.length)]));
+    }
+    out.push(sum, [s1, s2, s3, ten, over].map(show).join("|"));
+    // Warm code changes a number with a fraction in its cell. The copies must not share this cell with the source.
+    const price = { value: 0.5, tax: 0.25 }, more = { tax: 0.125, extra: 0.75 };
+    const raise = (o) => { o.value += 0.25; }, tax = (o) => { o.tax += 0.5; };
+    for (let i = 0; i < 300; i++) {
+      raise(price); tax(price); tax(more);
+      const a = Object.assign({}, price), b = Object.assign({ first: i }, price), c = Object.assign({}, more, price), d = { ...more, ...price }, e = Object.assign({ tax: 1 }, b, more);
+      raise(price); tax(more); if (i % 2) { raise(b); tax(d); tax(e); }
+      sum = hash(sum, [a, b, c, d, e].map(show).join());
+      if (i === 299) out.push([price, more, a, b, c, d, e].map(show).join("|"));
+    }
+    // Copies into objects that are old, and that get more properties with each call.
+    const old = []; for (let i = 0; i < 20; i++) old.push({ id: i });
+    for (let round = 0; round < 12; round++) for (const o of old) Object.assign(o, { text: "t" + round }, s1, { list: [round, { round }] }, round > 6 ? ten : null, round > 9 ? over : s3);
+    out.push(old.map((o) => show(o) + o.list[1].round).join("|").length, show(old[3]), old.every((o) => o.list[1].round === 11 && o.text === "t11"));
+    // `this` in constructors: later objects get more slots inline.
+    class Model { constructor(a, b, c) { Object.assign(this, a, b, c); this.done = true; } }
+    function Old(a, b) { this.first = 1; Object.assign(this, a, b, s3); }
+    for (let i = 0; i < 30; i++) { const m = new Model(s1, s2, i % 3 ? s3 : ten), o = new Old(i % 2 ? s2 : ten, s1); sum = hash(sum, show(m) + show(o)); }
+    out.push(sum, show(new Model(s1, s2, ten)), show(new Old(ten, s1)));
+    // Random lists of sources and targets.
+    const log = [];
+    const getter = { padding: 3, get now() { log.push("get " + show(target)); return 5; }, radius: 4 }, late = { x1: 1, x2: 2 };
+    const pool = [s1, s2, s3, ten, over, {}, null, undefined, { padding: 2 }, { b1: [1], b2: 2.5 }, { b2: 3, b1: "b", b3: true }, JSON.parse('{"padding":1.5,"c1":2,"c2":3,"c3":4,"c4":5,"c5":6}'), seventeen, dictionary, late];
+    const makers = [() => ({}), () => ({ padding: 0 }), () => ({ b1: 1, b2: 2, b3: 3, b4: 4, b5: 5 }), () => new Model(s3, null, late), () => Object.create({ inherited: 1 }), () => Object.create(null),
+      () => { const o = { padding: 1, gone: 2, flex: 3 }; delete o.gone; return o; }, () => ({ get radius() { return "own getter"; }, set radius(v) { log.push("set " + v); }, z: 1 })];
+    let target;
+    for (let i = 0; i < 2500; i++) {
+      const make = makers[rnd(makers.length)], list = Array.from({ length: 1 + rnd(7) }, () => pool[rnd(pool.length)]);
+      if (i % 9 === 0) list.splice(rnd(list.length), 0, getter);
+      const model = make(); target = make();
+      // The target itself is also a source sometimes.
+      if (i % 11 === 0) { list.push(target); model.self = 1; target.self = 1; }
+      for (const s of list) if (s != null && s !== target) for (const k of Object.keys(s)) model[k] = s === getter && k === "now" ? 5 : s[k];
+      const r = Object.assign(target, ...list);
+      if (r !== target || show(r) !== show(model)) out.push(["differs", i, show(r), show(model)].join(" "));
+      sum = hash(sum, show(r));
+    }
+    out.push(sum, log.length, hash(0, log.join()), log.slice(0, 4).join("\n"));
+    // Errors in the middle: the sources before the error stay in the target.
+    const throws = { t1: 1, get t2() { throw new Error("t2"); }, t3: 3 };
+    for (let i = 0; i < 4; i++) {
+      const o = { flex: 0 };
+      try { Object.assign(o, s2, s3, throws, s1); } catch (e) { out.push(e.message + " " + show(o)); }
+      const frozen = i < 2 ? Object.freeze({ flex: 0 }) : Object.preventExtensions({ flex: 0, padding: 1 });
+      try { Object.assign(frozen, null, i % 2 ? { flex: 5 } : s2); out.push("no error " + show(frozen)); } catch (e) { out.push(e.name + " " + show(frozen)); }
+    }
+    // A property of the target gets a setter after the site is warm.
+    const patch = (o) => Object.assign(o, s2, s3);
+    for (let i = 0; i < 10; i++) patch({ radius: 1, opacity: 2 });
+    const withSetter = { radius: 1, opacity: 2 }; let set = 0;
+    Object.defineProperty(withSetter, "radius", { set(v) { set += v; }, get() { return "r"; }, enumerable: true, configurable: true });
+    patch(withSetter); out.push(show(withSetter) + " " + set);
+    const readOnly = { radius: 1, opacity: 2 }; Object.defineProperty(readOnly, "opacity", { writable: false });
+    try { patch(readOnly); } catch (e) { out.push(e.name + " " + show(readOnly)); }
+    return out.join("\n");
+    })()
+    """#
+
+private let manySourcesExpected = #"""
+    flex=1,padding=16,color=#fff,radius=8,opacity=0.1,top=12,alpha=0.95
+    top=12,alpha=0.95,padding=8.5,radius=8,opacity=0.1,flex=1,color=#fff
+    flex=1,padding=8.5,color=#fff
+    flex=1,padding=16,color=#fff,radius=8,opacity=0.1
+    flex=1,padding=8.5,color=#fff,top=12,alpha=0.95
+    padding=16,flex=1,color=#fff,radius=8,opacity=0.1,top=12,alpha=0.95
+    a0=0,a1=1.5,a2=2,a3=0.25,a4=4,a5=5,a6=6,a7=undefined,a8=8,a9=x,a12=1,flex=1,padding=16,color=#fff,radius=8,opacity=0.1,top=12,alpha=0.95
+    a3=0.25,a9=x,a12=1,a0=0,a1=1.5,a2=2,a4=4,a5=5,a6=6,a7=undefined,a8=8
+    flex=1,padding=16,color=#fff,a0=0.5,a1=1.5,a2=2.5,a3=3.5,a4=4.5,a5=5.5,a6=6.5,a7=7.5,a8=8.5,a9=9.5,a10=10.5,a11=11.5,a12=12.5,a13=13.5,a14=14.5,a15=15.5,a16=16.5,radius=8,opacity=0.1
+    a0=0,a1=1.5,a2=2,a3=0.25,a4=4,a5=5,a6=6,a7=undefined,a8=8,a9=x,a10=10.5,a11=11.5,a12=1,a13=13.5,a14=14.5,a15=15.5,a16=16.5
+    flex=1,padding=16,color=#fff,d36=36,d37=37,d38=38,d39=39,radius=8,opacity=0.1
+    0=7,1=b,flex=1,padding=16,color=#fff,radius=8,opacity=0.1,top=12,alpha=0.95
+    flex=1,padding=8.5,color=#fff,radius=8,opacity=0.1,top=12,alpha=0.95,a0=0.5,a1=1.5,a2=2.5,a3=3.5,a4=4.5,a5=5.5,a6=6.5,a7=7.5,a8=8.5,a9=9.5,a12=12.5,a10=10.5,a11=11.5,a13=13.5,a14=14.5,a15=15.5,a16=16.5
+
+    top=12,alpha=0.95
+    flex=1,padding=16,color=#fff,radius=8,opacity=0.1,top=12,alpha=0.95
+    flex=1,padding=0.5,color=#fff,own=1,radius=8,opacity=0.1,top=12,alpha=0.95
+    a0=0,a1=1.5,a2=2,a3=0.25,a4=4,a5=5,a6=6,a7=undefined,a8=8,a9=x,a12=1,flex=1,padding=16,color=#fff,radius=8,opacity=0.1
+    0=a,1=b,flex=1,padding=8.5,color=#fff,a0=0.5,a1=1.5,a2=2.5,a3=3.5,a4=4.5,a5=5.5,a6=6.5,a7=7.5,a8=8.5,a9=9.5,a10=10.5,a11=11.5,a12=12.5,a13=13.5,a14=14.5,a15=15.5,a16=16.5,top=12,alpha=0.95
+    flex=1,padding=16,color=#fff,d36=36,d37=37,d38=38,d39=39,radius=8,opacity=0.1
+    flex=1,padding=16,color=#fff,radius=8,opacity=0.1
+    -2003297615
+    flex=1,padding=18.5,color=#fff|padding=16,radius=8,opacity=1105733.232094001|top=12,alpha=-4.05|a0=0,a1=21.5,a2=2,a3=null,a4=4,a5=5,a6=6,a7=undefined,a8=8,a9=9|a3=40.25,a9=x,a12=1
+    value=150.5,tax=150.25|tax=300.125,extra=0.75|value=150.25,tax=150.25|first=299,value=150.5,tax=150.25|tax=150.25,extra=0.75,value=150.25|tax=150.75,extra=0.75,value=150.25|tax=300.125,first=299,value=150.25,extra=0.75
+    3229
+    id=3,text=t11,flex=1,padding=18.5,color=#fff,list=11,[object Object],top=12,alpha=-4.05,a0=0,a1=21.5,a2=2,a3=40.25,a4=4,a5=5,a6=6,a7=undefined,a8=8,a9=x,a12=1
+    true
+    1546569060
+    flex=1,padding=16,color=#fff,radius=8,opacity=1105733.232094001,a0=0,a1=21.5,a2=2,a3=null,a4=4,a5=5,a6=6,a7=undefined,a8=8,a9=9,done=true
+    first=1,a0=0,a1=21.5,a2=2,a3=null,a4=4,a5=5,a6=6,a7=undefined,a8=8,a9=9,flex=1,padding=18.5,color=#fff,top=12,alpha=-4.05
+    -956626994
+    479
+    -1380274434
+    get padding=3,self=1,b2=2.5,b1=1,b3=true,top=12,alpha=-4.05
+    set 8
+    set 8
+    set 8
+    t2 flex=0,padding=16,radius=8,opacity=1105733.232094001,top=12,alpha=-4.05,t1=1
+    TypeError flex=0
+    t2 flex=0,padding=16,radius=8,opacity=1105733.232094001,top=12,alpha=-4.05,t1=1
+    TypeError flex=0
+    t2 flex=0,padding=16,radius=8,opacity=1105733.232094001,top=12,alpha=-4.05,t1=1
+    TypeError flex=0,padding=16
+    t2 flex=0,padding=16,radius=8,opacity=1105733.232094001,top=12,alpha=-4.05,t1=1
+    no error flex=5,padding=1
+    radius=r,opacity=1105733.232094001,padding=16,top=12,alpha=-4.05 8
+    TypeError radius=8,opacity=2,padding=16
+    """#
+
 @Suite("Object.assign")
 struct ObjectAssignTests {
-    @Test("copies of objects with different inline slots, like Node.js")
-    func matchesNode() throws {
-        let bytecode = try JSCompiler.compile(objectAssignScript, moduleName: "object-assign.js")
+    @Test("copies like Node.js", arguments: ["different inline slots", "many sources"])
+    func matchesNode(name: String) throws {
+        let (script, expected) = name == "many sources" ? (manySourcesScript, manySourcesExpected) : (objectAssignScript, objectAssignExpected)
+        let bytecode = try JSCompiler.compile(script, moduleName: "object-assign.js")
         let aotLib = try ClangAOTDriver.compileAndLoad(bytecode, ubsan: true)
         defer { withExtendedLifetime(aotLib) {} }
         let image = bytecode.serialized()
@@ -137,8 +286,8 @@ struct ObjectAssignTests {
                     ? try vm.loadMappedModule(image.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }, sourceURL: "object-assign.js")
                     : try vm.loadModule(bytecode, sourceURL: "object-assign.js")
                 if mode == "AOT" { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
-                let difference = textDifference(vm.readString(try vm.run(loaded)), objectAssignExpected)
-                #expect(difference == nil, "\(mode), nursery: \(nurseryBytes), GC stress: \(gcStress)")
+                let difference = textDifference(vm.readString(try vm.run(loaded)), expected)
+                #expect(difference == nil, "\(name), \(mode), nursery: \(nurseryBytes), GC stress: \(gcStress)")
             }
         }
     }

@@ -906,7 +906,8 @@ typedef struct {
     uint8_t  srcCount;    /* 1..CH_ASSIGN_MERGE_MAX_PROPS */
     uint8_t  totalSlots;  /* total slots on resultShape (inline + overflow) */
     uint8_t  valid;       /* 1 = populated */
-    uint8_t  pad0[3];
+    uint8_t  replaces;    /* 1 = the target has a property of the source already */
+    uint8_t  pad0[2];
     uint8_t  dstSlots[CH_ASSIGN_MERGE_MAX_PROPS];
 } ChAssignMergeEntry;
 

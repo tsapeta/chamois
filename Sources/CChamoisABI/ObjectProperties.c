@@ -173,9 +173,31 @@ static inline int ch_sv_is_special(const uint8_t *cage, uint32_t sv) {
     return sv == CH_SV_EMPTY || ch_sv_object_kind(cage, sv) == CH_CELL_ACCESSOR;
 }
 
+/* Lists with at most CH_SHORT_LIST values are copied and filled one value after the other. Clang makes calls of memcpy
+ * and memset_pattern16 from such loops, and for the few properties of a usual object the calls take longer than the
+ * loop. CH_KEEP_LOOP hides the value from this optimization. */
+#define CH_SHORT_LIST   16u
+#define CH_KEEP_LOOP(x) __asm__("" : "+r"(x))
+
 /* Copies n values. Returns 0 when one of them is special, and then `to` has some of the values. Both arrays can be in
  * the cage, which has no fixed type, but they do not overlap. */
+static inline __attribute__((always_inline)) int ch_copy_short_list(uint8_t *cage, uint32_t *restrict to, const uint32_t *restrict from, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t sv = from[i];
+        CH_KEEP_LOOP(sv);
+        const uint32_t tag = sv & CH_STAG_MASK;
+        if (tag == CH_STAG_OBJECT || tag == CH_STAG_BOXED_DOUBLE || sv == CH_SV_EMPTY) {
+            if (ch_sv_is_special(cage, sv)) return 0;
+            ch_unshare_boxed_double(cage, sv);
+        }
+        to[i] = sv;
+    }
+    return 1;
+}
+
+/* The same for lists of all lengths. */
 static inline int ch_copy_values(uint8_t *cage, uint32_t *restrict to, const uint32_t *restrict from, uint32_t n) {
+    if (n <= CH_SHORT_LIST) return ch_copy_short_list(cage, to, from, n);
     uint32_t other = 0u;
     for (uint32_t i = 0; i < n; i++) {
         const uint32_t sv = from[i], tag = sv & CH_STAG_MASK;
@@ -188,6 +210,19 @@ static inline int ch_copy_values(uint8_t *cage, uint32_t *restrict to, const uin
         ch_unshare_boxed_double(cage, sv);
     }
     return 1;
+}
+
+/* Writes `undefined` to the slots start ..< end. */
+static inline void ch_clear_slots(uint32_t *slots, uint32_t start, uint32_t end) {
+    if (end - start <= CH_SHORT_LIST) {
+        for (uint32_t i = start; i < end; i++) {
+            uint32_t sv = CH_SV_UNDEFINED;
+            CH_KEEP_LOOP(sv);
+            slots[i] = sv;
+        }
+        return;
+    }
+    for (uint32_t i = start; i < end; i++) slots[i] = CH_SV_UNDEFINED;
 }
 
 static inline uint32_t *ch_inline_slots(uint8_t *cage, uint32_t object) {
@@ -670,10 +705,10 @@ static inline __attribute__((always_inline)) int ch_assign_into_empty(ChVmState 
             vm->nurseryPtr = savedNursery;
             return 0;
         }
-        for (uint32_t i = overflowLen; i < cap; i++) to[i] = CH_SV_UNDEFINED;
+        ch_clear_slots(to, overflowLen, cap);
     }
     if (!ch_copy_values(cage, slots, ch_inline_slots(cage, s->off), inlineCount)) {
-        for (uint32_t i = 0; i < inlineCount; i++) slots[i] = CH_SV_UNDEFINED;
+        ch_clear_slots(slots, 0u, inlineCount);
         vm->nurseryPtr = savedNursery;
         return 0;
     }
@@ -697,14 +732,20 @@ static inline __attribute__((always_inline)) uint32_t ch_assign_slot(ChAssignSlo
     return to.cached != NULL ? to.cached[k] : to.planned != NULL ? to.planned[k] : k;
 }
 
-/* Writes the values to the target, and gives the target the new shape, which has `slots` slots. */
-static inline __attribute__((always_inline)) int ch_put_values(ChVmState *vm, const ChPlainObject *t, uint32_t newShape, uint32_t slots, const uint32_t *values, ChAssignSlots to, uint32_t count) {
-    uint8_t *const cage = vm->cageBase;
-    const uint32_t target = t->off, inlineCap = t->cell.header.aux, oldSlots = t->shape->propCount;
+/* Whether no property that the assign replaces has a getter or a setter, or has no value yet. */
+static inline __attribute__((always_inline)) int ch_can_replace(const ChVmState *vm, const ChPlainObject *t, ChAssignSlots to, uint32_t count) {
+    const uint32_t oldSlots = t->shape->propCount;
     for (uint32_t i = 0; oldSlots > 0u && i < count; i++) {
         const uint32_t slot = ch_assign_slot(to, i);
-        if (slot < oldSlots && ch_sv_is_special(cage, ch_plain_slot(cage, t, slot))) return 0;
+        if (slot < oldSlots && ch_sv_is_special(vm->cageBase, ch_plain_slot(vm->cageBase, t, slot))) return 0;
     }
+    return 1;
+}
+
+/* Writes the values to the target, and gives the target the new shape, which has `slots` slots. Keeps `t` up to date. */
+static inline __attribute__((always_inline)) int ch_put_values(ChVmState *vm, ChPlainObject *t, uint32_t newShape, uint32_t slots, const uint32_t *values, ChAssignSlots to, uint32_t count) {
+    uint8_t *const cage = vm->cageBase;
+    const uint32_t target = t->off, inlineCap = t->cell.header.aux;
     /* The slots that are not inline. */
     const uint32_t overflowLen = slots > inlineCap ? slots - inlineCap : 0u;
     uint32_t overflow = t->cell.overflow;
@@ -726,10 +767,11 @@ static inline __attribute__((always_inline)) int ch_put_values(ChVmState *vm, co
         } else {
             cap = overflowLen;
         }
-        uint32_t *const added = ch_overflow_slots(cage, overflow);
-        for (uint32_t i = t->overflowLen; i < cap; i++) added[i] = CH_SV_UNDEFINED;
+        ch_clear_slots(ch_overflow_slots(cage, overflow), t->overflowLen, cap);
         memcpy(cage + overflow + offsetof(ChSmallValueArrayCell, len), &overflowLen, 4);
         ch_note_ctor_overflow(vm, target, slots - 1u);
+        t->cell.overflow = overflow;
+        t->overflowLen = overflowLen;
     }
     uint32_t *const inlineSlots = ch_inline_slots(cage, target), *const overflowSlots = ch_overflow_slots(cage, overflow);
     for (uint32_t i = 0; i < count; i++) {
@@ -746,6 +788,8 @@ static inline __attribute__((always_inline)) int ch_put_values(ChVmState *vm, co
         }
     }
     memcpy(cage + target + offsetof(ChCellHeader, extra), &newShape, 4);
+    t->cell.header.extra = newShape;
+    t->shape = ch_shape_at(vm->shapeStore, newShape);
     return 1;
 }
 
@@ -755,7 +799,8 @@ static CH_NOINLINE int ch_assign_with_plan(ChVmState *vm, uint32_t target, uint3
     uint8_t *const cage = vm->cageBase;
     ChPlainObject targetObject, sourceObject;
     if (!ch_plain_object_at(vm, target, &targetObject) || !ch_plain_object_at(vm, source, &sourceObject)) return 0;
-    const ChPlainObject *const t = &targetObject, *const s = &sourceObject;
+    ChPlainObject *const t = &targetObject;
+    const ChPlainObject *const s = &sourceObject;
     ChAssignPlan plan;
     uint32_t values[CH_ASSIGN_MAX_PROPS];
     plan.newShape = t->cell.header.extra;
@@ -763,8 +808,11 @@ static CH_NOINLINE int ch_assign_with_plan(ChVmState *vm, uint32_t target, uint3
     const uint32_t slots = ch_shape_at(vm->shapeStore, plan.newShape)->propCount;
     if (entry != NULL && slots <= 255u) {
         ChAssignMergeEntry e = {t->cell.header.extra, s->cell.header.extra, plan.newShape, vm->picEpoch, t->cell.header.aux,
-                                (uint8_t)plan.count, (uint8_t)slots, 1u, {0u}, {0u}};
-        for (uint32_t i = 0; i < plan.count && i < CH_ASSIGN_MERGE_MAX_PROPS; i++) e.dstSlots[i] = (uint8_t)plan.to[i];
+                                (uint8_t)plan.count, (uint8_t)slots, 1u, 0u, {0u}, {0u}};
+        for (uint32_t i = 0; i < plan.count && i < CH_ASSIGN_MERGE_MAX_PROPS; i++) {
+            e.dstSlots[i] = (uint8_t)plan.to[i];
+            e.replaces |= (uint8_t)(plan.to[i] < t->shape->propCount);
+        }
         *entry = e;
     }
     for (uint32_t i = 0; i < plan.count; i++) {
@@ -772,7 +820,8 @@ static CH_NOINLINE int ch_assign_with_plan(ChVmState *vm, uint32_t target, uint3
         if (ch_sv_is_special(cage, values[i])) return 0;
         ch_unshare_boxed_double(cage, values[i]);
     }
-    return ch_put_values(vm, t, plan.newShape, slots, values, (ChAssignSlots){NULL, plan.to}, plan.count);
+    const ChAssignSlots to = {NULL, plan.to};
+    return ch_can_replace(vm, t, to, plan.count) && ch_put_values(vm, t, plan.newShape, slots, values, to, plan.count);
 }
 
 /* An assign of more values than ch_assign_merge does itself, to an object without properties. */
@@ -783,57 +832,104 @@ static CH_NOINLINE int ch_assign_many_in_order(ChVmState *vm, uint32_t target, u
     return ch_put_values(vm, &t, newShape, n, values, (ChAssignSlots){NULL, NULL}, n);
 }
 
-/* An assign to an object that has properties, or that keeps a different number of slots inline than the source. */
-static CH_NOINLINE int ch_assign_merge(ChVmState *vm, uint32_t target, uint32_t source, int isSpread) {
+/* The entry of assignMergeCache for a source with a simple shape. It is valid when its shapes and its epoch are right. */
+static inline ChAssignMergeEntry *ch_merge_entry(const ChVmState *vm, const ChPlainObject *t, const ChPlainObject *s) {
+    return &vm->assignMergeCache[ch_assign_merge_hash(t->cell.header.extra, s->cell.header.extra, t->cell.header.aux)];
+}
+
+static inline int ch_merge_entry_is_valid(const ChVmState *vm, const ChAssignMergeEntry *e, const ChPlainObject *t, const ChPlainObject *s) {
+    return e->valid != 0u && e->epoch == vm->picEpoch && e->targetShape == t->cell.header.extra &&
+           e->srcShape == s->cell.header.extra && e->targetInlineCap == t->cell.header.aux;
+}
+
+/* An assign to an object that has properties, or that keeps a different number of slots inline than the source. With
+ * `addsAll`, no prototype of the target prevents a new property. */
+static CH_NOINLINE int ch_assign_merge(ChVmState *vm, uint32_t target, uint32_t source, int isSpread, int addsAll) {
     ChPlainObject t, s;
     if (!ch_plain_object_at(vm, target, &t) || !ch_plain_object_at(vm, source, &s)) return 0;
-    const uint32_t srcShape = s.cell.header.extra, oldShape = t.cell.header.extra, inlineCap = t.cell.header.aux;
     const uint32_t n = s.shape->tableCount;
-    const int addsAll = isSpread || (t.cell.proto == vm->objectProto && ch_object_proto_is_pristine(vm));
     /* An empty object gets the properties in their order. */
-    const int inOrder = oldShape == 0u;
-    if (!addsAll || n > (inOrder ? 255u : CH_ASSIGN_MERGE_MAX_PROPS) || !ch_shape_is_simple(vm, srcShape)) {
+    const int inOrder = t.cell.header.extra == 0u;
+    if (!addsAll || n > (inOrder ? 255u : CH_ASSIGN_MERGE_MAX_PROPS) || !ch_shape_is_simple(vm, s.cell.header.extra)) {
         return ch_assign_with_plan(vm, target, source, isSpread, addsAll, NULL);
     }
     if (__builtin_expect(vm->assignMergeCache == NULL, 0)) {
         vm->assignMergeCache = (ChAssignMergeEntry *)ch_new_cache(CH_ASSIGN_MERGE_CACHE_SIZE, sizeof(ChAssignMergeEntry));
     }
-    ChAssignMergeEntry *const e = &vm->assignMergeCache[ch_assign_merge_hash(oldShape, srcShape, (uint16_t)inlineCap)];
-    if (e->valid == 0u || e->epoch != vm->picEpoch || e->targetShape != oldShape || e->srcShape != srcShape || e->targetInlineCap != inlineCap) {
-        return ch_assign_with_plan(vm, target, source, isSpread, addsAll, e);
-    }
+    ChAssignMergeEntry *const e = ch_merge_entry(vm, &t, &s);
+    if (!ch_merge_entry_is_valid(vm, e, &t, &s)) return ch_assign_with_plan(vm, target, source, isSpread, addsAll, e);
     if (n > CH_ASSIGN_MERGE_MAX_PROPS) return ch_assign_many_in_order(vm, target, source, e->resultShape, n);
     uint32_t values[CH_ASSIGN_MERGE_MAX_PROPS];
-    return ch_copy_slots(vm->cageBase, values, &s, n) &&
-        ch_put_values(vm, &t, e->resultShape, e->totalSlots, values, (ChAssignSlots){inOrder ? NULL : e->dstSlots, NULL}, n);
+    const ChAssignSlots to = {inOrder ? NULL : e->dstSlots, NULL};
+    return ch_copy_slots(vm->cageBase, values, &s, n) && ch_can_replace(vm, &t, to, n) &&
+        ch_put_values(vm, &t, e->resultShape, e->totalSlots, values, to, n);
 }
 
-/* Copies the properties of one source, with writes (Object.assign) or with definitions (`isSpread`). */
-static inline __attribute__((always_inline)) int ch_assign_source(ChVmState *vm, uint32_t target, uint64_t source, int isSpread) {
-    ChPlainObject s, t;
-    if (!ch_plain_object(vm, source, &s) || s.off == target || !ch_open_object_at(vm, target, &t)) return 0;
-    const uint32_t n = s.shape->tableCount, inlineCap = t.cell.header.aux, srcInline = s.cell.header.aux;
-    if (n == 0u) return 1;
-    if (t.cell.header.extra == 0u && t.cell.overflow == 0u && (n <= inlineCap ? n <= srcInline : inlineCap == srcInline) &&
-        n <= srcInline + s.overflowLen && ch_shape_is_simple(vm, s.cell.header.extra) &&
-        (isSpread || (t.cell.proto == vm->objectProto && ch_object_proto_is_pristine(vm)))) {
-        return ch_assign_into_empty(vm, &t, &s, n);
-    }
-    return ch_assign_merge(vm, target, s.off, isSpread);
+static inline int ch_is_nullish(uint64_t v) {
+    return v == CH_ETAG_UNDEFINED || v == CH_ETAG_NULL;
 }
 
-int ch_object_assign(ChVmState *vm, uint64_t target, const uint64_t *sources, uint32_t count) {
-    if (!ch_is_object(target) || ch_as_ptr(target) == 0u) return 0;
+static inline int ch_assign_adds_all(const ChVmState *vm, const ChPlainObject *t, int isSpread) {
+    return isSpread || (t->cell.proto == vm->objectProto && ch_object_proto_is_pristine(vm));
+}
+
+/* Copies the properties of the sources, with writes (Object.assign) or with definitions (`isSpread`). The code has no
+ * safepoint, so the target does not move, and `t` stays valid from one source to the next. */
+static CH_NOINLINE int ch_assign_sources(ChVmState *vm, uint32_t target, const uint64_t *sources, uint32_t count, int isSpread) {
+    ChPlainObject t, s;
+    if (!ch_open_object_at(vm, target, &t)) return 0;
+    const int addsAll = ch_assign_adds_all(vm, &t, isSpread);
     for (uint32_t i = 0; i < count; i++) {
-        if (sources[i] == CH_ETAG_UNDEFINED || sources[i] == CH_ETAG_NULL) continue;
-        if (!ch_assign_source(vm, ch_as_ptr(target), sources[i], 0)) return 0;
+        if (ch_is_nullish(sources[i])) continue;
+        if (!ch_plain_object(vm, sources[i], &s) || s.off == target) return 0;
+        const uint32_t n = s.shape->tableCount;
+        if (n == 0u) continue;
+        /* The work of ch_assign_merge for a shape that the cache has, with the cells that are in registers already. */
+        if (addsAll && t.cell.header.extra != 0u && n <= CH_ASSIGN_MERGE_MAX_PROPS && n <= s.cell.header.aux && vm->assignMergeCache != NULL) {
+            const ChAssignMergeEntry *const e = ch_merge_entry(vm, &t, &s);
+            if (ch_merge_entry_is_valid(vm, e, &t, &s)) {
+                uint32_t values[CH_ASSIGN_MERGE_MAX_PROPS];
+                const ChAssignSlots to = {e->dstSlots, NULL};
+                if (!ch_copy_short_list(vm->cageBase, values, ch_inline_slots(vm->cageBase, s.off), n) ||
+                    (e->replaces != 0u && !ch_can_replace(vm, &t, to, n)) ||
+                    !ch_put_values(vm, &t, e->resultShape, e->totalSlots, values, to, n)) {
+                    return 0;
+                }
+                continue;
+            }
+        }
+        if (!ch_assign_merge(vm, target, s.off, isSpread, addsAll) || !ch_plain_object_at(vm, target, &t)) return 0;
     }
     return 1;
 }
 
+/* The usual first source: a copy of all its properties into an object without properties. Returns 0, with nothing
+ * changed, when ch_assign_sources must do it. */
+static inline __attribute__((always_inline)) int ch_assign_first(ChVmState *vm, uint32_t target, uint64_t source, int isSpread) {
+    ChPlainObject s, t;
+    uint32_t shape;
+    if (target == 0u) return 0;
+    memcpy(&shape, vm->cageBase + target + offsetof(ChCellHeader, extra), 4);
+    if (shape != 0u || !ch_plain_object(vm, source, &s) || !ch_open_object_at(vm, target, &t) || t.cell.overflow != 0u) return 0;
+    const uint32_t n = s.shape->tableCount, inlineCap = t.cell.header.aux, srcInline = s.cell.header.aux;
+    return n > 0u && (n <= inlineCap ? n <= srcInline : inlineCap == srcInline) && n <= srcInline + s.overflowLen &&
+        ch_shape_is_simple(vm, s.cell.header.extra) && ch_assign_adds_all(vm, &t, isSpread) && ch_assign_into_empty(vm, &t, &s, n);
+}
+
+int ch_object_assign(ChVmState *vm, uint64_t target, const uint64_t *sources, uint32_t count) {
+    if (!ch_is_object(target)) return 0;
+    const uint64_t *const end = sources + count;
+    while (sources < end && ch_is_nullish(*sources)) sources++;
+    if (sources < end && ch_assign_first(vm, ch_as_ptr(target), *sources, 0)) {
+        do sources++; while (sources < end && ch_is_nullish(*sources));
+    }
+    return sources == end || ch_assign_sources(vm, ch_as_ptr(target), sources, (uint32_t)(end - sources), 0);
+}
+
 int ch_object_spread(ChVmState *vm, uint64_t target, uint64_t source) {
-    if (!ch_is_object(target) || ch_as_ptr(target) == 0u) return 0;
-    return source == CH_ETAG_UNDEFINED || source == CH_ETAG_NULL || ch_assign_source(vm, ch_as_ptr(target), source, 1);
+    if (!ch_is_object(target)) return 0;
+    return ch_is_nullish(source) || ch_assign_first(vm, ch_as_ptr(target), source, 1) ||
+        ch_assign_sources(vm, ch_as_ptr(target), &source, 1u, 1);
 }
 
 /* ---- Object rest ---- */
