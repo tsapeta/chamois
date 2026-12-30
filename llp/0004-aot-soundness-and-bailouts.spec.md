@@ -63,6 +63,7 @@ C11 AOT compilation is strictly speculative and semantics-preserving:
 - **Recursion with small integers:** a function with one parameter whose values are all small integers (such as `fib`) also gets a helper with `int64_t` values (`Int64LeafSpec`). The `double` helper calls it first when the parameter is a small integer. `int64_t` has no `-0`, so functions with a negation do not get it, and the parameter `-0` uses the `double` helper.
 - **Loops in helpers use integers too** (`LoopOpt.emitHelperLoop`). They have the same forms and proofs as the counted loops of normal functions (`#counted-loops`). Without them, a type annotation made a loop slower: the typed function had only the version with `double` values, which Clang cannot vectorize.
 - **The expected functions are a guess** (`analyzeStaticCalleeHints`): a variable must get only one function in the whole module. The checks at run time decide. A call site that has no guess tries the helpers of all functions, but only in modules with at most 32 functions.
+- **Recursive helpers start at a 64-byte line** (`CH_LINE_ALIGNED`). The code of such a helper is smaller than two lines, and its time depends on its place in the line: a change of the code before it made `r1-fib30` 25 % slower. All other functions have the alignment that the driver sets (32 bytes): 64 bytes for all functions changed no other result.
 
 ## Static Callee Hints
 

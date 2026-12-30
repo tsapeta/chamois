@@ -340,7 +340,8 @@ enum FastLeaf {
     }
 
     static func emitInt64Helper(_ spec: Int64LeafSpec, prefix: String, into out: inout String) {
-        out += "static int64_t \(prefix)_intleaf_\(spec.fnId)(int64_t p0) {\n"
+        // @ref LLP 0004#numeric-helpers -- the alignment changes the time of a small recursive function by 25 %
+        out += "static CH_LINE_ALIGNED int64_t \(prefix)_intleaf_\(spec.fnId)(int64_t p0) {\n"
         out += "    int64_t i0 = p0;\n"
         for r in 1..<spec.numRegs {
             out += "    int64_t i\(r) = 0; (void)i\(r);\n"

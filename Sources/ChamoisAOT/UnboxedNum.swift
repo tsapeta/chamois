@@ -608,7 +608,7 @@ enum UnboxedNumOpt {
     }
 
     private static func signatureHeader(_ spec: UnboxedNumSpec, prefix: String) -> String {
-        let storage = (!spec.isCyclic && spec.insts.count <= 64) ? "static inline" : "static"
+        let storage = spec.isCyclic ? "static CH_LINE_ALIGNED" : spec.insts.count <= 64 ? "static inline" : "static"
         var params: [String] = (0..<spec.numParams).map { "double p\($0)" }
         if spec.isCyclic {
             params.append("int _depth")

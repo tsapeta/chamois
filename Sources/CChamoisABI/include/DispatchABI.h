@@ -56,10 +56,13 @@ extern "C" {
 #define CH_NOINLINE __attribute__((noinline))
 #define CH_COLD     __attribute__((cold))
 #define CH_UNUSED   __attribute__((unused))
+/* For small recursive functions of AOT code: their speed depends on the place of the code in a 64-byte line. */
+#define CH_LINE_ALIGNED __attribute__((aligned(64)))
 #else
 #define CH_NOINLINE
 #define CH_COLD
 #define CH_UNUSED
+#define CH_LINE_ALIGNED
 #endif
 
 /* AOT inline fast-path helpers: force-inlined in normal -O3 builds for peak performance,
