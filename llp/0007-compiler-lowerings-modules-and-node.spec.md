@@ -92,6 +92,10 @@ The value of `x++` and `x--` is ToNumeric of the old value, not the old value. `
 - Passes that find the registers that an instruction uses must treat B as read and written when C is `CH_UPDATE_KEEP_OLD`. The interpreter fuses only the form with C = 0, because a fused `INC_REG` + `JMP` keeps its jump offset in B and C.
 - `ch_slow_to_numeric` calls `binaryOp` with `CH_OP_MOVE`, which means ToNumeric for this callback.
 
+## Optional Chains in `delete`
+
+`delete a?.b.c` deletes the property that the last step of the chain names, also in parentheses (`delete (a?.b)`). `emitOptionalChainWithReceiver` with `deletesLast` emits all other steps as reads, and a call of `__ch_delete` for the last step. If the chain ends early, the result is `true`. A chain that ends with a call has no property to delete: the code runs the call, and the result is `true`. `delete a?.#b` is a syntax error.
+
 ## Assignments in Try Blocks
 
 The compiler evaluates `x = <expr>` directly into the register of the local variable `x` when it can (`canEmitIntoLocal`). Some expressions write their target before their last operation: an array literal makes the array first, and `a && b` writes `a`. In a `try` block, a `catch` or `finally` block, or the code after it, can then see the incomplete value (`let r = null; try { r = [f(), g()] } catch {} return r`). So a variable from outside of the `try` gets such a value through a temporary register. `writesTargetLast` lists the expressions that do not need this. Add an expression to that list only when its code cannot throw after the first write of the target.

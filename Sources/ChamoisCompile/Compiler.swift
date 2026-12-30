@@ -7451,6 +7451,12 @@ public final class JSCompiler {
                 try emitExpr(.call(.identifier("__ch_delete"), [obj, .string(prop), .bool(fb.isStrict)]), into: dst, fb: fb)
             case .index(let obj, let idx):
                 try emitExpr(.call(.identifier("__ch_delete"), [obj, idx, .bool(fb.isStrict)]), into: dst, fb: fb)
+            case .optionalChain(let base, let ops) where Self.endsWithProperty(ops):
+                let curReg = try fb.allocReg()
+                let recvReg = try fb.allocReg()
+                try emitOptionalChainWithReceiver(base: base, ops: ops, curReg: curReg, recvReg: recvReg, fb: fb, deletesLast: true)
+                fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: curReg))
+                fb.nextReg = savedReg
             case .superMember:
                 let thisReg = try fb.allocReg()
                 try emitExpr(.this, into: thisReg, fb: fb)
@@ -7618,13 +7624,24 @@ public final class JSCompiler {
         fb.nextReg = savedReg
     }
 
+    /// False for a chain that ends with a call: `delete a?.b()` only runs the call.
+    private static func endsWithProperty(_ ops: [OptionalOp]) -> Bool {
+        switch ops.last {
+        case .member, .index: return true
+        case .privateMember, .call, nil: return false
+        }
+    }
+
+    /// With `deletesLast`, the last step of the chain deletes the property and does not read it
+    /// (`delete a?.b`). The result is then the result of `delete`: `true` if the chain ends early.
     private func emitOptionalChainWithReceiver(
         base: Expr,
         ops: [OptionalOp],
         curReg: UInt8,
         recvReg: UInt8,
         fb: FuncBuilder,
-        isTailCall: Bool = false
+        isTailCall: Bool = false,
+        deletesLast: Bool = false
     ) throws {
         let chainScratch = fb.nextReg
         let nullReg = try fb.allocReg()
@@ -7708,6 +7725,24 @@ public final class JSCompiler {
                 fb.emit(Insn.abc(CH_OP_EQ, a: cmpReg, b: curReg, c: nullReg))
                 shortJumps.append(fb.emit(Insn.asbx(CH_OP_JMP_TRUE, a: cmpReg, sbx: 0)))
             }
+            if deletesLast, opIdx == ops.count - 1 {
+                let callBase = try fb.allocContiguous(4)
+                let callEnd = callBase &+ 4
+                fb.nextReg = callEnd
+                try emitExpr(.identifier("__ch_delete"), into: callBase, fb: fb)
+                fb.nextReg = callEnd
+                fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 1, b: curReg))
+                switch op {
+                case .member(let prop, _): try emitExpr(.string(prop), into: callBase &+ 2, fb: fb)
+                case .index(let keyExpr, _): try emitExpr(keyExpr, into: callBase &+ 2, fb: fb)
+                case .privateMember, .call: throw CompileError.codegenError("'delete' needs a property")
+                }
+                fb.nextReg = callEnd
+                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: callBase &+ 3, b: fb.isStrict ? 3 : 2))
+                fb.emit(Insn.abc(CH_OP_CALL, a: curReg, b: callBase, c: 3))
+                fb.nextReg = stepScratch
+                continue
+            }
             switch op {
             case .member(let prop, _):
                 fb.emit(Insn.abc(CH_OP_MOVE, a: recvReg, b: curReg))
@@ -7772,7 +7807,7 @@ public final class JSCompiler {
             let jmpDone = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
             let undefTarget = fb.code.count
             for j in shortJumps { fb.patchJump(at: j, target: undefTarget) }
-            fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: curReg, b: 0))
+            fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: curReg, b: deletesLast ? 3 : 0))
             fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: recvReg, b: 0))
             fb.patchJump(at: jmpDone, target: fb.code.count)
         }

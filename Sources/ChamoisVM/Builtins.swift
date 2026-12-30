@@ -3359,7 +3359,8 @@ extension JSVM {
             let mark = vm.pushTempRoot(target)
             defer { vm.popTempRoots(to: mark) }
             let key = try vm.toPropertyKey(args[1])
-            let deleted = try vm.deletePropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(key))
+            let deleted = vm.isOwnStringProperty(vm.tempRoot(at: mark), key: key)
+                ? false : try vm.deletePropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(key))
             if !deleted && strict {
                 throw VMError.jsException("TypeError: Cannot delete property '\(key)'")
             }

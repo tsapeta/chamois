@@ -3823,6 +3823,9 @@ public struct Parser {
             if case .privateMember = inner {
                 throw CompileError.parseError("Private fields can not be deleted", tok.line, tok.col)
             }
+            if case .optionalChain(_, let ops) = inner, case .privateMember? = ops.last {
+                throw CompileError.parseError("Private fields can not be deleted", tok.line, tok.col)
+            }
             if inStrictMode {
                 if case .identifier = inner {
                     throw CompileError.parseError("Delete of an unqualified identifier in strict mode", tok.line, tok.col)

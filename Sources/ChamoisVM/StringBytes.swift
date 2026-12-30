@@ -77,6 +77,15 @@ extension JSVM {
         }
     }
 
+    /// Is `key` the `length` or the index of a code unit of the primitive string `val`? No code can delete these.
+    func isOwnStringProperty(_ val: JSValue, key: String) -> Bool {
+        guard val.isString, !isSymbolValue(val), let ptr = val.asPtr else { return false }
+        if key == "length" { return true }
+        guard let index = UInt32(key), String(index) == key else { return false }
+        syncFromC()
+        return index < ch_string_utf16_len(statePtr.pointee.cageBase, ptr.raw)
+    }
+
     func allocString(_ builder: WTF8Builder) throws -> JSValue {
         try builder.bytes.withUnsafeBufferPointer { try allocStringInline(bytes: $0) }
     }
