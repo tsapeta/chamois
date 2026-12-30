@@ -36,6 +36,13 @@ React Native defines no `TextEncoder` and no `TextDecoder`. Expo (`fetch`, `Blob
 - **Bytes in the heap:** a small `ArrayBuffer` has its bytes in the cage (`CH_AB_AUX_INLINE`), and a GC moves them. The decoder reads the bytes of other buffers without a copy, and copies small buffers before it makes the string.
 - **`Error.prototype.jsEngine`:** `ChamoisRuntimeFactory` sets it to `"chamois"`. React Native adds this name to its error reports.
 
+## Promises in React Native
+
+React Native replaces the global `Promise` with the npm package `promise`, unless the engine reports that its own `Promise` works. The replacement is slower, `asyncFunction() instanceof Promise` is false with it, and new functions such as `Promise.withResolvers` are missing. The native `Promise` of Chamois works: React Native calls `jsi::Runtime::drainMicrotasks` after each task, and Chamois runs its promise jobs there.
+
+- **`RN$NativePromise`:** `ChamoisRuntimeFactory` defines this global object before the bundle runs. React Native reads it in `polyfillPromise.js`, keeps the native `Promise`, and calls `enablePromiseRejectionTracker` of the object in development builds. A version of React Native that does not know the object installs its polyfill, as before. Chamois does not define `HermesInternal`, because libraries use that name to detect Hermes.
+- **`enablePromiseRejectionTracker(options)`** (`chamois::jsi::makePromiseRejectionTracker`, `Sources/ChamoisJSI/PromiseRejectionTracker.swift`) has the options of the same function in Hermes: `onReject` and `onHandle` for synchronous calls, or `onUnhandled` and `onHandled` with timers of the global `setTimeout`. It uses the functions of `LLP 0007#promise-rejections`. The first call compiles the tracker, so release builds do not pay for it.
+
 ## Stack-Borrowed Handles and GC Rooting
 
 JSI callback trampolines (`hostFunctionCallTrampoline` for `argc <= 8`, `hostObjectGetTrampoline`, `hostObjectSetTrampoline`, and `lazyResolveTrampoline`) wrap `const` `thisVal`, `args[]`, and `PropNameID` parameters in stack-allocated `ChJsiBorrowedHandle` instances (whose `invalidate()` is an empty no-op) instead of allocating pooled handles.

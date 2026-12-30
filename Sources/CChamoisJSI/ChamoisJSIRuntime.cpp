@@ -809,6 +809,12 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     return rawFromValue(value);
   }
 
+  fjsi::Function makePromiseRejectionTracker() {
+    uint64_t outRaw = CH_ETAG_UNDEFINED;
+    checkStatus(chamois_jsi_make_promise_rejection_tracker(swiftVm_, &outRaw));
+    return valueFromRaw(outRaw).getObject(*this).getFunction(*this);
+  }
+
   struct LazyResolverBox {
     ChamoisJSIRuntime* rt;
     LazyPropertyResolver fn;
@@ -4457,6 +4463,14 @@ void InspectorClient::disconnect() noexcept {
 
 InspectorClient::~InspectorClient() {
   disconnect();
+}
+
+std::optional<facebook::jsi::Function> makePromiseRejectionTracker(facebook::jsi::Runtime& runtime) {
+  IChamoisRuntime* chamois = asChamoisRuntime(runtime);
+  if (chamois == nullptr) {
+    return std::nullopt;
+  }
+  return static_cast<ChamoisJSIRuntime*>(chamois)->makePromiseRejectionTracker();
 }
 
 void drainInspector(facebook::jsi::Runtime& runtime) {

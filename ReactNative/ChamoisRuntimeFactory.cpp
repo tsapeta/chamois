@@ -213,6 +213,13 @@ class ChamoisRuntimeFactory final : public JSRuntimeFactory {
         .getPropertyAsObject(*runtime, "Error")
         .getPropertyAsObject(*runtime, "prototype")
         .setProperty(*runtime, "jsEngine", "chamois");
+    // React Native then uses the native Promise (polyfillPromise.js), and not its polyfill.
+    // @ref LLP 0008#promises-in-react-native -- the drain of the microtasks makes this correct
+    jsi::Object nativePromise(*runtime);
+    if (auto tracker = chamois::jsi::makePromiseRejectionTracker(*runtime)) {
+      nativePromise.setProperty(*runtime, "enablePromiseRejectionTracker", std::move(*tracker));
+    }
+    runtime->global().setProperty(*runtime, "RN$NativePromise", nativePromise);
     return std::make_unique<ChamoisJSRuntime>(std::move(runtime));
   }
 };

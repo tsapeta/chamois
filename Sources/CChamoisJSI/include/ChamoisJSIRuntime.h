@@ -435,6 +435,13 @@ class PropertyBatch final {
 std::unique_ptr<facebook::jsi::Runtime> makeChamoisJSIRuntime(
     const ChJsiRuntimeConfig& config = ChJsiRuntimeConfig{});
 
+/// JS thread. Makes a JS function `enablePromiseRejectionTracker(options)`, which reports promises that are
+/// rejected without a handler. The options are those of the same function in Hermes: `onReject` and
+/// `onHandle` (at once), or `onUnhandled`, `onHandled`, `allRejections`, and `whitelist` (with timers of the
+/// global `setTimeout`). A new call of the function replaces the options. Returns nullopt when `runtime` is
+/// not a Chamois runtime.
+std::optional<facebook::jsi::Function> makePromiseRejectionTracker(facebook::jsi::Runtime& runtime);
+
 /// One client (one debugger frontend) of the debugger session of a Chamois runtime. The session
 /// speaks the Chrome DevTools Protocol (domains Runtime, Debugger, Profiler, HeapProfiler).
 ///

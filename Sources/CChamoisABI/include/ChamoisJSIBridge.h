@@ -405,6 +405,10 @@ extern void chamois_jsi_inspector_export_state(void* client, void* ctx, ChJsiUtf
 // and then the VM reports no debugger events until a client connects again.
 extern void chamois_jsi_inspector_disconnect(void* client);
 
+// JS thread. Makes a new JS function `enablePromiseRejectionTracker(options)` with the options of the
+// same function in Hermes, and writes its NaN-boxed bits to `outFn`. Returns a CH_DISPATCH_* status.
+extern int32_t chamois_jsi_make_promise_rejection_tracker(void* swiftVm, uint64_t* outFn);
+
 #ifdef __cplusplus
 }
 #endif

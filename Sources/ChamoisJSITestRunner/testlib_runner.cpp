@@ -2358,6 +2358,67 @@ TEST_P(JSITest, ChamoisMicrotaskErrors) {
   EXPECT_EQ(eval("log.join()").getString(rt).utf8(rt), "a,b");
 }
 
+TEST_P(JSITest, ChamoisPromiseRejectionTracker) {
+  std::optional<Function> tracker = chamois::jsi::makePromiseRejectionTracker(rt);
+  EXPECT_TRUE(tracker.has_value());
+  if (!tracker) return;
+  rt.global().setProperty(rt, "enable", *tracker);
+  eval(
+      "var log = [], timers = new Map(), nextTimer = 1, names = new Map();"
+      "function setTimeout(f, ms) { timers.set(nextTimer, { f: f, ms: ms }); return nextTimer++; }"
+      "function clearTimeout(id) { if (timers.delete(id)) log.push('clear'); }"
+      "function run(ms) { for (var e of [...timers]) if (e[1].ms <= ms) { timers.delete(e[0]); e[1].f(); } }"
+      "function text(e) { return e instanceof Error ? e.name : String(e); }"
+      "function take() { var s = log.join('|'); log = []; return s; }"
+      "function ignore() {}"
+      "var warnings = []; if (typeof console === 'undefined') globalThis.console = {}; console.warn = function (s) { log.push('warn ' + s.split('\\n')[0]); };");
+  auto take = [&] {
+    rt.drainMicrotasks();
+    return eval("take()").getString(rt).utf8(rt);
+  };
+  // Before a call of the function, nothing is reported.
+  eval("Promise.reject(0); (async function () { throw 1; })();");
+  EXPECT_EQ(take(), "");
+
+  // With timers.
+  eval(
+      "enable({ allRejections: true,"
+      "  onUnhandled: function (id, e, p) { log.push('unhandled ' + id + ' ' + text(e) + ' ' + (p instanceof Promise)); },"
+      "  onHandled: function (id, e, p) { log.push('handled ' + id + ' ' + text(e) + ' ' + (p instanceof Promise)); } });"
+      "var a = Promise.reject('a'), b = Promise.reject(new TypeError('b')), c = Promise.reject('c');"
+      "Promise.reject('d').catch(ignore); c.catch(ignore);");
+  EXPECT_EQ(take(), "clear|clear");
+  eval("run(100);");
+  EXPECT_EQ(take(), "unhandled 0 TypeError true");
+  eval("run(2000); a.catch(ignore); a.catch(ignore); b.then(ignore, ignore);");
+  EXPECT_EQ(take(), "unhandled 1 a true|handled 1 a true|handled 0 TypeError true");
+  eval("var e = (async function () { await null; throw 'e'; })();");
+  rt.drainMicrotasks();
+  EXPECT_EQ(eval("timers.size").getNumber(), 1);
+
+  // Without timers. A handler stops the timer of the earlier options, and `onHandle` does not get that promise.
+  eval(
+      "enable({ onReject: function (p, e) { names.set(p, text(e)); log.push('reject ' + text(e)); },"
+      "  onHandle: function (p) { log.push('handle ' + names.get(p)); } });"
+      "e.catch(ignore); var f = Promise.reject('f'); f.catch(ignore); f.catch(ignore); Promise.reject(new RangeError('g'));");
+  EXPECT_EQ(take(), "clear|reject f|handle f|reject RangeError");
+  EXPECT_EQ(eval("timers.size").getNumber(), 0);
+
+  // The default options: only errors that are usually mistakes, in the console.
+  eval("enable(); var h = Promise.reject(new TypeError('h')); Promise.reject('i'); f = Promise.reject(null); run(2000); h.catch(ignore);");
+  EXPECT_EQ(take(), "warn Possible unhandled promise rejection (id: 0):|warn Promise rejection handled (id: 0)");
+  eval("enable({ whitelist: [Error], onUnhandled: function (id, e) { log.push(id + text(e)); } });"
+       "Promise.reject(new SyntaxError('j')); Promise.reject('k'); run(2000);");
+  EXPECT_EQ(take(), "0SyntaxError");
+
+  // Changed built-in objects and functions that throw do not change the program.
+  eval(
+      "WeakMap.prototype.get = WeakMap.prototype.set = WeakMap.prototype.delete = function () { log.push('wrong'); };"
+      "enable({ onReject: function (p, e) { log.push('reject ' + e); throw new Error('x'); }, onHandle: function () { log.push('handle'); throw 1; } });"
+      "Promise.reject('l').catch(function (e) { log.push('caught ' + e); });");
+  EXPECT_EQ(take(), "reject l|handle|caught l");
+}
+
 TEST_P(JSITest, ChamoisTextCodingGlobals) {
   // React Native apps expect TextEncoder and TextDecoder from the engine.
   EXPECT_EQ(
