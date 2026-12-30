@@ -953,7 +953,7 @@ public final class JSVM: GCRootVisitor {
     var mappedArgTransitions: [UInt64: (shape: UInt32, slot: UInt32)] = [:]
     /// Internal mapping atoms ("am_<i>") by argument index.
     var mappedArgAtoms: [UInt32] = []
-    static let errorDataAtomName = "\(internalPrefix)err_data"
+    @_spi(ChamoisInternal) public static let errorDataAtomName = "\(internalPrefix)err_data"
 
     struct RegExpCacheKey: Hashable {
         let pattern: UTF8Key
@@ -974,7 +974,7 @@ public final class JSVM: GCRootVisitor {
     var defaultStringIterProtoShape: UInt32 = 0
     var errorCtors: [String: JSValue] = [:]
     var errorProtos: [String: HeapPtr32] = [:]
-    var hasPendingJSException: Bool = false
+    @_spi(ChamoisInternal) public var hasPendingJSException: Bool = false
     /// The indentation of the `JSON.stringify` call in progress, and the error of its last callback.
     var jsonSpace = ""
     var jsonCallbackError: (any Error)?
@@ -1320,8 +1320,9 @@ public final class JSVM: GCRootVisitor {
     /// The streams of `TextDecoder` objects, by the id of the host object.
     var textDecoderStreams: [UInt32: TextDecoderStream] = [:]
     /// The shapes that mark the kinds of Web objects (`makeUniqueWebShape`), by kind.
-    var webShapeIds: [String: UInt32] = [:]
+    @_spi(ChamoisInternal) public var webShapeIds: [String: UInt32] = [:]
     var tempRoots = RawRootStack()
+    @_spi(ChamoisInternal) public var tempRootCount: Int { tempRoots.count }
 
     // Host object table (flat O(1) index-addressed ARC storage + raw C pointer mirror)
     var hostObjects: [AnyObject?] = [nil] // 0 reserved
@@ -1524,8 +1525,8 @@ public final class JSVM: GCRootVisitor {
     var hostShapeSlotNames: [UInt32: UInt32] = [:]
 
     // Native Swift functions (mapped to ChNativeFnCell.extra)
-    var nativeFunctions: [NativeFunction] = []
-    var nativeFnMeta: [(name: String, length: Int)] = []
+    @_spi(ChamoisInternal) public var nativeFunctions: [NativeFunction] = []
+    @_spi(ChamoisInternal) public var nativeFnMeta: [(name: String, length: Int)] = []
     var nativeConstructors: [UInt32: NativeFunction] = [:]
     /// Custom `[[Prototype]]` override for `CH_CELL_NATIVE_FN` cells (e.g., TypedArray constructors inheriting from `%TypedArray%`).
     var nativeFnCustomProto: [UInt32: JSValue] = [:]
@@ -1542,10 +1543,10 @@ public final class JSVM: GCRootVisitor {
     /// Number of deterministic standard builtins registered during initial `installBuiltins()`.
     var builtinNativeCount: Int = 0
     /// True once `installWebGlobals` has been invoked on this VM.
-    var webGlobalsInstalled: Bool = false
+    @_spi(ChamoisInternal) public var webGlobalsInstalled: Bool = false
     /// Symbolic snapshot keys for host/extension native functions (`nativeId >= builtinNativeCount`)
     /// that can be rebound across processes during `.chsnap` restore.
-    var nativeFnSnapshotKeys: [UInt32: String] = [:]
+    @_spi(ChamoisInternal) public var nativeFnSnapshotKeys: [UInt32: String] = [:]
     /// Starting index in `oldIntrinsicRoots` for the 8 shared module-namespace Proxy trap functions.
     var modNsTrapsBaseIdx: Int = -1
     /// "bound <name>" strings (old gen) for closure targets, direct-mapped by function id.
@@ -1576,8 +1577,9 @@ public final class JSVM: GCRootVisitor {
         }
     }
 
+    @_spi(ChamoisInternal)
     @inline(__always)
-    func pinOldIntrinsicRoot(_ value: JSValue) -> Int {
+    public func pinOldIntrinsicRoot(_ value: JSValue) -> Int {
         if value.isHeapPtr, let ptr = value.asPtr, !ptr.isNull {
             assert(!heap.isInNursery(ptr.raw), "pinOldIntrinsicRoot requires an old-gen value")
         }
@@ -1586,16 +1588,18 @@ public final class JSVM: GCRootVisitor {
         return idx
     }
 
+    @_spi(ChamoisInternal)
     @inline(__always)
-    func setOldIntrinsicRoot(_ idx: Int, _ value: JSValue) {
+    public func setOldIntrinsicRoot(_ idx: Int, _ value: JSValue) {
         if value.isHeapPtr, let ptr = value.asPtr, !ptr.isNull {
             assert(!heap.isInNursery(ptr.raw), "setOldIntrinsicRoot requires an old-gen value")
         }
         oldIntrinsicRoots[idx] = value
     }
 
+    @_spi(ChamoisInternal)
     @inline(__always)
-    func getOldIntrinsicRoot(_ idx: Int) -> JSValue {
+    public func getOldIntrinsicRoot(_ idx: Int) -> JSValue {
         oldIntrinsicRoots[idx]
     }
     /// Host -> JS call nesting depth. It lives in `ChVmState` so that `callLocked` and the C fast
@@ -7203,7 +7207,8 @@ public final class JSVM: GCRootVisitor {
         return tempRoot(at: objIdx)
     }
 
-    func makeErrorFromExceptionMessage(_ rawMessage: String) throws -> JSValue {
+    @_spi(ChamoisInternal)
+    public func makeErrorFromExceptionMessage(_ rawMessage: String) throws -> JSValue {
         let knownNames = ["SyntaxError", "TypeError", "ReferenceError", "RangeError", "URIError", "EvalError", "Error"]
         for name in knownNames {
             let prefix = "\(name):"

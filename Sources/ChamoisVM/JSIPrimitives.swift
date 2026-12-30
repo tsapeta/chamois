@@ -93,7 +93,7 @@ struct MicrotaskJob {
 // MARK: - Dedicated Symbol Cell (CH_CELL_SYMBOL)
 
 extension JSVM {
-    static let internalPrefix = "\u{E002}"
+    @_spi(ChamoisInternal) public static let internalPrefix = "\u{E002}"
     static let nativeStateAtomName = "\u{E002}@@nativeState"
     static let collectionIdAtomName = "\u{E002}@@collectionId"
     static let promiseStateAtomName = "\u{E002}@@promiseState"

@@ -1,6 +1,7 @@
 @_exported import ChamoisCore
 @_exported import ChamoisVM
 @_spi(ChamoisInternal) import ChamoisVM
+@_exported import ChamoisWeb
 @_exported import ChamoisSeam
 @_exported import ChamoisCompile
 @_exported import ChamoisAOT

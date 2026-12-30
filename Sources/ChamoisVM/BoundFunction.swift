@@ -26,7 +26,8 @@ extension JSVM {
     static let boundArgsAtomName = "\(internalPrefix)ba"
 
     /// Function.prototype.bind with a callable `target`.
-    func bindFunction(_ target: JSValue, args: UnsafeBufferPointer<JSValue>) throws -> JSValue {
+    @_spi(ChamoisInternal)
+    public func bindFunction(_ target: JSValue, args: UnsafeBufferPointer<JSValue>) throws -> JSValue {
         let mark = tempRoots.count
         defer { popTempRoots(to: mark) }
         let targetIdx = pushTempRoot(target)

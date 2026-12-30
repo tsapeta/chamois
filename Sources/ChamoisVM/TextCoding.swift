@@ -62,7 +62,8 @@ extension JSVM {
         }
     }
 
-    func installTextEncoderDecoderGlobals() throws {
+    @_spi(ChamoisInternal)
+    public func installTextEncoderDecoderGlobals() throws {
         try installTextEncoder()
         try installTextDecoder()
     }
@@ -351,5 +352,99 @@ extension JSVM {
             if !decoder.ignoreBOM, first == 0xFEFF { start = 1 }
         }
         return try units[start...].withUnsafeBufferPointer { try allocStringFromUTF16($0.baseAddress, count: $0.count) }
+    }
+
+    /// Extracts raw bytes from an `ArrayBuffer`, `SharedArrayBuffer`, `TypedArray`, or `DataView`.
+    @_spi(ChamoisInternal)
+    public func extractBufferSourceBytes(_ val: JSValue) throws -> [UInt8] {
+        try withBufferSourceBytes(val) { Array($0) }
+    }
+
+    /// Calls `body` with the bytes of an ArrayBuffer or of a view. The pointer is valid only until the
+    /// next allocation: a small buffer has its bytes in the heap (`CH_AB_AUX_INLINE`).
+    @_spi(ChamoisInternal)
+    public func withBufferSourceBytes<T>(_ val: JSValue, _ body: (UnsafeBufferPointer<UInt8>) throws -> T) throws -> T {
+        syncFromC()
+        guard val.isObject, let ptr = val.asPtr, !ptr.isNull else {
+            throw VMError.jsException("TypeError: Argument must be an ArrayBuffer or ArrayBufferView")
+        }
+        let raw = heap.rawPtr(ptr)
+        let hdr = raw.load(as: ChCellHeader.self)
+        switch UInt32(hdr.kind) {
+        case CH_CELL_ARRAY_BUFFER:
+            let ab = raw.load(as: ChArrayBufferCell.self)
+            if (ab.header.flags & UInt8(CH_FLAG_DETACHED)) != 0 {
+                throw VMError.jsException("TypeError: ArrayBuffer is detached")
+            }
+            let len = Int(ab.header.extra)
+            guard len > 0, let data = ab.data else { return try body(UnsafeBufferPointer(start: nil, count: 0)) }
+            let buf = UnsafeBufferPointer<UInt8>(start: data, count: len)
+            return try body(buf)
+
+        case CH_CELL_TYPED_ARRAY:
+            let ta = raw.load(as: ChTypedArrayCell.self)
+            guard ta.buffer != 0 else {
+                throw VMError.jsException("TypeError: TypedArray has a detached ArrayBuffer")
+            }
+            let abPtr = HeapPtr32(unchecked: ta.buffer)
+            let ab = heap.rawPtr(abPtr).load(as: ChArrayBufferCell.self)
+            if (ab.header.flags & UInt8(CH_FLAG_DETACHED)) != 0 {
+                throw VMError.jsException("TypeError: TypedArray has a detached ArrayBuffer")
+            }
+            let elemSize = Int(ch_typed_array_elem_size(ta.header.aux))
+            let liveLen = Int(ch_typed_array_live_len(statePtr.pointee.cageBase, ptr.raw))
+            let byteLen = liveLen * elemSize
+            let byteOff = Int(ta.byteOffset)
+            guard byteLen > 0, let data = ab.data, byteOff + byteLen <= Int(ab.header.extra) else {
+                return try body(UnsafeBufferPointer(start: nil, count: 0))
+            }
+            let buf = UnsafeBufferPointer<UInt8>(start: data.advanced(by: byteOff), count: byteLen)
+            return try body(buf)
+
+        case CH_CELL_DATA_VIEW:
+            let dv = raw.load(as: ChDataViewCell.self)
+            guard dv.buffer != 0 else {
+                throw VMError.jsException("TypeError: DataView has a detached ArrayBuffer")
+            }
+            let abPtr = HeapPtr32(unchecked: dv.buffer)
+            let ab = heap.rawPtr(abPtr).load(as: ChArrayBufferCell.self)
+            if (ab.header.flags & UInt8(CH_FLAG_DETACHED)) != 0 {
+                throw VMError.jsException("TypeError: DataView has a detached ArrayBuffer")
+            }
+            let byteOff = Int(dv.byteOffset)
+            let abLen = Int(ab.header.extra)
+            let byteLen: Int
+            if (dv.header.flags & UInt8(CH_FLAG_VIEW_AUTO_LEN)) != 0 {
+                guard byteOff <= abLen else {
+                    throw VMError.jsException("TypeError: DataView is out of bounds")
+                }
+                byteLen = abLen - byteOff
+            } else {
+                byteLen = Int(dv.header.extra)
+                guard byteOff + byteLen <= abLen else {
+                    throw VMError.jsException("TypeError: DataView is out of bounds")
+                }
+            }
+            guard byteLen > 0, let data = ab.data else { return try body(UnsafeBufferPointer(start: nil, count: 0)) }
+            let buf = UnsafeBufferPointer<UInt8>(start: data.advanced(by: byteOff), count: byteLen)
+            return try body(buf)
+
+        default:
+            throw VMError.jsException("TypeError: Argument must be an ArrayBuffer or ArrayBufferView")
+        }
+    }
+
+    @_spi(ChamoisInternal)
+    public func makeUniqueWebShape(tag: String) -> UInt32 {
+        if let known = webShapeIds[tag] { return known }
+        let markerAtom = internAtom("\(JSVM.internalPrefix)web_\(tag)")
+        let shape = shapes.transitionAdd(
+            from: shapes.rootShapeId,
+            atomId: markerAtom,
+            inlineCap: ShapeTable.allInline,
+            unique: true
+        ).nextShape
+        webShapeIds[tag] = shape
+        return shape
     }
 }

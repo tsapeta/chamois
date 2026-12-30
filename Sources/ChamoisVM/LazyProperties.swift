@@ -804,7 +804,8 @@ extension JSVM {
 
     /// Materialize every pending lazy property on `objVal` (for `preventExtensions`, `seal`,
     /// `freeze`, or snapshot capture).
-    func materializeAllLazyProperties(_ objVal: JSValue) throws {
+    @_spi(ChamoisInternal)
+    public func materializeAllLazyProperties(_ objVal: JSValue) throws {
         guard objVal.isObject, let ptr = objVal.asPtr, !ptr.isNull else { return }
         let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
         guard UInt32(hdr.kind) == CH_CELL_OBJECT, shapes.hasLazyProps(hdr.extra) else { return }

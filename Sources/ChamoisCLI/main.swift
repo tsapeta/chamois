@@ -1457,6 +1457,7 @@ private func parseArguments(_ rawArgs: [String]) -> (Command, CLIOptions) {
 }
 
 private func runCLI() {
+    JSVM.registerWebGlobalsSnapshotSupport()
     if let embedded = EmbeddedBundleReader.detect() {
         do {
             try runEmbeddedBundle(embedded)

@@ -1,5 +1,6 @@
 import CChamoisABI
 import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisVM
 import Dispatch
 import Foundation
 

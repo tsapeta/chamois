@@ -2054,8 +2054,9 @@ private extension JSVM {
             w.writeBool(isLive)
         }
 
-        // Built-in WebGlobals host boxes (TextEncoder, TextDecoder, URL, URLSearchParams, Headers).
+        // Built-in host boxes (TextEncoder, TextDecoder, plus optional ChamoisWeb URL/URLSearchParams/Headers).
         // Arbitrary user Swift HostObjects are strictly rejected with unserializableHostCell.
+        let webHooks = JSVM.webSnapshotHooks
         var hostBoxesById: [UInt32: AnyObject] = [:]
         var urlHostIdByObj: [ObjectIdentifier: UInt32] = [:]
         for cell in liveHostCells {
@@ -2065,13 +2066,11 @@ private extension JSVM {
             }
             if obj is JSTextEncoderBox
                 || obj is JSTextDecoderBox
-                || obj is JSURLBox
-                || obj is JSURLSearchParamsBox
-                || obj is JSHeadersBox
+                || (webHooks?.isSupportedHostBox(obj) ?? false)
             {
                 hostBoxesById[cell.hostId] = obj
-                if let u = obj as? JSURLBox {
-                    urlHostIdByObj[ObjectIdentifier(u)] = cell.hostId
+                if webHooks?.isURLBox(obj) == true {
+                    urlHostIdByObj[ObjectIdentifier(obj)] = cell.hostId
                 }
             } else {
                 throw SnapshotError.unserializableHostCell(kind: UInt8(CH_CELL_HOST_OBJECT), offset: cell.offset)
@@ -2102,24 +2101,26 @@ private extension JSVM {
                 w.writeU8(kindRaw)
                 w.writeBool(td.fatal)
                 w.writeBool(td.ignoreBOM)
-            } else if let u = obj as? JSURLBox {
-                w.writeU8(3)
-                w.writeString(u.href)
-            } else if let sp = obj as? JSURLSearchParamsBox {
-                w.writeU8(4)
-                w.writeU32(UInt32(sp.pairs.count))
-                for (k, v) in sp.pairs {
-                    w.writeString(k)
-                    w.writeString(v)
-                }
-                let ownerId = sp.ownerURL.flatMap { urlHostIdByObj[ObjectIdentifier($0)] } ?? UInt32.max
-                w.writeU32(ownerId)
-            } else if let hdrs = obj as? JSHeadersBox {
-                w.writeU8(5)
-                w.writeU32(UInt32(hdrs.entries.count))
-                for e in hdrs.entries {
-                    w.writeString(e.name)
-                    w.writeString(e.value)
+            } else if let payload = webHooks?.encodeHostBox(obj, { urlHostIdByObj[ObjectIdentifier($0)] }) {
+                switch payload {
+                case .url(let href):
+                    w.writeU8(3)
+                    w.writeString(href)
+                case .urlSearchParams(let pairs, let ownerId):
+                    w.writeU8(4)
+                    w.writeU32(UInt32(pairs.count))
+                    for (k, v) in pairs {
+                        w.writeString(k)
+                        w.writeString(v)
+                    }
+                    w.writeU32(ownerId)
+                case .headers(let entries):
+                    w.writeU8(5)
+                    w.writeU32(UInt32(entries.count))
+                    for e in entries {
+                        w.writeString(e.name)
+                        w.writeString(e.value)
+                    }
                 }
             }
         }
@@ -2862,7 +2863,8 @@ private extension JSVM {
             }
         }
 
-        // Restore built-in WebGlobals host boxes at their original hostIds.
+        // Restore built-in host boxes at their original hostIds.
+        let webHooks = JSVM.webSnapshotHooks
         let hostTableCount = Int(try r.readU32())
         let boxCount = Int(try r.readU32())
         hostObjects = Array(repeating: nil, count: hostTableCount)
@@ -2870,7 +2872,7 @@ private extension JSVM {
         liveHostCount = 0
         hostIdentityMap.removeAll(keepingCapacity: true)
 
-        var pendingParamsOwner: [(JSURLSearchParamsBox, UInt32)] = []
+        var pendingParamsOwner: [(AnyObject, UInt32)] = []
         for _ in 0..<boxCount {
             let hid = try r.readU32()
             let tag = try r.readU8()
@@ -2897,10 +2899,10 @@ private extension JSVM {
                 box = JSTextDecoderBox(encodingName: encName, kind: kind, fatal: fatal, ignoreBOM: ignoreBOM)
             case 3:
                 let href = try r.readString()
-                guard let urlBox = JSURLBox(input: href, base: nil) else {
-                    throw SnapshotError.corruptHeader("invalid serialized URL '\(href)'")
+                guard let hooks = webHooks else {
+                    throw SnapshotError.missingHostBinding(key: BuiltinInstallRun.web)
                 }
-                box = urlBox
+                box = try hooks.decodeHostBox(.url(href: href))
             case 4:
                 let pc = Int(try r.readU32())
                 var pairs: [(String, String)] = []
@@ -2909,30 +2911,37 @@ private extension JSVM {
                     pairs.append((try r.readString(), try r.readString()))
                 }
                 let ownerId = try r.readU32()
-                let sp = JSURLSearchParamsBox(pairs: pairs, ownerURL: nil)
+                guard let hooks = webHooks else {
+                    throw SnapshotError.missingHostBinding(key: BuiltinInstallRun.web)
+                }
+                let sp = try hooks.decodeHostBox(.urlSearchParams(pairs: pairs, ownerHostId: ownerId))
                 if ownerId != UInt32.max {
                     pendingParamsOwner.append((sp, ownerId))
                 }
                 box = sp
             case 5:
                 let ec = Int(try r.readU32())
-                let hdrs = JSHeadersBox()
-                hdrs.entries.reserveCapacity(ec)
+                var entries: [(name: String, value: String)] = []
+                entries.reserveCapacity(ec)
                 for _ in 0..<ec {
-                    hdrs.entries.append((name: try r.readString(), value: try r.readString()))
+                    entries.append((name: try r.readString(), value: try r.readString()))
                 }
-                box = hdrs
+                guard let hooks = webHooks else {
+                    throw SnapshotError.missingHostBinding(key: BuiltinInstallRun.web)
+                }
+                box = try hooks.decodeHostBox(.headers(entries: entries))
             default:
                 throw SnapshotError.corruptHeader("unknown Web host box tag \(tag)")
             }
             hostObjects[idx] = box
             liveHostCount += 1
         }
-        for (sp, ownerId) in pendingParamsOwner {
-            let idx = Int(ownerId)
-            if idx < hostObjects.count, let urlBox = hostObjects[idx] as? JSURLBox {
-                sp.ownerURL = urlBox
-                urlBox.searchParamsBox = sp
+        if let hooks = webHooks {
+            for (sp, ownerId) in pendingParamsOwner {
+                let idx = Int(ownerId)
+                if idx < hostObjects.count, let urlBox = hostObjects[idx] {
+                    hooks.linkSearchParamsOwner(sp, urlBox)
+                }
             }
         }
         // Id 0 means "no host object" (`unwrapHostObject`).

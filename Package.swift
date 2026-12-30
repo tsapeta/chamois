@@ -34,6 +34,7 @@ let cliLinkerSettings: [LinkerSetting] = enableFastBuild
 var products: [Product] = [
     .library(name: "Chamois", targets: ["Chamois"]),
     .library(name: "ChamoisRuntime", targets: ["ChamoisCore", "ChamoisVM", "ChamoisSeam"]),
+    .library(name: "ChamoisWeb", targets: ["ChamoisWeb"]),
     .library(name: "ChamoisNode", targets: ["ChamoisNode"]),
     .library(name: "ChamoisCompile", targets: ["ChamoisCompile"]),
     .library(name: "ChamoisAOT", targets: ["ChamoisAOT"]),
@@ -69,6 +70,11 @@ var targets: [Target] = [
         swiftSettings: runtimeSwiftSettings
     ),
     .target(
+        name: "ChamoisWeb",
+        dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM"],
+        swiftSettings: runtimeSwiftSettings
+    ),
+    .target(
         name: "ChamoisSeam",
         dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM"],
         swiftSettings: runtimeSwiftSettings
@@ -85,11 +91,11 @@ var targets: [Target] = [
     ),
     .target(
         name: "Chamois",
-        dependencies: ["ChamoisCore", "ChamoisVM", "ChamoisSeam", "ChamoisCompile", "ChamoisAOT"]
+        dependencies: ["ChamoisCore", "ChamoisVM", "ChamoisWeb", "ChamoisSeam", "ChamoisCompile", "ChamoisAOT"]
     ),
     .target(
         name: "ChamoisNode",
-        dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM", "Chamois"],
+        dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM", "ChamoisWeb", "Chamois"],
         swiftSettings: runtimeSwiftSettings
     ),
     .target(

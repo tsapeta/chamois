@@ -10,8 +10,8 @@ extension JSVM {
     static let symSplit = "\(JSVM.symPrefix)split"
     static let symSpecies = "\(JSVM.symPrefix)species"
 
-    static let reSourceAtomName = "\(JSVM.internalPrefix)re_src"
-    static let reFlagsAtomName = "\(JSVM.internalPrefix)re_flg"
+    @_spi(ChamoisInternal) public static let reSourceAtomName = "\(JSVM.internalPrefix)re_src"
+    @_spi(ChamoisInternal) public static let reFlagsAtomName = "\(JSVM.internalPrefix)re_flg"
     static let reIterRegExpAtomName = "\(JSVM.internalPrefix)re_iter_rx"
     static let reIterStrAtomName = "\(JSVM.internalPrefix)re_iter_str"
     static let reIterGlobalAtomName = "\(JSVM.internalPrefix)re_iter_g"
@@ -34,7 +34,8 @@ extension JSVM {
         return try allocString(s)
     }
 
-    func toJSStringUTF16(_ val: JSValue) throws -> [UInt16] {
+    @_spi(ChamoisInternal)
+    public func toJSStringUTF16(_ val: JSValue) throws -> [UInt16] {
         let sv = try toJSStringValue(val)
         return readStringUTF16(sv)
     }

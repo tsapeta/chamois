@@ -16,8 +16,9 @@ module ChamoisPodspec
     s.static_framework = true
   end
 
-  # Swift 6 modules of the runtime. Runtime pods optimize for speed (-O), while cold compiler and
-  # inspector pods pass optimize_for_size: true (-Osize) to keep Release iOS binaries smaller.
+  # Swift 6 modules of the runtime. Hot C/core/JSI pods optimize for speed (-O/-O3), while large
+  # Swift pods (ChamoisVM, ChamoisCompile, ChamoisInspector) pass optimize_for_size: true (-Osize)
+  # to keep Release iOS binaries smaller without slowing down the C interpreter/GC hot paths.
   # Release builds skip the dynamic exclusivity checks, as in `Package.swift`.
   def self.swift(s, name, summary, dependencies, optimize_for_size: false)
     common(s, name, summary)
