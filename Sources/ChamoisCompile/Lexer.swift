@@ -175,18 +175,23 @@ public enum TokenKind: Equatable, Sendable {
 
 public struct Token: Equatable, Sendable {
     public let kind: TokenKind
-    public let line: Int
-    public let col: Int
+    private let line32: Int32
+    private let col32: Int32
     public let escaped: Bool
     public let legacyStrictError: Bool
     /// The position of the first byte in the source. The lexer sets it for all tokens except the
     /// parts of a template literal after the first one.
     var offset: Int32 = 0
+    /// The position after the last byte. The lexer sets it for all tokens that can be the last token of a function.
+    var end: Int32 = 0
+
+    public var line: Int { Int(line32) }
+    public var col: Int { Int(col32) }
 
     public init(kind: TokenKind, line: Int, col: Int, escaped: Bool = false, legacyStrictError: Bool = false) {
         self.kind = kind
-        self.line = line
-        self.col = col
+        self.line32 = Int32(truncatingIfNeeded: line)
+        self.col32 = Int32(truncatingIfNeeded: col)
         self.escaped = escaped
         self.legacyStrictError = legacyStrictError
     }
@@ -861,7 +866,10 @@ public struct Lexer {
         var lastStartIdx = 0
 
         while true {
-            if lastToken < tokens.count { tokens[lastToken].offset = Int32(truncatingIfNeeded: lastStartIdx) }
+            if lastToken < tokens.count {
+                tokens[lastToken].offset = Int32(truncatingIfNeeded: lastStartIdx)
+                tokens[tokens.count - 1].end = Int32(truncatingIfNeeded: idx)
+            }
             try skipWhitespaceAndComments()
             let startIdx = idx
             lastToken = tokens.count

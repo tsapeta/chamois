@@ -156,6 +156,7 @@ extension JSCompiler {
                 generatorKind: method.generatorKind,
                 forceStrict: true,
                 homeObjectExpr: method.isStatic ? .identifier(constructorName) : .member(.identifier(constructorName), "prototype"),
+                source: method.source,
                 typeHints: method.typeHints
             )
             functionIds.append((functionId, target))

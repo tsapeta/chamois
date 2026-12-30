@@ -146,10 +146,10 @@ struct ArgumentsLinkAnalysis {
             }
             (escaped, live) = after
             everEscapes = everEscapes || outer
-        case .funcDecl(let name, let fnParams, _, let restParam, let body, _, _, _, _):
+        case .funcDecl(let name, let fnParams, _, let restParam, let body, _, _, _, _, _):
             declare(name)
             visitFunction(params: fnParams + (restParam.map { [$0] } ?? []), body: body, isArrow: false)
-        case .classDecl(let name, _, _, _, _, _):
+        case .classDecl(let name, _, _, _, _, _, _):
             declareScoped(name)
             visitClass { srVisitStmt(s, intoFunctions: true, onExpr: $0, onStmt: $1) }
         case .withStmt, .lazyBody:
@@ -391,7 +391,7 @@ struct ArgumentsLinkAnalysis {
                 if params.contains(name) { writes = true }
             case .forInStmt(_, _, let target, _, _), .forOfStmt(_, _, let target, _, _), .forAwaitOfStmt(_, _, let target, _, _):
                 if isTarget(target) { writes = true }
-            case .funcDecl(let name, let fnParams, _, let restParam, let body, _, _, _, _):
+            case .funcDecl(let name, let fnParams, _, let restParam, let body, _, _, _, _, _):
                 if params.contains(name) { writes = true }
                 functions.append((fnParams + (restParam.map { [$0] } ?? []), body))
                 return false

@@ -78,17 +78,10 @@ extension Parser {
             nextStart!.idx += 1
             nextStart!.col += 1
         }
-        setToken(
-            at: pos,
-            Token(
-                kind: newKind,
-                line: old.line,
-                col: old.col + 1,
-                escaped: false,
-                legacyStrictError: false
-            ),
-            startPos: nextStart
-        )
+        var rest = Token(kind: newKind, line: old.line, col: old.col + 1, escaped: false, legacyStrictError: false)
+        rest.offset = old.offset + 1
+        rest.end = old.end
+        setToken(at: pos, rest, startPos: nextStart)
     }
 
     @inline(__always)
@@ -1189,9 +1182,9 @@ extension Parser {
         switch stmt {
         case .varDecl(_, let name, _):
             if !name.hasPrefix("__ch_") && !name.hasPrefix("$ch_") { out.append(name) }
-        case .funcDecl(let name, _, _, _, _, _, _, _, _):
+        case .funcDecl(let name, _, _, _, _, _, _, _, _, _):
             if !name.hasPrefix("__ch_") && !name.hasPrefix("$ch_") { out.append(name) }
-        case .classDecl(let name, _, _, _, _, _):
+        case .classDecl(let name, _, _, _, _, _, _):
             if !name.hasPrefix("__ch_") && !name.hasPrefix("$ch_") { out.append(name) }
         // An array pattern declares its names in a `try` block without a scope.
         case .seq(let list), .tryCatch(let list, _, _, _, keepOuterScope: true):

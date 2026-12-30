@@ -153,7 +153,7 @@ enum ResumableFunctions {
         func onExpr(_ e: Expr) -> Bool {
             switch e {
             case .awaitExpr, .yieldExpr: found = true
-            case .classExpr(_, let superClass, _, let methods, let fields, _): visitClass(superClass, methods, fields)
+            case .classExpr(_, let superClass, _, let methods, let fields, _, _): visitClass(superClass, methods, fields)
             default: break
             }
             return !found
@@ -161,7 +161,7 @@ enum ResumableFunctions {
         func onStmt(_ s: Stmt) -> Bool {
             switch s {
             case .forAwaitOfStmt: found = true
-            case .classDecl(_, let superClass, _, let methods, let fields, _): visitClass(superClass, methods, fields)
+            case .classDecl(_, let superClass, _, let methods, let fields, _, _): visitClass(superClass, methods, fields)
             default: break
             }
             return !found
@@ -274,7 +274,7 @@ extension JSCompiler {
         guard !params.isEmpty else { return }
         var declared = Set(Self.collectHoistedVars(in: body))
         for stmt in body {
-            if case .funcDecl(let name, _, _, _, _, _, _, _, _) = stmt { declared.insert(name) }
+            if case .funcDecl(let name, _, _, _, _, _, _, _, _, _) = stmt { declared.insert(name) }
         }
         var copied = declared
         if outer.sharesParamsWithStep {

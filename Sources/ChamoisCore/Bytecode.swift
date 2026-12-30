@@ -50,6 +50,70 @@ public struct FunctionTypeHints: Equatable, Sendable {
     }
 }
 
+/// The source text of one function, as a part of a text that all functions of a module share. A copy for each
+/// function would need the size of the text again for each level of nested functions.
+/// @ref LLP 0007#source-text-of-functions -- one copy of the text for each module
+@_spi(ChamoisInternal)
+public struct SourceSlice: Sendable {
+    public final class Text: Sendable {
+        /// Has contiguous UTF-8 storage.
+        public let string: String
+
+        public init(_ string: String) {
+            var string = string
+            string.makeContiguousUTF8()
+            self.string = string
+        }
+    }
+
+    public let text: Text
+    /// UTF-8 offsets.
+    public let start: Int
+    public let end: Int
+
+    /// Returns nil when the range is not in the text.
+    public init?(_ text: Text, start: Int, end: Int) {
+        guard start >= 0, start <= end, end <= text.string.utf8.count else { return nil }
+        self.text = text
+        self.start = start
+        self.end = end
+    }
+
+    /// Calls `body` with the UTF-8 bytes of the slice. The bytes are valid only during the call.
+    public func withUTF8<R>(_ body: (UnsafeBufferPointer<UInt8>) throws -> R) rethrows -> R {
+        var string = text.string
+        return try string.withUTF8 { try body(UnsafeBufferPointer(rebasing: $0[start..<end])) }
+    }
+
+    public var string: String { withUTF8 { String(decoding: $0, as: UTF8.self) } }
+}
+
+/// The parts of source texts that the functions of a module use, for a file: one range for each text.
+@_spi(ChamoisInternal)
+public struct SourceTextRanges {
+    /// In the order of the first function that uses the text.
+    public private(set) var ranges: [(text: SourceSlice.Text, start: Int, end: Int)] = []
+    private var indexes: [ObjectIdentifier: Int] = [:]
+
+    public init(_ functions: [FunctionBytecode]) {
+        for case let slice? in functions.lazy.map(\.source) {
+            if let i = indexes[ObjectIdentifier(slice.text)] {
+                ranges[i].start = min(ranges[i].start, slice.start)
+                ranges[i].end = max(ranges[i].end, slice.end)
+            } else {
+                indexes[ObjectIdentifier(slice.text)] = ranges.count
+                ranges.append((slice.text, slice.start, slice.end))
+            }
+        }
+    }
+
+    /// The index of the text of a slice, and the offset of the slice in the range of that text.
+    public func location(of slice: SourceSlice) -> (index: Int, offset: Int) {
+        let index = indexes[ObjectIdentifier(slice.text)]!
+        return (index, slice.start - ranges[index].start)
+    }
+}
+
 /// Metadata for a top-level function skipped during `JSCompiler.compile(..., lazy: true)` and
 /// compiled on first call inside `JSVM.prepareFunctionLocked`.
 public struct LazyFunctionDesc: Equatable, Sendable {
@@ -107,7 +171,9 @@ public struct FunctionBytecode: Sendable {
     public let numICs: UInt16
     public private(set) var code: [UInt32]
     public private(set) var consts: [Double]
-    public let sourceText: String?
+    /// The source text of the function, for `Function.prototype.toString`. Not part of the content hash.
+    public var sourceText: String? { source?.string }
+    @_spi(ChamoisInternal) public var source: SourceSlice?
     /// The source positions of the statements, as an encoded `SourcePositionTable`, or empty when
     /// the function was compiled without them. They are not part of the module's content hash,
     /// so a module has the same static AOT library with and without them.
@@ -167,7 +233,7 @@ public struct FunctionBytecode: Sendable {
         self.numICs = numICs
         self.code = code
         self.consts = consts
-        self.sourceText = sourceText
+        self.source = sourceText.flatMap { SourceSlice(SourceSlice.Text($0), start: 0, end: $0.utf8.count) }
         self.positions = positions
         self.debugLocals = debugLocals
         self.paramTypeHints = paramTypeHints
@@ -325,6 +391,21 @@ public struct BytecodeModule: Sendable {
     public func withoutSourcePositions() -> BytecodeModule {
         BytecodeModule(
             functions: functions.map { $0.withoutSourcePositions() }, strings: strings, atoms: atoms,
+            entryFunctionId: entryFunctionId, contentHash: contentHash,
+            literalObjects: literalObjects, literalArrays: literalArrays,
+            literalObjEntries: literalObjEntries, literalArrEntries: literalArrEntries,
+            literalDoubles: literalDoubles,
+            lazySource: lazySource)
+    }
+
+    /// This module without the source text of its functions: `Function.prototype.toString` then gives
+    /// `function name() { [native code] }`. A module with lazy functions keeps the text that it compiles later.
+    @_spi(ChamoisInternal)
+    public func withoutSourceText() -> BytecodeModule {
+        var functions = functions
+        for i in functions.indices { functions[i].source = nil }
+        return BytecodeModule(
+            functions: functions, strings: strings, atoms: atoms,
             entryFunctionId: entryFunctionId, contentHash: contentHash,
             literalObjects: literalObjects, literalArrays: literalArrays,
             literalObjEntries: literalObjEntries, literalArrEntries: literalArrEntries,

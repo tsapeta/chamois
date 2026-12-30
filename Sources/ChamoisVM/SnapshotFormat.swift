@@ -1,6 +1,6 @@
 // @ref LLP 0006#disk-snapshots-chsnap-v1 -- Relocatable .chsnap v1 disk snapshots backed by 32-bit cage offsets, CoW mmap, and SnapshotHostBinder
 import CChamoisABI
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 import Foundation
 
 // MARK: - Public Snapshot Types & Options
@@ -1578,10 +1578,29 @@ private extension JSVM {
                 if totalConsts > 0, let cb = mod.constBuf?.baseAddress {
                     for c in 0..<totalConsts { w.writeDouble(cb[c]) }
                 }
+                let sources = SourceTextRanges(meta.functions)
+                var writtenSources = 0
                 for localId in 0..<mod.functionCount {
                     let fn = meta.functions[localId]
                     w.writeString(fn.name)
-                    w.writeOptionalString(fn.sourceText)
+                    // 0: no source text. 1: its own text (older files). 2: a part of a text of an earlier function.
+                    // 3: the same, but the text itself comes first.
+                    if let source = fn.source {
+                        let location = sources.location(of: source)
+                        if location.index == writtenSources {
+                            let range = sources.ranges[location.index]
+                            w.writeU8(3)
+                            w.writeString(SourceSlice(range.text, start: range.start, end: range.end)!.string)
+                            writtenSources += 1
+                        } else {
+                            w.writeU8(2)
+                        }
+                        w.writeU32(UInt32(location.index))
+                        w.writeU32(UInt32(location.offset))
+                        w.writeU32(UInt32(source.end - source.start))
+                    } else {
+                        w.writeU8(0)
+                    }
                     w.writeU32(fn.closureBase)
                     w.writeU16(fn.numRegs)
                     w.writeU16(fn.numParams)
@@ -2432,6 +2451,7 @@ private extension JSVM {
 
                 var functions: [FunctionBytecode] = []
                 functions.reserveCapacity(fnCount)
+                var sourceTexts: [SourceSlice.Text] = []
                 var constCounts: [Int] = []
                 constCounts.reserveCapacity(fnCount)
                 var pendingCode: [[UInt32]] = []
@@ -2444,7 +2464,23 @@ private extension JSVM {
 
                 for localId in 0..<fnCount {
                     let name = try r.readString()
-                    let srcText = try r.readOptionalString()
+                    var source: SourceSlice?
+                    switch try r.readU8() {
+                    case 0:
+                        break
+                    case 1:
+                        let text = SourceSlice.Text(try r.readString())
+                        source = SourceSlice(text, start: 0, end: text.string.utf8.count)
+                    case let kind where kind == 2 || kind == 3:
+                        if kind == 3 { sourceTexts.append(SourceSlice.Text(try r.readString())) }
+                        let index = Int(try r.readU32()), offset = Int(try r.readU32()), length = Int(try r.readU32())
+                        guard index < sourceTexts.count, let slice = SourceSlice(sourceTexts[index], start: offset, end: offset + length) else {
+                            throw SnapshotError.corruptHeader("invalid source text of a function")
+                        }
+                        source = slice
+                    case let kind:
+                        throw SnapshotError.corruptHeader("invalid kind of source text \(kind)")
+                    }
                     let closureBase = try r.readU32()
                     let numRegs = try r.readU16()
                     let numParams = try r.readU16()
@@ -2483,7 +2519,7 @@ private extension JSVM {
                     constCursor += cCount
                     constCounts.append(cCount)
 
-                    functions.append(FunctionBytecode(
+                    var function = FunctionBytecode(
                         name: name,
                         numRegs: numRegs,
                         numParams: numParams,
@@ -2499,11 +2535,12 @@ private extension JSVM {
                         numICs: numICs,
                         code: [],
                         consts: [],
-                        sourceText: srcText,
                         positions: fnPositions.count == fnCount ? fnPositions[localId] : [],
                         closureBase: closureBase,
                         lazyDesc: lazyDesc
-                    ))
+                    )
+                    function.source = source
+                    functions.append(function)
 
                     switch codeState {
                     case 0:

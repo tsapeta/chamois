@@ -1,5 +1,5 @@
 import CChamoisABI
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 import Foundation
 
 extension DynamicCodeCompiler {
@@ -64,6 +64,8 @@ public final class JSCompiler {
     var emitDebugLocals = false
     /// Parameter names that should be treated as `const` during `compileDebugEval`.
     private var debugEvalConstParams: Set<String> = []
+    /// The text of which the functions keep parts (`FunctionBytecode.source`). Without it, they have no source text.
+    var sourceText: SourceSlice.Text?
     /// Retained original source string when `lazy: true` defers top-level function bodies.
     private var lazySource: String? = nil
     private var hasLazyFunctions = false
@@ -119,6 +121,7 @@ public final class JSCompiler {
                 }
                 let stmts = try parser.parseProgram()
                 let compiler = JSCompiler(stackGuard: stack)
+                compiler.sourceText = SourceSlice.Text(parser.sourceText)
                 compiler.emitDebugStatements = debugStatements
                 compiler.emitDebugLocals = debugStatements || parser.sawDebuggerStmt
                 if enableLazy {
@@ -164,13 +167,14 @@ public final class JSCompiler {
             var parser = Parser(tokens, isTypeScript: desc.isTypeScript, source: fnSlice, stackGuard: stack)
             parser.inStrictMode = desc.isStrictEnclosing
             let compiler = JSCompiler(stackGuard: stack)
+            compiler.sourceText = SourceSlice.Text(parser.sourceText)
             compiler.currentModuleName = moduleName
             compiler.emitDebugStatements = desc.debugStatements
             compiler.emitDebugLocals = desc.debugStatements || parser.sawDebuggerStmt
             let entryId: Int
             if desc.isFuncDecl {
                 let stmt = try parser.parseFuncDecl(isAsync: false)
-                guard case .funcDecl(let fnName, let params, let formalLength, let restParam, let body, let isNonCtor, let hasNonSimple, let genKind, let typeHints) = stmt else {
+                guard case .funcDecl(let fnName, let params, let formalLength, let restParam, let body, let isNonCtor, let hasNonSimple, let genKind, let typeHints, let source) = stmt else {
                     throw CompileError.codegenError("Expected function declaration for lazy compilation")
                 }
                 entryId = try compiler.compileFunction(
@@ -185,12 +189,12 @@ public final class JSCompiler {
                     hasNonSimpleParams: hasNonSimple,
                     generatorKind: genKind,
                     forceStrict: desc.isStrictEnclosing,
-                    sourceText: fnSlice,
+                    source: source,
                     typeHints: typeHints
                 )
             } else {
                 let expr = try parser.parseFuncExpr(isAsync: false)
-                guard case .functionExpr(let fnName, let params, let formalLength, let restParam, let body, let isArrow, let isNonCtor, let isMethod, let hasExplicitName, let hasNonSimple, let genKind, _, let typeHints) = expr else {
+                guard case .functionExpr(let fnName, let params, let formalLength, let restParam, let body, let isArrow, let isNonCtor, let isMethod, let hasExplicitName, let hasNonSimple, let genKind, let source, let typeHints) = expr else {
                     throw CompileError.codegenError("Expected function expression for lazy compilation")
                 }
                 let effectiveName = name.isEmpty ? (fnName ?? "<anonymous>") : name
@@ -208,7 +212,7 @@ public final class JSCompiler {
                     generatorKind: genKind,
                     forceStrict: desc.isStrictEnclosing,
                     selfBindingName: (!isMethod && !isArrow && hasExplicitName) ? fnName : nil,
-                    sourceText: fnSlice,
+                    source: source,
                     typeHints: typeHints
                 )
             }
@@ -251,6 +255,7 @@ public final class JSCompiler {
             )
             let stmts = try parser.parseProgram(evalContext: parseCtx)
             let compiler = JSCompiler(stackGuard: stack)
+            compiler.sourceText = SourceSlice.Text(parser.sourceText)
             return try compiler.compileEvalProgram(stmts, moduleName: moduleName, context: context)
         }
     }
@@ -357,7 +362,7 @@ public final class JSCompiler {
                 }
             }
             for stmt in stmts {
-                if case .funcDecl(let fnName, _, _, _, _, _, _, _, _) = stmt,
+                if case .funcDecl(let fnName, _, _, _, _, _, _, _, _, _) = stmt,
                    !fnName.hasPrefix("__ch_") && !fnName.hasPrefix("$ch_") {
                     if context.forbiddenVarNames.contains(fnName) {
                         throw CompileError.codegenError("SyntaxError: Identifier '\(fnName)' has already been declared")
@@ -1040,7 +1045,7 @@ public final class JSCompiler {
             case .superCall(let args): args.forEach { scanNestedExpr($0) }
             case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _):
                 body.forEach { scanNestedStmt($0) }
-            case .classExpr(_, let sc, let ctor, let methods, let fields, let sbs):
+            case .classExpr(_, let sc, let ctor, let methods, let fields, let sbs, _):
                 if let sc { scanNestedExpr(sc) }
                 ctor?.body.forEach { scanNestedStmt($0) }
                 methods.forEach { m in
@@ -1089,9 +1094,9 @@ public final class JSCompiler {
                 fb?.forEach { scanNestedStmt($0) }
             case .withStmt(let obj, let b):
                 scanNestedExpr(obj); scanNestedStmt(b)
-            case .funcDecl(_, _, _, _, let body, _, _, _, _):
+            case .funcDecl(_, _, _, _, let body, _, _, _, _, _):
                 body.forEach { scanNestedStmt($0) }
-            case .classDecl(_, let sc, let ctor, let methods, let fields, let sbs):
+            case .classDecl(_, let sc, let ctor, let methods, let fields, let sbs, _):
                 if let sc { scanNestedExpr(sc) }
                 ctor?.body.forEach { scanNestedStmt($0) }
                 methods.forEach { m in
@@ -1182,7 +1187,7 @@ public final class JSCompiler {
                 args.forEach { visitExpr($0, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
             case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _):
                 body.forEach { scanNestedStmt($0) }
-            case .classExpr(_, let sc, let ctor, let methods, let fields, let sbs):
+            case .classExpr(_, let sc, let ctor, let methods, let fields, let sbs, _):
                 if let sc { visitExpr(sc, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
                 ctor?.body.forEach { scanNestedStmt($0) }
                 methods.forEach { m in
@@ -1276,10 +1281,10 @@ public final class JSCompiler {
                 hasWithOrEval = true
                 visitExpr(obj, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
                 visitStmt(b, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
-            case .funcDecl(let fname, _, _, _, let body, _, _, _, _):
+            case .funcDecl(let fname, _, _, _, let body, _, _, _, _, _):
                 disqualified.insert(fname)
                 body.forEach { scanNestedStmt($0) }
-            case .classDecl(let cname, let sc, let ctor, let methods, let fields, let sbs):
+            case .classDecl(let cname, let sc, let ctor, let methods, let fields, let sbs, _):
                 disqualified.insert(cname)
                 if let sc { visitExpr(sc, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
                 ctor?.body.forEach { scanNestedStmt($0) }
@@ -1352,7 +1357,7 @@ public final class JSCompiler {
             for s in list {
                 switch s {
                 case .varDecl(let kind, let name, _): if kind.isLexical { hide(name) }
-                case .classDecl(let name, _, _, _, _, _), .funcDecl(let name, _, _, _, _, _, _, _, _): hide(name)
+                case .classDecl(let name, _, _, _, _, _, _), .funcDecl(let name, _, _, _, _, _, _, _, _, _): hide(name)
                 case .seq(let sub), .tryCatch(let sub, _, _, _, keepOuterScope: true): hideBlockDecls(sub)
                 default: break
                 }
@@ -1516,7 +1521,7 @@ public final class JSCompiler {
                 args.forEach { scanExpr($0, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
             case .functionExpr(let name, let params, _, let restParam, let body, _, _, _, _, _, _, _, _):
                 scanNestedFunction(name: name, params: params, restParam: restParam, body: body, skipSelfBoundName: skipSelfBoundName)
-            case .classExpr(_, let superClass, let ctor, let methods, let fields, let staticBlocks):
+            case .classExpr(_, let superClass, let ctor, let methods, let fields, let staticBlocks, _):
                 if let superClass { scanExpr(superClass, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
                 if let ctor { scanMethod(ctor, skipSelfBoundName: skipSelfBoundName) }
                 methods.forEach { m in
@@ -1644,10 +1649,10 @@ public final class JSCompiler {
                 if !inNested { hasWithOrLazy = true }
                 scanExpr(obj, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
                 scanStmt(b, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
-            case .funcDecl(let fname, let params, _, let restParam, let body, _, _, _, _):
+            case .funcDecl(let fname, let params, _, let restParam, let body, _, _, _, _, _):
                 if hidden[fname] == nil { mutatedIdents.insert(fname) }
                 scanNestedFunction(params: params, restParam: restParam, body: body, skipSelfBoundName: skipSelfBoundName)
-            case .classDecl(let cname, let superClass, let ctor, let methods, let fields, let staticBlocks):
+            case .classDecl(let cname, let superClass, let ctor, let methods, let fields, let staticBlocks, _):
                 if hidden[cname] == nil { mutatedIdents.insert(cname) }
                 if let superClass { scanExpr(superClass, inNested: inNested, skipSelfBoundName: skipSelfBoundName) }
                 if let ctor { scanMethod(ctor, skipSelfBoundName: skipSelfBoundName) }
@@ -1700,7 +1705,7 @@ public final class JSCompiler {
         // referenced by itself or any earlier hoisted function (nor reassigned anywhere) is
         // already initialized before every closure that captures it, so it needs no UpvalCell.
         for s in stmts {
-            if case .funcDecl(let fname, let params, _, let restParam, let body, _, _, _, _) = s {
+            if case .funcDecl(let fname, let params, _, let restParam, let body, _, _, _, _, _) = s {
                 scanNestedFunction(params: params, restParam: restParam, body: body, skipSelfBoundName: nil)
                 let canUnbox = !hasParamSplit
                     && !paramNames.contains(fname)
@@ -1716,7 +1721,7 @@ public final class JSCompiler {
         func prescanHoistedFuncs(_ list: [Stmt], skipTopFuncDecls: Bool) {
             func visit(_ s: Stmt) {
                 switch s {
-                case .funcDecl(let fname, let params, _, let restParam, let body, _, _, _, _):
+                case .funcDecl(let fname, let params, _, let restParam, let body, _, _, _, _, _):
                     if skipTopFuncDecls { return }
                     mutatedIdents.insert(fname)
                     scanNestedFunction(params: params, restParam: restParam, body: body, skipSelfBoundName: nil)
@@ -1845,7 +1850,7 @@ public final class JSCompiler {
             case .superCall(let args): args.forEach { collectIdentsExpr($0, excluding: excluding, into: &out) }
             case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _):
                 body.forEach { collectIdentsStmt($0, excluding: excluding, into: &out) }
-            case .classExpr(_, let sc, let ctor, let methods, let fields, let sbs):
+            case .classExpr(_, let sc, let ctor, let methods, let fields, let sbs, _):
                 if let sc { collectIdentsExpr(sc, excluding: excluding, into: &out) }
                 ctor?.body.forEach { collectIdentsStmt($0, excluding: excluding, into: &out) }
                 methods.forEach { m in
@@ -1899,9 +1904,9 @@ public final class JSCompiler {
             case .withStmt(let obj, let b):
                 collectIdentsExpr(obj, excluding: excluding, into: &out)
                 collectIdentsStmt(b, excluding: excluding, into: &out)
-            case .funcDecl(_, _, _, _, let body, _, _, _, _):
+            case .funcDecl(_, _, _, _, let body, _, _, _, _, _):
                 body.forEach { collectIdentsStmt($0, excluding: excluding, into: &out) }
-            case .classDecl(_, let sc, let ctor, let methods, let fields, let sbs):
+            case .classDecl(_, let sc, let ctor, let methods, let fields, let sbs, _):
                 if let sc { collectIdentsExpr(sc, excluding: excluding, into: &out) }
                 ctor?.body.forEach { collectIdentsStmt($0, excluding: excluding, into: &out) }
                 methods.forEach { m in
@@ -1947,7 +1952,7 @@ public final class JSCompiler {
                 case .superCall(let args): args.forEach(scanE)
                 case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _):
                     body.forEach { collectIdentsStmt($0, excluding: nil, into: &out) }
-                case .classExpr(_, let sc, let ctor, let methods, let fields, let sbs):
+                case .classExpr(_, let sc, let ctor, let methods, let fields, let sbs, _):
                     if let sc { scanE(sc) }
                     ctor?.body.forEach { collectIdentsStmt($0, excluding: nil, into: &out) }
                     methods.forEach { m in
@@ -1984,9 +1989,9 @@ public final class JSCompiler {
                 case .tryCatch(let tb, _, let cb, let fb, _):
                     tb.forEach(scanS); cb?.forEach(scanS); fb?.forEach(scanS)
                 case .withStmt(let o, let b): scanE(o); scanS(b)
-                case .funcDecl(_, _, _, _, let body, _, _, _, _):
+                case .funcDecl(_, _, _, _, let body, _, _, _, _, _):
                     body.forEach { collectIdentsStmt($0, excluding: nil, into: &out) }
-                case .classDecl(_, let sc, let ctor, let methods, let fields, let sbs):
+                case .classDecl(_, let sc, let ctor, let methods, let fields, let sbs, _):
                     if let sc { scanE(sc) }
                     ctor?.body.forEach { collectIdentsStmt($0, excluding: nil, into: &out) }
                     methods.forEach { m in
@@ -2078,7 +2083,7 @@ public final class JSCompiler {
             case .superCall(let args): args.forEach { visitExpr($0, state: &state) }
             case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _):
                 body.forEach { collectIdentsStmt($0, excluding: selfBoundName, into: &state) }
-            case .classExpr(_, let sc, let ctor, let methods, let fields, let sbs):
+            case .classExpr(_, let sc, let ctor, let methods, let fields, let sbs, _):
                 if let sc { visitExpr(sc, state: &state) }
                 ctor?.body.forEach { collectIdentsStmt($0, excluding: nil, into: &state) }
                 methods.forEach { m in
@@ -2452,7 +2457,7 @@ public final class JSCompiler {
                 return false
             case .funcDecl:
                 return false
-            case .classDecl(let cname, let sc, let ctor, let methods, let fields, let sbs):
+            case .classDecl(let cname, let sc, let ctor, let methods, let fields, let sbs, _):
                 if let sc { visitExpr(sc, state: &state) }
                 ctor?.body.forEach { collectIdentsStmt($0, excluding: nil, into: &state) }
                 methods.forEach { m in
@@ -2525,7 +2530,7 @@ public final class JSCompiler {
             case .superCall(let args): return args.contains(where: scanExpr)
             case .functionExpr(_, _, _, _, let body, let isArrow, _, _, _, _, _, _, _):
                 return isArrow ? body.contains(where: scanStmt) : false
-            case .classExpr(_, let superClass, _, let methods, let fields, _):
+            case .classExpr(_, let superClass, _, let methods, let fields, _, _):
                 if let superClass, scanExpr(superClass) { return true }
                 if methods.contains(where: { $0.keyExpr.map(scanExpr) ?? false }) { return true }
                 return fields.contains(where: { $0.keyExpr.map(scanExpr) ?? false })
@@ -2562,7 +2567,7 @@ public final class JSCompiler {
                 return tb.contains(where: scanStmt) || (cb?.contains(where: scanStmt) ?? false) || (fb?.contains(where: scanStmt) ?? false)
             case .withStmt(let obj, let b):
                 return scanExpr(obj) || scanStmt(b)
-            case .classDecl(_, let superClass, _, let methods, let fields, _):
+            case .classDecl(_, let superClass, _, let methods, let fields, _, _):
                 if let superClass, scanExpr(superClass) { return true }
                 if methods.contains(where: { $0.keyExpr.map(scanExpr) ?? false }) { return true }
                 return fields.contains(where: { $0.keyExpr.map(scanExpr) ?? false })
@@ -2702,7 +2707,7 @@ public final class JSCompiler {
                 return scanExpr(spec, inArrow: inArrow) || (opt.map { scanExpr($0, inArrow: inArrow) } ?? false)
             case .functionExpr(_, _, _, _, let body, let isArrowFn, _, _, _, _, _, _, _):
                 return isArrowFn ? body.contains { scanStmt($0, inArrow: true) } : false
-            case .classExpr(_, let superClass, _, let methods, let fields, _):
+            case .classExpr(_, let superClass, _, let methods, let fields, _, _):
                 if let superClass, scanExpr(superClass, inArrow: inArrow) { return true }
                 if methods.contains(where: { $0.keyExpr.map { scanExpr($0, inArrow: inArrow) } ?? false }) { return true }
                 return fields.contains(where: { $0.keyExpr.map { scanExpr($0, inArrow: inArrow) } ?? false })
@@ -2744,7 +2749,7 @@ public final class JSCompiler {
                        (fb?.contains { scanStmt($0, inArrow: inArrow) } ?? false)
             case .withStmt(let obj, let b):
                 return scanExpr(obj, inArrow: inArrow) || scanStmt(b, inArrow: inArrow)
-            case .classDecl(_, let superClass, _, let methods, let fields, _):
+            case .classDecl(_, let superClass, _, let methods, let fields, _, _):
                 if let superClass, scanExpr(superClass, inArrow: inArrow) { return true }
                 if methods.contains(where: { $0.keyExpr.map { scanExpr($0, inArrow: inArrow) } ?? false }) { return true }
                 return fields.contains(where: { $0.keyExpr.map { scanExpr($0, inArrow: inArrow) } ?? false })
@@ -2804,7 +2809,7 @@ public final class JSCompiler {
             case .dynamicImport(let spec, let opt, _):
                 scanExpr(spec, inLoop: inLoop)
                 if let opt { scanExpr(opt, inLoop: inLoop) }
-            case .classExpr(_, let superClass, _, let methods, let fields, _):
+            case .classExpr(_, let superClass, _, let methods, let fields, _, _):
                 if let superClass { scanExpr(superClass, inLoop: inLoop) }
                 for m in methods { if let k = m.keyExpr { scanExpr(k, inLoop: inLoop) } }
                 for f in fields { if let k = f.keyExpr { scanExpr(k, inLoop: inLoop) } }
@@ -2851,7 +2856,7 @@ public final class JSCompiler {
                 if let fb { for x in fb { scanStmt(x, inLoop: inLoop) } }
             case .withStmt(let obj, let b):
                 scanExpr(obj, inLoop: inLoop); scanStmt(b, inLoop: inLoop)
-            case .classDecl(_, let superClass, _, let methods, let fields, _):
+            case .classDecl(_, let superClass, _, let methods, let fields, _, _):
                 if let superClass { scanExpr(superClass, inLoop: inLoop) }
                 for m in methods { if let k = m.keyExpr { scanExpr(k, inLoop: inLoop) } }
                 for f in fields { if let k = f.keyExpr { scanExpr(k, inLoop: inLoop) } }
@@ -2913,7 +2918,7 @@ public final class JSCompiler {
                 return args.contains(where: scanExpr)
             case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _):
                 return recurseIntoFunctions && body.contains(where: scanStmt)
-            case .classExpr(_, let superClass, let ctor, let methods, let fields, let staticBlocks):
+            case .classExpr(_, let superClass, let ctor, let methods, let fields, let staticBlocks, _):
                 if let superClass, scanExpr(superClass) { return true }
                 if methods.contains(where: { $0.keyExpr.map(scanExpr) ?? false }) { return true }
                 if fields.contains(where: { $0.keyExpr.map(scanExpr) ?? false }) { return true }
@@ -2963,9 +2968,9 @@ public final class JSCompiler {
                 return tb.contains(where: scanStmt) || (cb?.contains(where: scanStmt) ?? false) || (fb?.contains(where: scanStmt) ?? false)
             case .withStmt(let obj, let b):
                 return scanExpr(obj) || scanStmt(b)
-            case .funcDecl(_, _, _, _, let body, _, _, _, _):
+            case .funcDecl(_, _, _, _, let body, _, _, _, _, _):
                 return recurseIntoFunctions && body.contains(where: scanStmt)
-            case .classDecl(_, let superClass, let ctor, let methods, let fields, let staticBlocks):
+            case .classDecl(_, let superClass, let ctor, let methods, let fields, let staticBlocks, _):
                 if let superClass, scanExpr(superClass) { return true }
                 if methods.contains(where: { $0.keyExpr.map(scanExpr) ?? false }) { return true }
                 if fields.contains(where: { $0.keyExpr.map(scanExpr) ?? false }) { return true }
@@ -3032,7 +3037,7 @@ public final class JSCompiler {
         selfBindingName: String? = nil,
         inClassField: Bool = false,
         evalContext: EvalCompileContext? = nil,
-        sourceText: String? = nil,
+        source: SourceSpan? = nil,
         typeHints: FunctionTypeHints? = nil,
         debugEvalWriteback: Bool = false
     ) throws -> Int {
@@ -3072,7 +3077,6 @@ public final class JSCompiler {
                 numICs: 0,
                 code: [],
                 consts: [],
-                sourceText: nil,
                 positions: [],
                 paramTypeHints: typeHints?.params ?? [],
                 returnTypeHint: typeHints?.returnType ?? .any,
@@ -3114,7 +3118,7 @@ public final class JSCompiler {
                     selfBindingName: selfBindingName,
                     inClassField: inClassField,
                     evalContext: evalContext,
-                    sourceText: sourceText,
+                    source: source,
                     typeHints: typeHints,
                     debugEvalWriteback: debugEvalWriteback,
                     reservesLongJumps: reservesLongJumps
@@ -3163,7 +3167,7 @@ public final class JSCompiler {
         selfBindingName: String? = nil,
         inClassField: Bool = false,
         evalContext: EvalCompileContext? = nil,
-        sourceText: String? = nil,
+        source: SourceSpan? = nil,
         typeHints: FunctionTypeHints? = nil,
         debugEvalWriteback: Bool = false,
         reservesLongJumps: Bool = false
@@ -3479,7 +3483,7 @@ public final class JSCompiler {
             }
             try preRegisterLexDecls(in: bodyStmts, fb: fb)
             for stmt in bodyStmts {
-                if case .funcDecl(let fnName, _, _, _, _, _, _, _, _) = stmt {
+                if case .funcDecl(let fnName, _, _, _, _, _, _, _, _, _) = stmt {
                     if isStrict && (fnName == "eval" || fnName == "arguments") {
                         throw CompileError.codegenError("SyntaxError: Unexpected eval or arguments in strict mode")
                     }
@@ -3536,7 +3540,7 @@ public final class JSCompiler {
                 fb.topLevelTdzNames.insert(lexName)
             }
             for stmt in body {
-                if case .funcDecl(let fnName, _, _, _, _, _, _, _, _) = stmt {
+                if case .funcDecl(let fnName, _, _, _, _, _, _, _, _, _) = stmt {
                     if isStrict && (fnName == "eval" || fnName == "arguments") {
                         throw CompileError.codegenError("SyntaxError: Unexpected eval or arguments in strict mode")
                     }
@@ -3571,7 +3575,7 @@ public final class JSCompiler {
             var evalFuncNames: [String] = []
             var seenFunc: Set<String> = []
             for stmt in body {
-                if case .funcDecl(let fnName, _, _, _, _, _, _, _, _) = stmt {
+                if case .funcDecl(let fnName, _, _, _, _, _, _, _, _, _) = stmt {
                     if !fnName.hasPrefix("__ch_") && !fnName.hasPrefix("$ch_") && seenFunc.insert(fnName).inserted {
                         evalFuncNames.append(fnName)
                     }
@@ -3634,7 +3638,7 @@ public final class JSCompiler {
                 if case .varDecl(let k, let n, _) = stmt, k != .varKind, n == selfName {
                     shadowedLexically = true; break
                 }
-                if case .classDecl(let n, _, _, _, _, _) = stmt, n == selfName {
+                if case .classDecl(let n, _, _, _, _, _, _) = stmt, n == selfName {
                     shadowedLexically = true; break
                 }
             }
@@ -3780,12 +3784,15 @@ public final class JSCompiler {
             numICs: fb.numICs,
             code: fb.code,
             consts: fb.consts,
-            sourceText: sourceText,
             positions: SourcePositionTable.encode(fb.positions),
             debugLocals: encodedDebugLocals,
             paramTypeHints: typeHints?.params ?? [],
             returnTypeHint: typeHints?.returnType ?? .any
         )
+
+        if let source, let sourceText {
+            functions[fnId].source = SourceSlice(sourceText, start: Int(source.start), end: Int(source.end))
+        }
 
         upvalueTables[fnId] = fb.upvalues
         closureTargets[fnId] = fb.closureTargets
@@ -3798,7 +3805,7 @@ public final class JSCompiler {
     @inline(never)
     private func declareHoistedFunctions(in body: [Stmt], isStrict: Bool, isTopLevel: Bool, fb: FuncBuilder) throws {
         for stmt in body {
-            if case .funcDecl(let fnName, _, _, _, _, _, _, _, _) = stmt {
+            if case .funcDecl(let fnName, _, _, _, _, _, _, _, _, _) = stmt {
                 if isStrict && (fnName == "eval" || fnName == "arguments") {
                     throw CompileError.codegenError("SyntaxError: Unexpected eval or arguments in strict mode")
                 }
@@ -3841,7 +3848,7 @@ public final class JSCompiler {
         }
         hoistedVars.forEach(consider)
         for stmt in body {
-            if case .funcDecl(let name, _, _, _, _, _, _, _, _) = stmt { consider(name) }
+            if case .funcDecl(let name, _, _, _, _, _, _, _, _, _) = stmt { consider(name) }
         }
         // Compiler temporaries (`__ch_`, `$ch_`) stay in registers, but they still count.
         var temps: Set<String> = []
@@ -3882,7 +3889,7 @@ public final class JSCompiler {
                 if k.isLexical && (!name.hasPrefix("__ch_") || name.hasPrefix("__ch_def")) && !name.hasPrefix("$ch_") {
                     if seen.insert(name).inserted { out.append((name, k)) }
                 }
-            case .classDecl(let name, _, _, _, _, _):
+            case .classDecl(let name, _, _, _, _, _, _):
                 if (!name.hasPrefix("__ch_") || name.hasPrefix("__ch_def")) && !name.hasPrefix("$ch_") {
                     if seen.insert(name).inserted { out.append((name, .letKind)) }
                 }
@@ -3937,7 +3944,7 @@ public final class JSCompiler {
         let isGlobalScope = (fb.isTopLevel || fb.evalVarMode == .globalSloppy || fb.evalVarMode == .localSloppy) && fb.scopeDepth == 0
         if !isGlobalScope {
             for s in stmts {
-                if case .funcDecl(let fnName, _, _, _, _, _, _, _, _) = s {
+                if case .funcDecl(let fnName, _, _, _, _, _, _, _, _, _) = s {
                     if fb.lookupLocalIndexAtCurrentDepth(fnName) == nil {
                         let r = try fb.allocReg()
                         let boxed = fb.shouldBox(fnName)
@@ -3978,7 +3985,7 @@ public final class JSCompiler {
                     }
                     varNames.insert(name)
                 }
-            case .classDecl(let name, _, _, _, _, _):
+            case .classDecl(let name, _, _, _, _, _, _):
                 if !lexNames.insert(name).inserted || varNames.contains(name) || paramNames.contains(name) {
                     throw CompileError.codegenError("SyntaxError: Identifier '\(name)' has already been declared")
                 }
@@ -4538,7 +4545,7 @@ public final class JSCompiler {
         case .tryCatch(let tryBody, let catchVar, let catchBody, let finallyBody, let keepOuterScope):
             try emitTryCatchStmt(tryBody: tryBody, catchVar: catchVar, catchBody: catchBody, finallyBody: finallyBody, keepOuterScope: keepOuterScope, fb: fb, completionReg: completionReg, savedReg: savedReg)
 
-        case .funcDecl(let name, let params, let formalLength, let restParam, let body, let isNonConstructor, let hasNonSimpleParams, let generatorKind, let typeHints):
+        case .funcDecl(let name, let params, let formalLength, let restParam, let body, let isNonConstructor, let hasNonSimpleParams, let generatorKind, let typeHints, let source):
             if fb.isStrict && (name == "eval" || name == "arguments") {
                 throw CompileError.codegenError("SyntaxError: Unexpected eval or arguments in strict mode")
             }
@@ -4555,6 +4562,7 @@ public final class JSCompiler {
                 hasNonSimpleParams: hasNonSimpleParams,
                 generatorKind: generatorKind,
                 homeObjectExpr: name.hasPrefix("$ch_") ? fb.homeObjectExpr : nil,
+                source: source,
                 typeHints: typeHints
             )
             let clReg = try fb.allocReg()
@@ -4594,12 +4602,12 @@ public final class JSCompiler {
             }
             fb.nextReg = savedReg
 
-        case .classDecl(let name, let superClass, let ctor, let methods, let fields, let staticBlocks):
+        case .classDecl(let name, let superClass, let ctor, let methods, let fields, let staticBlocks, let source):
             if fb.isStrict && (name == "eval" || name == "arguments") {
                 throw CompileError.codegenError("SyntaxError: Unexpected eval or arguments in strict mode")
             }
             let ctorReg = try fb.allocReg()
-            try emitClassValue(name: name, superClass: superClass, ctor: ctor, methods: methods, fields: fields, staticBlocks: staticBlocks, into: ctorReg, fb: fb)
+            try emitClassValue(name: name, superClass: superClass, ctor: ctor, methods: methods, fields: fields, staticBlocks: staticBlocks, source: source, into: ctorReg, fb: fb)
             if fb.isTopLevel && fb.scopeDepth == 0 {
                 let tmp = try fb.allocReg()
                 let base = try fb.allocContiguous(4)
@@ -4641,6 +4649,7 @@ public final class JSCompiler {
         methods: [ClassMethod],
         fields: [ClassField],
         staticBlocks: [[Stmt]],
+        source: SourceSpan?,
         into ctorReg: UInt8,
         fb: FuncBuilder
     ) throws {
@@ -4774,6 +4783,7 @@ public final class JSCompiler {
             homeObjectExpr: instHomeObj,
             derivedFieldInitStmts: superClass != nil ? instInitStmts : [],
             currentClassCtorName: clsBinding,
+            source: source,
             typeHints: ctor?.typeHints
         )
         try emitNewClosure(fnId: ctorFnId, into: ctorReg, fb: fb)
@@ -4823,6 +4833,7 @@ public final class JSCompiler {
                 generatorKind: m.generatorKind,
                 forceStrict: true,
                 homeObjectExpr: homeObj,
+                source: m.source,
                 typeHints: m.typeHints
             )
             let mReg = try fb.allocReg()
@@ -6320,7 +6331,7 @@ public final class JSCompiler {
 
     private func emitObjMethodOrExpr(_ expr: Expr, into dst: UInt8, homeObjExpr: Expr?, fb: FuncBuilder) throws {
         if let homeObjExpr,
-           case .functionExpr(let name, let params, let formalLength, let restParam, let body, let isArrow, let isNonCtor, true, _, let hasNonSimple, let genKind, let srcText, let typeHints) = expr {
+           case .functionExpr(let name, let params, let formalLength, let restParam, let body, let isArrow, let isNonCtor, true, _, let hasNonSimple, let genKind, let source, let typeHints) = expr {
             let fnId = try compileFunction(
                 name: name ?? "<anonymous>",
                 params: params,
@@ -6335,7 +6346,7 @@ public final class JSCompiler {
                 generatorKind: genKind,
                 homeObjectExpr: homeObjExpr,
                 selfBindingName: nil,
-                sourceText: srcText,
+                source: source,
                 typeHints: typeHints
             )
             try emitNewClosure(fnId: fnId, into: dst, fb: fb)
@@ -6656,13 +6667,13 @@ public final class JSCompiler {
         case .functionExpr:
             try emitFunctionExpr(expr, overrideSelfBindingName: nil, into: dst, fb: fb)
 
-        case .classExpr(let name, let superClass, let ctor, let methods, let fields, let staticBlocks):
-            try emitClassValue(name: name, superClass: superClass, ctor: ctor, methods: methods, fields: fields, staticBlocks: staticBlocks, into: dst, fb: fb)
+        case .classExpr(let name, let superClass, let ctor, let methods, let fields, let staticBlocks, let source):
+            try emitClassValue(name: name, superClass: superClass, ctor: ctor, methods: methods, fields: fields, staticBlocks: staticBlocks, source: source, into: dst, fb: fb)
         }
     }
 
     private func emitFunctionExpr(_ expr: Expr, overrideSelfBindingName: String?, into dst: UInt8, fb: FuncBuilder) throws {
-        guard case .functionExpr(let name, let params, let formalLength, let restParam, let body, let isArrow, let isNonConstructor, let isMethod, let hasExplicitName, let hasNonSimpleParams, let generatorKind, let srcText, let typeHints) = expr else {
+        guard case .functionExpr(let name, let params, let formalLength, let restParam, let body, let isArrow, let isNonConstructor, let isMethod, let hasExplicitName, let hasNonSimpleParams, let generatorKind, let source, let typeHints) = expr else {
             try emitExpr(expr, into: dst, fb: fb)
             return
         }
@@ -6687,7 +6698,7 @@ public final class JSCompiler {
             derivedFieldInitStmts: isArrow ? fb.derivedFieldInitStmts : [],
             currentClassCtorName: isArrow ? fb.currentClassCtorName : nil,
             selfBindingName: selfName,
-            sourceText: srcText,
+            source: source,
             typeHints: typeHints
         )
         try emitNewClosure(fnId: fnId, into: dst, fb: fb)
@@ -7396,7 +7407,7 @@ public final class JSCompiler {
                     switch v {
                     case .functionExpr(_, _, _, _, _, _, _, _, let hasExplicitName, _, _, _, _):
                         return !hasExplicitName
-                    case .classExpr(let clsName, _, _, _, _, _):
+                    case .classExpr(let clsName, _, _, _, _, _, _):
                         return clsName == nil || clsName!.isEmpty
                     default:
                         return false

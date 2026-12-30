@@ -173,6 +173,7 @@ final class JSXTokenStream {
                 var (tok, tokStart) = try lexer.nextTokenWithStart(prevTokens: tokens)
                 tok.offset = Int32(truncatingIfNeeded: tokStart.idx)
                 let postPos = lexer.position
+                tok.end = Int32(truncatingIfNeeded: postPos.idx)
                 tokens.append(tok)
                 spans.append(Span(start: tokStart, end: postPos))
             } catch let err as CompileError {
@@ -229,6 +230,9 @@ final class JSXTokenStream {
     @discardableResult
     func appendSyntheticToken(_ tok: Token, start: Lexer.Position, end: Lexer.Position) -> Int {
         let idx = tokens.count
+        var tok = tok
+        tok.offset = Int32(truncatingIfNeeded: start.idx)
+        tok.end = Int32(truncatingIfNeeded: end.idx)
         tokens.append(tok)
         spans.append(Span(start: start, end: end))
         return idx

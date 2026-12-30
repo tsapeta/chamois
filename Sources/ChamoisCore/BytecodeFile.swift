@@ -926,6 +926,19 @@ public final class MappedBytecodeImage: @unchecked Sendable {
         for i in 0..<atomCount {
             atoms.append(String(decoding: try atomUTF8Span(at: i), as: UTF8.self))
         }
+        // The functions share one copy of the source text. In the file, their texts overlap or are next to each other.
+        var sourceStart = utf8BlobSize, sourceEnd = 0
+        for i in 0..<functionCount {
+            let d = funcDesc(at: i)
+            guard d.flags.contains(.hasSourceText), Int(d.sourceOff) + Int(d.sourceLen) <= utf8BlobSize else { continue }
+            sourceStart = min(sourceStart, Int(d.sourceOff))
+            sourceEnd = max(sourceEnd, Int(d.sourceOff) + Int(d.sourceLen))
+        }
+        var sourceText: SourceSlice.Text?
+        if sourceStart <= sourceEnd {
+            let bytes = UnsafeBufferPointer(start: utf8BlobPtr.advanced(by: sourceStart), count: sourceEnd - sourceStart)
+            sourceText = SourceSlice.Text(String(decoding: bytes, as: UTF8.self))
+        }
         var functions: [FunctionBytecode] = []
         functions.reserveCapacity(functionCount)
         for i in 0..<functionCount {
@@ -955,18 +968,7 @@ public final class MappedBytecodeImage: @unchecked Sendable {
             }
             let nameSpan = UnsafeBufferPointer(start: utf8BlobPtr.advanced(by: Int(d.nameOff)), count: Int(d.nameLen))
             let name = d.nameLen > 0 ? String(decoding: nameSpan, as: UTF8.self) : ""
-            let sourceText: String?
-            if d.flags.contains(.hasSourceText) {
-                if d.sourceLen == 0 {
-                    sourceText = ""
-                } else {
-                    let sSpan = UnsafeBufferPointer(start: utf8BlobPtr.advanced(by: Int(d.sourceOff)), count: Int(d.sourceLen))
-                    sourceText = String(decoding: sSpan, as: UTF8.self)
-                }
-            } else {
-                sourceText = nil
-            }
-            functions.append(FunctionBytecode(
+            var function = FunctionBytecode(
                 name: name,
                 numRegs: d.numRegs,
                 numParams: d.numParams,
@@ -982,10 +984,14 @@ public final class MappedBytecodeImage: @unchecked Sendable {
                 numICs: d.numICs,
                 code: code,
                 consts: consts,
-                sourceText: sourceText,
                 positions: functionPositions(at: i).map { [UInt8]($0) } ?? [],
                 debugLocals: functionDebugLocals(at: i).map { [UInt8]($0) } ?? []
-            ).withClosureBase(d.closureBase))
+            ).withClosureBase(d.closureBase)
+            if d.flags.contains(.hasSourceText), let sourceText {
+                let start = Int(d.sourceOff) - sourceStart
+                function.source = SourceSlice(sourceText, start: start, end: start + Int(d.sourceLen))
+            }
+            functions.append(function)
         }
         var litObjs: [LiteralObjectDesc] = []
         if litObjCount > 0, let p = litObjsPtr {
@@ -1180,8 +1186,9 @@ extension BytecodeModule {
         for s in strings { estUtf8 += s.utf8.count }
         for fn in functions {
             estUtf8 += fn.name.utf8.count
-            if let src = fn.sourceText { estUtf8 += src.utf8.count }
         }
+        let sourceRanges = SourceTextRanges(functions)
+        for range in sourceRanges.ranges { estUtf8 += range.end - range.start }
         utf8Blob.reserveCapacity(estUtf8)
 
         @inline(__always)
@@ -1239,11 +1246,18 @@ extension BytecodeModule {
             }
         }
 
+        // Each source text is in the blob one time. The texts of nested functions overlap.
+        let sourceOffsets = sourceRanges.ranges.map { range in
+            let offset = utf8Blob.count
+            SourceSlice(range.text, start: range.start, end: range.end)!.withUTF8 { utf8Blob.append(contentsOf: $0) }
+            return offset
+        }
         var sourceEntries: [(UInt32, UInt32)] = []
         sourceEntries.reserveCapacity(functions.count)
         for fn in functions {
-            if let src = fn.sourceText {
-                sourceEntries.append(appendUTF8(src))
+            if let source = fn.source {
+                let location = sourceRanges.location(of: source)
+                sourceEntries.append((UInt32(sourceOffsets[location.index] + location.offset), UInt32(source.end - source.start)))
             } else {
                 sourceEntries.append((UInt32.max, 0))
             }
@@ -1279,7 +1293,7 @@ extension BytecodeModule {
         var largeDescs: [PreparedLargeDesc] = []
         for (i, fn) in functions.enumerated() {
             var flags = MappedBytecodeImage.FunctionFlags(fn)
-            if fn.sourceText != nil { flags.insert(.hasSourceText) }
+            if fn.source != nil { flags.insert(.hasSourceText) }
 
             let cwOff = UInt32(compactCodeBlob.count)
             if !fn.code.isEmpty {
@@ -1315,7 +1329,7 @@ extension BytecodeModule {
                 fn.numUpvalues < 64 &&
                 fn.numICs <= 0xFF &&
                 fn.generatorKind < 4 &&
-                fn.sourceText == nil &&
+                fn.source == nil &&
                 (flags.rawValue & 0x80) == 0
 
             if fitsSmall {

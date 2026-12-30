@@ -91,11 +91,11 @@ private struct ScalarReplacementPass {
             switch st {
             case .varDecl(_, let name, _):
                 declCount[name, default: 0] += 1
-            case .funcDecl(let name, _, _, _, _, _, _, _, _):
+            case .funcDecl(let name, _, _, _, _, _, _, _, _, _):
                 declCount[name, default: 0] += 1
                 srDeepNamesStmt(st, into: &nestedNames)
                 return false
-            case .classDecl(let name, _, _, _, _, _):
+            case .classDecl(let name, _, _, _, _, _, _):
                 declCount[name, default: 0] += 1
                 srDeepNamesStmt(st, into: &nestedNames)
                 return false
@@ -328,7 +328,7 @@ private func srAddNames(_ e: Expr, into names: inout Set<String>) {
         if let name { names.insert(name) }
         for p in params { names.insert(p) }
         if let rest { names.insert(rest) }
-    case .classExpr(let name, _, let ctor, let methods, _, _):
+    case .classExpr(let name, _, let ctor, let methods, _, _, _):
         if let name { names.insert(name) }
         for m in (ctor.map { [$0] } ?? []) + methods {
             for p in m.params { names.insert(p) }
@@ -343,11 +343,11 @@ private func srAddDeclaredNames(_ st: Stmt, into acc: inout Set<String>) {
     switch st {
     case .varDecl(_, let name, _):
         acc.insert(name)
-    case .funcDecl(let name, let params, _, let rest, _, _, _, _, _):
+    case .funcDecl(let name, let params, _, let rest, _, _, _, _, _, _):
         acc.insert(name)
         for p in params { acc.insert(p) }
         if let rest { acc.insert(rest) }
-    case .classDecl(let name, _, let ctor, let methods, _, _):
+    case .classDecl(let name, _, let ctor, let methods, _, _, _):
         acc.insert(name)
         for m in (ctor.map { [$0] } ?? []) + methods {
             for p in m.params { acc.insert(p) }
@@ -406,7 +406,7 @@ func srVisitExpr(_ e: Expr, intoFunctions: Bool, onExpr: (Expr) -> Bool, onStmt:
         v(spec); if let opts { v(opts) }
     case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _):
         if intoFunctions { body.forEach(vs) }
-    case .classExpr(_, let sup, let ctor, let methods, let fields, let blocks):
+    case .classExpr(_, let sup, let ctor, let methods, let fields, let blocks, _):
         if intoFunctions { srVisitClass(sup, ctor, methods, fields, blocks, v, vs) }
     }
 }
@@ -466,9 +466,9 @@ func srVisitStmt(_ s: Stmt, intoFunctions: Bool, onExpr: (Expr) -> Bool, onStmt:
         fb?.forEach(vs)
     case .withStmt(let o, let b):
         v(o); vs(b)
-    case .funcDecl(_, _, _, _, let body, _, _, _, _):
+    case .funcDecl(_, _, _, _, let body, _, _, _, _, _):
         if intoFunctions { body.forEach(vs) }
-    case .classDecl(_, let sup, let ctor, let methods, let fields, let blocks):
+    case .classDecl(_, let sup, let ctor, let methods, let fields, let blocks, _):
         if intoFunctions { srVisitClass(sup, ctor, methods, fields, blocks, v, vs) }
     }
 }

@@ -156,19 +156,18 @@ public struct Parser {
         self.sourceText = Self.contiguous(source)
     }
 
-    /// `sliceSource` needs constant time access to the bytes, which a string from `NSString` does not have.
+    /// `SourceSlice` needs constant time access to the bytes, which a string from `NSString` does not have.
     private static func contiguous(_ source: String) -> String {
         var source = source
         source.makeContiguousUTF8()
         return source
     }
 
-    /// The source text from `first` to `last`, which is a token of one byte.
-    private func sliceSource(from first: Token, through last: Token) -> String? {
-        let utf8 = sourceText.utf8
-        guard first.offset <= last.offset, Int(last.offset) < utf8.count else { return nil }
-        let start = utf8.index(utf8.startIndex, offsetBy: Int(first.offset))
-        return String(decoding: utf8[start...utf8.index(start, offsetBy: Int(last.offset - first.offset))], as: UTF8.self)
+    /// The place of a function or class in the source: from the token `first` to the last token that the parser read.
+    func sourceSpan(from first: Token) -> SourceSpan? {
+        let end = previous.end
+        guard first.offset >= 0, first.offset < end else { return nil }
+        return SourceSpan(start: UInt32(first.offset), end: UInt32(end))
     }
 
     @inline(__always)
@@ -343,13 +342,13 @@ public struct Parser {
                         throw CompileError.parseError("Identifier '\(name)' has already been declared", line, col)
                     }
                 }
-            case .classDecl(let name, _, _, _, _, _):
+            case .classDecl(let name, _, _, _, _, _, _):
                 if !isSynthetic(name) {
                     if !lexNames.insert(name).inserted || blockFuncNames.contains(name) {
                         throw CompileError.parseError("Identifier '\(name)' has already been declared", line, col)
                     }
                 }
-            case .funcDecl(let name, _, _, _, _, _, _, let genKind, _):
+            case .funcDecl(let name, _, _, _, _, _, _, let genKind, _, _):
                 if !isFunctionOrScript && !isSynthetic(name) {
                     if genKind != 0 {
                         if !lexNames.insert(name).inserted || blockFuncNames.contains(name) {
@@ -415,7 +414,7 @@ public struct Parser {
         /// a block belongs to the block. @ref LLP 0007#functions-in-blocks
         func collectTopFunction(_ s: Stmt) {
             switch s {
-            case .funcDecl(let name, _, _, _, _, _, _, _, _):
+            case .funcDecl(let name, _, _, _, _, _, _, _, _, _):
                 if !isSynthetic(name) { varNames.insert(name) }
             case .labeled(_, let body): collectTopFunction(body)
             case .seq(let list): list.forEach(collectTopFunction)
@@ -589,7 +588,7 @@ public struct Parser {
                 return stmtsContainDirectArguments(body)
             }
             return false
-        case .classExpr(_, let sc, _, let methods, let fields, _):
+        case .classExpr(_, let sc, _, let methods, let fields, _, _):
             if let sc, exprContainsDirectArguments(sc) { return true }
             for m in methods { if let ke = m.keyExpr, exprContainsDirectArguments(ke) { return true } }
             for f in fields { if let ke = f.keyExpr, exprContainsDirectArguments(ke) { return true } }
@@ -638,7 +637,7 @@ public struct Parser {
                 if let fb, stmtsContainDirectArguments(fb) { return true }
             case .withStmt(let obj, let b):
                 if exprContainsDirectArguments(obj) || stmtsContainDirectArguments([b]) { return true }
-            case .classDecl(_, let sc, _, let methods, let fields, _):
+            case .classDecl(_, let sc, _, let methods, let fields, _, _):
                 if let sc, exprContainsDirectArguments(sc) { return true }
                 for m in methods { if let ke = m.keyExpr, exprContainsDirectArguments(ke) { return true } }
                 for f in fields { if let ke = f.keyExpr, exprContainsDirectArguments(ke) { return true } }
@@ -837,10 +836,10 @@ public struct Parser {
     /// Infer `.name` for anonymous function/arrow/class expressions when bound to a static name.
     static func inferName(_ expr: Expr, name: String) -> Expr {
         switch expr {
-        case .functionExpr(nil, let params, let fl, let rest, let body, let isArrow, let isNonCtor, let isMethod, _, let hasNonSimple, let genKind, let srcText, let typeHints):
-            return .functionExpr(name: name, params: params, formalLength: fl, restParam: rest, body: body, isArrow: isArrow, isNonConstructor: isNonCtor, isMethod: isMethod, hasExplicitName: false, hasNonSimpleParams: hasNonSimple, generatorKind: genKind, sourceText: srcText, typeHints: typeHints)
-        case .classExpr(nil, let sc, let ctor, let methods, let fields, let sbs):
-            return .classExpr(name: name, superClass: sc, constructor: ctor, methods: methods, fields: fields, staticBlocks: sbs)
+        case .functionExpr(nil, let params, let fl, let rest, let body, let isArrow, let isNonCtor, let isMethod, _, let hasNonSimple, let genKind, let source, let typeHints):
+            return .functionExpr(name: name, params: params, formalLength: fl, restParam: rest, body: body, isArrow: isArrow, isNonConstructor: isNonCtor, isMethod: isMethod, hasExplicitName: false, hasNonSimpleParams: hasNonSimple, generatorKind: genKind, source: source, typeHints: typeHints)
+        case .classExpr(nil, let sc, let ctor, let methods, let fields, let sbs, let source):
+            return .classExpr(name: name, superClass: sc, constructor: ctor, methods: methods, fields: fields, staticBlocks: sbs, source: source)
         default:
             return expr
         }
@@ -1837,6 +1836,7 @@ public struct Parser {
 
     mutating func parseFuncDecl(isAsync: Bool = false) throws -> Stmt {
         try checkStack()
+        let startTok = isAsync ? previous : current
         let fnTok = advance() // function
         let isGen = match(.star)
         let nameTok = current
@@ -1925,7 +1925,8 @@ public struct Parser {
                 isNonConstructor: false,
                 hasNonSimpleParams: !paramRes.isSimple,
                 generatorKind: 0,
-                typeHints: paramRes.makeTypeHints(returnType: returnHint)
+                typeHints: paramRes.makeTypeHints(returnType: returnHint),
+                source: sourceSpan(from: startTok)
             )
         }
         let bodyHasUSD = current.kind == .lBrace && peekBodyHasUseStrict(at: pos + 1)
@@ -1976,7 +1977,8 @@ public struct Parser {
             isNonConstructor: isAsync || isGen,
             hasNonSimpleParams: !paramRes.isSimple,
             generatorKind: isGen ? (isAsync ? 2 : 1) : (isAsync ? 3 : 0),
-            typeHints: paramRes.makeTypeHints(returnType: returnHint)
+            typeHints: paramRes.makeTypeHints(returnType: returnHint),
+            source: sourceSpan(from: startTok)
         )
     }
 
@@ -2252,6 +2254,7 @@ public struct Parser {
                 advance()
             }
 
+            let methodStartTok = current
             var memberKind: ClassMemberKind = .method
             var isMethodAsync = false
             var isMethodGen = false
@@ -2454,7 +2457,8 @@ public struct Parser {
                         isStatic: isStatic,
                         hasNonSimpleParams: !paramRes.isSimple,
                         generatorKind: isMethodGen ? (isMethodAsync ? 2 : 1) : (isMethodAsync ? 3 : 0),
-                        typeHints: paramRes.makeTypeHints(returnType: returnHint)
+                        typeHints: paramRes.makeTypeHints(returnType: returnHint),
+                        source: sourceSpan(from: methodStartTok)
                     )
                     methods.append(m)
                 }
@@ -2591,14 +2595,15 @@ public struct Parser {
         classDecorators: [ParsedDecorator],
         elemDecorators: [DecoratedElementSpec],
         computedKeyDecls: [(name: String, expr: Expr)],
-        stateVar: String
+        stateVar: String,
+        source: SourceSpan?
     ) -> Expr {
         if classDecorators.isEmpty && elemDecorators.isEmpty && computedKeyDecls.isEmpty {
-            return .classExpr(name: name, superClass: superClass, constructor: constructor, methods: methods, fields: fields, staticBlocks: staticBlocks)
+            return .classExpr(name: name, superClass: superClass, constructor: constructor, methods: methods, fields: fields, staticBlocks: staticBlocks, source: source)
         }
         // Fast path: class decorators only, no element decorators or hoisted computed keys
         if elemDecorators.isEmpty && computedKeyDecls.isEmpty {
-            let clsExpr = Expr.classExpr(name: name, superClass: superClass, constructor: constructor, methods: methods, fields: fields, staticBlocks: staticBlocks)
+            let clsExpr = Expr.classExpr(name: name, superClass: superClass, constructor: constructor, methods: methods, fields: fields, staticBlocks: staticBlocks, source: source)
             let decArr = Expr.array(classDecorators.map { $0.toPairExpr() })
             return .call(.identifier("__ch_dec_class"), [.string(name ?? ""), decArr, clsExpr])
         }
@@ -2606,7 +2611,7 @@ public struct Parser {
         if classDecorators.isEmpty && elemDecorators.isEmpty {
             let params = computedKeyDecls.map(\.name)
             let args = computedKeyDecls.map(\.expr)
-            let clsExpr = Expr.classExpr(name: name, superClass: superClass, constructor: constructor, methods: methods, fields: fields, staticBlocks: staticBlocks)
+            let clsExpr = Expr.classExpr(name: name, superClass: superClass, constructor: constructor, methods: methods, fields: fields, staticBlocks: staticBlocks, source: source)
             let arrow = Expr.functionExpr(name: nil, params: params, body: [.returnStmt(clsExpr)], isArrow: true, isNonConstructor: true)
             return .call(arrow, args)
         }
@@ -2680,7 +2685,8 @@ public struct Parser {
             constructor: constructor,
             methods: methods,
             fields: modFields,
-            staticBlocks: modStaticBlocks
+            staticBlocks: modStaticBlocks,
+            source: source
         )
         let arrowBody: [Stmt] = [
             .varDecl(
@@ -2695,12 +2701,12 @@ public struct Parser {
     }
 
     mutating func parseClassDecl(decorators: [ParsedDecorator] = []) throws -> Stmt {
-        advance() // class
+        let classTok = advance() // class
         let stateVar = freshTemp("$ch_ds")
         let (name, superClass, ctor, methods, fields, staticBlocks, elemDecs, computedKeys) =
             try parseClassTail(requireName: true, stateVar: stateVar)
         if decorators.isEmpty && elemDecs.isEmpty && computedKeys.isEmpty {
-            return .classDecl(name: name!, superClass: superClass, constructor: ctor, methods: methods, fields: fields, staticBlocks: staticBlocks)
+            return .classDecl(name: name!, superClass: superClass, constructor: ctor, methods: methods, fields: fields, staticBlocks: staticBlocks, source: sourceSpan(from: classTok))
         }
         let expr = buildDecoratedClassExpr(
             name: name,
@@ -2712,7 +2718,8 @@ public struct Parser {
             classDecorators: decorators,
             elemDecorators: elemDecs,
             computedKeyDecls: computedKeys,
-            stateVar: stateVar
+            stateVar: stateVar,
+            source: sourceSpan(from: classTok)
         )
         return .varDecl(kind: .letKind, name: name!, initExpr: expr)
     }
@@ -3295,7 +3302,7 @@ public struct Parser {
             return exprReferencesAny(s, names: names) || (o.map { exprReferencesAny($0, names: names) } ?? false)
         case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _):
             return body.contains { stmtReferencesAny($0, names: names) }
-        case .classExpr(_, let sc, let ctor, let methods, let fields, let sbs):
+        case .classExpr(_, let sc, let ctor, let methods, let fields, let sbs, _):
             if let sc, exprReferencesAny(sc, names: names) { return true }
             if let ctor, ctor.body.contains(where: { stmtReferencesAny($0, names: names) }) { return true }
             for m in methods {
@@ -3336,8 +3343,8 @@ public struct Parser {
                 || (cb?.contains { stmtReferencesAny($0, names: names) } ?? false)
                 || (fb?.contains { stmtReferencesAny($0, names: names) } ?? false)
         case .withStmt(let o, let b): return exprReferencesAny(o, names: names) || stmtReferencesAny(b, names: names)
-        case .funcDecl(_, _, _, _, let body, _, _, _, _): return body.contains { stmtReferencesAny($0, names: names) }
-        case .classDecl(_, let sc, let ctor, let methods, let fields, let sbs):
+        case .funcDecl(_, _, _, _, let body, _, _, _, _, _): return body.contains { stmtReferencesAny($0, names: names) }
+        case .classDecl(_, let sc, let ctor, let methods, let fields, let sbs, _):
             return exprReferencesAny(.classExpr(name: nil, superClass: sc, constructor: ctor, methods: methods, fields: fields, staticBlocks: sbs), names: names)
         default: return false
         }
@@ -3655,6 +3662,7 @@ public struct Parser {
             isMethod: false,
             hasNonSimpleParams: !paramRes.isSimple,
             generatorKind: isAsync ? 3 : 0,
+            source: sourceSpan(from: startTok),
             typeHints: paramRes.makeTypeHints(returnType: returnHint)
         )
     }
@@ -4484,7 +4492,7 @@ public struct Parser {
 
     @inline(never)
     mutating func parseClassExpr(decorators: [ParsedDecorator] = []) throws -> Expr {
-        advance()
+        let classTok = advance() // class
         let stateVar = freshTemp("$ch_ds")
         let (name, superClass, ctor, methods, fields, staticBlocks, elemDecs, computedKeys) =
             try parseClassTail(requireName: false, stateVar: stateVar)
@@ -4498,7 +4506,8 @@ public struct Parser {
             classDecorators: decorators,
             elemDecorators: elemDecs,
             computedKeyDecls: computedKeys,
-            stateVar: stateVar
+            stateVar: stateVar,
+            source: sourceSpan(from: classTok)
         )
     }
 
@@ -4645,8 +4654,6 @@ public struct Parser {
         } else {
             body = blockBody
         }
-        let endTok = previous
-        let methodSrc = sliceSource(from: tok, through: endTok)
         return .functionExpr(
             name: name,
             params: paramRes.params,
@@ -4658,7 +4665,7 @@ public struct Parser {
             isMethod: true,
             hasNonSimpleParams: !paramRes.isSimple,
             generatorKind: isGen ? (isAsync ? 2 : 1) : (isAsync ? 3 : 0),
-            sourceText: methodSrc,
+            source: sourceSpan(from: tok),
             typeHints: paramRes.makeTypeHints(returnType: returnHint)
         )
     }
@@ -4829,6 +4836,7 @@ public struct Parser {
 
     mutating func parseFuncExpr(isAsync: Bool) throws -> Expr {
         try checkStack()
+        let startTok = isAsync ? previous : current
         let fnTok = advance() // function
         let isGen = match(.star)
         var name: String? = nil
@@ -4940,6 +4948,7 @@ public struct Parser {
                 hasExplicitName: name != nil,
                 hasNonSimpleParams: !paramRes.isSimple,
                 generatorKind: 0,
+                source: sourceSpan(from: startTok),
                 typeHints: paramRes.makeTypeHints(returnType: returnHint)
             )
         }
@@ -4997,6 +5006,7 @@ public struct Parser {
             hasExplicitName: name != nil,
             hasNonSimpleParams: !paramRes.isSimple,
             generatorKind: isGen ? (isAsync ? 2 : 1) : (isAsync ? 3 : 0),
+            source: sourceSpan(from: startTok),
             typeHints: paramRes.makeTypeHints(returnType: returnHint)
         )
     }

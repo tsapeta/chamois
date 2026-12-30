@@ -845,7 +845,7 @@ private let consoleScript = #"""
         levels: () => { console.info({ i: 1 }); console.debug([1]); console.warn({ w: 1 }); console.error("e", { e: 1 }); },
         string: () => console.log("%s|%s|%s|%s|%s|%s|%s", "x", 5, -0, 10n, sym, null, undefined),
         stringObjects: () => console.log("%s|%s|%s|%s|%s", { a: { b: 1 } }, [1, [2, [3]]], new Shape(), new Speaker(), new Loud()),
-        stringObjects2: () => console.log("%s|%s|%s|%s", Object.assign(function f() {}, { toString() { return "f"; } }), class A { static toString() { return "A"; } }, new Date(0), fixed(new Error("m"), "Error: m\n    at x (y.js:1:1)")),
+        stringObjects2: () => console.log("%s|%s|%s|%s", function f(a) { return a; }, class A { m() {} }, new Date(0), fixed(new Error("m"), "Error: m\n    at x (y.js:1:1)")),
         stringObjects3: () => console.log("%s|%s|%s", { toString() { return "own"; } }, Object.create(null), { [Symbol.toPrimitive]() { return "prim"; } }),
         stringObjects4: () => console.log("%s|%s|%s", { toString: 5 }, Object.create({ toString() { return "far"; } }), new Proxy(new Speaker(), {})),
         stringThrows: () => console.log("%s", { toString() { throw new Error("no text"); } }),
@@ -918,7 +918,7 @@ private let consoleExpected = #"""
     --- stringObjects
     1:{ a: [Object] }|[ 1, [Array] ]|Shape { x: 1 }|speaker|speaker
     --- stringObjects2
-    1:f|A|1970-01-01T00:00:00.000Z|Error: m
+    1:function f(a) { return a; }|class A { m() {} }|1970-01-01T00:00:00.000Z|Error: m
         at x (y.js:1:1)
     --- stringObjects3
     1:own|[Object: null prototype] {}|prim

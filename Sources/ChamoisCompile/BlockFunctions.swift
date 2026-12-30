@@ -45,8 +45,8 @@ enum BlockFunctions {
         func visit(_ s: Stmt) {
             switch s {
             case .varDecl(let kind, let name, _) where kind.isLexical: names.insert(name)
-            case .classDecl(let name, _, _, _, _, _): names.insert(name)
-            case .funcDecl(let name, _, _, _, _, _, _, _, _) where functions: names.insert(name)
+            case .classDecl(let name, _, _, _, _, _, _): names.insert(name)
+            case .funcDecl(let name, _, _, _, _, _, _, _, _, _) where functions: names.insert(name)
             case .labeled(_, let body) where functions: visit(body)
             case .seq(let ss): ss.forEach(visit)
             case .tryCatch(let tryBody, _, _, _, true): tryBody.forEach(visit)
@@ -72,7 +72,7 @@ enum BlockFunctions {
         mutating func list(_ ss: [Stmt], isBlock: Bool) -> [Stmt]? {
             var out: [Stmt]?
             for (i, s) in ss.enumerated() {
-                if isBlock, case .funcDecl(let name, _, _, _, _, _, _, 0, _) = s, canExpose(name),
+                if isBlock, case .funcDecl(let name, _, _, _, _, _, _, 0, _, _) = s, canExpose(name),
                    !(i + 1 < ss.count && isCopy(ss[i + 1])) {
                     if seen.insert(name).inserted { names.append(name) }
                     let copy = Expr.assign(.identifier(name), .assign, .call(.identifier(marker), [.identifier(name)]))

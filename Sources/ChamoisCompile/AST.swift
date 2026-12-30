@@ -94,8 +94,14 @@ public enum Expr: Sendable {
     case superCall([Expr])
     case superMember(String)
     indirect case superIndex(Expr)
-    indirect case functionExpr(name: String?, params: [String], formalLength: Int? = nil, restParam: String? = nil, body: [Stmt], isArrow: Bool = false, isNonConstructor: Bool = false, isMethod: Bool = false, hasExplicitName: Bool = false, hasNonSimpleParams: Bool = false, generatorKind: UInt8 = 0, sourceText: String? = nil, typeHints: FunctionTypeHints? = nil)
-    indirect case classExpr(name: String?, superClass: Expr?, constructor: ClassMethod?, methods: [ClassMethod], fields: [ClassField] = [], staticBlocks: [[Stmt]] = [])
+    indirect case functionExpr(name: String?, params: [String], formalLength: Int? = nil, restParam: String? = nil, body: [Stmt], isArrow: Bool = false, isNonConstructor: Bool = false, isMethod: Bool = false, hasExplicitName: Bool = false, hasNonSimpleParams: Bool = false, generatorKind: UInt8 = 0, source: SourceSpan? = nil, typeHints: FunctionTypeHints? = nil)
+    indirect case classExpr(name: String?, superClass: Expr?, constructor: ClassMethod?, methods: [ClassMethod], fields: [ClassField] = [], staticBlocks: [[Stmt]] = [], source: SourceSpan? = nil)
+}
+
+/// The place of a function or class in the source text, as UTF-8 offsets, for `Function.prototype.toString`.
+public struct SourceSpan: Equatable, Sendable {
+    public let start: UInt32
+    public let end: UInt32
 }
 
 public struct ClassMethod: Sendable {
@@ -111,6 +117,7 @@ public struct ClassMethod: Sendable {
     public let hasNonSimpleParams: Bool
     public let generatorKind: UInt8
     public let typeHints: FunctionTypeHints?
+    public let source: SourceSpan?
 
     public init(
         name: String?,
@@ -124,7 +131,8 @@ public struct ClassMethod: Sendable {
         isStatic: Bool = false,
         hasNonSimpleParams: Bool = false,
         generatorKind: UInt8 = 0,
-        typeHints: FunctionTypeHints? = nil
+        typeHints: FunctionTypeHints? = nil,
+        source: SourceSpan? = nil
     ) {
         self.name = name
         self.keyExpr = keyExpr
@@ -138,6 +146,7 @@ public struct ClassMethod: Sendable {
         self.hasNonSimpleParams = hasNonSimpleParams
         self.generatorKind = generatorKind
         self.typeHints = typeHints
+        self.source = source
     }
 }
 
@@ -190,6 +199,6 @@ public enum Stmt: Sendable {
     case sourcePos(line: UInt32, col: UInt32)
     /// Placeholder body emitted by the parser when `lazy: true` defers a top-level function body.
     case lazyBody(LazyFunctionDesc)
-    indirect case funcDecl(name: String, params: [String], formalLength: Int? = nil, restParam: String? = nil, body: [Stmt], isNonConstructor: Bool = false, hasNonSimpleParams: Bool = false, generatorKind: UInt8 = 0, typeHints: FunctionTypeHints? = nil)
-    indirect case classDecl(name: String, superClass: Expr?, constructor: ClassMethod?, methods: [ClassMethod], fields: [ClassField] = [], staticBlocks: [[Stmt]] = [])
+    indirect case funcDecl(name: String, params: [String], formalLength: Int? = nil, restParam: String? = nil, body: [Stmt], isNonConstructor: Bool = false, hasNonSimpleParams: Bool = false, generatorKind: UInt8 = 0, typeHints: FunctionTypeHints? = nil, source: SourceSpan? = nil)
+    indirect case classDecl(name: String, superClass: Expr?, constructor: ClassMethod?, methods: [ClassMethod], fields: [ClassField] = [], staticBlocks: [[Stmt]] = [], source: SourceSpan? = nil)
 }

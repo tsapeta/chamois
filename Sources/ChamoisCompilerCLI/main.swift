@@ -1,17 +1,20 @@
 import ChamoisCompile
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 import Foundation
 
 // chamoisc: compiles a JavaScript or TypeScript file (for example a React Native bundle) to a
 // `.chbc` bytecode file at build time, so the app loads bytecode instead of parsing and compiling at launch.
 //
 //     chamoisc <input.js|ts|jsx|tsx> -o <output.chbc> [--module-name <name>] [--ts|--jsx|--tsx]
-//              [--source-map <output.map>] [--source-name <name>] [--strip-debug]
+//              [--source-map <output.map>] [--source-name <name>] [--strip-debug] [--keep-source-text]
 //
 // The bytecode file has a debug section with the source position of each statement, so stack
 // traces give `file:line:column` of the input file. `--strip-debug` leaves the section out for a
 // smaller file; stack traces then give code addresses (`address at file:1:column`), and the
 // source map from `--source-map` maps them to the input file.
+//
+// The file does not have the source text of the functions, so `String(function)` gives
+// `function name() { [native code] }`. `--keep-source-text` puts the text into the file.
 
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data("chamoisc: \(message)\n".utf8))
@@ -26,7 +29,8 @@ var jsxOptions = JSXOptions.classic
 var sourceMapPath: String?
 var sourceName: String?
 var stripDebug = false
-let usage = "usage: chamoisc <input.js|ts|jsx|tsx> -o <output.chbc> [--module-name <name>] [--ts|--jsx|--tsx] [--source-map <output.map>] [--source-name <name>] [--strip-debug]"
+var keepSourceText = false
+let usage = "usage: chamoisc <input.js|ts|jsx|tsx> -o <output.chbc> [--module-name <name>] [--ts|--jsx|--tsx] [--source-map <output.map>] [--source-name <name>] [--strip-debug] [--keep-source-text]"
 var args = CommandLine.arguments.dropFirst()
 while let arg = args.popFirst() {
     switch arg {
@@ -57,6 +61,8 @@ while let arg = args.popFirst() {
         sourceName = name
     case "--strip-debug":
         stripDebug = true
+    case "--keep-source-text":
+        keepSourceText = true
     case "-h", "--help":
         print(usage)
         ChamoisPlatform.exitProcess(0)
@@ -82,7 +88,8 @@ do {
             source: sourceName ?? URL(fileURLWithPath: input).lastPathComponent)
         try Data(map.utf8).write(to: URL(fileURLWithPath: sourceMapPath))
     }
-    let shipped = stripDebug ? module.withoutSourcePositions() : module
+    var shipped = stripDebug ? module.withoutSourcePositions() : module
+    if !keepSourceText { shipped = shipped.withoutSourceText() }
     try Data(shipped.serialized()).write(to: URL(fileURLWithPath: output))
 } catch {
     fail("\(input): \(error)")

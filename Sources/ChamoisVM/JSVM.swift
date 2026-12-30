@@ -1,5 +1,5 @@
 import CChamoisABI
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 import Foundation
 
 public enum VMError: Error, CustomStringConvertible {
@@ -432,13 +432,14 @@ public final class LoadedModule {
         }
     }
 
-    @inline(__always)
+    /// The source text of a function for `Function.prototype.toString`, or nil when the module does not have it.
+    /// @ref LLP 0007#source-text-of-functions -- `.chbc` files of `chamoisc` have no source text
     func functionSourceText(localId: Int) -> String? {
         guard localId >= 0 && localId < functionCount else { return nil }
         switch backing {
         case .bytecode(let mod, _):
             let fn = mod.functions[localId]
-            if let src = fn.sourceText { return src }
+            if let source = fn.source { return source.string }
             if let desc = fn.lazyDesc, let full = mod.lazySource {
                 let s = Int(desc.fnByteStart)
                 let e = Int(desc.fnByteEnd)

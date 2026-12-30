@@ -64,6 +64,7 @@ Options:
   --source-map <path>    With `compile`: write a source map from code addresses to source positions
   --source-name <name>   With `compile`: the source file name in the source map (default: input file name)
   --strip-debug          With `compile`: leave the source positions out of the .chbc file
+  --keep-source-text     With `compile`: put the source text into the .chbc file, for `String(function)`
   --stub <path>          Custom chamois binary stub for `build`
   --profile              Enable CPU profiler and print hot functions + PGO AOT recommendations
   --profile-out <path>   Write Chrome DevTools `.cpuprofile` JSON to <path>
@@ -108,6 +109,7 @@ struct CLIOptions {
     var sourceMapPath: String?
     var sourceName: String?
     var stripDebug = false
+    var keepSourceText = false
     var stubPath: String?
     var profile = false
     var profileOutPath: String?
@@ -1091,7 +1093,8 @@ private func runCompile(inputPath: String, outputPath: String, options: CLIOptio
             source: options.sourceName ?? URL(fileURLWithPath: inputPath).lastPathComponent)
         try Data(map.utf8).write(to: URL(fileURLWithPath: sourceMapPath))
     }
-    let shipped = options.stripDebug ? module.withoutSourcePositions() : module
+    var shipped = options.stripDebug ? module.withoutSourcePositions() : module
+    if !options.keepSourceText { shipped = shipped.withoutSourceText() }
     try Data(shipped.serialized()).write(to: URL(fileURLWithPath: outputPath))
 }
 
@@ -1180,7 +1183,7 @@ private func runCompileAOT(inputPath: String, outputPath: String, options: CLIOp
 
     if options.emitChbc {
         let chbcURL = finalURL.deletingPathExtension().appendingPathExtension("chbc")
-        try Data(module.serialized()).write(to: chbcURL)
+        try Data((options.keepSourceText ? module : module.withoutSourceText()).serialized()).write(to: chbcURL)
     }
 
     let elapsedMs = Double(ChamoisPlatform.monotonicNanoseconds() &- t0) / 1_000_000.0
@@ -1347,6 +1350,8 @@ private func parseArguments(_ rawArgs: [String]) -> (Command, CLIOptions) {
             options.sourceName = name
         case "--strip-debug":
             options.stripDebug = true
+        case "--keep-source-text":
+            options.keepSourceText = true
         case "--stub":
             guard let path = args.popFirst() else { fail("--stub requires a path") }
             options.stubPath = path

@@ -1,5 +1,5 @@
 import CChamoisABI
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 import Foundation
 
 extension JSVM {
@@ -506,9 +506,14 @@ extension JSVM {
                        let src = mod.functionSourceText(localId: localId) {
                         return try vm.allocString(src)
                     }
+                    return try vm.allocString(Self.nativeFunctionText(name: mod.functionName(localId: localId)))
                 }
             }
-            return try vm.allocString("function () { [native code] }")
+            if let ptr = thisVal.asPtr {
+                let header = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self), id = Int(header.extra)
+                if UInt32(header.kind) == CH_CELL_NATIVE_FN, id < vm.nativeFnMeta.count { return try vm.allocString(Self.nativeFunctionText(name: vm.nativeFnMeta[id].name)) }
+            }
+            return try vm.allocString(Self.nativeFunctionText(name: ""))
         }, name: "toString", length: 0), attrs: .builtinMethod)
         try defineBuiltin(fnProtoVal, name: "\(JSVM.symPrefix)hasInstance", value: try registerNativeFunction({ vm, thisVal, args in
             let v = args.isEmpty ? .undefined : args[0]
@@ -6610,4 +6615,18 @@ func jsParseFloat(_ input: String) -> Double {
     }
     let slice = String(decoding: bytes[0..<i], as: UTF8.self)
     return Double(slice) ?? .nan
+}
+
+extension JSVM {
+    /// The text of a function without source text. It has the form of a NativeFunction (ES 20.2.3.5): the name can be
+    /// an identifier or a symbol in brackets, with `get` or `set` before it. Other names are left out.
+    static func nativeFunctionText(name: String) -> String {
+        var key = Substring(name)
+        if key.hasPrefix("get ") || key.hasPrefix("set ") { key = key.dropFirst(4) }
+        if key.hasPrefix("[Symbol."), key.hasSuffix("]") { key = key.dropFirst(8).dropLast() }
+        let isWord = key.utf8.first.map { !(0x30...0x39).contains($0) } == true && key.utf8.allSatisfy {
+            (0x61...0x7A).contains($0) || (0x41...0x5A).contains($0) || (0x30...0x39).contains($0) || $0 == 0x5F || $0 == 0x24
+        }
+        return "function \(isWord ? name : "")() { [native code] }"
+    }
 }
