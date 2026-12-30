@@ -10207,6 +10207,15 @@ CH_AOT_INLINE int ch_aot_leaf_get_prop_known_obj(
         memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, 4);
         return ch_aot_leaf_unpack_sv(cage, sv, outVal);
     }
+    if (e0->shapeId == CH_PIC_MEGA_SENTINEL) {
+        const uint32_t gAtom = e0->slot;
+        const ChMegaGetEntry *me = &vm->megaGetCache[CH_MEGA_GET_INDEX(sh, gAtom)];
+        if (__builtin_expect(me->shapeId == sh && me->atomId == gAtom && me->kindEpoch == ownKE, 1)) {
+            uint32_t sv;
+            memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)me->slot * 4u, 4);
+            return ch_aot_leaf_unpack_sv(cage, sv, outVal);
+        }
+    }
     const ChPicEntry *e1 = &ic->entries[1];
     if (__builtin_expect(e1->shapeId == sh && e1->kindEpoch == ownKE, 1)) {
         uint32_t sv;
