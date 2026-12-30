@@ -311,6 +311,7 @@ extension JSVM {
             return vm.tempRoot(at: oIdx)
         }, name: "ByteLengthQueuingStrategy", length: 1, isConstructor: true, prototype: getOldIntrinsicRoot(blqsProtoRoot).asPtr!)
         try defineBuiltin(getOldIntrinsicRoot(blqsProtoRoot), name: "constructor", value: blqsCtor, attrs: .builtinMethod)
+        try defineWebTag("ByteLengthQueuingStrategy", on: getOldIntrinsicRoot(blqsProtoRoot))
         try defineBuiltin(.object(globalObject), name: "ByteLengthQueuingStrategy", value: blqsCtor, attrs: .builtinMethod)
 
         let cqsProtoPtr = try allocObjectCell(inlineCap: 4, proto: objectProto, oldGen: true)
@@ -334,6 +335,7 @@ extension JSVM {
             return vm.tempRoot(at: oIdx)
         }, name: "CountQueuingStrategy", length: 1, isConstructor: true, prototype: getOldIntrinsicRoot(cqsProtoRoot).asPtr!)
         try defineBuiltin(getOldIntrinsicRoot(cqsProtoRoot), name: "constructor", value: cqsCtor, attrs: .builtinMethod)
+        try defineWebTag("CountQueuingStrategy", on: getOldIntrinsicRoot(cqsProtoRoot))
         try defineBuiltin(.object(globalObject), name: "CountQueuingStrategy", value: cqsCtor, attrs: .builtinMethod)
 
         // =========================================================================
@@ -641,6 +643,7 @@ extension JSVM {
             throw VMError.jsException("TypeError: Illegal constructor")
         }, name: "ReadableStreamDefaultController", length: 0, isConstructor: true, prototype: getOldIntrinsicRoot(rsCtrlProtoRoot).asPtr!)
         try defineBuiltin(getOldIntrinsicRoot(rsCtrlProtoRoot), name: "constructor", value: rsCtrlCtor, attrs: .builtinMethod)
+        try defineWebTag("ReadableStreamDefaultController", on: getOldIntrinsicRoot(rsCtrlProtoRoot))
         try defineBuiltin(.object(globalObject), name: "ReadableStreamDefaultController", value: rsCtrlCtor, attrs: .builtinMethod)
 
         // ReadableStreamDefaultReader prototype
@@ -768,6 +771,7 @@ extension JSVM {
             return try makeReader(vm, streamIdx: sIdx)
         }, name: "ReadableStreamDefaultReader", length: 1, isConstructor: true, prototype: getOldIntrinsicRoot(rsReaderProtoRoot).asPtr!)
         try defineBuiltin(getOldIntrinsicRoot(rsReaderProtoRoot), name: "constructor", value: rsReaderCtor, attrs: .builtinMethod)
+        try defineWebTag("ReadableStreamDefaultReader", on: getOldIntrinsicRoot(rsReaderProtoRoot))
         try defineBuiltin(.object(globalObject), name: "ReadableStreamDefaultReader", value: rsReaderCtor, attrs: .builtinMethod)
 
         // Helper to construct a ReadableStream from a source object and optional strategy
@@ -1428,6 +1432,7 @@ extension JSVM {
         }, name: "from", length: 1)
         try defineBuiltin(getRoot(rsCtorPin), name: "from", value: rsFromFn, attrs: .builtinMethod)
         try defineBuiltin(getOldIntrinsicRoot(rsProtoRoot), name: "constructor", value: getRoot(rsCtorPin), attrs: .builtinMethod)
+        try defineWebTag("ReadableStream", on: getOldIntrinsicRoot(rsProtoRoot))
         try defineBuiltin(.object(globalObject), name: "ReadableStream", value: getRoot(rsCtorPin), attrs: .builtinMethod)
 
         // =========================================================================
@@ -1757,6 +1762,7 @@ extension JSVM {
             throw VMError.jsException("TypeError: Illegal constructor")
         }, name: "WritableStreamDefaultController", length: 0, isConstructor: true, prototype: getOldIntrinsicRoot(wsCtrlProtoRoot).asPtr!)
         try defineBuiltin(getOldIntrinsicRoot(wsCtrlProtoRoot), name: "constructor", value: wsCtrlCtor, attrs: .builtinMethod)
+        try defineWebTag("WritableStreamDefaultController", on: getOldIntrinsicRoot(wsCtrlProtoRoot))
         try defineBuiltin(.object(globalObject), name: "WritableStreamDefaultController", value: wsCtrlCtor, attrs: .builtinMethod)
 
         // WritableStreamDefaultWriter prototype
@@ -1879,6 +1885,7 @@ extension JSVM {
             return try makeWriter(vm, streamIdx: sIdx)
         }, name: "WritableStreamDefaultWriter", length: 1, isConstructor: true, prototype: getOldIntrinsicRoot(wsWriterProtoRoot).asPtr!)
         try defineBuiltin(getOldIntrinsicRoot(wsWriterProtoRoot), name: "constructor", value: wsWriterCtor, attrs: .builtinMethod)
+        try defineWebTag("WritableStreamDefaultWriter", on: getOldIntrinsicRoot(wsWriterProtoRoot))
         try defineBuiltin(.object(globalObject), name: "WritableStreamDefaultWriter", value: wsWriterCtor, attrs: .builtinMethod)
 
         func makeWritableStream(_ vm: JSVM, sink: JSValue, strategy: JSValue) throws -> JSValue {
@@ -1971,6 +1978,7 @@ extension JSVM {
             return try makeWritableStream(vm, sink: sink, strategy: strat)
         }, name: "WritableStream", length: 0, isConstructor: true, prototype: getOldIntrinsicRoot(wsProtoRoot).asPtr!)
         try defineBuiltin(getOldIntrinsicRoot(wsProtoRoot), name: "constructor", value: wsCtor, attrs: .builtinMethod)
+        try defineWebTag("WritableStream", on: getOldIntrinsicRoot(wsProtoRoot))
         try defineBuiltin(.object(globalObject), name: "WritableStream", value: wsCtor, attrs: .builtinMethod)
 
         // =========================================================================
@@ -2019,6 +2027,7 @@ extension JSVM {
             throw VMError.jsException("TypeError: Illegal constructor")
         }, name: "TransformStreamDefaultController", length: 0, isConstructor: true, prototype: getOldIntrinsicRoot(tsCtrlProtoRoot).asPtr!)
         try defineBuiltin(getOldIntrinsicRoot(tsCtrlProtoRoot), name: "constructor", value: tsCtrlCtor, attrs: .builtinMethod)
+        try defineWebTag("TransformStreamDefaultController", on: getOldIntrinsicRoot(tsCtrlProtoRoot))
         try defineBuiltin(.object(globalObject), name: "TransformStreamDefaultController", value: tsCtrlCtor, attrs: .builtinMethod)
 
         // Reusable TransformStream callbacks
@@ -2245,6 +2254,7 @@ extension JSVM {
             )
         }, name: "TransformStream", length: 0, isConstructor: true, prototype: getOldIntrinsicRoot(tsProtoRoot).asPtr!)
         try defineBuiltin(getOldIntrinsicRoot(tsProtoRoot), name: "constructor", value: tsCtor, attrs: .builtinMethod)
+        try defineWebTag("TransformStream", on: getOldIntrinsicRoot(tsProtoRoot))
         try defineBuiltin(.object(globalObject), name: "TransformStream", value: tsCtor, attrs: .builtinMethod)
 
         // =========================================================================
@@ -2316,6 +2326,7 @@ extension JSVM {
             return vm.tempRoot(at: oIdx)
         }, name: "TextEncoderStream", length: 0, isConstructor: true, prototype: getOldIntrinsicRoot(tesProtoRoot).asPtr!)
         try defineBuiltin(getOldIntrinsicRoot(tesProtoRoot), name: "constructor", value: tesCtor, attrs: .builtinMethod)
+        try defineWebTag("TextEncoderStream", on: getOldIntrinsicRoot(tesProtoRoot))
         try defineBuiltin(.object(globalObject), name: "TextEncoderStream", value: tesCtor, attrs: .builtinMethod)
 
         func utf8IncompleteTailCount(_ bytes: [UInt8]) -> Int {
@@ -2447,6 +2458,7 @@ extension JSVM {
             return vm.tempRoot(at: oIdx)
         }, name: "TextDecoderStream", length: 0, isConstructor: true, prototype: getOldIntrinsicRoot(tdsProtoRoot).asPtr!)
         try defineBuiltin(getOldIntrinsicRoot(tdsProtoRoot), name: "constructor", value: tdsCtor, attrs: .builtinMethod)
+        try defineWebTag("TextDecoderStream", on: getOldIntrinsicRoot(tdsProtoRoot))
         try defineBuiltin(.object(globalObject), name: "TextDecoderStream", value: tdsCtor, attrs: .builtinMethod)
 
         // =========================================================================

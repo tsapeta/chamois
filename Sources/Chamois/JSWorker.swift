@@ -672,6 +672,10 @@ public enum JSWorkers {
                 }
             }
 
+            [MessageEvent, ErrorEvent, MessagePort, MessageChannel, BroadcastChannel].forEach(function (cls) {
+                Object.defineProperty(cls.prototype, Symbol.toStringTag, { value: cls.name, configurable: true });
+            });
+
             var exports = {};
             exports.MessageEvent = MessageEvent;
             exports.ErrorEvent = ErrorEvent;
@@ -831,6 +835,7 @@ public enum JSWorkers {
                     return this;
                 }
             }
+            Object.defineProperty(Worker.prototype, Symbol.toStringTag, { value: "Worker", configurable: true });
 
             var exports = {};
             exports.Worker = Worker;

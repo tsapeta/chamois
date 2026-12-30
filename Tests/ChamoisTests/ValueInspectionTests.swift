@@ -1211,7 +1211,7 @@ private let hostScript = #"""
     class Link extends URL {} class Params extends URLSearchParams {} class Bytes extends Uint8Array {}
     function show(value, options) { results.push(inspect(value, options)); }
     var texts = [Buffer.from("hello"), Buffer.alloc(0), Buffer.alloc(51, 1), Buffer.alloc(60, 2), { b: Buffer.from("ab") }, Object.assign(Buffer.from("ab"), { x: 1, y: { z: [1] } }), Object.assign(Buffer.alloc(0), { x: 1 }), new Bytes(2), Buffer.prototype === Object.getPrototypeOf(Buffer.from("a"))];
-    var links = () => [new URL("https://user:pw@example.com:8080/a/b?x=1&y=2#h"), { u: new URL("http://a.b/"), deep: { d: { u: new URL("http://a.b/") } } }, new Link("http://a.b/?q"), new URLSearchParams("a=1&b=2&a=it's"), new URLSearchParams(), new Params("x=1"), new URLSearchParams("abcdefghijklmnop=abcdefghijklmnopqrstuvwxyz&b=abcdefghijklmnopqrstuvwxyz&c=abcdefghijkl"), { a: { b: new URLSearchParams("a=1"), c: { d: new URLSearchParams("a=1") } } }];
+    var links = () => [new URL("https://user:pw@example.com:8080/a/b?x=1&y=2#h"), { u: new URL("http://a.b/"), deep: { d: { u: new URL("http://a.b/") } } }, new Link("http://a.b/?q"), [new Link("http://a.b/")], { a: [[new Link("http://a.b/")]] }, new URLSearchParams("a=1&b=2&a=it's"), new URLSearchParams(), new Params("x=1"), new URLSearchParams("abcdefghijklmnop=abcdefghijklmnopqrstuvwxyz&b=abcdefghijklmnopqrstuvwxyz&c=abcdefghijkl"), { a: { b: new URLSearchParams("a=1"), c: { d: new URLSearchParams("a=1") } } }];
     var web = () => [new Headers({ a: "1", "x-long": "b".repeat(80) }), new Headers(), { h: { h: { h: new Headers({ a: 1 }) } } }];
     for (var options of [undefined, { depth: 0 }, { colors: true }, { compact: false }, { compact: true, breakLength: 40 }, { customInspect: false, depth: 1 }, { breakLength: Infinity }]) for (var list of [texts, links(), web()]) for (var value of list) {
         // Without the custom functions, Node.js shows internal properties.
@@ -1281,6 +1281,23 @@ private let hostExpected = #"""
       searchParams: URLSearchParams { 'q' => '' },
       hash: ''
     }
+    [
+      Link {
+        href: 'http://a.b/',
+        origin: 'http://a.b',
+        protocol: 'http:',
+        username: '',
+        password: '',
+        host: 'a.b',
+        hostname: 'a.b',
+        port: '',
+        pathname: '/',
+        search: '',
+        searchParams: URLSearchParams {},
+        hash: ''
+      }
+    ]
+    { a: [ [ Link [URL] {} ] ] }
     URLSearchParams { 'a' => '1', 'b' => '2', 'a' => "it's" }
     URLSearchParams {}
     Params { 'x' => '1' }
@@ -1333,6 +1350,8 @@ private let hostExpected = #"""
       searchParams: [Object],
       hash: ''
     }
+    [ Link [URL] {} ]
+    { a: [Array] }
     URLSearchParams { 'a' => '1', 'b' => '2', 'a' => "it's" }
     URLSearchParams {}
     Params { 'x' => '1' }
@@ -1401,6 +1420,23 @@ private let hostExpected = #"""
       searchParams: URLSearchParams { \#u{1B}[32m'q'\#u{1B}[39m => \#u{1B}[32m''\#u{1B}[39m },
       hash: \#u{1B}[32m''\#u{1B}[39m
     }
+    [
+      Link {
+        href: \#u{1B}[32m'http://a.b/'\#u{1B}[39m,
+        origin: \#u{1B}[32m'http://a.b'\#u{1B}[39m,
+        protocol: \#u{1B}[32m'http:'\#u{1B}[39m,
+        username: \#u{1B}[32m''\#u{1B}[39m,
+        password: \#u{1B}[32m''\#u{1B}[39m,
+        host: \#u{1B}[32m'a.b'\#u{1B}[39m,
+        hostname: \#u{1B}[32m'a.b'\#u{1B}[39m,
+        port: \#u{1B}[32m''\#u{1B}[39m,
+        pathname: \#u{1B}[32m'/'\#u{1B}[39m,
+        search: \#u{1B}[32m''\#u{1B}[39m,
+        searchParams: URLSearchParams {},
+        hash: \#u{1B}[32m''\#u{1B}[39m
+      }
+    ]
+    { a: [ [ Link [URL] {} ] ] }
     URLSearchParams { \#u{1B}[32m'a'\#u{1B}[39m => \#u{1B}[32m'1'\#u{1B}[39m, \#u{1B}[32m'b'\#u{1B}[39m => \#u{1B}[32m'2'\#u{1B}[39m, \#u{1B}[32m'a'\#u{1B}[39m => \#u{1B}[32m"it's"\#u{1B}[39m }
     URLSearchParams {}
     Params { \#u{1B}[32m'x'\#u{1B}[39m => \#u{1B}[32m'1'\#u{1B}[39m }
@@ -1477,6 +1513,29 @@ private let hostExpected = #"""
       search: '?q',
       searchParams: URLSearchParams { 'q' => '' },
       hash: ''
+    }
+    [
+      Link {
+        href: 'http://a.b/',
+        origin: 'http://a.b',
+        protocol: 'http:',
+        username: '',
+        password: '',
+        host: 'a.b',
+        hostname: 'a.b',
+        port: '',
+        pathname: '/',
+        search: '',
+        searchParams: URLSearchParams {},
+        hash: ''
+      }
+    ]
+    {
+      a: [
+        [
+          Link [URL] {}
+        ]
+      ]
     }
     URLSearchParams { 'a' => '1', 'b' => '2', 'a' => "it's" }
     URLSearchParams {}
@@ -1556,6 +1615,19 @@ private let hostExpected = #"""
       search: '?q',
       searchParams: URLSearchParams { 'q' => '' },
       hash: '' }
+    [ Link { href: 'http://a.b/',
+        origin: 'http://a.b',
+        protocol: 'http:',
+        username: '',
+        password: '',
+        host: 'a.b',
+        hostname: 'a.b',
+        port: '',
+        pathname: '/',
+        search: '',
+        searchParams: URLSearchParams {},
+        hash: '' } ]
+    { a: [ [ Link [URL] {} ] ] }
     URLSearchParams { 'a' => '1', 'b' => '2', 'a' => "it's" }
     URLSearchParams {}
     Params { 'x' => '1' }
@@ -1604,6 +1676,8 @@ private let hostExpected = #"""
     URL { href: 'https://user:pw@example.com:8080/a/b?x=1&y=2#h', origin: 'https://example.com:8080', protocol: 'https:', username: 'user', password: 'pw', host: 'example.com:8080', hostname: 'example.com', port: '8080', pathname: '/a/b', search: '?x=1&y=2', searchParams: URLSearchParams { 'x' => '1', 'y' => '2' }, hash: '#h' }
     { u: URL { href: 'http://a.b/', origin: 'http://a.b', protocol: 'http:', username: '', password: '', host: 'a.b', hostname: 'a.b', port: '', pathname: '/', search: '', searchParams: URLSearchParams {}, hash: '' }, deep: { d: { u: URL {} } } }
     Link { href: 'http://a.b/?q', origin: 'http://a.b', protocol: 'http:', username: '', password: '', host: 'a.b', hostname: 'a.b', port: '', pathname: '/', search: '?q', searchParams: URLSearchParams { 'q' => '' }, hash: '' }
+    [ Link { href: 'http://a.b/', origin: 'http://a.b', protocol: 'http:', username: '', password: '', host: 'a.b', hostname: 'a.b', port: '', pathname: '/', search: '', searchParams: URLSearchParams {}, hash: '' } ]
+    { a: [ [ Link [URL] {} ] ] }
     URLSearchParams { 'a' => '1', 'b' => '2', 'a' => "it's" }
     URLSearchParams {}
     Params { 'x' => '1' }

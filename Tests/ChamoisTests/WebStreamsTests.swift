@@ -6,6 +6,42 @@ import Testing
 
 @Suite("WHATWG Streams and Streaming Fetch")
 struct WebStreamsTests {
+    // Node.js gives the same results, but without tags for the text streams, which the web standard has.
+    @Test("Object.prototype.toString gives the class of Web objects (interpreter, JIT, GC stress, fork, snapshot)")
+    func tagsOfWebClasses() throws {
+        let names = [
+            "URL", "URLSearchParams", "Headers", "Response", "Request", "WebSocket", "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamDefaultController",
+            "WritableStream", "WritableStreamDefaultWriter", "WritableStreamDefaultController", "TransformStream", "TransformStreamDefaultController",
+            "ByteLengthQueuingStrategy", "CountQueuingStrategy", "TextEncoderStream", "TextDecoderStream", "TextEncoder", "TextDecoder",
+        ]
+        let workerNames = ["MessageEvent", "ErrorEvent", "MessagePort", "MessageChannel", "BroadcastChannel", "Worker"]
+        func check(_ vm: JSVM, _ names: [String], _ mode: String) throws {
+            let result = try vm.evaluate("""
+                (() => {
+                  const wrong = [];
+                  for (const name of "\(names.joined(separator: " "))".split(" ")) {
+                    const d = Object.getOwnPropertyDescriptor(globalThis[name].prototype, Symbol.toStringTag);
+                    if (JSON.stringify(d) !== `{"value":"${name}","writable":false,"enumerable":false,"configurable":true}`) wrong.push(name);
+                  }
+                  const show = (v) => Object.prototype.toString.call(v);
+                  return wrong.concat(show(new URL("http://a.b")), show(new (class Link extends URL {})("http://a.b")), show(crypto), show(crypto.subtle), show(new ReadableStream().getReader())).join();
+                })()
+                """)
+            #expect(vm.readString(result) == "[object URL],[object URL],[object Crypto],[object SubtleCrypto],[object ReadableStreamDefaultReader]", "\(mode)")
+        }
+        for (mode, gcStress) in [("interpreter", false), ("JIT", false), ("GC stress", true)] {
+            let vm = JSVM(nurseryBytes: 64 * 1024, oldSemiSpaceBytes: 8 * 1024 * 1024)
+            vm.jitEnabled = mode == "JIT"
+            vm.heap.gcStress = gcStress
+            try vm.installWebGlobals()
+            try check(vm, names, mode)
+            try check(vm.checkpoint().fork(), names, "\(mode), fork")
+            try check(JSVM(snapshotData: vm.serializeSnapshot()), names, "\(mode), snapshot")
+            try JSWorkers.install(on: vm)
+            try check(vm, names + workerNames, "\(mode), workers")
+        }
+    }
+
     @Test("ReadableStream, WritableStream, TransformStream, tee, pipeTo/pipeThrough, queuing strategies, and TextEncoderStream/TextDecoderStream (normal + gcStress + sandboxed)")
     func testWhatwgStreamsCore() throws {
         let js = """

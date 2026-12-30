@@ -753,6 +753,13 @@ public extension JSVM {
 // MARK: - Buffer Source Helper
 
 extension JSVM {
+    /// Defines `Symbol.toStringTag` of a Web object, so that `Object.prototype.toString` gives `[object URL]`.
+    /// `object` must be in the old generation or pinned: it is read again after the allocation of the string.
+    func defineWebTag(_ name: String, on object: @autoclosure () -> JSValue) throws {
+        let tag = try allocString(name, oldGen: true)
+        try defineBuiltin(object(), name: JSVM.symToStringTag, value: tag, attrs: .configurable)
+    }
+
     func makePairIterator(items: [(String, String)], mode: Int) throws -> JSValue {
         // mode: 0 = entries [k, v], 1 = keys k, 2 = values v
         final class PairIterState {
@@ -1482,7 +1489,9 @@ private extension JSVM {
         let digPin = pinRoot(digestFn)
         defer { unpinRoot(digPin) }
         try defineBuiltin(getRoot(subtlePin), name: "digest", value: getRoot(digPin), attrs: .builtinMethod)
+        try defineWebTag("SubtleCrypto", on: getRoot(subtlePin))
         try defineBuiltin(getRoot(cryptoPin), name: "subtle", value: getRoot(subtlePin), attrs: .builtinMethod)
+        try defineWebTag("Crypto", on: getRoot(cryptoPin))
 
         try defineBuiltin(.object(globalObject), name: "crypto", value: getRoot(cryptoPin), attrs: .builtinMethod)
     }
@@ -1680,6 +1689,7 @@ private extension JSVM {
             return try vm.allocHostObject(box, shapeId: spShapeId, proto: proto)
         }, name: "URLSearchParams", length: 0, isConstructor: true, prototype: getOldIntrinsicRoot(spProtoRoot).asPtr!)
         try defineBuiltin(getOldIntrinsicRoot(spProtoRoot), name: "constructor", value: spCtor, attrs: .builtinMethod)
+        try defineWebTag("URLSearchParams", on: getOldIntrinsicRoot(spProtoRoot))
         try defineBuiltin(.object(globalObject), name: "URLSearchParams", value: spCtor, attrs: .builtinMethod)
 
         // --- URL ---
@@ -1826,6 +1836,7 @@ private extension JSVM {
         try defineBuiltin(getRoot(urlCtorPin), name: "parse", value: parseFn, attrs: .builtinMethod)
 
         try defineBuiltin(getOldIntrinsicRoot(urlProtoRoot), name: "constructor", value: getRoot(urlCtorPin), attrs: .builtinMethod)
+        try defineWebTag("URL", on: getOldIntrinsicRoot(urlProtoRoot))
         try defineBuiltin(.object(globalObject), name: "URL", value: getRoot(urlCtorPin), attrs: .builtinMethod)
 
         return (spProtoRoot, spShapeId)
@@ -2056,6 +2067,7 @@ extension JSVM {
             return try vm.allocHostObject(box, shapeId: hdrShapeId, proto: proto)
         }, name: "Headers", length: 0, isConstructor: true, prototype: getOldIntrinsicRoot(hdrProtoRoot).asPtr!)
         try defineBuiltin(getOldIntrinsicRoot(hdrProtoRoot), name: "constructor", value: hdrCtor, attrs: .builtinMethod)
+        try defineWebTag("Headers", on: getOldIntrinsicRoot(hdrProtoRoot))
         try defineBuiltin(.object(globalObject), name: "Headers", value: hdrCtor, attrs: .builtinMethod)
 
         // --- Shared body consumption helper (buffered Data or attached ReadableStream) ---
@@ -2369,6 +2381,7 @@ extension JSVM {
         try defineBuiltin(getRoot(respCtorPin), name: "error", value: respErrorStatic, attrs: .builtinMethod)
 
         try defineBuiltin(getOldIntrinsicRoot(respProtoRoot), name: "constructor", value: getRoot(respCtorPin), attrs: .builtinMethod)
+        try defineWebTag("Response", on: getOldIntrinsicRoot(respProtoRoot))
         try defineBuiltin(.object(globalObject), name: "Response", value: getRoot(respCtorPin), attrs: .builtinMethod)
 
         // --- Request ---
@@ -2574,6 +2587,7 @@ extension JSVM {
             return vm.tempRoot(at: reqIdx)
         }, name: "Request", length: 1, isConstructor: true, prototype: getOldIntrinsicRoot(reqProtoRoot).asPtr!)
         try defineBuiltin(getOldIntrinsicRoot(reqProtoRoot), name: "constructor", value: reqCtor, attrs: .builtinMethod)
+        try defineWebTag("Request", on: getOldIntrinsicRoot(reqProtoRoot))
         try defineBuiltin(.object(globalObject), name: "Request", value: reqCtor, attrs: .builtinMethod)
 
         // --- fetch (live streaming via URLSessionDataDelegate when using default session) ---

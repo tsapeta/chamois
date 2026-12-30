@@ -964,6 +964,7 @@ extension JSVM {
         try defineBuiltin(getRoot(wsCtorPin), name: "CLOSING", value: .number(2), attrs: .enumerable)
         try defineBuiltin(getRoot(wsCtorPin), name: "CLOSED", value: .number(3), attrs: .enumerable)
         try defineBuiltin(getOldIntrinsicRoot(wsProtoRoot), name: "constructor", value: getRoot(wsCtorPin), attrs: .builtinMethod)
+        try defineWebTag("WebSocket", on: getOldIntrinsicRoot(wsProtoRoot))
         try defineBuiltin(.object(globalObject), name: "WebSocket", value: getRoot(wsCtorPin), attrs: .builtinMethod)
     }
 }
