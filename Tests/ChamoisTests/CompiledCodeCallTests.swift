@@ -249,7 +249,9 @@ struct CompiledCodeCallTests {
 
     // Compiled code looks for a computed name only in `byValGet` before its slow path. A change of `picEpoch` empties this
     // cache and `megaGetCache`. A hit in `megaGetCache` must fill `byValGet` again, or each later read takes the slow path.
-    @Test("computed names get back into the first cache after a change of the epoch", arguments: ["JIT", "AOT"])
+    // The interpreter looks in both caches, so the JIT part runs only on platforms that have the JIT.
+    @Test("computed names get back into the first cache after a change of the epoch",
+          arguments: chamois_jit_is_supported() != 0 ? ["JIT", "AOT"] : ["AOT"])
     func computedNamesKeepCache(mode: String) throws {
         let bytecode = try JSCompiler.compile(#"""
             const names = ["id", "name", "kind", "a long name with 29 bytes in", "extra"];
