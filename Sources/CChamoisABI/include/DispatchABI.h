@@ -2450,6 +2450,12 @@ struct ChVmState {
     /* The shapes of the results of Object.getOwnPropertyDescriptor (0 until the first one is built). */
     uint32_t dataPropDescShape;
     uint32_t accessorPropDescShape;
+    /* Compact .chbc v4 code section (NULL for v3 word-aligned code) and C cold-decode bump slab. */
+    const uint8_t *mappedCompactCode;
+    uint32_t mappedTotalCodeBytes;
+    uint32_t mappedCompactPad;
+    uint32_t *mappedColdCodeCur;
+    uint32_t *mappedColdCodeEnd;
 };
 
 /* ChVmState.microtaskCurSwallow: the running closure is the handler of a reaction. Its result or its
@@ -2778,8 +2784,26 @@ const uint32_t *chamois_interp_prep_stub_ptr(void);
 /* Shared 1-word sentinel bytecode pointer (CH_OP_RET of reg 0) for degenerate zero-length functions. */
 const uint32_t *chamois_interp_empty_code_ptr(void);
 
-/* Fast 4-way unrolled non-cryptographic checksum for .chbc v2 files (strict-aliasing clean). */
+/* Fast 4-way unrolled non-cryptographic checksum for .chbc files (strict-aliasing clean). */
 uint64_t chamois_chbc_checksum(const uint8_t *bytes, size_t len);
+
+/* Encodes canonical uint32_t bytecode into the compact .chbc v4 byte stream.
+ * Worst-case output is `wordCount * 5u + 1u` bytes. Returns encoded byte count, or 0 on overflow (when wordCount > 0). */
+size_t chamois_chbc_encode_func(
+    const uint32_t *words,
+    uint32_t wordCount,
+    uint8_t *outBuf,
+    size_t outCap
+);
+
+/* Decodes a compact .chbc v4 byte stream into `expectedWords` canonical uint32_t instructions.
+ * Returns 1 on exact match, 0 if truncated, malformed, or word count mismatch. */
+int chamois_chbc_decode_func(
+    const uint8_t *inBuf,
+    size_t inBytes,
+    uint32_t *outWords,
+    uint32_t expectedWords
+);
 
 /* Single-pass C11 bytecode verifier + un-interned local atom scanner.
  * Returns 0 on valid bytecode, non-zero if malformed (caller can re-run Swift verifier for full error). */

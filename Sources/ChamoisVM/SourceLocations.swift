@@ -54,7 +54,14 @@ extension LoadedModule {
             guard localId < codeWordOffsets.count else { return nil }
             return Int(codeWordOffsets[localId]) + pc
         case .mapped(let img):
-            return Int(img.funcDesc(at: localId).codeWordOffset) + pc
+            if !img.isCompactCode {
+                return Int(img.funcDesc(at: localId).codeWordOffset) + pc
+            }
+            if codeWordOffsets.isEmpty {
+                codeWordOffsets = img.computeLogicalCodeWordOffsets()
+            }
+            guard localId < codeWordOffsets.count else { return nil }
+            return Int(codeWordOffsets[localId]) + pc
         }
     }
 
@@ -117,7 +124,14 @@ extension JSVM {
               case .mapped(let img) = mod.backing,
               localId >= 0 && localId < mod.functionCount else { return nil }
         let d = img.funcDesc(at: localId)
-        let words = img.codePointer(for: d).distance(to: ip)
+        let basePtr: UnsafePointer<UInt32>
+        if img.isCompactCode {
+            guard let coldPtr = mod.coldDecodedCode[localId] else { return nil }
+            basePtr = coldPtr
+        } else {
+            basePtr = img.codePointer(for: d)
+        }
+        let words = basePtr.distance(to: ip)
         guard words >= 0 && words <= Int(d.codeLen) else { return nil }
         return words
     }
@@ -190,7 +204,18 @@ extension JSVM {
         switch mod.backing {
         case .mapped(let img):
             let d = img.funcDesc(at: localId)
-            return pc < Int(d.codeLen) ? img.codePointer(for: d)[pc] : nil
+            guard pc < Int(d.codeLen) else { return nil }
+            if !img.isCompactCode {
+                return img.codePointer(for: d)[pc]
+            }
+            if let coldPtr = mod.coldDecodedCode[localId] {
+                return coldPtr[pc]
+            }
+            var tmp = [UInt32](repeating: 0, count: Int(d.codeLen))
+            guard tmp.withUnsafeMutableBufferPointer({ img.decodeFunctionCode(for: d, into: $0.baseAddress!) }) else {
+                return nil
+            }
+            return tmp[pc]
         case .bytecode:
             if localId < mod.pendingBytecodeCode.count, !mod.pendingBytecodeCode[localId].isEmpty {
                 let code = mod.pendingBytecodeCode[localId]

@@ -2657,6 +2657,11 @@ private extension JSVM {
                     codePtr = emptyCode
                     pad0 &= ~UInt8(CH_FUNC_FLAG_COLD)
                     pad1 = mod.realmId + 1
+                } else if img.isCompactCode {
+                    // Defer compact bytecode decoding until first execution after restore.
+                    codePtr = prepStub
+                    pad0 &= ~UInt8(CH_FUNC_FLAG_COLD)
+                    pad1 = mod.realmId + 1
                 } else {
                     let rawCode = img.codePointer(for: d)
                     let lastWord = rawCode[Int(codeLen) - 1]
@@ -2732,7 +2737,11 @@ private extension JSVM {
             statePtr.pointee.mappedBaseFnId = primary.baseFnId
             statePtr.pointee.mappedFuncCount = UInt32(primary.functionCount)
             statePtr.pointee.mappedRealmPad = UInt32(primary.realmId) + 1
-            statePtr.pointee.mappedCodeSection = img.codeSectionPtr
+            statePtr.pointee.mappedCodeSection = img.isCompactCode ? nil : img.codeSectionPtr
+            statePtr.pointee.mappedCompactCode = img.compactCodeBytesPtr
+            statePtr.pointee.mappedTotalCodeBytes = UInt32(img.totalCodeBytes)
+            statePtr.pointee.mappedColdCodeCur = nil
+            statePtr.pointee.mappedColdCodeEnd = nil
             statePtr.pointee.mappedConstSection = img.constSectionPtr
             statePtr.pointee.mappedStrPool = primary.strPoolBuf
             statePtr.pointee.mappedAtomMap = primary.atomMapBuf
@@ -2756,6 +2765,10 @@ private extension JSVM {
             statePtr.pointee.mappedFuncCount = 0
             statePtr.pointee.mappedRealmPad = 0
             statePtr.pointee.mappedCodeSection = nil
+            statePtr.pointee.mappedCompactCode = nil
+            statePtr.pointee.mappedTotalCodeBytes = 0
+            statePtr.pointee.mappedColdCodeCur = nil
+            statePtr.pointee.mappedColdCodeEnd = nil
             statePtr.pointee.mappedConstSection = nil
             statePtr.pointee.mappedStrPool = nil
             statePtr.pointee.mappedAtomMap = nil

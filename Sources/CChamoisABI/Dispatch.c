@@ -12840,7 +12840,7 @@ static __attribute__((noinline)) const uint32_t *ch_interp_for_of_start(
 static __attribute__((noinline)) uint32_t ch_interp_materialize_cold_mapped(ChVmState *vm, uint32_t mappedIdx) {
     if (vm->trustVerifiedBytecode == 0 || (vm->debugFlags & (CH_DEBUG_FLAG_PROFILE | CH_DEBUG_FLAG_DEBUGGER)) != 0 ||
         vm->mappedFuncTable == NULL || vm->funcOrigins == NULL ||
-        vm->mappedCodeSection == NULL || vm->mappedConstSection == NULL ||
+        (vm->mappedCodeSection == NULL && vm->mappedCompactCode == NULL) || vm->mappedConstSection == NULL ||
         vm->mappedStrPool == NULL || vm->mappedAtomMap == NULL ||
         vm->numFuncs >= vm->funcCap) {
         return UINT32_MAX;
@@ -12891,14 +12891,42 @@ static __attribute__((noinline)) uint32_t ch_interp_materialize_cold_mapped(ChVm
         memcpy(&numICs, lp + 44, 2);
     }
     if (codeLen == 0u ||
-        (uint64_t)codeWordOffset + (uint64_t)codeLen > (uint64_t)vm->mappedTotalCodeWords ||
         (uint64_t)constOffset + (uint64_t)constLen > (uint64_t)vm->mappedTotalConsts) {
         return UINT32_MAX;
     }
-    const uint32_t *rawCode = vm->mappedCodeSection + codeWordOffset;
-    const uint32_t lastOpAndZeroBC = rawCode[codeLen - 1u] & 0xffff00ffu;
-    if (lastOpAndZeroBC != CH_OP_RET && lastOpAndZeroBC != CH_OP_THROW) {
-        return UINT32_MAX;
+    const uint32_t *rawCode = NULL;
+    if (__builtin_expect(vm->mappedCompactCode != NULL, 0)) {
+        if (codeWordOffset >= vm->mappedTotalCodeBytes) return UINT32_MAX;
+        const size_t needWords = (size_t)codeLen + 2u;
+        if (vm->mappedColdCodeCur == NULL ||
+            (size_t)(vm->mappedColdCodeEnd - vm->mappedColdCodeCur) < needWords) {
+            return UINT32_MAX;
+        }
+        uint32_t *dst = vm->mappedColdCodeCur;
+        if (!chamois_chbc_decode_func(
+                vm->mappedCompactCode + codeWordOffset,
+                (size_t)(vm->mappedTotalCodeBytes - codeWordOffset),
+                dst,
+                codeLen)) {
+            return UINT32_MAX;
+        }
+        const uint32_t lastOpAndZeroBC = dst[codeLen - 1u] & 0xffff00ffu;
+        if (lastOpAndZeroBC != CH_OP_RET && lastOpAndZeroBC != CH_OP_THROW) {
+            return UINT32_MAX;
+        }
+        dst[codeLen] = 0u;
+        dst[codeLen + 1u] = 0u;
+        vm->mappedColdCodeCur = dst + needWords;
+        rawCode = dst;
+    } else {
+        if ((uint64_t)codeWordOffset + (uint64_t)codeLen > (uint64_t)vm->mappedTotalCodeWords) {
+            return UINT32_MAX;
+        }
+        rawCode = vm->mappedCodeSection + codeWordOffset;
+        const uint32_t lastOpAndZeroBC = rawCode[codeLen - 1u] & 0xffff00ffu;
+        if (lastOpAndZeroBC != CH_OP_RET && lastOpAndZeroBC != CH_OP_THROW) {
+            return UINT32_MAX;
+        }
     }
 
     uint8_t cFlags = 0;

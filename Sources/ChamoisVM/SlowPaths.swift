@@ -894,7 +894,19 @@ extension JSVM {
             switch mod.backing {
             case .mapped(let img):
                 let d = img.funcDesc(at: localId)
-                return ch_ctor_scan_names(img.codePointer(for: d), UInt32(d.codeLen), atomMap, names, count)
+                if !img.isCompactCode {
+                    return ch_ctor_scan_names(img.codePointer(for: d), UInt32(d.codeLen), atomMap, names, count)
+                }
+                if let coldPtr = mod.coldDecodedCode[localId] {
+                    return ch_ctor_scan_names(coldPtr, UInt32(d.codeLen), atomMap, names, count)
+                }
+                var tmp = [UInt32](repeating: 0, count: Int(d.codeLen))
+                guard d.codeLen > 0, tmp.withUnsafeMutableBufferPointer({ img.decodeFunctionCode(for: d, into: $0.baseAddress!) }) else {
+                    return count
+                }
+                return tmp.withUnsafeBufferPointer {
+                    ch_ctor_scan_names($0.baseAddress, UInt32($0.count), atomMap, names, count)
+                }
             case .bytecode:
                 // Empty for a function that the compiler did not compile yet (lazy mode).
                 return mod.pendingBytecodeCode[localId].withUnsafeBufferPointer {

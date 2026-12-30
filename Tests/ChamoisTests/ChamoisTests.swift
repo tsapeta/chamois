@@ -10848,8 +10848,8 @@ struct ChamoisTests {
             // Corrupt opcode byte of the entry function's first instruction to an invalid opcode 0xFE.
             let entryId = Int(smallBc.entryFunctionId)
             let goodImg = try badOp.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }
-            let entryCodeWordOff = Int(goodImg.funcDesc(at: entryId).codeWordOffset)
-            badOp[codeSecOff + entryCodeWordOff * 4] = 0xFE
+            let entryCodeOff = Int(goodImg.funcDesc(at: entryId).codeWordOffset)
+            badOp[codeSecOff + (goodImg.isCompactCode ? entryCodeOff : entryCodeOff * 4)] = 0xFE
             // With verifyChecksum: true it fails immediately on checksumMismatch.
             #expect(throws: BytecodeFileError.checksumMismatch) {
                 _ = try badOp.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }
