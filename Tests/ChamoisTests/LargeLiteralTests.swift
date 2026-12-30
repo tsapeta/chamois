@@ -246,6 +246,58 @@ struct LargeLiteralTests {
         }
     }
 
+    /// 70 arrays with 1,000 strings and 700 objects with 10 strings. Some of the strings are also in expressions and in
+    /// a `switch`, which have only 16 bits for the index of a string.
+    private static func manyStringsScript() -> String {
+        var source = "const lists = [], maps = [];\n"
+        for i in 0..<70 {
+            source += "lists.push(() => [" + (0..<1000).map { "\"s\(i * 1000 + $0)\"" }.joined(separator: ",") + "]);\n"
+        }
+        for i in 0..<700 {
+            source += "maps.push(() => ({" + (0..<10).map { "k\($0): \"\($0 % 2 == 0 ? "t" : "żółw ")\(i * 10 + $0)\"" }.joined(separator: ",") + "}));\n"
+        }
+        source += "const first = [" + (0..<300).map { "() => \"e\($0)\" + \"s\($0 * 233)\"" }.joined(separator: ",") + "];\n"
+        return source + """
+            const pick = (x) => { switch (x) { \((0..<40).map { "case \"s\($0 * 1750)\": return \($0);" }.joined(separator: " ")) case "only": return 40; default: return -1; } };
+            let h = 0;
+            const add = (s) => { for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; };
+            function work(step) {
+              h = 0;
+              for (let i = 0; i < 70; i += step) { const list = lists[i](); list.forEach(add); add(String(pick(list[250]) + pick(list[500]) + pick(list[0]))); }
+              for (let i = 0; i < 700; i += step) { const map = maps[i](); for (const k in map) add(k + map[k]); }
+              for (let i = 0; i < 300; i += step) add(first[i]());
+              return [h, lists[69]()[999] === "s" + 69999, lists[69]()[999] === "s69999", maps[699]().k9 === "żółw 6999", maps[3]().k8 === "t38", pick("only"), pick("s68250"), pick("s1")].join();
+            }
+
+            """
+    }
+
+    @Test("more than 65,536 strings in literals", arguments: ["interpreter", "mapped image", "JIT", "AOT with UBSan", "linked AOT with UBSan"])
+    func manyStrings(mode: String) throws {
+        let bytecode = try JSCompiler.compile(Self.manyStringsScript(), moduleName: "strings.js")
+        #expect(bytecode.strings.count > 77_000 && Set(bytecode.strings).count == bytecode.strings.count)
+        let linked = mode == "linked AOT with UBSan"
+        let aotLib = linked || mode == "AOT with UBSan"
+            ? try ClangAOTDriver.compileAndLoad(bytecode, options: AOTEmitOptions(linked: linked), ubsan: true) : nil
+        defer { withExtendedLifetime(aotLib) {} }
+        let image = bytecode.serialized()
+        for (nurseryBytes, gcStress, step, expected) in [
+            (2 * 1024 * 1024, false, 1, "209239993,true,true,true,true,40,39,-1"),
+            (32_768, false, 1, "209239993,true,true,true,true,40,39,-1"),
+            (32_768, true, 23, "1926102359,true,true,true,true,40,39,-1"),
+        ] {
+            let vm = JSVM(nurseryBytes: nurseryBytes, oldSemiSpaceBytes: 8 * 1024 * 1024)
+            vm.jitEnabled = mode == "JIT"
+            let loaded = linked || mode == "mapped image"
+                ? try vm.loadMappedModule(image.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }, sourceURL: "strings.js")
+                : try vm.loadModule(bytecode, sourceURL: "strings.js")
+            if let aotLib { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
+            _ = try vm.run(loaded)
+            vm.heap.gcStress = gcStress
+            #expect(vm.readString(try vm.evaluate("work(\(step))")) == expected, "nursery: \(nurseryBytes), GC stress: \(gcStress)")
+        }
+    }
+
     @Test("Files with wrong literals are errors")
     func damagedFiles() throws {
         let good = try JSCompiler.compile("(\(literal(300))).a299", moduleName: "damaged.js")

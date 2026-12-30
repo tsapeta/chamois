@@ -157,6 +157,7 @@ private struct Tables {
     private var strings: Table<String>
     private var objects: Table<LiteralObjectDesc>
     private var arrays: Table<LiteralArrayDesc>
+    // The strings in the entries of literals have the indexes of the source module until `module` makes the tables.
     private var objectEntries: [LiteralObjEntry] = []
     private var arrayEntries: [UInt32] = []
     private var doubles: [Double] = []
@@ -170,8 +171,15 @@ private struct Tables {
     }
 
     /// A module with the tables that the code so far used.
+    /// @ref LLP 0007#constant-literal-buffers -- the strings that only literals contain come last, because LOAD_STR has a 16-bit index
     func module(functions: [FunctionBytecode], entryFunctionId: Int = 0) -> BytecodeModule {
-        BytecodeModule(
+        var strings = self.strings
+        func place(_ packed: UInt32) -> UInt32 {
+            packed & 7 == CH_LIT_STR_IDX ? UInt32(strings.add(Int(packed >> 3))) << 3 | CH_LIT_STR_IDX : packed
+        }
+        let objectEntries = objectEntries.map { LiteralObjEntry(atomIdx: $0.atomIdx, packed: place($0.packed)) }
+        let arrayEntries = arrayEntries.map { place($0) }
+        return BytecodeModule(
             functions: functions,
             strings: strings.elements,
             atoms: atoms.elements,
@@ -191,8 +199,6 @@ private struct Tables {
         case CH_LIT_DOUBLE:
             doubles.append(source.literalDoubles[index])
             return UInt32(doubles.count - 1) << 3 | CH_LIT_DOUBLE
-        case CH_LIT_STR_IDX:
-            return UInt32(strings.add(index)) << 3 | CH_LIT_STR_IDX
         default:
             return packed
         }

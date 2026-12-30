@@ -22,6 +22,10 @@ public final class JSCompiler {
     private var functions: [FunctionBytecode] = []
     private var strings: [String] = []
     private var stringMap: [UTF8Key: UInt16] = [:]
+    /// The strings of the literal buffers, whose entries have 29 bits for the index. `placeLiteralStrings` adds
+    /// them to `strings` after the strings with 16-bit operands.
+    private var literalStrings: [String] = []
+    private var literalStringMap: [UTF8Key: UInt32] = [:]
     private var atoms: [String] = []
     private var atomMap: [UTF8Key: UInt16] = [:]
     private var literalObjects: [LiteralObjectDesc] = []
@@ -309,6 +313,15 @@ public final class JSCompiler {
         return idx
     }
 
+    private func internLiteralString(_ s: String) -> UInt32 {
+        let key = UTF8Key(s)
+        if let idx = literalStringMap[key] { return idx }
+        let idx = UInt32(literalStrings.count)
+        literalStrings.append(s)
+        literalStringMap[key] = idx
+        return idx
+    }
+
     func internAtom(_ s: String) -> UInt16 {
         let key = UTF8Key(s)
         if let idx = atomMap[key] { return idx }
@@ -378,9 +391,10 @@ public final class JSCompiler {
     }
 
     private func finishModule(entryId: Int) throws -> BytecodeModule {
-        for (count, what) in [(strings.count, "strings"), (atoms.count, "property names")] where count > 65_536 {
+        for (count, what) in [(strings.count, "strings outside of constant literals"), (atoms.count, "property names")] where count > 65_536 {
             throw CompileError.codegenError("The script has \(count) different \(what): the limit is 65,536")
         }
+        placeLiteralStrings()
         let module = BytecodeModule(
             functions: try orderFunctionsByCreator(entryId: entryId),
             strings: strings,
@@ -397,6 +411,25 @@ public final class JSCompiler {
             try module.verifyFunction(id: id)
         }
         return module
+    }
+
+    /// Adds the strings that only literal buffers contain to the string table, and gives the entries of the buffers
+    /// their final indexes.
+    /// @ref LLP 0007#constant-literal-buffers -- only the strings of LOAD_STR and SWITCH_STR must have a 16-bit index
+    private func placeLiteralStrings() {
+        guard !literalStrings.isEmpty else { return }
+        let indexes = literalStrings.map { string in
+            if let index = stringMap[UTF8Key(string)] { return UInt32(index) }
+            strings.append(string)
+            return UInt32(strings.count - 1)
+        }
+        func place(_ packed: UInt32) -> UInt32 {
+            packed & 7 == UInt32(CH_LIT_STR_IDX) ? (indexes[Int(packed >> 3)] << 3) | UInt32(CH_LIT_STR_IDX) : packed
+        }
+        for i in literalObjEntries.indices {
+            literalObjEntries[i] = LiteralObjEntry(atomIdx: literalObjEntries[i].atomIdx, packed: place(literalObjEntries[i].packed))
+        }
+        for i in literalArrEntries.indices { literalArrEntries[i] = place(literalArrEntries[i]) }
     }
 
     /// Numbers the functions so that the functions each function creates (its closure targets)
@@ -5443,7 +5476,7 @@ public final class JSCompiler {
         case .bool(let b):
             return (UInt32(b ? CH_LIT_TRUE : CH_LIT_FALSE), false)
         case .string(let s):
-            let sIdx = UInt32(internString(s))
+            let sIdx = internLiteralString(s)
             guard sIdx < (1 << 29) else { return nil }
             return ((sIdx << 3) | UInt32(CH_LIT_STR_IDX), false)
         default:
