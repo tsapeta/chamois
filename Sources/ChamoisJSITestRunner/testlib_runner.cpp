@@ -2358,6 +2358,23 @@ TEST_P(JSITest, ChamoisMicrotaskErrors) {
   EXPECT_EQ(eval("log.join()").getString(rt).utf8(rt), "a,b");
 }
 
+TEST_P(JSITest, ChamoisTextCodingGlobals) {
+  // React Native apps expect TextEncoder and TextDecoder from the engine.
+  EXPECT_EQ(
+      eval("[typeof TextEncoder, typeof TextDecoder, Object.getOwnPropertyNames(globalThis).includes('TextDecoder'),"
+           " new TextDecoder().decode(new TextEncoder().encode('caf\\u00e9 \\u{1F600}')).length].join()")
+          .getString(rt)
+          .utf8(rt),
+      "function,function,true,7");
+  Function decoder = rt.global().getPropertyAsFunction(rt, "TextDecoder");
+  Object instance = decoder.callAsConstructor(rt).getObject(rt);
+  EXPECT_TRUE(instance.instanceOf(rt, decoder));
+  ArrayBuffer bytes = eval("new Uint8Array([0xE2, 0x82, 0xAC]).buffer").getObject(rt).getArrayBuffer(rt);
+  EXPECT_EQ(
+      instance.getPropertyAsFunction(rt, "decode").callWithThis(rt, instance, bytes).getString(rt).utf8(rt),
+      "\u20AC");
+}
+
 namespace facebook::jsi {
 
 std::vector<RuntimeFactory> runtimeGenerators() {

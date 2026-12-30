@@ -36,28 +36,6 @@ public struct WebGlobalsOptions: @unchecked Sendable {
 
 // MARK: - Backing Host Boxes for Web Globals
 
-final class JSTextEncoderBox {}
-
-final class JSTextDecoderBox {
-    enum EncodingKind {
-        case utf8
-        case latin1
-        case utf16le
-        case utf16be
-    }
-    let encodingName: String
-    let kind: EncodingKind
-    let fatal: Bool
-    let ignoreBOM: Bool
-
-    init(encodingName: String, kind: EncodingKind, fatal: Bool, ignoreBOM: Bool) {
-        self.encodingName = encodingName
-        self.kind = kind
-        self.fatal = fatal
-        self.ignoreBOM = ignoreBOM
-    }
-}
-
 final class JSURLSearchParamsBox {
     var pairs: [(String, String)]
     weak var ownerURL: JSURLBox?
@@ -723,6 +701,12 @@ public extension JSVM {
 extension JSVM {
     /// Extracts raw bytes from an `ArrayBuffer`, `SharedArrayBuffer`, `TypedArray`, or `DataView`.
     func extractBufferSourceBytes(_ val: JSValue) throws -> [UInt8] {
+        try withBufferSourceBytes(val) { Array($0) }
+    }
+
+    /// Calls `body` with the bytes of an ArrayBuffer or of a view. The pointer is valid only until the
+    /// next allocation: a small buffer has its bytes in the heap (`CH_AB_AUX_INLINE`).
+    func withBufferSourceBytes<T>(_ val: JSValue, _ body: (UnsafeBufferPointer<UInt8>) throws -> T) throws -> T {
         syncFromC()
         guard val.isObject, let ptr = val.asPtr, !ptr.isNull else {
             throw VMError.jsException("TypeError: Argument must be an ArrayBuffer or ArrayBufferView")
@@ -736,9 +720,9 @@ extension JSVM {
                 throw VMError.jsException("TypeError: ArrayBuffer is detached")
             }
             let len = Int(ab.header.extra)
-            guard len > 0, let data = ab.data else { return [] }
+            guard len > 0, let data = ab.data else { return try body(UnsafeBufferPointer(start: nil, count: 0)) }
             let buf = UnsafeBufferPointer<UInt8>(start: data, count: len)
-            return Array(buf)
+            return try body(buf)
 
         case CH_CELL_TYPED_ARRAY:
             let ta = raw.load(as: ChTypedArrayCell.self)
@@ -755,10 +739,10 @@ extension JSVM {
             let byteLen = liveLen * elemSize
             let byteOff = Int(ta.byteOffset)
             guard byteLen > 0, let data = ab.data, byteOff + byteLen <= Int(ab.header.extra) else {
-                return []
+                return try body(UnsafeBufferPointer(start: nil, count: 0))
             }
             let buf = UnsafeBufferPointer<UInt8>(start: data.advanced(by: byteOff), count: byteLen)
-            return Array(buf)
+            return try body(buf)
 
         case CH_CELL_DATA_VIEW:
             let dv = raw.load(as: ChDataViewCell.self)
@@ -784,9 +768,9 @@ extension JSVM {
                     throw VMError.jsException("TypeError: DataView is out of bounds")
                 }
             }
-            guard byteLen > 0, let data = ab.data else { return [] }
+            guard byteLen > 0, let data = ab.data else { return try body(UnsafeBufferPointer(start: nil, count: 0)) }
             let buf = UnsafeBufferPointer<UInt8>(start: data.advanced(by: byteOff), count: byteLen)
-            return Array(buf)
+            return try body(buf)
 
         default:
             throw VMError.jsException("TypeError: Argument must be an ArrayBuffer or ArrayBufferView")
@@ -966,357 +950,7 @@ private extension JSVM {
     }
 }
 
-// MARK: - 2. TextEncoder & TextDecoder
-
-private extension JSVM {
-    func installTextEncoderDecoderGlobals() throws {
-        // --- TextEncoder ---
-        let teProtoPtr = try allocObjectCell(inlineCap: 8, proto: objectProto, oldGen: true)
-        let teProtoRoot = pinOldIntrinsicRoot(.object(teProtoPtr))
-        let teShapeId = makeUniqueWebShape(tag: "TextEncoder")
-
-        try defineAccessor(
-            on: teProtoPtr,
-            name: "encoding",
-            getter: { vm, thisVal, _ in
-                guard vm.unwrapHostObject(thisVal, as: JSTextEncoderBox.self) != nil else {
-                    throw VMError.jsException("TypeError: TextEncoder.prototype.encoding called on incompatible receiver")
-                }
-                return try vm.allocString("utf-8")
-            },
-            setter: nil
-        )
-
-        func encodeUTF16ToUTF8(_ units: [UInt16]) -> [UInt8] {
-            var out: [UInt8] = []
-            out.reserveCapacity(units.count)
-            var i = 0
-            while i < units.count {
-                let u = units[i]
-                let scalar: UInt32
-                if u >= 0xD800 && u <= 0xDBFF {
-                    if i + 1 < units.count {
-                        let lo = units[i + 1]
-                        if lo >= 0xDC00 && lo <= 0xDFFF {
-                            scalar = 0x10000 + ((UInt32(u - 0xD800) << 10) | UInt32(lo - 0xDC00))
-                            i += 2
-                        } else {
-                            scalar = 0xFFFD
-                            i += 1
-                        }
-                    } else {
-                        scalar = 0xFFFD
-                        i += 1
-                    }
-                } else if u >= 0xDC00 && u <= 0xDFFF {
-                    scalar = 0xFFFD
-                    i += 1
-                } else {
-                    scalar = UInt32(u)
-                    i += 1
-                }
-                if scalar < 0x80 {
-                    out.append(UInt8(scalar))
-                } else if scalar < 0x800 {
-                    out.append(UInt8(0xC0 | (scalar >> 6)))
-                    out.append(UInt8(0x80 | (scalar & 0x3F)))
-                } else if scalar < 0x10000 {
-                    out.append(UInt8(0xE0 | (scalar >> 12)))
-                    out.append(UInt8(0x80 | ((scalar >> 6) & 0x3F)))
-                    out.append(UInt8(0x80 | (scalar & 0x3F)))
-                } else {
-                    out.append(UInt8(0xF0 | (scalar >> 18)))
-                    out.append(UInt8(0x80 | ((scalar >> 12) & 0x3F)))
-                    out.append(UInt8(0x80 | ((scalar >> 6) & 0x3F)))
-                    out.append(UInt8(0x80 | (scalar & 0x3F)))
-                }
-            }
-            return out
-        }
-
-        let teEncodeFn = try registerNativeFunction({ vm, thisVal, args in
-            guard vm.unwrapHostObject(thisVal, as: JSTextEncoderBox.self) != nil else {
-                throw VMError.jsException("TypeError: TextEncoder.prototype.encode called on incompatible receiver")
-            }
-            let inputArg = args.first ?? .undefined
-            let bytes: [UInt8]
-            if inputArg.isUndefined {
-                bytes = []
-            } else if vm.isAsciiString(inputArg), let rawBytes = vm.readStringBytes(inputArg) {
-                bytes = Array(rawBytes)
-            } else {
-                let units = try vm.toJSStringUTF16(inputArg)
-                bytes = encodeUTF16ToUTF8(units)
-            }
-            return try bytes.withUnsafeBufferPointer { buf in
-                try vm.allocTypedArray(copying: buf).typedArray
-            }
-        }, name: "encode", length: 0)
-        try defineBuiltin(getOldIntrinsicRoot(teProtoRoot), name: "encode", value: teEncodeFn, attrs: .builtinMethod)
-
-        let teEncodeIntoFn = try registerNativeFunction({ vm, thisVal, args in
-            guard vm.unwrapHostObject(thisVal, as: JSTextEncoderBox.self) != nil else {
-                throw VMError.jsException("TypeError: TextEncoder.prototype.encodeInto called on incompatible receiver")
-            }
-            guard args.count >= 2 else {
-                throw VMError.jsException("TypeError: TextEncoder.prototype.encodeInto requires 2 arguments")
-            }
-            let mark = vm.pushTempRoot(args[0])
-            let dstIdx = vm.pushTempRoot(args[1])
-            defer { vm.popTempRoots(to: mark) }
-
-            let units = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
-            let dstVal = vm.tempRoot(at: dstIdx)
-            vm.syncFromC()
-            guard dstVal.isObject, let ptr = dstVal.asPtr, !ptr.isNull else {
-                throw VMError.jsException("TypeError: destination must be a Uint8Array")
-            }
-            let ta = vm.heap.rawPtr(ptr).load(as: ChTypedArrayCell.self)
-            guard UInt32(ta.header.kind) == CH_CELL_TYPED_ARRAY && UInt32(ta.header.aux) == CH_TA_UINT8 else {
-                throw VMError.jsException("TypeError: destination must be a Uint8Array")
-            }
-            guard ta.buffer != 0 else {
-                throw VMError.jsException("TypeError: destination Uint8Array is detached")
-            }
-            let abPtr = HeapPtr32(unchecked: ta.buffer)
-            let ab = vm.heap.rawPtr(abPtr).load(as: ChArrayBufferCell.self)
-            guard (ab.header.flags & UInt8(CH_FLAG_DETACHED)) == 0 else {
-                throw VMError.jsException("TypeError: destination Uint8Array is detached")
-            }
-            let cap = Int(ch_typed_array_live_len(vm.statePtr.pointee.cageBase, ptr.raw))
-            let dstBase = ab.data?.advanced(by: Int(ta.byteOffset))
-
-            var read = 0
-            var written = 0
-            var i = 0
-            while i < units.count {
-                let u = units[i]
-                let scalar: UInt32
-                let step: Int
-                if u >= 0xD800 && u <= 0xDBFF, i + 1 < units.count, units[i + 1] >= 0xDC00 && units[i + 1] <= 0xDFFF {
-                    scalar = 0x10000 + ((UInt32(u - 0xD800) << 10) | UInt32(units[i + 1] - 0xDC00))
-                    step = 2
-                } else if u >= 0xD800 && u <= 0xDFFF {
-                    scalar = 0xFFFD
-                    step = 1
-                } else {
-                    scalar = UInt32(u)
-                    step = 1
-                }
-                let needed = scalar < 0x80 ? 1 : (scalar < 0x800 ? 2 : (scalar < 0x10000 ? 3 : 4))
-                if written + needed > cap { break }
-                if let out = dstBase {
-                    switch needed {
-                    case 1:
-                        out[written] = UInt8(scalar)
-                    case 2:
-                        out[written] = UInt8(0xC0 | (scalar >> 6))
-                        out[written + 1] = UInt8(0x80 | (scalar & 0x3F))
-                    case 3:
-                        out[written] = UInt8(0xE0 | (scalar >> 12))
-                        out[written + 1] = UInt8(0x80 | ((scalar >> 6) & 0x3F))
-                        out[written + 2] = UInt8(0x80 | (scalar & 0x3F))
-                    default:
-                        out[written] = UInt8(0xF0 | (scalar >> 18))
-                        out[written + 1] = UInt8(0x80 | ((scalar >> 12) & 0x3F))
-                        out[written + 2] = UInt8(0x80 | ((scalar >> 6) & 0x3F))
-                        out[written + 3] = UInt8(0x80 | (scalar & 0x3F))
-                    }
-                }
-                written += needed
-                read += step
-                i += step
-            }
-
-            let resObj = JSValue.object(try vm.allocObjectCell(inlineCap: 4))
-            let rIdx = vm.pushTempRoot(resObj)
-            try vm.setProperty(vm.tempRoot(at: rIdx), atomId: vm.internAtom("read"), value: .number(Double(read)))
-            try vm.setProperty(vm.tempRoot(at: rIdx), atomId: vm.internAtom("written"), value: .number(Double(written)))
-            return vm.tempRoot(at: rIdx)
-        }, name: "encodeInto", length: 2)
-        try defineBuiltin(getOldIntrinsicRoot(teProtoRoot), name: "encodeInto", value: teEncodeIntoFn, attrs: .builtinMethod)
-
-        let teCtor = try registerNativeFunction({ vm, _, _ in
-            let proto = vm.getOldIntrinsicRoot(teProtoRoot).asPtr!
-            return try vm.allocHostObject(JSTextEncoderBox(), shapeId: teShapeId, proto: proto)
-        }, name: "TextEncoder", length: 0, isConstructor: true, prototype: getOldIntrinsicRoot(teProtoRoot).asPtr!)
-        try defineBuiltin(getOldIntrinsicRoot(teProtoRoot), name: "constructor", value: teCtor, attrs: .builtinMethod)
-        try defineBuiltin(.object(globalObject), name: "TextEncoder", value: teCtor, attrs: .builtinMethod)
-
-        // --- TextDecoder ---
-        let tdProtoPtr = try allocObjectCell(inlineCap: 12, proto: objectProto, oldGen: true)
-        let tdProtoRoot = pinOldIntrinsicRoot(.object(tdProtoPtr))
-        let tdShapeId = makeUniqueWebShape(tag: "TextDecoder")
-
-        try defineAccessor(on: tdProtoPtr, name: "encoding", getter: { vm, thisVal, _ in
-            guard let box = vm.unwrapHostObject(thisVal, as: JSTextDecoderBox.self) else {
-                throw VMError.jsException("TypeError: TextDecoder.prototype.encoding called on incompatible receiver")
-            }
-            return try vm.allocString(box.encodingName)
-        }, setter: nil)
-        try defineAccessor(on: tdProtoPtr, name: "fatal", getter: { vm, thisVal, _ in
-            guard let box = vm.unwrapHostObject(thisVal, as: JSTextDecoderBox.self) else {
-                throw VMError.jsException("TypeError: TextDecoder.prototype.fatal called on incompatible receiver")
-            }
-            return .bool(box.fatal)
-        }, setter: nil)
-        try defineAccessor(on: tdProtoPtr, name: "ignoreBOM", getter: { vm, thisVal, _ in
-            guard let box = vm.unwrapHostObject(thisVal, as: JSTextDecoderBox.self) else {
-                throw VMError.jsException("TypeError: TextDecoder.prototype.ignoreBOM called on incompatible receiver")
-            }
-            return .bool(box.ignoreBOM)
-        }, setter: nil)
-
-        func decodeUTF8Bytes(_ bytes: ArraySlice<UInt8>, fatal: Bool, ignoreBOM: Bool) throws -> String {
-            var slice = bytes
-            if !ignoreBOM && slice.count >= 3 {
-                let s0 = slice.startIndex
-                if slice[s0] == 0xEF && slice[slice.index(after: s0)] == 0xBB && slice[slice.index(s0, offsetBy: 2)] == 0xBF {
-                    slice = slice[slice.index(s0, offsetBy: 3)...]
-                }
-            }
-            if fatal {
-                // Validate strict UTF-8
-                var decoder = UTF8()
-                var iter = slice.makeIterator()
-                var out = ""
-                out.reserveCapacity(slice.count)
-                while true {
-                    switch decoder.decode(&iter) {
-                    case .scalarValue(let scalar):
-                        out.unicodeScalars.append(scalar)
-                    case .emptyInput:
-                        return out
-                    case .error:
-                        throw VMError.jsException("TypeError: The encoded data was not valid for encoding utf-8")
-                    }
-                }
-            } else {
-                return String(decoding: slice, as: UTF8.self)
-            }
-        }
-
-        let tdDecodeFn = try registerNativeFunction({ vm, thisVal, args in
-            guard let box = vm.unwrapHostObject(thisVal, as: JSTextDecoderBox.self) else {
-                throw VMError.jsException("TypeError: TextDecoder.prototype.decode called on incompatible receiver")
-            }
-            guard let first = args.first, !first.isUndefined else {
-                return try vm.allocString("")
-            }
-            let bytes = try vm.extractBufferSourceBytes(first)
-            if bytes.isEmpty { return try vm.allocString("") }
-
-            switch box.kind {
-            case .utf8:
-                let str = try decodeUTF8Bytes(bytes[...], fatal: box.fatal, ignoreBOM: box.ignoreBOM)
-                return try vm.allocString(str)
-
-            case .latin1:
-                var units = [UInt16]()
-                units.reserveCapacity(bytes.count)
-                for b in bytes { units.append(UInt16(b)) }
-                return try units.withUnsafeBufferPointer { buf in
-                    try vm.allocStringFromUTF16(buf.baseAddress, count: buf.count)
-                }
-
-            case .utf16le, .utf16be:
-                let isLE = box.kind == .utf16le
-                var start = 0
-                if !box.ignoreBOM && bytes.count >= 2 {
-                    if isLE && bytes[0] == 0xFF && bytes[1] == 0xFE { start = 2 }
-                    else if !isLE && bytes[0] == 0xFE && bytes[1] == 0xFF { start = 2 }
-                }
-                let rem = bytes.count - start
-                if box.fatal && (rem % 2 != 0) {
-                    throw VMError.jsException("TypeError: The encoded data was not valid for encoding \(box.encodingName)")
-                }
-                var units = [UInt16]()
-                units.reserveCapacity(rem / 2 + 1)
-                var i = start
-                while i + 1 < bytes.count {
-                    let u: UInt16 = isLE
-                        ? (UInt16(bytes[i]) | (UInt16(bytes[i + 1]) << 8))
-                        : ((UInt16(bytes[i]) << 8) | UInt16(bytes[i + 1]))
-                    units.append(u)
-                    i += 2
-                }
-                if i < bytes.count { units.append(0xFFFD) }
-                if box.fatal {
-                    var j = 0
-                    while j < units.count {
-                        let u = units[j]
-                        if u >= 0xD800 && u <= 0xDBFF {
-                            if j + 1 < units.count && units[j + 1] >= 0xDC00 && units[j + 1] <= 0xDFFF {
-                                j += 2
-                            } else {
-                                throw VMError.jsException("TypeError: The encoded data was not valid for encoding \(box.encodingName)")
-                            }
-                        } else if u >= 0xDC00 && u <= 0xDFFF {
-                            throw VMError.jsException("TypeError: The encoded data was not valid for encoding \(box.encodingName)")
-                        } else {
-                            j += 1
-                        }
-                    }
-                }
-                if units.isEmpty { return try vm.allocString("") }
-                return try units.withUnsafeBufferPointer { buf in
-                    try vm.allocStringFromUTF16(buf.baseAddress, count: buf.count)
-                }
-            }
-        }, name: "decode", length: 0)
-        try defineBuiltin(getOldIntrinsicRoot(tdProtoRoot), name: "decode", value: tdDecodeFn, attrs: .builtinMethod)
-
-        let tdCtor = try registerNativeFunction({ vm, _, args in
-            let labelArg = args.first ?? .undefined
-            let optArg = args.count > 1 ? args[1] : .undefined
-            let mark = vm.pushTempRoot(optArg)
-            defer { vm.popTempRoots(to: mark) }
-
-            let rawLabel: String
-            if labelArg.isUndefined {
-                rawLabel = "utf-8"
-            } else {
-                rawLabel = try vm.toJSString(labelArg).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            }
-
-            let encName: String
-            let kind: JSTextDecoderBox.EncodingKind
-            switch rawLabel {
-            case "utf-8", "utf8", "unicode-1-1-utf-8", "unicode11utf8", "unicode20utf8", "x-unicode20utf8":
-                encName = "utf-8"; kind = .utf8
-            case "latin1", "iso-8859-1", "iso8859-1", "iso88591", "ascii", "us-ascii", "windows-1252", "cp1252", "x-cp1252":
-                encName = "windows-1252"; kind = .latin1
-            case "utf-16", "utf-16le", "ucs-2", "unicode", "csunicode":
-                encName = "utf-16le"; kind = .utf16le
-            case "utf-16be":
-                encName = "utf-16be"; kind = .utf16be
-            default:
-                throw VMError.jsException("RangeError: The encoding label provided ('\(rawLabel)') is invalid")
-            }
-
-            var fatal = false
-            var ignoreBOM = false
-            let opt = vm.tempRoot(at: mark)
-            if !opt.isUndefined && !opt.isNull {
-                guard opt.isObject || opt.isClosure else {
-                    throw VMError.jsException("TypeError: TextDecoder options must be an object")
-                }
-                let fVal = try vm.getPropertyThrowing(opt, atomId: vm.internAtom("fatal"))
-                fatal = vm.isTruthy(fVal)
-                let bVal = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("ignoreBOM"))
-                ignoreBOM = vm.isTruthy(bVal)
-            }
-
-            let box = JSTextDecoderBox(encodingName: encName, kind: kind, fatal: fatal, ignoreBOM: ignoreBOM)
-            let proto = vm.getOldIntrinsicRoot(tdProtoRoot).asPtr!
-            return try vm.allocHostObject(box, shapeId: tdShapeId, proto: proto)
-        }, name: "TextDecoder", length: 0, isConstructor: true, prototype: getOldIntrinsicRoot(tdProtoRoot).asPtr!)
-        try defineBuiltin(getOldIntrinsicRoot(tdProtoRoot), name: "constructor", value: tdCtor, attrs: .builtinMethod)
-        try defineBuiltin(.object(globalObject), name: "TextDecoder", value: tdCtor, attrs: .builtinMethod)
-    }
-}
-
-// MARK: - 3. structuredClone
+// MARK: - 2. structuredClone
 
 private extension JSVM {
     func installStructuredCloneGlobal() throws {
@@ -1742,7 +1376,7 @@ private extension JSVM {
     }
 }
 
-// MARK: - 4. crypto (getRandomValues, randomUUID, subtle.digest)
+// MARK: - 3. crypto (getRandomValues, randomUUID, subtle.digest)
 
 private extension JSVM {
     func fillSecureRandomBytes(_ ptr: UnsafeMutableRawPointer, count: Int) throws {
@@ -1909,7 +1543,7 @@ private extension JSVM {
     }
 }
 
-// MARK: - 5. URL & URLSearchParams
+// MARK: - 4. URL & URLSearchParams
 
 private extension JSVM {
     func installURLGlobals() throws -> (urlParamsProtoRoot: Int, urlParamsShapeId: UInt32) {
@@ -2253,7 +1887,7 @@ private extension JSVM {
     }
 }
 
-// MARK: - 6. Headers, Request, Response, and fetch
+// MARK: - 5. Headers, Request, Response, and fetch
 
 extension JSVM {
     func parseHeadersInit(_ initVal: JSValue) throws -> JSHeadersBox {

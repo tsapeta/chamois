@@ -27,6 +27,15 @@
    4. Call `ops_.vmDestroy(swiftVm_)` while `pool_` is still alive.
    5. Call `pool_->detachRuntimeAndRelease()`, which swaps `released_` to `releasedClosed()` (sentinel `1`) under `lock_`, finishes `released_` and `free_`, and deletes `pool_` immediately if `liveSlots_ == 0` (otherwise the last surviving handle's `releaseSlotLocked` deletes `pool_` on whichever thread destroys it).
 
+## Text Coding Globals
+
+React Native defines no `TextEncoder` and no `TextDecoder`. Expo (`fetch`, `Blob`) and other libraries expect them from the engine, because Hermes has them. So the JSI runtime makes them lazy globals (`JSVM.installTextCodingGlobalsLazily`, `Sources/ChamoisVM/TextCoding.swift`). It installs no other Web globals: React Native and Expo define those.
+
+- **Cost at launch:** two names in the table of lazy properties (`LLP 0003#lazy-properties`). The first read makes both classes.
+- **State of a stream:** `decode(chunk, { stream: true })` keeps the bytes of an incomplete code point. Forks and checkpoints share the Swift object of a decoder, so this state is not in that object: it is in `JSVM.textDecoderStreams`, which each VM copies. A `.chsnap` file cannot have it, and `serializeSnapshot` throws an error for a decoder in the middle of a stream.
+- **Bytes in the heap:** a small `ArrayBuffer` has its bytes in the cage (`CH_AB_AUX_INLINE`), and a GC moves them. The decoder reads the bytes of other buffers without a copy, and copies small buffers before it makes the string.
+- **`Error.prototype.jsEngine`:** `ChamoisRuntimeFactory` sets it to `"chamois"`. React Native adds this name to its error reports.
+
 ## Stack-Borrowed Handles and GC Rooting
 
 JSI callback trampolines (`hostFunctionCallTrampoline` for `argc <= 8`, `hostObjectGetTrampoline`, `hostObjectSetTrampoline`, and `lazyResolveTrampoline`) wrap `const` `thisVal`, `args[]`, and `PropNameID` parameters in stack-allocated `ChJsiBorrowedHandle` instances (whose `invalidate()` is an empty no-op) instead of allocating pooled handles.

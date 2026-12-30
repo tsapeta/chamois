@@ -2087,12 +2087,15 @@ private extension JSVM {
             if obj is JSTextEncoderBox {
                 w.writeU8(1)
             } else if let td = obj as? JSTextDecoderBox {
+                guard textDecoderStreams[hid] == nil else {
+                    throw SnapshotError.activeExecution("a TextDecoder is in the middle of a stream")
+                }
                 w.writeU8(2)
                 w.writeString(td.encodingName)
                 let kindRaw: UInt8
                 switch td.kind {
                 case .utf8: kindRaw = 0
-                case .latin1: kindRaw = 1
+                case .windows1252: kindRaw = 1
                 case .utf16le: kindRaw = 2
                 case .utf16be: kindRaw = 3
                 }
@@ -2887,7 +2890,7 @@ private extension JSVM {
                 let kind: JSTextDecoderBox.EncodingKind
                 switch kindRaw {
                 case 0: kind = .utf8
-                case 1: kind = .latin1
+                case 1: kind = .windows1252
                 case 2: kind = .utf16le
                 default: kind = .utf16be
                 }

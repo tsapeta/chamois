@@ -360,6 +360,12 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
         )
         // eval and Function compile with ChamoisCompile (JSVMConfiguration.allowsDynamicCode).
         vm.dynamicCodeCompiler = .javaScript
+        do {
+            // Before `gcStress`. This does not run JavaScript code.
+            try vm.installTextCodingGlobalsLazily()
+        } catch {
+            assertionFailure("Chamois: no TextEncoder and TextDecoder: \(error)")
+        }
         if cfg.gcStress != 0 {
             vm.heap.gcStress = true
         }

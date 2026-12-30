@@ -118,6 +118,7 @@ public final class VMCheckpoint: @unchecked Sendable {
     let externalMemoryPressureBytes: Int
     let oldIntrinsicRoots: [JSValue]
     let builtinInstallLog: [BuiltinInstallRun]
+    let textDecoderStreams: [UInt32: TextDecoderStream]
     let webShapeIds: [String: UInt32]
     let moduleImportMetas: [String: JSValue]
     let moduleNamespaceCache: [String: JSValue]
@@ -370,6 +371,7 @@ public final class VMCheckpoint: @unchecked Sendable {
         self.externalMemoryPressureBytes = vm.externalMemoryPressureBytes
         self.oldIntrinsicRoots = vm.oldIntrinsicRoots
         self.builtinInstallLog = vm.builtinInstallLog
+        self.textDecoderStreams = vm.textDecoderStreams
         self.webShapeIds = vm.webShapeIds
         self.moduleImportMetas = vm.moduleImportMetas
         self.moduleNamespaceCache = vm.moduleNamespaceCache
@@ -758,6 +760,7 @@ extension JSVM {
         externalMemoryPressureBytes = cp.externalMemoryPressureBytes
         oldIntrinsicRoots = cp.oldIntrinsicRoots
         builtinInstallLog = cp.builtinInstallLog
+        textDecoderStreams = cp.textDecoderStreams
         webShapeIds = cp.webShapeIds
         moduleImportMetas = cp.moduleImportMetas
         moduleNamespaceCache = cp.moduleNamespaceCache

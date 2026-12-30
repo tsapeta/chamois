@@ -58,6 +58,7 @@ struct BuiltinBindings {
         let helper = JSVM(nurseryBytes: 64 * 1024, oldSemiSpaceBytes: 2 * 1024 * 1024)
         helper.atomTable.restore(from: atoms.captureSnapshot())
         helper.webShapeIds = webShapeIds
+        if log.contains(where: { $0.key == JSVM.textCodingGroupKey }) { try helper.installTextCodingGlobalsLazily() }
         for run in log {
             let isWeb = run.key == BuiltinInstallRun.web || run.key == BuiltinInstallRun.webWithoutFetch
             // A run can start another run. The helper VM does the same.

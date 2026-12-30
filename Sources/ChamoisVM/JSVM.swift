@@ -1317,6 +1317,8 @@ public final class JSVM: GCRootVisitor {
     var oldIntrinsicRoots: [JSValue] = []
     /// The runs of code that installed built-in functions after the bootstrap, in order.
     var builtinInstallLog: [BuiltinInstallRun] = []
+    /// The streams of `TextDecoder` objects, by the id of the host object.
+    var textDecoderStreams: [UInt32: TextDecoderStream] = [:]
     /// The shapes that mark the kinds of Web objects (`makeUniqueWebShape`), by kind.
     var webShapeIds: [String: UInt32] = [:]
     var tempRoots = RawRootStack()
@@ -6885,8 +6887,6 @@ public final class JSVM: GCRootVisitor {
         return .number(Double(id))
     }
 
-    /// The text of `entry`. An app makes many errors while it starts, so this works with bytes.
-    func formatLazyErrorStack(_ entry: LazyErrorStack) -> WTF8Builder {
     /// The frames for `Error.stack`, the last call first. With `below`, only the frames below the last call
     /// of this function (none, if it does not run now).
     private func captureErrorStackFrames(below function: HeapPtr32? = nil) -> [LazyErrorStackFrame] {
@@ -6939,6 +6939,8 @@ public final class JSVM: GCRootVisitor {
         )
     }
 
+    /// The text of `entry`. An app makes many errors while it starts, so this works with bytes.
+    func formatLazyErrorStack(_ entry: LazyErrorStack) -> WTF8Builder {
         var text = WTF8Builder()
         text.reserveCapacity(entry.header.utf8.count + entry.frames.count * 96)
         text.append(entry.header)

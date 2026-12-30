@@ -91,6 +91,15 @@ void ch_exit_process(int32_t code);
 const void *ch_memmem(const void *haystack, size_t haystackLen, const void *needle, size_t needleLen);
 const void *ch_memrmem(const void *haystack, size_t haystackLen, const void *needle, size_t needleLen);
 
+/* UTF-8 for TextEncoder and TextDecoder (UTF8.c) */
+/* 1 if the bytes are UTF-8 without errors. */
+int32_t ch_utf8_is_valid(const uint8_t *p, size_t n);
+/* n without the bytes at the end that are the start of a sequence whose other bytes are missing. */
+size_t ch_utf8_complete_length(const uint8_t *p, size_t n);
+/* Copies the string src (WTF-8) to dst as UTF-8, with U+FFFD for each lone surrogate. Stops before the
+ * first code point that does not fit. Returns the bytes written, and the UTF-16 code units read. */
+size_t ch_wtf8_encode_into(const uint8_t *src, size_t srcLen, uint8_t *dst, size_t dstCap, size_t *unitsRead);
+
 /* Portable OS info & filesystem metadata (backing opt-in ChamoisNode) */
 size_t ch_hostname(char *buf, size_t cap);
 uint32_t ch_cpu_count(void);

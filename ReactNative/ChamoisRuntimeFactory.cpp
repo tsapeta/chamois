@@ -207,7 +207,13 @@ class ChamoisRuntimeFactory final : public JSRuntimeFactory {
     if (InspectorFlags::getInstance().getFuseboxEnabled()) {
       config.debugStatements = 1;
     }
-    return std::make_unique<ChamoisJSRuntime>(chamois::jsi::makeChamoisJSIRuntime(config));
+    auto runtime = chamois::jsi::makeChamoisJSIRuntime(config);
+    // React Native adds this name to its error reports, as with Hermes.
+    runtime->global()
+        .getPropertyAsObject(*runtime, "Error")
+        .getPropertyAsObject(*runtime, "prototype")
+        .setProperty(*runtime, "jsEngine", "chamois");
+    return std::make_unique<ChamoisJSRuntime>(std::move(runtime));
   }
 };
 
