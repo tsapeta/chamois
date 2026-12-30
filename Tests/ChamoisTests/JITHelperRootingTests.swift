@@ -174,6 +174,36 @@ struct JITHelperRootingTests {
         #expect(try run(nurseryBytes: 32_768, gcStress: true, jit: true).output == rootingChecksExpected)
     }
 
+    // A small function that pushes to an old array, and that the JIT puts into its callers. The first push
+    // after a GC adds the storage of the array to the list of remembered cells and sets a flag in its header.
+    @Test(arguments: [(4096, false), (8192, false), (12_288, false), (32_768, false), (32_768, true)])
+    func inlinePushKeepsTheHeaderOfOldStorage(nurseryBytes: Int, gcStress: Bool) throws {
+        let script = #"""
+            var log = [], kept = [], n = 0;
+            function add(x) { log.push(x); }
+            function fill(i) { add("a" + i); var o = {}; add("b" + i); o.x = i; o.y = {}; add({ i: i }); add("c" + i); add([i]); add(i); return o; }
+            function check(rounds, size) {
+                var wrong = 0;
+                for (var r = 0; r < rounds; r++) {
+                    log = [];
+                    for (var i = 0; i < size; i++) { var o = fill(i); if (o.x !== i) wrong++; }
+                    for (var i = 0; i < size; i++) {
+                        var k = i * 6;
+                        if (log[k] !== "a" + i || log[k + 1] !== "b" + i || log[k + 2].i !== i || log[k + 3] !== "c" + i || log[k + 4][0] !== i || log[k + 5] !== i) wrong++;
+                    }
+                }
+                return wrong + " " + log.length;
+            }
+            [check(400, 3), check(20, 60), check(3, 400)].join();
+            """#
+        for jit in [true, false] {
+            let vm = JSVM(nurseryBytes: nurseryBytes, oldSemiSpaceBytes: 4 * 1024 * 1024)
+            vm.jitEnabled = jit
+            vm.heap.gcStress = gcStress
+            #expect(vm.readString(try vm.evaluate(script)) == "0 18,0 360,0 2400", "JIT: \(jit)")
+        }
+    }
+
     // `map` in the C interpreter puts a number that needs a heap double in its result array.
     // The allocation of the heap double can run a GC, and the GC can move the result array.
     // A nursery of 4 KiB holds 256 heap doubles, so each run has a GC in a store.

@@ -20,6 +20,7 @@
  *   - Zero bytes on iOS / tvOS / visionOS / watchOS / Windows (compiled to tiny stubs).
  */
 
+#include <assert.h>
 #include "JITInternal.h"
 #include "include/ObjectProperties.h"
 
@@ -1623,8 +1624,10 @@ static inline void e_pack_sv_noalloc(JitCtx *jc, JitBuf *b, uint32_t coldFailIdx
  * When `knownObjPtr` is 1, w2 is already known to be a CH_STAG_OBJECT offset (low 3 bits 0),
  * skipping dead SMI/IMMEDIATE/HOST_CAP tag checks in mainB.
  * Records `containerOff` into `vm->remBuf` inline in coldB (setting CH_FLAG_REMEMBERED) and
- * jumps to `coldFailIdx` ONLY when `vm->remBuf` is full or NULL! Clobbers x9, x11. */
+ * jumps to `coldFailIdx` ONLY when `vm->remBuf` is full or NULL! Clobbers x9, x11, so `ptrReg`
+ * and `flagsReg` must be different registers: the guard writes the flags back to the header. */
 static void e_emit_wb_guard_ex(JitCtx *jc, JitBuf *b, uint32_t ptrReg, uint32_t flagsReg, uint32_t coldFailIdx, int knownObjPtr) {
+    assert(ptrReg != 9u && ptrReg != 11u && flagsReg != 9u && flagsReg != 11u);
     uint8_t st = (b == &jc->coldB) ? 1u : 0u;
     e_tst32_0x08(b, flagsReg); /* CH_FLAG_OLD_GEN */
     uint32_t brNurs = e_bcond_raw(b, A64_EQ, 0);
@@ -13407,8 +13410,9 @@ static void jit_emit_inlined_leaf(
 
                     patch_b19_local(b, brPushSv, b->len);
                     e_pack_sv_noalloc(jc, b, bailColdIdx);
-                    e_ldr8(b, 11, 12, (uint32_t)offsetof(ChCellHeader, flags));
-                    e_emit_wb_guard(jc, b, 12, 11, bailColdIdx);
+                    /* The value in x1 is in w2 now. The guard needs x9 and x11. */
+                    e_ldr8(b, 1, 12, (uint32_t)offsetof(ChCellHeader, flags));
+                    e_emit_wb_guard(jc, b, 12, 1, bailColdIdx);
                     e_add64_imm(b, 9, 12, (uint32_t)sizeof(ChSmallValueArrayCell));
                     e_str32_idx(b, 2, 9, 13);
 
