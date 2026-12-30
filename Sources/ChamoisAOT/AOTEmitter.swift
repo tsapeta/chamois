@@ -58,6 +58,24 @@ public enum AOTEmitter {
         _ module: BytecodeModule,
         options: AOTEmitOptions = AOTEmitOptions()
     ) throws -> String {
+        try emitCModuleInParts(module, options: options).source
+    }
+
+    /// The C code of a module. The C compiler can compile it as one file, or as `partCount` parts at the same time
+    /// (`-DCH_AOT_PART=0` and so on).
+    struct EmittedModule {
+        let source: String
+        let partCount: Int
+    }
+
+    /// The size of the C code of one part in bytes.
+    static let defaultPartSize = 1_500_000
+
+    static func emitCModuleInParts(
+        _ module: BytecodeModule,
+        options: AOTEmitOptions = AOTEmitOptions(),
+        partSize: Int = defaultPartSize
+    ) throws -> EmittedModule {
         for id in 0..<module.functions.count {
             try module.verifyFunction(id: id)
         }
@@ -79,7 +97,7 @@ public enum AOTEmitter {
             }
         }
         guard options.linked else {
-            return emitCModule(module, compiled: compiled, link: nil, contentHash: module.contentHash, options: options)
+            return emitCModule(module, compiled: compiled, link: nil, contentHash: module.contentHash, options: options, partSize: partSize)
         }
         let link = try LinkedModule(module, compiled: compiled)
         return emitCModule(
@@ -87,7 +105,8 @@ public enum AOTEmitter {
             compiled: (0..<nf).map { $0 < link.compiledCount },
             link: link,
             contentHash: module.contentHash,
-            options: options
+            options: options,
+            partSize: partSize
         )
     }
 
@@ -96,8 +115,9 @@ public enum AOTEmitter {
         compiled: [Bool],
         link: LinkedModule?,
         contentHash: UInt64,
-        options: AOTEmitOptions
-    ) -> String {
+        options: AOTEmitOptions,
+        partSize: Int
+    ) -> EmittedModule {
         let prefix = options.symbolPrefix
         let nf = module.functions.count
         let closureTargets = link?.closureTargets ?? ClosureTargets(newIds: nil)
@@ -277,13 +297,13 @@ public enum AOTEmitter {
         for id in 0..<nf where compiled[id] {
             let noinl = ((isLargeBundle && module.functions[id].code.count > 100) || ((regEntryMask[id] || reg6EntryMask[id]) && functionHasBackwardJump(module.functions[id]))) ? "CH_NOINLINE " : ""
             if regEntryMask[id] {
-                out += "static \(noinl)ChAotRegRet \(prefix)_reg_\(id)(ChVmState * __restrict vm, uint64_t * __restrict fregs, uint64_t _clAndFn, uint64_t _curThisVal, uint64_t _a0, uint64_t _a1, uint64_t _a2, uint64_t _a3);\n"
-                out += "static CH_NOINLINE CH_COLD int32_t \(prefix)_fn_\(id)(ChVmState * __restrict vm, ChCallFrame * __restrict fp, uint64_t * __restrict outRet);\n"
+                out += "CH_AOT_FN \(noinl)ChAotRegRet \(prefix)_reg_\(id)(ChVmState * __restrict vm, uint64_t * __restrict fregs, uint64_t _clAndFn, uint64_t _curThisVal, uint64_t _a0, uint64_t _a1, uint64_t _a2, uint64_t _a3);\n"
+                out += "CH_AOT_FN CH_NOINLINE CH_COLD int32_t \(prefix)_fn_\(id)(ChVmState * __restrict vm, ChCallFrame * __restrict fp, uint64_t * __restrict outRet);\n"
             } else if reg6EntryMask[id] {
-                out += "static \(noinl)ChAotRegRet \(prefix)_reg6_\(id)(ChVmState * __restrict vm, uint64_t * __restrict fregs, uint64_t _clAndFn, uint64_t _curThisVal, uint64_t _a0, uint64_t _a1, uint64_t _a2, uint64_t _a3, uint64_t _a4, uint64_t _a5);\n"
-                out += "static CH_NOINLINE CH_COLD int32_t \(prefix)_fn_\(id)(ChVmState * __restrict vm, ChCallFrame * __restrict fp, uint64_t * __restrict outRet);\n"
+                out += "CH_AOT_FN \(noinl)ChAotRegRet \(prefix)_reg6_\(id)(ChVmState * __restrict vm, uint64_t * __restrict fregs, uint64_t _clAndFn, uint64_t _curThisVal, uint64_t _a0, uint64_t _a1, uint64_t _a2, uint64_t _a3, uint64_t _a4, uint64_t _a5);\n"
+                out += "CH_AOT_FN CH_NOINLINE CH_COLD int32_t \(prefix)_fn_\(id)(ChVmState * __restrict vm, ChCallFrame * __restrict fp, uint64_t * __restrict outRet);\n"
             } else {
-                out += "static \(noinl)int32_t \(prefix)_fn_\(id)(ChVmState *vm, ChCallFrame *fp, uint64_t *outRet);\n"
+                out += "CH_AOT_FN \(noinl)int32_t \(prefix)_fn_\(id)(ChVmState *vm, ChCallFrame *fp, uint64_t *outRet);\n"
             }
         }
         for id in unboxedSpecs.keys.sorted() {
@@ -308,7 +328,14 @@ public enum AOTEmitter {
         var usedSraLayoutIds: Set<Int> = []
         var funcsOut = ""
         funcsOut.reserveCapacity(max(nf * 2048, 8192))
+        var partCount = 1, partStart = 0
         for id in 0..<nf where compiled[id] {
+            // @ref LLP 0004#parts-of-large-modules -- the functions of a part have adjacent ids
+            if funcsOut.utf8.count - partStart >= partSize {
+                partStart = funcsOut.utf8.count
+                funcsOut += "#endif\n#if CH_AOT_IN_PART(\(partCount))\n\n"
+                partCount += 1
+            }
             emitFunction(
                 module.functions[id],
                 fnId: id,
@@ -495,7 +522,14 @@ public enum AOTEmitter {
         for sl in activeSunkLoops {
             FastLeaf.emitSunkObjLoopHelper(sl, sunkLeaves: activeInlineLeaves, allSunkLoops: activeSunkLoops, prefix: prefix, into: &out)
         }
-        out += funcsOut
+        if partCount == 1 {
+            out += funcsOut
+        } else {
+            out += "/* The functions of \(partCount) parts. -DCH_AOT_PART=<0 to \(partCount - 1)> compiles only one of them. */\n"
+            out += "#if CH_AOT_IN_PART(0)\n\n"
+            out += funcsOut
+            out += "#endif\n#if CH_AOT_IN_PART(0)\n\n"
+        }
 
         // Emit dispatch tables and exported ChAotModule descriptor
         let tableCount = link?.compiledCount ?? nf
@@ -544,7 +578,8 @@ public enum AOTEmitter {
             out += "}\n"
             out += "#endif\n"
         }
-        return out
+        if partCount > 1 { out += "#endif\n" }
+        return EmittedModule(source: out, partCount: partCount)
     }
 
     private enum RegEntryKind {
@@ -1254,7 +1289,7 @@ public enum AOTEmitter {
             : "#define CH_SET_LIVE_MASK(m_) ((void)0)\n"
         if isRegEntry {
             let regFnName = isReg6Entry ? "\(prefix)_reg6_\(fnId)" : "\(prefix)_reg_\(fnId)"
-            out += "static \(noinl)ChAotRegRet \(regFnName)(\n"
+            out += "CH_AOT_FN \(noinl)ChAotRegRet \(regFnName)(\n"
             out += "    ChVmState * __restrict vm,\n"
             out += "    uint64_t * __restrict fregs,\n"
             out += "    uint64_t _clAndFn,\n"
@@ -1301,7 +1336,7 @@ public enum AOTEmitter {
                 }
             }
         } else {
-            out += "static \(noinl)int32_t \(prefix)_fn_\(fnId)(ChVmState * __restrict vm, ChCallFrame * __restrict fp, uint64_t * __restrict outRet) {\n"
+            out += "CH_AOT_FN \(noinl)int32_t \(prefix)_fn_\(fnId)(ChVmState * __restrict vm, ChCallFrame * __restrict fp, uint64_t * __restrict outRet) {\n"
             out += "    const uint32_t _curFnId = fp->fnId;\n"
             out += "    uint32_t _curClOff = fp->closure;\n"
             out += "    ChFuncMeta * __restrict fm = &vm->funcs[_curFnId];\n"
@@ -4350,7 +4385,7 @@ public enum AOTEmitter {
             let p1 = paramCount > 1 ? "fregs[1]" : "CH_ETAG_UNDEFINED"
             let p2 = paramCount > 2 ? "fregs[2]" : "CH_ETAG_UNDEFINED"
             let p3 = paramCount > 3 ? "fregs[3]" : "CH_ETAG_UNDEFINED"
-            out += "static CH_NOINLINE CH_COLD int32_t \(prefix)_fn_\(fnId)(ChVmState * __restrict vm, ChCallFrame * __restrict fp, uint64_t * __restrict outRet) {\n"
+            out += "CH_AOT_FN CH_NOINLINE CH_COLD int32_t \(prefix)_fn_\(fnId)(ChVmState * __restrict vm, ChCallFrame * __restrict fp, uint64_t * __restrict outRet) {\n"
             out += "    uint64_t * __restrict fregs = fp->regs;\n"
             out += "    (void)fregs;\n"
             out += "    ChAotRegRet _rr;\n"

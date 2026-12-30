@@ -136,6 +136,14 @@ A small function that returns `{ ok: true, value }` is a frequent form in valida
 - `--pgo <file.cpuprofile>` filters compilation to hot functions via `buildPGOCompileMask` (cold functions stay in the bytecode interpreter). It finds the functions of the profile by name and position, because a minified bundle has thousands of functions without a name. When most positions of the profile are not in the module (a different version, or a profile of V8), the functions with one name share its hits equally.
 - `--aot-size` (`sizeMode: true`) emits `#define CH_AOT_SIZE_MODE 1`, compiles with `-Os`, and outlines shared inline PIC helpers to shrink binary footprint. Standard `-O3` builds on Apple arm64 pass `-mno-outline` and `-falign-functions=32` so Clang's MachineOutliner does not pull hot-path sequences into distant stubs and function entry alignment stays stable across large bundles.
 
+## Parts of Large Modules
+
+The C code of a large bundle has tens of megabytes, and Clang uses one core for one file. So the emitter marks parts in the file (`CH_AOT_IN_PART`, `AOTEmitter.defaultPartSize`), and `ClangAOTDriver` starts one compiler for each part, at most one for each core, and links the object files.
+
+- **It is still one file:** Without `-DCH_AOT_PART=<k>`, the file is one unit with `static` functions, as `chamois emit-c` and Xcode projects expect. With it, the compiler gets only the functions of part `k`, and the functions of JavaScript have external linkage (`CH_AOT_FN`), hidden from other libraries. A function with another linkage must be the same in all parts: small helpers are `static` and before the first part, so each part has its own copy.
+- **The parts have adjacent functions.** Clang can put a small function into a caller only in the same part, and functions that call each other are often near each other. A module whose code is smaller than one part has no marks, so its native code does not change.
+- **Static objects:** `clang -r` joins the object files to one `.o`, and the functions become local again. Linkers for Windows cannot do this, so a static object is one unit there.
+
 ## Function Hashes
 
 A `.chbc` file has one 64-bit hash for each function (the optional section `CHBCFNH`, `BytecodeModule.functionHashes`, about 8 bytes for each function). The hash says if the native code of a function from one bundle can run as the function of a different bundle, for example after an over-the-air update.

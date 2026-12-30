@@ -92,20 +92,19 @@ public enum ClangAOTDriver {
         return max(2, min(ProcessInfo.processInfo.activeProcessorCount, 8))
     }()
     private static let clangSemaphore = DispatchSemaphore(value: clangConcurrencyLimit)
+    /// The compilers of the parts of large modules. A part needs much less memory than a complete large module, so all
+    /// cores can work.
+    private static let partSemaphore = DispatchSemaphore(
+        value: ProcessInfo.processInfo.environment["CHAMOIS_AOT_CONCURRENCY"] == nil
+            ? max(2, ProcessInfo.processInfo.activeProcessorCount) : clangConcurrencyLimit)
 
     private static func runSubprocessCapturingStderr(
         executablePath: String,
         arguments: [String],
-        throttleClang: Bool = false
+        throttle: DispatchSemaphore? = nil
     ) throws -> (status: Int32, stderr: String) {
-        if throttleClang {
-            clangSemaphore.wait()
-        }
-        defer {
-            if throttleClang {
-                clangSemaphore.signal()
-            }
-        }
+        throttle?.wait()
+        defer { throttle?.signal() }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executablePath)
         proc.arguments = arguments
@@ -241,13 +240,66 @@ public enum ClangAOTDriver {
         #endif
     }
 
-    private static func buildSharedLibraryArgs(
+    /// Runs Clang, and throws its messages when it fails.
+    private static func runClang(_ executablePath: String, _ arguments: [String], throttle: DispatchSemaphore) throws {
+        let (status, errMsg) = try runSubprocessCapturingStderr(executablePath: executablePath, arguments: arguments, throttle: throttle)
+        if status != 0 {
+            throw AOTDriverError.clangFailed(status, errMsg)
+        }
+    }
+
+    /// Compiles the parts of the generated file `cURL` at the same time, and gives their object files to `link`.
+    // @ref LLP 0004#parts-of-large-modules -- one compiler process for each part
+    private static func compileParts(
+        _ partCount: Int,
+        of cURL: URL,
+        executablePath: String,
+        flags: [String],
+        link: ([String]) throws -> Void
+    ) throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("chamois-aot-parts-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let objects = (0..<partCount).map { directory.appendingPathComponent("part\($0).o").path }
+        let lock = NSLock()
+        nonisolated(unsafe) var firstError: (any Error)?
+        DispatchQueue.concurrentPerform(iterations: partCount) { part in
+            guard lock.withLock({ firstError == nil }) else { return }
+            do {
+                try runClang(executablePath, flags + ["-DCH_AOT_PART=\(part)", "-c", cURL.path, "-o", objects[part]], throttle: partSemaphore)
+            } catch {
+                lock.withLock { firstError = firstError ?? error }
+            }
+        }
+        if let firstError { throw firstError }
+        try link(objects)
+    }
+
+    /// Compiles the generated file `cURL` to a shared library.
+    private static func buildSharedLibrary(
         cURL: URL,
+        partCount: Int,
         outputURL: URL,
         includePath: String,
         effectiveOpt: String,
         ubsan: Bool
-    ) -> [String] {
+    ) throws {
+        let clang = resolveClangPath()
+        let flags = sharedLibraryFlags(effectiveOpt: effectiveOpt, ubsan: ubsan) + ["-I", includePath]
+        var output = ["-shared", "-o", outputURL.path]
+        #if !os(Windows)
+        output.append("-lm")
+        #endif
+        if partCount == 1 {
+            try runClang(clang, flags + [cURL.path] + output, throttle: clangSemaphore)
+        } else {
+            try compileParts(partCount, of: cURL, executablePath: clang, flags: flags) { objects in
+                try runClang(clang, flags + objects + output, throttle: clangSemaphore)
+            }
+        }
+    }
+
+    private static func sharedLibraryFlags(effectiveOpt: String, ubsan: Bool) -> [String] {
         var args: [String] = [
             "-std=gnu11",
             effectiveOpt,
@@ -255,7 +307,6 @@ public enum ClangAOTDriver {
             "-fno-fast-math",
             "-fno-builtin-sin",
             "-fno-builtin-cos",
-            "-shared",
         ]
         #if os(macOS) && arch(arm64)
         // Prevent Apple Clang's arm64 MachineOutliner from pulling hot instruction sequences
@@ -276,10 +327,6 @@ public enum ClangAOTDriver {
             args.insert(contentsOf: ["-fsanitize=undefined", "-fsanitize-trap=undefined", "-DCH_AOT_UBSAN_OUTLINE=1"], at: 2)
             #endif
         }
-        args.append(contentsOf: ["-I", includePath, cURL.path, "-o", outputURL.path])
-        #if !os(Windows)
-        args.append("-lm")
-        #endif
         return args
     }
 
@@ -348,7 +395,19 @@ public enum ClangAOTDriver {
         ubsan: Bool = false,
         optLevel: String? = nil
     ) throws -> CompiledAOTLibrary {
-        let cSource = try AOTEmitter.emitCModule(module, options: options)
+        try compileAndLoad(module, options: options, includePath: includePath, ubsan: ubsan, optLevel: optLevel, partSize: AOTEmitter.defaultPartSize)
+    }
+
+    static func compileAndLoad(
+        _ module: BytecodeModule,
+        options: AOTEmitOptions,
+        includePath: String = defaultABIIncludePath,
+        ubsan: Bool,
+        optLevel: String? = nil,
+        partSize: Int
+    ) throws -> CompiledAOTLibrary {
+        let emitted = try AOTEmitter.emitCModuleInParts(module, options: options, partSize: partSize)
+        let cSource = emitted.source
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("chamois-aot-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
@@ -358,22 +417,14 @@ public enum ClangAOTDriver {
         try writeUTF8File(cSource, to: cURL)
 
         let effectiveOpt = optLevel ?? (options.sizeMode ? "-Os" : "-O3")
-        let args = buildSharedLibraryArgs(
+        try buildSharedLibrary(
             cURL: cURL,
+            partCount: emitted.partCount,
             outputURL: dylibURL,
             includePath: includePath,
             effectiveOpt: effectiveOpt,
             ubsan: ubsan
         )
-
-        let (status, errMsg) = try runSubprocessCapturingStderr(
-            executablePath: resolveClangPath(),
-            arguments: args,
-            throttleClang: true
-        )
-        if status != 0 {
-            throw AOTDriverError.clangFailed(status, errMsg)
-        }
 
         return try loadDylib(
             at: dylibURL,
@@ -393,7 +444,9 @@ public enum ClangAOTDriver {
         ubsan: Bool = false,
         optLevel: String? = nil
     ) throws -> String {
-        let cSource = try AOTEmitter.emitCModule(module, options: options)
+        let partSize = AOTEmitter.defaultPartSize
+        let emitted = try AOTEmitter.emitCModuleInParts(module, options: options, partSize: partSize)
+        let cSource = emitted.source
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("chamois-aot-build-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
@@ -403,22 +456,14 @@ public enum ClangAOTDriver {
         try writeUTF8File(cSource, to: cURL)
 
         let effectiveOpt = optLevel ?? (options.sizeMode ? "-Os" : "-O3")
-        let args = buildSharedLibraryArgs(
+        try buildSharedLibrary(
             cURL: cURL,
+            partCount: emitted.partCount,
             outputURL: outputDylibURL,
             includePath: includePath,
             effectiveOpt: effectiveOpt,
             ubsan: ubsan
         )
-
-        let (status, errMsg) = try runSubprocessCapturingStderr(
-            executablePath: resolveClangPath(),
-            arguments: args,
-            throttleClang: true
-        )
-        if status != 0 {
-            throw AOTDriverError.clangFailed(status, errMsg)
-        }
 
         #if os(macOS)
         // Ad-hoc sign so the embedded dylib loads cleanly on Apple Silicon macOS.
@@ -502,7 +547,23 @@ public enum ClangAOTDriver {
         optLevel: String? = nil,
         writeHeader: Bool = true
     ) throws -> String {
-        let cSource = try AOTEmitter.emitCModule(module, options: options)
+        try emitStaticObject(
+            module, outputObjectURL: outputObjectURL, options: options, target: target, includePath: includePath,
+            optLevel: optLevel, writeHeader: writeHeader, partSize: AOTEmitter.defaultPartSize)
+    }
+
+    static func emitStaticObject(
+        _ module: BytecodeModule,
+        outputObjectURL: URL,
+        options: AOTEmitOptions,
+        target: AOTTarget = .host,
+        includePath: String = defaultABIIncludePath,
+        optLevel: String? = nil,
+        writeHeader: Bool = true,
+        partSize: Int
+    ) throws -> String {
+        let emitted = try AOTEmitter.emitCModuleInParts(module, options: options, partSize: partSize)
+        let cSource = emitted.source
         let cURL = outputObjectURL.deletingPathExtension().appendingPathExtension("c")
         try writeUTF8File(cSource, to: cURL)
 
@@ -518,11 +579,11 @@ public enum ClangAOTDriver {
 
         let effectiveOpt = optLevel ?? (options.sizeMode ? "-Os" : "-O3")
         let executablePath: String
-        var args: [String] = []
+        var tool: [String] = []
         if let sdk = target.sdkName {
             #if os(macOS)
             executablePath = "/usr/bin/xcrun"
-            args.append(contentsOf: ["--sdk", sdk, "clang"])
+            tool.append(contentsOf: ["--sdk", sdk, "clang"])
             #else
             throw AOTDriverError.clangFailed(-1, "Apple SDK target '\(target.rawValue)' requires macOS with Xcode installed")
             #endif
@@ -530,8 +591,9 @@ public enum ClangAOTDriver {
             executablePath = resolveClangPath()
         }
         if let triple = target.clangTargetTriple {
-            args.append(contentsOf: ["-target", triple])
+            tool.append(contentsOf: ["-target", triple])
         }
+        var args = tool
         args.append(contentsOf: [
             "-std=gnu11",
             effectiveOpt,
@@ -556,20 +618,18 @@ public enum ClangAOTDriver {
         #if !os(Windows)
         args.append("-fvisibility=hidden")
         #endif
-        args.append(contentsOf: [
-            "-c",
-            "-I", includePath,
-            cURL.path,
-            "-o", outputObjectURL.path,
-        ])
-
-        let (status, errMsg) = try runSubprocessCapturingStderr(
-            executablePath: executablePath,
-            arguments: args,
-            throttleClang: true
-        )
-        if status != 0 {
-            throw AOTDriverError.clangFailed(status, errMsg)
+        args.append(contentsOf: ["-I", includePath])
+        #if os(Windows)
+        let partCount = 1 // The linkers for Windows cannot join object files to one object file.
+        #else
+        let partCount = emitted.partCount
+        #endif
+        if partCount == 1 {
+            try runClang(executablePath, args + ["-c", cURL.path, "-o", outputObjectURL.path], throttle: clangSemaphore)
+        } else {
+            try compileParts(partCount, of: cURL, executablePath: executablePath, flags: args) { objects in
+                try runClang(executablePath, tool + ["-r", "-nostdlib"] + objects + ["-o", outputObjectURL.path], throttle: clangSemaphore)
+            }
         }
         return cSource
     }

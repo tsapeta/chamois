@@ -92,6 +92,21 @@ extern "C" {
 #  define CH_AOT_EXPORT
 #endif
 
+/* The generated file of a large module has several parts. With -DCH_AOT_PART=<k>, the compiler gets only the functions of
+ * part k, and the functions of all parts can call each other. Without it, the file is one unit as before. */
+// @ref LLP 0004#parts-of-large-modules -- the compiler processes run at the same time
+#if !defined(CH_AOT_PART)
+#  define CH_AOT_FN static
+#  define CH_AOT_IN_PART(k) 1
+#else
+#  define CH_AOT_IN_PART(k) (CH_AOT_PART == (k))
+#  if defined(_WIN32)
+#    define CH_AOT_FN
+#  else
+#    define CH_AOT_FN __attribute__((visibility("hidden")))
+#  endif
+#endif
+
 #if defined(__clang__) && defined(__has_attribute) && !defined(_WIN32)
 #  if __has_attribute(preserve_most) && (defined(__aarch64__) || defined(__x86_64__))
 #    define CH_PRESERVE_MOST __attribute__((preserve_most))
