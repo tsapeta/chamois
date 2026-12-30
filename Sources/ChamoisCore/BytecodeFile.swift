@@ -88,6 +88,8 @@ public final class MappedBytecodeImage: @unchecked Sendable {
     public let doneLocalAtom: UInt32
     public let valueLocalAtom: UInt32
     public let totalCodeWords: Int
+    public let totalCodeBytes: Int
+    public let isCompactCode: Bool
     public let totalConsts: Int
     public let utf8BlobSize: Int
 
@@ -109,6 +111,7 @@ public final class MappedBytecodeImage: @unchecked Sendable {
     private let fnNameIdxPtr: UnsafeRawPointer?
     private let fnNameIdxIs32Bit: Bool
     public let codeSectionPtr: UnsafePointer<UInt32>
+    public let compactCodeBytesPtr: UnsafePointer<UInt8>?
     public let constSectionPtr: UnsafePointer<Double>
     private let stringTablePtr: UnsafeRawPointer
     public var stringTableBytesPtr: UnsafePointer<UInt8> {
@@ -254,7 +257,12 @@ public final class MappedBytecodeImage: @unchecked Sendable {
         }
 
         let version = loadU32(8)
-        guard version == BytecodeModule.fileVersion else {
+        let isCompact: Bool
+        if version == BytecodeModule.fileVersion {
+            isCompact = true
+        } else if version == BytecodeModule.fileVersionV3 {
+            isCompact = false
+        } else {
             throw BytecodeFileError.unsupportedVersion(version)
         }
         guard loadU32(12) == UInt32(CH_OP_COUNT.rawValue) else {
@@ -322,8 +330,14 @@ public final class MappedBytecodeImage: @unchecked Sendable {
         guard !kOv else { throw BytecodeFileError.truncated }
         try validateSection("constSection", offset: constSecOff, byteLen: constBytes)
 
-        let (codeBytes, cOv) = totalCodeWordsU64.multipliedReportingOverflow(by: 4)
-        guard !cOv else { throw BytecodeFileError.truncated }
+        let codeBytes: UInt64
+        if isCompact {
+            codeBytes = totalCodeWordsU64
+        } else {
+            let (cb, cOv) = totalCodeWordsU64.multipliedReportingOverflow(by: 4)
+            guard !cOv else { throw BytecodeFileError.truncated }
+            codeBytes = cb
+        }
         try validateSection("codeSection", offset: codeSecOff, byteLen: codeBytes)
 
         try validateSection("utf8Blob", offset: utf8Off, byteLen: utf8SizeU64)
@@ -350,12 +364,15 @@ public final class MappedBytecodeImage: @unchecked Sendable {
         self.atomCount = atCount
         self.doneLocalAtom = doneAtom
         self.valueLocalAtom = valueAtom
-        self.totalCodeWords = Int(totalCodeWordsU64)
+        self.totalCodeWords = isCompact ? 0 : Int(totalCodeWordsU64)
+        self.totalCodeBytes = Int(codeBytes)
+        self.isCompactCode = isCompact
         self.totalConsts = Int(totalConstsU64)
         self.utf8BlobSize = Int(utf8SizeU64)
         self.basePtr = base
         self.funcTablePtr = rawBasePtr.advanced(by: Int(funcTableOff))
         self.codeSectionPtr = rawBasePtr.advanced(by: Int(codeSecOff)).assumingMemoryBound(to: UInt32.self)
+        self.compactCodeBytesPtr = isCompact ? base.advanced(by: Int(codeSecOff)) : nil
         self.constSectionPtr = rawBasePtr.advanced(by: Int(constSecOff)).assumingMemoryBound(to: Double.self)
         self.stringTablePtr = rawBasePtr.advanced(by: Int(strTableOff))
         self.atomTablePtr = rawBasePtr.advanced(by: Int(atomTableOff))
@@ -726,9 +743,21 @@ public final class MappedBytecodeImage: @unchecked Sendable {
     /// Validates that all section slice ranges inside `desc` lie within this image.
     @inline(__always)
     public func validateDescBounds(_ desc: FuncDesc) throws {
-        let codeEnd = UInt64(desc.codeWordOffset) + UInt64(desc.codeLen)
-        guard codeEnd <= UInt64(totalCodeWords) else {
-            throw BytecodeFileError.truncated
+        if isCompactCode {
+            if desc.codeLen == 0 {
+                guard UInt64(desc.codeWordOffset) <= UInt64(totalCodeBytes) else {
+                    throw BytecodeFileError.truncated
+                }
+            } else {
+                guard UInt64(desc.codeWordOffset) < UInt64(totalCodeBytes) else {
+                    throw BytecodeFileError.truncated
+                }
+            }
+        } else {
+            let codeEnd = UInt64(desc.codeWordOffset) + UInt64(desc.codeLen)
+            guard codeEnd <= UInt64(totalCodeWords) else {
+                throw BytecodeFileError.truncated
+            }
         }
         let constEnd = UInt64(desc.constOffset) + UInt64(desc.constLen)
         guard constEnd <= UInt64(totalConsts) else {
@@ -749,6 +778,42 @@ public final class MappedBytecodeImage: @unchecked Sendable {
     @inline(__always)
     public func codePointer(for desc: FuncDesc) -> UnsafePointer<UInt32> {
         codeSectionPtr.advanced(by: Int(desc.codeWordOffset))
+    }
+
+    /// Computes logical unpacked word offsets for each function (matching `BytecodeModule.codeWordOffsets()`),
+    /// used lazily for stripped-debug Source Map symbolication on compact `.chbc` v4 images.
+    public func computeLogicalCodeWordOffsets() -> [UInt32] {
+        var offsets: [UInt32] = []
+        offsets.reserveCapacity(functionCount)
+        var next: UInt32 = 0
+        for i in 0..<functionCount {
+            offsets.append(next)
+            next &+= funcDesc(at: i).codeLen
+        }
+        return offsets
+    }
+
+    /// Decodes a function's canonical 32-bit instructions into `dst` (works for both v3 raw and v4 compact images).
+    @inline(__always)
+    public func decodeFunctionCode(for desc: FuncDesc, into dst: UnsafeMutablePointer<UInt32>) -> Bool {
+        let count = Int(desc.codeLen)
+        if count == 0 { return true }
+        if !isCompactCode {
+            let src = codePointer(for: desc)
+            for j in 0..<count {
+                dst[j] = UInt32(littleEndian: src[j])
+            }
+            return true
+        }
+        guard let bytesPtr = compactCodeBytesPtr else { return false }
+        let byteOff = Int(desc.codeWordOffset)
+        guard byteOff >= 0 && byteOff < totalCodeBytes else { return false }
+        return chamois_chbc_decode_func(
+            bytesPtr.advanced(by: byteOff),
+            totalCodeBytes - byteOff,
+            dst,
+            desc.codeLen
+        ) != 0
     }
 
     @inline(__always)
@@ -864,14 +929,15 @@ public final class MappedBytecodeImage: @unchecked Sendable {
             let d = funcDesc(at: i)
             try validateDescBounds(d)
             let codeCount = Int(d.codeLen)
+            var decodeOk = true
             let code = [UInt32](unsafeUninitializedCapacity: codeCount) { buf, initialized in
                 if codeCount > 0 {
-                    let src = codePointer(for: d)
-                    for j in 0..<codeCount {
-                        buf[j] = UInt32(littleEndian: src[j])
-                    }
+                    decodeOk = decodeFunctionCode(for: d, into: buf.baseAddress!)
                 }
                 initialized = codeCount
+            }
+            guard decodeOk else {
+                throw BytecodeFileError.invalid("corrupted compact bytecode in function \(i)")
             }
             let constCount = Int(d.constLen)
             let consts = [Double](unsafeUninitializedCapacity: constCount) { buf, initialized in
@@ -1052,8 +1118,17 @@ extension BytecodeModule {
     public static let functionHashSectionMagic: UInt64 = 0x0148_4E46_4342_4843
 
     public static let fileMagic: [UInt8] = [0x43, 0x48, 0x42, 0x43, 0x00, 0x0D, 0x0A, 0x1A]  // "CHBC\0\r\n\x1A"
-    public static let fileVersion: UInt32 = 3
+    /// Current `.chbc` format version (v4: variable-width compact `CodeSection` decoded lazily per function).
+    public static let fileVersion: UInt32 = 4
+    /// Legacy `.chbc` v3 format version (raw 32-bit word `CodeSection`, still supported zero-copy).
+    public static let fileVersionV3: UInt32 = 3
     public static let fileVersionV1: UInt32 = 1
+
+    /// True when `version` is a zero-copy mappable `.chbc` format (v3 or v4).
+    @inline(__always)
+    public static func isMappedVersion(_ version: UInt32?) -> Bool {
+        version == fileVersion || version == fileVersionV3
+    }
 
     private struct FunctionFlagsV1: OptionSet {
         let rawValue: UInt16
@@ -1084,7 +1159,7 @@ extension BytecodeModule {
         (n + 7) & ~7
     }
 
-    /// Serializes this module into a zero-copy-ready `.chbc` v2 binary image.
+    /// Serializes this module into a zero-copy-ready `.chbc` v4 compact binary image.
     public func serialized() -> [UInt8] {
         serialized(functionHashes: functionHashes())
     }
@@ -1171,8 +1246,12 @@ extension BytecodeModule {
             }
         }
 
-        var totalCodeWords = 0
         var totalConsts = 0
+        var compactCodeBlob: [UInt8] = []
+        var scratchEnc: [UInt8] = []
+        var estWords = 0
+        for fn in functions { estWords += fn.code.count }
+        compactCodeBlob.reserveCapacity(estWords * 3)
         // Pre-classify each function into 16-byte SmallFuncDesc or 48-byte LargeFuncDesc overflow.
         struct PreparedLargeDesc {
             let codeWordOffset: UInt32
@@ -1199,7 +1278,25 @@ extension BytecodeModule {
             var flags = MappedBytecodeImage.FunctionFlags(fn)
             if fn.sourceText != nil { flags.insert(.hasSourceText) }
 
-            let cwOff = UInt32(totalCodeWords)
+            let cwOff = UInt32(compactCodeBlob.count)
+            if !fn.code.isEmpty {
+                let maxBytes = fn.code.count * 5 + 1
+                if scratchEnc.count < maxBytes {
+                    scratchEnc = [UInt8](repeating: 0, count: maxBytes)
+                }
+                let written = fn.code.withUnsafeBufferPointer { srcBuf in
+                    scratchEnc.withUnsafeMutableBufferPointer { dstBuf in
+                        chamois_chbc_encode_func(
+                            srcBuf.baseAddress!,
+                            UInt32(srcBuf.count),
+                            dstBuf.baseAddress!,
+                            dstBuf.count
+                        )
+                    }
+                }
+                precondition(written > 0 && written <= maxBytes, "Compact bytecode encoding overflow")
+                compactCodeBlob.append(contentsOf: scratchEnc[0..<written])
+            }
             let cLen = UInt32(fn.code.count)
             let kOff = UInt32(totalConsts)
             let kLen = UInt32(fn.consts.count)
@@ -1246,7 +1343,6 @@ extension BytecodeModule {
                 ))
                 smallWords.append((0x8000_0000 | ovIdx, 0, 0, 0))
             }
-            totalCodeWords += fn.code.count
             totalConsts += fn.consts.count
         }
 
@@ -1259,7 +1355,7 @@ extension BytecodeModule {
         let constSecOff = atomTableOff + atomTableBytes
         let constSecBytes = totalConsts * 8
         let codeSecOff = constSecOff + constSecBytes
-        let codeSecPaddedBytes = Self.align8(totalCodeWords * 4)
+        let codeSecPaddedBytes = Self.align8(compactCodeBlob.count)
         let utf8BlobOff = codeSecOff + codeSecPaddedBytes
         let utf8BlobPaddedBytes = Self.align8(utf8Blob.count)
 
@@ -1342,7 +1438,7 @@ extension BytecodeModule {
             putU32(44, valueLocalAtom)
             putU64(48, UInt64(funcTableOff))
             putU64(56, UInt64(codeSecOff))
-            putU64(64, UInt64(totalCodeWords))
+            putU64(64, UInt64(compactCodeBlob.count))
             putU64(72, UInt64(constSecOff))
             putU64(80, UInt64(totalConsts))
             putU64(88, UInt64(stringTableOff))
@@ -1352,8 +1448,7 @@ extension BytecodeModule {
             let hdrCheck = chamois_chbc_checksum(buf.baseAddress!, 120)
             putU64(120, hdrCheck)
 
-            // Compact FuncTable (16 B/fn) + ConstSection + CodeSection
-            var curCodeWord: UInt32 = 0
+            // Compact FuncTable (16 B/fn) + ConstSection + Compact CodeSection
             var curConst: UInt32 = 0
             for (i, fn) in functions.enumerated() {
                 let fOff = funcTableOff + i * MappedBytecodeImage.funcDescSize
@@ -1370,12 +1465,11 @@ extension BytecodeModule {
                     }
                     curConst &+= UInt32(fn.consts.count)
                 }
-                if !fn.code.isEmpty {
-                    let baseCodeOff = codeSecOff + Int(curCodeWord) * 4
-                    for (j, w) in fn.code.enumerated() {
-                        putU32(baseCodeOff + j * 4, w)
-                    }
-                    curCodeWord &+= UInt32(fn.code.count)
+            }
+
+            if !compactCodeBlob.isEmpty {
+                compactCodeBlob.withUnsafeBytes { src in
+                    _ = memcpy(raw.advanced(by: codeSecOff), src.baseAddress!, src.count)
                 }
             }
 
@@ -1564,7 +1658,7 @@ extension BytecodeModule {
         guard Self.isSerialized(file) else { throw BytecodeFileError.notBytecode }
         guard file.count >= Self.fileMagic.count + 8 else { throw BytecodeFileError.truncated }
         let version = UInt32(littleEndian: file.loadUnaligned(fromByteOffset: Self.fileMagic.count, as: UInt32.self))
-        if version == Self.fileVersion {
+        if Self.isMappedVersion(version) {
             let img = try MappedBytecodeImage(copying: file, verifyChecksum: true)
             self = try img.materializeBytecodeModule(verify: verify)
             return

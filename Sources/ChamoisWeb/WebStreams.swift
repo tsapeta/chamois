@@ -1,5 +1,6 @@
 import CChamoisABI
 import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisVM
 import Foundation
 
 // MARK: - WHATWG Streams (Pure Swift inside ChamoisVM, zero ChamoisCompile dependency)

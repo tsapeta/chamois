@@ -3,14 +3,14 @@ import ChamoisCore
 import Foundation
 
 extension JSVM {
-    static let symPrefix = "\u{E000}@@"
-    static let privPrefix = "\u{E001}#"
-    static let symToStringTag = "\u{E000}@@toStringTag"
-    static let symIterator = "\u{E000}@@iterator"
-    static let symToPrimitive = "\u{E000}@@toPrimitive"
+    @_spi(ChamoisInternal) public static let symPrefix = "\u{E000}@@"
+    @_spi(ChamoisInternal) public static let privPrefix = "\u{E001}#"
+    @_spi(ChamoisInternal) public static let symToStringTag = "\u{E000}@@toStringTag"
+    @_spi(ChamoisInternal) public static let symIterator = "\u{E000}@@iterator"
+    @_spi(ChamoisInternal) public static let symToPrimitive = "\u{E000}@@toPrimitive"
     static let symPrim = "\u{E000}@@prim"
     static let symRawJSON = "\u{E000}@@rawJSON"
-    static let dateValueAtomName = "\u{E001}date"
+    @_spi(ChamoisInternal) public static let dateValueAtomName = "\u{E001}date"
 
     func isDateObject(_ val: JSValue) -> Bool {
         guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return false }
@@ -240,7 +240,8 @@ extension JSVM {
         return UInt32(hdr.kind) == CH_CELL_PROXY
     }
 
-    func getIndexedElement(_ obj: JSValue, index: Int) -> JSValue {
+    @_spi(ChamoisInternal)
+    public func getIndexedElement(_ obj: JSValue, index: Int) -> JSValue {
         if obj.isObject, let ptr = obj.asPtr, !ptr.isNull {
             let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
             if UInt32(hdr.kind) == CH_CELL_TYPED_ARRAY {
@@ -390,7 +391,8 @@ extension JSVM {
         return Array(seen)
     }
 
-    func getArrayLikeLength(_ obj: JSValue) -> Int {
+    @_spi(ChamoisInternal)
+    public func getArrayLikeLength(_ obj: JSValue) -> Int {
         if obj.isObject, let ptr = obj.asPtr, !ptr.isNull {
             let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
             if UInt32(hdr.kind) == CH_CELL_ARRAY {

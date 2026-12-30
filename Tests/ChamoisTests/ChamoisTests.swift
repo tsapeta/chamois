@@ -6182,6 +6182,33 @@ struct ChamoisTests {
             if (pInt !== 42 || pNeg !== -123456) throw "int";
             if (pFloat !== 3.141592653589793 || pExp !== 0.00015) throw "float";
 
+            // 1b. Exact 16-19 digit IEEE-754 floats, -0.0, SMI boundaries, and 2-way float object templates
+            if (!Object.is(JSON.parse("-0"), -0) || !Object.is(JSON.parse("-0.0"), -0)) throw "neg0";
+            if (JSON.parse("18.849555900000002") !== 18.849555900000002) throw "17dig_a";
+            if (JSON.parse("0.30000000000000004") !== 0.1 + 0.2) throw "17dig_b";
+            if (JSON.parse("-122.41941550000001") !== -122.41941550000001) throw "17dig_c";
+            if (JSON.parse("9007199254740991") !== 9007199254740991) throw "maxSafe";
+            if (JSON.parse("9007199254740992") !== 9007199254740992) throw "maxSafe+1";
+            if (JSON.parse("9007199254740993") !== 9007199254740992) throw "roundEven";
+            if (JSON.parse("1e22") !== 1e22 || JSON.parse("1e-22") !== 1e-22 || JSON.parse("1e23") !== 1e23) throw "exp22";
+            const tplArr = [];
+            for (let i = 0; i < 32; i++) {
+                if ((i & 1) === 0) {
+                    tplArr.push({
+                        a: -268435456, b: -268435457, c: 268435455, d: 268435456,
+                        lat: 37.7749295 + i * 0.0001, lng: -122.4194155 - i * 0.0001,
+                        z: -0.0, e: 1.25e-5, k9: 9, k10: 10, k11: 11, k12: 12, k13: 13, k14: 14, k15: "ok", k16: true
+                    });
+                } else {
+                    tplArr.push({ type: "evt", score: (i % 7) * 3.14159265, neg: -42, flag: false });
+                }
+            }
+            const tplJson = JSON.stringify(tplArr);
+            const tplParsed = JSON.parse(tplJson);
+            if (JSON.stringify(tplParsed) !== tplJson) throw "tplRoundtrip";
+            if (tplParsed[30].b !== -268435457 || tplParsed[30].d !== 268435456) throw "tplSmiEdge";
+            if (tplParsed[31].neg !== -42 || tplParsed[31].score !== (31 % 7) * 3.14159265) throw "tplWay2";
+
             // 2. String escapes & Unicode surrogate pairs (😀 = U+1F600 = D83D DE00)
             const sEsc = JSON.parse('"hello\\\\n\\\\t\\\\"world\\\\"\\\\\\\\\\\\/\\\\u0041\\\\uD83D\\\\uDE00"');
             const sRound = JSON.stringify(sEsc);
@@ -10821,8 +10848,8 @@ struct ChamoisTests {
             // Corrupt opcode byte of the entry function's first instruction to an invalid opcode 0xFE.
             let entryId = Int(smallBc.entryFunctionId)
             let goodImg = try badOp.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }
-            let entryCodeWordOff = Int(goodImg.funcDesc(at: entryId).codeWordOffset)
-            badOp[codeSecOff + entryCodeWordOff * 4] = 0xFE
+            let entryCodeOff = Int(goodImg.funcDesc(at: entryId).codeWordOffset)
+            badOp[codeSecOff + (goodImg.isCompactCode ? entryCodeOff : entryCodeOff * 4)] = 0xFE
             // With verifyChecksum: true it fails immediately on checksumMismatch.
             #expect(throws: BytecodeFileError.checksumMismatch) {
                 _ = try badOp.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }

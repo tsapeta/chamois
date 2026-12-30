@@ -2972,9 +2972,31 @@ static inline int ch_interp_dense(const uint8_t *cage, const ChArrayCell *ac, Ch
 
 /* 1 when the SmallValues el[start ..< start + n] have no hole. */
 static inline int ch_interp_svs_packed(const uint8_t *el, uint32_t start, uint32_t n) {
-    for (uint32_t i = 0; i < n; i++) {
+    const uint8_t *p = el + (size_t)start * 4u;
+    uint32_t i = 0u;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const uint32x4_t vEmpty = vdupq_n_u32(CH_SV_EMPTY);
+    while (i + 16u <= n) {
+        uint32x4_t a0 = vld1q_u32((const uint32_t *)(const void *)(p + (size_t)i * 4u));
+        uint32x4_t a1 = vld1q_u32((const uint32_t *)(const void *)(p + (size_t)(i + 4u) * 4u));
+        uint32x4_t a2 = vld1q_u32((const uint32_t *)(const void *)(p + (size_t)(i + 8u) * 4u));
+        uint32x4_t a3 = vld1q_u32((const uint32_t *)(const void *)(p + (size_t)(i + 12u) * 4u));
+        uint32x4_t m = vorrq_u32(
+            vorrq_u32(vceqq_u32(a0, vEmpty), vceqq_u32(a1, vEmpty)),
+            vorrq_u32(vceqq_u32(a2, vEmpty), vceqq_u32(a3, vEmpty))
+        );
+        if (__builtin_expect(vmaxvq_u32(m) != 0u, 0)) return 0;
+        i += 16u;
+    }
+    while (i + 4u <= n) {
+        uint32x4_t a0 = vld1q_u32((const uint32_t *)(const void *)(p + (size_t)i * 4u));
+        if (__builtin_expect(vmaxvq_u32(vceqq_u32(a0, vEmpty)) != 0u, 0)) return 0;
+        i += 4u;
+    }
+#endif
+    for (; i < n; i++) {
         uint32_t sv;
-        memcpy(&sv, el + (size_t)(start + i) * 4u, 4);
+        memcpy(&sv, p + (size_t)i * 4u, 4);
         if (sv == CH_SV_EMPTY) return 0;
     }
     return 1;
@@ -3479,15 +3501,16 @@ static inline int64_t ch_interp_coll_find_slot(const uint8_t *cage, const ChColl
     }
 }
 
-/* Inline Map receiver + PIC check for quickened CH_XOP_CALL_METHOD_MAP_GET / _SET.
- * Validates the monomorphic Map PIC entry, verifies the prototype slot still holds the expected
- * native Map method, and resolves the ChCollTable from inline slot 0 with zero function calls. */
-static inline __attribute__((always_inline)) ChCollTable *ch_interp_map_method_table(
+/* Inline Map / WeakMap receiver + PIC check for quickened CH_XOP_CALL_METHOD_MAP_* / WEAKMAP_*.
+ * Validates the monomorphic collection PIC entry, verifies the prototype slot still holds the
+ * expected native collection method, and resolves the ChCollTable from inline slot 0. */
+static inline __attribute__((always_inline)) ChCollTable *ch_interp_coll_method_table(
     const ChVmState *vm,
     const uint8_t *cage,
     uint64_t recv,
     const ChPic4 *ic,
-    uint16_t expectAux
+    uint16_t expectAux,
+    uint8_t expectKind
 ) {
     if (__builtin_expect(!ch_is_object(recv) || vm->collCache == NULL, 0)) return NULL;
     const uint32_t off = ch_as_ptr(recv);
@@ -3524,8 +3547,18 @@ static inline __attribute__((always_inline)) ChCollTable *ch_interp_map_method_t
     if (__builtin_expect(cid <= 0, 0)) return NULL;
     const ChCollCacheEntry *ce = &vm->collCache[(uint32_t)cid & vm->collCacheMask];
     ChCollTable *t = ce->table;
-    if (__builtin_expect(ce->id != (uint32_t)cid || t == NULL || t->isSet != 0u, 0)) return NULL;
+    if (__builtin_expect(ce->id != (uint32_t)cid || t == NULL || t->isSet != expectKind, 0)) return NULL;
     return t;
+}
+
+static inline __attribute__((always_inline)) ChCollTable *ch_interp_map_method_table(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint64_t recv,
+    const ChPic4 *ic,
+    uint16_t expectAux
+) {
+    return ch_interp_coll_method_table(vm, cage, recv, ic, expectAux, CH_COLL_KIND_MAP);
 }
 
 #if CH_HAVE_TAIL_DISPATCH
@@ -12269,10 +12302,14 @@ enum {
     CH_XOP_CALL_METHOD_BUILTIN_DEAD,
     /* Adaptive runtime-quickened Promise.resolve(v) site: spill-free inline fast path. */
     CH_XOP_CALL_METHOD_PROMISE_RESOLVE,
-    /* Adaptive runtime-quickened Map.prototype.get / Map.prototype.set sites (warm code only):
+    /* Adaptive runtime-quickened Map.prototype.get / Map.prototype.set and
+     * WeakMap.prototype.get / has / set sites (warm code only):
      * spill-free inline table probe / update / in-capacity append with zero C ABI calls. */
     CH_XOP_CALL_METHOD_MAP_GET,
     CH_XOP_CALL_METHOD_MAP_SET,
+    CH_XOP_CALL_METHOD_WEAKMAP_GET,
+    CH_XOP_CALL_METHOD_WEAKMAP_HAS,
+    CH_XOP_CALL_METHOD_WEAKMAP_SET,
     /* Adaptive runtime-quickened static closure method site (written only in warm code):
      * probes CH_PIC_FN_OWN_INLINE on a closure/native-fn receiver and pushes the closure frame
      * directly without bouncing through ch_tc_call_method_slow -> ch_tc_do_call_cold_impl. */
@@ -12495,6 +12532,9 @@ static inline int ch_interp_reg_dead_soon_static(
         case CH_XOP_CALL_METHOD_MEGA:
         case CH_XOP_CALL_METHOD_MAP_GET:
         case CH_XOP_CALL_METHOD_MAP_SET:
+        case CH_XOP_CALL_METHOD_WEAKMAP_GET:
+        case CH_XOP_CALL_METHOD_WEAKMAP_HAS:
+        case CH_XOP_CALL_METHOD_WEAKMAP_SET:
         case CH_XOP_CALL_METHOD_STATIC:
         case CH_XOP_CALL_METHOD_LEAF:
         case CH_XOP_CALL_METHOD_POLY:
@@ -13093,7 +13133,7 @@ static __attribute__((noinline)) const uint32_t *ch_interp_for_of_start(
 static __attribute__((noinline)) uint32_t ch_interp_materialize_cold_mapped(ChVmState *vm, uint32_t mappedIdx) {
     if (vm->trustVerifiedBytecode == 0 || (vm->debugFlags & (CH_DEBUG_FLAG_PROFILE | CH_DEBUG_FLAG_DEBUGGER)) != 0 ||
         vm->mappedFuncTable == NULL || vm->funcOrigins == NULL ||
-        vm->mappedCodeSection == NULL || vm->mappedConstSection == NULL ||
+        (vm->mappedCodeSection == NULL && vm->mappedCompactCode == NULL) || vm->mappedConstSection == NULL ||
         vm->mappedStrPool == NULL || vm->mappedAtomMap == NULL ||
         vm->numFuncs >= vm->funcCap) {
         return UINT32_MAX;
@@ -13144,14 +13184,42 @@ static __attribute__((noinline)) uint32_t ch_interp_materialize_cold_mapped(ChVm
         memcpy(&numICs, lp + 44, 2);
     }
     if (codeLen == 0u ||
-        (uint64_t)codeWordOffset + (uint64_t)codeLen > (uint64_t)vm->mappedTotalCodeWords ||
         (uint64_t)constOffset + (uint64_t)constLen > (uint64_t)vm->mappedTotalConsts) {
         return UINT32_MAX;
     }
-    const uint32_t *rawCode = vm->mappedCodeSection + codeWordOffset;
-    const uint32_t lastOpAndZeroBC = rawCode[codeLen - 1u] & 0xffff00ffu;
-    if (lastOpAndZeroBC != CH_OP_RET && lastOpAndZeroBC != CH_OP_THROW) {
-        return UINT32_MAX;
+    const uint32_t *rawCode = NULL;
+    if (__builtin_expect(vm->mappedCompactCode != NULL, 0)) {
+        if (codeWordOffset >= vm->mappedTotalCodeBytes) return UINT32_MAX;
+        const size_t needWords = (size_t)codeLen + 2u;
+        if (vm->mappedColdCodeCur == NULL ||
+            (size_t)(vm->mappedColdCodeEnd - vm->mappedColdCodeCur) < needWords) {
+            return UINT32_MAX;
+        }
+        uint32_t *dst = vm->mappedColdCodeCur;
+        if (!chamois_chbc_decode_func(
+                vm->mappedCompactCode + codeWordOffset,
+                (size_t)(vm->mappedTotalCodeBytes - codeWordOffset),
+                dst,
+                codeLen)) {
+            return UINT32_MAX;
+        }
+        const uint32_t lastOpAndZeroBC = dst[codeLen - 1u] & 0xffff00ffu;
+        if (lastOpAndZeroBC != CH_OP_RET && lastOpAndZeroBC != CH_OP_THROW) {
+            return UINT32_MAX;
+        }
+        dst[codeLen] = 0u;
+        dst[codeLen + 1u] = 0u;
+        vm->mappedColdCodeCur = dst + needWords;
+        rawCode = dst;
+    } else {
+        if ((uint64_t)codeWordOffset + (uint64_t)codeLen > (uint64_t)vm->mappedTotalCodeWords) {
+            return UINT32_MAX;
+        }
+        rawCode = vm->mappedCodeSection + codeWordOffset;
+        const uint32_t lastOpAndZeroBC = rawCode[codeLen - 1u] & 0xffff00ffu;
+        if (lastOpAndZeroBC != CH_OP_RET && lastOpAndZeroBC != CH_OP_THROW) {
+            return UINT32_MAX;
+        }
     }
 
     uint8_t cFlags = 0;
@@ -14269,6 +14337,9 @@ static int32_t chamois_dispatch_run_impl(
         [CH_XOP_CALL_METHOD_PROMISE_RESOLVE] = &&L_x_call_method_builtin,
         [CH_XOP_CALL_METHOD_MAP_GET] = &&L_x_call_method_map_get,
         [CH_XOP_CALL_METHOD_MAP_SET] = &&L_x_call_method_map_set,
+        [CH_XOP_CALL_METHOD_WEAKMAP_GET] = &&L_x_call_method_builtin,
+        [CH_XOP_CALL_METHOD_WEAKMAP_HAS] = &&L_x_call_method_builtin,
+        [CH_XOP_CALL_METHOD_WEAKMAP_SET] = &&L_x_call_method_builtin,
         [CH_XOP_CALL_METHOD_STATIC] = &&L_x_call_method_static,
         [CH_XOP_CALL_METHOD_LEAF] = &&L_call_method,
         [CH_XOP_CALL_METHOD_POLY] = &&L_call_method,
@@ -19904,6 +19975,9 @@ static uint32_t ch_interp_canon_word(const uint32_t *src, uint32_t pc, uint32_t 
                 case CH_XOP_CALL_METHOD_PROMISE_RESOLVE:
                 case CH_XOP_CALL_METHOD_MAP_GET:
                 case CH_XOP_CALL_METHOD_MAP_SET:
+                case CH_XOP_CALL_METHOD_WEAKMAP_GET:
+                case CH_XOP_CALL_METHOD_WEAKMAP_HAS:
+                case CH_XOP_CALL_METHOD_WEAKMAP_SET:
                 case CH_XOP_CALL_METHOD_STATIC:
                 case CH_XOP_CALL_METHOD_LEAF:
                 case CH_XOP_CALL_METHOD_POLY:

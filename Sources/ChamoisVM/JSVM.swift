@@ -112,11 +112,19 @@ public final class LoadedModule {
     private var codeSlabs: [(ptr: UnsafeMutablePointer<UInt32>, cap: Int)] = []
     private var codeSlabUsed: Int = 0
     private let codeSlabTargetWords: Int
+    /// Reclaimable bump slabs for cold-tier decoded `.chbc` v4 bytecode (freed at quiescent
+    /// boundaries so one-shot startup/module-init functions hold zero permanent dirty RAM).
+    private var coldCodeSlabs: [(ptr: UnsafeMutablePointer<UInt32>, cap: Int)] = []
+    private var coldCodeSlabUsed: Int = 0
+    /// Cold-tier decoded code pointers for compact `.chbc` v4 functions that later promoted to warm
+    /// while an outer frame may still hold a cold `ip` (used by `rawCodePc` and `debugCodeWord`).
+    var coldDecodedCode: [Int: UnsafePointer<UInt32>] = [:]
 
     public internal(set) var preparedFunctionCount: Int = 0
     public internal(set) var warmFunctionCount: Int = 0
     public private(set) var allocatedICBytes: Int = 0
     public private(set) var allocatedCodeBytes: Int = 0
+    public private(set) var allocatedColdCodeBytes: Int = 0
     public internal(set) var materializedStringCount: Int = 0
     public internal(set) var internedAtomCount: Int = 0
     /// Parent module index when this module was compiled on demand for a deferred lazy function.
@@ -377,6 +385,32 @@ public final class LoadedModule {
         return slab
     }
 
+    func allocColdCode(_ words: Int) throws -> UnsafeMutablePointer<UInt32> {
+        precondition(words > 0)
+        if let last = coldCodeSlabs.last, coldCodeSlabUsed + words <= last.cap {
+            let ptr = last.ptr.advanced(by: coldCodeSlabUsed)
+            coldCodeSlabUsed += words
+            return ptr
+        }
+        let cap = max(min(codeSlabTargetWords, 16_384), words)
+        guard let raw = malloc(cap * MemoryLayout<UInt32>.stride) else {
+            throw VMError.outOfMemory
+        }
+        let slab = raw.bindMemory(to: UInt32.self, capacity: cap)
+        coldCodeSlabs.append((ptr: slab, cap: cap))
+        coldCodeSlabUsed = words
+        allocatedColdCodeBytes += cap * MemoryLayout<UInt32>.stride
+        return slab
+    }
+
+    func releaseColdCodeSlabs() {
+        for slab in coldCodeSlabs { free(slab.ptr) }
+        coldCodeSlabs.removeAll(keepingCapacity: false)
+        coldCodeSlabUsed = 0
+        allocatedColdCodeBytes = 0
+        coldDecodedCode.removeAll(keepingCapacity: false)
+    }
+
     @inline(__always)
     func functionName(localId: Int) -> String {
         guard localId >= 0 && localId < functionCount else { return "" }
@@ -588,6 +622,21 @@ public final class LoadedModule {
         cloned.codeSlabUsed = codeSlabUsed
         cloned.allocatedCodeBytes = allocatedCodeBytes
 
+        for (i, slab) in coldCodeSlabs.enumerated() {
+            guard let raw = malloc(slab.cap * MemoryLayout<UInt32>.stride) else {
+                throw VMError.outOfMemory
+            }
+            let newPtr = raw.bindMemory(to: UInt32.self, capacity: slab.cap)
+            let usedWords = (i == coldCodeSlabs.count - 1) ? coldCodeSlabUsed : slab.cap
+            if usedWords > 0 {
+                memcpy(newPtr, slab.ptr, usedWords * MemoryLayout<UInt32>.stride)
+            }
+            cloned.coldCodeSlabs.append((ptr: newPtr, cap: slab.cap))
+            codeMap.append((ptr: slab.ptr, cap: slab.cap, newPtr: newPtr))
+        }
+        cloned.coldCodeSlabUsed = coldCodeSlabUsed
+        cloned.allocatedColdCodeBytes = allocatedColdCodeBytes
+
         var icMap: [(ptr: UnsafeMutablePointer<ChPic4>, cap: Int, newPtr: UnsafeMutablePointer<ChPic4>)] = []
         icMap.reserveCapacity(icSlabs.count)
         for slab in icSlabs {
@@ -627,6 +676,7 @@ public final class LoadedModule {
         }
         for slab in icSlabs { free(slab.ptr) }
         for slab in codeSlabs { free(slab.ptr) }
+        for slab in coldCodeSlabs { free(slab.ptr) }
     }
 }
 
@@ -969,7 +1019,7 @@ public final class JSVM: GCRootVisitor {
     var mappedArgTransitions: [UInt64: (shape: UInt32, slot: UInt32)] = [:]
     /// Internal mapping atoms ("am_<i>") by argument index.
     var mappedArgAtoms: [UInt32] = []
-    static let errorDataAtomName = "\(internalPrefix)err_data"
+    @_spi(ChamoisInternal) public static let errorDataAtomName = "\(internalPrefix)err_data"
 
     struct RegExpCacheKey: Hashable {
         let pattern: UTF8Key
@@ -990,7 +1040,7 @@ public final class JSVM: GCRootVisitor {
     var defaultStringIterProtoShape: UInt32 = 0
     var errorCtors: [String: JSValue] = [:]
     var errorProtos: [String: HeapPtr32] = [:]
-    var hasPendingJSException: Bool = false
+    @_spi(ChamoisInternal) public var hasPendingJSException: Bool = false
     /// The indentation of the `JSON.stringify` call in progress, and the error of its last callback.
     var jsonSpace = ""
     var jsonCallbackError: (any Error)?
@@ -1336,8 +1386,9 @@ public final class JSVM: GCRootVisitor {
     /// The streams of `TextDecoder` objects, by the id of the host object.
     var textDecoderStreams: [UInt32: TextDecoderStream] = [:]
     /// The shapes that mark the kinds of Web objects (`makeUniqueWebShape`), by kind.
-    var webShapeIds: [String: UInt32] = [:]
+    @_spi(ChamoisInternal) public var webShapeIds: [String: UInt32] = [:]
     var tempRoots = RawRootStack()
+    @_spi(ChamoisInternal) public var tempRootCount: Int { tempRoots.count }
 
     // Host object table (flat O(1) index-addressed ARC storage + raw C pointer mirror)
     var hostObjects: [AnyObject?] = [nil] // 0 reserved
@@ -1540,8 +1591,8 @@ public final class JSVM: GCRootVisitor {
     var hostShapeSlotNames: [UInt32: UInt32] = [:]
 
     // Native Swift functions (mapped to ChNativeFnCell.extra)
-    var nativeFunctions: [NativeFunction] = []
-    var nativeFnMeta: [(name: String, length: Int)] = []
+    @_spi(ChamoisInternal) public var nativeFunctions: [NativeFunction] = []
+    @_spi(ChamoisInternal) public var nativeFnMeta: [(name: String, length: Int)] = []
     var nativeConstructors: [UInt32: NativeFunction] = [:]
     /// Custom `[[Prototype]]` override for `CH_CELL_NATIVE_FN` cells (e.g., TypedArray constructors inheriting from `%TypedArray%`).
     var nativeFnCustomProto: [UInt32: JSValue] = [:]
@@ -1558,10 +1609,10 @@ public final class JSVM: GCRootVisitor {
     /// Number of deterministic standard builtins registered during initial `installBuiltins()`.
     var builtinNativeCount: Int = 0
     /// True once `installWebGlobals` has been invoked on this VM.
-    var webGlobalsInstalled: Bool = false
+    @_spi(ChamoisInternal) public var webGlobalsInstalled: Bool = false
     /// Symbolic snapshot keys for host/extension native functions (`nativeId >= builtinNativeCount`)
     /// that can be rebound across processes during `.chsnap` restore.
-    var nativeFnSnapshotKeys: [UInt32: String] = [:]
+    @_spi(ChamoisInternal) public var nativeFnSnapshotKeys: [UInt32: String] = [:]
     /// Starting index in `oldIntrinsicRoots` for the 8 shared module-namespace Proxy trap functions.
     var modNsTrapsBaseIdx: Int = -1
     /// "bound <name>" strings (old gen) for closure targets, direct-mapped by function id.
@@ -1592,8 +1643,9 @@ public final class JSVM: GCRootVisitor {
         }
     }
 
+    @_spi(ChamoisInternal)
     @inline(__always)
-    func pinOldIntrinsicRoot(_ value: JSValue) -> Int {
+    public func pinOldIntrinsicRoot(_ value: JSValue) -> Int {
         if value.isHeapPtr, let ptr = value.asPtr, !ptr.isNull {
             assert(!heap.isInNursery(ptr.raw), "pinOldIntrinsicRoot requires an old-gen value")
         }
@@ -1602,16 +1654,18 @@ public final class JSVM: GCRootVisitor {
         return idx
     }
 
+    @_spi(ChamoisInternal)
     @inline(__always)
-    func setOldIntrinsicRoot(_ idx: Int, _ value: JSValue) {
+    public func setOldIntrinsicRoot(_ idx: Int, _ value: JSValue) {
         if value.isHeapPtr, let ptr = value.asPtr, !ptr.isNull {
             assert(!heap.isInNursery(ptr.raw), "setOldIntrinsicRoot requires an old-gen value")
         }
         oldIntrinsicRoots[idx] = value
     }
 
+    @_spi(ChamoisInternal)
     @inline(__always)
-    func getOldIntrinsicRoot(_ idx: Int) -> JSValue {
+    public func getOldIntrinsicRoot(_ idx: Int) -> JSValue {
         oldIntrinsicRoots[idx]
     }
     /// Host -> JS call nesting depth. It lives in `ChVmState` so that `callLocked` and the C fast
@@ -2660,7 +2714,43 @@ public final class JSVM: GCRootVisitor {
         try withBoundary {
             syncFromC()
             try heap.collectMajor(roots: self)
+            reclaimColdDecodedCodeLocked()
             syncToC()
+        }
+    }
+
+    /// Reclaims decoded cold-tier `.chbc` v4 bytecode slabs when no JS call frames are active.
+    /// Any reclaimed cold function resets to the lazy prepare stub and re-decodes on next call,
+    /// while warm/fused functions stay untouched in `codeSlabs`.
+    public func reclaimColdDecodedCode() {
+        withBoundary {
+            reclaimColdDecodedCodeLocked()
+        }
+    }
+
+    func reclaimColdDecodedCodeLocked(minBytes: Int = 0) {
+        guard statePtr.pointee.fp == nil else { return }
+        var totalCold = 0
+        for mod in mappedModules { totalCold += mod.allocatedColdCodeBytes }
+        guard totalCold > 0 && totalCold >= minBytes else { return }
+
+        let prepStub = chamois_interp_prep_stub_ptr()
+        for i in 0..<funcCount {
+            if (funcMetaPtr[i].pad0 & UInt8(CH_FUNC_FLAG_COLD)) != 0 {
+                let modIdx = Int(funcOriginsPtr[i].modIndex)
+                if modIdx < loadedModules.count,
+                   case .mapped(let img) = loadedModules[modIdx].backing,
+                   img.isCompactCode {
+                    funcMetaPtr[i].code = prepStub
+                    funcMetaPtr[i].pad0 &= ~UInt8(CH_FUNC_FLAG_COLD)
+                    funcMetaPtr[i].pad1 = loadedModules[modIdx].realmId + 1
+                }
+            }
+        }
+        statePtr.pointee.mappedColdCodeCur = nil
+        statePtr.pointee.mappedColdCodeEnd = nil
+        for mod in mappedModules where mod.allocatedColdCodeBytes > 0 {
+            mod.releaseColdCodeSlabs()
         }
     }
 
@@ -3419,9 +3509,9 @@ public final class JSVM: GCRootVisitor {
         return try loadMappedModule(image, sourceURL: sourceURL ?? path)
     }
 
-    /// Loads serialized `.chbc` bytes (v2 zero-copy aligned path or legacy v1 fallback).
+    /// Loads serialized `.chbc` bytes (v4/v3 zero-copy aligned path or legacy v1 fallback).
     public func loadSerializedModule(_ bytes: UnsafeRawBufferPointer, sourceURL: String = "", verifyChecksum: Bool? = nil) throws -> LoadedModule {
-        if BytecodeModule.serializedVersion(bytes) == BytecodeModule.fileVersion {
+        if BytecodeModule.isMappedVersion(BytecodeModule.serializedVersion(bytes)) {
             let check = verifyChecksum ?? !configuration.skipBytecodeChecksum
             let image = try MappedBytecodeImage(copying: bytes, verifyChecksum: check)
             return try loadMappedModule(image, sourceURL: sourceURL)
@@ -3620,7 +3710,18 @@ public final class JSVM: GCRootVisitor {
             statePtr.pointee.mappedFuncCount = UInt32(fnCount)
             statePtr.pointee.mappedRealmPad = UInt32(loaded.realmId) + 1
             statePtr.pointee.mappedModIndex = loaded.moduleIndex
-            statePtr.pointee.mappedCodeSection = image.codeSectionPtr
+            statePtr.pointee.mappedCodeSection = image.isCompactCode ? nil : image.codeSectionPtr
+            statePtr.pointee.mappedCompactCode = image.compactCodeBytesPtr
+            statePtr.pointee.mappedTotalCodeBytes = UInt32(image.totalCodeBytes)
+            statePtr.pointee.mappedColdCodeCur = nil
+            statePtr.pointee.mappedColdCodeEnd = nil
+            if image.isCompactCode && configuration.skipBytecodeChecksum && image.totalCodeBytes > 0 {
+                let initWords = min(16_384, max(4_096, image.totalCodeBytes))
+                if let slab = try? loaded.allocColdCode(initWords) {
+                    statePtr.pointee.mappedColdCodeCur = slab
+                    statePtr.pointee.mappedColdCodeEnd = slab.advanced(by: initWords)
+                }
+            }
             statePtr.pointee.mappedConstSection = image.constSectionPtr
             statePtr.pointee.mappedStrPool = strPoolBuf
             statePtr.pointee.mappedAtomMap = atomMapBuf
@@ -3841,11 +3942,49 @@ public final class JSVM: GCRootVisitor {
             let d = img.funcDesc(at: localId)
             let codeLen = Int(d.codeLen)
             let numICs = Int(d.numICs)
-            let rawCode = img.codePointer(for: d)
+            var decodedWarmFresh: UnsafeMutablePointer<UInt32>? = nil
+            let rawCode: UnsafePointer<UInt32>
+            if img.isCompactCode {
+                if !isUnprepared, let existing = funcMetaPtr[idx].code {
+                    rawCode = existing
+                } else {
+                    let dst: UnsafeMutablePointer<UInt32>
+                    if warm {
+                        dst = try mod.allocCode(codeLen + 2)
+                        decodedWarmFresh = dst
+                    } else {
+                        dst = try mod.allocColdCode(codeLen + 2)
+                    }
+                    guard img.decodeFunctionCode(for: d, into: dst) else {
+                        throw BytecodeVerifyError.invalidOpcode(mod.functionName(localId: localId), 0, 0)
+                    }
+                    dst[codeLen] = 0
+                    dst[codeLen + 1] = 0
+                    rawCode = UnsafePointer(dst)
+                    if configuration.skipBytecodeChecksum &&
+                       mod.moduleIndex == statePtr.pointee.mappedModIndex &&
+                       statePtr.pointee.mappedCompactCode != nil {
+                        let rem: Int
+                        if let cur = statePtr.pointee.mappedColdCodeCur, let curEnd = statePtr.pointee.mappedColdCodeEnd {
+                            rem = cur.distance(to: curEnd)
+                        } else {
+                            rem = 0
+                        }
+                        if rem < 1024 {
+                            if let slab = try? mod.allocColdCode(16_384) {
+                                statePtr.pointee.mappedColdCodeCur = slab
+                                statePtr.pointee.mappedColdCodeEnd = slab.advanced(by: 16_384)
+                            }
+                        }
+                    }
+                }
+            } else {
+                rawCode = img.codePointer(for: d)
+            }
             var endsWithTerm = true
             if isUnprepared {
                 if configuration.skipBytecodeChecksum {
-                    // Trusted Release .chbc v2 bundle: skip per-function bytecode/const verification
+                    // Trusted Release .chbc bundle: skip per-function bytecode/const verification
                     // and eager atom interning; atoms intern lazily on first slow-path access.
                     if codeLen > 0 {
                         let lastWord = rawCode[codeLen - 1]
@@ -3879,7 +4018,7 @@ public final class JSVM: GCRootVisitor {
                 mod.preparedFunctionCount += 1
             }
             if !warm && funcMetaPtr[idx].aotFn == nil && endsWithTerm && codeLen > 0 {
-                // Tier 1 (Cold): run directly out of read-only mmap codeSection with ics == nil.
+                // Tier 1 (Cold): run directly out of read-only mmap codeSection (v3) or decoded slab (v4) with ics == nil.
                 // Stays Cold for 3 calls (1st run + 2 decrements) and promotes on the 4th call or on a loop back-edge
                 // (`ch_cold_backedge_promotes`: a large function first runs some of them cold).
                 funcMetaPtr[idx].code = rawCode
@@ -3888,13 +4027,22 @@ public final class JSVM: GCRootVisitor {
                 funcMetaPtr[idx].pad1 = (mod.realmId + 1) | UInt16(CH_FUNC_PAD1_COLD) | UInt16(CH_FUNC_COLD_INIT_COUNT << CH_FUNC_PAD1_COUNT_SHIFT)
                 return
             }
-            // Tier 2 (Warm): copy to codeSlabs, fuse superinstructions, and allocate ChPic4 ICs.
-            let dst = try mod.allocCode(codeLen + 2)
-            if codeLen > 0 {
-                memcpy(dst, rawCode, codeLen * MemoryLayout<UInt32>.stride)
+            // Tier 2 (Warm): copy to codeSlabs (or fuse in place if freshly decoded into codeSlabs), fuse superinstructions, and allocate ChPic4 ICs.
+            let dst: UnsafeMutablePointer<UInt32>
+            if let fresh = decodedWarmFresh {
+                dst = fresh
+            } else {
+                if img.isCompactCode && isCold {
+                    mod.coldDecodedCode[localId] = rawCode
+                }
+                let copied = try mod.allocCode(codeLen + 2)
+                if codeLen > 0 {
+                    memcpy(copied, rawCode, codeLen * MemoryLayout<UInt32>.stride)
+                }
+                copied[codeLen] = 0
+                copied[codeLen + 1] = 0
+                dst = copied
             }
-            dst[codeLen] = 0
-            dst[codeLen + 1] = 0
             if funcMetaPtr[idx].ics == nil && numICs > 0 {
                 funcMetaPtr[idx].ics = try mod.allocICs(numICs)
             }
@@ -4246,6 +4394,7 @@ public final class JSVM: GCRootVisitor {
             guard resolveFunctionOrigin(entryFnId)?.mod === loaded else {
                 throw VMError.foreignValue("LoadedModule does not belong to this JSVM")
             }
+            defer { reclaimColdDecodedCodeLocked(minBytes: 128 * 1024) }
             let clVal = try allocClosure(fnId: entryFnId)
             return try call(clVal, thisVal: .object(globalObject), args: [])
         }
@@ -7236,7 +7385,8 @@ public final class JSVM: GCRootVisitor {
         return tempRoot(at: objIdx)
     }
 
-    func makeErrorFromExceptionMessage(_ rawMessage: String) throws -> JSValue {
+    @_spi(ChamoisInternal)
+    public func makeErrorFromExceptionMessage(_ rawMessage: String) throws -> JSValue {
         let knownNames = ["SyntaxError", "TypeError", "ReferenceError", "RangeError", "URIError", "EvalError", "Error"]
         for name in knownNames {
             let prefix = "\(name):"

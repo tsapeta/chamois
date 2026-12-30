@@ -45,6 +45,8 @@ public final class VMCheckpoint: @unchecked Sendable {
     let mappedUtf8BlobSize: UInt32
     let mappedFuncTable: UnsafePointer<UInt8>?
     let mappedCodeSection: UnsafePointer<UInt32>?
+    let mappedCompactCode: UnsafePointer<UInt8>?
+    let mappedTotalCodeBytes: UInt32
     let mappedConstSection: UnsafePointer<Double>?
     let mappedStringTable: UnsafePointer<UInt8>?
     let mappedAtomTable: UnsafePointer<UInt8>?
@@ -266,6 +268,8 @@ public final class VMCheckpoint: @unchecked Sendable {
         self.mappedUtf8BlobSize = st.mappedUtf8BlobSize
         self.mappedFuncTable = st.mappedFuncTable
         self.mappedCodeSection = st.mappedCodeSection
+        self.mappedCompactCode = st.mappedCompactCode
+        self.mappedTotalCodeBytes = st.mappedTotalCodeBytes
         self.mappedConstSection = st.mappedConstSection
         self.mappedStringTable = st.mappedStringTable
         self.mappedAtomTable = st.mappedAtomTable
@@ -603,6 +607,10 @@ extension JSVM {
             statePtr.pointee.mappedFuncCount = cp.mappedFuncCount
             statePtr.pointee.mappedRealmPad = cp.mappedRealmPad
             statePtr.pointee.mappedCodeSection = cp.mappedCodeSection
+            statePtr.pointee.mappedCompactCode = cp.mappedCompactCode
+            statePtr.pointee.mappedTotalCodeBytes = cp.mappedTotalCodeBytes
+            statePtr.pointee.mappedColdCodeCur = nil
+            statePtr.pointee.mappedColdCodeEnd = nil
             statePtr.pointee.mappedConstSection = cp.mappedConstSection
             statePtr.pointee.mappedStrPool = primary.strPoolBuf
             statePtr.pointee.mappedAtomMap = primary.atomMapBuf
@@ -626,6 +634,10 @@ extension JSVM {
             statePtr.pointee.mappedFuncCount = 0
             statePtr.pointee.mappedRealmPad = 0
             statePtr.pointee.mappedCodeSection = nil
+            statePtr.pointee.mappedCompactCode = nil
+            statePtr.pointee.mappedTotalCodeBytes = 0
+            statePtr.pointee.mappedColdCodeCur = nil
+            statePtr.pointee.mappedColdCodeEnd = nil
             statePtr.pointee.mappedConstSection = nil
             statePtr.pointee.mappedStrPool = nil
             statePtr.pointee.mappedAtomMap = nil

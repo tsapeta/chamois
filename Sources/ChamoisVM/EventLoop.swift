@@ -262,7 +262,8 @@ public final class JSEventLoop: @unchecked Sendable {
         for w in waiters { w.continuation.resume() }
     }
 
-    func postCompletion(
+    @_spi(ChamoisInternal)
+    public func postCompletion(
         work: @escaping @Sendable (JSVM) throws -> Void,
         cleanup: (@Sendable (JSVM) -> Void)?
     ) {

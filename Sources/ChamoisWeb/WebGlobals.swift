@@ -1,5 +1,6 @@
 import CChamoisABI
 import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisVM
 import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
@@ -661,9 +662,62 @@ public extension JSVM {
     ///
     /// Returns the VM's `JSEventLoop` so callers can drive pending timers and async operations
     /// via `drain(on:)` or `drainAsync(on:)`.
+    /// Registers `ChamoisWeb` host-box and builtin-binding snapshot hooks on `JSVM`.
+    /// Called automatically by `installWebGlobals(options:)`; call explicitly at process startup
+    /// when restoring a `.chsnap` snapshot created with Web globals before calling `installWebGlobals`.
+    static func registerWebGlobalsSnapshotSupport() {
+        if webSnapshotHooks != nil { return }
+        webSnapshotHooks = WebGlobalsSnapshotHooks(
+            install: { vm, enableFetch in
+                try vm.installWebGlobals(options: enableFetch ? .default : .sandboxed)
+            },
+            isSupportedHostBox: { obj in
+                obj is JSURLBox || obj is JSURLSearchParamsBox || obj is JSHeadersBox
+            },
+            isURLBox: { obj in
+                obj is JSURLBox
+            },
+            encodeHostBox: { obj, lookupURLId in
+                if let u = obj as? JSURLBox {
+                    return .url(href: u.href)
+                }
+                if let sp = obj as? JSURLSearchParamsBox {
+                    let ownerId = sp.ownerURL.flatMap { lookupURLId($0) } ?? UInt32.max
+                    return .urlSearchParams(pairs: sp.pairs, ownerHostId: ownerId)
+                }
+                if let hdrs = obj as? JSHeadersBox {
+                    return .headers(entries: hdrs.entries)
+                }
+                return nil
+            },
+            decodeHostBox: { payload in
+                switch payload {
+                case .url(let href):
+                    guard let urlBox = JSURLBox(input: href, base: nil) else {
+                        throw SnapshotError.corruptHeader("invalid serialized URL '\(href)'")
+                    }
+                    return urlBox
+                case .urlSearchParams(let pairs, _):
+                    return JSURLSearchParamsBox(pairs: pairs, ownerURL: nil)
+                case .headers(let entries):
+                    let hdrs = JSHeadersBox()
+                    hdrs.entries = entries
+                    return hdrs
+                }
+            },
+            linkSearchParamsOwner: { paramsObj, urlObj in
+                if let sp = paramsObj as? JSURLSearchParamsBox, let urlBox = urlObj as? JSURLBox {
+                    sp.ownerURL = urlBox
+                    urlBox.searchParamsBox = sp
+                }
+            }
+        )
+    }
+
     @discardableResult
     func installWebGlobals(options: WebGlobalsOptions = .default) throws -> JSEventLoop {
-        try withBoundary {
+        Self.registerWebGlobalsSnapshotSupport()
+        return try withBoundary {
             let loop = ensureEventLoop()
             recordBuiltinInstall(options.enableFetch ? BuiltinInstallRun.web : BuiltinInstallRun.webWithoutFetch)
             if options.installTimers {
@@ -699,84 +753,6 @@ public extension JSVM {
 // MARK: - Buffer Source Helper
 
 extension JSVM {
-    /// Extracts raw bytes from an `ArrayBuffer`, `SharedArrayBuffer`, `TypedArray`, or `DataView`.
-    func extractBufferSourceBytes(_ val: JSValue) throws -> [UInt8] {
-        try withBufferSourceBytes(val) { Array($0) }
-    }
-
-    /// Calls `body` with the bytes of an ArrayBuffer or of a view. The pointer is valid only until the
-    /// next allocation: a small buffer has its bytes in the heap (`CH_AB_AUX_INLINE`).
-    func withBufferSourceBytes<T>(_ val: JSValue, _ body: (UnsafeBufferPointer<UInt8>) throws -> T) throws -> T {
-        syncFromC()
-        guard val.isObject, let ptr = val.asPtr, !ptr.isNull else {
-            throw VMError.jsException("TypeError: Argument must be an ArrayBuffer or ArrayBufferView")
-        }
-        let raw = heap.rawPtr(ptr)
-        let hdr = raw.load(as: ChCellHeader.self)
-        switch UInt32(hdr.kind) {
-        case CH_CELL_ARRAY_BUFFER:
-            let ab = raw.load(as: ChArrayBufferCell.self)
-            if (ab.header.flags & UInt8(CH_FLAG_DETACHED)) != 0 {
-                throw VMError.jsException("TypeError: ArrayBuffer is detached")
-            }
-            let len = Int(ab.header.extra)
-            guard len > 0, let data = ab.data else { return try body(UnsafeBufferPointer(start: nil, count: 0)) }
-            let buf = UnsafeBufferPointer<UInt8>(start: data, count: len)
-            return try body(buf)
-
-        case CH_CELL_TYPED_ARRAY:
-            let ta = raw.load(as: ChTypedArrayCell.self)
-            guard ta.buffer != 0 else {
-                throw VMError.jsException("TypeError: TypedArray has a detached ArrayBuffer")
-            }
-            let abPtr = HeapPtr32(unchecked: ta.buffer)
-            let ab = heap.rawPtr(abPtr).load(as: ChArrayBufferCell.self)
-            if (ab.header.flags & UInt8(CH_FLAG_DETACHED)) != 0 {
-                throw VMError.jsException("TypeError: TypedArray has a detached ArrayBuffer")
-            }
-            let elemSize = Int(ch_typed_array_elem_size(ta.header.aux))
-            let liveLen = Int(ch_typed_array_live_len(statePtr.pointee.cageBase, ptr.raw))
-            let byteLen = liveLen * elemSize
-            let byteOff = Int(ta.byteOffset)
-            guard byteLen > 0, let data = ab.data, byteOff + byteLen <= Int(ab.header.extra) else {
-                return try body(UnsafeBufferPointer(start: nil, count: 0))
-            }
-            let buf = UnsafeBufferPointer<UInt8>(start: data.advanced(by: byteOff), count: byteLen)
-            return try body(buf)
-
-        case CH_CELL_DATA_VIEW:
-            let dv = raw.load(as: ChDataViewCell.self)
-            guard dv.buffer != 0 else {
-                throw VMError.jsException("TypeError: DataView has a detached ArrayBuffer")
-            }
-            let abPtr = HeapPtr32(unchecked: dv.buffer)
-            let ab = heap.rawPtr(abPtr).load(as: ChArrayBufferCell.self)
-            if (ab.header.flags & UInt8(CH_FLAG_DETACHED)) != 0 {
-                throw VMError.jsException("TypeError: DataView has a detached ArrayBuffer")
-            }
-            let byteOff = Int(dv.byteOffset)
-            let abLen = Int(ab.header.extra)
-            let byteLen: Int
-            if (dv.header.flags & UInt8(CH_FLAG_VIEW_AUTO_LEN)) != 0 {
-                guard byteOff <= abLen else {
-                    throw VMError.jsException("TypeError: DataView is out of bounds")
-                }
-                byteLen = abLen - byteOff
-            } else {
-                byteLen = Int(dv.header.extra)
-                guard byteOff + byteLen <= abLen else {
-                    throw VMError.jsException("TypeError: DataView is out of bounds")
-                }
-            }
-            guard byteLen > 0, let data = ab.data else { return try body(UnsafeBufferPointer(start: nil, count: 0)) }
-            let buf = UnsafeBufferPointer<UInt8>(start: data.advanced(by: byteOff), count: byteLen)
-            return try body(buf)
-
-        default:
-            throw VMError.jsException("TypeError: Argument must be an ArrayBuffer or ArrayBufferView")
-        }
-    }
-
     func makePairIterator(items: [(String, String)], mode: Int) throws -> JSValue {
         // mode: 0 = entries [k, v], 1 = keys k, 2 = values v
         final class PairIterState {
@@ -832,19 +808,6 @@ extension JSVM {
         let siIdx = pushTempRoot(selfIterFn)
         try defineBuiltin(tempRoot(at: mark), name: JSVM.symIterator, value: tempRoot(at: siIdx), attrs: .builtinMethod)
         return tempRoot(at: mark)
-    }
-
-    func makeUniqueWebShape(tag: String) -> UInt32 {
-        if let known = webShapeIds[tag] { return known }
-        let markerAtom = internAtom("\(JSVM.internalPrefix)web_\(tag)")
-        let shape = shapes.transitionAdd(
-            from: shapes.rootShapeId,
-            atomId: markerAtom,
-            inlineCap: ShapeTable.allInline,
-            unique: true
-        ).nextShape
-        webShapeIds[tag] = shape
-        return shape
     }
 }
 
@@ -1258,7 +1221,7 @@ private extension JSVM {
                     return clonedRe
                 }
                 // 3. Map
-                if let cid = collectionIdOf(tempRoot(at: srcMark)), mapBacking(cid) != nil {
+                if let cid = webCollectionId(of: tempRoot(at: srcMark)), isMapCollection(cid) {
                     let emptyArgs: [JSValue] = []
                     let dstMap = try emptyArgs.withUnsafeBufferPointer { buf in
                         try constructValue(getRoot(mapCtorRoot), args: buf)
@@ -1266,20 +1229,11 @@ private extension JSVM {
                     let dstIdx = pushTempRoot(dstMap)
                     recordMemo(src: tempRoot(at: srcMark), dst: tempRoot(at: dstIdx))
                     // Snapshot keys & values as roots first (safe across allocations)
-                    var entryRoots: [(HostRoot, HostRoot)] = []
+                    let entryRoots = pinMapEntryRoots(cid)
                     defer {
                         for (kr, vr) in entryRoots {
                             unpinRoot(kr)
                             unpinRoot(vr)
-                        }
-                    }
-                    if let backing = mapBacking(cid) {
-                        let ents = backing.entries
-                        for i in 0..<ents.count {
-                            let e = ents[i]
-                            if e.alive {
-                                entryRoots.append((pinRoot(e.key), pinRoot(e.value)))
-                            }
                         }
                     }
                     let setMethod = getProperty(tempRoot(at: dstIdx), atomId: internAtom("set"))
@@ -1295,25 +1249,16 @@ private extension JSVM {
                     return tempRoot(at: dstIdx)
                 }
                 // 4. Set
-                if let cid = collectionIdOf(tempRoot(at: srcMark)), setBacking(cid) != nil {
+                if let cid = webCollectionId(of: tempRoot(at: srcMark)), isSetCollection(cid) {
                     let emptyArgs: [JSValue] = []
                     let dstSet = try emptyArgs.withUnsafeBufferPointer { buf in
                         try constructValue(getRoot(setCtorRoot), args: buf)
                     }
                     let dstIdx = pushTempRoot(dstSet)
                     recordMemo(src: tempRoot(at: srcMark), dst: tempRoot(at: dstIdx))
-                    var itemRoots: [HostRoot] = []
+                    let itemRoots = pinSetItemRoots(cid)
                     defer {
                         for r in itemRoots { unpinRoot(r) }
-                    }
-                    if let backing = setBacking(cid) {
-                        let ents = backing.entries
-                        for i in 0..<ents.count {
-                            let e = ents[i]
-                            if e.alive {
-                                itemRoots.append(pinRoot(e.value))
-                            }
-                        }
                     }
                     let addMethod = getProperty(tempRoot(at: dstIdx), atomId: internAtom("add"))
                     let addFnIdx = pushTempRoot(addMethod)
@@ -1465,7 +1410,7 @@ private extension JSVM {
         defer { unpinRoot(subtlePin) }
 
         let digestFn = try registerNativeFunction({ vm, _, args in
-            let rootMark = vm.tempRoots.count
+            let rootMark = vm.tempRootCount
             let aMark = args.count >= 1 ? vm.pushTempRoot(args[0]) : -1
             let dIdx = args.count >= 2 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: rootMark) }
@@ -1582,7 +1527,7 @@ private extension JSVM {
         try addSPMethod("delete", length: 1) { vm, box, args in
             guard let first = args.first else { throw VMError.jsException("TypeError: URLSearchParams.delete requires at least 1 argument") }
             let hasVal = args.count > 1 && !args[1].isUndefined
-            let mark = hasVal ? vm.pushTempRoot(args[1]) : vm.tempRoots.count
+            let mark = hasVal ? vm.pushTempRoot(args[1]) : vm.tempRootCount
             defer { vm.popTempRoots(to: mark) }
             let k = try vm.toJSString(first)
             if hasVal {
@@ -1616,7 +1561,7 @@ private extension JSVM {
         try addSPMethod("has", length: 1) { vm, box, args in
             guard let first = args.first else { throw VMError.jsException("TypeError: URLSearchParams.has requires at least 1 argument") }
             let hasVal = args.count > 1 && !args[1].isUndefined
-            let mark = hasVal ? vm.pushTempRoot(args[1]) : vm.tempRoots.count
+            let mark = hasVal ? vm.pushTempRoot(args[1]) : vm.tempRootCount
             defer { vm.popTempRoots(to: mark) }
             let k = try vm.toJSString(first)
             if hasVal {
@@ -1843,7 +1788,7 @@ private extension JSVM {
                 throw VMError.jsException("TypeError: URL constructor requires at least 1 argument")
             }
             let hasBase = args.count > 1 && !args[1].isUndefined
-            let mark = hasBase ? vm.pushTempRoot(args[1]) : vm.tempRoots.count
+            let mark = hasBase ? vm.pushTempRoot(args[1]) : vm.tempRootCount
             defer { vm.popTempRoots(to: mark) }
             let inputStr = try vm.toJSString(first)
             let baseStr: String? = hasBase ? try vm.toJSString(vm.tempRoot(at: mark)) : nil
@@ -1859,7 +1804,7 @@ private extension JSVM {
         let canParseFn = try registerNativeFunction({ vm, _, args in
             guard let first = args.first else { return .bool(false) }
             let hasBase = args.count > 1 && !args[1].isUndefined
-            let mark = hasBase ? vm.pushTempRoot(args[1]) : vm.tempRoots.count
+            let mark = hasBase ? vm.pushTempRoot(args[1]) : vm.tempRootCount
             defer { vm.popTempRoots(to: mark) }
             let inputStr = try vm.toJSString(first)
             let baseStr: String? = hasBase ? try vm.toJSString(vm.tempRoot(at: mark)) : nil
@@ -1870,7 +1815,7 @@ private extension JSVM {
         let parseFn = try registerNativeFunction({ vm, _, args in
             guard let first = args.first else { return .null }
             let hasBase = args.count > 1 && !args[1].isUndefined
-            let mark = hasBase ? vm.pushTempRoot(args[1]) : vm.tempRoots.count
+            let mark = hasBase ? vm.pushTempRoot(args[1]) : vm.tempRootCount
             defer { vm.popTempRoots(to: mark) }
             let inputStr = try vm.toJSString(first)
             let baseStr: String? = hasBase ? try vm.toJSString(vm.tempRoot(at: mark)) : nil

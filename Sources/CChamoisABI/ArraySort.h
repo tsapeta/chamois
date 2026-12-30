@@ -348,6 +348,146 @@ static void ch_sort_store_in_place(ChVmState *vm, uint32_t off, const ChSortItem
     for (uint32_t i = 0u; i < n; i++) ch_check_write_barrier(vm, ac.storage, out[i]);
 }
 
+/* Detects a pure `(a, b) => a - b` (outDesc = 0) or `(a, b) => b - a` (outDesc = 1) comparator. */
+static inline int ch_sort_is_direct_num_sub(const ChFuncMeta *cfm, int *outDesc) {
+    if (cfm->leafKind != CH_LEAF_PURE || cfm->numParams < 2u || cfm->codeLen < 2u) return 0;
+    const uint32_t *code = cfm->code;
+    if (ch_pure_op[OP_OF(code[0])] != CH_OP_SUB || OP_OF(code[1]) != CH_OP_RET) return 0;
+    const uint32_t b = B_OF(code[0]), c = C_OF(code[0]);
+    if (b + c != 1u || A_OF(code[0]) != A_OF(code[1])) return 0;
+    *outDesc = (b == 1u);
+    return 1;
+}
+
+/* Stable O(n) LSD radix sort in place for a dense all-SMI PACKED_SV array (n >= 128).
+ * Returns 1 if sorted in place, 0 if any element is not an SMI (or OOM) so caller falls back. */
+static __attribute__((noinline)) int ch_sort_radix_smi_in_place(uint8_t *el, uint32_t n, int desc) {
+    uint32_t hist[4][256];
+    memset(hist, 0, sizeof(hist));
+    const uint32_t xorMask = desc ? 0x7FFFFFFFu : 0x80000000u;
+
+    /* Single pass: verify every element is an SMI (also rules out holes, undefined, and pointers)
+     * and populate all 4 byte histograms. */
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t sv;
+        memcpy(&sv, el + (size_t)i * 4u, 4u);
+        if (__builtin_expect((sv & CH_STAG_MASK) != CH_STAG_SMI, 0)) return 0;
+        const uint32_t key = sv ^ xorMask;
+        hist[0][key & 0xFFu]++;
+        hist[1][(key >> 8) & 0xFFu]++;
+        hist[2][(key >> 16) & 0xFFu]++;
+        hist[3][key >> 24]++;
+    }
+
+    uint32_t *mem = (uint32_t *)malloc((size_t)n * 2u * sizeof(uint32_t));
+    if (mem == NULL) return 0;
+    uint32_t *buf = mem;
+    uint32_t *tmp = mem + n;
+
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t sv;
+        memcpy(&sv, el + (size_t)i * 4u, 4u);
+        buf[i] = sv ^ xorMask;
+    }
+
+    uint32_t *src = buf;
+    uint32_t *dst = tmp;
+    for (uint32_t pass = 0u; pass < 4u; pass++) {
+        uint32_t *h = hist[pass];
+        const uint32_t shift = pass * 8u;
+        const uint32_t b0 = (src[0] >> shift) & 0xFFu;
+        if (h[b0] == n) continue;
+        uint32_t sum = 0u;
+        for (uint32_t j = 0u; j < 256u; j++) {
+            uint32_t c = h[j];
+            h[j] = sum;
+            sum += c;
+        }
+        for (uint32_t i = 0u; i < n; i++) {
+            const uint32_t v = src[i];
+            dst[h[(v >> shift) & 0xFFu]++] = v;
+        }
+        uint32_t *sw = src; src = dst; dst = sw;
+    }
+
+    for (uint32_t i = 0u; i < n; i++) {
+        const uint32_t sv = src[i] ^ xorMask;
+        memcpy(el + (size_t)i * 4u, &sv, 4u);
+    }
+    free(mem);
+    return 1;
+}
+
+/* Stable O(n) LSD radix sort in place for a dense PACKED_DOUBLE array (n >= 128) with no NaN or -0.0.
+ * Returns 1 if sorted in place, 0 if any element is NaN or -0.0 (or OOM) so caller falls back. */
+static __attribute__((noinline)) int ch_sort_radix_double_in_place(uint8_t *el, uint32_t n, int desc) {
+    uint32_t hist[8][256];
+    memset(hist, 0, sizeof(hist));
+    const uint64_t flipDesc = desc ? ~UINT64_C(0) : UINT64_C(0);
+
+    for (uint32_t i = 0u; i < n; i++) {
+        uint64_t u;
+        memcpy(&u, el + (size_t)i * 8u, 8u);
+        /* Reject NaN and -0.0 (TimSort preserves exact -0.0 vs +0.0 stability and NaN order). */
+        if (__builtin_expect(((u & UINT64_C(0x7FF0000000000000)) == UINT64_C(0x7FF0000000000000) &&
+                              (u & UINT64_C(0x000FFFFFFFFFFFFF)) != 0ULL) ||
+                             u == UINT64_C(0x8000000000000000), 0)) {
+            return 0;
+        }
+        const uint64_t mask = (uint64_t)(-(int64_t)(u >> 63)) | UINT64_C(0x8000000000000000);
+        const uint64_t key = (u ^ mask) ^ flipDesc;
+        hist[0][key & 0xFFu]++;
+        hist[1][(key >> 8) & 0xFFu]++;
+        hist[2][(key >> 16) & 0xFFu]++;
+        hist[3][(key >> 24) & 0xFFu]++;
+        hist[4][(key >> 32) & 0xFFu]++;
+        hist[5][(key >> 40) & 0xFFu]++;
+        hist[6][(key >> 48) & 0xFFu]++;
+        hist[7][key >> 56]++;
+    }
+
+    uint64_t *mem = (uint64_t *)malloc((size_t)n * 2u * sizeof(uint64_t));
+    if (mem == NULL) return 0;
+    uint64_t *buf = mem;
+    uint64_t *tmp = mem + n;
+
+    for (uint32_t i = 0u; i < n; i++) {
+        uint64_t u;
+        memcpy(&u, el + (size_t)i * 8u, 8u);
+        const uint64_t mask = (uint64_t)(-(int64_t)(u >> 63)) | UINT64_C(0x8000000000000000);
+        buf[i] = (u ^ mask) ^ flipDesc;
+    }
+
+    uint64_t *src = buf;
+    uint64_t *dst = tmp;
+    for (uint32_t pass = 0u; pass < 8u; pass++) {
+        uint32_t *h = hist[pass];
+        const uint32_t shift = pass * 8u;
+        const uint32_t b0 = (uint32_t)((src[0] >> shift) & 0xFFu);
+        if (h[b0] == n) continue;
+        uint32_t sum = 0u;
+        for (uint32_t j = 0u; j < 256u; j++) {
+            uint32_t c = h[j];
+            h[j] = sum;
+            sum += c;
+        }
+        for (uint32_t i = 0u; i < n; i++) {
+            const uint64_t v = src[i];
+            dst[h[(uint32_t)((v >> shift) & 0xFFu)]++] = v;
+        }
+        uint64_t *sw = src; src = dst; dst = sw;
+    }
+
+    for (uint32_t i = 0u; i < n; i++) {
+        const uint64_t key = src[i] ^ flipDesc;
+        const uint64_t mask = ((key >> 63) - 1ULL) | UINT64_C(0x8000000000000000);
+        const uint64_t u = key ^ mask;
+        memcpy(el + (size_t)i * 8u, &u, 8u);
+    }
+    free(mem);
+    return 1;
+}
+
 #define CH_SORT_STACK_ITEMS 24u
 
 /* Array.prototype.sort and toSorted (`kind`) for an array with dense storage and no holes, and a
@@ -366,8 +506,7 @@ static __attribute__((noinline)) int32_t ch_interp_array_sort(ChVmState *vm, ChC
     memcpy(&ac, cage + off, sizeof(ac));
     ChInterpDense src;
     if (ac.header.kind != CH_CELL_ARRAY || (ac.header.flags & (CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_FROZEN)) != 0 ||
-        !ch_interp_dense(cage, &ac, &src) || src.len > (1u << 26) ||
-        (!src.isDouble && !ch_interp_svs_packed(src.el, 0u, src.len))) {
+        !ch_interp_dense(cage, &ac, &src) || src.len > (1u << 26)) {
         return CH_DISPATCH_FALLBACK;
     }
     const uint32_t len = src.len;
@@ -385,11 +524,30 @@ static __attribute__((noinline)) int32_t ch_interp_array_sort(ChVmState *vm, ChC
             ch_sync_before_slow(vm, fp, ip);
             if (vm->ops.prepareFunc(vm, fnId, 1u) != CH_DISPATCH_OK) return CH_DISPATCH_FALLBACK;
         }
+        /* Direct O(n) LSD radix sort for pure numeric `(a, b) => a - b` / `b - a` on large dense arrays. */
+        int desc = 0;
+        if (inPlace && len >= 128u && ch_sort_is_direct_num_sub(&vm->funcs[fnId], &desc)) {
+            uint8_t *wCage = vm->cageBase;
+            memcpy(&ac, wCage + off, sizeof(ac));
+            if (ch_interp_dense(wCage, &ac, &src) && src.len == len) {
+                uint8_t *el = wCage + ac.storage + (src.isDouble ? sizeof(ChDoubleArrayCell) : sizeof(ChSmallValueArrayCell));
+                if (src.isDouble ? ch_sort_radix_double_in_place(el, len, desc) : ch_sort_radix_smi_in_place(el, len, desc)) {
+                    *out = thisVal;
+                    return CH_DISPATCH_OK;
+                }
+            }
+        }
         /* Every call uses the same frame (fp + 1) and registers, so one check covers them all. */
         if (fp + 1 >= vm->frameEnd || fp->regs + vm->funcs[fp->fnId].numRegs + 2u + vm->funcs[fnId].numRegs > vm->regEnd) {
             return CH_DISPATCH_FALLBACK;
         }
     } else if (src.isDouble) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    cage = vm->cageBase;
+    memcpy(&ac, cage + off, sizeof(ac));
+    if (!ch_interp_dense(cage, &ac, &src) || src.len != len ||
+        (!src.isDouble && !ch_interp_svs_packed(src.el, 0u, src.len))) {
         return CH_DISPATCH_FALLBACK;
     }
 

@@ -264,7 +264,7 @@ private func prepareScriptBacking(
     if let ptr, len > 0 {
         let bytes = UnsafeRawBufferPointer(start: ptr, count: len)
         if BytecodeModule.isSerialized(bytes) {
-            if BytecodeModule.serializedVersion(bytes) == BytecodeModule.fileVersion {
+            if BytecodeModule.isMappedVersion(BytecodeModule.serializedVersion(bytes)) {
                 if let owner = bufferOwner, let rel = bufferRelease {
                     ownershipTransferred = true
                     let image = try MappedBytecodeImage(

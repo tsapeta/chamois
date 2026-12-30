@@ -586,4 +586,67 @@ struct ArraySortTests {
             #expect(box.output == "RangeError 1,2,3")
         }
     }
+
+    @Test("numeric radix sort handles >= 128 SMIs and doubles ascending/descending plus -0, NaN, and Infinity")
+    func numericRadixSortEdgeCases() throws {
+        let script = #"""
+            const out = [];
+            // 1. Dense all-SMI ascending and descending across negative and SMI boundary values.
+            const smi = [];
+            for (let i = 0; i < 300; i++) {
+              smi.push(((i * 7919) % 1000) - 500);
+            }
+            smi[0] = -268435456;
+            smi[1] = 268435455;
+            smi[2] = 0;
+            smi[3] = -1;
+            const smiAsc = smi.slice().sort((a, b) => a - b);
+            const smiDesc = smi.slice().sort((a, b) => b - a);
+            let ok = smiAsc[0] === -268435456 && smiAsc[299] === 268435455 &&
+                     smiDesc[0] === 268435455 && smiDesc[299] === -268435456;
+            for (let i = 1; i < smiAsc.length; i++) {
+              if (smiAsc[i - 1] > smiAsc[i]) ok = false;
+              if (smiDesc[i - 1] < smiDesc[i]) ok = false;
+              if (smiAsc[i] !== smiDesc[smiDesc.length - 1 - i]) ok = false;
+            }
+            out.push("smi:" + ok);
+
+            // 2. Dense PACKED_DOUBLE ascending and descending with +/-Infinity and negative fractions.
+            const dbl = [];
+            for (let i = 0; i < 300; i++) {
+              dbl.push((((i * 7919) % 1000) - 500) * 0.375);
+            }
+            dbl[0] = Infinity;
+            dbl[1] = -Infinity;
+            dbl[2] = 0.0;
+            const dblAsc = dbl.slice().sort((a, b) => a - b);
+            const dblDesc = dbl.slice().sort((a, b) => b - a);
+            let dok = dblAsc[0] === -Infinity && dblAsc[299] === Infinity &&
+                      dblDesc[0] === Infinity && dblDesc[299] === -Infinity;
+            for (let i = 1; i < dblAsc.length; i++) {
+              if (dblAsc[i - 1] > dblAsc[i]) dok = false;
+              if (dblDesc[i - 1] < dblDesc[i]) dok = false;
+              if (dblAsc[i] !== dblDesc[dblDesc.length - 1 - i]) dok = false;
+            }
+            out.push("dbl:" + dok);
+
+            // 3. -0.0 stability and NaN fallback to merge sort on >= 128 elements.
+            const zeros = [];
+            for (let i = 0; i < 200; i++) zeros.push((i & 1) ? -0.0 : 0.0);
+            zeros.sort((a, b) => a - b);
+            let zok = true;
+            for (let i = 0; i < 200; i++) {
+              if (Object.is(zeros[i], -0) !== ((i & 1) === 1)) zok = false;
+            }
+            out.push("negzero:" + zok);
+
+            const withNan = [];
+            for (let i = 0; i < 200; i++) withNan.push(i === 50 ? NaN : (200 - i) * 0.5);
+            withNan.sort((a, b) => a - b);
+            out.push("nan:" + withNan.filter((x) => Number.isNaN(x)).length + ":" + withNan.length);
+
+            out.join(" ");
+            """#
+        #expect(try interpret(script) == "smi:true dbl:true negzero:true nan:1:200")
+    }
 }

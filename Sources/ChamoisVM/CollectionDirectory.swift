@@ -67,6 +67,51 @@ extension JSVM {
         collectionTable(id, kind: CH_COLL_KIND_SET).map(JSSetBacking.init(table:))
     }
 
+    @_spi(ChamoisInternal)
+    public func webCollectionId(of val: JSValue) -> UInt32? {
+        collectionIdOf(val)
+    }
+
+    @_spi(ChamoisInternal)
+    public func isMapCollection(_ id: UInt32) -> Bool {
+        collectionTable(id, kind: CH_COLL_KIND_MAP) != nil
+    }
+
+    @_spi(ChamoisInternal)
+    public func isSetCollection(_ id: UInt32) -> Bool {
+        collectionTable(id, kind: CH_COLL_KIND_SET) != nil
+    }
+
+    @_spi(ChamoisInternal)
+    public func pinMapEntryRoots(_ id: UInt32) -> [(HostRoot, HostRoot)] {
+        guard let backing = mapBacking(id) else { return [] }
+        let ents = backing.entries
+        var roots: [(HostRoot, HostRoot)] = []
+        roots.reserveCapacity(ents.count)
+        for i in 0..<ents.count {
+            let e = ents[i]
+            if e.alive {
+                roots.append((pinRoot(e.key), pinRoot(e.value)))
+            }
+        }
+        return roots
+    }
+
+    @_spi(ChamoisInternal)
+    public func pinSetItemRoots(_ id: UInt32) -> [HostRoot] {
+        guard let backing = setBacking(id) else { return [] }
+        let ents = backing.entries
+        var roots: [HostRoot] = []
+        roots.reserveCapacity(ents.count)
+        for i in 0..<ents.count {
+            let e = ents[i]
+            if e.alive {
+                roots.append(pinRoot(e.value))
+            }
+        }
+        return roots
+    }
+
     @inline(__always)
     func weakMapBacking(_ id: UInt32) -> JSWeakMapBacking? {
         collectionTable(id, kind: CH_COLL_KIND_WEAKMAP).map(JSWeakMapBacking.init(table:))

@@ -603,6 +603,7 @@ public final class HeapCage {
     private var markStackCap: UInt32 = 0
     private var markedBytes: UInt64 = 0
     private var lastCycleMarkedBytes: UInt64 = 0
+    private var lastCycleMarkSpan: UInt64 = 0
     private var sweptLiveBytes: UInt64 = 0
     private var markRemarkPostBytes: Int = 0
     /// Direct old-gen cells allocated via `bumpOld` while marking is active (scanned on minor GC
@@ -610,6 +611,13 @@ public final class HeapCage {
     private var oldAllocDuringMark: [UInt32] = []
     private var sweepCursor: UInt32 = 0
     private var sweepEnd: UInt32 = 0
+    /// Optional cell-aligned boundary separating long-lived startup objects `[markBase ..< boundary)`
+    /// from higher-churn recent allocations `[boundary ..< markCeiling)`. Sweeping the upper
+    /// segment first unlocks free LABs immediately instead of scanning 20+ MiB of live startup data.
+    private var sweepHotBoundary: UInt32 = 0
+    /// Upper bound of the deferred lower segment `[markBase ..< sweepLowerEnd)` when sweeping in
+    /// two segments (0 when sweeping a single segment or already in the lower segment).
+    private var sweepLowerEnd: UInt32 = 0
     private var nextMarkTriggerBytes: Int = 0
 
     // Segregated free lists (`CH_GC_NUM_FREE_CLASSES` = 32) and reusable DFS minor-GC worklist
@@ -1193,7 +1201,7 @@ public final class HeapCage {
             }
             if attempt == 0 && incrementalPhase == .sweeping {
                 let remaining = sweepEnd &- sweepCursor
-                let lazySweepBudget = min(max(2 * 1024 * 1024, remaining / 4), 8 * 1024 * 1024)
+                let lazySweepBudget = min(max(512 * 1024, remaining / 4), 2 * 1024 * 1024)
                 stepIncrementalSweep(byteBudget: lazySweepBudget)
                 continue
             }
@@ -2572,6 +2580,8 @@ public final class HeapCage {
         markCeiling = 0
         sweepCursor = 0
         sweepEnd = 0
+        sweepHotBoundary = 0
+        sweepLowerEnd = 0
         oldAllocDuringMark.removeAll(keepingCapacity: true)
         resetFreeLists()
     }
@@ -2648,30 +2658,67 @@ public final class HeapCage {
         if ctx.poisoned != 0 { isPoisoned = true }
     }
 
+    /// Extends the old-gen soft limit in place (zero copy) when incremental marking runs low on
+    /// frontier headroom on a growable heap, avoiding a stop-the-world `UInt32.max` mark drain.
+    private func ensureMarkingHeadroom(reserve: UInt64) -> Int64 {
+        var headroom = oldFromEnd > oldPtr
+            ? max(Int64(0), Int64(UInt64(oldFromEnd &- oldPtr)) - Int64(reserve))
+            : 0
+        if headroom <= Int64(nurseryCapacityBytes)
+            && freeListBytes < UInt64(nurseryCapacityBytes)
+            && oldCapacityBytes < oldHardLimitBytes {
+            let previous = oldCapacityBytes
+            let step = max(nurseryCapacityBytes * 2, previous / 4)
+            setOldLimit(min(oldHardLimitBytes, previous + step), previous: previous)
+            headroom = oldFromEnd > oldPtr
+                ? max(Int64(0), Int64(UInt64(oldFromEnd &- oldPtr)) - Int64(reserve))
+                : 0
+        }
+        return headroom
+    }
+
     private func computeMarkSliceBudget(promotedBytes: UInt64, frontierHeadroom: Int64) -> UInt32 {
+        let atHardWall = frontierHeadroom == 0
+            && freeListBytes < UInt64(nurseryCapacityBytes)
+            && oldCapacityBytes >= oldHardLimitBytes
         if debugMarkSliceBudgetOverride > 0 {
-            if frontierHeadroom == 0 && freeListBytes < UInt64(nurseryCapacityBytes) {
+            if atHardWall {
                 return UInt32.max
             }
             return debugMarkSliceBudgetOverride
         }
-        if frontierHeadroom == 0 && freeListBytes < UInt64(nurseryCapacityBytes) {
+        if atHardWall {
             return UInt32.max
         }
         let markSpanBytes = Int(markCeiling &- markBase)
         let estTotalWork: Int
-        if lastCycleMarkedBytes > 0 {
-            estTotalWork = min(markSpanBytes, max(Int(lastCycleMarkedBytes), markSpanBytes / 4))
+        if lastCycleMarkedBytes > 0 && lastCycleMarkSpan > 0 {
+            let scaled = Int(min(
+                UInt64(markSpanBytes),
+                (UInt64(markSpanBytes) &* lastCycleMarkedBytes) / lastCycleMarkSpan
+            ))
+            estTotalWork = min(markSpanBytes, max(Int(lastCycleMarkedBytes), max(scaled, markSpanBytes / 3)))
+        } else if lastCycleMarkedBytes > 0 {
+            estTotalWork = min(markSpanBytes, max(Int(lastCycleMarkedBytes), markSpanBytes / 3))
         } else {
             estTotalWork = max(256 * 1024, markSpanBytes / 2)
         }
-        let remainingWork = max(256 * 1024, estTotalWork - Int(min(markedBytes, UInt64(estTotalWork))))
-        let totalHeadroom = Int(frontierHeadroom) + Int(freeListBytes * 3 / 4)
+        let remainingWork: Int
+        if markedBytes < UInt64(estTotalWork) {
+            remainingWork = max(256 * 1024, estTotalWork - Int(markedBytes))
+        } else {
+            remainingWork = max(512 * 1024, (markSpanBytes - Int(min(markedBytes, UInt64(markSpanBytes)))) / 2)
+        }
+        let totalHeadroom = max(1, Int(frontierHeadroom) + Int(freeListBytes * 3 / 4))
         let promotedStep = max(Int(promotedBytes), 128 * 1024)
         let estSlicesLeft = max(1, totalHeadroom / promotedStep)
-        // Smooth linear pacing with a 1.25x cushion so slices stay uniform instead of front-loading.
+        // Smooth linear pacing capped per pause (~2 MiB max, throttled to ~1.25 MiB when minor
+        // evac already promoted >= 2 MiB) so mark slices stay ~150-260 us while finishing ahead
+        // of steady-state promotion without pushing oldPtr into compaction.
         let raw = (remainingWork * 5) / (estSlicesLeft * 4)
-        return UInt32(min(max(raw, 256 * 1024), Int(UInt32.max)))
+        let evacPenalty = Int(min(promotedBytes, 2 * 1024 * 1024)) * 3 / 8
+        let maxSlice = max(1024 * 1024, 2 * 1024 * 1024 - evacPenalty)
+        return UInt32(min(max(raw, 256 * 1024), maxSlice))
     }
 
     /// Starts an incremental old-gen marking cycle immediately after a minor GC (nursery &
@@ -2792,6 +2839,7 @@ public final class HeapCage {
         // exceeds the current limit. Adding 2x nurseryCapacity above 2x live keeps a contiguous
         // safety reserve at the bump frontier so free-list reuse avoids unnecessary compaction.
         lastCycleMarkedBytes = markedBytes
+        lastCycleMarkSpan = UInt64(markCeiling &- markBase)
         markRemarkPostBytes = Int(oldPtr &- markCeiling)
         let liveBytes = Int(markedBytes) + markRemarkPostBytes
         let previousLimit = Int(oldFromEnd &- oldFromStart)
@@ -2802,22 +2850,40 @@ public final class HeapCage {
         externalSoftLimitBytes = min(externalHardLimitBytes, max(min(initialOldBytes * 4, externalHardLimitBytes), externalBytes * 2))
 
         // Transition to incremental sweep of [markBase ..< markCeiling).
-        // Skip sweep completely when there were no prior free blocks and > 90% of old gen survived
-        // (e.g. monotonic retention workloads where sweeping yields almost no reusable space).
+        // Skip sweep completely when prior free-list bytes are negligible and > 90% of old gen
+        // survived (e.g. monotonic retention workloads where sweeping yields almost no space).
         let markSpan = Int(markCeiling &- markBase)
         let deadBytes = markSpan - Int(min(markedBytes, UInt64(markSpan)))
-        let hadPriorFreeBlocks = (freeListMask != 0)
+        let significantPriorFree = freeListBytes >= UInt64(max(64 * 1024, markSpan / 20))
         sweptLiveBytes = 0
-        if !hadPriorFreeBlocks && deadBytes < max(64 * 1024, markSpan / 10) {
+        if oldPtr < sweepHotBoundary || sweepHotBoundary <= markBase || sweepHotBoundary >= markCeiling {
+            sweepHotBoundary = 0
+        }
+        if !significantPriorFree && deadBytes < max(64 * 1024, markSpan / 10) {
+            resetFreeLists()
+            // Almost everything in [markBase ..< markCeiling) survived (e.g. startup/retained store).
+            // Record markCeiling as a cell-aligned boundary so future sweeps scan newer churn above it first.
+            sweepHotBoundary = markCeiling
             sweepCursor = markCeiling
             sweepEnd = markCeiling
+            sweepLowerEnd = 0
             incrementalPhase = .idle
         } else {
             // Reset free lists first: every old free block < markCeiling has mark bit 0 and will
             // be rediscovered and coalesced with newly dead cells during sweep.
             resetFreeLists()
-            sweepCursor = markBase
-            sweepEnd = markCeiling
+            if sweepHotBoundary > markBase && sweepHotBoundary < markCeiling {
+                // Sweep the high-churn upper segment [sweepHotBoundary ..< markCeiling) first,
+                // then the long-lived lower segment [markBase ..< sweepHotBoundary). Because the
+                // lower segment stops at sweepHotBoundary, no free span ever straddles it.
+                sweepCursor = sweepHotBoundary
+                sweepEnd = markCeiling
+                sweepLowerEnd = sweepHotBoundary
+            } else {
+                sweepCursor = markBase
+                sweepEnd = markCeiling
+                sweepLowerEnd = 0
+            }
             incrementalPhase = (sweepCursor < sweepEnd) ? .sweeping : .idle
         }
         updateNextMarkTrigger(liveBytes: liveBytes)
@@ -2825,6 +2891,19 @@ public final class HeapCage {
         if isPoisoned {
             throw HeapError.outOfMemory
         }
+    }
+
+    private func advanceSweepSegmentOrFinish() {
+        if oldPtr < sweepHotBoundary {
+            sweepHotBoundary = 0
+        }
+        if sweepLowerEnd > markBase {
+            sweepCursor = markBase
+            sweepEnd = sweepLowerEnd
+            sweepLowerEnd = 0
+            return
+        }
+        finishSweepAccounting()
     }
 
     private func finishSweepAccounting() {
@@ -2858,7 +2937,13 @@ public final class HeapCage {
             &sweptLiveBytes
         )
         if sweepCursor >= sweepEnd {
-            finishSweepAccounting()
+            advanceSweepSegmentOrFinish()
+        }
+    }
+
+    private func finishFullSweep() {
+        while incrementalPhase == .sweeping {
+            stepIncrementalSweep(byteBudget: UInt32.max)
         }
     }
 
@@ -2912,7 +2997,7 @@ public final class HeapCage {
                 var ranSweep = false
                 if incrementalPhase == .sweeping && (wasFrontier || directSweepAccumBytes >= 1024 * 1024) {
                     let remaining = sweepEnd &- sweepCursor
-                    let bgSweepBudget = min(max(6 * 1024 * 1024, remaining / 2), 16 * 1024 * 1024)
+                    let bgSweepBudget = min(max(512 * 1024, remaining / 4), 2 * 1024 * 1024)
                     stepIncrementalSweep(byteBudget: bgSweepBudget)
                     ranSweep = true
                 }
@@ -2946,7 +3031,7 @@ public final class HeapCage {
                 directSweepAccumBytes = 0
                 if incrementalPhase == .sweeping {
                     let remaining = sweepEnd &- sweepCursor
-                    let bgSweepBudget = min(max(6 * 1024 * 1024, remaining / 2), 16 * 1024 * 1024)
+                    let bgSweepBudget = min(max(512 * 1024, remaining / 4), 2 * 1024 * 1024)
                     stepIncrementalSweep(byteBudget: bgSweepBudget)
                 }
                 if let report = onGCPause { report(false, ch_monotonic_ns() &- pauseStart) }
@@ -2979,11 +3064,9 @@ public final class HeapCage {
             defer { finishDirectMinorTimer() }
             if oldPtr > oldFromStart {
                 startIncrementalMark(roots: roots)
-                let postHeadroom = oldFromEnd > oldPtr
-                    ? max(Int64(0), Int64(UInt64(oldFromEnd &- oldPtr)) - Int64(reserve))
-                    : 0
+                let postHeadroom = ensureMarkingHeadroom(reserve: reserve)
                 let budget = computeMarkSliceBudget(
-                    promotedBytes: UInt64(directWindowBytes),
+                    promotedBytes: 0,
                     frontierHeadroom: postHeadroom
                 )
                 stepIncrementalMark(byteBudget: budget)
@@ -3009,7 +3092,19 @@ public final class HeapCage {
         } else if UInt64(oldPtr) + nurseryWorstCase > UInt64(oldFromEnd) {
             // Try finishing any pending sweep first (dead tail can shrink oldPtr directly).
             if incrementalPhase == .sweeping {
-                stepIncrementalSweep(byteBudget: UInt32.max)
+                finishFullSweep()
+            }
+            // If incremental marking is active (or ample free-list space already exists and only
+            // the contiguous frontier reserve is short) on a growable heap, extend the soft limit
+            // in place instead of falling back to stop-the-world compaction.
+            if UInt64(oldPtr) + nurseryWorstCase > UInt64(oldFromEnd)
+                && oldCapacityBytes < oldHardLimitBytes
+                && (incrementalPhase == .marking || freeListBytes >= nurseryWorstCase * 2) {
+                let needed = Int(UInt64(oldPtr &- oldFromStart) + nurseryWorstCase)
+                let step = incrementalPhase == .marking
+                    ? max(needed, oldCapacityBytes + max(nurseryCapacityBytes * 2, oldCapacityBytes / 4))
+                    : max(needed, oldCapacityBytes + nurseryCapacityBytes)
+                setOldLimit(min(oldHardLimitBytes, step), previous: oldCapacityBytes)
             }
             if UInt64(oldPtr) + nurseryWorstCase > UInt64(oldFromEnd) {
                 // Fragmentation or hard limit reached: fall back to semi-space compaction.
@@ -3061,6 +3156,9 @@ public final class HeapCage {
             ctx.markBitmap = markBitmap
             ctx.sweepCursor = sweepCursor
             ctx.sweepEnd = sweepEnd
+            // Keep per-pause lazy sweep paced ahead of nursery promotion (~2.5 MiB weighted cap)
+            // so free-list reuse finishes sweeping without pushing oldPtr into compaction.
+            ctx.sweepBudget = UInt32(min(max(2 * 1024 * 1024, nurseryCapacityBytes / 2), 3 * 1024 * 1024))
             ctx.sweptLiveBytes = sweptLiveBytes
         }
 
@@ -3152,7 +3250,7 @@ public final class HeapCage {
             sweepCursor = ctx.sweepCursor
             sweptLiveBytes = ctx.sweptLiveBytes
             if sweepCursor >= sweepEnd {
-                finishSweepAccounting()
+                advanceSweepSegmentOrFinish()
             }
         }
         if incMarking {
@@ -3198,21 +3296,26 @@ public final class HeapCage {
             throw HeapError.outOfMemory
         }
 
-        // 6. Piggyback incremental old-gen marking step now that nursery and rememberedSet are empty.
+        // 6. Piggyback bounded incremental old-gen sweep/mark slice now that nursery is empty.
         if incrementalGCEnabled {
             let reserve = UInt64(nurseryCapacityBytes) + 65_536
-            let frontierHeadroom = oldFromEnd > oldPtr
+            var frontierHeadroom = oldFromEnd > oldPtr
                 ? max(Int64(0), Int64(UInt64(oldFromEnd &- oldPtr)) - Int64(reserve))
                 : 0
             if incrementalPhase == .sweeping {
-                if majorGCRequested || (frontierHeadroom == 0 && freeListBytes < UInt64(nurseryCapacityBytes)) {
-                    stepIncrementalSweep(byteBudget: UInt32.max)
-                } else {
-                    // Bitmap-accelerated sweep skips dead runs in L2 without touching dead DRAM,
-                    // so sweeping up to half the remaining span (6..16 MiB) finishes in ~2 slices.
-                    let remaining = sweepEnd &- sweepCursor
-                    let bgSweepBudget = min(max(6 * 1024 * 1024, remaining / 2), 16 * 1024 * 1024)
-                    stepIncrementalSweep(byteBudget: bgSweepBudget)
+                let hardWall = frontierHeadroom == 0
+                    && freeListBytes < UInt64(nurseryCapacityBytes)
+                    && oldCapacityBytes >= oldHardLimitBytes
+                if majorGCRequested || hardWall {
+                    finishFullSweep()
+                } else if ctx.sweepBudget > 0 {
+                    // Use the remaining per-pause sweep budget not spent by lazy LAB sweep,
+                    // keeping total sweep work paced ahead of promotions while bounded per pause.
+                    let bgCap: UInt32 = ctx.promotedBytes >= 2 * 1024 * 1024 ? 1024 * 1024 : 2 * 1024 * 1024
+                    let bgSweepBudget = min(ctx.sweepBudget, bgCap)
+                    if bgSweepBudget > 0 {
+                        stepIncrementalSweep(byteBudget: bgSweepBudget)
+                    }
                 }
             }
             if incrementalPhase == .idle {
@@ -3224,13 +3327,30 @@ public final class HeapCage {
                     || lowHeadroom
                 if shouldStart && oldPtr > oldFromStart {
                     startIncrementalMark(roots: roots)
-                    let budget = computeMarkSliceBudget(
-                        promotedBytes: ctx.promotedBytes,
-                        frontierHeadroom: frontierHeadroom
-                    )
-                    stepIncrementalMark(byteBudget: budget)
+                    frontierHeadroom = ensureMarkingHeadroom(reserve: reserve)
+                    let hardWall = frontierHeadroom == 0
+                        && freeListBytes < UInt64(nurseryCapacityBytes)
+                        && oldCapacityBytes >= oldHardLimitBytes
+                    if majorGCRequested || hardWall {
+                        let budget = computeMarkSliceBudget(
+                            promotedBytes: ctx.promotedBytes,
+                            frontierHeadroom: frontierHeadroom
+                        )
+                        stepIncrementalMark(byteBudget: budget)
+                    } else if ctx.promotedBytes < 512 * 1024 {
+                        // Light evacuation pause: take a small first slice alongside Initial Mark.
+                        let budget = min(
+                            computeMarkSliceBudget(
+                                promotedBytes: ctx.promotedBytes,
+                                frontierHeadroom: frontierHeadroom
+                            ),
+                            512 * 1024
+                        )
+                        stepIncrementalMark(byteBudget: budget)
+                    }
                 }
             } else if incrementalPhase == .marking {
+                frontierHeadroom = ensureMarkingHeadroom(reserve: reserve)
                 let budget = computeMarkSliceBudget(
                     promotedBytes: ctx.promotedBytes,
                     frontierHeadroom: frontierHeadroom

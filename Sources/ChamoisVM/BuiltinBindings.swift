@@ -3,19 +3,66 @@ import CChamoisABI
 
 /// One run of code that installs built-in functions after the bootstrap of a VM: a lazy group
 /// (`runLazyGroupInstaller`) or the Web globals (`installWebGlobals`).
-struct BuiltinInstallRun: Hashable, Sendable {
-    static let web = "chamois.web"
-    static let webWithoutFetch = "chamois.web.nofetch"
+@_spi(ChamoisInternal)
+public struct BuiltinInstallRun: Hashable, Sendable {
+    public static let web = "chamois.web"
+    public static let webWithoutFetch = "chamois.web.nofetch"
 
     /// The key prefix of the lazy group, `web`, or `webWithoutFetch`.
-    var key: String
+    public var key: String
     /// The number of `oldIntrinsicRoots` before the run.
-    var firstRoot: UInt32
+    public var firstRoot: UInt32
+}
+
+/// Wire payload for built-in Web host boxes (`URL`, `URLSearchParams`, `Headers`) stored in
+/// `.chsnap` snapshots. Registered by `ChamoisWeb` so `ChamoisVM` stays free of Web globals code.
+@_spi(ChamoisInternal)
+public enum WebHostBoxSnapshotPayload: Sendable {
+    case url(href: String)
+    case urlSearchParams(pairs: [(String, String)], ownerHostId: UInt32)
+    case headers(entries: [(name: String, value: String)])
+}
+
+/// Hooks registered by `ChamoisWeb` so `.chsnap` serialization/restoration can encode/decode
+/// Web host boxes and re-run `installWebGlobals` in helper VMs without `ChamoisVM` depending on `ChamoisWeb`.
+@_spi(ChamoisInternal)
+public struct WebGlobalsSnapshotHooks: @unchecked Sendable {
+    public let install: (_ vm: JSVM, _ enableFetch: Bool) throws -> Void
+    public let isSupportedHostBox: (_ obj: AnyObject) -> Bool
+    public let isURLBox: (_ obj: AnyObject) -> Bool
+    public let encodeHostBox: (_ obj: AnyObject, _ urlHostId: (AnyObject) -> UInt32?) -> WebHostBoxSnapshotPayload?
+    public let decodeHostBox: (_ payload: WebHostBoxSnapshotPayload) throws -> AnyObject
+    public let linkSearchParamsOwner: (_ paramsBox: AnyObject, _ urlBox: AnyObject) -> Void
+
+    public init(
+        install: @escaping (_ vm: JSVM, _ enableFetch: Bool) throws -> Void,
+        isSupportedHostBox: @escaping (_ obj: AnyObject) -> Bool,
+        isURLBox: @escaping (_ obj: AnyObject) -> Bool,
+        encodeHostBox: @escaping (_ obj: AnyObject, _ urlHostId: (AnyObject) -> UInt32?) -> WebHostBoxSnapshotPayload?,
+        decodeHostBox: @escaping (_ payload: WebHostBoxSnapshotPayload) throws -> AnyObject,
+        linkSearchParamsOwner: @escaping (_ paramsBox: AnyObject, _ urlBox: AnyObject) -> Void
+    ) {
+        self.install = install
+        self.isSupportedHostBox = isSupportedHostBox
+        self.isURLBox = isURLBox
+        self.encodeHostBox = encodeHostBox
+        self.decodeHostBox = decodeHostBox
+        self.linkSearchParamsOwner = linkSearchParamsOwner
+    }
 }
 
 extension JSVM {
+    private static let webSnapshotHooksLock = ChamoisLock<WebGlobalsSnapshotHooks?>(initialState: nil)
+
+    @_spi(ChamoisInternal)
+    public static var webSnapshotHooks: WebGlobalsSnapshotHooks? {
+        get { webSnapshotHooksLock.withLock { $0 } }
+        set { webSnapshotHooksLock.withLock { $0 = newValue } }
+    }
+
     /// Call this at the start of each run.
-    func recordBuiltinInstall(_ key: String) {
+    @_spi(ChamoisInternal)
+    public func recordBuiltinInstall(_ key: String) {
         // The functions of the other realms use the bindings of the first realm.
         guard activeRealmId == 0 else { return }
         builtinInstallLog.append(BuiltinInstallRun(key: key, firstRoot: UInt32(oldIntrinsicRoots.count)))
@@ -73,7 +120,10 @@ struct BuiltinBindings {
             if let group {
                 try helper.runLazyGroupInstaller(group.group, targetObj: .object(group.owner))
             } else {
-                try helper.installWebGlobals(options: run.key == BuiltinInstallRun.web ? .default : .sandboxed)
+                guard let hooks = JSVM.webSnapshotHooks else {
+                    throw SnapshotError.missingHostBinding(key: run.key)
+                }
+                try hooks.install(helper, run.key == BuiltinInstallRun.web)
             }
         }
         // After the runs, both VMs have the same log. If not, the closures have wrong numbers.
