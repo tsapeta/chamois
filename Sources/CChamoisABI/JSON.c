@@ -127,8 +127,9 @@ typedef struct {
 
 #define CH_JSON_VALSTR_CAP      64u
 #define CH_JSON_VALSTR_MASK     (CH_JSON_VALSTR_CAP - 1u)
-#define CH_JSON_TPL_MAX_KEYS    12u
+#define CH_JSON_TPL_MAX_KEYS    16u
 #define CH_JSON_TPL_DEPTHS      16u
+#define CH_JSON_TPL_WAYS        2u
 
 typedef struct {
     uint64_t rawLo;
@@ -161,8 +162,9 @@ typedef struct {
     ChJsonTransEntry trans[CH_JSON_TRANS_CAP];
     ChJsonKeyPred nextPred[CH_JSON_PRED_CAP];
     ChJsonValStrEntry valStrs[CH_JSON_VALSTR_CAP];
-    ChJsonObjTemplate objTpl[CH_JSON_TPL_DEPTHS];
+    ChJsonObjTemplate objTpl[CH_JSON_TPL_DEPTHS][CH_JSON_TPL_WAYS];
     ChJsonTplKey trainKeys[CH_JSON_TPL_DEPTHS][CH_JSON_TPL_MAX_KEYS];
+    uint8_t objTplVictim[CH_JSON_TPL_DEPTHS];
     uint32_t valStrEpoch;
     uint32_t padValStr;
 } ChJsonParseCache;
@@ -888,6 +890,129 @@ static __attribute__((noinline)) int jp_parse_number_slow(JsonParser *p, uint32_
     return 1;
 }
 
+/* Exact IEEE-754 binary64 powers of 10 (5^22 < 2^53, so 10^0..10^22 have zero rounding error). */
+static const double jp_pow10_exact[23] = {
+    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+    1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+};
+
+#ifdef __SIZEOF_INT128__
+typedef struct {
+    uint64_t hi;
+    uint64_t lo;
+    int32_t e5;
+} JpPow5Entry;
+
+/* 128-bit truncated significands of 5^q normalized into [2^127, 2^128) for q in [-22, 22].
+ * Covers 100% of fixed-point ECMA-262 Number::toString outputs (up to 19 significant digits). */
+static const JpPow5Entry jp_pow5_tbl[45] = {
+    { UINT64_C(0xf1c90080baf72cb1), UINT64_C(0x5324c68b12dd6338),  -52 }, /* q=-22 */
+    { UINT64_C(0x971da05074da7bee), UINT64_C(0xd3f6fc16ebca5e03),  -49 }, /* q=-21 */
+    { UINT64_C(0xbce5086492111aea), UINT64_C(0x88f4bb1ca6bcf584),  -47 }, /* q=-20 */
+    { UINT64_C(0xec1e4a7db69561a5), UINT64_C(0x2b31e9e3d06c32e5),  -45 }, /* q=-19 */
+    { UINT64_C(0x9392ee8e921d5d07), UINT64_C(0x3aff322e62439fcf),  -42 }, /* q=-18 */
+    { UINT64_C(0xb877aa3236a4b449), UINT64_C(0x09befeb9fad487c2),  -40 }, /* q=-17 */
+    { UINT64_C(0xe69594bec44de15b), UINT64_C(0x4c2ebe687989a9b3),  -38 }, /* q=-16 */
+    { UINT64_C(0x901d7cf73ab0acd9), UINT64_C(0x0f9d37014bf60a10),  -35 }, /* q=-15 */
+    { UINT64_C(0xb424dc35095cd80f), UINT64_C(0x538484c19ef38c94),  -33 }, /* q=-14 */
+    { UINT64_C(0xe12e13424bb40e13), UINT64_C(0x2865a5f206b06fb9),  -31 }, /* q=-13 */
+    { UINT64_C(0x8cbccc096f5088cb), UINT64_C(0xf93f87b7442e45d3),  -28 }, /* q=-12 */
+    { UINT64_C(0xafebff0bcb24aafe), UINT64_C(0xf78f69a51539d748),  -26 }, /* q=-11 */
+    { UINT64_C(0xdbe6fecebdedd5be), UINT64_C(0xb573440e5a884d1b),  -24 }, /* q=-10 */
+    { UINT64_C(0x89705f4136b4a597), UINT64_C(0x31680a88f8953030),  -21 }, /* q= -9 */
+    { UINT64_C(0xabcc77118461cefc), UINT64_C(0xfdc20d2b36ba7c3d),  -19 }, /* q= -8 */
+    { UINT64_C(0xd6bf94d5e57a42bc), UINT64_C(0x3d32907604691b4c),  -17 }, /* q= -7 */
+    { UINT64_C(0x8637bd05af6c69b5), UINT64_C(0xa63f9a49c2c1b10f),  -14 }, /* q= -6 */
+    { UINT64_C(0xa7c5ac471b478423), UINT64_C(0x0fcf80dc33721d53),  -12 }, /* q= -5 */
+    { UINT64_C(0xd1b71758e219652b), UINT64_C(0xd3c36113404ea4a8),  -10 }, /* q= -4 */
+    { UINT64_C(0x83126e978d4fdf3b), UINT64_C(0x645a1cac083126e9),   -7 }, /* q= -3 */
+    { UINT64_C(0xa3d70a3d70a3d70a), UINT64_C(0x3d70a3d70a3d70a3),   -5 }, /* q= -2 */
+    { UINT64_C(0xcccccccccccccccc), UINT64_C(0xcccccccccccccccc),   -3 }, /* q= -1 */
+    { UINT64_C(0x8000000000000000), UINT64_C(0x0000000000000000),    0 }, /* q= +0 */
+    { UINT64_C(0xa000000000000000), UINT64_C(0x0000000000000000),    2 }, /* q= +1 */
+    { UINT64_C(0xc800000000000000), UINT64_C(0x0000000000000000),    4 }, /* q= +2 */
+    { UINT64_C(0xfa00000000000000), UINT64_C(0x0000000000000000),    6 }, /* q= +3 */
+    { UINT64_C(0x9c40000000000000), UINT64_C(0x0000000000000000),    9 }, /* q= +4 */
+    { UINT64_C(0xc350000000000000), UINT64_C(0x0000000000000000),   11 }, /* q= +5 */
+    { UINT64_C(0xf424000000000000), UINT64_C(0x0000000000000000),   13 }, /* q= +6 */
+    { UINT64_C(0x9896800000000000), UINT64_C(0x0000000000000000),   16 }, /* q= +7 */
+    { UINT64_C(0xbebc200000000000), UINT64_C(0x0000000000000000),   18 }, /* q= +8 */
+    { UINT64_C(0xee6b280000000000), UINT64_C(0x0000000000000000),   20 }, /* q= +9 */
+    { UINT64_C(0x9502f90000000000), UINT64_C(0x0000000000000000),   23 }, /* q=+10 */
+    { UINT64_C(0xba43b74000000000), UINT64_C(0x0000000000000000),   25 }, /* q=+11 */
+    { UINT64_C(0xe8d4a51000000000), UINT64_C(0x0000000000000000),   27 }, /* q=+12 */
+    { UINT64_C(0x9184e72a00000000), UINT64_C(0x0000000000000000),   30 }, /* q=+13 */
+    { UINT64_C(0xb5e620f480000000), UINT64_C(0x0000000000000000),   32 }, /* q=+14 */
+    { UINT64_C(0xe35fa931a0000000), UINT64_C(0x0000000000000000),   34 }, /* q=+15 */
+    { UINT64_C(0x8e1bc9bf04000000), UINT64_C(0x0000000000000000),   37 }, /* q=+16 */
+    { UINT64_C(0xb1a2bc2ec5000000), UINT64_C(0x0000000000000000),   39 }, /* q=+17 */
+    { UINT64_C(0xde0b6b3a76400000), UINT64_C(0x0000000000000000),   41 }, /* q=+18 */
+    { UINT64_C(0x8ac7230489e80000), UINT64_C(0x0000000000000000),   44 }, /* q=+19 */
+    { UINT64_C(0xad78ebc5ac620000), UINT64_C(0x0000000000000000),   46 }, /* q=+20 */
+    { UINT64_C(0xd8d726b7177a8000), UINT64_C(0x0000000000000000),   48 }, /* q=+21 */
+    { UINT64_C(0x878678326eac9000), UINT64_C(0x0000000000000000),   51 }, /* q=+22 */
+};
+#endif
+
+static inline int jp_fast_decimal_to_double(uint64_t mant, int32_t q, int neg, double *out) {
+    if (mant == 0u) {
+        *out = neg ? -0.0 : 0.0;
+        return 1;
+    }
+    if (__builtin_expect(q < -22 || q > 22, 0)) return 0;
+    if (mant <= UINT64_C(9007199254740991)) {
+        double d = (q == 0)
+            ? (double)mant
+            : (q > 0
+                ? ((double)mant * jp_pow10_exact[q])
+                : ((double)mant / jp_pow10_exact[-q]));
+        if (neg) d = -d;
+        *out = d;
+        return 1;
+    }
+#ifdef __SIZEOF_INT128__
+    int lz = __builtin_clzll(mant);
+    uint64_t w = mant << lz;
+    const JpPow5Entry *e = &jp_pow5_tbl[q + 22];
+    __uint128_t p1 = (__uint128_t)w * (__uint128_t)e->hi;
+    uint64_t hi = (uint64_t)(p1 >> 64);
+    uint64_t lo = (uint64_t)p1;
+    __uint128_t p2 = (__uint128_t)w * (__uint128_t)e->lo;
+    uint64_t mid = (uint64_t)(p2 >> 64);
+    uint64_t newLo = lo + mid;
+    if (newLo < lo) hi++;
+    lo = newLo;
+
+    uint32_t upperbit = (uint32_t)(hi >> 63);
+    uint32_t shift = upperbit + 10u;
+    uint64_t sig = hi >> shift;
+    uint64_t mask = (UINT64_C(1) << shift) - 1u;
+    uint64_t rem = hi & mask;
+    uint64_t half = UINT64_C(1) << (shift - 1u);
+
+    if (__builtin_expect((rem == half && lo == 0u) ||
+                         (rem == half - 1u && lo >= UINT64_C(0xFFFFFFFFFFFFFFFE)), 0)) {
+        return 0;
+    }
+    int32_t exp2 = 63 + (int32_t)upperbit + q - lz + e->e5;
+    if (rem >= half) {
+        sig++;
+        if (sig == (UINT64_C(1) << 53)) {
+            sig >>= 1;
+            exp2++;
+        }
+    }
+    uint64_t bits = ((uint64_t)(neg ? 1u : 0u) << 63) |
+                    ((uint64_t)(exp2 + 1023) << 52) |
+                    (sig & UINT64_C(0x000FFFFFFFFFFFFF));
+    memcpy(out, &bits, sizeof(bits));
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 static inline int jp_parse_number(JsonParser *p, uint64_t *outVal) {
     const uint8_t * __restrict s = p->src;
     uint32_t n = p->len;
@@ -904,12 +1029,12 @@ static inline int jp_parse_number(JsonParser *p, uint64_t *outVal) {
         return 0;
     }
 
-    uint64_t intAcc = 0;
-    uint32_t digits = 0;
+    uint64_t mant = 0;
+    uint32_t sigDigits = 0;
+    int exact = 1;
 
     if (s[i] == '0') {
         i++;
-        digits = 1;
         if (__builtin_expect(i < n && s[i] >= '0' && s[i] <= '9', 0)) {
             p->pos = i;
             jp_set_err(p, CH_JSON_ERR_SYNTAX, "Leading zero in number");
@@ -917,10 +1042,12 @@ static inline int jp_parse_number(JsonParser *p, uint64_t *outVal) {
         }
     } else if (__builtin_expect(s[i] >= '1' && s[i] <= '9', 1)) {
         while (i < n && (uint32_t)(s[i] - '0') <= 9u) {
-            if (digits < 15u) {
-                intAcc = intAcc * 10u + (uint64_t)(s[i] - '0');
+            if (sigDigits < 19u) {
+                mant = mant * 10u + (uint64_t)(s[i] - '0');
+                sigDigits++;
+            } else {
+                exact = 0;
             }
-            digits++;
             i++;
         }
     } else {
@@ -929,38 +1056,68 @@ static inline int jp_parse_number(JsonParser *p, uint64_t *outVal) {
         return 0;
     }
 
-    /* Fast exact integer path (covers 100% of integers up to 15 digits, including SMIs) */
+    /* Fast exact integer path (covers 100% of integers up to 19 digits, including SMIs) */
     if (__builtin_expect(i >= n || (s[i] != '.' && s[i] != 'e' && s[i] != 'E'), 1)) {
         p->pos = i;
-        if (__builtin_expect(digits <= 15u, 1)) {
-            double d = neg ? ((intAcc == 0) ? -0.0 : -(double)intAcc) : (double)intAcc;
+        if (__builtin_expect(exact, 1)) {
+            double d = neg ? ((mant == 0) ? -0.0 : -(double)mant) : (double)mant;
             *outVal = ch_f64_to_u64(d);
             return 1;
         }
         return jp_parse_number_slow(p, start, i, outVal);
     }
 
+    int32_t fracExp = 0;
     if (i < n && s[i] == '.') {
         i++;
-        if (i >= n || s[i] < '0' || s[i] > '9') {
+        if (__builtin_expect(i >= n || (uint32_t)(s[i] - '0') > 9u, 0)) {
             p->pos = i;
             jp_set_err(p, CH_JSON_ERR_SYNTAX, "Expected digit after decimal point");
             return 0;
         }
-        while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+        while (i < n && (uint32_t)(s[i] - '0') <= 9u) {
+            uint32_t dig = (uint32_t)(s[i] - '0');
+            if (mant == 0u && dig == 0u) {
+                if (fracExp > -1000) fracExp--;
+            } else if (sigDigits < 19u) {
+                mant = mant * 10u + (uint64_t)dig;
+                sigDigits++;
+                if (fracExp > -1000) fracExp--;
+            } else {
+                exact = 0;
+            }
+            i++;
+        }
     }
+
+    int32_t expVal = 0;
+    int expNeg = 0;
     if (i < n && (s[i] == 'e' || s[i] == 'E')) {
         i++;
-        if (i < n && (s[i] == '+' || s[i] == '-')) i++;
-        if (i >= n || s[i] < '0' || s[i] > '9') {
+        if (i < n && (s[i] == '+' || s[i] == '-')) {
+            expNeg = (s[i] == '-');
+            i++;
+        }
+        if (__builtin_expect(i >= n || (uint32_t)(s[i] - '0') > 9u, 0)) {
             p->pos = i;
             jp_set_err(p, CH_JSON_ERR_SYNTAX, "Expected digit in exponent");
             return 0;
         }
-        while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+        while (i < n && (uint32_t)(s[i] - '0') <= 9u) {
+            if (expVal < 10000) expVal = expVal * 10 + (int32_t)(s[i] - '0');
+            i++;
+        }
     }
 
     p->pos = i;
+    if (__builtin_expect(exact, 1)) {
+        int32_t totalExp = (expNeg ? -expVal : expVal) + fracExp;
+        double d;
+        if (__builtin_expect(jp_fast_decimal_to_double(mant, totalExp, neg, &d), 1)) {
+            *outVal = ch_f64_to_u64(d);
+            return 1;
+        }
+    }
     return jp_parse_number_slow(p, start, i, outVal);
 }
 
@@ -1342,22 +1499,104 @@ static __attribute__((noinline)) int jp_parse_object_template(
         if (__builtin_expect(pos >= n, 0)) goto miss;
 
         uint8_t vc = s[pos];
-        if ((uint32_t)(vc - '0') <= 9u) {
-            uint32_t acc = 0;
+        if ((uint32_t)(vc - '0') <= 9u || vc == '-') {
+            int neg = 0;
+            if (vc == '-') {
+                neg = 1;
+                pos++;
+                if (__builtin_expect(pos >= n, 0)) goto miss;
+                vc = s[pos];
+                if (__builtin_expect((uint32_t)(vc - '0') > 9u, 0)) goto miss;
+            }
+            uint64_t mant = 0;
+            uint32_t sigDigits = 0;
             if (vc == '0') {
                 pos++;
+                if (__builtin_expect(pos < n && (uint32_t)(s[pos] - '0') <= 9u, 0)) goto miss;
             } else {
-                acc = (uint32_t)(vc - '0');
+                mant = (uint64_t)(vc - '0');
+                sigDigits = 1u;
                 pos++;
-                uint32_t digs = 1u;
-                while (pos < n && (uint32_t)(s[pos] - '0') <= 9u && digs < 8u) {
-                    acc = acc * 10u + (uint32_t)(s[pos] - '0');
-                    digs++;
+                while (pos < n && (uint32_t)(s[pos] - '0') <= 9u && sigDigits < 19u) {
+                    mant = mant * 10u + (uint64_t)(s[pos] - '0');
+                    sigDigits++;
                     pos++;
                 }
+                if (__builtin_expect(pos < n && (uint32_t)(s[pos] - '0') <= 9u, 0)) goto miss;
             }
-            if (__builtin_expect(pos >= n || (s[pos] != ',' && s[pos] != '}'), 0)) goto miss;
-            svs[k] = (acc << 3) | CH_STAG_SMI;
+            if (__builtin_expect(pos < n && (s[pos] == ',' || s[pos] == '}'), 1)) {
+                if (__builtin_expect(!neg && mant <= 268435455u, 1)) {
+                    svs[k] = ((uint32_t)mant << 3) | CH_STAG_SMI;
+                } else if (neg && mant > 0u && mant <= 268435456u) {
+                    int32_t sval = -(int32_t)mant;
+                    svs[k] = ((uint32_t)sval << 3) | CH_STAG_SMI;
+                } else {
+                    double d = neg ? ((mant == 0u) ? -0.0 : -(double)mant) : (double)mant;
+                    ChVmState *vmBox = p->vm;
+                    uint32_t boxOff = vmBox->nurseryPtr;
+                    if (__builtin_expect(boxOff + 16u > vmBox->nurseryEnd || boxOff + 16u < boxOff, 0)) goto miss;
+                    vmBox->nurseryPtr = boxOff + 16u;
+                    ChBoxedDoubleCell bd = { { CH_CELL_BOXED_DOUBLE, vmBox->allocFlags, 0u, 0u }, d };
+                    memcpy(vmBox->cageBase + boxOff, &bd, sizeof(bd));
+                    svs[k] = boxOff | CH_STAG_BOXED_DOUBLE;
+                }
+            } else if (pos < n && (s[pos] == '.' || s[pos] == 'e' || s[pos] == 'E')) {
+                int32_t fracExp = 0;
+                if (s[pos] == '.') {
+                    pos++;
+                    if (__builtin_expect(pos >= n || (uint32_t)(s[pos] - '0') > 9u, 0)) goto miss;
+                    while (pos < n && (uint32_t)(s[pos] - '0') <= 9u) {
+                        uint32_t dig = (uint32_t)(s[pos] - '0');
+                        if (mant == 0u && dig == 0u) {
+                            if (fracExp > -1000) fracExp--;
+                        } else if (sigDigits < 19u) {
+                            mant = mant * 10u + (uint64_t)dig;
+                            sigDigits++;
+                            if (fracExp > -1000) fracExp--;
+                        } else {
+                            goto miss;
+                        }
+                        pos++;
+                    }
+                }
+                int32_t expVal = 0;
+                int expNeg = 0;
+                if (pos < n && (s[pos] == 'e' || s[pos] == 'E')) {
+                    pos++;
+                    if (pos < n && (s[pos] == '+' || s[pos] == '-')) {
+                        expNeg = (s[pos] == '-');
+                        pos++;
+                    }
+                    if (__builtin_expect(pos >= n || (uint32_t)(s[pos] - '0') > 9u, 0)) goto miss;
+                    while (pos < n && (uint32_t)(s[pos] - '0') <= 9u) {
+                        if (expVal < 10000) expVal = expVal * 10 + (int32_t)(s[pos] - '0');
+                        pos++;
+                    }
+                }
+                if (__builtin_expect(pos >= n || (s[pos] != ',' && s[pos] != '}'), 0)) goto miss;
+                double d;
+                int32_t totalExp = (expNeg ? -expVal : expVal) + fracExp;
+                if (__builtin_expect(!jp_fast_decimal_to_double(mant, totalExp, neg, &d), 0)) goto miss;
+                if (d >= -268435456.0 && d <= 268435455.0) {
+                    int32_t asInt = (int32_t)d;
+                    if ((double)asInt == d && !(asInt == 0 && signbit(d))) {
+                        svs[k] = ((uint32_t)asInt << 3) | CH_STAG_SMI;
+                        goto tpl_val_done;
+                    }
+                }
+                {
+                    ChVmState *vmBox = p->vm;
+                    uint32_t boxOff = vmBox->nurseryPtr;
+                    if (__builtin_expect(boxOff + 16u > vmBox->nurseryEnd || boxOff + 16u < boxOff, 0)) goto miss;
+                    vmBox->nurseryPtr = boxOff + 16u;
+                    ChBoxedDoubleCell bd = { { CH_CELL_BOXED_DOUBLE, vmBox->allocFlags, 0u, 0u }, d };
+                    memcpy(vmBox->cageBase + boxOff, &bd, sizeof(bd));
+                    svs[k] = boxOff | CH_STAG_BOXED_DOUBLE;
+                }
+            tpl_val_done:;
+            } else {
+                goto miss;
+            }
         } else if (vc == '"') {
             p->pos = pos;
             uint64_t val = CH_ETAG_UNDEFINED;
@@ -1465,8 +1704,9 @@ static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
     }
 
     if (__builtin_expect(p->depth < CH_JSON_TPL_DEPTHS && !p->vm->gcStress, 1)) {
-        const ChJsonObjTemplate *tpl = &p->cache->objTpl[p->depth];
-        if (__builtin_expect(tpl->valid, 1)) {
+        for (uint32_t way = 0u; way < CH_JSON_TPL_WAYS; way++) {
+            const ChJsonObjTemplate *tpl = &p->cache->objTpl[p->depth][way];
+            if (!tpl->valid) continue;
             int tr = jp_parse_object_template(p, tpl, p->pos, outVal);
             if (__builtin_expect(tr == 1, 1)) {
                 p->depth--;
@@ -1777,8 +2017,22 @@ static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
 
     ChVmState *vm = p->vm;
     uint16_t inlineCap = propCount == 0u ? 4u : (propCount <= CH_JSON_OBJ_INLINE_MAX ? (uint16_t)propCount : (uint16_t)CH_JSON_OBJ_INLINE_MAX);
-    if (trainOk && !hasBoxedDouble && propCount >= 1u && propCount <= CH_JSON_TPL_MAX_KEYS && p->depth < CH_JSON_TPL_DEPTHS) {
-        ChJsonObjTemplate *tpl = &p->cache->objTpl[p->depth];
+    if (trainOk && propCount >= 1u && propCount <= CH_JSON_TPL_MAX_KEYS && p->depth < CH_JSON_TPL_DEPTHS) {
+        uint32_t way = 0u;
+        ChJsonObjTemplate *ways = p->cache->objTpl[p->depth];
+        if (ways[0].valid && ways[0].finalShapeId == shapeId) {
+            way = 0u;
+        } else if (ways[1].valid && ways[1].finalShapeId == shapeId) {
+            way = 1u;
+        } else if (!ways[0].valid) {
+            way = 0u;
+        } else if (!ways[1].valid) {
+            way = 1u;
+        } else {
+            way = p->cache->objTplVictim[p->depth] & 1u;
+            p->cache->objTplVictim[p->depth] = (uint8_t)(way ^ 1u);
+        }
+        ChJsonObjTemplate *tpl = &ways[way];
         tpl->finalShapeId = shapeId;
         tpl->propCount = (uint16_t)propCount;
         tpl->inlineCap = inlineCap;
