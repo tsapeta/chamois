@@ -380,6 +380,8 @@ typedef struct {
  * When set, externalId == 0, pad holds the immutable allocated byte capacity (<= 256),
  * header.extra holds the live byteLength (0 when detached), and GC updates `data` on move. */
 #define CH_AB_AUX_INLINE       4u
+/* The buffer has an object with its own properties and its prototype (JSVM.arrayExpandos), as CH_FLAG_TA_HAS_PROPS. */
+#define CH_AB_AUX_HAS_PROPS    8u
 
 /* header.extra = byteLen; flags may include CH_FLAG_DETACHED */
 typedef struct {
@@ -948,6 +950,14 @@ typedef struct {
  * for the JS callable directly instead of a native function table ID. */
 #define CH_ACC_AUX_JS_GETTER   0x0001u
 #define CH_ACC_AUX_JS_SETTER   0x0002u
+/* From this bit, the kind of a native getter that C code can run itself (ch_native_getter), or 0. */
+#define CH_ACC_AUX_GETTER_SHIFT 8u
+#define CH_GETTER_TA_LENGTH      1u
+#define CH_GETTER_TA_BYTE_LENGTH 2u
+#define CH_GETTER_TA_BYTE_OFFSET 3u
+#define CH_GETTER_TA_BUFFER      4u
+#define CH_GETTER_AB_BYTE_LENGTH 5u
+#define CH_GETTER_DV_BUFFER      6u
 
 /* Prototype / own getter/setter accessor descriptor for Swift and JS properties */
 typedef struct {
@@ -2098,6 +2108,8 @@ struct ChVmState {
     uint32_t numberProto;
     uint32_t dataViewProto;
     uint32_t typedArraySubProtos[12];
+    uint32_t arrayBufferProto;
+    uint32_t sharedArrayBufferProto;
     /* Interpreter `arguments` objects (CH_OP_LOAD_ARGUMENTS) of the active realm. Swift owns these
      * values. argsShapes[u * (CH_ARGS_FAST_MAX + 1) + n] is the final shape of an arguments object
      * with n arguments (u = 1 when unmapped), or 0 until Swift builds it. argsCalleeAccessor is the
@@ -2185,6 +2197,7 @@ struct ChVmState {
     int32_t (*aotGetPropSlow)(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint32_t atomId, ChPic4 *ic, uint64_t *outVal);
     int32_t (*aotSetPropSlow)(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint32_t atomId, uint64_t val, ChPic4 *ic);
     int32_t (*aotSetElemSlow)(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint64_t key, uint64_t val);
+    int32_t (*aotGetElemSlow)(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint64_t key, uint64_t *outVal);
     int32_t (*aotNewArguments)(ChVmState *vm, ChCallFrame *fp, uint32_t restStart, uint64_t *outVal);
     /* Shared out-of-line AOT helper dispatch table (implemented once in AotHelpers.c) */
     const ChAotHelpers *aotHelpers;
@@ -2940,6 +2953,8 @@ struct ChAotHelpers {
         const ChVmState *vm, const uint8_t *cage, uint32_t epoch,
         uint64_t objVal, const ChPic4 *ic);
     uint64_t (CH_PRESERVE_MOST *forOfNext)(ChVmState *vm, uint64_t iterVal, uint64_t how);
+    int32_t (CH_PRESERVE_MOST *getLengthSlow)(
+        ChVmState *vm, ChCallFrame *fp, int hit, uint64_t objVal, uint64_t *outVal);
 };
 
 /* `shape` of callMethod: the number of arguments, the number of registers of the caller, and a flag
@@ -3020,13 +3035,10 @@ static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_set_prop(C
     return vm->aotSetPropSlow ? vm->aotSetPropSlow(vm, vm->fp, obj, atomId, val, ic) : vm->ops.setProp(vm, obj, atomId, val, ic);
 }
 static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_get_elem(ChVmState *vm, uint64_t obj, uint64_t key, uint64_t *outVal) {
-    return vm->ops.getElem(vm, obj, key, outVal);
+    return vm->aotGetElemSlow ? vm->aotGetElemSlow(vm, vm->fp, obj, key, outVal) : vm->ops.getElem(vm, obj, key, outVal);
 }
 static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_set_elem(ChVmState *vm, uint64_t obj, uint64_t key, uint64_t val) {
     return vm->aotSetElemSlow ? vm->aotSetElemSlow(vm, vm->fp, obj, key, val) : vm->ops.setElem(vm, obj, key, val);
-}
-static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_get_length(ChVmState *vm, uint64_t obj, uint64_t *outVal) {
-    return vm->ops.getLength(vm, obj, outVal);
 }
 static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_array_push(ChVmState *vm, uint64_t arr, uint64_t val) {
     return vm->ops.arrayPush(vm, arr, val);
@@ -11130,6 +11142,16 @@ CH_AOT_INLINE int ch_aot_set_elem(
 }
 
 #if !defined(CH_AOT_MODULE)
+/* `length` of the receivers that ch_aot_get_length_cold does not know, as chamois_cached_get: 1 = the value is in
+ * *outVal, 3 = a JS getter is in *outVal, 0 = call ops.getLength. */
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_length_other(const ChVmState *vm, uint64_t objVal, uint64_t *outVal) {
+    if (ch_is_string(objVal) && ch_as_ptr(objVal) != 0) {
+        *outVal = ch_f64_to_u64_nonan((double)ch_string_utf16_len(vm->cageBase, ch_as_ptr(objVal)));
+        return 1;
+    }
+    return chamois_cached_length(vm, objVal, outVal);
+}
+
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_length_cold(
     const ChVmState *vm,
     const uint8_t *cage,
@@ -11173,7 +11195,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_length_cold(
             }
         }
     }
-    return 0;
+    return ch_aot_get_length_other(vm, objVal, outVal);
 }
 #else
 static inline int ch_aot_get_length_cold(
@@ -11234,6 +11256,11 @@ static inline int32_t ch_aot_get_prop_slow(
     uint64_t *outVal
 ) {
     return vm->aotHelpers->getPropSlow(vm, fp, hit, objVal, atomId, ic, accFn, outVal);
+}
+
+/* `length` after ch_aot_get_length returned `hit`, which is not 1. *outVal has what it returned. */
+static inline int32_t ch_aot_get_length_slow(ChVmState *vm, ChCallFrame *fp, int hit, uint64_t objVal, uint64_t *outVal) {
+    return vm->aotHelpers->getLengthSlow(vm, fp, hit, objVal, outVal);
 }
 
 static inline int32_t ch_aot_set_prop_slow(
@@ -11298,6 +11325,7 @@ static inline void ch_aot_init_reg_frame(
 }
 #endif
 
+/* 1 = the value is in *outVal. All other results are for ch_aot_get_length_slow, also what is in *outVal then. */
 CH_AOT_INLINE int ch_aot_get_length(
     const ChVmState *vm,
     const uint8_t *cage,

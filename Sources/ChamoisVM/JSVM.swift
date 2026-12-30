@@ -2256,6 +2256,8 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.stringProto = stringProto.raw
         statePtr.pointee.numberProto = numberProto.raw
         statePtr.pointee.dataViewProto = dataViewProto.raw
+        statePtr.pointee.arrayBufferProto = arrayBufferProto.raw
+        statePtr.pointee.sharedArrayBufferProto = sharedArrayBufferProto.raw
         statePtr.pointee.typedArraySubProtos = (
             uint8ArrayProto.raw,
             int32ArrayProto.raw,
@@ -5827,7 +5829,8 @@ public final class JSVM: GCRootVisitor {
         mergeExisting: Bool = false,
         getterValue: JSValue? = nil,
         setterValue: JSValue? = nil,
-        attrs: PropAttrs = .defaultData
+        attrs: PropAttrs = .defaultData,
+        nativeGetterKind: UInt32 = 0
     ) throws {
         var getterId = getter.map { registerNativeId($0) } ?? CH_NO_ACCESSOR_FN
         var setterId = setter.map { registerNativeId($0) } ?? CH_NO_ACCESSOR_FN
@@ -5854,7 +5857,7 @@ public final class JSVM: GCRootVisitor {
         let targetIdx = pushTempRoot(target)
         defer { popTempRoots(to: rootMark) }
 
-        var accAux: UInt16 = 0
+        var accAux = UInt16(nativeGetterKind << CH_ACC_AUX_GETTER_SHIFT)
         if mergeExisting, let existingAcc = lookupOwnAccessorValue(target, atomId: atom) {
             if getterId == CH_NO_ACCESSOR_FN {
                 getterId = existingAcc.getterFnId
@@ -5910,6 +5913,23 @@ public final class JSVM: GCRootVisitor {
         }
         try defineOwnProperty(tempRoot(at: targetIdx), atomId: atom, value: .object(movedAccPtr), attrs: attrs)
         invalidatePICsAfterAccessorDefine(tempRoot(at: targetIdx), shapeBefore: shapeBefore)
+    }
+
+    /// Defines a getter of a built-in prototype that C code can run without a call into Swift. `kind` is one of
+    /// `CH_GETTER_TA_LENGTH` and the constants after it.
+    func defineBuiltinGetter(on proto: HeapPtr32, name: String, kind: UInt32, getter: @escaping NativeFunction) throws {
+        let function = try registerNativeFunction(getter, name: "get \(name)", length: 0)
+        try withBoundary {
+            try defineAccessorValue(
+                on: .object(proto),
+                name: name,
+                getter: getter,
+                setter: nil,
+                getterValue: function,
+                attrs: [.configurable],
+                nativeGetterKind: kind
+            )
+        }
     }
 
     private func lookupOwnAccessorValue(_ target: JSValue, atomId: UInt32) -> ChAccessorCell? {
@@ -9386,7 +9406,8 @@ public final class JSVM: GCRootVisitor {
     }
 
     /// Lazy expando for `CH_CELL_TYPED_ARRAY`, `CH_CELL_ARRAY_BUFFER`, and `CH_CELL_DATA_VIEW`
-    /// without altering their cell-kind-specific header flag bits.
+    /// without altering their cell-kind-specific header flag bits. A flag in the header (`CH_FLAG_TA_HAS_PROPS` or
+    /// `CH_AB_AUX_HAS_PROPS`) tells C code that the object has one.
     /// Its `.proto` slot stores the object's live `[[Prototype]]`.
     func ensureGenericExpando(_ objVal: JSValue) throws -> HeapPtr32 {
         let mark = pushTempRoot(objVal)
@@ -9416,6 +9437,8 @@ public final class JSVM: GCRootVisitor {
         let movedKind = UInt32(heap.rawPtr(movedPtr).load(as: ChCellHeader.self).kind)
         if movedKind == CH_CELL_TYPED_ARRAY || movedKind == CH_CELL_DATA_VIEW {
             heap.rawPtr(movedPtr).assumingMemoryBound(to: ChCellHeader.self).pointee.flags |= UInt8(CH_FLAG_TA_HAS_PROPS)
+        } else if movedKind == CH_CELL_ARRAY_BUFFER {
+            heap.rawPtr(movedPtr).assumingMemoryBound(to: ChCellHeader.self).pointee.aux |= UInt16(CH_AB_AUX_HAS_PROPS)
         }
         arrayExpandos[movedPtr.raw] = .object(expPtr)
         return expPtr

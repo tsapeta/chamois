@@ -3379,6 +3379,12 @@ private extension JSVM {
         for _ in 0..<aeCount {
             let k = try r.readU32()
             arrayExpandos[k] = try r.readJSValue()
+            guard k < heap.oldPtr else { throw SnapshotError.corruptHeader("object with properties out of bounds") }
+            // Files of older versions have array buffers without this flag.
+            let cell = heap.rawPtr(HeapPtr32(unchecked: k)).assumingMemoryBound(to: ChCellHeader.self)
+            if UInt32(cell.pointee.kind) == CH_CELL_ARRAY_BUFFER {
+                cell.pointee.aux |= UInt16(CH_AB_AUX_HAS_PROPS)
+            }
         }
     }
 

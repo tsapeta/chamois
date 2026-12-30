@@ -616,8 +616,9 @@ static int32_t jit_h_set_elem(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint
 }
 
 static int32_t jit_h_get_length(ChVmState *vm, uint64_t obj, uint64_t *outVal) {
-    if (ch_aot_get_length(vm, vm->cageBase, obj, outVal)) return CH_DISPATCH_OK;
-    return ch_slow_get_length(vm, obj, outVal);
+    const int hit = ch_aot_get_length(vm, vm->cageBase, obj, outVal);
+    if (hit == 1) return CH_DISPATCH_OK;
+    return vm->aotHelpers->getLengthSlow(vm, vm->fp, hit, obj, outVal);
 }
 
 static int32_t jit_h_array_push(ChVmState *vm, uint64_t arr, uint64_t val) {

@@ -501,9 +501,8 @@ extension JSVM {
         } }
 
         ops.getLength = { state, objRaw, outVal in
-            // Compiled code comes here directly. The interpreter did this lookup before.
-            if chamois_cached_length(state, objRaw, outVal) == 1 { return CH_DISPATCH_OK }
-            return recoverVM(state)._withUnsafeGuaranteedRef { vm in
+            // The callers did the lookup in the caches of the VM (chamois_cached_length) before.
+            recoverVM(state)._withUnsafeGuaranteedRef { vm in
                 vm.syncFromC()
                 vm.hasPendingJSException = false
                 let obj = JSValue(raw: objRaw)

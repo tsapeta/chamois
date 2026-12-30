@@ -1299,13 +1299,13 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
             regs[A_OF(w)] = CH_ETAG_UNDEFINED;
             CH_TC_DISPATCH();
         }
-        if (ic == NULL) {
-            const int shit = ch_shape_get_prop_cold(vm, cage, obj, globalAtom, &out);
-            if (shit == 1) {
+        {
+            const int found = ch_get_prop_uncached(vm, cage, obj, globalAtom, ic != NULL, &out);
+            if (found == 1) {
                 regs[A_OF(w)] = out;
                 CH_TC_DISPATCH();
             }
-            if (shit == 3) {
+            if (found == 3) {
                 ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, out, obj, NULL, A_OF(w));
                 if (nxt != NULL) {
                     fp = nxt;
@@ -1555,55 +1555,28 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_elem_slow(CH_TC_PARAMS) {
         regs[A_OF(w)] = CH_ETAG_UNDEFINED;
         CH_TC_DISPATCH();
     }
-    const uint32_t atom = ch_elem_key_atom(vm, cage, obj, key);
-    if (atom != 0u) {
-        const int mhit = ch_mega_get_fast(vm, cage, obj, atom, &hitVal, NULL);
-        if (mhit == 1 || (mhit == 0 && ch_interp_absent_cache_hit(vm, cage, obj, atom))) {
-            if ((ch_is_string(key) || ch_is_cell(key)) && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0 && ch_is_plain_get_elem(OP_OF(ip[-1]))) {
-                ch_interp_quicken(fm, ip - 1, ch_is_string(key) ? CH_XOP_GET_ELEM_BYVAL : CH_XOP_GET_ELEM_SYMBOL);
-            }
-            regs[A_OF(w)] = mhit == 1 ? hitVal : CH_ETAG_UNDEFINED;
+    const int hit = ch_get_elem_by_atom(vm, cage, obj, key, (fm->pad0 & CH_FUNC_FLAG_COLD) == 0u, &hitVal);
+    if (hit == CH_ELEM_CACHED && (ch_is_string(key) || ch_is_cell(key)) && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0 &&
+        ch_is_plain_get_elem(OP_OF(ip[-1]))) {
+        ch_interp_quicken(fm, ip - 1, ch_is_string(key) ? CH_XOP_GET_ELEM_BYVAL : CH_XOP_GET_ELEM_SYMBOL);
+    }
+    if (hit == 1 || hit == CH_ELEM_CACHED) {
+        regs[A_OF(w)] = hitVal;
+        CH_TC_DISPATCH();
+    }
+    if (hit == 3) {
+        ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, hitVal, obj, NULL, A_OF(w));
+        if (nxt != NULL) {
+            fp = nxt;
+            vm->fp = fp;
+            fm = &vm->funcs[fp->fnId];
+            ip = fm->code;
+            regs = fp->regs;
+            ics = fm->ics;
             CH_TC_DISPATCH();
         }
-        if (mhit == 3) {
-            ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, hitVal, obj, NULL, A_OF(w));
-            if (nxt != NULL) {
-                fp = nxt;
-                vm->fp = fp;
-                fm = &vm->funcs[fp->fnId];
-                ip = fm->code;
-                regs = fp->regs;
-                ics = fm->ics;
-                CH_TC_DISPATCH();
-            }
-            obj = regs[B_OF(w)];
-            key = regs[C_OF(w)];
-        } else if (mhit == 0 && ch_private_key_bits(cage, key) != 0u) {
-            if (ch_private_get(vm, obj, key, &hitVal)) {
-                regs[A_OF(w)] = hitVal;
-                CH_TC_DISPATCH();
-            }
-        } else if (mhit == 0 && (fm->pad0 & CH_FUNC_FLAG_COLD) != 0u) {
-            const int shit = ch_shape_get_prop_cold(vm, cage, obj, atom, &hitVal);
-            if (shit == 1) {
-                regs[A_OF(w)] = hitVal;
-                CH_TC_DISPATCH();
-            }
-            if (shit == 3) {
-                ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, hitVal, obj, NULL, A_OF(w));
-                if (nxt != NULL) {
-                    fp = nxt;
-                    vm->fp = fp;
-                    fm = &vm->funcs[fp->fnId];
-                    ip = fm->code;
-                    regs = fp->regs;
-                    ics = fm->ics;
-                    CH_TC_DISPATCH();
-                }
-                obj = regs[B_OF(w)];
-                key = regs[C_OF(w)];
-            }
-        }
+        obj = regs[B_OF(w)];
+        key = regs[C_OF(w)];
     }
     uint64_t out = CH_ETAG_UNDEFINED;
     ch_sync_before_slow(vm, fp, ip);

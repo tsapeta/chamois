@@ -432,7 +432,7 @@ enum CallSpecOpt {
                 out += "      r\(a) = _gv; }\n"
             case UInt32(CH_OP_GET_LENGTH.rawValue):
                 out += "    { uint64_t _lv = CH_ETAG_UNDEFINED;\n"
-                out += "      if (__builtin_expect(!ch_aot_get_length(vm, cage, r\(b), &_lv), 0)) return 0;\n"
+                out += "      if (__builtin_expect(ch_aot_get_length(vm, cage, r\(b), &_lv) != 1, 0)) return 0;\n"
                 out += "      r\(a) = _lv; }\n"
             case UInt32(CH_OP_GET_ELEM.rawValue):
                 out += "    { uint64_t _ev = CH_ETAG_UNDEFINED;\n"

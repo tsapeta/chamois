@@ -11066,12 +11066,12 @@ static __attribute__((noinline)) int32_t ch_interp_call_method_lookup_slow(ChVmS
         }
         if (mhit == 3) {
             hit = 3;
-        } else if (ic == NULL) {
-            const int shit = ch_shape_get_prop_cold(vm, vm->cageBase, recv, globalAtom, outCallee);
-            if (shit == 1) {
+        } else {
+            const int found = ch_get_prop_uncached(vm, vm->cageBase, recv, globalAtom, ic != NULL, outCallee);
+            if (found == 1) {
                 return CH_DISPATCH_OK;
             }
-            if (shit == 3) {
+            if (found == 3) {
                 hit = 3;
             }
         }
@@ -13123,6 +13123,23 @@ static inline ChCallFrame *ch_interp_finish_arg_frame(ChVmState *vm, ChCallFrame
     return nxt;
 }
 
+/* `obj[key]` after the fast paths, for a key with an atom. 1 = the value is in *outVal, CH_ELEM_CACHED = the same, from a
+ * cache of the VM, 3 = a JS getter is in *outVal, 0 = call ops.getElem. `cached` as in ch_get_prop_uncached. */
+#define CH_ELEM_CACHED 2
+static CH_NOINLINE int ch_get_elem_by_atom(const ChVmState *vm, const uint8_t *cage, uint64_t obj, uint64_t key, int cached, uint64_t *outVal) {
+    const uint32_t atom = ch_elem_key_atom(vm, cage, obj, key);
+    if (atom == 0u) return ch_get_elem_uncached(vm, cage, obj, key, outVal);
+    const int hit = ch_mega_get_fast(vm, cage, obj, atom, outVal, NULL);
+    if (hit == 1) return CH_ELEM_CACHED;
+    if (hit == 3) return 3;
+    if (ch_interp_absent_cache_hit(vm, cage, obj, atom)) {
+        *outVal = CH_ETAG_UNDEFINED;
+        return CH_ELEM_CACHED;
+    }
+    if (ch_private_key_bits(cage, key) != 0u) return ch_private_get(vm, obj, key, outVal);
+    return ch_get_prop_uncached(vm, cage, obj, atom, cached, outVal);
+}
+
 /* Frame push for a JS getter or setter (`target` is the JS callable unpacked from ChAccessorCell)
  * whose function is a plain closure (ch_interp_plain_call_target), with `this` = recv. A getter
  * (val NULL) has no arguments and returns into register dst. A setter has the one argument *val,
@@ -14969,13 +14986,13 @@ L_get_prop: {
             regs[A_OF(w)] = CH_ETAG_UNDEFINED;
             DISPATCH();
         }
-        if (ic == NULL) {
-            const int shit = ch_shape_get_prop_cold(vm, cage, obj, globalAtom, &out);
-            if (shit == 1) {
+        {
+            const int found = ch_get_prop_uncached(vm, cage, obj, globalAtom, ic != NULL, &out);
+            if (found == 1) {
                 regs[A_OF(w)] = out;
                 DISPATCH();
             }
-            if (shit == 3) {
+            if (found == 3) {
                 ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, out, obj, NULL, A_OF(w));
                 if (nxt != NULL) {
                     fp = nxt;
@@ -15102,55 +15119,24 @@ L_get_elem: {
             regs[A_OF(w)] = CH_ETAG_UNDEFINED;
             DISPATCH();
         }
-        const uint32_t atom = ch_elem_key_atom(vm, cage, obj, key);
-        if (atom != 0u) {
-            const int mhit = ch_mega_get_fast(vm, cage, obj, atom, &hitVal, NULL);
-            if (mhit == 1) {
-                regs[A_OF(w)] = hitVal;
+        const int hit = ch_get_elem_by_atom(vm, cage, obj, key, (fm->pad0 & CH_FUNC_FLAG_COLD) == 0u, &hitVal);
+        if (hit == 1 || hit == CH_ELEM_CACHED) {
+            regs[A_OF(w)] = hitVal;
+            DISPATCH();
+        }
+        if (hit == 3) {
+            ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, hitVal, obj, NULL, A_OF(w));
+            if (nxt != NULL) {
+                fp = nxt;
+                vm->fp = fp;
+                fm = &vm->funcs[fp->fnId];
+                ip = fm->code;
+                regs = fp->regs;
+                ics = fm->ics;
                 DISPATCH();
             }
-            if (mhit == 3) {
-                ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, hitVal, obj, NULL, A_OF(w));
-                if (nxt != NULL) {
-                    fp = nxt;
-                    vm->fp = fp;
-                    fm = &vm->funcs[fp->fnId];
-                    ip = fm->code;
-                    regs = fp->regs;
-                    ics = fm->ics;
-                    DISPATCH();
-                }
-                obj = regs[B_OF(w)];
-                key = regs[C_OF(w)];
-            } else if (ch_interp_absent_cache_hit(vm, cage, obj, atom)) {
-                regs[A_OF(w)] = CH_ETAG_UNDEFINED;
-                DISPATCH();
-            } else if (ch_private_key_bits(cage, key) != 0u) {
-                if (ch_private_get(vm, obj, key, &hitVal)) {
-                    regs[A_OF(w)] = hitVal;
-                    DISPATCH();
-                }
-            } else if ((fm->pad0 & CH_FUNC_FLAG_COLD) != 0u) {
-                const int shit = ch_shape_get_prop_cold(vm, cage, obj, atom, &hitVal);
-                if (shit == 1) {
-                    regs[A_OF(w)] = hitVal;
-                    DISPATCH();
-                }
-                if (shit == 3) {
-                    ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, hitVal, obj, NULL, A_OF(w));
-                    if (nxt != NULL) {
-                        fp = nxt;
-                        vm->fp = fp;
-                        fm = &vm->funcs[fp->fnId];
-                        ip = fm->code;
-                        regs = fp->regs;
-                        ics = fm->ics;
-                        DISPATCH();
-                    }
-                    obj = regs[B_OF(w)];
-                    key = regs[C_OF(w)];
-                }
-            }
+            obj = regs[B_OF(w)];
+            key = regs[C_OF(w)];
         }
     }
     uint64_t out = CH_ETAG_UNDEFINED;
@@ -20076,6 +20062,9 @@ static int32_t chamois_aot_get_prop_slow_c(ChVmState *vm, ChCallFrame *fp, uint6
         *outVal = CH_ETAG_UNDEFINED;
         return CH_DISPATCH_OK;
     }
+    const int found = ch_get_prop_uncached(vm, cage, obj, globalAtom, ic != NULL, outVal);
+    if (found == 1) return CH_DISPATCH_OK;
+    if (found == 3) return chamois_aot_call_native_c(vm, fp, *outVal, obj, NULL, 0, outVal);
     return vm->ops.getProp(vm, obj, atomId, ic, outVal);
 }
 
@@ -20101,6 +20090,14 @@ static int32_t chamois_aot_set_prop_slow_c(ChVmState *vm, ChCallFrame *fp, uint6
         return CH_DISPATCH_OK;
     }
     return vm->ops.setProp(vm, obj, rawAtom, val, ic);
+}
+
+/* The reads after ch_aot_get_elem: getters, and properties that no cache keeps. */
+static int32_t chamois_aot_get_elem_slow_c(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint64_t key, uint64_t *outVal) {
+    const int hit = ch_get_elem_by_atom(vm, vm->cageBase, obj, key, 1, outVal);
+    if (hit == 1 || hit == CH_ELEM_CACHED) return CH_DISPATCH_OK;
+    if (hit == 3) return chamois_aot_call_native_c(vm, fp, *outVal, obj, NULL, 0, outVal);
+    return vm->ops.getElem(vm, obj, key, outVal);
 }
 
 static int32_t chamois_aot_set_elem_slow_c(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint64_t key, uint64_t val) {
@@ -20231,6 +20228,7 @@ void chamois_init_aot_helpers(ChVmState *vm) {
     vm->aotGetPropSlow = chamois_aot_get_prop_slow_c;
     vm->aotSetPropSlow = chamois_aot_set_prop_slow_c;
     vm->aotSetElemSlow = chamois_aot_set_elem_slow_c;
+    vm->aotGetElemSlow = chamois_aot_get_elem_slow_c;
     vm->aotNewArguments = chamois_aot_new_arguments_c;
     vm->aotHelpers = chamois_aot_helpers_table();
 }

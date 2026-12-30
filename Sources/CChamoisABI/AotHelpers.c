@@ -347,6 +347,18 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_MOST int32_t ch_aot_get_prop_slow_impl(
     return ch_slow_get_prop(vm, objVal, atomId, ic, outVal);
 }
 
+/* The same for `length`, which has no property cache. */
+static CH_NOINLINE CH_COLD CH_PRESERVE_MOST int32_t ch_aot_get_length_slow_impl(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    int hit,
+    uint64_t objVal,
+    uint64_t *outVal
+) {
+    if (hit == 3) return ch_aot_get_prop_slow_impl(vm, fp, hit, objVal, vm->lengthAtom, NULL, 0u, outVal);
+    return vm->ops.getLength(vm, objVal, outVal);
+}
+
 /* The part of ch_aot_call_method_impl for all receivers, property caches, and values. */
 static CH_NOINLINE int32_t ch_aot_call_method_general(
     ChVmState *vm,
@@ -1042,6 +1054,7 @@ static const ChAotHelpers g_chamois_aot_helpers = {
     .leafGetPropCold           = ch_aot_leaf_get_prop_known_obj_cold,
     .leafGetMethodCold         = ch_aot_leaf_get_method_cold,
     .forOfNext                 = chamois_for_of_next,
+    .getLengthSlow             = ch_aot_get_length_slow_impl,
 };
 
 const ChAotHelpers *chamois_aot_helpers_table(void) {

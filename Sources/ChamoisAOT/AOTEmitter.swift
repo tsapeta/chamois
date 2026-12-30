@@ -3680,35 +3680,25 @@ public enum AOTEmitter {
                 }
 
             case UInt32(CH_OP_GET_LENGTH.rawValue):
+                out += "    {\n"
+                out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                 if virtualArgRegs.contains(b) {
-                    out += "    {\n"
-                    out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                    out += "        if (__builtin_expect(r\(b) == CH_ETAG_EMPTY, 1)) {\n"
-                    out += "            _out = ch_f64_to_u64_nonan((double)fp->argc);\n"
-                    out += "        } else if (__builtin_expect(!ch_aot_get_length(vm, cage, r\(b), &_out), 0)) {\n"
-                    emitSpillMask(spillMask, "            ")
-                    out += "            uint64_t _slowOut = CH_ETAG_UNDEFINED;\n"
-                    out += "            int32_t _st = ch_slow_get_length(vm, r\(b), &_slowOut);\n"
-                    emitReloadMask(reloadEndMask, "            ")
-                    emitCheckStatus("_st", indent: "            ")
-                    out += "            _out = _slowOut;\n"
-                    out += "        }\n"
-                    out += "        r\(a) = _out;\n"
-                    out += "    }\n"
+                    out += "        int _hit = 1;\n"
+                    out += "        if (__builtin_expect(r\(b) == CH_ETAG_EMPTY, 1)) _out = ch_f64_to_u64_nonan((double)fp->argc);\n"
+                    out += "        else _hit = ch_aot_get_length(vm, cage, r\(b), &_out);\n"
                 } else {
-                    out += "    {\n"
-                    out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                    out += "        if (__builtin_expect(!ch_aot_get_length(vm, cage, r\(b), &_out), 0)) {\n"
-                    emitSpillMask(spillMask, "            ")
-                    out += "            uint64_t _slowOut = CH_ETAG_UNDEFINED;\n"
-                    out += "            int32_t _st = ch_slow_get_length(vm, r\(b), &_slowOut);\n"
-                    emitReloadMask(reloadEndMask, "            ")
-                    emitCheckStatus("_st", indent: "            ")
-                    out += "            _out = _slowOut;\n"
-                    out += "        }\n"
-                    out += "        r\(a) = _out;\n"
-                    out += "    }\n"
+                    out += "        int _hit = ch_aot_get_length(vm, cage, r\(b), &_out);\n"
                 }
+                out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
+                emitSpillMask(spillMask, "            ")
+                out += "            uint64_t _slowOut = _out;\n"
+                out += "            int32_t _st = ch_aot_get_length_slow(vm, fp, _hit, r\(b), &_slowOut);\n"
+                emitReloadMask(reloadEndMask, "            ")
+                emitCheckStatus("_st", indent: "            ")
+                out += "            _out = _slowOut;\n"
+                out += "        }\n"
+                out += "        r\(a) = _out;\n"
+                out += "    }\n"
 
             case UInt32(CH_OP_ARRAY_PUSH.rawValue):
                 out += "    if (__builtin_expect(!ch_array_push_fast(vm, r\(a), r\(b)), 0)) {\n"

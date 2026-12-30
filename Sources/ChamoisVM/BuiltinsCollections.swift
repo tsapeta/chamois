@@ -542,7 +542,7 @@ extension JSVM {
             if (cell.header.flags & UInt8(CH_FLAG_DETACHED)) != 0 { return .number(0) }
             return .number(Double(cell.header.extra))
         }
-        try defineAccessor(on: arrayBufferProto, name: "byteLength", getter: abByteLengthGetter, setter: nil, getterValue: try registerNativeFunction(abByteLengthGetter, name: "get byteLength", length: 0), attrs: [.configurable])
+        try defineBuiltinGetter(on: arrayBufferProto, name: "byteLength", kind: CH_GETTER_AB_BYTE_LENGTH, getter: abByteLengthGetter)
 
         let abMaxByteLengthGetter: NativeFunction = { vm, thisVal, _ in
             let (_, cell) = try requireArrayBuffer(vm, thisVal, method: "get ArrayBuffer.prototype.maxByteLength")
@@ -1315,7 +1315,7 @@ extension JSVM {
             let liveLen = ch_typed_array_live_len(vm.statePtr.pointee.cageBase, ptr.raw)
             return .number(Double(liveLen * ch_typed_array_elem_size(hdr.aux)))
         }
-        try defineAccessor(on: typedArrayProto, name: "byteLength", getter: taByteLengthGetter, setter: nil, getterValue: try registerNativeFunction(taByteLengthGetter, name: "get byteLength", length: 0), attrs: [.configurable])
+        try defineBuiltinGetter(on: typedArrayProto, name: "byteLength", kind: CH_GETTER_TA_BYTE_LENGTH, getter: taByteLengthGetter)
 
         let taByteOffsetGetter: NativeFunction = { vm, thisVal, _ in
             guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull else {
@@ -1330,7 +1330,7 @@ extension JSVM {
             let ta = raw.load(as: ChTypedArrayCell.self)
             return .number(Double(ta.byteOffset))
         }
-        try defineAccessor(on: typedArrayProto, name: "byteOffset", getter: taByteOffsetGetter, setter: nil, getterValue: try registerNativeFunction(taByteOffsetGetter, name: "get byteOffset", length: 0), attrs: [.configurable])
+        try defineBuiltinGetter(on: typedArrayProto, name: "byteOffset", kind: CH_GETTER_TA_BYTE_OFFSET, getter: taByteOffsetGetter)
 
         let taLengthGetter: NativeFunction = { vm, thisVal, _ in
             guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull else {
@@ -1342,7 +1342,7 @@ extension JSVM {
             }
             return .number(Double(ch_typed_array_live_len(vm.statePtr.pointee.cageBase, ptr.raw)))
         }
-        try defineAccessor(on: typedArrayProto, name: "length", getter: taLengthGetter, setter: nil, getterValue: try registerNativeFunction(taLengthGetter, name: "get length", length: 0), attrs: [.configurable])
+        try defineBuiltinGetter(on: typedArrayProto, name: "length", kind: CH_GETTER_TA_LENGTH, getter: taLengthGetter)
 
         let taBufferGetter: NativeFunction = { vm, thisVal, _ in
             guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull else {
@@ -1356,7 +1356,7 @@ extension JSVM {
             let ta = raw.load(as: ChTypedArrayCell.self)
             return ta.buffer != 0 ? .object(HeapPtr32(unchecked: ta.buffer)) : .undefined
         }
-        try defineAccessor(on: typedArrayProto, name: "buffer", getter: taBufferGetter, setter: nil, getterValue: try registerNativeFunction(taBufferGetter, name: "get buffer", length: 0), attrs: [.configurable])
+        try defineBuiltinGetter(on: typedArrayProto, name: "buffer", kind: CH_GETTER_TA_BUFFER, getter: taBufferGetter)
 
         // Critical for ExpoModulesJSI TypedArrayKind detection!
         let taTagGetter: NativeFunction = { vm, thisVal, _ in
@@ -2318,7 +2318,7 @@ extension JSVM {
             }
             return dv.buffer != 0 ? .object(HeapPtr32(unchecked: dv.buffer)) : .undefined
         }
-        try defineAccessor(on: dataViewProto, name: "buffer", getter: dvBufferGetter, setter: nil, getterValue: try registerNativeFunction(dvBufferGetter, name: "get buffer", length: 0), attrs: [.configurable])
+        try defineBuiltinGetter(on: dataViewProto, name: "buffer", kind: CH_GETTER_DV_BUFFER, getter: dvBufferGetter)
 
         let dvByteLengthGetter: NativeFunction = { vm, thisVal, _ in
             guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull else {

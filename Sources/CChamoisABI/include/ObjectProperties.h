@@ -20,8 +20,15 @@ extern "C" {
  * has no atom gives CH_SHAPE_NONE: then no object has a property with this name. */
 uint32_t ch_key_atom(ChVmState *vm, uint64_t key, int add);
 
-/* `obj.name` and `obj.name = val` (or a definition of the property) for a function that has no inline caches.
- * ch_shape_get_prop_cold returns 1 with the value, or 3 with a getter that is a script function. */
+/* `obj.name` for objects and functions of all kinds. Returns 1 with the value, or 3 with a getter that is a script
+ * function. With `cached`, it returns 0 for a property that the Swift lookup puts in the caches of the VM. */
+int ch_get_prop_uncached(const ChVmState *vm, const uint8_t *cage, uint64_t objVal, uint32_t globalAtom, int cached, uint64_t *outVal);
+
+/* `obj[key]` for a string `key` and an `obj` for which ch_elem_key_atom returns 0. Returns what ch_get_prop_uncached returns. */
+int ch_get_elem_uncached(const ChVmState *vm, const uint8_t *cage, uint64_t objVal, uint64_t key, uint64_t *outVal);
+
+/* `obj.name` and `obj.name = val` (or a definition of the property) of plain objects, for a function that has no inline
+ * caches. ch_shape_get_prop_cold returns what ch_get_prop_uncached returns. */
 int ch_shape_get_prop_cold(const ChVmState *vm, const uint8_t *cage, uint64_t objVal, uint32_t globalAtom, uint64_t *outVal);
 int ch_shape_set_prop_cold(ChVmState *vm, uint64_t objVal, uint32_t globalAtom, uint64_t val, int isDefine);
 

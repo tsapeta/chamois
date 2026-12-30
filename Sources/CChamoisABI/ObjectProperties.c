@@ -333,6 +333,47 @@ static void *ch_new_cache(size_t count, size_t size) {
 
 /* ---- Reads and writes in functions without inline caches ---- */
 
+/* Runs the native getter of `acc`. Returns 0 when Swift must run it, which also throws the errors. */
+static int ch_native_getter(const ChVmState *vm, const ChAccessorCell *acc, uint64_t recv, uint64_t *outVal) {
+    const uint8_t *const cage = vm->cageBase;
+    const uint32_t getter = acc->header.aux >> CH_ACC_AUX_GETTER_SHIFT, off = ch_as_ptr(recv);
+    if (getter == 0u) return chamois_coll_size(vm, acc->getterFnId, recv, outVal);
+    if (!ch_is_object(recv) || off == 0u) return 0;
+    if (getter == CH_GETTER_AB_BYTE_LENGTH) {
+        ChCellHeader buffer;
+        memcpy(&buffer, cage + off, sizeof(buffer));
+        if (buffer.kind != CH_CELL_ARRAY_BUFFER || (buffer.aux & CH_AB_AUX_SHARED) != 0u) return 0;
+        *outVal = ch_f64_to_u64_nonan((buffer.flags & CH_FLAG_DETACHED) != 0u ? 0.0 : (double)buffer.extra);
+        return 1;
+    }
+    if (getter == CH_GETTER_DV_BUFFER) {
+        if (cage[off] != CH_CELL_DATA_VIEW) return 0;
+        ChDataViewCell view;
+        memcpy(&view, cage + off, sizeof(view));
+        *outVal = view.buffer != 0u ? CH_PTAG_OBJECT | (uint64_t)view.buffer : CH_ETAG_UNDEFINED;
+        return 1;
+    }
+    if (cage[off] != CH_CELL_TYPED_ARRAY) return 0;
+    ChTypedArrayCell array;
+    memcpy(&array, cage + off, sizeof(array));
+    if (getter == CH_GETTER_TA_BUFFER) {
+        *outVal = array.buffer != 0u ? CH_PTAG_OBJECT | (uint64_t)array.buffer : CH_ETAG_UNDEFINED;
+        return 1;
+    }
+    if (getter == CH_GETTER_TA_BYTE_OFFSET) {
+        if (array.buffer == 0u) return 0;
+        ChCellHeader buffer;
+        memcpy(&buffer, cage + array.buffer, sizeof(buffer));
+        /* Swift knows if an array of a buffer that can change its length is out of bounds. */
+        if ((buffer.flags & (CH_FLAG_DETACHED | CH_FLAG_AB_RESIZABLE)) != 0u) return 0;
+        *outVal = ch_f64_to_u64_nonan((double)array.byteOffset);
+        return 1;
+    }
+    const double len = (double)ch_typed_array_live_len(cage, off);
+    *outVal = ch_f64_to_u64_nonan(getter == CH_GETTER_TA_BYTE_LENGTH ? len * (double)ch_typed_array_elem_size(array.header.aux) : len);
+    return getter == CH_GETTER_TA_LENGTH || getter == CH_GETTER_TA_BYTE_LENGTH;
+}
+
 int ch_shape_get_prop_cold(const ChVmState *vm, const uint8_t *cage, uint64_t objVal, uint32_t globalAtom, uint64_t *outVal) {
     if (globalAtom == 0u || !ch_is_object(objVal)) return 0;
     uint32_t cur = ch_as_ptr(objVal);
@@ -353,13 +394,180 @@ int ch_shape_get_prop_cold(const ChVmState *vm, const uint8_t *cage, uint64_t ob
             }
             ChAccessorCell acc;
             memcpy(&acc, cage + (sv & ~7u), sizeof(acc));
-            if ((acc.header.aux & CH_ACC_AUX_JS_GETTER) == 0u) return 0;
+            if ((acc.header.aux & CH_ACC_AUX_JS_GETTER) == 0u) return ch_native_getter(vm, &acc, objVal, outVal);
             *outVal = ch_unpack_sv(cage, acc.getterFnId);
             return acc.getterFnId == CH_SV_UNDEFINED ? 1 : 3;
         }
         cur = o.cell.proto;
     }
     return 0;
+}
+
+/* ---- Reads that no cache keeps ---- */
+
+// @ref LLP 0003#reads-that-no-cache-keeps -- which reads Swift must do, because it puts them in a cache
+
+/* The value of a property that the object `o` has, as ch_get_prop_uncached returns it. */
+static int ch_read_found_prop(const ChVmState *vm, const ChPlainObject *o, const ChPropEntry *prop, uint64_t recv, int isData, uint64_t *outVal) {
+    const uint8_t *const cage = vm->cageBase;
+    const uint32_t sv = ch_plain_slot(cage, o, prop->slot);
+    if (isData) {
+        *outVal = ch_unpack_sv(cage, sv);
+        return 1;
+    }
+    ChAccessorCell acc;
+    memcpy(&acc, cage + (sv & ~7u), sizeof(acc));
+    if ((acc.header.aux & CH_ACC_AUX_JS_GETTER) == 0u) return ch_native_getter(vm, &acc, recv, outVal);
+    *outVal = ch_unpack_sv(cage, acc.getterFnId);
+    return acc.getterFnId == CH_SV_UNDEFINED ? 1 : 3;
+}
+
+/* The prototype of a function without an object for its properties, or 0 when C does not know it. */
+static uint32_t ch_default_function_proto(const ChVmState *vm, uint32_t fnId) {
+    const uint32_t id = ch_resolve_dense_fn_id(vm, fnId);
+    if (id != UINT32_MAX) {
+        const ChFuncMeta *fm = &vm->funcs[id];
+        const int isPlain = (fm->pad0 & CH_FUNC_FLAG_PLAIN_FN_PROTO) != 0u && (fm->pad1 & CH_FUNC_PAD1_REALM_MASK) == (uint16_t)vm->padFast;
+        return isPlain ? vm->functionProto : 0u;
+    }
+    const uint32_t mapped = fnId - vm->mappedBaseFnId;
+    if (vm->mappedFuncTable == NULL || fnId < vm->mappedBaseFnId || mapped >= vm->mappedFuncCount || vm->mappedRealmPad != vm->padFast) return 0u;
+    return ch_mapped_is_plain_fn(vm, mapped) ? vm->functionProto : 0u;
+}
+
+/* The object after `cur` on a prototype chain where `cur` is no plain object. *own gets the object that has the properties
+ * of `cur`, or 0. Returns 0 when Swift must do the read: `cur` is a proxy or a native function, or it can have the
+ * property without an entry in a shape. */
+static int ch_exotic_holder(const ChVmState *vm, uint32_t cur, const uint8_t *name, uint32_t len, uint32_t *own, uint32_t *proto) {
+    const uint8_t *const cage = vm->cageBase;
+    const uint8_t first = len > 0u ? name[0] : 0u;
+    const int isDigit = first >= '0' && first <= '9';
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + cur, sizeof(hdr));
+    *own = 0u;
+    switch (hdr.kind) {
+    case CH_CELL_CLOSURE: {
+        ChClosureCell fn;
+        memcpy(&fn, cage + cur, sizeof(fn));
+        if ((len == 9u && (memcmp(name, "prototype", 9) == 0 || memcmp(name, "arguments", 9) == 0)) ||
+            (len == 6u && memcmp(name, "caller", 6) == 0)) {
+            return 0;
+        }
+        *own = fn.pad;
+        if (fn.pad != 0u) return 1;
+        if ((len == 4u && memcmp(name, "name", 4) == 0) || (len == 6u && memcmp(name, "length", 6) == 0)) return 0;
+        *proto = ch_default_function_proto(vm, hdr.extra);
+        return *proto != 0u;
+    }
+    case CH_CELL_ARRAY: {
+        ChArrayCell array;
+        memcpy(&array, cage + cur, sizeof(array));
+        if (isDigit || (len == 6u && memcmp(name, "length", 6) == 0)) return 0;
+        *proto = array.proto;
+        if ((hdr.flags & CH_FLAG_ARRAY_HAS_PROPS) == 0u) return 1;
+        if (array.storage == 0u) return 0;
+        memcpy(own, cage + array.storage + offsetof(ChSmallValueArrayCell, pad), 4);
+        return *own != 0u;
+    }
+    case CH_CELL_TYPED_ARRAY:
+        /* A name that is the text of a number is never a property: "1", "-0", "1.5", "NaN", "Infinity". */
+        if (isDigit || first == '-' || first == 'N' || first == 'I' || (hdr.flags & CH_FLAG_TA_HAS_PROPS) != 0u || hdr.aux >= 12u) return 0;
+        *proto = vm->typedArraySubProtos[hdr.aux];
+        return *proto != 0u;
+    case CH_CELL_ARRAY_BUFFER:
+        if ((hdr.aux & CH_AB_AUX_HAS_PROPS) != 0u) return 0;
+        *proto = (hdr.aux & CH_AB_AUX_SHARED) != 0u ? vm->sharedArrayBufferProto : vm->arrayBufferProto;
+        return *proto != 0u;
+    case CH_CELL_DATA_VIEW:
+        if ((hdr.flags & CH_FLAG_TA_HAS_PROPS) != 0u) return 0;
+        *proto = vm->dataViewProto;
+        return *proto != 0u;
+    default:
+        return 0;
+    }
+}
+
+/* The part of ch_get_prop_uncached for functions and for objects that are not plain. */
+static int ch_get_prop_of_exotic(const ChVmState *vm, uint64_t recv, uint32_t atom, int cached, uint64_t *outVal) {
+    const uint8_t *const cage = vm->cageBase;
+    const uint8_t *const name = vm->atomStore->bytes + vm->atomStore->metas[atom].off;
+    const uint32_t len = CH_ATOM_LEN(&vm->atomStore->metas[atom]);
+    uint32_t cur = ch_as_ptr(recv);
+    const uint32_t kind = cage[cur];
+    if (kind == CH_CELL_TYPED_ARRAY || kind == CH_CELL_ARRAY_BUFFER) cached = 0; /* they have no cache entries */
+    uint32_t firstOwn = 0u;
+    for (uint32_t hop = 0u, objects = 0u; hop < 16u; hop++) {
+        if (cur == 0u) {
+            /* CH_PIC_HOLDER_ABSENT */
+            if (cached && objects == 2u && firstOwn == 0u && kind != CH_CELL_DATA_VIEW) return 0;
+            *outVal = CH_ETAG_UNDEFINED;
+            return 1;
+        }
+        uint32_t own = cur, proto = 0u;
+        const int isPlain = cage[cur] == CH_CELL_OBJECT;
+        if (!isPlain && !ch_exotic_holder(vm, cur, name, len, &own, &proto)) return 0;
+        if (hop == 0u) firstOwn = own;
+        if (own != 0u) {
+            ChPlainObject o;
+            if (!ch_plain_object_at(vm, own, &o)) return 0;
+            objects++;
+            const ChPropEntry *prop = ch_shape_find(vm->shapeStore, o.shape, atom);
+            if (prop != NULL) {
+                const int isData = ch_sv_object_kind(cage, ch_plain_slot(cage, &o, prop->slot)) != CH_CELL_ACCESSOR;
+                /* The Swift lookup caches a data property of the receiver and of its prototype. */
+                if (cached && isData &&
+                    (objects == 1u || (hop == 1u && isPlain && (o.cell.header.flags & CH_FLAG_OLD_GEN) != 0u &&
+                                       (kind != CH_CELL_CLOSURE || prop->slot < o.cell.header.aux)))) {
+                    return 0;
+                }
+                return ch_read_found_prop(vm, &o, prop, recv, isData, outVal);
+            }
+            if (isPlain || cage[cur] == CH_CELL_CLOSURE) proto = o.cell.proto;
+        }
+        cur = proto;
+    }
+    return 0;
+}
+
+/* The part of ch_get_prop_uncached for plain objects with `cached`: names that an object without a prototype does not
+ * have, and native getters after the first prototype. */
+static int ch_get_prop_of_plain(const ChVmState *vm, uint64_t recv, uint32_t atom, uint64_t *outVal) {
+    const uint8_t *const cage = vm->cageBase;
+    uint32_t cur = ch_as_ptr(recv);
+    for (uint32_t hop = 0u; hop < 8u; hop++) {
+        ChPlainObject o;
+        if (!ch_plain_object_at(vm, cur, &o)) return 0;
+        const ChPropEntry *prop = ch_shape_find(vm->shapeStore, o.shape, atom);
+        if (prop != NULL) {
+            const uint32_t sv = ch_plain_slot(cage, &o, prop->slot);
+            if (hop < 2u || ch_sv_object_kind(cage, sv) != CH_CELL_ACCESSOR) return 0;
+            ChAccessorCell acc;
+            memcpy(&acc, cage + (sv & ~7u), sizeof(acc));
+            return (acc.header.aux & CH_ACC_AUX_JS_GETTER) == 0u && ch_native_getter(vm, &acc, recv, outVal);
+        }
+        cur = o.cell.proto;
+        if (cur == 0u) {
+            *outVal = CH_ETAG_UNDEFINED;
+            return hop == 0u;
+        }
+    }
+    return 0;
+}
+
+int ch_get_prop_uncached(const ChVmState *vm, const uint8_t *cage, uint64_t objVal, uint32_t globalAtom, int cached, uint64_t *outVal) {
+    if (globalAtom == 0u || (!ch_is_object(objVal) && !ch_is_closure(objVal)) || ch_as_ptr(objVal) == 0u) return 0;
+    if (cage[ch_as_ptr(objVal)] != CH_CELL_OBJECT) return ch_get_prop_of_exotic(vm, objVal, globalAtom, cached, outVal);
+    return cached ? ch_get_prop_of_plain(vm, objVal, globalAtom, outVal) : ch_shape_get_prop_cold(vm, cage, objVal, globalAtom, outVal);
+}
+
+int ch_get_elem_uncached(const ChVmState *vm, const uint8_t *cage, uint64_t objVal, uint64_t key, uint64_t *outVal) {
+    if (!ch_is_string(key) || (!ch_is_object(objVal) && !ch_is_closure(objVal))) return 0;
+    const uint32_t off = ch_as_ptr(objVal), keyOff = ch_as_ptr(key);
+    if (off == 0u || keyOff == 0u || cage[off] == CH_CELL_OBJECT) return 0;
+    ChStringInlineCell sc;
+    memcpy(&sc, cage + keyOff, sizeof(sc));
+    if (sc.header.kind != CH_CELL_STRING_INLINE || (sc.header.flags & CH_FLAG_ASCII) == 0u || sc.header.extra == 0u || sc.pad == 0u) return 0;
+    return ch_get_prop_of_exotic(vm, objVal, sc.pad, 0, outVal);
 }
 
 /* Whether a write of a name that an object does not have adds a property: no object on the prototype chain from

@@ -474,6 +474,8 @@ extension JSVM {
         statePtr.pointee.stringProto = stringProto.raw
         statePtr.pointee.numberProto = numberProto.raw
         statePtr.pointee.dataViewProto = dataViewProto.raw
+        statePtr.pointee.arrayBufferProto = arrayBufferProto.raw
+        statePtr.pointee.sharedArrayBufferProto = sharedArrayBufferProto.raw
         cStateDirty = true
         statePtr.pointee.dateProto = dateProto.raw
         statePtr.pointee.dateCtor = defaultDateCtor.raw
