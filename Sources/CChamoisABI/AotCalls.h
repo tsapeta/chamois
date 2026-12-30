@@ -477,6 +477,128 @@ static int32_t chamois_aot_call_native_c(ChVmState *vm, ChCallFrame *fp, uint64_
     return vm->ops.callNative(vm, callee, thisVal, args, argc, outRet);
 }
 
+/* ch_an_eval_getter works for functions with at most this many words of code. */
+#define CH_AN_GETTER_MAX_WORDS 6u
+
+/* The value of a small getter without a frame: `return this.x`, and the getters of module exports (`() => variable`,
+ * for captured and global variables). Returns 0, with nothing done, when the caller must call the getter. */
+static int ch_an_eval_getter(const ChVmState *vm, uint64_t getterVal, uint64_t recv, uint64_t *outVal) {
+    if (ch_interp_eval_getter(vm, getterVal, recv, outVal)) return 1;
+    const uint8_t *const cage = vm->cageBase;
+    if (__builtin_expect(vm->hasFuelLimit != 0u || (vm->debugFlags & 3u) != 0u || !ch_is_closure(getterVal), 0)) {
+        return 0;
+    }
+    const uint32_t clOff = ch_as_ptr(getterVal);
+    if (__builtin_expect(clOff == 0u, 0)) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + clOff, sizeof(hdr));
+    if (__builtin_expect((hdr.flags & CH_FLAG_CLASS_CTOR) != 0u ||
+                         (hdr.extra & CH_UNMAT_FN_BIT) != 0u ||
+                         hdr.extra >= vm->numFuncs, 0)) {
+        return 0;
+    }
+    const ChFuncMeta *gfm = &vm->funcs[hdr.extra];
+    if (__builtin_expect(gfm->pad1 != (uint16_t)vm->padFast ||
+                         gfm->code == NULL ||
+                         (gfm->pad0 & CH_FUNC_FLAG_COLD) != 0u ||
+                         gfm->codeLen < 2u || gfm->codeLen > CH_AN_GETTER_MAX_WORDS, 0)) {
+        return 0;
+    }
+    const uint32_t *code = gfm->code;
+    const uint32_t w0 = code[0];
+    const uint32_t op0 = w0 & 0xffu;
+    if (op0 == CH_OP_GET_UPVAL) {
+        const uint32_t uvIdx = (w0 >> 16) & 0xffu;
+        if (uvIdx >= hdr.aux) return 0;
+        const uint32_t dst0 = (w0 >> 8) & 0xffu;
+        const uint32_t w1 = code[1];
+        const uint32_t op1 = w1 & 0xffu;
+        if (op1 == CH_OP_RET && ((w1 >> 8) & 0xffu) == dst0) {
+            uint32_t sv;
+            memcpy(&sv, cage + clOff + sizeof(ChClosureCell) + (size_t)uvIdx * 4u, 4);
+            *outVal = ch_aot_unpack_sv(cage, sv);
+            return 1;
+        }
+        if (gfm->codeLen >= 3u && op1 == CH_OP_LOAD_CELL && ((w1 >> 16) & 0xffu) == dst0) {
+            const uint32_t w2 = code[2];
+            if ((w2 & 0xffu) == CH_OP_RET && ((w2 >> 8) & 0xffu) == ((w1 >> 8) & 0xffu)) {
+                uint32_t uvSv;
+                memcpy(&uvSv, cage + clOff + sizeof(ChClosureCell) + (size_t)uvIdx * 4u, 4);
+                if (__builtin_expect((uvSv & CH_STAG_MASK) == CH_STAG_CELL, 1)) {
+                    const uint32_t cellOff = uvSv & ~7u;
+                    if (cellOff != 0u) {
+                        uint32_t slotSv;
+                        memcpy(&slotSv, cage + cellOff + offsetof(ChUpvalCell, slot), 4);
+                        if (__builtin_expect(slotSv != CH_SV_EMPTY, 1)) {
+                            *outVal = ch_aot_unpack_sv(cage, slotSv);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+    if (op0 == CH_XOP_UPVAL_LOAD_CELL && gfm->codeLen >= 3u) {
+        const uint32_t uvIdx = (w0 >> 16) & 0xffu;
+        if (uvIdx >= hdr.aux) return 0;
+        const uint32_t w1 = code[1];
+        const uint32_t w2 = code[2];
+        if ((w2 & 0xffu) == CH_OP_RET && ((w2 >> 8) & 0xffu) == ((w1 >> 8) & 0xffu)) {
+            uint32_t uvSv;
+            memcpy(&uvSv, cage + clOff + sizeof(ChClosureCell) + (size_t)uvIdx * 4u, 4);
+            if (__builtin_expect((uvSv & CH_STAG_MASK) == CH_STAG_CELL, 1)) {
+                const uint32_t cellOff = uvSv & ~7u;
+                if (cellOff != 0u) {
+                    uint32_t slotSv;
+                    memcpy(&slotSv, cage + cellOff + offsetof(ChUpvalCell, slot), 4);
+                    if (__builtin_expect(slotSv != CH_SV_EMPTY, 1)) {
+                        *outVal = ch_aot_unpack_sv(cage, slotSv);
+                        return 1;
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+    if (op0 == CH_OP_GET_GLOBAL && gfm->codeLen >= 3u && gfm->ics != NULL) {
+        const uint32_t dst0 = (w0 >> 8) & 0xffu;
+        const uint32_t w2 = code[2];
+        if ((w2 & 0xffu) == CH_OP_RET && ((w2 >> 8) & 0xffu) == dst0) {
+            const uint32_t gic = code[1] >> 16;
+            if (gic < gfm->numIcs) {
+                return ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &gfm->ics[gic], outVal);
+            }
+        }
+    }
+    return 0;
+}
+
+/* The value that the JS getter `getter` gives for `recv`, for a property read of compiled code. ch_an_eval_getter
+ * needs the bytecode of the getter, and a getter that so far ran only as native code has none: a small one gets it
+ * here, for the next reads.
+ * @ref LLP 0003#getters -- which getters run without a frame, and where */
+int32_t chamois_aot_call_getter(ChVmState *vm, ChCallFrame *fp, uint64_t getter, uint64_t recv, uint64_t *outVal) {
+    if (!ch_is_closure(getter) || !ch_an_can_nest(vm, fp)) return chamois_aot_call_native_c(vm, fp, getter, recv, NULL, 0u, outVal);
+    uint32_t fnId;
+    memcpy(&fnId, vm->cageBase + ch_as_ptr(getter) + offsetof(ChCellHeader, extra), 4);
+    if (fnId < vm->numFuncs && vm->funcs[fnId].codeLen <= CH_AN_GETTER_MAX_WORDS) {
+        if (ch_an_eval_getter(vm, getter, recv, outVal)) return CH_DISPATCH_OK;
+        if (vm->funcs[fnId].aotFn != NULL && vm->funcs[fnId].code == chamois_interp_prep_stub_ptr() && vm->funcs[fnId].pad1 == (uint16_t)vm->padFast) {
+            // @ref LLP 0002#jit-helper-arguments -- a helper argument is a copy that the GC does not update
+            uint64_t roots[2] = { getter, recv };
+            ChRootBlock block = { vm->cRootChain, roots, 2u, 0u };
+            vm->cRootChain = &block;
+            const int32_t st = vm->ops.prepareFunc(vm, fnId, 1u);
+            vm->cRootChain = block.prev;
+            if (st != CH_DISPATCH_OK) return st;
+            getter = roots[0];
+            recv = roots[1];
+        }
+    }
+    return chamois_aot_call_closure(vm, fp, vm->funcs[fp->fnId].numRegs, ch_as_ptr(getter), recv, NULL, 0u, outVal);
+}
+
 /* The getters `Map.prototype.size` and `Set.prototype.size`, for the property reads of compiled code. */
 int chamois_coll_size(const ChVmState *vm, uint32_t getterId, uint64_t recv, uint64_t *out) {
     return ch_interp_coll_size(vm, getterId, recv, out);

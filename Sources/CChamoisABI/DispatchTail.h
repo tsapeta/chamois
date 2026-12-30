@@ -184,6 +184,8 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_construct_slow(CH_TC_PARAMS);
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_construct_leaf(CH_TC_PARAMS);
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_construct_apply_init(CH_TC_PARAMS);
 
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_getter(CH_TC_PARAMS);
+
 static CH_PRESERVE_NONE int32_t ch_tc_nop(CH_TC_PARAMS);
 static CH_PRESERVE_NONE int32_t ch_tc_load_const(CH_TC_PARAMS);
 static CH_PRESERVE_NONE int32_t ch_tc_load_int(CH_TC_PARAMS);
@@ -1225,6 +1227,17 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
         CH_TC_DISPATCH();
     }
     if (hit == 3) {
+        const uint32_t prevOp = OP_OF(ip[-2]);
+        if (prevOp == CH_OP_GET_PROP || prevOp == CH_XOP_GET_PROP2 ||
+            prevOp == CH_XOP_GET_PROP2_ADD || prevOp == CH_XOP_GET_PROP2_SUB ||
+            prevOp == CH_XOP_GET_PROP2_MUL || prevOp == CH_XOP_GET_PROP_MUL ||
+            prevOp == CH_XOP_GET_PROP_NULLISH_JMP) {
+            ch_interp_quicken(fm, ip - 2, CH_XOP_GET_PROP_PROTO);
+        }
+        if (ch_interp_eval_getter(vm, out, obj, &out)) {
+            regs[A_OF(w)] = out;
+            CH_TC_DISPATCH();
+        }
         ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, out, obj, NULL, A_OF(w));
         if (nxt != NULL) {
             fp = nxt;
@@ -1236,7 +1249,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
             CH_TC_DISPATCH();
         }
         ch_sync_before_slow(vm, fp, ip);
-        CH_TC_HANDLE_STATUS(vm->ops.callNative(vm, out, obj, NULL, 0, &out));
+        CH_TC_HANDLE_STATUS(chamois_aot_call_native_c(vm, fp, out, obj, NULL, 0, &out));
     } else if (hit == 2) {
         ch_sync_before_slow(vm, fp, ip);
         if (!ch_interp_coll_size(vm, accFnId, obj, &out)) {
@@ -1279,6 +1292,10 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
             CH_TC_DISPATCH();
         }
         if (mhit == 3) {
+            if (ch_interp_eval_getter(vm, out, obj, &out)) {
+                regs[A_OF(w)] = out;
+                CH_TC_DISPATCH();
+            }
             ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, out, obj, NULL, A_OF(w));
             if (nxt != NULL) {
                 fp = nxt;
@@ -1290,7 +1307,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
                 CH_TC_DISPATCH();
             }
             ch_sync_before_slow(vm, fp, ip);
-            CH_TC_HANDLE_STATUS(vm->ops.callNative(vm, out, obj, NULL, 0, &out));
+            CH_TC_HANDLE_STATUS(chamois_aot_call_native_c(vm, fp, out, obj, NULL, 0, &out));
             CH_TC_RELOAD_SLOW();
             regs[A_OF(w)] = out;
             CH_TC_DISPATCH();
@@ -1306,6 +1323,10 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
                 CH_TC_DISPATCH();
             }
             if (found == 3) {
+                if (ch_interp_eval_getter(vm, out, obj, &out)) {
+                    regs[A_OF(w)] = out;
+                    CH_TC_DISPATCH();
+                }
                 ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, out, obj, NULL, A_OF(w));
                 if (nxt != NULL) {
                     fp = nxt;
@@ -1317,7 +1338,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
                     CH_TC_DISPATCH();
                 }
                 ch_sync_before_slow(vm, fp, ip);
-                CH_TC_HANDLE_STATUS(vm->ops.callNative(vm, out, obj, NULL, 0, &out));
+                CH_TC_HANDLE_STATUS(chamois_aot_call_native_c(vm, fp, out, obj, NULL, 0, &out));
                 CH_TC_RELOAD_SLOW();
                 regs[A_OF(w)] = out;
                 CH_TC_DISPATCH();
@@ -1383,6 +1404,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_x_get_prop_proto_general(CH_TC
             ip++;
             CH_TC_DISPATCH();
         }
+        CH_TC_TAIL(ch_tc_get_prop_getter);
     }
     CH_TC_TAIL(ch_tc_get_prop_slow);
 }
@@ -1427,6 +1449,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_get_prop_proto(CH_TC_PARAMS)
             CH_TC_DISPATCH_OWN();
         }
     }
+    if ((ke & 0xffu) == CH_PIC_PROTO_SLOT_ACCESSOR) CH_TC_TAIL(ch_tc_get_prop_getter);
     CH_TC_TAIL(ch_tc_x_get_prop_proto_general);
 }
 
@@ -1565,6 +1588,10 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_elem_slow(CH_TC_PARAMS) {
         CH_TC_DISPATCH();
     }
     if (hit == 3) {
+        if (ch_interp_eval_getter(vm, hitVal, obj, &hitVal)) {
+            regs[A_OF(w)] = hitVal;
+            CH_TC_DISPATCH();
+        }
         ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, hitVal, obj, NULL, A_OF(w));
         if (nxt != NULL) {
             fp = nxt;
@@ -1809,6 +1836,10 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_length_slow(CH_TC_PARAMS) 
             CH_TC_DISPATCH();
         }
         if (hit == 3) {
+            if (ch_interp_eval_getter(vm, hitVal, obj, &hitVal)) {
+                regs[A_OF(w)] = hitVal;
+                CH_TC_DISPATCH();
+            }
             ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, hitVal, obj, NULL, A_OF(w));
             if (nxt != NULL) {
                 fp = nxt;
@@ -3601,6 +3632,53 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_poly(CH_TC_PARAM
     }
     if (__builtin_expect(e->kindEpoch != wantKe, 0)) CH_TC_TAIL(ch_tc_call_method_general);
     CH_TC_PUSH_CLOSURE_OFF_FAST_EX(e->slot, thisVal, A_OF(w), reg + 1u, C_OF(w), ip + 1, ch_tc_call_method_slow, ch_tc_call_leaf_method, 0u);
+}
+
+/* GET_PROP of a property with a getter that the cache of the site has: `return this.x` needs no frame, and all
+ * other getters of script code get one here.
+ * @ref LLP 0003#getters -- which getters run without a frame, and where */
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_getter(CH_TC_PARAMS) {
+    const uint64_t obj = regs[B_OF(w)];
+    CH_TC_OBJECT_OFF(off, obj, CH_TC_TAIL(ch_tc_get_prop_slow))
+    ChObjectCell oc;
+    memcpy(&oc, cage + off, sizeof(oc));
+    if (__builtin_expect(oc.header.kind != CH_CELL_OBJECT, 0)) CH_TC_TAIL(ch_tc_get_prop_slow);
+    const ChPicEntry *e = &ics[ip[0] >> 16].entries[0];
+    const ChPicEntry *const last = e + 3;
+    while (e->shapeId != oc.header.extra || (e->aux != oc.proto && (e->kindEpoch & 0xffu) != CH_PIC_OWN_ACCESSOR)) {
+        if (e == last) CH_TC_TAIL(ch_tc_get_prop_slow);
+        e++;
+    }
+    const uint32_t kind = e->kindEpoch & 0xffu;
+    uint32_t holder = oc.proto;
+    if (kind != CH_PIC_PROTO_SLOT_ACCESSOR) {
+        if (kind != CH_PIC_OWN_ACCESSOR || e->slot >= oc.header.aux) CH_TC_TAIL(ch_tc_get_prop_slow);
+        holder = (uint32_t)off;
+    }
+    if (__builtin_expect((e->kindEpoch >> 8) != vm->picEpoch || holder == 0u, 0)) CH_TC_TAIL(ch_tc_get_prop_slow);
+    uint32_t sv;
+    memcpy(&sv, cage + holder + sizeof(ChObjectCell) + (size_t)e->slot * 4u, 4);
+    if (__builtin_expect((sv & CH_STAG_MASK) != CH_STAG_OBJECT || sv == 0u, 0)) CH_TC_TAIL(ch_tc_get_prop_slow);
+    ChAccessorCell acc;
+    memcpy(&acc, cage + sv, sizeof(acc));
+    if (__builtin_expect(acc.header.kind != CH_CELL_ACCESSOR || (acc.header.aux & CH_ACC_AUX_JS_GETTER) == 0u ||
+                         (acc.getterFnId & CH_STAG_MASK) != CH_STAG_CLOSURE, 0)) {
+        CH_TC_TAIL(ch_tc_get_prop_slow);
+    }
+    const uint32_t clOff = acc.getterFnId & ~7u;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + clOff, sizeof(hdr));
+    if (__builtin_expect((hdr.extra & CH_UNMAT_FN_BIT) != 0u, 0)) CH_TC_TAIL(ch_tc_get_prop_slow);
+    const ChFuncMeta *const gfm = &vm->funcs[hdr.extra];
+    if (gfm->leafKind == CH_LEAF_THIS_GET_PROP) {
+        uint64_t value;
+        if (__builtin_expect(ch_tc_callee_special(vm, gfm) == 0u && ch_pic_get_prop_own4(cage, obj, &gfm->ics[gfm->code[2] >> 16], &value), 1)) {
+            regs[A_OF(w)] = value;
+            ip++;
+            CH_TC_DISPATCH();
+        }
+    }
+    CH_TC_PUSH_CLOSURE_OFF_FAST_NOLEAF(clOff, obj, A_OF(w), 0u, 0u, ip + 1, ch_tc_get_prop_slow);
 }
 
 /* A call of a prototype method that the first entry of the cache has (CH_PIC_PROTO_METHOD: an old

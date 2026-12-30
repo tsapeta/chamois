@@ -54,6 +54,17 @@ The caches of the VM have entries for plain objects, and for the own properties 
 - **Buffers with own properties:** The own properties and a changed prototype of a typed array, a buffer, or a `DataView` are in `JSVM.arrayExpandos`, which C cannot read. A flag in the cell (`CH_FLAG_TA_HAS_PROPS`, `CH_AB_AUX_HAS_PROPS`) says that there is an entry. `ensureGenericExpando` sets it with the entry, and never clears it.
 - **Native getters:** An accessor cell can have the kind of a getter that C runs itself (`CH_GETTER_*` in `aux`, `JSVM.defineBuiltinGetter`): `length`, `byteLength`, `byteOffset`, and `buffer` of typed arrays, `byteLength` of `ArrayBuffer`, `buffer` of `DataView`. The kind belongs to the cell, so a new definition of the property removes it, and copies of the VM keep it. `size` of Map and Set has no kind, because `chamois_coll_size` compares the id of the function. A wrong receiver goes to Swift, which throws the error.
 
+## Getters
+
+A property cache entry for a getter gives the closure of the getter, not a value. The interpreters and compiled code then get the value without Swift, in one of these ways:
+
+- **`get x() { return this.y; }`** (`CH_LEAF_THIS_GET_PROP`) needs no frame: `ch_interp_eval_getter` reads `y` through the property cache of the getter. It returns 0 when that cache has no own property for the receiver, and the getter then gets a frame.
+- **All other script getters get a frame.** The interpreters push it (`ch_interp_accessor_frame`, and `ch_tc_get_prop_getter` without a call for the entries of the site). An evaluation of longer getters without a frame, as for callbacks (`#pure-functions`), was slower than the frame.
+- **Compiled code** calls `chamois_aot_call_getter`. It also reads the getters of module exports (`() => variable`) without a frame. Both short forms need the bytecode of the getter. A getter that so far ran only as native code has none (its code is the stub for the first call), so the helper prepares a small getter one time.
+- **A getter that Swift implements** and a getter that C cannot start (another realm, no space on the stacks) go through `callNative`.
+
+`ch_interp_eval_getter` and the forms for module exports do not run with a fuel limit or while the profiler or a debugger is on, because the getter would not use fuel and would have no frame.
+
 ## Object Functions in C
 
 `Sources/CChamoisABI/ObjectProperties.c` has the functions of `Object` and the operators that work with the properties of plain objects: `defineProperty` (also of `Reflect`), `getOwnPropertyDescriptor`, `assign`, `keys`, `values`, `entries`, `hasOwn`, `hasOwnProperty`, `in`, the keys of `for...in`, object spread, object rest, and [private fields](#private-names). They read the shapes and the atoms, so the first use of a shape also stays in C. The interpreters, AOT code, and JIT code call the same functions.

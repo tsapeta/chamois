@@ -90,6 +90,15 @@ Strict code compiles `text.charCodeAt(i++)` to a `GET_PROP` of the method, the a
 - **The call must use the value that the read gave.** An argument can replace the method. The call compares the function in the register, and it never reads the property again.
 - **Hints stay valid after branches in the arguments.** In `f(c ? a : b)`, a label is between the read of `f` and the call. The emitter keeps the hints of a register at a label when the instruction that wrote the register is before the first jump to the label: this instruction then runs on all paths (`firstForwardJumps`). It drops all hints at the heads of loops and at the handlers of exceptions.
 
+## Inline Getters
+
+A property read calls the inline helper of a small getter (`analyzeInlineLeaf`) when the property has this getter. The names come from the code of the module: `__ch_def_accessor` (classes and object literals) and `Object.defineProperty(object, "name", { get: function })`, with at most 4 getters for one name (`getterCandidates`).
+
+- **The candidates are only a guess.** The lookup gives the closure of the getter, and the site compares the id of its function. All other getters get the normal call.
+- **The value of a getter is not a value of the property.** A compiled function keeps the values of data properties in C variables until a write of the same name. But a write of `o.v` changes what the getter `o.value` gives. So a site keeps a value only when the lookup returns 1, and the value of an inline getter has a code of its own (`CH_PROP_HIT_GETTER_VALUE`). No lookup may return 1 for a getter.
+- **Sites with a candidate look for a getter first** (`ch_aot_find_getter`), because the other lookups know only data properties in their inline part. A site whose first entry is a data property loses one compare.
+- **Only getters without effects:** a getter that writes a property, or that reads a name that also has a getter, has no inline form. Large functions (`useCompactOps`) have no inline getters.
+
 ## Arguments in Registers
 
 `fp->argPtr` can point to the registers of the callee itself (`fp->regs`): calls from Swift and from `Function.prototype.apply` copy the arguments only one time when the callee has enough registers. The arguments after the last parameter are then in the registers of local variables.

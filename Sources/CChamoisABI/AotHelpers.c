@@ -333,13 +333,7 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_MOST int32_t ch_aot_get_prop_slow_impl(
     uint32_t accFn,
     uint64_t *outVal
 ) {
-    if (hit == 3) {
-        const uint64_t getter = *outVal;
-        if (ch_is_closure(getter) && vm->hasFuelLimit == 0u && vm->hostCallDepth < vm->hostCallDepthMax) {
-            return chamois_aot_call_closure(vm, fp, vm->funcs[fp->fnId].numRegs, ch_as_ptr(getter), objVal, NULL, 0u, outVal);
-        }
-        return ch_slow_call_native(vm, getter, objVal, NULL, 0, outVal);
-    }
+    if (hit == 3) return chamois_aot_call_getter(vm, fp, *outVal, objVal, outVal);
     if (hit == 2) {
         if (chamois_coll_size(vm, accFn, objVal, outVal)) return CH_DISPATCH_OK;
         return ch_slow_call_native_id(vm, accFn, objVal, NULL, 0, outVal);

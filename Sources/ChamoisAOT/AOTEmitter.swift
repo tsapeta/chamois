@@ -674,6 +674,8 @@ public enum AOTEmitter {
         /// Wider property-method table (up to 16 candidates per property name) for `switch`-dispatched
         /// `this.initialize.apply(this, arguments)` inline constructor initialization.
         let widePropCandidates: [String: [Int]]
+        /// The getters of classes and of `Object.defineProperty(object, "name", { get })`, by property name.
+        let getterCandidates: [String: [Int]]
         /// Maps `enclosingFnId -> upvalIdx -> [candidateCalleeFnId]` for IIFE / closure-captured functions and classes.
         let upvalCandidates: [Int: [Int: [Int]]]
         /// The functions that a `LOAD_CELL` of a cell of the same function can read: function id, then pc.
@@ -698,6 +700,7 @@ public enum AOTEmitter {
     private static func analyzeStaticCalleeHints(module: BytecodeModule, compiled: [Bool], closureTargets: ClosureTargets) -> StaticCalleeHints {
         var globalMap: [String: [Int]] = [:]
         var propMap: [String: [Int]] = [:]
+        var getterMap: [String: [Int]] = [:]
         var upvalMap: [Int: [Int: [Int]]] = [:]
         let nf = module.functions.count
 
@@ -815,7 +818,15 @@ public enum AOTEmitter {
                 var upvalCellLinks: [(childFn: Int, uvIdx: Int, cellId: Int)] = []
                 var regGlobalName: [Int: String] = [:]
                 var regConstStr: [Int: String] = [:]
+                // The functions that are the property `get` of the object in a register.
+                var regGetProp: [Int: [Int]] = [:]
                 var privateKeyRegs: Set<Int> = [], privateListRegs: Set<Int> = []
+
+                // `Object.defineProperty(object, "name", { get: function })`.
+                func recordDefinedGetter(_ ins: DecodedInst, firstArg: Int) {
+                    guard ins.c == 3, let name = regConstStr[firstArg + 1], let cands = regGetProp[firstArg + 2] else { return }
+                    for tid in cands { record(&getterMap, name: name, fnId: tid, limit: 4) }
+                }
 
                 for ins in insts {
                     if labels.contains(ins.pc) {
@@ -825,8 +836,10 @@ public enum AOTEmitter {
                         regGlobalName.removeAll()
                         regConstStr.removeAll()
                         regInt.removeAll()
+                        regGetProp.removeAll()
                     }
                     if ins.op == UInt32(CH_OP_LOAD_INT.rawValue) { regInt[ins.a] = ins.sbx }
+                    if ins.op == UInt32(CH_OP_NEW_OBJECT.rawValue) || ins.op == UInt32(CH_OP_NEW_OBJ_BUF.rawValue) { regGetProp[ins.a] = nil }
                     trackPrivateNames(ins, in: id, calledGlobal: regGlobalName[ins.b], capturingFunction: clRegToFnIds[ins.a],
                                       keys: &privateKeyRegs, lists: &privateListRegs, sites: &privateNames)
                     switch ins.op {
@@ -953,6 +966,7 @@ public enum AOTEmitter {
                         } else {
                             regConstStr.removeValue(forKey: ins.a)
                         }
+                        regGetProp[ins.a] = regGetProp[ins.b]
                     case UInt32(CH_OP_SET_GLOBAL.rawValue):
                         let atomIdx = Int(ins.extAtom)
                         if let cands = clRegToFnIds[ins.a], cands.count == 1, let tid = cands.first, atomIdx < module.atoms.count {
@@ -964,6 +978,7 @@ public enum AOTEmitter {
                             for tid in cands {
                                 record(&propMap, name: module.atoms[atomIdx], fnId: tid, limit: 16)
                             }
+                            if module.atoms[atomIdx] == "get" { regGetProp[ins.a] = cands }
                         }
                     case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue):
                         let argBase = (ins.op == UInt32(CH_OP_CALL.rawValue)) ? (ins.b + 1) : (ins.b + 2)
@@ -981,6 +996,12 @@ public enum AOTEmitter {
                            let methodName = regConstStr[argBase + 1], let cands = clRegToFnIds[argBase + 2] {
                             for tid in cands { record(&propMap, name: methodName, fnId: tid, limit: 16) }
                         }
+                        // A getter of a class or an object literal: `__ch_def_accessor(target, name, getter, setter)`.
+                        if ins.op == UInt32(CH_OP_CALL.rawValue), regGlobalName[ins.b] == "__ch_def_accessor", ins.c >= 4,
+                           let name = regConstStr[argBase + 1], let cands = clRegToFnIds[argBase + 2] {
+                            for tid in cands { record(&getterMap, name: name, fnId: tid, limit: 4) }
+                        }
+                        if ins.op == UInt32(CH_OP_CALL_THIS.rawValue) { recordDefinedGetter(ins, firstArg: argBase) }
                         if let cands = clRegToFnIds[ins.b], cands.count == 1, let fid = cands.first {
                             if fid < nf {
                                 let maxP = min(ins.c, Int(module.functions[fid].numParams))
@@ -1003,6 +1024,7 @@ public enum AOTEmitter {
                         regConstStr.removeValue(forKey: ins.a)
                     case UInt32(CH_OP_CALL_METHOD.rawValue):
                         let atomIdx = Int(ins.extAtom)
+                        recordDefinedGetter(ins, firstArg: ins.b + 1)
                         if atomIdx < module.atoms.count,
                            let cands = propMap[module.atoms[atomIdx]],
                            cands.count == 1, let fid = cands.first, let retTid = factoryReturnFnId[fid] {
@@ -1048,6 +1070,7 @@ public enum AOTEmitter {
             globalCandidates: filteredGlobals,
             propCandidates: filteredProps,
             widePropCandidates: filteredWideProps,
+            getterCandidates: getterMap.filter { $0.value.count <= 4 },
             upvalCandidates: filteredUpvals,
             cellReadCandidates: cellReadMap.mapValues { $0.filter { $0.value.count <= 4 } },
             privateNames: privateNames
@@ -3328,8 +3351,49 @@ public enum AOTEmitter {
                 } else {
                     siteGetPropFn = getPropFn
                 }
-                let siteBuiltinLookup = builtinMethodReadPcs.contains(propPc)
-                    ? "ch_aot_find_builtin_method(vm, cage, vm->picEpoch, r\(b), &ics[\(icIdx)], &_out) ? 1 : " : ""
+                // An inline function has no result for a property with a getter.
+                func readsGetter(_ leaf: InlineLeafSpec) -> Bool {
+                    leaf.insts.contains { ins in
+                        ins.op == UInt32(CH_OP_GET_PROP.rawValue) && Int(ins.extAtom) < module.atoms.count
+                            && calleeHints.getterCandidates[module.atoms[Int(ins.extAtom)]] != nil
+                    }
+                }
+                // The inline functions of the getters that the property can have.
+                // @ref LLP 0004#inline-getters -- which getters, and why their values have a code of their own
+                let inlineGetters: [InlineLeafSpec] = useCompactOps || methodReadPcs.contains(propPc) || builtinMethodReadPcs.contains(propPc)
+                    ? []
+                    : (propAtomName.flatMap { calleeHints.getterCandidates[$0] } ?? []).compactMap { inlineLeavesById[$0] }
+                        .filter { $0.numParams == 0 && !$0.mutatesExisting && !readsGetter($0) }
+                usedInlineLeafIds.formUnion(inlineGetters.map(\.fnId))
+                let siteFirstLookup = builtinMethodReadPcs.contains(propPc)
+                    ? "ch_aot_find_builtin_method(vm, cage, vm->picEpoch, r\(b), &ics[\(icIdx)], &_out) ? 1 : "
+                    : (inlineGetters.isEmpty ? "" : "ch_aot_find_getter(cage, vm->picEpoch, r\(b), &ics[\(icIdx)], &_out) ? "
+                        + (captureKnownObjPcs.contains(propPc) ? "(_koOff_\(b) = 0u, 3)" : "3") + " : ")
+                // The part of the site for a lookup that did not return the value of a data property.
+                func emitPropMiss(_ indent: String) {
+                    out += "\(indent)if (__builtin_expect(_hit != 1, \(inlineGetters.isEmpty ? 0 : 1))) {\n"
+                    var inner = indent + "    "
+                    if !inlineGetters.isEmpty {
+                        out += "\(inner)if (_hit == 3 && ch_is_closure(_out) && vm->debugFlags == 0 && vm->hasFuelLimit == 0) {\n"
+                        out += "\(inner)    const uint32_t _gOff = ch_as_ptr(_out);\n"
+                        out += "\(inner)    ChCellHeader _gh; memcpy(&_gh, cage + _gOff, sizeof(_gh));\n"
+                        out += "\(inner)    const uint32_t _gId = _gh.extra - (_curFnId - \(fnId)u);\n"
+                        for (k, getter) in inlineGetters.enumerated() {
+                            out += "\(inner)    \(k == 0 ? "if" : "else if") (_gId == \(getter.fnId)u) { if (\(prefix)_inl_\(getter.fnId)(vm, cage, &vm->funcs[_gh.extra], _gOff, r\(b), &_out)) _hit = CH_PROP_HIT_GETTER_VALUE; }\n"
+                        }
+                        out += "\(inner)}\n"
+                    }
+                    out += "\(inner)if (_hit != CH_PROP_HIT_GETTER_VALUE) {\n"
+                    inner += "    "
+                    emitSpillMask(spillMask, inner)
+                    out += "\(inner)uint64_t _slowOut = _out;\n"
+                    out += "\(inner)int32_t _st = ch_aot_get_prop_slow(vm, fp, _hit, r\(b), \(atomId)u, &ics[\(icIdx)], _accFn, &_slowOut);\n"
+                    emitReloadMask(reloadEndMask, inner)
+                    emitCheckStatus("_st", indent: inner)
+                    out += "\(inner)_out = _slowOut;\n"
+                    out += "\(indent)    }\n"
+                    out += "\(indent)}\n"
+                }
                 let propKey = (UInt64(b) << 32) | UInt64(atomId)
                 let propSlot = hasPropCache ? propSlotByKey[propKey] : nil
                 let pathEntry = (hasPropCache && propSlot == nil) ? propPathAtPc[propPc] : nil
@@ -3381,26 +3445,12 @@ public enum AOTEmitter {
                         out += "        } else {\n"
                         out += "            uint32_t _accFn = 0;\n"
                         out += "            _hit = ch_aot_get_prop_mega_ol(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
-                        out += "            if (__builtin_expect(_hit != 1, 0)) {\n"
-                        emitSpillMask(spillMask, "                ")
-                        out += "                uint64_t _slowOut = _out;\n"
-                        out += "                int32_t _st = ch_aot_get_prop_slow(vm, fp, _hit, r\(b), \(atomId)u, &ics[\(icIdx)], _accFn, &_slowOut);\n"
-                        emitReloadMask(reloadEndMask, "                ")
-                        emitCheckStatus("_st", indent: "                ")
-                        out += "                _out = _slowOut;\n"
-                        out += "            }\n"
+                        emitPropMiss("            ")
                         out += "        }\n"
                     } else {
                         out += "        uint32_t _accFn = 0;\n"
-                        out += "        _hit = \(siteBuiltinLookup)\(siteGetPropFn)(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
-                        out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
-                        emitSpillMask(spillMask, "            ")
-                        out += "            uint64_t _slowOut = _out;\n"
-                        out += "            int32_t _st = ch_aot_get_prop_slow(vm, fp, _hit, r\(b), \(atomId)u, &ics[\(icIdx)], _accFn, &_slowOut);\n"
-                        emitReloadMask(reloadEndMask, "            ")
-                        emitCheckStatus("_st", indent: "            ")
-                        out += "            _out = _slowOut;\n"
-                        out += "        }\n"
+                        out += "        _hit = \(siteFirstLookup)\(siteGetPropFn)(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
+                        emitPropMiss("        ")
                     }
                     out += "        r\(a) = _out;\n"
                     if dstClearMask != 0 {
@@ -3428,15 +3478,8 @@ public enum AOTEmitter {
                         out += "    } else {\n"
                         out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                         out += "        uint32_t _accFn = 0;\n"
-                        out += "        int _hit = \(siteBuiltinLookup)\(siteGetPropFn)(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
-                        out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
-                        emitSpillMask(spillMask, "            ")
-                        out += "            uint64_t _slowOut = _out;\n"
-                        out += "            int32_t _st = ch_aot_get_prop_slow(vm, fp, _hit, r\(b), \(atomId)u, &ics[\(icIdx)], _accFn, &_slowOut);\n"
-                        emitReloadMask(reloadEndMask, "            ")
-                        emitCheckStatus("_st", indent: "            ")
-                        out += "            _out = _slowOut;\n"
-                        out += "        }\n"
+                        out += "        int _hit = \(siteFirstLookup)\(siteGetPropFn)(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
+                        emitPropMiss("        ")
                         out += "        r\(a) = _out;\n"
                         if dstClearMask != 0 {
                             out += "        _propValidMask &= ~\(dstClearMask)u;\n"
@@ -3447,15 +3490,8 @@ public enum AOTEmitter {
                         out += "    {\n"
                         out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                         out += "        uint32_t _accFn = 0;\n"
-                        out += "        int _hit = \(siteBuiltinLookup)\(siteGetPropFn)(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
-                        out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
-                        emitSpillMask(spillMask, "            ")
-                        out += "            uint64_t _slowOut = _out;\n"
-                        out += "            int32_t _st = ch_aot_get_prop_slow(vm, fp, _hit, r\(b), \(atomId)u, &ics[\(icIdx)], _accFn, &_slowOut);\n"
-                        emitReloadMask(reloadEndMask, "            ")
-                        emitCheckStatus("_st", indent: "            ")
-                        out += "            _out = _slowOut;\n"
-                        out += "        }\n"
+                        out += "        int _hit = \(siteFirstLookup)\(siteGetPropFn)(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
+                        emitPropMiss("        ")
                         out += "        r\(a) = _out;\n"
                         if dstClearMask != 0 {
                             out += "        _propValidMask &= ~\(dstClearMask)u;\n"
@@ -3477,14 +3513,7 @@ public enum AOTEmitter {
                     out += "        } else {\n"
                     out += "            uint32_t _accFn = 0;\n"
                     out += "            _hit = ch_aot_get_prop_mega_ol(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
-                    out += "            if (__builtin_expect(_hit != 1, 0)) {\n"
-                    emitSpillMask(spillMask, "                ")
-                    out += "                uint64_t _slowOut = _out;\n"
-                    out += "                int32_t _st = ch_aot_get_prop_slow(vm, fp, _hit, r\(b), \(atomId)u, &ics[\(icIdx)], _accFn, &_slowOut);\n"
-                    emitReloadMask(reloadEndMask, "                ")
-                    emitCheckStatus("_st", indent: "                ")
-                    out += "                _out = _slowOut;\n"
-                    out += "            }\n"
+                    emitPropMiss("            ")
                     out += "        }\n"
                     out += "        r\(a) = _out;\n"
                     if dstClearMask != 0 {
@@ -3502,20 +3531,13 @@ public enum AOTEmitter {
                     out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                     out += "        uint32_t _accFn = 0;\n"
                     if captureKnownObjPcs.contains(propPc) {
-                        out += "        int _hit = ch_aot_get_prop_mega_capture_obj(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn, &_koOff_\(b), &_koSh_\(b));\n"
+                        out += "        int _hit = \(siteFirstLookup)ch_aot_get_prop_mega_capture_obj(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn, &_koOff_\(b), &_koSh_\(b));\n"
                     } else if useKnownObjPcs.contains(propPc) {
-                        out += "        int _hit = ch_aot_get_prop_mega_known_obj(vm, fm, cage, vm->picEpoch, _koOff_\(b), _koSh_\(b), r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
+                        out += "        int _hit = \(siteFirstLookup)ch_aot_get_prop_mega_known_obj(vm, fm, cage, vm->picEpoch, _koOff_\(b), _koSh_\(b), r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
                     } else {
-                        out += "        int _hit = \(siteBuiltinLookup)\(siteGetPropFn)(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
+                        out += "        int _hit = \(siteFirstLookup)\(siteGetPropFn)(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
                     }
-                    out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
-                    emitSpillMask(spillMask, "            ")
-                    out += "            uint64_t _slowOut = _out;\n"
-                    out += "            int32_t _st = ch_aot_get_prop_slow(vm, fp, _hit, r\(b), \(atomId)u, &ics[\(icIdx)], _accFn, &_slowOut);\n"
-                    emitReloadMask(reloadEndMask, "            ")
-                    emitCheckStatus("_st", indent: "            ")
-                    out += "            _out = _slowOut;\n"
-                    out += "        }\n"
+                    emitPropMiss("        ")
                     out += "        r\(a) = _out;\n"
                     if dstClearMask != 0 {
                         out += "        _propValidMask &= ~\(dstClearMask)u;\n"

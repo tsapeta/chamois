@@ -3000,7 +3000,7 @@ uint32_t chamois_ecma_number_to_ascii(double d, uint8_t *out);
 CH_PRESERVE_MOST int chamois_iter_step(ChVmState *vm, uint64_t helper, uint64_t iterVal, uint64_t next, uint64_t *outVal);
 CH_PRESERVE_MOST uint64_t chamois_for_of_next(ChVmState *vm, uint64_t iterVal, uint64_t how);
 CH_PRESERVE_MOST int chamois_array_join_ascii(ChVmState *vm, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out);
-CH_PRESERVE_MOST int chamois_try_inline_getter(const ChVmState *vm, const uint8_t *cage, uint32_t epoch, uint64_t getterVal, uint64_t *outVal);
+int32_t chamois_aot_call_getter(ChVmState *vm, ChCallFrame *fp, uint64_t getter, uint64_t recv, uint64_t *outVal);
 #endif
 
 /* -------------------------------------------------------------------------
@@ -7918,6 +7918,14 @@ CH_AOT_INLINE int ch_aot_get_fn_own_inline(
     return 0;
 }
 
+/* The property lookups of compiled code (ch_aot_get_prop and the functions after it) return 0 for a property that
+ * is not in the caches, 1 for the value of a data property, 2 for a native getter (its id in *outAccFnId), and 3
+ * for a JS getter (its closure in *outVal). Compiled code changes a 3 to this value when an inline getter gave the
+ * value of the property.
+ * @ref LLP 0004#inline-getters -- compiled code keeps the value of a data property until a write of that name, but
+ * other writes, too, change what a getter gives */
+#define CH_PROP_HIT_GETTER_VALUE 4
+
 #if !defined(CH_AOT_MODULE)
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_fn_own_fast(
     const uint8_t *cage,
@@ -7944,9 +7952,6 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_prop_cold(
     }
     if (ch_is_object(objVal) && ch_as_ptr(objVal) != 0u) {
         int hit = ch_pic_get_prop_poly(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
-        if (__builtin_expect(hit == 3, 0) && chamois_try_inline_getter(vm, cage, epoch, *outVal, outVal)) {
-            return 1;
-        }
         if (hit != 0) return hit;
     }
     return ch_get_prim_method_fast(vm, cage, epoch, objVal, ic, outVal);
@@ -7964,6 +7969,40 @@ static inline int ch_aot_get_prop_cold(
     return vm->aotHelpers->getPropCold(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
 }
 #endif
+
+/* 3 with the closure in *outVal when the caches of the site have a JS getter for `objVal`, else 0. A site with an
+ * inline getter calls this before the other lookups, so it looks only at sites whose first entry is a getter. */
+CH_AOT_INLINE int ch_aot_find_getter(const uint8_t *cage, uint32_t epoch, uint64_t objVal, const ChPic4 *ic, uint64_t *outVal) {
+    const uint32_t ownKE = (epoch << 8) | CH_PIC_OWN_ACCESSOR, protoKE = (epoch << 8) | CH_PIC_PROTO_SLOT_ACCESSOR;
+    const ChPicEntry *e = &ic->entries[0];
+    if ((e->kindEpoch != protoKE && e->kindEpoch != ownKE) || !ch_is_object(objVal)) return 0;
+    const uint32_t off = ch_as_ptr(objVal);
+    if (__builtin_expect(off == 0u, 0)) return 0;
+    ChObjectCell oc;
+    memcpy(&oc, cage + off, sizeof(oc));
+    if (__builtin_expect(oc.header.kind != CH_CELL_OBJECT, 0)) return 0;
+    if (__builtin_expect(e->shapeId != oc.header.extra || (e->kindEpoch == protoKE && e->aux != oc.proto), 0)) {
+        const ChPicEntry *const last = &ic->entries[3];
+#pragma clang loop unroll(disable)
+        do {
+            if (e == last) return 0;
+            ++e;
+        } while (e->shapeId != oc.header.extra || (e->kindEpoch != ownKE && (e->kindEpoch != protoKE || e->aux != oc.proto)));
+    }
+    if (e->kindEpoch == ownKE && e->slot >= oc.header.aux) return 0;
+    const uint32_t holder = e->kindEpoch == ownKE ? off : oc.proto;
+    uint32_t sv;
+    memcpy(&sv, cage + holder + sizeof(ChObjectCell) + (size_t)e->slot * 4u, 4);
+    if (__builtin_expect((sv & CH_STAG_MASK) != CH_STAG_OBJECT || sv == 0u, 0)) return 0;
+    ChAccessorCell acc;
+    memcpy(&acc, cage + sv, sizeof(acc));
+    if (__builtin_expect(acc.header.kind != CH_CELL_ACCESSOR || (acc.header.aux & CH_ACC_AUX_JS_GETTER) == 0u ||
+                         (acc.getterFnId & CH_STAG_MASK) != CH_STAG_CLOSURE, 0)) {
+        return 0;
+    }
+    *outVal = CH_PTAG_CLOSURE | (uint64_t)(acc.getterFnId & ~7u);
+    return 3;
+}
 
 CH_AOT_INLINE int ch_aot_get_prop(
     const ChVmState *vm,
