@@ -303,6 +303,18 @@ struct PromiseReactionTests {
         }
     }
 
+    // The first GC gave these facts to C before, so the fast paths for promises did not run at the start of a program.
+    @Test("a new VM gives C the facts of Promise")
+    func factsOfNewVM() throws {
+        for vm in [JSVM(), try JSVM().checkpoint().fork()] {
+            _ = try vm.evaluate("1")
+            #expect(vm.heap.minorGCs == 0)
+            #expect(vm.statePtr.pointee.promiseCtor == vm.getGlobal("Promise").raw)
+            #expect(vm.statePtr.pointee.promiseShapeId == vm.promiseShapeId)
+            #expect(vm.statePtr.pointee.promiseProtoPristineShape != 0)
+        }
+    }
+
     @Test("a limit of tasks for each drain, and a fuel budget, do not change the order")
     func limits() throws {
         for (limit, fuel) in [(1, nil), (3, nil), (200, nil), (200, 4_000_000_000), (nil, 4_000_000_000)] as [(Int?, Int64?)] {

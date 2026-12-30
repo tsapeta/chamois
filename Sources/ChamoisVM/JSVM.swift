@@ -2045,6 +2045,9 @@ public final class JSVM: GCRootVisitor {
                 }
             }
             self.isBootstrappingBuiltins = false
+            // Some built-in objects (Promise) store their facts after the last sync of the installation.
+            // Without a new sync, C would not have them before the first GC.
+            self.cStateDirty = true
         } catch {
             fatalError("Failed to initialize Chamois VM: \(error)")
         }
