@@ -3270,6 +3270,23 @@ CH_HOT_INLINE uint64_t ch_unpack_sv(const uint8_t *cage, uint32_t sv) {
     }
 }
 
+/* The SmallValue of a value that is not a number, in less code than ch_aot_pack_nonnum_noalloc. Objects are the most
+ * frequent kind and have a branch of their own. For the others, the tags of the pointers (string, closure, object, cell)
+ * are the four largest values. The tags of the constants (empty, undefined, null, false) have adjacent numbers, and `true`
+ * is `false` with bit 0. */
+// @ref LLP 0001#nan-boxing-and-smallvalue -- depends on the order of CH_PTAG_*, CH_ETAG_*, CH_STAG_*, and CH_SV_*
+static inline uint32_t ch_pack_nonnum_sv(uint64_t v) {
+    if (__builtin_expect((v & CH_PTAG_MASK) == CH_PTAG_OBJECT, 1)) return (uint32_t)v | CH_STAG_OBJECT;
+    if (__builtin_expect(v >= CH_PTAG_STRING, 1)) {
+        const uint32_t tags = CH_STAG_STRING | (CH_STAG_CLOSURE << 4) | (CH_STAG_OBJECT << 8) | (CH_STAG_CELL << 12);
+        return (uint32_t)v | ((tags >> ((uint32_t)(v >> 46) & 12u)) & CH_STAG_MASK);
+    }
+    if (__builtin_expect(v < CH_ETAG_HOST_CAP, 1)) {
+        return (((uint32_t)((v - CH_ETAG_EMPTY) >> 47) + ((uint32_t)v & 1u)) << 3) | CH_STAG_IMMEDIATE;
+    }
+    return ((uint32_t)v << 3) | CH_STAG_HOST_CAP;
+}
+
 /* Non-allocating SmallValue pack (zero vm->nurseryPtr mutation); returns 0 on non-SMI double. */
 static inline int ch_try_pack_sv_noalloc(uint64_t v, uint32_t *outSv) {
     if (v < CH_FIRST_TAG_BITS) {
@@ -8734,6 +8751,171 @@ CH_AOT_INLINE int ch_aot_set_prop(
     }
     return 0;
 }
+
+#if defined(CH_AOT_MODULE)
+/* Property reads and writes at places that seldom run many times. Only the first cache entry of an own property is in
+ * place. All other cases share one function in each unit. A complete inline version has 200 to 300 instructions, and in a
+ * large module these versions were most of the work of the C compiler.
+ * @ref LLP 0004#code-size-of-large-modules -- which places use them
+ */
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_prop_mega_shared(
+    const ChVmState *vm,
+    const ChFuncMeta *fm,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint64_t objVal,
+    uint32_t atomId,
+    ChPic4 *ic,
+    uint64_t *outVal,
+    uint32_t *outAccFnId
+) {
+    return ch_aot_get_prop_mega(vm, fm, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
+}
+
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_set_prop_shared(
+    ChVmState *vm,
+    uint32_t epoch,
+    uint64_t objVal,
+    uint64_t val,
+    const ChPic4 *ic,
+    uint32_t *outAccFnId
+) {
+    return ch_aot_set_prop(vm, epoch, objVal, val, ic, outAccFnId);
+}
+
+/* Uses one unit of the fuel. Returns 1 when nothing is left. Compiled code calls it only when the VM has a limit. */
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int ch_aot_use_fuel(ChVmState *vm) {
+    vm->fuelSpent++;
+    return --vm->fuelBudgetLeft <= 0;
+}
+
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_global_shared(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint32_t globalOff,
+    uint32_t globalLexOff,
+    const ChPic4 *ic,
+    uint64_t *outVal
+) {
+    return ch_aot_get_global(vm, cage, epoch, globalOff, globalLexOff, ic, outVal);
+}
+
+/* Most globals of a large module are built-in objects, which are in the overflow array of the global object. */
+CH_AOT_INLINE int ch_aot_get_global_slim(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint32_t globalOff,
+    uint32_t globalLexOff,
+    const ChPic4 *ic,
+    uint64_t *outVal
+) {
+    const ChPicEntry *e = &ic->entries[0];
+    if (__builtin_expect(e->kindEpoch == ((epoch << 8) | CH_PIC_OWN_OVERFLOW), 1)) {
+        ChObjectCell obj;
+        memcpy(&obj, cage + globalOff, sizeof(obj));
+        if (__builtin_expect(e->shapeId == obj.header.extra && obj.overflow != 0u, 1)) {
+            uint32_t sv;
+            memcpy(&sv, cage + obj.overflow + sizeof(ChSmallValueArrayCell) + (size_t)e->slot * 4u, 4);
+            *outVal = ch_aot_unpack_sv(cage, sv);
+            return 1;
+        }
+    }
+    uint64_t cv = CH_ETAG_UNDEFINED;
+    const int r = ch_aot_get_global_shared(vm, cage, epoch, globalOff, globalLexOff, ic, &cv);
+    *outVal = cv;
+    return r;
+}
+
+CH_AOT_INLINE int ch_aot_get_prop_mega_slim(
+    const ChVmState *vm,
+    const ChFuncMeta *fm,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint64_t objVal,
+    uint32_t atomId,
+    ChPic4 *ic,
+    uint64_t *outVal,
+    uint32_t *outAccFnId
+) {
+    const uint32_t off = ch_as_ptr(objVal);
+    if (__builtin_expect(ch_is_object(objVal) && off != 0u, 1)) {
+        ChCellHeader hdr;
+        memcpy(&hdr, cage + off, sizeof(hdr));
+        const ChPicEntry *e = &ic->entries[0];
+        if (__builtin_expect(e->shapeId == hdr.extra && e->kindEpoch == ((epoch << 8) | CH_PIC_OWN_INLINE) && hdr.kind == CH_CELL_OBJECT, 1)) {
+            uint32_t sv;
+            memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, 4);
+            *outVal = ch_aot_unpack_sv(cage, sv);
+            return 1;
+        }
+    }
+    /* The variables of the caller stay in registers when their addresses do not leave it. */
+    uint64_t cv = CH_ETAG_UNDEFINED;
+    uint32_t ca = 0u;
+    const int r = ch_aot_get_prop_mega_shared(vm, fm, cage, epoch, objVal, atomId, ic, &cv, &ca);
+    *outVal = cv;
+    *outAccFnId = ca;
+    return r;
+}
+
+CH_AOT_INLINE int ch_aot_get_prop_fn_mega_slim(
+    const ChVmState *vm,
+    const ChFuncMeta *fm,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint64_t objVal,
+    uint32_t atomId,
+    ChPic4 *ic,
+    uint64_t *outVal,
+    uint32_t *outAccFnId
+) {
+    if (ch_is_closure(objVal) && __builtin_expect(ch_aot_get_fn_own_inline(cage, epoch, objVal, ic, outVal), 1)) return 1;
+    return ch_aot_get_prop_mega_slim(vm, fm, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
+}
+
+CH_AOT_INLINE int ch_aot_set_prop_slim(
+    ChVmState *vm,
+    uint32_t epoch,
+    uint64_t objVal,
+    uint64_t val,
+    const ChPic4 *ic,
+    uint32_t *outAccFnId
+) {
+    const uint32_t off = ch_as_ptr(objVal);
+    if (__builtin_expect(ch_is_object(objVal) && off != 0u, 1)) {
+        uint8_t *cage = vm->cageBase;
+        ChCellHeader hdr;
+        memcpy(&hdr, cage + off, sizeof(hdr));
+        const ChPicEntry *e = &ic->entries[0];
+        if (__builtin_expect(e->shapeId == hdr.extra && e->kindEpoch == ((epoch << 8) | CH_PIC_OWN_INLINE) && hdr.kind == CH_CELL_OBJECT &&
+                             !(hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_PROTO_HOLDER)), 1)) {
+            uint8_t *slot = cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u;
+            uint32_t sv;
+            if (val < CH_FIRST_TAG_BITS) {
+                /* A slot with a box of its own keeps the box, also for a small integer. */
+                uint32_t oldSv;
+                memcpy(&oldSv, slot, 4);
+                if (__builtin_expect((oldSv & CH_STAG_MASK) != CH_STAG_BOXED_DOUBLE && ch_aot_pack_smi_fast(val, &sv), 1)) {
+                    memcpy(slot, &sv, 4);
+                    return 1;
+                }
+            } else {
+                sv = ch_pack_nonnum_sv(val);
+                if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) != CH_FLAG_OLD_GEN || !ch_sv_is_barrier_ptr(vm->barrierLimit, sv), 1)) {
+                    memcpy(slot, &sv, 4);
+                    return 1;
+                }
+            }
+        }
+    }
+    uint32_t ca = 0u;
+    const int r = ch_aot_set_prop_shared(vm, epoch, objVal, val, ic, &ca);
+    *outAccFnId = ca;
+    return r;
+}
+#endif
 
 /* Zero-barrier SET_PROP fast path for statically known non-heap SmallValues (bool, null,
  * undefined, exact constant SMI). Skips old-slot double check, packing, and write barrier. */

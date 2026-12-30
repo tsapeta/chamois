@@ -144,6 +144,20 @@ The C code of a large bundle has tens of megabytes, and Clang uses one core for 
 - **The parts have adjacent functions.** Clang can put a small function into a caller only in the same part, and functions that call each other are often near each other. A module whose code is smaller than one part has no marks, so its native code does not change.
 - **Static objects:** `clang -r` joins the object files to one `.o`, and the functions become local again. Linkers for Windows cannot do this, so a static object is one unit there.
 
+## Code Size of Large Modules
+
+The time of the C compiler grows with the size of the native code, not with the size of the JavaScript code, and single very large functions need even more. So code that is at many places must be short:
+
+- **Which places:** Loops with at most 200 words of bytecode, functions with no loop and at most 60 words, and modules with at most 32 functions keep the complete code (`hasFullInlineOps`). All other places are short. v8-v7 is slower when all places are short. In a longer loop body, one operation is a small part of a step, and about 100 complete operations in one loop needed 8 s in the register allocator of Clang.
+- **Property reads and writes and reads of globals** use `ch_aot_get_prop_mega_slim`, `ch_aot_set_prop_slim`, and `ch_aot_get_global_slim`: the most frequent case of the first cache entry in place, and one shared function for the rest. The shared function is the complete version, so both have the same results.
+- **Calls** have no second inline path for a function that the compiler does not know. The general call does that case.
+- **Values that are not numbers** become a `SmallValue` with a few instructions (`ch_pack_nonnum_sv`) and not with one comparison for each kind. This depends on the order of the tags (`LLP 0001#nan-boxing-and-smallvalue`). Only the short write uses it: in the complete versions it made Richards 3 % slower.
+- **Exits:** Each place that gets a bad status leaves the function with `CH_LEAVE`. In a function with no loop and more than 60 words, all places share one exit (`L_exit`), because each more branch makes the control flow of the complete function larger. A shared exit in loops made NavierStokes 3 % slower.
+- **Fuel:** A backward jump only checks if the VM has a limit. `ch_aot_use_fuel` does the rest.
+- **String constants** check only if the entry in the table is not 0. Each loaded module has a table (`allocModuleTables`), and the verifier checks the index.
+
+Measure such changes with a fixed amount of work and with one `chamois` binary for all variants: other addresses of the runtime functions alone changed the cycles of RayTrace by 5 %.
+
 ## Function Hashes
 
 A `.chbc` file has one 64-bit hash for each function (the optional section `CHBCFNH`, `BytecodeModule.functionHashes`, about 8 bytes for each function). The hash says if the native code of a function from one bundle can run as the function of a different bundle, for example after an over-the-air update.

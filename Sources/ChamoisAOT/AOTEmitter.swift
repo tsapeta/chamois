@@ -110,6 +110,12 @@ public enum AOTEmitter {
         )
     }
 
+    /// In large modules, the complete inline versions of property reads, writes, and similar operations are only in loops
+    /// with at most `shortLoopWords` words, and in functions without loops that have at most `smallFunctionWords` words.
+    // @ref LLP 0004#code-size-of-large-modules -- the limits come from measurements
+    private static let smallFunctionWords = 60
+    private static let shortLoopWords = 200
+
     private static func emitCModule(
         _ module: BytecodeModule,
         compiled: [Bool],
@@ -1370,7 +1376,16 @@ public enum AOTEmitter {
                 }
             }
         }
-        out += "\n"
+        // @ref LLP 0004#code-size-of-large-modules -- short code only where it cannot cost time
+        let loopRanges = isLargeBundle ? Self.loopRanges(decodedInsts) : []
+        let shortLoopRanges = loopRanges.filter { $0.count <= Self.shortLoopWords }
+        let sharesExit = isLargeBundle && loopRanges.isEmpty && effectiveCodeCount > Self.smallFunctionWords
+        if sharesExit {
+            out += "    int32_t _exitSt;\n"
+            out += "#define CH_LEAVE(s_) do { _exitSt = (s_); goto L_exit; } while (0)\n\n"
+        } else {
+            out += "#define CH_LEAVE(s_) do { if ((s_) == CH_DISPATCH_THROW) goto L_unwind_throw; CH_RET_ST(s_); } while (0)\n\n"
+        }
 
         let unboxedSpec = unboxedSpecs[fnId]
         if let unboxedSpec {
@@ -1428,11 +1443,14 @@ public enum AOTEmitter {
         }
 
         // Detect counted hot loops for unboxed/vectorized/hoisted C11 emission
-        let getPropFn = useCompactOps ? "ch_aot_get_prop_mega_ol" : "ch_aot_get_prop_mega"
-        let setPropFn = useCompactOps ? "ch_aot_set_prop_ol" : "ch_aot_set_prop"
+        func hasFullInlineOps(at pc: Int) -> Bool {
+            !isLargeBundle || (loopRanges.isEmpty ? effectiveCodeCount <= Self.smallFunctionWords : shortLoopRanges.contains { $0.contains(pc) })
+        }
         let getElemFn = useCompactOps ? "ch_aot_get_elem_ol" : "ch_aot_get_elem"
         let setElemFn = useCompactOps ? "ch_aot_set_elem_ol" : "ch_aot_set_elem"
-        let getGlobalFn = useCompactOps ? "ch_aot_get_global_ol" : "ch_aot_get_global"
+        func getGlobalFn(at pc: Int) -> String {
+            useCompactOps ? "ch_aot_get_global_ol" : hasFullInlineOps(at: pc) ? "ch_aot_get_global" : "ch_aot_get_global_slim"
+        }
         let setGlobalFn = useCompactOps ? "ch_aot_set_global_ol" : "ch_aot_set_global"
         var str3DoneAtPc: [Int: String] = [:]
         let stringSwitchChains: [Int: StringSwitchChain]
@@ -2406,7 +2424,7 @@ public enum AOTEmitter {
             out += "    CH_CLEAR_OBJ_CACHES(); \(clearPcStr)CH_ENSURE_FRAME(); \(liveMaskStr) \(spillLiveStr)vm->fp = fp; \\\n"
             out += "    int32_t _mSt = \(prefix)_sra_mat_slot_frame(vm, fp, _curFnId - \(fnId)u, \(nregs)u, _sraSlots, _sraRefs, _sraRegIds, \(numTr)u, _mIdx, (uint32_t)(_ctorRegIdx), (_extraRoot)); \\\n"
             out += "    cage = vm->cageBase; _curClOff = fp->closure; CH_RELOAD_THIS(); \(reloadLiveStr) \\\n"
-            out += "    if (__builtin_expect(_mSt != CH_DISPATCH_OK, 0)) { if (_mSt == CH_DISPATCH_THROW) goto L_unwind_throw; CH_RET_ST(_mSt); } \\\n"
+            out += "    if (__builtin_expect(_mSt != CH_DISPATCH_OK, 0)) CH_LEAVE(_mSt); \\\n"
             out += "} while (0)\n"
             out += "#define CH_SRA_MAT_SLOT(_lm, _ms, _ctorRegIdx) CH_SRA_MAT_SLOT_R(_lm, (_ms), (_ctorRegIdx), NULL)\n"
             let anyRefExpr = (0..<numTr).map { "_sraRefs[\($0)]" }.joined(separator: " | ")
@@ -2415,13 +2433,13 @@ public enum AOTEmitter {
             out += "        CH_CLEAR_OBJ_CACHES(); \(clearPcStr)CH_ENSURE_FRAME(); \(liveMaskStr) \(spillLiveStr)vm->fp = fp; \\\n"
             out += "        int32_t _mSt = \(prefix)_sra_mat_all_frame(vm, fp, _curFnId - \(fnId)u, \(nregs)u, _sraSlots, _sraRefs, _sraRegIds, \(numTr)u, (_lm), NULL); \\\n"
             out += "        cage = vm->cageBase; _curClOff = fp->closure; CH_RELOAD_THIS(); \(reloadLiveStr) \\\n"
-            out += "        if (__builtin_expect(_mSt != CH_DISPATCH_OK, 0)) { if (_mSt == CH_DISPATCH_THROW) goto L_unwind_throw; CH_RET_ST(_mSt); } \\\n"
+            out += "        if (__builtin_expect(_mSt != CH_DISPATCH_OK, 0)) CH_LEAVE(_mSt); \\\n"
             out += "    } \\\n"
             out += "} while (0)\n"
             out += "#define CH_SRA_MAT_SPILLED(_lm64, _extraRoot) do { \\\n"
             out += "    int32_t _mSt = \(prefix)_sra_mat_all_frame(vm, fp, _curFnId - \(fnId)u, \(nregs)u, _sraSlots, _sraRefs, _sraRegIds, \(numTr)u, (uint64_t)(_lm64), (_extraRoot)); \\\n"
             out += "    cage = vm->cageBase; _curClOff = fp->closure; CH_RELOAD_THIS(); \\\n"
-            out += "    if (__builtin_expect(_mSt != CH_DISPATCH_OK, 0)) { if (_mSt == CH_DISPATCH_THROW) goto L_unwind_throw; CH_RET_ST(_mSt); } \\\n"
+            out += "    if (__builtin_expect(_mSt != CH_DISPATCH_OK, 0)) CH_LEAVE(_mSt); \\\n"
             out += "} while (0)\n"
         } else {
             out += "#define CH_SRA_MAT_ALL(_lm) ((void)0)\n"
@@ -2859,7 +2877,8 @@ public enum AOTEmitter {
                 out += "    r\(a) = \(tag);\n"
 
             case UInt32(CH_OP_LOAD_STR.rawValue):
-                out += "    if (__builtin_expect(fm->strPool != NULL && \(bx)u < fm->numStrings && fm->strPool[\(bx)] != 0u, 1)) {\n"
+                // Each loaded module has a table of strings, and the verifier checks the index.
+                out += "    if (__builtin_expect(fm->strPool[\(bx)] != 0u, 1)) {\n"
                 out += "        r\(a) = fm->strPool[\(bx)];\n"
                 out += "    } else {\n"
                 emitSpillMask(spillMask)
@@ -2904,7 +2923,7 @@ public enum AOTEmitter {
                                 if (isLeft || isRight) && !labelPcs.contains(ins2.pc) && sreg != a &&
                                    (ins2.a == a || !lv.liveOut[curIdx + 2].contains(a)) {
                                     let str3Lbl = "L_str3_done_\(pc)"
-                                    out += "        if (__builtin_expect(fm->strPool != NULL && \(strIdx)u < fm->numStrings && fm->strPool[\(strIdx)] != 0u, 1)) {\n"
+                                    out += "        if (__builtin_expect(fm->strPool[\(strIdx)] != 0u, 1)) {\n"
                                     out += "            uint64_t _s3c = fm->strPool[\(strIdx)];\n"
                                     out += "            uint64_t _s3out = CH_ETAG_UNDEFINED;\n"
                                     let args3 = isLeft ? "r\(b), r\(c), _s3c" : "_s3c, r\(b), r\(c)"
@@ -2965,7 +2984,7 @@ public enum AOTEmitter {
                                 if (isLeft || isRight) && !labelPcs.contains(ins2.pc) && sreg != a &&
                                    (ins2.a == a || !lv.liveOut[curIdx + 2].contains(a)) {
                                     let str3Lbl = "L_str3_done_\(pc)"
-                                    out += "        if (__builtin_expect(fm->strPool != NULL && \(strIdx)u < fm->numStrings && fm->strPool[\(strIdx)] != 0u, 1)) {\n"
+                                    out += "        if (__builtin_expect(fm->strPool[\(strIdx)] != 0u, 1)) {\n"
                                     out += "            uint64_t _s3c = fm->strPool[\(strIdx)];\n"
                                     out += "            uint64_t _s3out = CH_ETAG_UNDEFINED;\n"
                                     let args3 = isLeft ? "r\(b), r\(c), _s3c" : "_s3c, r\(b), r\(c)"
@@ -3241,7 +3260,7 @@ public enum AOTEmitter {
             case UInt32(CH_OP_JMP.rawValue):
                 let target = pc + 1 + sbx
                 if sbx < 0 {
-                    out += "    if (vm->hasFuelLimit) { vm->fuelSpent++; if (--vm->fuelBudgetLeft <= 0) CH_RET_ST(CH_DISPATCH_BUDGET); }\n"
+                    out += "    if (__builtin_expect(vm->hasFuelLimit != 0u, 0) && ch_aot_use_fuel(vm)) CH_LEAVE(CH_DISPATCH_BUDGET);\n"
                 }
                 out += "    goto L_pc_\(target);\n"
 
@@ -3255,7 +3274,7 @@ public enum AOTEmitter {
                     out += "    if (r\(a) == CH_ETAG_FALSE || (r\(a) != CH_ETAG_TRUE && !ch_aot_truthy_cage(cage, r\(a)))) {\n"
                 }
                 if sbx < 0 {
-                    out += "        if (vm->hasFuelLimit) { vm->fuelSpent++; if (--vm->fuelBudgetLeft <= 0) CH_RET_ST(CH_DISPATCH_BUDGET); }\n"
+                    out += "        if (__builtin_expect(vm->hasFuelLimit != 0u, 0) && ch_aot_use_fuel(vm)) CH_LEAVE(CH_DISPATCH_BUDGET);\n"
                 }
                 out += "        goto L_pc_\(target);\n"
                 out += (knownConstTag[a] != .bool && kn.contains(a)) ? "    } }\n" : "    }\n"
@@ -3270,7 +3289,7 @@ public enum AOTEmitter {
                     out += "    if (r\(a) == CH_ETAG_TRUE || (r\(a) != CH_ETAG_FALSE && ch_aot_truthy_cage(cage, r\(a)))) {\n"
                 }
                 if sbx < 0 {
-                    out += "        if (vm->hasFuelLimit) { vm->fuelSpent++; if (--vm->fuelBudgetLeft <= 0) CH_RET_ST(CH_DISPATCH_BUDGET); }\n"
+                    out += "        if (__builtin_expect(vm->hasFuelLimit != 0u, 0) && ch_aot_use_fuel(vm)) CH_LEAVE(CH_DISPATCH_BUDGET);\n"
                 }
                 out += "        goto L_pc_\(target);\n"
                 out += (knownConstTag[a] != .bool && kn.contains(a)) ? "    } }\n" : "    }\n"
@@ -3374,17 +3393,18 @@ public enum AOTEmitter {
                 let icIdx = ext >> 16
                 let propAtomName: String? = Int(atomId) < module.atoms.count ? module.atoms[Int(atomId)] : nil
                 let siteGetPropFn: String
+                let isSlim = !hasFullInlineOps(at: propPc)
                 if useCompactOps {
-                    siteGetPropFn = getPropFn
+                    siteGetPropFn = "ch_aot_get_prop_mega_ol"
                 } else if propAtomName == "prototype" {
                     siteGetPropFn = "ch_aot_get_prop_prototype"
                 } else if getPropClosureHintAtPc.contains(propPc) {
-                    siteGetPropFn = "ch_aot_get_prop_fn_mega"
+                    siteGetPropFn = isSlim ? "ch_aot_get_prop_fn_mega_slim" : "ch_aot_get_prop_fn_mega"
                 } else if methodReadPcs.contains(propPc) {
                     // Inline leaves find a method only in a cache entry of the kind that this lookup makes.
                     siteGetPropFn = "ch_aot_get_method_mega"
                 } else {
-                    siteGetPropFn = getPropFn
+                    siteGetPropFn = isSlim ? "ch_aot_get_prop_mega_slim" : "ch_aot_get_prop_mega"
                 }
                 // An inline function has no result for a property with a getter.
                 func readsGetter(_ leaf: InlineLeafSpec) -> Bool {
@@ -3591,6 +3611,7 @@ public enum AOTEmitter {
 
             case UInt32(CH_OP_SET_PROP.rawValue):
                 let setPc = pc
+                let isSlim = !hasFullInlineOps(at: setPc)
                 pc += 1
                 let ext = fn.code[pc]
                 let atomId = ext & 0xffff
@@ -3659,9 +3680,10 @@ public enum AOTEmitter {
                 } else {
                     out += "    {\n"
                     out += "        uint32_t _accFn = 0;\n"
-                    if !useCompactOps, let pSv = primSvExpr {
+                    if !useCompactOps, !isSlim, let pSv = primSvExpr {
                         out += "        int _hit = ch_aot_set_prop_prim(vm, vm->picEpoch, r\(a), \(pSv), r\(b), &ics[\(icIdx)], &_accFn);\n"
                     } else {
+                        let setPropFn = useCompactOps ? "ch_aot_set_prop_ol" : isSlim ? "ch_aot_set_prop_slim" : "ch_aot_set_prop"
                         out += "        int _hit = \(setPropFn)(vm, vm->picEpoch, r\(a), r\(b), &ics[\(icIdx)], &_accFn);\n"
                     }
                     out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
@@ -3888,7 +3910,7 @@ public enum AOTEmitter {
                     out += "        r\(a) = _pcv_\(slot);\n"
                     out += "    } else {\n"
                     out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                    out += "        int _ghit = \(getGlobalFn)(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(icIdx)], &_out);\n"
+                    out += "        int _ghit = \(getGlobalFn(at: gPc))(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(icIdx)], &_out);\n"
                     out += "        if (__builtin_expect(!_ghit, 0)) {\n"
                     emitSpillMask(spillMask, "            ")
                     out += "            uint64_t _slowOut = CH_ETAG_UNDEFINED;\n"
@@ -3905,7 +3927,7 @@ public enum AOTEmitter {
                     let bit: UInt32 = 1 << UInt32(slot)
                     out += "    {\n"
                     out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                    out += "        int _ghit = \(getGlobalFn)(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(icIdx)], &_out);\n"
+                    out += "        int _ghit = \(getGlobalFn(at: gPc))(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(icIdx)], &_out);\n"
                     out += "        if (__builtin_expect(!_ghit, 0)) {\n"
                     emitSpillMask(spillMask, "            ")
                     out += "            uint64_t _slowOut = CH_ETAG_UNDEFINED;\n"
@@ -3922,7 +3944,7 @@ public enum AOTEmitter {
                 } else {
                     out += "    {\n"
                     out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                    out += "        if (__builtin_expect(!\(getGlobalFn)(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(icIdx)], &_out), 0)) {\n"
+                    out += "        if (__builtin_expect(!\(getGlobalFn(at: gPc))(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(icIdx)], &_out), 0)) {\n"
                     emitSpillMask(spillMask, "            ")
                     out += "            uint64_t _slowOut = CH_ETAG_UNDEFINED;\n"
                     out += "            int32_t _st = ch_slow_get_global(vm, \(atomId)u, &ics[\(icIdx)], &_slowOut);\n"
@@ -3949,12 +3971,12 @@ public enum AOTEmitter {
             case UInt32(CH_OP_CALL.rawValue):
                 let dstIsDead = (liveness != nil && pcToInstIdx[pc] != nil) ? !liveness!.liveOut[pcToInstIdx[pc]!].contains(a) : false
                 let tcoInfo: SelfTcoInfo? = selfTailCallPcs[pc].map { SelfTcoInfo(numParams: paramCount, nregs: nregs, usesThis: fnUsesThis, isRegEntry: isRegEntry, isProperTailCall: $0, knownObjCandidates: knownObjCandidates, shapeViewGroupCount: shapeViewGroupCount) }
-                lastCallWasPureFast = emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, hasExplicitThis: false, nregs: nregs, scalarRegs: scalarRegs, useCompactOps: useCompactOps, hasPropCache: hasPropCache, dstIsDead: dstIsDead, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, liveOutMask: liveOutMask, curFnId: fnId, callPc: pc, module: module, prefix: prefix, regEntryMask: regEntryMask, reg6EntryMask: reg6EntryMask, liveMaskSafe: liveMaskSafe, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[pc] ?? [], globalHint: callGlobalNameAtPc[pc], selfTco: tcoInfo, sraPlan: sraPlan, sraModule: sraModule, mayBeSra: &mayBeSra, usedInlineLeafIds: &usedInlineLeafIds, usedSraLeafIds: &usedSraLeafIds, usedSraLayoutIds: &usedSraLayoutIds, into: &out)
+                lastCallWasPureFast = emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, hasExplicitThis: false, nregs: nregs, scalarRegs: scalarRegs, useCompactOps: useCompactOps, isSlim: !hasFullInlineOps(at: pc), hasPropCache: hasPropCache, dstIsDead: dstIsDead, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, liveOutMask: liveOutMask, curFnId: fnId, callPc: pc, module: module, prefix: prefix, regEntryMask: regEntryMask, reg6EntryMask: reg6EntryMask, liveMaskSafe: liveMaskSafe, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[pc] ?? [], globalHint: callGlobalNameAtPc[pc], selfTco: tcoInfo, sraPlan: sraPlan, sraModule: sraModule, mayBeSra: &mayBeSra, usedInlineLeafIds: &usedInlineLeafIds, usedSraLeafIds: &usedSraLeafIds, usedSraLayoutIds: &usedSraLayoutIds, into: &out)
 
             case UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_TAIL_CALL.rawValue):
                 let dstIsDead = (liveness != nil && pcToInstIdx[pc] != nil) ? !liveness!.liveOut[pcToInstIdx[pc]!].contains(a) : false
                 let tcoInfo: SelfTcoInfo? = selfTailCallPcs[pc].map { SelfTcoInfo(numParams: paramCount, nregs: nregs, usesThis: fnUsesThis, isRegEntry: isRegEntry, isProperTailCall: $0, knownObjCandidates: knownObjCandidates, shapeViewGroupCount: shapeViewGroupCount) }
-                lastCallWasPureFast = emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, hasExplicitThis: true, nregs: nregs, scalarRegs: scalarRegs, useCompactOps: useCompactOps, hasPropCache: hasPropCache, dstIsDead: dstIsDead, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, liveOutMask: liveOutMask, curFnId: fnId, callPc: pc, module: module, prefix: prefix, regEntryMask: regEntryMask, reg6EntryMask: reg6EntryMask, liveMaskSafe: liveMaskSafe, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[pc] ?? [], propNameHint: callPropNameAtPc[pc], selfTco: tcoInfo, sraPlan: sraPlan, sraModule: sraModule, mayBeSra: &mayBeSra, usedInlineLeafIds: &usedInlineLeafIds, usedSraLeafIds: &usedSraLeafIds, usedSraLayoutIds: &usedSraLayoutIds, into: &out)
+                lastCallWasPureFast = emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, hasExplicitThis: true, nregs: nregs, scalarRegs: scalarRegs, useCompactOps: useCompactOps, isSlim: !hasFullInlineOps(at: pc), hasPropCache: hasPropCache, dstIsDead: dstIsDead, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, liveOutMask: liveOutMask, curFnId: fnId, callPc: pc, module: module, prefix: prefix, regEntryMask: regEntryMask, reg6EntryMask: reg6EntryMask, liveMaskSafe: liveMaskSafe, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[pc] ?? [], propNameHint: callPropNameAtPc[pc], selfTco: tcoInfo, sraPlan: sraPlan, sraModule: sraModule, mayBeSra: &mayBeSra, usedInlineLeafIds: &usedInlineLeafIds, usedSraLeafIds: &usedSraLeafIds, usedSraLayoutIds: &usedSraLayoutIds, into: &out)
 
             case UInt32(CH_OP_CALL_METHOD.rawValue):
                 let callPc = pc
@@ -3963,7 +3985,7 @@ public enum AOTEmitter {
                 let atomId = inst.extAtom
                 let icIdx = inst.extIC
                 let tcoInfo: SelfTcoInfo? = selfTailCallPcs[callPc].map { SelfTcoInfo(numParams: paramCount, nregs: nregs, usesThis: fnUsesThis, isRegEntry: isRegEntry, isProperTailCall: $0, knownObjCandidates: knownObjCandidates, shapeViewGroupCount: shapeViewGroupCount) }
-                lastCallWasPureFast = emitCall(dst: a, calleeReg: b, argc: c, methodAtom: atomId, icIdx: icIdx, hasExplicitThis: false, nregs: nregs, scalarRegs: scalarRegs, useCompactOps: useCompactOps, hasPropCache: hasPropCache, isClosureReceiverHint: callMethodClosureHintAtPc.contains(callPc), dstIsDead: dstIsDead, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, liveOutMask: liveOutMask, curFnId: fnId, callPc: callPc, module: module, prefix: prefix, regEntryMask: regEntryMask, reg6EntryMask: reg6EntryMask, liveMaskSafe: liveMaskSafe, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[callPc] ?? [], selfTco: tcoInfo, sraPlan: sraPlan, sraModule: sraModule, mayBeSra: &mayBeSra, usedInlineLeafIds: &usedInlineLeafIds, usedSraLeafIds: &usedSraLeafIds, usedSraLayoutIds: &usedSraLayoutIds, into: &out)
+                lastCallWasPureFast = emitCall(dst: a, calleeReg: b, argc: c, methodAtom: atomId, icIdx: icIdx, hasExplicitThis: false, nregs: nregs, scalarRegs: scalarRegs, useCompactOps: useCompactOps, isSlim: !hasFullInlineOps(at: pc), hasPropCache: hasPropCache, isClosureReceiverHint: callMethodClosureHintAtPc.contains(callPc), dstIsDead: dstIsDead, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, liveOutMask: liveOutMask, curFnId: fnId, callPc: callPc, module: module, prefix: prefix, regEntryMask: regEntryMask, reg6EntryMask: reg6EntryMask, liveMaskSafe: liveMaskSafe, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[callPc] ?? [], selfTco: tcoInfo, sraPlan: sraPlan, sraModule: sraModule, mayBeSra: &mayBeSra, usedInlineLeafIds: &usedInlineLeafIds, usedSraLeafIds: &usedSraLeafIds, usedSraLayoutIds: &usedSraLayoutIds, into: &out)
 
             case UInt32(CH_OP_CONSTRUCT.rawValue):
                 lastCallWasPureFast = emitConstruct(dst: a, calleeReg: b, argc: c, nregs: nregs, scalarRegs: scalarRegs, useCompactOps: useCompactOps, hasPropCache: hasPropCache, spillMask: spillMask, reloadEndMask: reloadEndMask, liveOutMask: liveOutMask, curFnId: fnId, ctorPc: pc, module: module, prefix: prefix, ctorLeavesById: ctorLeavesById, forwardingWrappers: forwardingWrappers, directCandidates: callCandidatesAtPc[pc] ?? [], globalHint: callGlobalNameAtPc[pc], sraPlan: sraPlan, mayBeSra: &mayBeSra, usedCtorLeafIds: &usedCtorLeafIds, usedForwardingWrapperIds: &usedForwardingWrapperIds, usedSraLayoutIds: &usedSraLayoutIds, into: &out)
@@ -4332,6 +4354,10 @@ public enum AOTEmitter {
         for cpc in catchPcs {
             if let lv = liveness, let idx = pcToInstIdx[cpc] { catchLive.formUnion(lv.liveIn[idx]) } else { catchLive = allRegsMask }
         }
+        if sharesExit {
+            out += "L_exit:\n"
+            out += "    if (_exitSt != CH_DISPATCH_THROW) CH_RET_ST(_exitSt);\n"
+        }
         out += "L_unwind_throw:\n"
         if !catchPcs.isEmpty {
             out += "    if (fp->tryDepth > 0) {\n"
@@ -4373,7 +4399,7 @@ public enum AOTEmitter {
         out += "#undef CH_SET_LIVE_MASK\n"
         out += "#undef CH_RELOAD_THIS\n"
         out += "#undef CH_RET_OK\n"
-        out += "#undef CH_RET_ST\n"
+        out += "#undef CH_RET_ST\n#undef CH_LEAVE\n"
         if !isRegEntry {
             for r in 0..<nregs where !scalarRegs.contains(r) {
                 out += "#undef r\(r)\n"
@@ -4754,6 +4780,19 @@ public enum AOTEmitter {
         return knownIn
     }
 
+    /// The loops of a function: from the target of each backward jump to the jump.
+    private static func loopRanges(_ insts: [DecodedInst]) -> [ClosedRange<Int>] {
+        insts.compactMap { ins in
+            switch ins.op {
+            case UInt32(CH_OP_JMP.rawValue), UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue):
+                let target = ins.pc + ins.len + ins.sbx
+                return target <= ins.pc ? target...ins.pc : nil
+            default:
+                return nil
+            }
+        }
+    }
+
     private static func selectHotScalarRegs(
         insts: [DecodedInst],
         liveness: LivenessInfo,
@@ -4762,26 +4801,12 @@ public enum AOTEmitter {
     ) -> RegSet {
         guard nregs > 0 && maxCount > 0 else { return RegSet() }
         let limit = min(nregs, 256)
-        // Collect backward-jump loop ranges [targetPc, jumpPc] to weight loop-body registers 8x.
-        var loopRanges: [(Int, Int)] = []
-        for ins in insts {
-            switch ins.op {
-            case UInt32(CH_OP_JMP.rawValue), UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue):
-                let target = ins.pc + ins.len + ins.sbx
-                if target <= ins.pc {
-                    loopRanges.append((target, ins.pc))
-                }
-            default:
-                break
-            }
-        }
+        // Registers in the bodies of loops have a larger weight.
+        let loopRanges = loopRanges(insts)
         var scores = [Int](repeating: 0, count: limit)
         for (i, ins) in insts.enumerated() {
             var weight = 1
-            for (lo, hi) in loopRanges where ins.pc >= lo && ins.pc <= hi {
-                weight = 8
-                break
-            }
+            if loopRanges.contains(where: { $0.contains(ins.pc) }) { weight = 8 }
             liveness.uses[i].forEach { r in if r < limit { scores[r] += weight } }
             liveness.defs[i].forEach { r in if r < limit { scores[r] += weight } }
         }
@@ -4862,14 +4887,10 @@ public enum AOTEmitter {
         return s
     }
 
+    /// Leaves the function when `stVar` is not OK. The macro is different for each function: either each place has its own
+    /// exit, or all places share one, because each more branch makes a large function slower to compile.
     private static func checkStatusCode(_ stVar: String, indent: String) -> String {
-        """
-        \(indent)if (__builtin_expect(\(stVar) != CH_DISPATCH_OK, 0)) {
-        \(indent)    if (\(stVar) == CH_DISPATCH_THROW) goto L_unwind_throw;
-        \(indent)    CH_RET_ST(\(stVar));
-        \(indent)}
-
-        """
+        "\(indent)if (__builtin_expect(\(stVar) != CH_DISPATCH_OK, 0)) CH_LEAVE(\(stVar));\n"
     }
 
     private struct SelfTcoInfo {
@@ -4893,6 +4914,7 @@ public enum AOTEmitter {
         nregs: Int,
         scalarRegs: RegSet,
         useCompactOps: Bool = false,
+        isSlim: Bool = false,
         hasPropCache: Bool = false,
         isClosureReceiverHint: Bool = false,
         dstIsDead: Bool = false,
@@ -5085,7 +5107,7 @@ public enum AOTEmitter {
             }
         }
         out += "    {\n"
-        out += "        if (vm->hasFuelLimit) { vm->fuelSpent++; if (--vm->fuelBudgetLeft <= 0) CH_RET_ST(CH_DISPATCH_BUDGET); }\n"
+        out += "        if (__builtin_expect(vm->hasFuelLimit != 0u, 0) && ch_aot_use_fuel(vm)) CH_LEAVE(CH_DISPATCH_BUDGET);\n"
         if let slot = sraPlan?.producerSlotAtPc[callPc], let sp = sraPlan {
             // Before reading `_callee`/`_clOff`, materialize any OTHER live register aliasing `slot`
             // so overwriting `_sraSlots[slot]` on hit cannot run a cold GC while `_clOff` is live.
@@ -5565,6 +5587,7 @@ public enum AOTEmitter {
             out += "            ChFuncMeta *_cfm;\n"
             out += "            ChCallFrame *_nxt = fp + 1;\n"
             out += "            uint64_t *_newRegs = fregs + \(nregs);\n"
+            // @ref LLP 0004#code-size-of-large-modules -- a slim call has only the path of the expected function
             if arityFilteredDirect.count == 1,
                let cid = arityFilteredDirect.first,
                cid < regEntryMask.count, regEntryMask[cid],
@@ -5576,24 +5599,26 @@ public enum AOTEmitter {
                 out += "                _fastCall = 1;\n"
                 out += "                ChAotRegRet _rr = \(prefix)_reg_\(cid)(vm, _newRegs, ((uint64_t)_calleeFnId << 32) | (uint64_t)_clOff, _thisVal, \(regArgList));\n"
                 out += "                _st = _rr.status; _ret = _rr.val;\n"
-                out += "            } else if (__builtin_expect((_hdr.flags & CH_FLAG_CLASS_CTOR) == 0 && _calleeFnId < vm->numFuncs && (_cfm = &vm->funcs[_calleeFnId])->pad1 == (uint16_t)vm->padFast && _nxt < vm->frameEnd && _newRegs + _cfm->numRegs <= vm->regEnd, 1)) {\n"
-                out += "                if ((_rfn = (vm->funcAotRegFns != NULL ? vm->funcAotRegFns[_calleeFnId] : NULL)) != NULL) {\n"
-                out += "                    _fastCall = 1;\n"
-                out += "                    ChAotRegRet _rr = _rfn(vm, _newRegs, ((uint64_t)_calleeFnId << 32) | (uint64_t)_clOff, _thisVal, \(regArgList));\n"
-                out += "                    _st = _rr.status; _ret = _rr.val;\n"
-                out += "                } else if (_cfm->aotFn != NULL) {\n"
-                out += "                    _fastCall = 1;\n"
-                emitExtraArgSpill("                    ")
-                for i in 0..<argc {
-                    out += "                    if (\(i)u < _cfm->numRegs) _newRegs[\(i)] = r\(argBase + i);\n"
+                if !isSlim {
+                    out += "            } else if (__builtin_expect((_hdr.flags & CH_FLAG_CLASS_CTOR) == 0 && _calleeFnId < vm->numFuncs && (_cfm = &vm->funcs[_calleeFnId])->pad1 == (uint16_t)vm->padFast && _nxt < vm->frameEnd && _newRegs + _cfm->numRegs <= vm->regEnd, 1)) {\n"
+                    out += "                if ((_rfn = (vm->funcAotRegFns != NULL ? vm->funcAotRegFns[_calleeFnId] : NULL)) != NULL) {\n"
+                    out += "                    _fastCall = 1;\n"
+                    out += "                    ChAotRegRet _rr = _rfn(vm, _newRegs, ((uint64_t)_calleeFnId << 32) | (uint64_t)_clOff, _thisVal, \(regArgList));\n"
+                    out += "                    _st = _rr.status; _ret = _rr.val;\n"
+                    out += "                } else if (_cfm->aotFn != NULL) {\n"
+                    out += "                    _fastCall = 1;\n"
+                    emitExtraArgSpill("                    ")
+                    for i in 0..<argc {
+                        out += "                    if (\(i)u < _cfm->numRegs) _newRegs[\(i)] = r\(argBase + i);\n"
+                    }
+                    out += "                    if (_cfm->numRegs > \(argc)u) ch_fill_undefined_regs(_newRegs + \(argc)u, _cfm->numRegs - \(argc)u);\n"
+                    out += "                    _nxt->regs = _newRegs; _nxt->argPtr = \(argExpr); _nxt->fnId = _calleeFnId; _nxt->closure = _clOff;\n"
+                    out += "                    _nxt->thisVal = _thisVal; _nxt->newTarget = CH_ETAG_UNDEFINED; _nxt->argc = \(argc)u; _nxt->tryDepth = 0; _nxt->pad = 0u; _nxt->savedIp = NULL;\n"
+                    out += "                    vm->fp = _nxt; vm->aotDepth++;\n"
+                    out += "                    _st = _cfm->aotFn(vm, _nxt, &_ret);\n"
+                    out += "                    vm->aotDepth--; vm->fp = fp;\n"
+                    out += "                }\n"
                 }
-                out += "                    if (_cfm->numRegs > \(argc)u) ch_fill_undefined_regs(_newRegs + \(argc)u, _cfm->numRegs - \(argc)u);\n"
-                out += "                    _nxt->regs = _newRegs; _nxt->argPtr = \(argExpr); _nxt->fnId = _calleeFnId; _nxt->closure = _clOff;\n"
-                out += "                    _nxt->thisVal = _thisVal; _nxt->newTarget = CH_ETAG_UNDEFINED; _nxt->argc = \(argc)u; _nxt->tryDepth = 0; _nxt->pad = 0u; _nxt->savedIp = NULL;\n"
-                out += "                    vm->fp = _nxt; vm->aotDepth++;\n"
-                out += "                    _st = _cfm->aotFn(vm, _nxt, &_ret);\n"
-                out += "                    vm->aotDepth--; vm->fp = fp;\n"
-                out += "                }\n"
                 out += "            }\n"
             } else {
                 let regDirects = arityFilteredDirect.filter { $0 < regEntryMask.count && regEntryMask[$0] }
@@ -5748,18 +5773,20 @@ public enum AOTEmitter {
                 out += "                vm->fp = _nxt; vm->aotDepth++;\n"
                 out += "                _st = \(prefix)_fn_\(cid)(vm, _nxt, &_ret);\n"
                 out += "                vm->aotDepth--; vm->fp = fp;\n"
-                out += "            } else if (__builtin_expect((_hdr.flags & CH_FLAG_CLASS_CTOR) == 0 && _calleeFnId < vm->numFuncs && (_cfm = &vm->funcs[_calleeFnId])->pad1 == (uint16_t)vm->padFast && _cfm->aotFn != NULL && _nxt < vm->frameEnd && _newRegs + _cfm->numRegs <= vm->regEnd, 1)) {\n"
-                out += "                _fastCall = 1;\n"
-                if allDirectNoArgs { emitExtraArgSpill("                ") }
-                for i in 0..<argc {
-                    out += "                if (\(i)u < _cfm->numRegs) _newRegs[\(i)] = r\(argBase + i);\n"
+                if !isSlim {
+                    out += "            } else if (__builtin_expect((_hdr.flags & CH_FLAG_CLASS_CTOR) == 0 && _calleeFnId < vm->numFuncs && (_cfm = &vm->funcs[_calleeFnId])->pad1 == (uint16_t)vm->padFast && _cfm->aotFn != NULL && _nxt < vm->frameEnd && _newRegs + _cfm->numRegs <= vm->regEnd, 1)) {\n"
+                    out += "                _fastCall = 1;\n"
+                    if allDirectNoArgs { emitExtraArgSpill("                ") }
+                    for i in 0..<argc {
+                        out += "                if (\(i)u < _cfm->numRegs) _newRegs[\(i)] = r\(argBase + i);\n"
+                    }
+                    out += "                if (_cfm->numRegs > \(argc)u) ch_fill_undefined_regs(_newRegs + \(argc)u, _cfm->numRegs - \(argc)u);\n"
+                    out += "                _nxt->regs = _newRegs; _nxt->argPtr = \(argExpr); _nxt->fnId = _calleeFnId; _nxt->closure = _clOff;\n"
+                    out += "                _nxt->thisVal = _thisVal; _nxt->newTarget = CH_ETAG_UNDEFINED; _nxt->argc = \(argc)u; _nxt->tryDepth = 0; _nxt->pad = 0u; _nxt->savedIp = NULL;\n"
+                    out += "                vm->fp = _nxt; vm->aotDepth++;\n"
+                    out += "                _st = _cfm->aotFn(vm, _nxt, &_ret);\n"
+                    out += "                vm->aotDepth--; vm->fp = fp;\n"
                 }
-                out += "                if (_cfm->numRegs > \(argc)u) ch_fill_undefined_regs(_newRegs + \(argc)u, _cfm->numRegs - \(argc)u);\n"
-                out += "                _nxt->regs = _newRegs; _nxt->argPtr = \(argExpr); _nxt->fnId = _calleeFnId; _nxt->closure = _clOff;\n"
-                out += "                _nxt->thisVal = _thisVal; _nxt->newTarget = CH_ETAG_UNDEFINED; _nxt->argc = \(argc)u; _nxt->tryDepth = 0; _nxt->pad = 0u; _nxt->savedIp = NULL;\n"
-                out += "                vm->fp = _nxt; vm->aotDepth++;\n"
-                out += "                _st = _cfm->aotFn(vm, _nxt, &_ret);\n"
-                out += "                vm->aotDepth--; vm->fp = fp;\n"
                 out += "            }\n"
             } else {
                 let allDirectLiveMask: Bool = {

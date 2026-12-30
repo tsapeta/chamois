@@ -2102,7 +2102,7 @@ enum AllocLoopOpt {
             out += "                _curClOff = fp->closure;\n"
             out += "                CH_RELOAD_THIS();\n"
             emitReload(live)
-            out += "                if (__builtin_expect(_st != CH_DISPATCH_OK, 0)) { if (_st == CH_DISPATCH_THROW) goto L_unwind_throw; CH_RET_ST(_st); }\n"
+            out += "                if (__builtin_expect(_st != CH_DISPATCH_OK, 0)) CH_LEAVE(_st);\n"
             out += "            }\n"
             out += "        }\n"
         }
