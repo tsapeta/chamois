@@ -5094,6 +5094,17 @@ extension JSVM {
                 try pushOrderedShapeKeys(shapeId: expShape, onlyEnumerable: onlyEnumerable, into: mark)
             }
             return tempRoot(at: mark)
+        case CH_CELL_ARRAY_BUFFER, CH_CELL_DATA_VIEW:
+            let objIdx = pushTempRoot(obj)
+            let arr = try allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            let mark = pushTempRoot(arr)
+            defer { popTempRoots(to: objIdx) }
+            if !arrayExpandos.isEmpty, let curPtr = tempRoot(at: objIdx).asPtr,
+               let expPtr = arrayExpandos[curPtr.raw]?.asPtr, !expPtr.isNull {
+                let expShape = heap.rawPtr(expPtr).load(as: ChCellHeader.self).extra
+                try pushOrderedShapeKeys(shapeId: expShape, onlyEnumerable: onlyEnumerable, into: mark)
+            }
+            return tempRoot(at: mark)
         case CH_CELL_NATIVE_FN:
             let objIdx = pushTempRoot(obj)
             let arr = try allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))

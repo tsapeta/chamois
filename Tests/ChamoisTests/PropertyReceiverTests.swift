@@ -508,4 +508,61 @@ struct PropertyReceiverTests {
         try vm.rollback(to: checkpoint)
         #expect(vm.readString(try vm.evaluate("readAll()")) == expected)
     }
+
+    @Test("the keys of buffers and typed arrays with own properties", arguments: [false, true])
+    func ownKeysOfBuffers(gcStress: Bool) throws {
+        let script = #"""
+            var log = [], sym = Symbol("s");
+            function look(name, o) {
+                var inLoop = []; for (var k in o) inLoop.push(k);
+                log.push([name, Object.keys(o), Object.getOwnPropertyNames(o), Object.values(o), Object.entries(o).join(";"), inLoop, Reflect.ownKeys(o).map(String), JSON.stringify(o), Object.keys(Object.assign({}, o)), Object.keys({ ...o }), Object.getOwnPropertySymbols(o).length].map((x) => Array.isArray(x) ? x.join() : x).join("|"));
+            }
+            for (var [name, make] of [["buffer", () => new ArrayBuffer(4)], ["shared", () => new SharedArrayBuffer(4)], ["view", () => new DataView(new ArrayBuffer(4))], ["typed", () => new Uint8Array(2)], ["resizable", () => new ArrayBuffer(4, { maxByteLength: 8 })]]) {
+                var o = make(); look(name, o);
+                o.b = 1; o.a = 2; o[5] = 3; o[sym] = 4; Object.defineProperty(o, "hidden", { value: 5 }); Object.defineProperty(o, "getter", { get() { return 6; }, enumerable: true, configurable: true });
+                look(name, o); delete o.b; o.b = 7; delete o.getter; look(name, o);
+                var { a, ...rest } = o; log.push(Object.keys(rest).join());
+                if (name === "buffer") { var p = new Proxy(o, {}); look("proxy", p); move(o); }
+            }
+            function move(b) { var t = b.transfer(); look("transferred", t); look("detached", b); }
+            log.join("\n");
+            """#
+        // The output of Node.js.
+        let expected = #"""
+            buffer|||||||{}|||0
+            buffer|5,b,a,getter|5,b,a,hidden,getter|3,1,2,6|5,3;b,1;a,2;getter,6|5,b,a,getter|5,b,a,hidden,getter,Symbol(s)|{"5":3,"b":1,"a":2,"getter":6}|5,b,a,getter|5,b,a,getter|1
+            buffer|5,a,b|5,a,hidden,b|3,2,7|5,3;a,2;b,7|5,a,b|5,a,hidden,b,Symbol(s)|{"5":3,"a":2,"b":7}|5,a,b|5,a,b|1
+            5,b
+            proxy|5,a,b|5,a,hidden,b|3,2,7|5,3;a,2;b,7|5,a,b|5,a,hidden,b,Symbol(s)|{"5":3,"a":2,"b":7}|5,a,b|5,a,b|1
+            transferred|||||||{}|||0
+            detached|5,a,b|5,a,hidden,b|3,2,7|5,3;a,2;b,7|5,a,b|5,a,hidden,b,Symbol(s)|{"5":3,"a":2,"b":7}|5,a,b|5,a,b|1
+            shared|||||||{}|||0
+            shared|5,b,a,getter|5,b,a,hidden,getter|3,1,2,6|5,3;b,1;a,2;getter,6|5,b,a,getter|5,b,a,hidden,getter,Symbol(s)|{"5":3,"b":1,"a":2,"getter":6}|5,b,a,getter|5,b,a,getter|1
+            shared|5,a,b|5,a,hidden,b|3,2,7|5,3;a,2;b,7|5,a,b|5,a,hidden,b,Symbol(s)|{"5":3,"a":2,"b":7}|5,a,b|5,a,b|1
+            5,b
+            view|||||||{}|||0
+            view|5,b,a,getter|5,b,a,hidden,getter|3,1,2,6|5,3;b,1;a,2;getter,6|5,b,a,getter|5,b,a,hidden,getter,Symbol(s)|{"5":3,"b":1,"a":2,"getter":6}|5,b,a,getter|5,b,a,getter|1
+            view|5,a,b|5,a,hidden,b|3,2,7|5,3;a,2;b,7|5,a,b|5,a,hidden,b,Symbol(s)|{"5":3,"a":2,"b":7}|5,a,b|5,a,b|1
+            5,b
+            typed|0,1|0,1|0,0|0,0;1,0|0,1|0,1|{"0":0,"1":0}|0,1|0,1|0
+            typed|0,1,b,a,getter|0,1,b,a,hidden,getter|0,0,1,2,6|0,0;1,0;b,1;a,2;getter,6|0,1,b,a,getter|0,1,b,a,hidden,getter,Symbol(s)|{"0":0,"1":0,"b":1,"a":2,"getter":6}|0,1,b,a,getter|0,1,b,a,getter|1
+            typed|0,1,a,b|0,1,a,hidden,b|0,0,2,7|0,0;1,0;a,2;b,7|0,1,a,b|0,1,a,hidden,b,Symbol(s)|{"0":0,"1":0,"a":2,"b":7}|0,1,a,b|0,1,a,b|1
+            0,1,b
+            resizable|||||||{}|||0
+            resizable|5,b,a,getter|5,b,a,hidden,getter|3,1,2,6|5,3;b,1;a,2;getter,6|5,b,a,getter|5,b,a,hidden,getter,Symbol(s)|{"5":3,"b":1,"a":2,"getter":6}|5,b,a,getter|5,b,a,getter|1
+            resizable|5,a,b|5,a,hidden,b|3,2,7|5,3;a,2;b,7|5,a,b|5,a,hidden,b,Symbol(s)|{"5":3,"a":2,"b":7}|5,a,b|5,a,b|1
+            5,b
+            """#
+        let bytecode = try JSCompiler.compile(script, moduleName: "keys.js")
+        let aotLib = try ClangAOTDriver.compileAndLoad(bytecode, ubsan: true)
+        defer { withExtendedLifetime(aotLib) {} }
+        for isAOT in [false, true] {
+            let vm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 8 * 1024 * 1024)
+            vm.heap.gcStress = gcStress
+            let loaded = try vm.loadModule(bytecode, sourceURL: "keys.js")
+            if isAOT { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
+            let difference = textDifference(vm.readString(try vm.run(loaded)), expected)
+            #expect(difference == nil, "AOT: \(isAOT): \(difference ?? "")")
+        }
+    }
 }
