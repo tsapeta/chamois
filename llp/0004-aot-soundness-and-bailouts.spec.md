@@ -82,6 +82,14 @@ Strict code compiles `return o.m(x)` to a `GET_PROP` of the method, the argument
 - **The read of the method moves after the arguments.** This is correct only if no argument can see the read or change its result. In normal functions, the arguments can be constants, variables that no code can change, new closures and objects, and operators that run no script code (`MethodCallArguments.independent`). Inline leaves have no effects before they know that all their steps run no other code, so they also accept property reads and arithmetic (`.speculative`). In all other cases the function reads the method first, and the call stays a `TAIL_CALL`.
 - **Strict tail calls do not use the stack.** A method that calls itself jumps to the start of the function, with no limit. Other tail calls are normal calls of native code. At `CH_AOT_MAX_DEPTH` the interpreter continues, and it does real tail calls.
 
+## Method Reads before Arguments
+
+Strict code compiles `text.charCodeAt(i++)` to a `GET_PROP` of the method, the arguments, and a `CALL_THIS`. `joinMethodTailCalls` cannot join them, because the arguments have side effects. The emitter follows the name of the property to the call (`regPropName`), so the call has the same inline code as a `CALL_METHOD` with this name.
+
+- **The first lookup depends on the name.** When the name is a method of strings or arrays (`stringAndArrayMethods`), the `GET_PROP` first tries `ch_aot_find_builtin_method`. It reads the native function from `String.prototype` or `Array.prototype` when the first entry of the property cache describes it. The normal lookup is for plain objects, and it finds such methods only in a function call. The name is only a hint: all other receivers continue with the normal lookup.
+- **The call must use the value that the read gave.** An argument can replace the method. The call compares the function in the register, and it never reads the property again.
+- **Hints stay valid after branches in the arguments.** In `f(c ? a : b)`, a label is between the read of `f` and the call. The emitter keeps the hints of a register at a label when the instruction that wrote the register is before the first jump to the label: this instruction then runs on all paths (`firstForwardJumps`). It drops all hints at the heads of loops and at the handlers of exceptions.
+
 ## Arguments in Registers
 
 `fp->argPtr` can point to the registers of the callee itself (`fp->regs`): calls from Swift and from `Function.prototype.apply` copy the arguments only one time when the callee has enough registers. The arguments after the last parameter are then in the registers of local variables.

@@ -9415,6 +9415,30 @@ CH_AOT_INLINE int ch_aot_find_method_str(
     return ch_aot_find_method(cage, epoch, objVal, ic, outVal);
 }
 
+/* The first lookup of a GET_PROP whose name is a method of strings or arrays and whose result a call uses. It knows
+ * only the usual case, a primitive string or an array without named properties, and returns 0 for all others. */
+// @ref LLP 0004#method-reads-before-arguments -- text.charCodeAt(i++) in strict code
+CH_AOT_INLINE int ch_aot_find_builtin_method(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint64_t objVal,
+    const ChPic4 *ic,
+    uint64_t *outVal
+) {
+    const ChPicEntry *e0 = &ic->entries[0];
+    if (e0->kindEpoch == ((epoch << 8) | CH_PIC_STRING_PROTO_INLINE)) {
+        return ch_is_string(objVal) && ch_aot_holder_native_fn(cage, vm->stringProto, e0, outVal);
+    }
+    if (e0->kindEpoch != ((epoch << 8) | CH_PIC_ARRAY_PROTO_INLINE) || !ch_is_object(objVal)) return 0;
+    const uint32_t off = ch_as_ptr(objVal);
+    if (__builtin_expect(off == 0u, 0)) return 0;
+    ChArrayCell ac;
+    memcpy(&ac, cage + off, sizeof(ac));
+    if (ac.header.kind != CH_CELL_ARRAY || (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0u) return 0;
+    return ch_aot_holder_native_fn(cage, ac.proto, e0, outVal);
+}
+
 /* Methods of built-in prototypes (`RegExp.exec`, `Map.get`, ...). */
 CH_AOT_INLINE int ch_aot_find_method_native(
     const uint8_t *cage,

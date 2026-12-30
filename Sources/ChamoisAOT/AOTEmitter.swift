@@ -1600,6 +1600,11 @@ public enum AOTEmitter {
         var regCalleeHint: [Int: [Int]] = invariantCalleeHints
         var regGlobalName: [Int: String] = [:]
         var regPropName: [Int: String] = [:]
+        /// The `GET_PROP` that made the value of a register with a name in `regPropName`.
+        var regPropPc: [Int: Int] = [:]
+        var regHintPc: [Int: Int] = [:]
+        let firstJumpToLabel = Self.firstForwardJumps(decodedInsts, catchPcs: catchPcs)
+        var builtinMethodReadPcs: Set<Int> = []
         var callCandidatesAtPc: [Int: [Int]] = [:]
         var callGlobalNameAtPc: [Int: String] = [:]
         var callPropNameAtPc: [Int: String] = [:]
@@ -1608,10 +1613,14 @@ public enum AOTEmitter {
         var callMethodClosureHintAtPc: Set<Int> = []
         for ins in decodedInsts {
             if labelPcs.contains(ins.pc) && !fusedOnlyExitPcs.contains(ins.pc) {
-                regCalleeHint = invariantCalleeHints
-                regGlobalName.removeAll()
-                regPropName.removeAll()
+                // A value from before the first jump to this label is the same on all paths: `f(c ? a : b)`.
+                let firstJump = firstJumpToLabel[ins.pc] ?? 0
+                let isKept = { (reg: Int) in regHintPc[reg].map { $0 < firstJump } ?? false }
+                regCalleeHint = invariantCalleeHints.merging(regCalleeHint.filter { isKept($0.key) }) { $1 }
+                regGlobalName = regGlobalName.filter { isKept($0.key) }
+                regPropName = regPropName.filter { isKept($0.key) }
             }
+            regHintPc[ins.a] = ins.pc
             switch ins.op {
             case UInt32(CH_OP_GET_GLOBAL.rawValue):
                 regPropName.removeValue(forKey: ins.a)
@@ -1637,6 +1646,7 @@ public enum AOTEmitter {
                 if atomIdx < module.atoms.count {
                     let pName = module.atoms[atomIdx]
                     regPropName[ins.a] = pName
+                    regPropPc[ins.a] = ins.pc
                     if let cands = calleeHints.propCandidates[pName] {
                         regCalleeHint[ins.a] = cands
                     } else {
@@ -1679,6 +1689,7 @@ public enum AOTEmitter {
                 }
                 if let pName = regPropName[ins.b] {
                     regPropName[ins.a] = pName
+                    regPropPc[ins.a] = regPropPc[ins.b]
                 } else {
                     regPropName.removeValue(forKey: ins.a)
                 }
@@ -1702,6 +1713,9 @@ public enum AOTEmitter {
                 if (ins.op == UInt32(CH_OP_CALL_THIS.rawValue) || ins.op == UInt32(CH_OP_TAIL_CALL.rawValue)),
                    ins.methodPc == nil, let pName = regPropName[ins.b] {
                     callPropNameAtPc[ins.pc] = pName
+                    if ins.op == UInt32(CH_OP_CALL_THIS.rawValue), Self.stringAndArrayMethods.contains(pName), let pc = regPropPc[ins.b] {
+                        builtinMethodReadPcs.insert(pc)
+                    }
                 }
                 regCalleeHint.removeValue(forKey: ins.a)
                 regGlobalName.removeValue(forKey: ins.a)
@@ -1739,6 +1753,9 @@ public enum AOTEmitter {
                 regPropName.removeValue(forKey: ins.a)
             }
         }
+        // Strict code reads the method first when the arguments have side effects: `text.charCodeAt(i++)`.
+        // @ref LLP 0004#method-reads-before-arguments -- the hint only selects the first lookup
+        if useCompactOps { builtinMethodReadPcs.removeAll() }
 
         // Detect zero-allocation `fn.apply(thisArg, arguments)` OR read-only virtual `arguments`
         // (`arguments.length` / `arguments[i]`, including immutable local aliases like `var a = arguments`)
@@ -2203,7 +2220,8 @@ public enum AOTEmitter {
                 }
                 if ins.op == UInt32(CH_OP_GET_PROP.rawValue) {
                     let atomName: String? = Int(ins.extAtom) < module.atoms.count ? module.atoms[Int(ins.extAtom)] : nil
-                    let isPlainMega = atomName != "prototype" && !getPropClosureHintAtPc.contains(ipc) && !methodReadPcs.contains(ipc)
+                    let isPlainMega = atomName != "prototype" && !getPropClosureHintAtPc.contains(ipc) &&
+                        !methodReadPcs.contains(ipc) && !builtinMethodReadPcs.contains(ipc)
                     let pKey = (UInt64(ins.b) << 32) | UInt64(ins.extAtom)
                     let isCachedProp = hasPropCache && (propSlotByKey[pKey] != nil || propPathAtPc[ipc] != nil)
                     let isShapeView = svAccessAtPc[ipc] != nil
@@ -3310,6 +3328,8 @@ public enum AOTEmitter {
                 } else {
                     siteGetPropFn = getPropFn
                 }
+                let siteBuiltinLookup = builtinMethodReadPcs.contains(propPc)
+                    ? "ch_aot_find_builtin_method(vm, cage, vm->picEpoch, r\(b), &ics[\(icIdx)], &_out) ? 1 : " : ""
                 let propKey = (UInt64(b) << 32) | UInt64(atomId)
                 let propSlot = hasPropCache ? propSlotByKey[propKey] : nil
                 let pathEntry = (hasPropCache && propSlot == nil) ? propPathAtPc[propPc] : nil
@@ -3372,7 +3392,7 @@ public enum AOTEmitter {
                         out += "        }\n"
                     } else {
                         out += "        uint32_t _accFn = 0;\n"
-                        out += "        _hit = \(siteGetPropFn)(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
+                        out += "        _hit = \(siteBuiltinLookup)\(siteGetPropFn)(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
                         out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
                         emitSpillMask(spillMask, "            ")
                         out += "            uint64_t _slowOut = _out;\n"
@@ -3408,7 +3428,7 @@ public enum AOTEmitter {
                         out += "    } else {\n"
                         out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                         out += "        uint32_t _accFn = 0;\n"
-                        out += "        int _hit = \(siteGetPropFn)(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
+                        out += "        int _hit = \(siteBuiltinLookup)\(siteGetPropFn)(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
                         out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
                         emitSpillMask(spillMask, "            ")
                         out += "            uint64_t _slowOut = _out;\n"
@@ -3427,7 +3447,7 @@ public enum AOTEmitter {
                         out += "    {\n"
                         out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                         out += "        uint32_t _accFn = 0;\n"
-                        out += "        int _hit = \(siteGetPropFn)(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
+                        out += "        int _hit = \(siteBuiltinLookup)\(siteGetPropFn)(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
                         out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
                         emitSpillMask(spillMask, "            ")
                         out += "            uint64_t _slowOut = _out;\n"
@@ -3486,7 +3506,7 @@ public enum AOTEmitter {
                     } else if useKnownObjPcs.contains(propPc) {
                         out += "        int _hit = ch_aot_get_prop_mega_known_obj(vm, fm, cage, vm->picEpoch, _koOff_\(b), _koSh_\(b), r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
                     } else {
-                        out += "        int _hit = \(siteGetPropFn)(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
+                        out += "        int _hit = \(siteBuiltinLookup)\(siteGetPropFn)(vm, fm, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
                     }
                     out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
                     emitSpillMask(spillMask, "            ")
@@ -4722,6 +4742,36 @@ public enum AOTEmitter {
             result.insert(entry.reg)
         }
         return result
+    }
+
+    /// Names of functions of `String.prototype` and `Array.prototype`. The receiver of such a call is seldom a plain object.
+    private static let stringAndArrayMethods: Set<String> = [
+        "at", "charAt", "charCodeAt", "codePointAt", "concat", "copyWithin", "endsWith", "every", "fill", "filter",
+        "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "forEach", "includes", "indexOf", "join",
+        "lastIndexOf", "localeCompare", "map", "match", "normalize", "padEnd", "padStart", "pop", "push", "reduce",
+        "reduceRight", "repeat", "replace", "replaceAll", "reverse", "search", "shift", "slice", "some", "sort", "splice",
+        "split", "startsWith", "substr", "substring", "toLowerCase", "toUpperCase", "trim", "trimEnd", "trimStart", "unshift",
+    ]
+
+    /// For each label that only forward jumps lead to, the `pc` of the first of these jumps. An instruction before
+    /// this jump runs on all paths to the label. Handlers of exceptions and heads of loops are not in the result.
+    private static func firstForwardJumps(_ insts: [DecodedInst], catchPcs: Set<Int>) -> [Int: Int] {
+        var first: [Int: Int] = [:]
+        var excluded = catchPcs
+        for ins in insts {
+            let targets: [Int]
+            switch ins.op {
+            case UInt32(CH_OP_JMP.rawValue), UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue):
+                targets = [ins.pc + 1 + ins.sbx]
+            default:
+                targets = ins.switchTargets
+            }
+            for target in targets {
+                if target <= ins.pc { excluded.insert(target) }
+                if first[target] == nil { first[target] = ins.pc }
+            }
+        }
+        return first.filter { !excluded.contains($0.key) }
     }
 
     /// Writes the registers in `mask` to the frame before a safepoint. `mask` must have only registers that are live
