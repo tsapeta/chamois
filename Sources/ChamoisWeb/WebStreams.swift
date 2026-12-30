@@ -12,9 +12,19 @@ import Foundation
 /// - traces all queues, readers, writers, and promises directly through the moving GC,
 /// - stays 100% compatible with `VMCheckpoint` rollback/fork and `.chsnap` snapshots.
 extension JSVM {
+    /// The first use of one of these names defines all of them. `fetch` and `Blob` use the functions `__ch_...`.
     func installWebStreamsGlobals() throws {
-        if isCallable(getGlobal("ReadableStream")) { return }
+        let names = [
+            "ReadableStream", "ReadableStreamDefaultController", "ReadableStreamDefaultReader", "WritableStream", "WritableStreamDefaultController",
+            "WritableStreamDefaultWriter", "TransformStream", "TransformStreamDefaultController", "TextEncoderStream", "TextDecoderStream",
+            "ByteLengthQueuingStrategy", "CountQueuingStrategy", "__ch_body_streams", "__ch_is_readable_stream", "__ch_stream_collect_bytes",
+            "__ch_stream_create_push_task", "__ch_stream_from_bytes", "__ch_stream_is_used", "__ch_stream_read_array_buffer", "__ch_stream_read_json",
+            "__ch_stream_read_text",
+        ]
+        try defineLazyGlobals(names, key: "chamois.lazy.web.streams") { try $0.defineWebStreamsClasses() }
+    }
 
+    private func defineWebStreamsClasses() throws {
         // Internal hidden property atoms (internalPrefix keeps them out of Object.keys / JSON / structuredClone)
         let kStream = internAtom("\(JSVM.internalPrefix)ws_stream")
         let kState = internAtom("\(JSVM.internalPrefix)ws_state")
@@ -56,6 +66,7 @@ extension JSVM {
         let kAux7 = internAtom("\(JSVM.internalPrefix)ws_a7")
         let kAux8 = internAtom("\(JSVM.internalPrefix)ws_a8")
         let kAux9 = internAtom("\(JSVM.internalPrefix)ws_a9")
+        let kSignal = internAtom("\(JSVM.internalPrefix)ws_signal")
 
         let aValue = internAtom("value")
         let aDone = internAtom("done")
@@ -88,8 +99,6 @@ extension JSVM {
         let aPreventAbort = internAtom("preventAbort")
         let aPreventCancel = internAtom("preventCancel")
         let aSignal = internAtom("signal")
-        let aAborted = internAtom("aborted")
-        let aReason = internAtom("reason")
         let aEncoding = internAtom("encoding")
         let aFatal = internAtom("fatal")
         let aIgnoreBOM = internAtom("ignoreBOM")
@@ -974,8 +983,17 @@ extension JSVM {
         }, name: "wsTeeCancel", length: 2))
 
         // Reusable pipeTo() state machine callbacks
-        // Pipe state object: aux0=reader, aux1=writer, aux2=destStream, aux3=preventClose, aux4=preventAbort, aux5=preventCancel, aux6=deferred
+        // Pipe state object: aux0=reader, aux1=writer, aux2=destStream, aux3=preventClose, aux4=preventAbort, aux5=preventCancel, aux6=deferred,
+        // aux7=true at the end, aux8=signal, aux9=its abort step
         var pipeLoopRoot = -1
+        /// The signal of a pipe does not keep it any more.
+        func releasePipeSignal(_ vm: JSVM, _ stIdx: Int) throws {
+            let signal = vm.pushTempRoot(wsGet(vm, stIdx, kAux8))
+            defer { vm.popTempRoots(to: signal) }
+            guard vm.tempRoot(at: signal).isObject else { return }
+            try vm.removeAbortStep(wsGet(vm, stIdx, kAux9), fromSignalAt: signal)
+            try wsSet(vm, stIdx, kAux8, .undefined)
+        }
         let pipeCleanup: (JSVM, Int) -> Void = { vm, stIdx in
             let r = wsGet(vm, stIdx, kAux0)
             if r.isObject {
@@ -998,6 +1016,10 @@ extension JSVM {
             let stIdx = vm.pushTempRoot(thisVal)
             let errIdx = vm.pushTempRoot(args.first ?? .undefined)
             defer { vm.popTempRoots(to: stIdx) }
+            // The end of the pipe also rejects the read that waits, so this function can run two times.
+            if vm.isTruthy(wsGet(vm, stIdx, kAux7)) { return .undefined }
+            try wsSet(vm, stIdx, kAux7, .bool(true))
+            try releasePipeSignal(vm, stIdx)
             let preventAbort = vm.isTruthy(wsGet(vm, stIdx, kAux4))
             let preventCancel = vm.isTruthy(wsGet(vm, stIdx, kAux5))
             if !preventAbort {
@@ -1049,8 +1071,10 @@ extension JSVM {
             let stIdx = vm.pushTempRoot(thisVal)
             let stepIdx = vm.pushTempRoot(args.first ?? .undefined)
             defer { vm.popTempRoots(to: stIdx) }
+            if vm.isTruthy(wsGet(vm, stIdx, kAux7)) { return .undefined }
             let done = vm.isTruthy(try vm.getPropertyThrowing(vm.tempRoot(at: stepIdx), atomId: aDone))
             if done {
+                try releasePipeSignal(vm, stIdx)
                 if !vm.isTruthy(wsGet(vm, stIdx, kAux3)) {
                     let w = wsGet(vm, stIdx, kAux1)
                     let wIdx = vm.pushTempRoot(w)
@@ -1084,6 +1108,7 @@ extension JSVM {
         let pipeReadyRoot = pinOldIntrinsicRoot(try registerNativeFunction({ vm, thisVal, _ in
             let stIdx = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: stIdx) }
+            if vm.isTruthy(wsGet(vm, stIdx, kAux7)) { return .undefined }
             let r = wsGet(vm, stIdx, kAux0)
             let rIdx = vm.pushTempRoot(r)
             let readFn = try vm.getPropertyThrowing(vm.tempRoot(at: rIdx), atomId: aRead)
@@ -1099,6 +1124,7 @@ extension JSVM {
         pipeLoopRoot = pinOldIntrinsicRoot(try registerNativeFunction({ vm, thisVal, _ in
             let stIdx = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: stIdx) }
+            if vm.isTruthy(wsGet(vm, stIdx, kAux7)) { return .undefined }
             let w = wsGet(vm, stIdx, kAux1)
             let wIdx = vm.pushTempRoot(w)
             let readyP = try vm.getPropertyThrowing(vm.tempRoot(at: wIdx), atomId: aReady)
@@ -1323,6 +1349,9 @@ extension JSVM {
                 signalVal = try vm.getPropertyThrowing(vm.tempRoot(at: optIdx), atomId: aSignal)
             }
             let sigIdx = vm.pushTempRoot(signalVal)
+            guard signalVal.isUndefined || vm.isWebObject(signalVal, .abortSignal) else {
+                return try wsPromiseReject(vm, try vm.makeError(name: "TypeError", message: "The signal of pipeTo must be an AbortSignal"))
+            }
 
             let reader = try makeReader(vm, streamIdx: sIdx)
             let rIdx = vm.pushTempRoot(reader)
@@ -1330,7 +1359,7 @@ extension JSVM {
             let writer = try vm.call(getW, thisVal: vm.tempRoot(at: dstIdx), args: [])
             let wIdx = vm.pushTempRoot(writer)
 
-            let stPtr = try vm.allocObjectCell(inlineCap: 8, proto: .null)
+            let stPtr = try vm.allocObjectCell(inlineCap: 10, proto: .null)
             let stIdx = vm.pushTempRoot(.object(stPtr))
             try wsSet(vm, stIdx, kAux0, vm.tempRoot(at: rIdx))
             try wsSet(vm, stIdx, kAux1, vm.tempRoot(at: wIdx))
@@ -1342,12 +1371,14 @@ extension JSVM {
             let defIdx = vm.pushTempRoot(def)
             try wsSet(vm, stIdx, kAux6, vm.tempRoot(at: defIdx))
 
-            let sig = vm.tempRoot(at: sigIdx)
-            if sig.isObject, vm.isTruthy(try vm.getPropertyThrowing(sig, atomId: aAborted)) {
-                let reason = try vm.getPropertyThrowing(vm.tempRoot(at: sigIdx), atomId: aReason)
-                let err = reason.isUndefined ? try vm.makeError(name: "Error", message: "AbortError: The operation was aborted") : reason
-                _ = try vm.call(vm.getOldIntrinsicRoot(pipeFailRoot), thisVal: vm.tempRoot(at: stIdx), args: [err])
-                return wsGet(vm, defIdx, kDefP)
+            if vm.tempRoot(at: sigIdx).isObject {
+                if let reason = try vm.abortReason(ofSignalAt: sigIdx) {
+                    _ = try vm.call(vm.getOldIntrinsicRoot(pipeFailRoot), thisVal: vm.tempRoot(at: stIdx), args: [reason])
+                    return wsGet(vm, defIdx, kDefP)
+                }
+                try wsSet(vm, stIdx, kAux8, vm.tempRoot(at: sigIdx))
+                try wsSet(vm, stIdx, kAux9, try wsBind(vm, vm.getOldIntrinsicRoot(pipeFailRoot), thisArg: vm.tempRoot(at: stIdx)))
+                try vm.addAbortStep(wsGet(vm, stIdx, kAux9), toSignalAt: sigIdx)
             }
 
             _ = try vm.call(vm.getOldIntrinsicRoot(pipeLoopRoot), thisVal: vm.tempRoot(at: stIdx), args: [])
@@ -1727,11 +1758,21 @@ extension JSVM {
             return wsGet(vm, dIdx, kDefP)
         }
 
+        /// The attribute `signal` of the controller at the temp root.
+        func controllerSignal(_ vm: JSVM, _ cIdx: Int) throws -> JSValue {
+            if !wsGet(vm, cIdx, kSignal).isObject { try wsSet(vm, cIdx, kSignal, try vm.makeAbortSignal(following: nil)) }
+            return wsGet(vm, cIdx, kSignal)
+        }
+
         func wsAbortStream(_ vm: JSVM, streamIdx: Int, reason: JSValue) throws -> JSValue {
             let rIdx = vm.pushTempRoot(reason)
             defer { vm.popTempRoots(to: rIdx) }
             let st = wsGet(vm, streamIdx, kState).asNumber ?? STATE_OPEN
             if st != STATE_OPEN { return try wsPromiseResolve(vm, .undefined) }
+            // The signal of the controller tells the sink about the abort. A listener can also change the stream.
+            let signal = vm.pushTempRoot(try controllerSignal(vm, vm.pushTempRoot(wsGet(vm, streamIdx, kController))))
+            try vm.abortSignal(at: signal, reason: rIdx)
+            if (wsGet(vm, streamIdx, kState).asNumber ?? STATE_OPEN) != STATE_OPEN { return try wsPromiseResolve(vm, .undefined) }
             try wsErrorStream(vm, streamIdx: streamIdx, err: vm.tempRoot(at: rIdx))
             let cIdx = vm.pushTempRoot(wsGet(vm, streamIdx, kController))
             let sinkIdx = vm.pushTempRoot(wsGet(vm, cIdx, kSink))
@@ -1758,6 +1799,14 @@ extension JSVM {
             try wsErrorStream(vm, streamIdx: sIdx, err: vm.tempRoot(at: eIdx))
             return .undefined
         }, name: "error", length: 1), attrs: .builtinMethod)
+        try defineAccessor(on: getOldIntrinsicRoot(wsCtrlProtoRoot).asPtr!, name: "signal", getter: { vm, thisVal, _ in
+            let cIdx = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: cIdx) }
+            guard vm.tempRoot(at: cIdx).isObject, wsGet(vm, cIdx, kSink).isObject else {
+                throw VMError.jsException("TypeError: WritableStreamDefaultController.prototype.signal called on incompatible receiver")
+            }
+            return try controllerSignal(vm, cIdx)
+        }, setter: nil)
         let wsCtrlCtor = try registerNativeFunction({ _, _, _ in
             throw VMError.jsException("TypeError: Illegal constructor")
         }, name: "WritableStreamDefaultController", length: 0, isConstructor: true, prototype: getOldIntrinsicRoot(wsCtrlProtoRoot).asPtr!)
@@ -2722,6 +2771,14 @@ extension JSVM {
             try wsSet(vm, oIdx, aError, try wsBind(vm, vm.getOldIntrinsicRoot(pushErrorRoot), thisArg: vm.tempRoot(at: stIdx)))
             return vm.tempRoot(at: oIdx)
         }, name: "__ch_stream_create_push_task", length: 2), attrs: .builtinMethod)
+    }
+
+    /// The state of a stream for `util.inspect`.
+    func inspectedStream(_ value: JSValue) -> InspectedWebObject? {
+        func field(_ name: String) -> JSValue { internalProperty(value, atom: internAtom("\(JSVM.internalPrefix)ws_\(name)")) ?? .undefined }
+        guard field("ctrl").isObject, let code = field("state").asNumber else { return nil }
+        if field("dist").isBool { return .readableStream(isLocked: field("reader").isObject, state: ["readable", "closed", "errored"][Int(code)]) }
+        return .writableStream(isLocked: field("writer").isObject, state: ["writable", "closed", "errored"][Int(code)])
     }
 
     /// Converts a Swift `Error` thrown inside a host helper into a catchable JS Error object.

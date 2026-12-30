@@ -26,7 +26,7 @@ Modules form a strict DAG with zero circular dependencies:
 CChamoisABI (C11 ABI, interpreter, opt-in ARM64 JIT, GC, JSON, RegExp, locks, OS/crypto)
   -> ChamoisCore (JSValue, HeapCage, Bytecode, MappedBytecodeImage, PlatformLock)
     -> ChamoisVM (JSVM, ShapeTable, SlowPaths, Builtins, Intl, TextCoding, EventLoop, Profiler)
-      -> ChamoisWeb (opt-in Web/WinterCG globals: WebGlobals, WebStreams, WebSocket; excluded from ChamoisRuntime/ChamoisJSI)
+      -> ChamoisWeb (opt-in Web/WinterCG globals: WebGlobals, WebClasses, WebEvents, WebBlob, WebCompression, WebStreams, WebFetch, WebSocket; excluded from ChamoisRuntime/ChamoisJSI)
       -> ChamoisSeam (JSRecord, JSClass, JSModule, ~Copyable zero-copy views)
       -> ChamoisAOT (AOTEmitter, LoopOpt/AllocLoopOpt/ArrayLoopOpt/FastLeaf, ClangAOTDriver)
     -> ChamoisCompile (JS/TS/JSX/TSX Lexer, Parser, AST, Bytecode Compiler, ModuleResolver)

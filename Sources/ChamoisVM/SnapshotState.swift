@@ -122,6 +122,7 @@ public final class VMCheckpoint: @unchecked Sendable {
     let builtinInstallLog: [BuiltinInstallRun]
     let textDecoderStreams: [UInt32: TextDecoderStream]
     let webShapeIds: [String: UInt32]
+    let webFetchSession: AnyObject?
     let moduleImportMetas: [String: JSValue]
     let moduleNamespaceCache: [String: JSValue]
     let intlBackings: [UInt32: JSIntlBacking]
@@ -377,6 +378,7 @@ public final class VMCheckpoint: @unchecked Sendable {
         self.builtinInstallLog = vm.builtinInstallLog
         self.textDecoderStreams = vm.textDecoderStreams
         self.webShapeIds = vm.webShapeIds
+        self.webFetchSession = vm.webFetchSession
         self.moduleImportMetas = vm.moduleImportMetas
         self.moduleNamespaceCache = vm.moduleNamespaceCache
         self.intlBackings = vm.intlBackings
@@ -777,6 +779,7 @@ extension JSVM {
         builtinInstallLog = cp.builtinInstallLog
         textDecoderStreams = cp.textDecoderStreams
         webShapeIds = cp.webShapeIds
+        webFetchSession = cp.webFetchSession
         moduleImportMetas = cp.moduleImportMetas
         moduleNamespaceCache = cp.moduleNamespaceCache
         intlBackings = cp.intlBackings

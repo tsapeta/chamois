@@ -152,6 +152,20 @@ public final class JSAsyncPromiseHandle: @unchecked Sendable {
         )
     }
 
+    /// Rejects the promise now. Only the VM thread can call this. The result is false when the promise has or gets a result already.
+    @_spi(ChamoisInternal)
+    @discardableResult
+    public func reject(on vm: JSVM, with reason: JSValue) throws -> Bool {
+        guard claimSettle() else { return false }
+        eventLoop.postCompletion(work: { _ in }, cleanup: nil)
+        defer {
+            vm.unpinRoot(resolveRoot)
+            vm.unpinRoot(rejectRoot)
+        }
+        _ = try vm.call(vm.getRoot(rejectRoot), args: [reason])
+        return true
+    }
+
     /// Reject the JS Promise with a Swift `Error` (converted to a JS `Error` on the VM thread).
     public func reject(error: Error) {
         let message: String
@@ -421,7 +435,7 @@ public final class JSEventLoop: @unchecked Sendable {
             let nextDl = timers.nextDeadlineNanoseconds
             let hasAsyncWaiters = vm.hasPendingAtomicAsyncWaiters
             let hasHostOps = hasPendingHostOps
-            if nextDl == nil && !hasAsyncWaiters && !hasHostOps {
+            if !timers.hasPending && !hasAsyncWaiters && !hasHostOps {
                 return
             }
 
@@ -484,7 +498,7 @@ public final class JSEventLoop: @unchecked Sendable {
                 let nextDl = self.timers.nextDeadlineNanoseconds
                 let hasAsyncWaiters = vm.hasPendingAtomicAsyncWaiters
                 let hasHostOps = self.hasPendingHostOps
-                if nextDl == nil && !hasAsyncWaiters && !hasHostOps {
+                if !self.timers.hasPending && !hasAsyncWaiters && !hasHostOps {
                     return (true, gen, nil)
                 }
 

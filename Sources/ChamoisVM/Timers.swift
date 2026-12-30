@@ -28,6 +28,8 @@ public final class JSTimerScheduler {
         let repeating: Bool
         let fnRoot: HostRoot
         let argRoots: [HostRoot]
+        /// False for timers that do not keep the event loop running, like `timer.unref()` in Node.js.
+        var keepsLoopRunning = true
     }
 
     private static let maxDelayMs: Double = 2_147_483_647.0
@@ -42,8 +44,8 @@ public final class JSTimerScheduler {
         if !entries.isEmpty { clearAll() }
     }
 
-    /// True while at least one timeout or interval is scheduled.
-    public var hasPending: Bool { !entries.isEmpty }
+    /// True while at least one timeout or interval is scheduled that keeps the event loop running.
+    public var hasPending: Bool { entries.contains { $0.keepsLoopRunning } }
 
     /// Number of currently scheduled timers.
     public var pendingCount: Int { entries.count }
@@ -157,6 +159,23 @@ public final class JSTimerScheduler {
             argRoots: argRoots
         ))
         return .number(Double(id))
+    }
+
+    /// Calls `function(argument)` after the delay, if the event loop still runs then. The timer does not keep it running.
+    // @ref LLP 0007#web-classes -- the timers of AbortSignal.timeout
+    @_spi(ChamoisInternal)
+    public func scheduleInBackground(on vm: JSVM, milliseconds: Double, function: JSValue, argument: JSValue) {
+        let delay = UInt64((min(milliseconds, Double(UInt32.max)) * 1_000_000).rounded(.up))
+        entries.append(Entry(
+            id: nextId,
+            deadlineNs: Self.saturatingAdd(ChamoisPlatform.monotonicNanoseconds(), delay),
+            intervalNs: 0,
+            repeating: false,
+            fnRoot: vm.pinRoot(function),
+            argRoots: [vm.pinRoot(argument)],
+            keepsLoopRunning: false
+        ))
+        nextId += 1
     }
 
     private func cancel(on vm: JSVM, args: UnsafeBufferPointer<JSValue>) throws {
@@ -292,7 +311,7 @@ public final class JSTimerScheduler {
             let nextDl = nextDeadlineNanoseconds
             let hasAsyncWaiters = vm.hasPendingAtomicAsyncWaiters
             let hasHostOps = loop?.hasPendingHostOps ?? false
-            if nextDl == nil && !hasAsyncWaiters && !hasHostOps {
+            if !hasPending && !hasAsyncWaiters && !hasHostOps {
                 return
             }
 

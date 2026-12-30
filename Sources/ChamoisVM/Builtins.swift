@@ -1033,6 +1033,8 @@ extension JSVM {
             }, name: name, length: 0)
             try setProperty(consoleObj, atomId: internAtom(name), value: function)
         }
+        let consoleTag = try allocString("console", oldGen: true)
+        try defineBuiltin(consoleObj, name: JSVM.symToStringTag, value: consoleTag, attrs: .configurable)
         try setGlobal("console", consoleObj)
 
         let perfPtr = try allocObjectCell(inlineCap: 4, proto: objectProto, oldGen: true)
@@ -3133,12 +3135,9 @@ extension JSVM {
                             val = .undefined
                         }
                     }
-                    if let acc = vm.asAccessorCell(val) {
-                        return try vm.allocAccessorPropertyDescriptor(
-                            get: vm.accessorGetterJSValue(acc),
-                            set: vm.accessorSetterJSValue(acc),
-                            attrs: attrs
-                        )
+                    if vm.asAccessorCell(val) != nil {
+                        let functions = try vm.accessorFunctions(val, name: vm.atomName(atom))
+                        return try vm.allocAccessorPropertyDescriptor(get: functions.get, set: functions.set, attrs: attrs)
                     }
                     return try vm.allocDataPropertyDescriptor(value: val, attrs: attrs)
                 }

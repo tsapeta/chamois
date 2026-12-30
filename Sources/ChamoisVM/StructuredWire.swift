@@ -12,7 +12,7 @@ import Foundation
 /// `bigint`), circular/shared object graphs, plain objects, arrays (dense, double, sparse),
 /// `Date`, `RegExp`, `Map`, `Set`, `Error` (with `cause`/`stack`), `ArrayBuffer` (copied or
 /// transferred and detached in sender), zero-copy `SharedArrayBuffer` (`ExternalBufferBox`),
-/// `TypedArray`, `DataView`, and transferred `MessagePort` handles.
+/// `TypedArray`, `DataView`, `Blob`, `File`, `DOMException`, and transferred `MessagePort` handles.
 public struct JSStructuredWireValue: @unchecked Sendable {
     enum Node: @unchecked Sendable {
         case undefined
@@ -34,6 +34,8 @@ public struct JSStructuredWireValue: @unchecked Sendable {
         case typedArray(kind: UInt16, bufferNode: Int, byteOffset: UInt32, length: UInt32, flags: UInt8)
         case dataView(bufferNode: Int, byteOffset: UInt32, byteLength: UInt32, flags: UInt8)
         case messagePort(Int64)
+        /// A `Blob`, `File`, or `DOMException` with the fields of its state
+        case webObject(className: String, fields: [(String, Int)])
     }
 
     let rootIndex: Int
@@ -337,6 +339,15 @@ public struct JSStructuredWireValue: @unchecked Sendable {
                     let nodeIdx = reserveNode(for: vm.tempRoot(at: srcMark))
                     transferredPortsSeen.insert(pid)
                     nodes[nodeIdx] = .messagePort(pid)
+                    return nodeIdx
+                }
+                if let (className, stateValue) = try vm.webStateToClone(vm.tempRoot(at: srcMark)) {
+                    let state = vm.pushTempRoot(stateValue)
+                    let nodeIdx = reserveNode(for: vm.tempRoot(at: srcMark))
+                    let fields = try vm.webStateFields(stateValue).map { atom in
+                        (vm.atomName(atom), try encode(vm.getProperty(vm.tempRoot(at: state), atomId: atom), depth: depth + 1))
+                    }
+                    nodes[nodeIdx] = .webObject(className: className, fields: fields)
                     return nodeIdx
                 }
 
@@ -666,6 +677,16 @@ public struct JSStructuredWireValue: @unchecked Sendable {
                     vm.popTempRoots(to: cm)
                 }
                 return vm.getRoot(root)
+
+            case .webObject(let className, let fields):
+                let state = vm.pushTempRoot(.object(try vm.allocObjectCell(inlineCap: UInt16(fields.count), proto: .null)))
+                defer { vm.popTempRoots(to: state) }
+                for (name, valueIdx) in fields {
+                    let value = try decode(valueIdx)
+                    try vm.setProperty(vm.tempRoot(at: state), atomId: vm.internAtom(name), value: value)
+                }
+                materialized[idx] = vm.pinRoot(try vm.makeWebClone(className, state: vm.tempRoot(at: state)))
+                return vm.getRoot(materialized[idx]!)
 
             case .messagePort(let portId):
                 let attachFn = vm.getGlobal("__ch_attachMessagePort")

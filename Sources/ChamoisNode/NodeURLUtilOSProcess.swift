@@ -12,16 +12,14 @@ enum NodeURL {
         defer { vm.popTempRoots(to: mark) }
 
         // Ensure URL & URLSearchParams globals exist if installWebGlobals was not already called.
-        var urlCtor = vm.getGlobal("URL")
-        var uspCtor = vm.getGlobal("URLSearchParams")
-        if !urlCtor.isObject && !vm.isCallable(urlCtor) {
-            _ = try vm.installWebGlobals(options: .sandboxed)
-            urlCtor = vm.getGlobal("URL")
-            uspCtor = vm.getGlobal("URLSearchParams")
-        }
+        let known = vm.getGlobal("URL")
+        if !known.isObject && !vm.isCallable(known) { _ = try vm.installWebGlobals(options: .sandboxed) }
         let o = { vm.tempRoot(at: mark) }
-        try NodeHelper.setProp(on: o(), name: "URL", value: urlCtor, vm: vm)
-        try NodeHelper.setProp(on: o(), name: "URLSearchParams", value: uspCtor, vm: vm)
+        // The first read of a lazy global allocates, so read each global directly before its use.
+        for name in ["URL", "URLSearchParams"] {
+            let constructor = vm.getGlobal(name)
+            try NodeHelper.setProp(on: o(), name: name, value: constructor, vm: vm)
+        }
         try NodeHelper.defineMethod(on: o(), name: "fileURLToPath", length: 1, snapshotKey: "chamois.node.url.fileURLToPath", vm: vm, fileURLToPathFn)
         try NodeHelper.defineMethod(on: o(), name: "pathToFileURL", length: 1, snapshotKey: "chamois.node.url.pathToFileURL", vm: vm, pathToFileURLFn)
         try NodeHelper.defineMethod(on: o(), name: "format", length: 1, snapshotKey: "chamois.node.url.format", vm: vm, urlFormatFn)
@@ -105,17 +103,14 @@ enum NodeUtil {
         let mark = vm.pushTempRoot(obj)
         defer { vm.popTempRoots(to: mark) }
 
-        var te = vm.getGlobal("TextEncoder")
-        var td = vm.getGlobal("TextDecoder")
-        if !te.isObject && !vm.isCallable(te) {
-            _ = try vm.installWebGlobals(options: .sandboxed)
-            te = vm.getGlobal("TextEncoder")
-            td = vm.getGlobal("TextDecoder")
-        }
+        let known = vm.getGlobal("TextEncoder")
+        if !known.isObject && !vm.isCallable(known) { _ = try vm.installWebGlobals(options: .sandboxed) }
 
         let o = { vm.tempRoot(at: mark) }
-        try NodeHelper.setProp(on: o(), name: "TextEncoder", value: te, vm: vm)
-        try NodeHelper.setProp(on: o(), name: "TextDecoder", value: td, vm: vm)
+        for name in ["TextEncoder", "TextDecoder"] {
+            let constructor = vm.getGlobal(name)
+            try NodeHelper.setProp(on: o(), name: name, value: constructor, vm: vm)
+        }
         try NodeHelper.defineMethod(on: o(), name: "format", length: 1, snapshotKey: "chamois.node.util.format", vm: vm, formatFn)
         try NodeHelper.defineMethod(on: o(), name: "formatWithOptions", length: 1, snapshotKey: "chamois.node.util.formatWithOptions", vm: vm, formatWithOptionsFn)
         let inspect = try inspectFunction(on: vm)

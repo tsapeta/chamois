@@ -1388,6 +1388,8 @@ public final class JSVM: GCRootVisitor {
     var textDecoderStreams: [UInt32: TextDecoderStream] = [:]
     /// The shapes that mark the kinds of Web objects (`makeUniqueWebShape`), by kind.
     @_spi(ChamoisInternal) public var webShapeIds: [String: UInt32] = [:]
+    /// The `URLSession` of the host for `fetch`. This module does not know the type.
+    @_spi(ChamoisInternal) public var webFetchSession: AnyObject? = nil
     var tempRoots = RawRootStack()
     @_spi(ChamoisInternal) public var tempRootCount: Int { tempRoots.count }
 
@@ -7399,7 +7401,7 @@ public final class JSVM: GCRootVisitor {
                 return try makeError(name: name, message: "")
             }
         }
-        return try makeError(name: "Error", message: rawMessage)
+        return try makeDOMException(fromExceptionMessage: rawMessage) ?? makeError(name: "Error", message: rawMessage)
     }
 
     // MARK: - Property Access & PIC Population
@@ -8100,6 +8102,29 @@ public final class JSVM: GCRootVisitor {
             return accessorJSValues[acc.setterFnId] ?? .undefined
         }
         return .undefined
+    }
+
+    /// The getter and the setter for a property descriptor. An accessor of the host has no function objects before the first
+    /// descriptor of it, because most programs never ask for one.
+    func accessorFunctions(_ accessor: JSValue, name: String) throws -> (get: JSValue, set: JSValue) {
+        guard let cell = asAccessorCell(accessor) else { return (.undefined, .undefined) }
+        let mark = pushTempRoot(accessor)
+        defer { popTempRoots(to: mark) }
+        for (prefix, id, flag) in [("get", cell.getterFnId, CH_ACC_AUX_JS_GETTER), ("set", cell.setterFnId, CH_ACC_AUX_JS_SETTER)]
+        where (cell.header.aux & UInt16(flag)) == 0 && id != CH_NO_ACCESSOR_FN && accessorJSValues[id] == nil {
+            nativeFnMeta[Int(id)] = (name: "\(prefix) \(name.hasPrefix(JSVM.symPrefix) ? "[Symbol.\(name.dropFirst(JSVM.symPrefix.count))]" : name)", length: prefix == "get" ? 0 : 1)
+            if !realms.isEmpty, (nativeFnRealm[id] ?? 0) != 0 { setNativeFnCustomProto(id, .object(nativeFnFunctionProto(id: id))) }
+            syncFromC()
+            let ptr = try heap.allocOld(bytes: MemoryLayout<ChNativeFnCell>.stride, roots: self)
+            syncToC()
+            let function = heap.rawPtr(ptr).assumingMemoryBound(to: ChNativeFnCell.self)
+            function.pointee.header = ChCellHeader(kind: UInt8(CH_CELL_NATIVE_FN), flags: UInt8(CH_FLAG_OLD_GEN), aux: 0, extra: id)
+            function.pointee.hostId = 0
+            function.pointee.proto = 0
+            setAccessorJSValue(id, .object(ptr))
+        }
+        guard let current = asAccessorCell(tempRoot(at: mark)) else { return (.undefined, .undefined) }
+        return (accessorGetterJSValue(current), accessorSetterJSValue(current))
     }
 
     @inline(__always)
@@ -10390,8 +10415,9 @@ public final class JSVM: GCRootVisitor {
                 let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
                 slotVal = heap.unpackSmallValue(SmallValue(raw: slots[(Int(slot) - Int(hdr.aux))]))
             }
-            if let acc = asAccessorCell(slotVal) {
-                return .accessor(get: accessorGetterJSValue(acc), set: accessorSetterJSValue(acc), attrs: attrs)
+            if asAccessorCell(slotVal) != nil {
+                let functions = try accessorFunctions(slotVal, name: key)
+                return .accessor(get: functions.get, set: functions.set, attrs: attrs)
             }
             return .data(value: slotVal, attrs: attrs)
         case CH_CELL_ARRAY:

@@ -142,7 +142,7 @@ final class NodeInspector {
 
     func stylize(_ text: Text, _ style: Style) -> Text { Self.stylize(text, style, colors: options.colors) }
     func stylize(_ text: String, _ style: Style) -> Text { stylize(Text(text.utf8), style) }
-    private func special(_ text: String) -> Text { stylize(text, .special) }
+    func special(_ text: String) -> Text { stylize(text, .special) }
 
     /// The number of UTF-16 code units.
     static func length(_ text: Text) -> Int {

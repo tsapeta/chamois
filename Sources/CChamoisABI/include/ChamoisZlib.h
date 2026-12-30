@@ -66,6 +66,32 @@ int32_t ch_zlib_decompress(
 
 void ch_zlib_free(void *ptr);
 
+/* Streams. The state is a block of `ch_..._stream_size()` bytes without pointers that the caller owns: a
+ * copy of the block is a copy of the stream. The output is a new buffer (`ch_zlib_free`). */
+size_t ch_deflate_stream_size(void);
+size_t ch_inflate_stream_size(void);
+void ch_deflate_stream_init(void *state, int32_t format, int32_t level);
+void ch_inflate_stream_init(void *state, int32_t format);
+
+/* Compresses `src`. The output is often empty: the stream keeps the text until it has 64 KiB of it. The call
+ * with `isLast` writes the rest and the trailer. */
+int32_t ch_deflate_stream_push(void *state, const uint8_t *src, size_t len, int32_t isLast, uint8_t **outBuf, size_t *outLen);
+
+/* Decompresses `src` until all of it is used, or until the output has about `maxOutput` bytes. `consumed` is the
+ * number of used bytes. A call with an output of `maxOutput` bytes or more must be repeated with the rest. */
+int32_t ch_inflate_stream_push(
+    void *state,
+    const uint8_t *src,
+    size_t len,
+    size_t maxOutput,
+    size_t *consumed,
+    uint8_t **outBuf,
+    size_t *outLen
+);
+
+/* 1 when the compressed data has its end, with the correct checksum. */
+int32_t ch_inflate_stream_is_complete(const void *state);
+
 #ifdef __cplusplus
 }
 #endif

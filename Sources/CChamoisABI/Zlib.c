@@ -1029,25 +1029,22 @@ static size_t ch_find_match(
     return 0;
 }
 
-static int32_t ch_deflate_raw_stream(
+/* Writes the bytes [start, srcLen) of src as blocks. The bytes before start are the history for matches.
+ * The last block has the final flag if isLast. */
+static int32_t ch_deflate_segment(
+    ChBitWriter *bw,
     const uint8_t *src,
+    size_t start,
     size_t srcLen,
     int32_t level,
-    ChByteBuf *out
+    int isLast
 ) {
-    ChBitWriter bw;
-    bw.out = out;
-    bw.bitbuf = 0;
-    bw.bitcnt = 0;
-    bw.status = CH_ZLIB_OK;
-
     if (level < 0) level = 6;
     if (level > 9) level = 9;
 
-    if (level == 0 || srcLen == 0) {
-        ch_emit_stored_blocks(&bw, src ? src : (const uint8_t *)"", srcLen, 1);
-        ch_bw_flush_byte(&bw);
-        return bw.status;
+    if (level == 0 || srcLen == start) {
+        ch_emit_stored_blocks(bw, src ? src + start : (const uint8_t *)"", srcLen - start, isLast);
+        return bw->status;
     }
 
     static const int chainTable[10] = { 0, 4, 8, 16, 24, 32, 64, 128, 256, 512 };
@@ -1067,8 +1064,13 @@ static int32_t ch_deflate_raw_stream(
     }
 
     size_t tokCount = 0;
-    size_t blockStart = 0;
-    size_t pos = 0;
+    size_t blockStart = start;
+    size_t pos = start;
+    for (size_t p = start > CH_DEF_WIN_SIZE ? start - CH_DEF_WIN_SIZE : 0u; p < start && p + 2u < srcLen; p++) {
+        uint32_t h = ch_def_hash3(src + p);
+        prev[p & CH_DEF_WIN_MASK] = head[h];
+        head[h] = (uint32_t)(p + 1u);
+    }
 
     while (pos < srcLen) {
         size_t dist = 0;
@@ -1112,24 +1114,76 @@ static int32_t ch_deflate_raw_stream(
         }
 
         if (tokCount >= CH_DEF_BLOCK_TOKENS || pos == srcLen) {
-            int isFinal = (pos == srcLen);
-            ch_flush_deflate_block(&bw, tokens, tokCount, src + blockStart, pos - blockStart, isFinal);
-            if (bw.status != CH_ZLIB_OK) break;
+            int isFinal = (isLast && pos == srcLen);
+            ch_flush_deflate_block(bw, tokens, tokCount, src + blockStart, pos - blockStart, isFinal);
+            if (bw->status != CH_ZLIB_OK) break;
             tokCount = 0;
             blockStart = pos;
         }
     }
 
-    ch_bw_flush_byte(&bw);
     free(head);
     free(prev);
     free(tokens);
+    return bw->status;
+}
+
+static int32_t ch_deflate_raw_stream(
+    const uint8_t *src,
+    size_t srcLen,
+    int32_t level,
+    ChByteBuf *out
+) {
+    ChBitWriter bw = { out, 0, 0, CH_ZLIB_OK };
+    if (ch_deflate_segment(&bw, src, 0u, srcLen, level, 1) == CH_ZLIB_OK) ch_bw_flush_byte(&bw);
     return bw.status;
 }
 
 /* -------------------------------------------------------------------------
  * Wrappers: Raw DEFLATE, RFC 1950 Zlib, RFC 1952 Gzip, Auto-Detect
  * ------------------------------------------------------------------------- */
+
+static int32_t ch_push_header(ChByteBuf *out, int32_t format, int32_t level) {
+    if (format == CH_ZLIB_ZLIB) {
+        /* RFC 1950 zlib header: CMF = 0x78 (32K window, deflate), FLG with FLEVEL & FCHECK */
+        uint8_t cmf = 0x78u;
+        uint8_t flevel = 2u; /* default */
+        if (level == 0 || level == 1) flevel = 0u;
+        else if (level >= 2 && level <= 5) flevel = 1u;
+        else if (level >= 7) flevel = 3u;
+        uint8_t flg = (uint8_t)(flevel << 6);
+        uint32_t rem = (((uint32_t)cmf << 8) | (uint32_t)flg) % 31u;
+        if (rem != 0) flg = (uint8_t)(flg + (31u - rem));
+        uint8_t hdr[2] = { cmf, flg };
+        return ch_buf_push_bytes(out, hdr, 2u);
+    }
+    if (format == CH_ZLIB_GZIP) {
+        /* RFC 1952 10-byte gzip header */
+        uint8_t xfl = 0u;
+        if (level == 9) xfl = 2u;
+        else if (level == 1) xfl = 4u;
+        uint8_t hdr[10] = { 0x1Fu, 0x8Bu, 8u, 0u, 0u, 0u, 0u, 0u, xfl, 255u };
+        return ch_buf_push_bytes(out, hdr, 10u);
+    }
+    return CH_ZLIB_OK;
+}
+
+/* checksum: Adler-32 for zlib and CRC-32 for gzip. size: the number of bytes of the text modulo 2^32. */
+static int32_t ch_push_trailer(ChByteBuf *out, int32_t format, uint32_t checksum, uint32_t size) {
+    uint8_t tr[8];
+    if (format == CH_ZLIB_ZLIB) {
+        for (int i = 0; i < 4; i++) tr[i] = (uint8_t)((checksum >> (24 - 8 * i)) & 0xFFu);
+        return ch_buf_push_bytes(out, tr, 4u);
+    }
+    if (format == CH_ZLIB_GZIP) {
+        for (int i = 0; i < 4; i++) {
+            tr[i] = (uint8_t)((checksum >> (8 * i)) & 0xFFu);
+            tr[4 + i] = (uint8_t)((size >> (8 * i)) & 0xFFu);
+        }
+        return ch_buf_push_bytes(out, tr, 8u);
+    }
+    return CH_ZLIB_OK;
+}
 
 int32_t ch_zlib_compress(
     int32_t format,
@@ -1154,27 +1208,7 @@ int32_t ch_zlib_compress(
     out.cap = 0;
     out.maxLen = maxOutputLen;
 
-    int32_t st = CH_ZLIB_OK;
-    if (format == CH_ZLIB_ZLIB) {
-        /* RFC 1950 zlib header: CMF = 0x78 (32K window, deflate), FLG with FLEVEL & FCHECK */
-        uint8_t cmf = 0x78u;
-        uint8_t flevel = 2u; /* default */
-        if (level == 0 || level == 1) flevel = 0u;
-        else if (level >= 2 && level <= 5) flevel = 1u;
-        else if (level >= 7) flevel = 3u;
-        uint8_t flg = (uint8_t)(flevel << 6);
-        uint32_t rem = (((uint32_t)cmf << 8) | (uint32_t)flg) % 31u;
-        if (rem != 0) flg = (uint8_t)(flg + (31u - rem));
-        uint8_t hdr[2] = { cmf, flg };
-        st = ch_buf_push_bytes(&out, hdr, 2u);
-    } else if (format == CH_ZLIB_GZIP) {
-        /* RFC 1952 10-byte gzip header */
-        uint8_t xfl = 0u;
-        if (level == 9) xfl = 2u;
-        else if (level == 1) xfl = 4u;
-        uint8_t hdr[10] = { 0x1Fu, 0x8Bu, 8u, 0u, 0u, 0u, 0u, 0u, xfl, 255u };
-        st = ch_buf_push_bytes(&out, hdr, 10u);
-    }
+    int32_t st = ch_push_header(&out, format, level);
     if (st != CH_ZLIB_OK) {
         free(out.data);
         return st;
@@ -1186,30 +1220,9 @@ int32_t ch_zlib_compress(
         return st;
     }
 
-    if (format == CH_ZLIB_ZLIB) {
-        uint32_t adler = ch_zlib_adler32(1u, src, srcLen);
-        uint8_t tr[4] = {
-            (uint8_t)((adler >> 24) & 0xFFu),
-            (uint8_t)((adler >> 16) & 0xFFu),
-            (uint8_t)((adler >> 8) & 0xFFu),
-            (uint8_t)(adler & 0xFFu)
-        };
-        st = ch_buf_push_bytes(&out, tr, 4u);
-    } else if (format == CH_ZLIB_GZIP) {
-        uint32_t crc = ch_zlib_crc32(0u, src, srcLen);
-        uint32_t isize = (uint32_t)(srcLen & 0xFFFFFFFFu);
-        uint8_t tr[8] = {
-            (uint8_t)(crc & 0xFFu),
-            (uint8_t)((crc >> 8) & 0xFFu),
-            (uint8_t)((crc >> 16) & 0xFFu),
-            (uint8_t)((crc >> 24) & 0xFFu),
-            (uint8_t)(isize & 0xFFu),
-            (uint8_t)((isize >> 8) & 0xFFu),
-            (uint8_t)((isize >> 16) & 0xFFu),
-            (uint8_t)((isize >> 24) & 0xFFu)
-        };
-        st = ch_buf_push_bytes(&out, tr, 8u);
-    }
+    uint32_t checksum = format == CH_ZLIB_ZLIB ? ch_zlib_adler32(1u, src, srcLen)
+        : format == CH_ZLIB_GZIP ? ch_zlib_crc32(0u, src, srcLen) : 0u;
+    st = ch_push_trailer(&out, format, checksum, (uint32_t)(srcLen & 0xFFFFFFFFu));
     if (st != CH_ZLIB_OK) {
         free(out.data);
         return st;
@@ -1368,4 +1381,449 @@ int32_t ch_zlib_decompress(
     *outBuf = out.data;
     *outLen = out.len;
     return CH_ZLIB_OK;
+}
+
+/* -------------------------------------------------------------------------
+ * Streams (CompressionStream and DecompressionStream)
+ *
+ * The state is a block of memory without pointers that the caller owns, so a copy of the block is a
+ * copy of the stream. The lengths in it are checked at each call, because it can come from a file.
+ * ------------------------------------------------------------------------- */
+
+#define CH_ZSTREAM_SEGMENT 65536u
+
+typedef struct ChDeflateStream {
+    int32_t format;
+    int32_t level;
+    uint32_t started;
+    uint32_t bitcnt;
+    uint64_t bitbuf;
+    uint32_t checksum;
+    uint32_t total;
+    uint32_t historyLen; /* bytes of text before the pending ones */
+    uint32_t pendingLen; /* bytes that no block has yet */
+    uint8_t text[CH_DEF_WIN_SIZE + CH_ZSTREAM_SEGMENT];
+} ChDeflateStream;
+
+enum {
+    CH_INF_HEADER = 0, /* fixed part of the header; count = bytes read */
+    CH_INF_EXTRA_LENGTH,
+    CH_INF_EXTRA,
+    CH_INF_NAME,
+    CH_INF_COMMENT,
+    CH_INF_HEADER_CRC,
+    CH_INF_BLOCK, /* the start of a block */
+    CH_INF_STORED, /* count = bytes left */
+    CH_INF_CODES,
+    CH_INF_TRAILER, /* count = bytes read */
+    CH_INF_END
+};
+
+typedef struct ChInflateStream {
+    int32_t format;
+    uint32_t phase;
+    uint32_t count;
+    uint32_t flags; /* FLG of the gzip header */
+    uint32_t headerCrc;
+    uint32_t isLastBlock;
+    uint64_t bitbuf;
+    uint32_t bitcnt;
+    uint32_t checksum;
+    uint32_t total;
+    uint32_t pendingLen; /* bytes of input that are not enough for the next step */
+    uint32_t windowLen;
+    uint16_t litCount;
+    uint16_t distCount;
+    uint8_t lengths[288 + 32]; /* the code lengths of the current block */
+    uint8_t field[8];
+    uint8_t pending[1024]; /* more than the longest header of a block */
+    uint8_t window[CH_DEF_WIN_SIZE];
+} ChInflateStream;
+
+size_t ch_deflate_stream_size(void) { return sizeof(ChDeflateStream); }
+size_t ch_inflate_stream_size(void) { return sizeof(ChInflateStream); }
+
+void ch_deflate_stream_init(void *state, int32_t format, int32_t level) {
+    ChDeflateStream *s = (ChDeflateStream *)state;
+    memset(s, 0, sizeof(*s));
+    s->format = format;
+    s->level = level;
+    s->checksum = format == CH_ZLIB_ZLIB ? 1u : 0u;
+}
+
+void ch_inflate_stream_init(void *state, int32_t format) {
+    ChInflateStream *s = (ChInflateStream *)state;
+    memset(s, 0, sizeof(*s));
+    s->format = format;
+    s->checksum = format == CH_ZLIB_ZLIB ? 1u : 0u;
+    s->phase = format == CH_ZLIB_RAW ? CH_INF_BLOCK : CH_INF_HEADER;
+}
+
+int32_t ch_deflate_stream_push(void *state, const uint8_t *src, size_t len, int32_t isLast, uint8_t **outBuf, size_t *outLen) {
+    ChDeflateStream *s = (ChDeflateStream *)state;
+    *outBuf = NULL;
+    *outLen = 0;
+    if (s->historyLen > CH_DEF_WIN_SIZE || s->pendingLen > CH_ZSTREAM_SEGMENT || s->bitcnt > 7u) return CH_ZLIB_ERR_PARAM;
+    ChByteBuf out = { NULL, 0, 0, 0 };
+    int32_t st = CH_ZLIB_OK;
+    if (!s->started) {
+        s->started = 1u;
+        st = ch_push_header(&out, s->format, s->level);
+    }
+    if (len > 0) {
+        if (s->format == CH_ZLIB_ZLIB) s->checksum = ch_zlib_adler32(s->checksum, src, len);
+        else if (s->format == CH_ZLIB_GZIP) s->checksum = ch_zlib_crc32(s->checksum, src, len);
+        s->total += (uint32_t)(len & 0xFFFFFFFFu);
+    }
+    ChBitWriter bw = { &out, s->bitbuf, (int)s->bitcnt, st };
+    while (bw.status == CH_ZLIB_OK) {
+        size_t room = CH_ZSTREAM_SEGMENT - s->pendingLen;
+        size_t n = len < room ? len : room;
+        if (n > 0) memcpy(s->text + s->historyLen + s->pendingLen, src, n);
+        src += n;
+        len -= n;
+        s->pendingLen += (uint32_t)n;
+        int last = isLast && len == 0;
+        if (!last && s->pendingLen < CH_ZSTREAM_SEGMENT) break;
+        size_t end = (size_t)s->historyLen + s->pendingLen;
+        if (last && s->pendingLen == 0) {
+            /* An empty block with the fixed codes */
+            ch_bw_put(&bw, 1u, 1);
+            ch_bw_put(&bw, 1u, 2);
+            ch_bw_put(&bw, 0u, 7);
+        } else if (ch_deflate_segment(&bw, s->text, s->historyLen, end, s->level, last) != CH_ZLIB_OK) {
+            break;
+        }
+        size_t keep = end < CH_DEF_WIN_SIZE ? end : CH_DEF_WIN_SIZE;
+        memmove(s->text, s->text + end - keep, keep);
+        s->historyLen = (uint32_t)keep;
+        s->pendingLen = 0;
+        if (last) {
+            ch_bw_flush_byte(&bw);
+            if (bw.status == CH_ZLIB_OK) bw.status = ch_push_trailer(&out, s->format, s->checksum, s->total);
+            break;
+        }
+    }
+    s->bitbuf = bw.bitbuf;
+    s->bitcnt = (uint32_t)bw.bitcnt;
+    if (bw.status != CH_ZLIB_OK) {
+        free(out.data);
+        return bw.status;
+    }
+    *outBuf = out.data;
+    *outLen = out.len;
+    return CH_ZLIB_OK;
+}
+
+/* Reads the bits of a block header. Returns 1 when it is complete, 0 when more input is necessary, and
+ * a negative error. */
+static int32_t ch_inf_stream_block(ChInflateStream *s, ChBitReader *br) {
+    uint32_t isLast = 0, type = 0;
+    if (!ch_br_read_bits(br, 1, &isLast) || !ch_br_read_bits(br, 2, &type)) return 0;
+    if (type == 0u) {
+        ch_br_align_byte(br);
+        uint32_t len = 0, inverse = 0;
+        if (!ch_br_read_bits(br, 16, &len) || !ch_br_read_bits(br, 16, &inverse)) return 0;
+        if ((len ^ inverse) != 0xFFFFu) return CH_ZLIB_ERR_DATA;
+        s->count = len;
+        s->phase = CH_INF_STORED;
+    } else if (type == 1u) {
+        for (int i = 0; i < 288; i++) s->lengths[i] = i <= 143 ? 8 : i <= 255 ? 9 : i <= 279 ? 7 : 8;
+        for (int i = 0; i < 32; i++) s->lengths[288 + i] = 5;
+        s->litCount = 288;
+        s->distCount = 32;
+        s->phase = CH_INF_CODES;
+    } else if (type == 2u) {
+        uint32_t lit = 0, dist = 0, cl = 0;
+        if (!ch_br_read_bits(br, 5, &lit) || !ch_br_read_bits(br, 5, &dist) || !ch_br_read_bits(br, 4, &cl)) return 0;
+        if (lit + 257u > 286u) return CH_ZLIB_ERR_DATA;
+        uint8_t clLens[19] = { 0 };
+        for (uint32_t i = 0; i < cl + 4u; i++) {
+            uint32_t v = 0;
+            if (!ch_br_read_bits(br, 3, &v)) return 0;
+            clLens[CH_CL_ORDER[i]] = (uint8_t)v;
+        }
+        ChInfTree tree;
+        if (ch_inf_build_tree(&tree, clLens, 19, 1) != CH_ZLIB_OK) return CH_ZLIB_ERR_DATA;
+        uint32_t total = lit + 257u + dist + 1u, index = 0;
+        uint8_t lengths[288 + 32];
+        while (index < total) {
+            ch_br_refill(br);
+            int available = br->bitcnt;
+            uint16_t sym = 0;
+            /* Bits that match no code are an error only when there are enough of them. */
+            if (!ch_inf_decode_sym(br, &tree, &sym)) return available < 7 ? 0 : CH_ZLIB_ERR_DATA;
+            uint32_t repeat = 1, extra = 0;
+            uint8_t value = (uint8_t)sym;
+            if (sym >= 16u) {
+                if (!ch_br_read_bits(br, sym == 16u ? 2 : sym == 17u ? 3 : 7, &extra)) return 0;
+                repeat = extra + (sym == 18u ? 11u : 3u);
+                if (sym == 16u && index == 0) return CH_ZLIB_ERR_DATA;
+                value = sym == 16u ? lengths[index - 1] : 0;
+            }
+            if (index + repeat > total) return CH_ZLIB_ERR_DATA;
+            while (repeat-- > 0) lengths[index++] = value;
+        }
+        if (lengths[256] == 0) return CH_ZLIB_ERR_DATA;
+        memcpy(s->lengths, lengths, total);
+        s->litCount = (uint16_t)(lit + 257u);
+        s->distCount = (uint16_t)(dist + 1u);
+        s->phase = CH_INF_CODES;
+    } else {
+        return CH_ZLIB_ERR_DATA;
+    }
+    s->isLastBlock = isLast;
+    return 1;
+}
+
+/* Reads symbols until the block ends (1), the input ends (0), or out has limit bytes (0). */
+static int32_t ch_inf_stream_codes(ChInflateStream *s, ChBitReader *br, ChByteBuf *out, size_t limit) {
+    ChInfTree lit, dist;
+    if (s->litCount > 288u || s->distCount > 32u) return CH_ZLIB_ERR_DATA;
+    if (ch_inf_build_tree(&lit, s->lengths, s->litCount, 1) != CH_ZLIB_OK) return CH_ZLIB_ERR_DATA;
+    if (ch_inf_build_tree(&dist, s->lengths + s->litCount, s->distCount, 1) != CH_ZLIB_OK) return CH_ZLIB_ERR_DATA;
+    while (out->len < limit) {
+        /* A symbol of a match has at most 48 bits. If they are not complete, the next call starts here. */
+        ch_br_refill(br);
+        ChBitReader start = *br;
+        uint16_t sym = 0, dSym = 0;
+        uint32_t extra = 0, dExtra = 0;
+        if (!ch_inf_decode_sym(br, &lit, &sym)) {
+            if (start.bitcnt >= CH_INF_MAX_BITS) return CH_ZLIB_ERR_DATA;
+            *br = start;
+            return 0;
+        }
+        if (sym < 256u) {
+            int32_t st = ch_buf_push_byte(out, (uint8_t)sym);
+            if (st != CH_ZLIB_OK) return st;
+            continue;
+        }
+        if (sym == 256u) return 1;
+        if (sym > 285u) return CH_ZLIB_ERR_DATA;
+        int hasBits = ch_br_read_bits(br, CH_LEN_EXTRA[sym - 257u], &extra);
+        int available = br->bitcnt;
+        if (hasBits && !ch_inf_decode_sym(br, &dist, &dSym)) {
+            if (available >= CH_INF_MAX_BITS) return CH_ZLIB_ERR_DATA;
+            hasBits = 0;
+        }
+        if (hasBits && dSym >= 30u) return CH_ZLIB_ERR_DATA;
+        if (!hasBits || !ch_br_read_bits(br, CH_DIST_EXTRA[dSym], &dExtra)) {
+            *br = start;
+            return 0;
+        }
+        size_t length = (size_t)CH_LEN_BASE[sym - 257u] + extra, distance = (size_t)CH_DIST_BASE[dSym] + dExtra;
+        if (distance > out->len) return CH_ZLIB_ERR_DATA;
+        int32_t st = ch_buf_reserve(out, length);
+        if (st != CH_ZLIB_OK) return st;
+        uint8_t *dst = out->data + out->len;
+        const uint8_t *from = dst - distance;
+        for (size_t k = 0; k < length; k++) dst[k] = from[k];
+        out->len += length;
+    }
+    return 0;
+}
+
+/* One step of a header of zlib or gzip, or of a trailer, with one byte of input. */
+static int32_t ch_inf_stream_byte(ChInflateStream *s, uint8_t byte) {
+    if (s->phase != CH_INF_TRAILER && s->phase != CH_INF_HEADER_CRC) s->headerCrc = ch_zlib_crc32(s->headerCrc, &byte, 1u);
+    switch (s->phase) {
+        case CH_INF_HEADER:
+            s->field[s->count++ & 7u] = byte;
+            if (s->format == CH_ZLIB_ZLIB) {
+                if (s->count < 2u) return CH_ZLIB_OK;
+                if ((s->field[0] & 0x0Fu) != 8u || (s->field[0] >> 4) > 7u) return CH_ZLIB_ERR_DATA;
+                if ((((uint32_t)s->field[0] << 8) | byte) % 31u != 0u || (byte & 0x20u) != 0u) return CH_ZLIB_ERR_DATA;
+                s->phase = CH_INF_BLOCK;
+                return CH_ZLIB_OK;
+            }
+            if (s->count == 4u) {
+                if (s->field[0] != 0x1Fu || s->field[1] != 0x8Bu || s->field[2] != 8u || (byte & 0xE0u) != 0u) return CH_ZLIB_ERR_DATA;
+                s->flags = byte;
+            }
+            if (s->count < 10u) return CH_ZLIB_OK;
+            break;
+        case CH_INF_EXTRA_LENGTH:
+            s->field[s->count++ & 7u] = byte;
+            if (s->count < 2u) return CH_ZLIB_OK;
+            s->count = (uint32_t)s->field[0] | ((uint32_t)byte << 8);
+            s->flags &= ~0x04u;
+            if (s->count == 0) break;
+            s->phase = CH_INF_EXTRA;
+            return CH_ZLIB_OK;
+        case CH_INF_EXTRA:
+            if (--s->count > 0) return CH_ZLIB_OK;
+            break;
+        case CH_INF_NAME:
+        case CH_INF_COMMENT:
+            if (byte != 0) return CH_ZLIB_OK;
+            s->flags &= s->phase == CH_INF_NAME ? ~0x08u : ~0x10u;
+            break;
+        case CH_INF_HEADER_CRC:
+            s->field[s->count++ & 7u] = byte;
+            if (s->count < 2u) return CH_ZLIB_OK;
+            if (((uint32_t)s->field[0] | ((uint32_t)byte << 8)) != (s->headerCrc & 0xFFFFu)) return CH_ZLIB_ERR_DATA;
+            s->flags &= ~0x02u;
+            break;
+        default: { /* CH_INF_TRAILER */
+            uint32_t size = s->format == CH_ZLIB_ZLIB ? 4u : 8u;
+            s->field[s->count++ & 7u] = byte;
+            if (s->count < size) return CH_ZLIB_OK;
+            uint32_t checksum = 0, total = 0;
+            for (uint32_t i = 0; i < 4u; i++) {
+                checksum |= (uint32_t)s->field[i] << (size == 4u ? 24u - 8u * i : 8u * i);
+                total |= (uint32_t)s->field[4u + i] << (8u * i);
+            }
+            if (checksum != s->checksum || (size == 8u && total != s->total)) return CH_ZLIB_ERR_DATA;
+            s->phase = CH_INF_END;
+            return CH_ZLIB_OK;
+        }
+    }
+    /* The next field of the gzip header */
+    s->count = 0;
+    s->phase = (s->flags & 0x04u) ? CH_INF_EXTRA_LENGTH : (s->flags & 0x08u) ? CH_INF_NAME
+        : (s->flags & 0x10u) ? CH_INF_COMMENT : (s->flags & 0x02u) ? CH_INF_HEADER_CRC : CH_INF_BLOCK;
+    return CH_ZLIB_OK;
+}
+
+/* Adds the output after `counted` to the checksum. */
+static size_t ch_inf_stream_count(ChInflateStream *s, const ChByteBuf *out, size_t counted) {
+    if (out->len > counted) {
+        size_t n = out->len - counted;
+        if (s->format == CH_ZLIB_ZLIB) s->checksum = ch_zlib_adler32(s->checksum, out->data + counted, n);
+        else if (s->format == CH_ZLIB_GZIP) s->checksum = ch_zlib_crc32(s->checksum, out->data + counted, n);
+        s->total += (uint32_t)(n & 0xFFFFFFFFu);
+    }
+    return out->len;
+}
+
+/* The phase after the end of a block. The checksum must be ready before the trailer. */
+static size_t ch_inf_stream_end_block(ChInflateStream *s, ChBitReader *br, const ChByteBuf *out, size_t counted) {
+    s->count = 0;
+    s->phase = CH_INF_BLOCK;
+    if (!s->isLastBlock) return counted;
+    ch_br_align_byte(br);
+    s->phase = s->format == CH_ZLIB_RAW ? CH_INF_END : CH_INF_TRAILER;
+    return ch_inf_stream_count(s, out, counted);
+}
+
+int32_t ch_inflate_stream_push(
+    void *state,
+    const uint8_t *src,
+    size_t len,
+    size_t maxOutput,
+    size_t *consumed,
+    uint8_t **outBuf,
+    size_t *outLen
+) {
+    ChInflateStream *s = (ChInflateStream *)state;
+    *outBuf = NULL;
+    *outLen = 0;
+    *consumed = 0;
+    if (s->windowLen > CH_DEF_WIN_SIZE || s->pendingLen > sizeof(s->pending) || s->bitcnt > 7u) return CH_ZLIB_ERR_PARAM;
+
+    /* The input starts with the bytes that the last call did not use. */
+    uint8_t *joined = NULL;
+    const uint8_t *in = src;
+    size_t inLen = len;
+    if (s->pendingLen > 0) {
+        inLen = (size_t)s->pendingLen + len;
+        joined = (uint8_t *)malloc(inLen);
+        if (!joined) return CH_ZLIB_ERR_MEM;
+        memcpy(joined, s->pending, s->pendingLen);
+        if (len > 0) memcpy(joined + s->pendingLen, src, len);
+        in = joined;
+    }
+    ChBitReader br = { in, in + inLen, s->bitbuf, (int)s->bitcnt };
+    ChByteBuf out = { NULL, 0, 0, 0 };
+    int32_t st = ch_buf_push_bytes(&out, s->window, s->windowLen);
+    size_t base = s->windowLen, counted = base;
+    size_t limit = base + maxOutput;
+
+    while (st == CH_ZLIB_OK && out.len < limit) {
+        if (s->phase == CH_INF_END) {
+            ch_br_rewind_unused_bytes(&br);
+            if (br.in == br.inEnd) break;
+            /* A gzip file can have more members. All other bytes are an error. */
+            if (s->format != CH_ZLIB_GZIP || br.in[0] != 0x1Fu) {
+                st = CH_ZLIB_ERR_DATA;
+                break;
+            }
+            s->phase = CH_INF_HEADER;
+            s->count = s->flags = s->headerCrc = s->checksum = s->total = 0;
+        } else if (s->phase < CH_INF_BLOCK || s->phase == CH_INF_TRAILER) {
+            uint32_t byte = 0;
+            if (!ch_br_read_bits(&br, 8, &byte)) break;
+            st = ch_inf_stream_byte(s, (uint8_t)byte);
+        } else if (s->phase == CH_INF_STORED) {
+            ch_br_rewind_unused_bytes(&br);
+            size_t n = (size_t)(br.inEnd - br.in);
+            if (n > s->count) n = s->count;
+            if (n > limit - out.len) n = limit - out.len;
+            if (n == 0 && s->count > 0) break;
+            st = ch_buf_push_bytes(&out, br.in, n);
+            br.in += n;
+            s->count -= (uint32_t)n;
+            if (s->count == 0) counted = ch_inf_stream_end_block(s, &br, &out, counted);
+        } else if (s->phase == CH_INF_BLOCK) {
+            ChBitReader start = br;
+            int32_t result = ch_inf_stream_block(s, &br);
+            if (result < 0) st = result;
+            if (result == 0) {
+                br = start;
+                break;
+            }
+        } else {
+            int32_t result = ch_inf_stream_codes(s, &br, &out, limit);
+            if (result < 0) st = result;
+            if (result == 0) break;
+            if (result == 1) counted = ch_inf_stream_end_block(s, &br, &out, counted);
+        }
+    }
+
+    if (st == CH_ZLIB_OK) ch_inf_stream_count(s, &out, counted);
+    /* The reader takes whole bytes in advance. The next call gets them again. */
+    br.in -= br.bitcnt >> 3;
+    br.bitcnt &= 7;
+    br.bitbuf &= (1ULL << br.bitcnt) - 1ULL;
+    size_t rest = (size_t)(br.inEnd - br.in);
+    if (st == CH_ZLIB_OK) {
+        /* With a full output, the caller gives the rest again. Else the rest is the start of a header. */
+        int isFull = out.len >= limit;
+        if (isFull) {
+            size_t taken = inLen - rest;
+            if (taken < s->pendingLen) {
+                memmove(s->pending, s->pending + taken, s->pendingLen - taken);
+                s->pendingLen -= (uint32_t)taken;
+            } else {
+                *consumed = taken - s->pendingLen;
+                s->pendingLen = 0;
+            }
+        } else if (rest > sizeof(s->pending)) {
+            st = CH_ZLIB_ERR_DATA;
+        } else {
+            if (rest > 0) memcpy(s->pending, br.in, rest);
+            s->pendingLen = (uint32_t)rest;
+            *consumed = len;
+        }
+        s->bitbuf = br.bitbuf;
+        s->bitcnt = (uint32_t)br.bitcnt;
+    }
+    free(joined);
+    if (st != CH_ZLIB_OK) {
+        free(out.data);
+        return st;
+    }
+    size_t keep = out.len < CH_DEF_WIN_SIZE ? out.len : CH_DEF_WIN_SIZE;
+    if (keep > 0) memcpy(s->window, out.data + out.len - keep, keep);
+    s->windowLen = (uint32_t)keep;
+    size_t produced = out.len - base;
+    if (produced > 0) memmove(out.data, out.data + base, produced);
+    *outBuf = out.data;
+    *outLen = produced;
+    return CH_ZLIB_OK;
+}
+
+int32_t ch_inflate_stream_is_complete(const void *state) {
+    const ChInflateStream *s = (const ChInflateStream *)state;
+    return s->phase == CH_INF_END && s->pendingLen == 0 ? 1 : 0;
 }

@@ -1,6 +1,7 @@
 import CChamoisABI
 import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
+@_spi(ChamoisInternal) import ChamoisWeb
 import Foundation
 
 // MARK: - Public Worker Configuration & Fork Template
@@ -274,6 +275,7 @@ public enum JSWorkers {
     public static func install(on vm: JSVM, options: JSWorkerOptions = .default) throws {
         setWorkerOptions(options, for: vm)
         try vm.withBoundary {
+            try vm.installWebEventGlobals()
             try installMessagePrimitives(on: vm)
             try installWebWorkerGlobal(on: vm)
         }
@@ -290,6 +292,7 @@ public enum JSWorkers {
     public static func installLazily(on vm: JSVM, options: JSWorkerOptions = .default) throws {
         setWorkerOptions(options, for: vm)
         try vm.withBoundary {
+            try vm.installWebEventGlobals()
             var names: [String] = []
             if !vm.isTruthy(vm.getGlobal(primitivesInstalledKey)) { names += primitiveGlobalNames }
             if !vm.isTruthy(vm.getGlobal(webWorkerInstalledKey)) { names += workerGlobalNames }
@@ -315,10 +318,20 @@ public enum JSWorkers {
     private static let primitiveExportsKey = "__ch_worker_primitive_exports"
     private static let webWorkerExportsKey = "__ch_web_worker_exports"
     private static let primitiveGlobalNames = [
-        "MessageEvent", "ErrorEvent", "MessagePort", "MessageChannel", "BroadcastChannel",
+        "MessagePort", "MessageChannel", "BroadcastChannel",
         "__ch_attachMessagePort", "__ch_receiveMessageOnPort",
     ]
     private static let workerGlobalNames = ["Worker"]
+
+    /// Gives the object at the temp root the original event classes with these names.
+    private static func setEventClasses(_ names: [String], on object: Int, _ vm: JSVM) throws {
+        try vm.installWebEventGlobals()
+        for name in names {
+            // The first read of a class makes it, which can move the object.
+            let eventClass = vm.webEventClass(name)
+            try vm.setProperty(vm.tempRoot(at: object), atomId: vm.internAtom(name), value: eventClass)
+        }
+    }
 
     /// Assigns each property of `exports` in `names` to the global of the same name.
     private static func assignGlobals(_ names: [String], from exports: JSValue, on vm: JSVM) throws {
@@ -372,45 +385,27 @@ public enum JSWorkers {
         try def("bcClose", 1, "chamois.worker.bcClose", bcCloseFn)
         try def("bcSetRef", 2, "chamois.worker.bcSetRef", bcSetRefFn)
 
+        try setEventClasses(["Event", "EventTarget", "MessageEvent"], on: bMark, vm)
+
         let factory = try vm.evaluate("""
         (function installMessagePrimitives(native) {
-            class MessageEvent {
-                constructor(type, init) {
-                    var o = init || {};
-                    this.type = String(type || "message");
-                    this.data = o.data !== undefined ? o.data : null;
-                    this.origin = o.origin !== undefined ? String(o.origin) : "";
-                    this.lastEventId = o.lastEventId !== undefined ? String(o.lastEventId) : "";
-                    this.source = o.source !== undefined ? o.source : null;
-                    this.ports = Array.isArray(o.ports) ? o.ports.slice() : [];
-                }
-            }
+            var { Event, EventTarget, MessageEvent } = native;
 
-            class ErrorEvent {
-                constructor(type, init) {
-                    var o = init || {};
-                    this.type = String(type || "error");
-                    this.message = o.message !== undefined ? String(o.message) : "";
-                    this.filename = o.filename !== undefined ? String(o.filename) : "";
-                    this.lineno = typeof o.lineno === "number" ? o.lineno : 0;
-                    this.colno = typeof o.colno === "number" ? o.colno : 0;
-                    this.error = o.error !== undefined ? o.error : null;
-                }
-            }
-
-            // Lightweight dual EventTarget + Node EventEmitter-compatible MessagePort.
-            class MessagePort {
+            // An EventTarget that also has the functions of the EventEmitter of Node.js.
+            class MessagePort extends EventTarget {
                 constructor(portId) {
+                    super();
                     this.__ch_portId = typeof portId === "number" ? portId : 0;
                     this._started = false;
                     this._closed = false;
                     this._refed = false;
                     this._onmessage = null;
                     this._onmessageerror = null;
-                    this._domListeners = Object.create(null);
                     this._nodeListeners = Object.create(null);
+                    var self = this;
+                    super.addEventListener("message", function(ev) { if (self._onmessage) self._onmessage.call(self, ev); });
+                    super.addEventListener("messageerror", function(ev) { if (self._onmessageerror) self._onmessageerror.call(self, ev); });
                     if (this.__ch_portId > 0) {
-                        var self = this;
                         native.portAttach(this.__ch_portId, function(payload, isErr) {
                             self._deliver(payload, isErr);
                         }, false);
@@ -419,32 +414,9 @@ public enum JSWorkers {
 
                 _deliver(payload, isErr) {
                     if (this._closed || !this.__ch_portId) return;
-                    if (isErr) {
-                        var evErr = new MessageEvent("messageerror", { data: payload });
-                        if (typeof this._onmessageerror === "function") {
-                            this._onmessageerror.call(this, evErr);
-                        }
-                        this._dispatchDom("messageerror", evErr);
-                        this._emitNode("messageerror", payload);
-                        return;
-                    }
-                    var ev = new MessageEvent("message", { data: payload });
-                    if (typeof this._onmessage === "function") {
-                        this._onmessage.call(this, ev);
-                    }
-                    this._dispatchDom("message", ev);
-                    this._emitNode("message", payload);
-                }
-
-                _dispatchDom(type, ev) {
-                    var list = this._domListeners[type];
-                    if (!list || list.length === 0) return;
-                    var snap = list.slice();
-                    for (var i = 0; i < snap.length; i++) {
-                        var item = snap[i];
-                        if (item.once) this.removeEventListener(type, item.fn);
-                        item.fn.call(this, ev);
-                    }
+                    var type = isErr ? "messageerror" : "message";
+                    this.dispatchEvent(new MessageEvent(type, { data: payload }));
+                    this._emitNode(type, payload);
                 }
 
                 _emitNode(type, arg) {
@@ -494,7 +466,7 @@ public enum JSWorkers {
                     var pid = this.__ch_portId;
                     this.__ch_portId = 0;
                     if (pid > 0) native.portClose(pid);
-                    this._dispatchDom("close", { type: "close" });
+                    this.dispatchEvent(new Event("close"));
                     this._emitNode("close");
                 }
 
@@ -518,23 +490,6 @@ public enum JSWorkers {
                         native.portSetRef(this.__ch_portId, false);
                     }
                     return this;
-                }
-
-                addEventListener(type, fn, opts) {
-                    if (typeof fn !== "function") return;
-                    var t = String(type);
-                    var once = Boolean(opts && typeof opts === "object" && opts.once);
-                    if (!this._domListeners[t]) this._domListeners[t] = [];
-                    this._domListeners[t].push({ fn: fn, once: once });
-                }
-
-                removeEventListener(type, fn) {
-                    var t = String(type);
-                    var list = this._domListeners[t];
-                    if (!list) return;
-                    for (var i = list.length - 1; i >= 0; i--) {
-                        if (list[i].fn === fn) { list.splice(i, 1); break; }
-                    }
                 }
 
                 on(type, fn) {
@@ -596,25 +551,16 @@ public enum JSWorkers {
                 }
             }
 
-            class BroadcastChannel {
+            class BroadcastChannel extends EventTarget {
                 constructor(name) {
+                    super();
                     this.name = String(name);
                     this._closed = false;
                     this._onmessage = null;
-                    this._listeners = Object.create(null);
                     var self = this;
+                    super.addEventListener("message", function(ev) { if (self._onmessage) self._onmessage.call(self, ev); });
                     this._bcId = native.bcOpen(this.name, function(data) {
-                        if (self._closed) return;
-                        var ev = new MessageEvent("message", { data: data });
-                        if (typeof self._onmessage === "function") self._onmessage.call(self, ev);
-                        var list = self._listeners["message"];
-                        if (list && list.length > 0) {
-                            var snap = list.slice();
-                            for (var i = 0; i < snap.length; i++) {
-                                if (snap[i].once) self.removeEventListener("message", snap[i].fn);
-                                snap[i].fn.call(self, ev);
-                            }
-                        }
+                        if (!self._closed) self.dispatchEvent(new MessageEvent("message", { data: data }));
                     });
                 }
 
@@ -653,32 +599,17 @@ public enum JSWorkers {
                     return this;
                 }
 
-                addEventListener(type, fn, opts) {
-                    if (typeof fn !== "function") return;
-                    var t = String(type);
-                    var once = Boolean(opts && typeof opts === "object" && opts.once);
-                    if (!this._listeners[t]) this._listeners[t] = [];
-                    this._listeners[t].push({ fn: fn, once: once });
-                    if (t === "message" && !this._closed && this._bcId) native.bcSetRef(this._bcId, true);
-                }
-
-                removeEventListener(type, fn) {
-                    var t = String(type);
-                    var list = this._listeners[t];
-                    if (!list) return;
-                    for (var i = list.length - 1; i >= 0; i--) {
-                        if (list[i].fn === fn) { list.splice(i, 1); break; }
-                    }
+                addEventListener(type, listener, options) {
+                    super.addEventListener(type, listener, options);
+                    if (String(type) === "message" && !this._closed && this._bcId) native.bcSetRef(this._bcId, true);
                 }
             }
 
-            [MessageEvent, ErrorEvent, MessagePort, MessageChannel, BroadcastChannel].forEach(function (cls) {
+            [MessagePort, MessageChannel, BroadcastChannel].forEach(function (cls) {
                 Object.defineProperty(cls.prototype, Symbol.toStringTag, { value: cls.name, configurable: true });
             });
 
             var exports = {};
-            exports.MessageEvent = MessageEvent;
-            exports.ErrorEvent = ErrorEvent;
             exports.MessagePort = MessagePort;
             exports.MessageChannel = MessageChannel;
             exports.BroadcastChannel = BroadcastChannel;
@@ -730,10 +661,15 @@ public enum JSWorkers {
         try def("terminate", 2, "chamois.worker.terminate", workerTerminateFn)
         try def("setRef", 2, "chamois.worker.setRef", workerSetRefFn)
 
+        try setEventClasses(["EventTarget", "ErrorEvent", "MessageEvent"], on: bMark, vm)
+
         let factory = try vm.evaluate("""
         (function installWebWorker(native) {
-            class Worker {
+            var { EventTarget, ErrorEvent, MessageEvent } = native;
+
+            class Worker extends EventTarget {
                 constructor(scriptURL, options) {
+                    super();
                     var o = options || {};
                     var spec = (scriptURL && typeof scriptURL === "object" && typeof scriptURL.href === "string")
                         ? scriptURL.href
@@ -741,22 +677,23 @@ public enum JSWorkers {
                     this.onmessage = null;
                     this.onerror = null;
                     this.onmessageerror = null;
-                    this._listeners = Object.create(null);
                     this._terminated = false;
                     this._exited = false;
                     this._port = null;
                     var self = this;
+                    ["message", "error", "messageerror"].forEach(function(type) {
+                        self.addEventListener(type, function(ev) {
+                            var handler = self["on" + type];
+                            if (typeof handler === "function") handler.call(self, ev);
+                        });
+                    });
 
                     var info = native.spawn(spec, o, function(kind, a, b, c) {
                         if (kind === "error") {
                             var errObj = new Error(b || "Worker error");
                             errObj.name = a || "Error";
                             if (c) errObj.stack = c;
-                            var ev = new ErrorEvent("error", { message: errObj.message, error: errObj });
-                            if (typeof self.onerror === "function") {
-                                self.onerror.call(self, ev);
-                            }
-                            self._dispatch("error", ev);
+                            self.dispatchEvent(new ErrorEvent("error", { message: errObj.message, error: errObj }));
                         } else if (kind === "exit") {
                             self._exited = true;
                             if (self._port) self._port._closeAfterDrain();
@@ -768,30 +705,13 @@ public enum JSWorkers {
                     this._forkedFromCheckpoint = Boolean(info.forkedFromCheckpoint);
                     this._port = globalThis.__ch_attachMessagePort(info.mainPortId);
                     this._port.onmessage = function(ev) {
-                        if (self._terminated) return;
-                        if (typeof self.onmessage === "function") {
-                            self.onmessage.call(self, ev);
-                        }
-                        self._dispatch("message", ev);
+                        if (!self._terminated) self.dispatchEvent(new MessageEvent("message", { data: ev.data }));
                     };
                     this._port.onmessageerror = function(ev) {
-                        if (typeof self.onmessageerror === "function") {
-                            self.onmessageerror.call(self, ev);
-                        }
-                        self._dispatch("messageerror", ev);
+                        self.dispatchEvent(new MessageEvent("messageerror", { data: ev.data }));
                     };
                     // Main port does not keep parent alive separately; the Worker handle itself refs parentLoop.
                     this._port.unref();
-                }
-
-                _dispatch(type, ev) {
-                    var list = this._listeners[type];
-                    if (!list || list.length === 0) return;
-                    var snap = list.slice();
-                    for (var i = 0; i < snap.length; i++) {
-                        if (snap[i].once) this.removeEventListener(type, snap[i].fn);
-                        snap[i].fn.call(this, ev);
-                    }
                 }
 
                 postMessage(message, transfer) {
@@ -805,23 +725,6 @@ public enum JSWorkers {
                     if (this._port) this._port.close();
                     if (this._workerId) {
                         native.terminate(this._workerId, null);
-                    }
-                }
-
-                addEventListener(type, fn, opts) {
-                    if (typeof fn !== "function") return;
-                    var t = String(type);
-                    var once = Boolean(opts && typeof opts === "object" && opts.once);
-                    if (!this._listeners[t]) this._listeners[t] = [];
-                    this._listeners[t].push({ fn: fn, once: once });
-                }
-
-                removeEventListener(type, fn) {
-                    var t = String(type);
-                    var list = this._listeners[t];
-                    if (!list) return;
-                    for (var i = list.length - 1; i >= 0; i--) {
-                        if (list[i].fn === fn) { list.splice(i, 1); break; }
                     }
                 }
 

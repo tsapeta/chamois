@@ -395,6 +395,7 @@ struct NetworkingTLSTests {
         async function runWSExchange(url, opts) {
             return await new Promise((resolve, reject) => {
                 const ws = opts !== undefined ? new WebSocket(url, opts) : new WebSocket(url);
+                ws.binaryType = "arraybuffer";
                 const msgs = [];
                 let openProto = "";
                 ws.addEventListener("open", () => {

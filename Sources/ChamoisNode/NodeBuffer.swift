@@ -108,10 +108,21 @@ enum NodeBuffer {
         try NodeHelper.setProp(on: vm.tempRoot(at: constIdx), name: "MAX_LENGTH", value: .number(Double(Int32.max)), vm: vm)
         try NodeHelper.setProp(on: vm.tempRoot(at: constIdx), name: "MAX_STRING_LENGTH", value: .number(536_870_888), vm: vm)
         try NodeHelper.setProp(on: vm.tempRoot(at: modIdx), name: "constants", value: vm.tempRoot(at: constIdx), vm: vm)
+        // The VM makes the classes of the Web globals at their first use.
+        let getters: [(String, NativeFunction)] = [("Blob", blobGetter), ("File", fileGetter)]
+        for (name, getter) in getters where vm.hasPropertyIn(.object(vm.globalObject), key: name) {
+            try NodeHelper.defineGetter(
+                on: vm.tempRoot(at: modIdx), name: name, snapshotKey: "chamois.node.buffer.\(name)", vm: vm, getter)
+        }
         return vm.tempRoot(at: modIdx)
     }
 
+    private static func blobGetter(vm: JSVM, this: JSValue, arguments: UnsafeBufferPointer<JSValue>) throws -> JSValue { vm.getGlobal("Blob") }
+    private static func fileGetter(vm: JSVM, this: JSValue, arguments: UnsafeBufferPointer<JSValue>) throws -> JSValue { vm.getGlobal("File") }
+
     static func registerSnapshotFunctions(into map: inout [String: NativeFunction]) {
+        map["chamois.node.buffer.Blob"] = blobGetter
+        map["chamois.node.buffer.File"] = fileGetter
         map["chamois.node.buffer.Buffer"] = bufferCallFn
         map["chamois.node.buffer.from"] = bufferFromFn
         map["chamois.node.buffer.alloc"] = bufferAllocFn
