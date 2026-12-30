@@ -749,7 +749,10 @@ public final class MappedBytecodeImage: @unchecked Sendable {
                     throw BytecodeFileError.truncated
                 }
             } else {
-                guard UInt64(desc.codeWordOffset) < UInt64(totalCodeBytes) else {
+                // The shortest form has 32 instructions in 3 bytes. The limit keeps a damaged file from
+                // making the VM allocate memory for code that the file cannot contain.
+                guard UInt64(desc.codeWordOffset) < UInt64(totalCodeBytes),
+                      UInt64(desc.codeLen) <= (UInt64(totalCodeBytes) - UInt64(desc.codeWordOffset)) * 11 else {
                     throw BytecodeFileError.truncated
                 }
             }

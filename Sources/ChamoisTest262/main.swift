@@ -20,6 +20,7 @@ import ucrt
 let debugStatementsMode = CommandLine.arguments.contains("--debug-statements")
     || CommandLine.arguments.contains("--debug-hook")
 let debugHookMode = CommandLine.arguments.contains("--debug-hook")
+let mappedMode = CommandLine.arguments.contains("--mapped")
 
 /// `--nursery-kb <n>`: the nursery size of each test VM, in KiB (the default is 4,096). A small
 /// nursery makes minor GCs run at many more points of a test. This finds code that keeps a heap
@@ -69,7 +70,9 @@ enum TestVMSource: String {
     }
 
     private static func newVM() -> JSVM {
-        JSVM(nurseryBytes: testNurseryBytes(default: 4 * 1024 * 1024), oldSemiSpaceBytes: 32 * 1024 * 1024)
+        JSVM(
+            nurseryBytes: testNurseryBytes(default: 4 * 1024 * 1024), oldSemiSpaceBytes: 32 * 1024 * 1024,
+            configuration: JSVMConfiguration(skipBytecodeChecksum: mappedMode))
     }
 
     static func make() throws -> JSVM {
@@ -84,6 +87,13 @@ enum TestVMSource: String {
             return vm
         }
     }
+}
+
+/// Loads a test script or module, from a `.chbc` image when `mapped` is true.
+func loadTestCode(_ module: BytecodeModule, sourceURL: String, mapped: Bool, on vm: JSVM) throws -> LoadedModule {
+    guard mapped else { return try vm.loadModule(module, sourceURL: sourceURL) }
+    let image = try module.serialized().withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: false) }
+    return try vm.loadMappedModule(image, sourceURL: sourceURL)
 }
 
 /// The nursery size of a test VM whose default size is `defaultBytes`.
@@ -1222,7 +1232,7 @@ final class Test262ModuleLoader {
             try vm.arrayPush(arrayVal: vm.getRoot(impArrPin), element: vm.getRoot(nsToPass))
         }
 
-        let loaded = try vm.loadModule(compiled.bytecode, sourceURL: st.path)
+        let loaded = try loadTestCode(compiled.bytecode, sourceURL: st.path, mapped: mappedMode, on: vm)
         let execFn = try vm.run(loaded)
         let execPin = vm.pinRoot(execFn)
         defer { vm.unpinRoot(execPin) }
@@ -1580,9 +1590,7 @@ func runSingleTest(
         } else if let bc {
             let canonicalPath = URL(fileURLWithPath: path).standardizedFileURL.path
             // Linked AOT code attaches only to file-mapped modules.
-            let loaded = try linkedAOT
-                ? vm.loadMappedModule(bc.serialized().withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: false) }, sourceURL: canonicalPath)
-                : vm.loadModule(bc, sourceURL: canonicalPath)
+            let loaded = try loadTestCode(bc, sourceURL: canonicalPath, mapped: linkedAOT || mappedMode, on: vm)
             if useAOT {
                 let sym = "t262_" + String(abs(relPath.hashValue))
                 let lib = try ClangAOTDriver.compileAndLoad(bc, options: AOTEmitOptions(symbolPrefix: sym, linked: linkedAOT))
@@ -1708,6 +1716,10 @@ while argIdx < args.count {
     case "--aot-linked":
         useAOT = true
         linkedAOT = true
+    case "--mapped":
+        // Loads the test scripts and modules from `.chbc` images with trusted bytecode, like a release
+        // app. Read by `mappedMode`.
+        break
     case "--jit":
         useJIT = true
     case "--fuel":

@@ -13,7 +13,7 @@
 Chamois is a Swift-native JavaScript and TypeScript engine that is designed to run without a JIT, targeting Swift 6 on macOS 14+, iOS 17+, Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`) with zero external SwiftPM dependencies.
 
 It combines four layers:
-- Ahead-of-time register bytecode (`.chbc` v2, zero-copy file-mapped)
+- Ahead-of-time register bytecode (`.chbc` v4, file-mapped, with code that the VM decodes at the first call)
 - A handwritten C11 bytecode interpreter (`preserve_none` + `musttail` on Apple/Linux, computed-goto on Windows)
 - Selective GNU C11 native AOT compilation (dynamic `.dylib`/`.so`/`.dll` and App Store-safe static `.a` archives)
 - A zero-copy Swift 6 interop seam (`JSRecord`, `JSClass`, `~Copyable` lifetime views, and native `async`/`await` <-> JS `Promise` bridging)

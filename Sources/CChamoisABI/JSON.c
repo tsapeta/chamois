@@ -377,6 +377,7 @@ typedef struct {
     uint32_t pos;
     uint32_t depth;
     uint32_t dictShapes;   /* the shapes that host->releaseShapes must release */
+    uint64_t tplLost;      /* bytes of nested values that templates parsed for nothing (jp_templates_pay) */
 
     /* GC-rooted value stack synced with vm->cTempRoots.
      * roots[0] is ALWAYS the input JSON string value! */
@@ -1458,10 +1459,16 @@ static __attribute__((noinline)) void jp_materialize_local_roots(
 
 static int jp_parse_object(JsonParser *p, uint64_t *outVal);
 
+/* A template that does not match after a nested value makes the parser read that value again, and each
+ * level can do that. Without a limit, the time grows exponentially with the depth of the text. */
+static inline int jp_templates_pay(const JsonParser *p) {
+    return p->tplLost <= (uint64_t)p->len + 4096u;
+}
+
 /*
- * Fast object-template parser: matches a full sequence of 1..12 raw keys (<= 16 bytes each)
+ * Fast object-template parser: matches a full sequence of 1..16 raw keys (<= 16 bytes each)
  * in CPU registers with zero hash lookups, zero root-stack traffic, and one inline nursery bump.
- * Falls back cleanly to general jp_parse_object on any mismatch, whitespace, float, escape, or GC.
+ * Falls back cleanly to general jp_parse_object on any mismatch, whitespace, escape, or GC.
  * Returns 1 on hit, 0 on fallback miss (p->pos restored), -1 on hard syntax/OOM error.
  */
 static __attribute__((noinline)) int jp_parse_object_template(
@@ -1475,6 +1482,7 @@ static __attribute__((noinline)) int jp_parse_object_template(
     uint32_t pos = objContentPos;
     uint32_t startEpoch = p->cache->valStrEpoch;
     uint32_t propCount = (uint32_t)tpl->propCount;
+    uint32_t nestedEnd = objContentPos;   /* the end of the last nested value */
     uint32_t svs[CH_JSON_TPL_MAX_KEYS];
 
     for (uint32_t k = 0; k < propCount; k++) {
@@ -1637,6 +1645,7 @@ static __attribute__((noinline)) int jp_parse_object_template(
             if (!jp_parse_array(p, &val)) {
                 return (p->status != CH_JSON_OK) ? -1 : 0;
             }
+            nestedEnd = p->pos;
             if (__builtin_expect(p->cache->valStrEpoch != startEpoch, 0)) goto miss;
             s = p->src;
             pos = p->pos;
@@ -1647,6 +1656,7 @@ static __attribute__((noinline)) int jp_parse_object_template(
             if (!jp_parse_object(p, &val)) {
                 return (p->status != CH_JSON_OK) ? -1 : 0;
             }
+            nestedEnd = p->pos;
             if (__builtin_expect(p->cache->valStrEpoch != startEpoch, 0)) goto miss;
             s = p->src;
             pos = p->pos;
@@ -1689,6 +1699,7 @@ static __attribute__((noinline)) int jp_parse_object_template(
     return 1;
 
 miss:
+    p->tplLost += nestedEnd - objContentPos;
     p->pos = objContentPos;
     return 0;
 }
@@ -1704,7 +1715,7 @@ static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
     }
 
     if (__builtin_expect(p->depth < CH_JSON_TPL_DEPTHS && !p->vm->gcStress, 1)) {
-        for (uint32_t way = 0u; way < CH_JSON_TPL_WAYS; way++) {
+        for (uint32_t way = 0u; way < CH_JSON_TPL_WAYS && jp_templates_pay(p); way++) {
             const ChJsonObjTemplate *tpl = &p->cache->objTpl[p->depth][way];
             if (!tpl->valid) continue;
             int tr = jp_parse_object_template(p, tpl, p->pos, outVal);
@@ -2236,6 +2247,7 @@ int32_t ch_json_parse(
     p.pos = 0;
     p.depth = 0;
     p.dictShapes = 0;
+    p.tplLost = 0u;
     uint8_t borrowedCacheRoots = 0;
     if (!cache->rootsInUse) {
         cache->rootsInUse = 1;

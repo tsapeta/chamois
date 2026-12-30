@@ -335,6 +335,24 @@ struct CompactBytecodeTests {
         }
     }
 
+    @Test("v4 images with a function that is longer than the file throw an error before they allocate its code")
+    func codeLengthPastTheFile() throws {
+        var bytes = try JSCompiler.compile("function f() { return 1; } f();", moduleName: "damaged.js").serialized()
+        let functionTable = Int(bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 48, as: UInt64.self) })
+        // The low half of the second word of a small descriptor is the number of instructions.
+        for function in 0..<2 {
+            let field = functionTable + function * 16 + 4
+            bytes[field] = 0xFF
+            bytes[field + 1] = 0xFF
+        }
+        for trusted in [false, true] {
+            let image = try bytes.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: false) }
+            #expect(throws: BytecodeFileError.self) { try image.materializeBytecodeModule(verify: false) }
+            let vm = JSVM(configuration: JSVMConfiguration(skipBytecodeChecksum: trusted))
+            #expect(throws: (any Error).self) { try vm.run(vm.loadMappedModule(image, sourceURL: "damaged.js")) }
+        }
+    }
+
     @Test("v4 default mapped image supports debugStatements and breakpoint resolution")
     func v4DebugStatementsAndBreakpoints() throws {
         let src = """

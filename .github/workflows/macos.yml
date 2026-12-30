@@ -189,6 +189,16 @@ jobs:
               --vm "$source" --fuel 0
           done
 
+      # The same gate with test scripts and modules from `.chbc` images with trusted bytecode, like a
+      # release app. This tests the compact form of the code and its lazy decoder.
+      - name: Test262 with file-mapped bytecode
+        timeout-minutes: 10
+        run: |
+          bin="$(swift build -c release --show-bin-path)/chamois-test262"
+          "$bin" --suite built-ins --suite language --exclude built-ins/Temporal/ \
+            --expect-failures Tests/test262-expected-failures.txt --failures 20 \
+            --mapped --fuel 0
+
       # ChamoisJSI builds against ReactCommon/jsi of a pinned React Native commit. The tests run a
       # second time with a minor GC on every allocation.
       - name: JSI conformance tests
