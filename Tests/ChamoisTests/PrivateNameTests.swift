@@ -355,6 +355,28 @@ struct PrivateNameTests {
         #expect(privateNameSwiftCalls < 20, "\(mode): \(privateNameSwiftCalls) calls")
     }
 
+    // A class with more than 16 private fields keeps its keys in an array. In some of these runs, a GC moves the array
+    // while the class makes the keys.
+    @Test("classes with many private fields keep their keys when a GC runs")
+    func manyKeys() throws {
+        let fields = (0..<20).map { "#f\($0) = i + \($0);" }.joined(separator: " ")
+        let sum = (0..<20).map { "this.#f\($0)" }.joined(separator: " + ")
+        for nurseryBytes in [4096, 6000, 8192, 12_000, 16_384, 32_768] {
+            let vm = JSVM(nurseryBytes: nurseryBytes, oldSemiSpaceBytes: 8 * 1024 * 1024)
+            let result = try vm.evaluate("""
+                let wrong = 0, junk;
+                for (let i = 0; i < 300; i++) {
+                  const C = class { \(fields) sum() { return \(sum); } static has(o) { return #f0 in o && #f19 in o; } };
+                  for (let k = 0; k < i % 7; k++) junk = { k, i };
+                  const o = new C();
+                  if (o.sum() !== 20 * i + 190 || !C.has(o) || C.has({})) wrong++;
+                }
+                wrong;
+                """)
+            #expect(result.asNumber == 0, "nursery: \(nurseryBytes)")
+        }
+    }
+
     @Test("private names in forks, after a rollback, and in snapshots", arguments: [false, true])
     func copies(gcStress: Bool) throws {
         let vm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 8 * 1024 * 1024)

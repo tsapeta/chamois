@@ -185,7 +185,9 @@ extension JSVM {
             for text in texts {
                 let key = vm.pushTempRoot(try vm.makePrivateKey(text, bits: 0))
                 try vm.arrayPush(arrayVal: vm.tempRoot(at: result), element: vm.tempRoot(at: key))
-                try vm.arrayPush(arrayVal: vm.tempRoot(at: result), element: vm.makeDefineKey(for: vm.tempRoot(at: key)))
+                // The second key can move the array, so its address is read after that.
+                let define = try vm.makeDefineKey(for: vm.tempRoot(at: key))
+                try vm.arrayPush(arrayVal: vm.tempRoot(at: result), element: define)
                 vm.popTempRoots(to: key)
             }
             return vm.tempRoot(at: result)
