@@ -143,6 +143,15 @@ The reactions of a promise are entries of the microtask queue (`ChMicrotaskEntry
 - **`ADOPT` checks again:** Script code can change `Promise.prototype` between the `resolve` call and the job. The job then calls the built-in `then` with `resolve` and `reject` functions, as the specification says (the `then` of the time of the `resolve` call).
 - **Other realms** use a job object and a native function of the realm (`reactionRunnerRoot`), so that the job sees the built-in objects of its realm. Only the functions of the main realm have fast kinds.
 
+## Promise Rejections
+
+A host can track promises that are rejected without a handler (`HostPromiseRejectionTracker`, ECMA-262 27.2.1.9). `JSVM.setPromiseRejectionHooks` (`Sources/ChamoisVM/PromiseRejections.swift`) takes two functions: `onReject(promise, reason)` runs when a promise without a handler is rejected, and `onHandle(promise)` runs when such a promise gets its first handler. The calls are synchronous, at the same points as the events of V8.
+
+- **The functions are in the heap:** They are properties of the intrinsic function `promiseSettleFn`, which scripts cannot reach. So the GC moves them, and checkpoints, forks, and snapshots have them, with no other code. `ChVmState.promiseRejectionHooks` is computed from this function in each structural sync.
+- **The mark of a promise:** The slot `reactions` of a rejected promise is `true` from the call of `onReject` until the first handler. In all other settled promises it is `undefined`. So `onHandle` runs one time, only for promises that `onReject` got, and the VM needs no table of promises.
+- **C leaves these cases to Swift:** With functions of the host, `ch_interp_settle_promise` returns 0 for a rejection without a reaction. `ch_interp_promise_react` and the paths of `await` return 0 for a rejected promise with the mark. New code that adds a handler to a settled promise must check the mark too. Fulfilled promises, and rejections that have a handler, stay in C.
+- **Errors in these functions:** The VM ignores exceptions, because the functions run in the middle of `reject`, `then`, or `await`. Only errors that stop the program (memory, fuel) continue.
+
 ## JSX and TSX Lazy Pull-Lexing
 
 Plain `.js` and `.ts` files pre-tokenize eagerly via `Lexer.tokenize()` with zero overhead from JSX support. `.jsx` and `.tsx` switch to `JSXTokenStream` (`Sources/ChamoisCompile/JSXParser.swift`, on-demand pull lexing) because raw JSX text (apostrophes, slashes, HTML entities) is not valid JS tokens:

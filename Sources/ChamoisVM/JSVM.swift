@@ -2293,6 +2293,7 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.promiseCtorSpeciesGetterId = pristinePromiseCtorSpeciesGetterId
         statePtr.pointee.promiseBoxShapeId = promiseBoxShapeId
         statePtr.pointee.promiseSettleFn = promiseSettleFn.isUndefined ? 0 : promiseSettleFn.raw
+        statePtr.pointee.promiseRejectionHooks = promiseRejectionHooksFlag
         statePtr.pointee.stringIterShape = activeRealmId == 0 ? stringIterShapeId : 0
         statePtr.pointee.stringIterProto = activeRealmId == 0 ? stringIterProto.raw : 0
         statePtr.pointee.mapIterShape = activeRealmId == 0 ? mapIterShapeId : 0

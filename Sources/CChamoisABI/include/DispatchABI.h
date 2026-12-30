@@ -2417,7 +2417,8 @@ struct ChVmState {
     uint32_t promiseResolveFnId;
     uint32_t promiseRejectFnId;
     uint32_t promiseResolveFlags;
-    uint32_t promiseFnPad;
+    /* 1 when the host tracks promises that are rejected without a handler (LLP 0007#promise-rejections). */
+    uint32_t promiseRejectionHooks;
     /* Two roots of the active chamois_drain_c_microtasks_tail: the derived promise of the reaction that
      * runs now (microtaskCurSwallow == CH_MICROTASK_CUR_REACTION), and the result that Swift must
      * give to that promise (CH_DISPATCH_MICROTASK_REST). */

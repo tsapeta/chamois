@@ -1863,6 +1863,26 @@ extension JSVM {
             return (vm.tempRoot(at: rIdx), rejFn)
         }
 
+        /// True for a rejected promise that `onReject` got and that has no handler yet: the slot `reactions`
+        /// is `true` (setPromiseRejectionHooks).
+        // @ref LLP 0007#promise-rejections -- the code in C reads the same mark
+        func hasUnhandledMark(_ vm: JSVM, _ promise: JSValue) -> Bool {
+            (readInlineSlot(vm, promise, expectedShape: promiseShapeId, slot: 2) ?? vm.getProperty(promise, atomId: reactionsAtom)) == .bool(true)
+        }
+
+        func setUnhandledMark(_ vm: JSVM, promiseIdx: Int, _ value: JSValue) throws {
+            if !(try writeInlineSlot(vm, objRootIdx: promiseIdx, expectedShape: promiseShapeId, slot: 2, value: value)) {
+                try vm.defineOwnProperty(vm.tempRoot(at: promiseIdx), atomId: reactionsAtom, value: value, attrs: [.writable])
+            }
+        }
+
+        /// The rejected promise at `promiseIdx` gets a handler.
+        func trackHandler(_ vm: JSVM, promiseIdx: Int) throws {
+            guard hasUnhandledMark(vm, vm.tempRoot(at: promiseIdx)) else { return }
+            try setUnhandledMark(vm, promiseIdx: promiseIdx, .undefined)
+            try vm.callPromiseRejectionHook(.promiseHandleHook, args: promiseIdx)
+        }
+
         func settlePromise(_ vm: JSVM, promise: JSValue, newState: Int, value: JSValue) throws {
             let mark = vm.pushTempRoot(promise)
             let valIdx = vm.pushTempRoot(value)
@@ -1956,7 +1976,13 @@ extension JSVM {
                 }
             }
 
-            if reactions.isUndefined { return }
+            if reactions.isUndefined {
+                if newState == 2, vm.tracksPromiseRejections {
+                    try setUnhandledMark(vm, promiseIdx: mark, .bool(true))
+                    try vm.callPromiseRejectionHook(.promiseRejectHook, args: mark, valIdx)
+                }
+                return
+            }
             let rxIdx = vm.pushTempRoot(reactions)
             if reactions.isClosure || isSingleReactionRecord(vm, reactions) {
                 try queueReaction(vm, rec: reactions, state: newState, result: vm.tempRoot(at: valIdx))
@@ -2312,6 +2338,7 @@ extension JSVM {
             if st == 0 {
                 try appendReaction(vm, promiseIdx: promiseIdx, recIdx: recIdx)
             } else {
+                if st == 2 { try trackHandler(vm, promiseIdx: promiseIdx) }
                 let result = readInlineSlot(vm, vm.tempRoot(at: promiseIdx), expectedShape: promiseShapeId, slot: 1)
                     ?? vm.getProperty(vm.tempRoot(at: promiseIdx), atomId: resultAtom)
                 try queueReaction(vm, rec: vm.tempRoot(at: recIdx), state: st, result: result)
@@ -2628,7 +2655,7 @@ extension JSVM {
                 if isPristineIntrinsicPromise(vm, awaited, defaultCtor: pCtor),
                    let stVal = readInlineSlot(vm, awaited, expectedShape: promiseShapeId, slot: 0) {
                     let st = Int(stVal.asNumber ?? 0)
-                    if st != 0 {
+                    if st == 1 || (st == 2 && !hasUnhandledMark(vm, awaited)) {
                         let resVal = readInlineSlot(vm, awaited, expectedShape: promiseShapeId, slot: 1) ?? .undefined
                         vm.queueMicrotaskWithFlags(
                             resumeCl,
@@ -2668,6 +2695,7 @@ extension JSVM {
                 if st == 0 {
                     try appendReaction(vm, promiseIdx: pIdx, recIdx: clIdx)
                 } else {
+                    if st == 2 { try trackHandler(vm, promiseIdx: pIdx) }
                     let resVal = readInlineSlot(vm, vm.tempRoot(at: pIdx), expectedShape: promiseShapeId, slot: 1)
                         ?? vm.getProperty(vm.tempRoot(at: pIdx), atomId: resultAtom)
                     vm.queueMicrotaskWithFlags(
@@ -2731,7 +2759,7 @@ extension JSVM {
             if isPristineIntrinsicPromise(vm, awaited, defaultCtor: pCtor),
                let stVal = readInlineSlot(vm, awaited, expectedShape: promiseShapeId, slot: 0) {
                 let st = Int(stVal.asNumber ?? 0)
-                if st != 0 {
+                if st == 1 || (st == 2 && !hasUnhandledMark(vm, awaited)) {
                     let resVal = readInlineSlot(vm, awaited, expectedShape: promiseShapeId, slot: 1) ?? .undefined
                     if isDirectStep {
                         vm.queueMicrotaskWithFlags(
@@ -2781,6 +2809,7 @@ extension JSVM {
                     try appendReaction(vm, promiseIdx: pIdx, recIdx: recIdx)
                 }
             } else {
+                if st == 2 { try trackHandler(vm, promiseIdx: pIdx) }
                 let resVal = readInlineSlot(vm, vm.tempRoot(at: pIdx), expectedShape: promiseShapeId, slot: 1)
                     ?? vm.getProperty(vm.tempRoot(at: pIdx), atomId: resultAtom)
                 if isDirectStep {

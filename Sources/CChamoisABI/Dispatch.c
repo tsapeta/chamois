@@ -5947,6 +5947,8 @@ static __attribute__((noinline)) int ch_interp_settle_promise(ChVmState *vm, uin
     uint32_t pSlots[3];
     memcpy(pSlots, cage + pOff + sizeof(ChObjectCell), sizeof(pSlots));
     if (pSlots[0] != CH_STAG_SMI) return 1;
+    // @ref LLP 0007#promise-rejections -- Swift calls the function of the host
+    if (state == 2u && pSlots[2] == CH_SV_UNDEFINED && vm->promiseRejectionHooks != 0u) return 0;
     if (state == 1u && (ch_is_object(val) || ch_is_closure(val))) {
         uint32_t vOff = 0u;
         if (val == pVal) return 0;
@@ -6021,7 +6023,8 @@ static int ch_interp_promise_react(ChVmState *vm, uint32_t pOff, uint64_t onF, u
     uint32_t pSlots[3];
     memcpy(pSlots, cage + pOff + sizeof(ChObjectCell), sizeof(pSlots));
     const int isPending = pSlots[0] == CH_STAG_SMI;
-    if (isPending ? pSlots[2] != CH_SV_UNDEFINED : !ch_interp_microtask_has_room(vm)) return 0;
+    /* A settled promise has a value here only when the host must know about its first handler. */
+    if (pSlots[2] != CH_SV_UNDEFINED || (!isPending && !ch_interp_microtask_has_room(vm))) return 0;
     const uint32_t size = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~(size_t)7u);
     const uint32_t recOff = vm->nurseryPtr;
     const uint32_t end = recOff + (childOff == 0u ? 2u * size : size);
@@ -8381,7 +8384,7 @@ CH_HOT_INLINE int ch_interp_await_then_step_fast(ChVmState *vm, uint64_t awaited
         const uint64_t res = ch_unpack_sv(cage, pSlots[1]);
         return ch_interp_queue_microtask_noalloc(vm, stepFn, res, 1u, 0u);
     }
-    if (pSlots[0] == ((2u << 3) | CH_STAG_SMI)) {
+    if (pSlots[0] == ((2u << 3) | CH_STAG_SMI) && pSlots[2] == CH_SV_UNDEFINED) {
         const uint64_t res = ch_unpack_sv(cage, pSlots[1]);
         return ch_interp_queue_microtask_noalloc(vm, stepFn, res, 1u, CH_MICROTASK_FLAG_ARG1_TRUE);
     }
@@ -9126,7 +9129,7 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
             *out = CH_ETAG_UNDEFINED;
             return 1;
         }
-        if (pSlots[0] == ((2u << 3) | CH_STAG_SMI)) {
+        if (pSlots[0] == ((2u << 3) | CH_STAG_SMI) && pSlots[2] == CH_SV_UNDEFINED) {
             const uint64_t res = ch_unpack_sv(cage, pSlots[1]);
             if (!ch_interp_queue_microtask_fast(vm, onR, res, 1u, 0u)) return 0;
             *out = CH_ETAG_UNDEFINED;
