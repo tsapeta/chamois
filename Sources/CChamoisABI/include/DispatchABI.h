@@ -712,6 +712,14 @@ typedef struct {
 #define CH_NATIVE_FAST_GEN_THROW         208u
 #define CH_NATIVE_FAST_OBJECT_GET_OWN_PROP_DESC 209u /* Object.getOwnPropertyDescriptor */
 #define CH_NATIVE_FAST_OBJ_SPREAD        210u /* the compiler's __ch_obj_spread helper ({ ...source }) */
+/* `keys`, `values`, and `entries` of Array.prototype, and then of %TypedArray%.prototype. The order is that of the
+ * kinds of the iterator (0 = keys, 1 = values, 2 = entries). */
+#define CH_NATIVE_FAST_ARRAY_KEYS        211u
+#define CH_NATIVE_FAST_ARRAY_VALUES      212u
+#define CH_NATIVE_FAST_ARRAY_ENTRIES     213u
+#define CH_NATIVE_FAST_TA_KEYS           214u
+#define CH_NATIVE_FAST_TA_VALUES         215u
+#define CH_NATIVE_FAST_TA_ENTRIES        216u
 
 /* The atoms: one number for each property name. AtomStore.h has the functions. */
 typedef struct {
@@ -1432,7 +1440,7 @@ typedef struct {
 /* Returned only by chamois_jsi_call_fast: the call was not started; take the Swift call path. */
 #define CH_DISPATCH_FALLBACK    (-1)
 
-#define CH_AOT_ABI_VERSION      9u
+#define CH_AOT_ABI_VERSION      10u
 #define CH_AOT_MAX_DEPTH        256u
 /* Values that stay free above `regEnd`: a call can write this many values above the registers of the
  * callee, because it copies arguments and fills registers four at a time (`ch_tc_init_call_regs`). */
@@ -2922,6 +2930,7 @@ struct ChAotHelpers {
     uint64_t (CH_PRESERVE_MOST *leafGetMethodCold)(
         const ChVmState *vm, const uint8_t *cage, uint32_t epoch,
         uint64_t objVal, const ChPic4 *ic);
+    uint64_t (CH_PRESERVE_MOST *forOfNext)(ChVmState *vm, uint64_t iterVal, uint64_t how);
 };
 
 /* `shape` of callMethod: the number of arguments, the number of registers of the caller, and a flag
@@ -2943,6 +2952,7 @@ uint32_t chamois_aot_prepare_callee(ChVmState *vm, uint32_t *clOff, uint64_t *th
 int32_t chamois_aot_call_closure(ChVmState *vm, ChCallFrame *fp, uint32_t nregs, uint32_t clOff, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet);
 uint32_t chamois_ecma_number_to_ascii(double d, uint8_t *out);
 CH_PRESERVE_MOST int chamois_iter_step(ChVmState *vm, uint64_t helper, uint64_t iterVal, uint64_t next, uint64_t *outVal);
+CH_PRESERVE_MOST uint64_t chamois_for_of_next(ChVmState *vm, uint64_t iterVal, uint64_t how);
 CH_PRESERVE_MOST int chamois_array_join_ascii(ChVmState *vm, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out);
 CH_PRESERVE_MOST int chamois_try_inline_getter(const ChVmState *vm, const uint8_t *cage, uint32_t epoch, uint64_t getterVal, uint64_t *outVal);
 #endif
@@ -12126,7 +12136,7 @@ static inline int ch_aot_array_iter_step(ChVmState *vm, uint64_t helper, uint64_
     if (__builtin_expect(tOff == 0, 0)) return -1;
     ChArrayCell ac;
     memcpy(&ac, cage + tOff, sizeof(ac));
-    if (__builtin_expect(ac.header.kind != CH_CELL_ARRAY, 0)) return -1;
+    if (__builtin_expect(ac.header.kind != CH_CELL_ARRAY, 0)) return vm->aotHelpers->iterStep(vm, helper, iterVal, next, outVal);
     uint32_t index = it[1] >> 3;
     if (index >= ac.header.extra) {
         uint32_t undef = CH_SV_UNDEFINED;
@@ -12160,6 +12170,75 @@ static inline int ch_aot_array_iter_step(ChVmState *vm, uint64_t helper, uint64_
     memcpy(cage + itOff + sizeof(ChObjectCell) + 4u, &nextIdx, 4);
     *outVal = v;
     return 0;
+}
+
+/* The state of a for-of loop. The interpreter keeps it in the register `s` of the loop (the result of the CALL
+ * of a step, which only the two GET_PROPs of the step read) while the body runs, and AOT code in a local
+ * variable. It says that the last step was a step of a native iterator with the builtin `next`, and what the
+ * next step must do. No script value is equal to one of these values, and the registers of the loop do not
+ * change, so the step at the end of the body needs no second check of `helper` and `next`. */
+#define CH_FOR_OF_NONE        CH_ETAG_UNDEFINED
+#define CH_FOR_OF_ARRAY       (CH_ETAG_EMPTY | 1u) /* the values of an array */
+#define CH_FOR_OF_COLL_KEYS   (CH_ETAG_EMPTY | 2u) /* the keys of a Map, or the values of a Set */
+#define CH_FOR_OF_COLL_VALUES (CH_ETAG_EMPTY | 3u) /* the values of a Map */
+#define CH_FOR_OF_ENTRIES     (CH_ETAG_EMPTY | 4u) /* the [key, value] arrays of a Map */
+#define CH_FOR_OF_GEN         (CH_ETAG_EMPTY | 5u) /* the values of a generator (only in the interpreter) */
+#define CH_FOR_OF_OTHER       (CH_ETAG_EMPTY | 6u) /* all other native iterators (only in AOT code) */
+/* The results of a step in AOT code that are no value: the iterator is done, or the step at the start of the
+ * loop must run. */
+#define CH_FOR_OF_DONE        (CH_ETAG_EMPTY | 7u)
+#define CH_FOR_OF_STOP        (CH_ETAG_EMPTY | 8u)
+
+/* The state of a loop in AOT code after a step of the native iterator `iterVal` that gave a value. */
+static inline uint64_t ch_aot_for_of_state(const ChVmState *vm, const uint8_t *cage, uint64_t iterVal) {
+    const uint32_t off = ch_as_ptr(iterVal);
+    uint32_t shape, it[3];
+    memcpy(&shape, cage + off + offsetof(ChCellHeader, extra), 4);
+    memcpy(it, cage + off + sizeof(ChObjectCell), sizeof(it));
+    const uint32_t kind = it[2] >> 3;
+    if (shape == vm->arrayIterShape) {
+        return kind == 1u && cage[it[0] & ~CH_STAG_MASK] == CH_CELL_ARRAY ? CH_FOR_OF_ARRAY : CH_FOR_OF_OTHER;
+    }
+    if (shape == vm->mapIterShape) return kind == 0u ? CH_FOR_OF_COLL_KEYS : kind == 1u ? CH_FOR_OF_COLL_VALUES : CH_FOR_OF_ENTRIES;
+    return shape == vm->setIterShape && kind < 2u ? CH_FOR_OF_COLL_KEYS : CH_FOR_OF_OTHER;
+}
+
+/* The next step of a for-of loop with CH_FOR_OF_ARRAY: the value, CH_FOR_OF_DONE, or CH_FOR_OF_STOP with nothing
+ * changed. The checks are those of ch_interp_for_of_array. */
+// @ref LLP 0003#for-of-loops-in-the-interpreter -- the checks that script code can make false during the body
+static inline __attribute__((always_inline)) uint64_t ch_aot_for_of_array(const ChVmState *vm, uint8_t *cage, uint64_t iterVal) {
+    const uint32_t itOff = ch_as_ptr(iterVal);
+    uint32_t shape, it[2];
+    memcpy(&shape, cage + itOff + offsetof(ChCellHeader, extra), 4);
+    memcpy(it, cage + itOff + sizeof(ChObjectCell), sizeof(it));
+    if (__builtin_expect(shape != vm->arrayIterShape || (it[0] & CH_STAG_MASK) != CH_STAG_OBJECT ||
+                         (it[1] & (0x80000000u | CH_STAG_MASK)) != CH_STAG_SMI || vm->hasFuelLimit != 0, 0)) {
+        return CH_FOR_OF_STOP;
+    }
+    ChArrayCell ac;
+    memcpy(&ac, cage + it[0], sizeof(ac));
+    const uint32_t index = it[1] >> 3;
+    if (__builtin_expect(index >= ac.header.extra, 0)) {
+        const uint32_t undef = CH_SV_UNDEFINED;
+        memcpy(cage + itOff + sizeof(ChObjectCell), &undef, 4);
+        return CH_FOR_OF_DONE;
+    }
+    if (__builtin_expect(index >= 268435455u || ac.storage == 0u, 0)) return CH_FOR_OF_STOP;
+    uint32_t len;
+    memcpy(&len, cage + ac.storage + offsetof(ChSmallValueArrayCell, len), 4);
+    if (__builtin_expect(index >= len, 0)) return CH_FOR_OF_STOP;
+    const uint32_t nextIdx = it[1] + (1u << 3);
+    if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
+        double d;
+        memcpy(&d, cage + ac.storage + sizeof(ChDoubleArrayCell) + (size_t)index * 8u, 8);
+        memcpy(cage + itOff + sizeof(ChObjectCell) + 4u, &nextIdx, 4);
+        return ch_f64_to_u64(d);
+    }
+    uint32_t sv;
+    memcpy(&sv, cage + ac.storage + sizeof(ChSmallValueArrayCell) + (size_t)index * 4u, 4);
+    if (__builtin_expect(sv == CH_SV_EMPTY, 0)) return CH_FOR_OF_STOP;
+    memcpy(cage + itOff + sizeof(ChObjectCell) + 4u, &nextIdx, 4);
+    return ch_aot_unpack_sv(cage, sv);
 }
 
 static inline int ch_aot_to_string_fast(ChVmState *vm, uint64_t v, uint64_t *outVal) {

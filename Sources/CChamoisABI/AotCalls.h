@@ -96,11 +96,19 @@ CH_AN_CALL(ch_an_regexp, ch_interp_regexp_test_exec(vm, ch_an_kind(vm, fnOff) ==
 CH_AN_CALL(ch_an_str_replace, argc >= 2u && ch_interp_str_replace_fast(vm, thisVal, args[0], args[1], out))
 #undef CH_AN_CALL
 
-/* A step of `for of` or `yield*`. A generator is the most frequent iterator that gets here. */
+/* A step of `for of` or `yield*` (args: the iterator, `next`, and only for `yield*` the argument of `next`). The
+ * steps that get here are those of script iterators and of generators. */
 static int32_t ch_an_iter_step(CH_AN_PARAMS) {
+    if (argc >= 2u && ch_is_closure(args[1]) && ch_as_ptr(args[1]) != 0u && ch_an_can_nest(vm, fp)) {
+        const int32_t st = chamois_aot_call_closure(vm, fp, vm->funcs[fp->fnId].numRegs, ch_as_ptr(args[1]), args[0], args + 2, argc - 2u, out);
+        if (__builtin_expect(st == CH_DISPATCH_OK && !ch_is_object_or_closure(*out), 0)) {
+            return ch_interp_iter_op(vm, fp, vm->curIp, CH_ITER_OP_BAD_RESULT, *out, 0u, out);
+        }
+        return st;
+    }
     if (fp != NULL && argc >= 2u && ch_interp_native_kind(vm, args[1]) == CH_NATIVE_FAST_GEN_NEXT) {
         uint32_t mode = 0u;
-        const uint64_t arg = argc > 2u && ch_an_kind(vm, fnOff) == CH_NATIVE_FAST_ITER_STEP_ARG ? args[2] : CH_ETAG_UNDEFINED;
+        const uint64_t arg = argc > 2u ? args[2] : CH_ETAG_UNDEFINED;
         const int32_t st = ch_interp_gen_resume(vm, fp, vm->curIp, args[0], 0u, arg, &mode, out);
         if (st != CH_DISPATCH_FALLBACK) return st;
     }

@@ -1515,6 +1515,10 @@ public enum AOTEmitter {
             catchPcs: catchPcs,
             labelPcs: &labelPcs
         )
+        let forOfLoops = detectForOfLoops(insts: decodedInsts, steps: fusedIterSteps, pcToInstIdx: pcToInstIdx, labelPcs: &labelPcs)
+        for loop in forOfLoops.byStepPc.values.sorted(by: { $0.stepPc < $1.stepPc }) {
+            out += "    uint64_t \(loop.state) = CH_FOR_OF_NONE;\n"
+        }
 
         // Track static callee hints per callsite for O(1) targeted inline leaves and guarded direct calls.
         // Pre-scan all NEW_CLOSURE targets per register so loop headers (`labelPcs`) and prologue temp
@@ -2529,7 +2533,7 @@ public enum AOTEmitter {
                 knownConstTag.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
                 if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
-                emitFusedIterStep(fis, into: &out)
+                emitFusedIterStep(fis, loop: forOfLoops.byStepPc[pc], into: &out)
             }
             if let sp = skippedPrologueArgs, sp.pc == pc {
                 // Defer `arguments` materialization when fp->argc == 0 or fp->argPtr lies strictly
@@ -3855,6 +3859,11 @@ public enum AOTEmitter {
                 out += "    }\n"
 
             case UInt32(CH_OP_LEAVE_TRY.rawValue):
+                if let loop = forOfLoops.byEndPc[pc], let step = fusedIterSteps[loop.stepPc] {
+                    if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL(\(sraLive));\n"; mayBeSra.removeAll(keepingCapacity: true) }
+                    if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
+                    emitForOfNext(loop, step: step, compact: useCompactOps, into: &out)
+                }
                 out += "    if (fp->tryDepth > 0) fp->tryDepth--;\n"
 
             case UInt32(CH_OP_INC_REG.rawValue):
@@ -6627,8 +6636,6 @@ public enum AOTEmitter {
         let calleeReg: Int
         let doneReg: Int
         let notReg: Int?
-        let immReg: Int?
-        let immTag: String?
         let valReg: Int
     }
 
@@ -6669,7 +6676,7 @@ public enum AOTEmitter {
             }
             var notReg: Int? = nil
             let exitPc: Int
-            var q: Int
+            let q: Int
             if i2.op == UInt32(CH_OP_JMP_TRUE.rawValue), i2.a == doneReg {
                 exitPc = i2.pc + 1 + i2.sbx
                 q = i + 3
@@ -6687,22 +6694,6 @@ public enum AOTEmitter {
             } else {
                 i += 1
                 continue
-            }
-            guard q < insts.count else { i += 1; continue }
-            var immReg: Int? = nil
-            var immTag: String? = nil
-            let iq = insts[q]
-            if iq.op == UInt32(CH_OP_LOAD_IMM.rawValue), iq.a != sReg, iq.b <= 4,
-               !labelPcs.contains(iq.pc), !catchPcs.contains(iq.pc) {
-                immReg = iq.a
-                immTag = switch iq.b {
-                case 1: "CH_ETAG_NULL"
-                case 2: "CH_ETAG_FALSE"
-                case 3: "CH_ETAG_TRUE"
-                case 4: "CH_ETAG_EMPTY"
-                default: "CH_ETAG_UNDEFINED"
-                }
-                q += 1
             }
             guard q < insts.count else { i += 1; continue }
             let iv = insts[q]
@@ -6728,8 +6719,6 @@ public enum AOTEmitter {
                 calleeReg: i0.b,
                 doneReg: doneReg,
                 notReg: notReg,
-                immReg: immReg,
-                immTag: immTag,
                 valReg: iv.a
             )
             i = q + 1
@@ -6737,11 +6726,95 @@ public enum AOTEmitter {
         return result
     }
 
-    private static func emitFusedIterStep(_ fis: FusedIterStep, into out: inout String) {
+    /// A `for...of` loop whose fused step has the form that the compiler emits:
+    /// `MOVE c, h; MOVE c+1, it; MOVE c+2, nx; CALL s, c, 2; GET_PROP d, s, "done"; JMP_TRUE d, exit;
+    /// GET_PROP v, s, "value"; ENTER_TRY; [MOVE x, v]`.
+    struct ForOfLoop {
+        let stepPc: Int
+        /// The register that keeps the iterator during the loop.
+        let iterReg: Int
+        /// The first instruction of the body, after the ENTER_TRY and the MOVE.
+        let bodyPc: Int
+        /// The registers that get the value.
+        let valueRegs: [Int]
+        /// The C variable with the CH_FOR_OF_* state of the loop.
+        var state: String { "_forOf_\(stepPc)" }
+    }
+
+    /// The `for...of` loops of the function by the pc of their step, and by the pc of each LEAVE_TRY that ends the
+    /// body (also for a `continue`): the next step runs there, inside the `try` block.
+    /// @ref LLP 0003#for-of-loops-in-the-interpreter -- why the step at the end of the body needs no check of `next`
+    private static func detectForOfLoops(
+        insts: [DecodedInst],
+        steps: [Int: FusedIterStep],
+        pcToInstIdx: [Int: Int],
+        labelPcs: inout Set<Int>
+    ) -> (byStepPc: [Int: ForOfLoop], byEndPc: [Int: ForOfLoop]) {
+        var byHeadPc: [Int: ForOfLoop] = [:]
+        for (stepPc, step) in steps {
+            guard step.notReg == nil, let ci = pcToInstIdx[stepPc], ci >= 3,
+                  let ti = pcToInstIdx[step.endPc], ti + 1 < insts.count,
+                  insts[ti].op == UInt32(CH_OP_ENTER_TRY.rawValue) else { continue }
+            let moves = insts[(ci - 3)..<ci]
+            guard moves.allSatisfy({ $0.op == UInt32(CH_OP_MOVE.rawValue) }),
+                  zip(moves, 0...).allSatisfy({ $0.a == step.calleeReg + $1 }) else { continue }
+            let iterReg = insts[ci - 2].b
+            let first = insts[ti + 1]
+            let copies = first.op == UInt32(CH_OP_MOVE.rawValue) && first.b == step.valReg && !labelPcs.contains(first.pc)
+            let bodyPc = copies ? first.pc + first.len : first.pc
+            guard iterReg != step.sReg, iterReg != step.valReg, !copies || first.a != iterReg, pcToInstIdx[bodyPc] != nil else { continue }
+            byHeadPc[insts[ci - 3].pc] = ForOfLoop(
+                stepPc: stepPc,
+                iterReg: iterReg,
+                bodyPc: bodyPc,
+                valueRegs: copies ? [step.valReg, first.a] : [step.valReg]
+            )
+        }
+        var byStepPc: [Int: ForOfLoop] = [:]
+        var byEndPc: [Int: ForOfLoop] = [:]
+        guard !byHeadPc.isEmpty else { return (byStepPc, byEndPc) }
+        for (leave, jump) in zip(insts, insts.dropFirst())
+        where leave.op == UInt32(CH_OP_LEAVE_TRY.rawValue) && jump.op == UInt32(CH_OP_JMP.rawValue) {
+            // A `continue` jumps to the JMP at the end of the body.
+            var target = jump.pc + 1 + jump.sbx
+            for _ in 0..<4 {
+                guard target > leave.pc, let i = pcToInstIdx[target], insts[i].op == UInt32(CH_OP_JMP.rawValue) else { break }
+                target = target + 1 + insts[i].sbx
+            }
+            guard target < leave.pc, let loop = byHeadPc[target], loop.bodyPc <= leave.pc else { continue }
+            byStepPc[loop.stepPc] = loop
+            byEndPc[leave.pc] = loop
+            labelPcs.insert(loop.bodyPc)
+        }
+        return (byStepPc, byEndPc)
+    }
+
+    /// The next step of a `for...of` loop at the end of its body. When the step at the start of the loop must
+    /// run, the code after this one leaves the `try` block and goes there.
+    private static func emitForOfNext(_ loop: ForOfLoop, step: FusedIterStep, compact: Bool, into out: inout String) {
+        let next = "vm->aotHelpers->forOfNext(vm, r\(loop.iterReg), \(loop.state))"
+        out += "    if (__builtin_expect(\(loop.state) != CH_FOR_OF_NONE, 1)) {\n"
+        out += "        const uint64_t _iv = \(compact ? next : "\(loop.state) == CH_FOR_OF_ARRAY ? ch_aot_for_of_array(vm, cage, r\(loop.iterReg)) : \(next)");\n"
+        out += "        if (__builtin_expect(_iv != CH_FOR_OF_STOP, 1)) {\n"
+        out += "            r\(step.sReg) = CH_ETAG_UNDEFINED;\n"
+        out += "            if (__builtin_expect(_iv == CH_FOR_OF_DONE, 0)) {\n"
+        out += "                r\(step.doneReg) = CH_ETAG_TRUE;\n"
+        out += "                if (fp->tryDepth > 0) fp->tryDepth--;\n"
+        out += "                goto L_pc_\(step.exitPc);\n"
+        out += "            }\n"
+        out += "            r\(step.doneReg) = CH_ETAG_FALSE;\n"
+        for r in loop.valueRegs { out += "            r\(r) = _iv;\n" }
+        out += "            goto L_pc_\(loop.bodyPc);\n"
+        out += "        }\n"
+        out += "    }\n"
+    }
+
+    private static func emitFusedIterStep(_ fis: FusedIterStep, loop: ForOfLoop?, into out: inout String) {
         out += "    /* Fused array iterator step (zero allocation, zero spill) @pc \(fis.callPc) -> \(fis.endPc) */\n"
         out += "    {\n"
         out += "        uint64_t _iv = CH_ETAG_UNDEFINED;\n"
         out += "        int _ir = ch_aot_array_iter_step(vm, r\(fis.calleeReg), r\(fis.calleeReg + 1), r\(fis.calleeReg + 2), &_iv);\n"
+        if let loop { out += "        \(loop.state) = CH_FOR_OF_NONE;\n" }
         out += "        if (__builtin_expect(_ir >= 0, 1)) {\n"
         out += "            r\(fis.sReg) = CH_ETAG_UNDEFINED;\n"
         out += "            r\(fis.doneReg) = _ir != 0 ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
@@ -6749,9 +6822,7 @@ public enum AOTEmitter {
             out += "            r\(nr) = _ir != 0 ? CH_ETAG_FALSE : CH_ETAG_TRUE;\n"
         }
         out += "            if (_ir != 0) goto L_pc_\(fis.exitPc);\n"
-        if let ir = fis.immReg, let it = fis.immTag {
-            out += "            r\(ir) = \(it);\n"
-        }
+        if let loop { out += "            \(loop.state) = ch_aot_for_of_state(vm, cage, r\(loop.iterReg));\n" }
         out += "            r\(fis.valReg) = _iv;\n"
         out += "            goto L_pc_\(fis.endPc);\n"
         out += "        }\n"

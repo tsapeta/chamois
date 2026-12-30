@@ -2181,22 +2181,27 @@ extension JSVM {
             _ = try validateTypedArray(vm, vm.tempRoot(at: mark), method: "TypedArray.prototype.values")
             return try vm.createArrayIterator(target: vm.tempRoot(at: mark), kind: 1)
         }, name: "values", length: 0)
+        setNativeFastKind(taValuesFn, CH_NATIVE_FAST_TA_VALUES)
         try defineBuiltin(taProtoVal, name: "values", value: taValuesFn, attrs: .builtinMethod)
         try defineBuiltin(taProtoVal, name: "\(JSVM.symPrefix)iterator", value: taValuesFn, attrs: .builtinMethod)
 
-        try defineBuiltin(taProtoVal, name: "keys", value: try registerNativeFunction({ vm, thisVal, _ in
+        let taKeysFn = try registerNativeFunction({ vm, thisVal, _ in
             let mark = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: mark) }
             _ = try validateTypedArray(vm, vm.tempRoot(at: mark), method: "TypedArray.prototype.keys")
             return try vm.createArrayIterator(target: vm.tempRoot(at: mark), kind: 0)
-        }, name: "keys", length: 0), attrs: .builtinMethod)
+        }, name: "keys", length: 0)
+        setNativeFastKind(taKeysFn, CH_NATIVE_FAST_TA_KEYS)
+        try defineBuiltin(taProtoVal, name: "keys", value: taKeysFn, attrs: .builtinMethod)
 
-        try defineBuiltin(taProtoVal, name: "entries", value: try registerNativeFunction({ vm, thisVal, _ in
+        let taEntriesFn = try registerNativeFunction({ vm, thisVal, _ in
             let mark = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: mark) }
             _ = try validateTypedArray(vm, vm.tempRoot(at: mark), method: "TypedArray.prototype.entries")
             return try vm.createArrayIterator(target: vm.tempRoot(at: mark), kind: 2)
-        }, name: "entries", length: 0), attrs: .builtinMethod)
+        }, name: "entries", length: 0)
+        setNativeFastKind(taEntriesFn, CH_NATIVE_FAST_TA_ENTRIES)
+        try defineBuiltin(taProtoVal, name: "entries", value: taEntriesFn, attrs: .builtinMethod)
 
         // MARK: DataView & DataView.prototype
         func dvLiveBounds(_ vm: JSVM, _ thisVal: JSValue, method: String) throws -> (ab: ChArrayBufferCell, byteOffset: Int, byteLength: Int) {

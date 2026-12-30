@@ -172,7 +172,7 @@ A typed array read uses the data pointer of the buffer only when the buffer is n
 Spread, `Array.from`, destructuring, `for of`, `yield*`, and the builtins that read an iterable use the iteration protocol in C (`ch_interp_iter_value` and `ch_interp_append_iterator` in `Dispatch.c`, `JSVM.iteratorStepValue` and `JSVM.appendIterable` for Swift builtins). The result and the order of the calls that a script can see are those of the standard:
 
 1. The code always reads `[Symbol.iterator]` and `next` of the real object, through the shared property caches. It never assumes that a prototype is unchanged. So a script that replaces `next` of `%MapIteratorPrototype%` needs no guard: the read gives the new function.
-2. When `next` is the builtin of an Array, Map, Set, or string iterator (`CH_NATIVE_FAST_*_ITER_NEXT`) and the iterator has the fixed shape of that kind, a step changes the slots of the iterator and makes no `{ value, done }` object. `ch_interp_raw_iter_next` makes the object only when a script calls `next()`.
+2. When `next` is the builtin of an Array, Map, Set, or string iterator (`CH_NATIVE_FAST_*_ITER_NEXT`) and the iterator has the fixed shape of that kind, a step changes the slots of the iterator and makes no `{ value, done }` object. `ch_interp_raw_iter_next` makes the object only when a script calls `next()`. The target of an array iterator can also be a typed array (`ch_interp_typed_array_iter_step`). A detached buffer, a resizable buffer, and a BigInt element go to Swift, because the step can throw or needs a new cell.
 3. The interpreter runs a step of a generator in a frame of its own, without a nested run and without a result object ([LLP 0007](./0007-compiler-lowerings-modules-and-node.spec.md#generator-steps)). `ch_interp_gen_builtin_frame` does this for `next`, `return`, `throw`, `__ch_iter_step`, and `__ch_iter_close`.
 4. All other iterators get a call of `next`. The code reads `done` and then `value`: from the slots when the result has `iterResultShape`, else as normal property reads, which can run getters.
 5. The loops that fill an array first reserve room for the number of values that a native iterator can still give. This number is only a hint, because a map function can change the source.
@@ -193,7 +193,7 @@ The compiler writes two helpers for spread. `ch_interp_spread_new` and `ch_inter
 
 ## For-Of Loops in the Interpreter
 
-The compiler emits a `for...of` loop as the calls and property reads of the iteration protocol: `__ch_get_iter`, `next`, `__ch_iter_step`, `done`, `value`, and a `try` block that closes the iterator. The interpreter has two private instructions that do these steps in one handler, in the code copy of a warm function (`chamois_interp_fuse`). AOT and JIT code does not use them (see the last paragraph of this section).
+The compiler emits a `for...of` loop as the calls and property reads of the iteration protocol: `__ch_get_iter`, `next`, `__ch_iter_step`, `done`, `value`, and a `try` block that closes the iterator. The interpreter has two private instructions that do these steps in one handler, in the code copy of a warm function (`chamois_interp_fuse`). AOT and JIT code does not use them (see the end of this section).
 
 - **`CH_XOP_FOR_OF_START`** replaces the call of `__ch_get_iter`. For an array with the builtin iterator it makes the iterator after its first step, writes all registers that the canonical instructions write, and enters the `try` block. For an array with a hole at index 0 and for changed builtins it changes nothing, and the canonical instructions run. When the target is not an array, it changes the site to `CH_XOP_CALL_BUILTIN`, so a loop over a Map does not pay for the test again.
 - **`CH_XOP_FOR_OF_NEXT`** replaces the `LEAVE_TRY` at the end of the body (also of a `continue`). It does the next step and goes back to the first instruction of the body.
@@ -204,7 +204,12 @@ The compiler emits a `for...of` loop as the calls and property reads of the iter
 
 `ch_interp_for_of_map_entries` makes the `[key, value]` array of a Map step. The array and the iterator of `CH_XOP_FOR_OF_START` are new cells, so their headers contain `vm->allocFlags` (`LLP 0002`).
 
-**AOT code** replaces the call of `__ch_iter_step` and the two property reads with one step (`ch_aot_array_iter_step`). The step for the values and keys of an array is inline. For the other native iterators it calls `chamois_iter_step` (`ChAotHelpers.iterStep`), which uses the same functions as the interpreter, checks `next` in each step, and makes no GC. When the step cannot run, the call and the two reads run. JIT code always runs the call and the two reads.
+**AOT code** has two forms of the step:
+
+- **At the start of the loop**, one step replaces the call of `__ch_iter_step` and the two property reads (`ch_aot_array_iter_step`). The step for the values and keys of an array is inline. For the other native iterators it calls `chamois_iter_step` (`ChAotHelpers.iterStep`), which uses the same functions as the interpreter, checks `next` in each step, and makes no GC. When the step cannot run, the call and the two reads run. This form is also correct outside of `for...of` loops, for example in array patterns.
+- **At the end of the body** (each `LEAVE_TRY` that goes back to the start of the loop), the next step runs inside the `try` block and jumps to the first instruction of the body (`AOTEmitter.detectForOfLoops`). A local variable has the state of the loop (`ch_aot_for_of_state`). `CH_FOR_OF_NONE` is the state at the start of the function, so a generator that continues in the middle of a body uses the first form. The step over the values of an array is inline (`ch_aot_for_of_array`) and does the checks from above. All others call `chamois_for_of_next`. The result is the value, `CH_FOR_OF_DONE`, or `CH_FOR_OF_STOP`. After `CH_FOR_OF_STOP`, nothing is different, and the code goes to the start of the loop.
+
+A script iterator uses the call and the two reads. The call runs `next` directly (`ch_an_iter_step`), without the dispatch for functions of other kinds. JIT code always runs the call and the two reads.
 
 ## Builtin Method Dispatch
 

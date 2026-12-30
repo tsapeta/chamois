@@ -1983,9 +1983,9 @@ static int ch_interp_raw_iter_next(ChVmState *vm, uint64_t iterVal, uint32_t nex
  * shape (JSVM.createArrayIterator) over a CH_CELL_ARRAY, for the keys and values kinds. It gives the
  * same result and iterator update as the Swift builtin, and allocates the { value, done } result
  * (and a heap double for a non-SMI element) in one nursery bump. Returns 0, with nothing changed,
- * for every other case: typed arrays and other array-likes, holes (they read the prototype chain),
- * an index past the SMI range, a full nursery, gcStress, or a fuel limit. ch_interp_raw_iter_next
- * does the entries kind. */
+ * for every other case: array-likes, holes (they read the prototype chain), an index past the SMI
+ * range, a full nursery, gcStress, or a fuel limit. ch_interp_raw_iter_next does the entries kind
+ * and typed arrays. */
 static int ch_interp_array_iter_next(ChVmState *vm, uint64_t iterVal, uint64_t *out) {
     if (!ch_is_object(iterVal) || vm->gcStress != 0 || vm->hasFuelLimit != 0 ||
         vm->arrayIterShape == 0 || vm->iterResultShape == 0) {
@@ -2019,7 +2019,7 @@ static int ch_interp_array_iter_next(ChVmState *vm, uint64_t iterVal, uint64_t *
         if (tOff == 0) return 0;
         ChArrayCell ac;
         memcpy(&ac, cage + tOff, sizeof(ac));
-        if (ac.header.kind != CH_CELL_ARRAY) return 0;
+        if (ac.header.kind != CH_CELL_ARRAY) return ch_interp_raw_iter_next(vm, iterVal, CH_NATIVE_FAST_ARRAY_ITER_NEXT, out);
         if (index >= ac.header.extra) {
             exhausted = 1;
             clearTarget = 1;
@@ -2311,6 +2311,37 @@ static __attribute__((noinline)) int ch_interp_string_iter_step_raw(ChVmState *v
 
 static __attribute__((noinline)) int ch_interp_array_entries_step(ChVmState *vm, uint64_t iterVal, uint64_t *outVal);
 
+/* ch_interp_array_iter_step_kind for an iterator whose target is no array: the steps over typed arrays. The
+ * caller checked the slots of the iterator. A detached or resizable buffer can be an error, and a BigInt needs
+ * a new cell: -1. */
+static __attribute__((noinline)) int ch_interp_typed_array_iter_step(ChVmState *vm, uint32_t itOff, uint64_t *outVal) {
+    uint8_t *const cage = vm->cageBase;
+    uint32_t it[3];
+    memcpy(it, cage + itOff + sizeof(ChObjectCell), sizeof(it));
+    const uint32_t tOff = it[0] & ~CH_STAG_MASK, index = it[1] >> 3, kind = it[2] >> 3;
+    ChTypedArrayCell ta;
+    memcpy(&ta, cage + tOff, sizeof(ta));
+    if (ta.header.kind != CH_CELL_TYPED_ARRAY || (ta.header.flags & CH_FLAG_VIEW_AUTO_LEN) != 0 || ta.buffer == 0u) return -1;
+    ChCellHeader bh;
+    memcpy(&bh, cage + ta.buffer, sizeof(bh));
+    if ((bh.flags & (CH_FLAG_DETACHED | CH_FLAG_AB_RESIZABLE)) != 0) return -1;
+    if (index >= ta.header.extra) {
+        const uint32_t undef = CH_SV_UNDEFINED;
+        memcpy(cage + itOff + sizeof(ChObjectCell), &undef, 4);
+        return 1;
+    }
+    if (index >= 268435455u) return -1;
+    uint64_t v = ch_f64_to_u64_nonan((double)index);
+    if (kind != 0u) {
+        if (!ch_get_typed_array_elem_idx(cage, tOff, index, &v)) return -1;
+        if (kind == 2u && !ch_interp_new_pair(vm, ch_f64_to_u64_nonan((double)index), v, &v)) return -1;
+    }
+    const uint32_t nextIdx = it[1] + (1u << 3);
+    memcpy(cage + itOff + sizeof(ChObjectCell) + 4u, &nextIdx, 4);
+    *outVal = v;
+    return 0;
+}
+
 /* Steps an array iterator (slots: the array, the index, and the kind: 0 = keys, 1 = values, 2 =
  * entries). Returns 1 when done, 0 with *outVal set, or -1 (with nothing modified) when Swift must
  * run. `pairs` is a constant: 0 = a step of the entries kind is a tail call, so that the loops over
@@ -2334,7 +2365,7 @@ static inline __attribute__((always_inline)) int ch_interp_array_iter_step_kind(
     if (tOff == 0) return -1;
     ChArrayCell ac;
     memcpy(&ac, cage + tOff, sizeof(ac));
-    if (ac.header.kind != CH_CELL_ARRAY) return -1;
+    if (ac.header.kind != CH_CELL_ARRAY) return ch_interp_typed_array_iter_step(vm, itOff, outVal);
     const uint32_t index = it[1] >> 3;
     if (index >= ac.header.extra) {
         const uint32_t undef = CH_SV_UNDEFINED;
@@ -2529,17 +2560,6 @@ static inline __attribute__((always_inline)) int ch_interp_coll_values_step(cons
     return 0;
 }
 
-/* The register `s` of a for-of loop (the result of the CALL of a step, which only the two GET_PROPs of the
- * step read) keeps one of these values while the body runs. They say that the last step was a step of a
- * native iterator with the builtin `next`, and what the next step must do. No script value is equal to one
- * of them, and the registers of the loop do not change, so CH_XOP_FOR_OF_NEXT needs no second check of
- * `helper` and `next`. */
-#define CH_FOR_OF_NONE        CH_ETAG_UNDEFINED
-#define CH_FOR_OF_ARRAY       (CH_ETAG_EMPTY | 1u) /* the values of an array */
-#define CH_FOR_OF_COLL_KEYS   (CH_ETAG_EMPTY | 2u) /* the keys of a Map, or the values of a Set */
-#define CH_FOR_OF_COLL_VALUES (CH_ETAG_EMPTY | 3u) /* the values of a Map */
-#define CH_FOR_OF_ENTRIES     (CH_ETAG_EMPTY | 4u) /* the [key, value] arrays of a Map */
-#define CH_FOR_OF_GEN         (CH_ETAG_EMPTY | 5u) /* the values of a generator */
 /* From the JMP after CH_XOP_FOR_OF_NEXT: `ip + CH_FOR_OF_STEP_END + SBX_OF(ip[0])` is the first word after the
  * CALL of the step (three MOVEs, then the CALL). */
 #define CH_FOR_OF_STEP_END 5
@@ -2675,6 +2695,32 @@ static int ch_interp_coll_make_iter(ChVmState *vm, uint64_t thisVal, uint32_t is
     const uint32_t slots[4] = { tOff | CH_STAG_OBJECT, CH_STAG_SMI, (itKind << 3) | CH_STAG_SMI, CH_STAG_SMI };
     memcpy(cage + itOff + sizeof(ChObjectCell), slots, sizeof(slots));
     ch_coll_open_walk(t);
+    *out = CH_PTAG_OBJECT | (uint64_t)itOff;
+    return 1;
+}
+
+/* `keys`, `values`, and `entries` of Array.prototype (all objects as `this`) and of %TypedArray%.prototype
+ * (`typed`: a typed array with a buffer of a fixed length that is not detached): JSVM.createArrayIterator. */
+static int ch_interp_array_make_iter(ChVmState *vm, uint64_t thisVal, uint32_t typed, uint32_t itKind, uint64_t *out) {
+    if (vm->gcStress != 0 || !ch_is_object(thisVal) || ch_as_ptr(thisVal) == 0u || vm->arrayIterShape == 0u || vm->arrayIterProto == 0u) return 0;
+    uint8_t *const cage = vm->cageBase;
+    const uint32_t tOff = ch_as_ptr(thisVal);
+    if (typed) {
+        ChTypedArrayCell ta;
+        ChCellHeader bh;
+        if (cage[tOff] != CH_CELL_TYPED_ARRAY) return 0;
+        memcpy(&ta, cage + tOff, sizeof(ta));
+        if ((ta.header.flags & CH_FLAG_VIEW_AUTO_LEN) != 0 || ta.buffer == 0u) return 0;
+        memcpy(&bh, cage + ta.buffer, sizeof(bh));
+        if ((bh.flags & (CH_FLAG_DETACHED | CH_FLAG_AB_RESIZABLE)) != 0) return 0;
+    }
+    const uint32_t itSize = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~7u), itOff = vm->nurseryPtr;
+    if (itOff + itSize > vm->nurseryEnd || itOff + itSize < itOff) return 0;
+    vm->nurseryPtr = itOff + itSize;
+    const ChObjectCell ic = { { CH_CELL_OBJECT, 0u, 4u, vm->arrayIterShape }, 0u, vm->arrayIterProto };
+    memcpy(cage + itOff, &ic, sizeof(ic));
+    const uint32_t slots[4] = { tOff | CH_STAG_OBJECT, CH_STAG_SMI, (itKind << 3) | CH_STAG_SMI, CH_SV_UNDEFINED };
+    memcpy(cage + itOff + sizeof(ChObjectCell), slots, sizeof(slots));
     *out = CH_PTAG_OBJECT | (uint64_t)itOff;
     return 1;
 }
@@ -4313,6 +4359,37 @@ CH_PRESERVE_MOST int chamois_iter_step(ChVmState *vm, uint64_t helper, uint64_t 
         if (r >= 0) return r;
     }
     return ch_interp_array_iter_step(vm, helper, iterVal, next, outVal);
+}
+
+/* chamois_for_of_next for the steps that are not frequent: a separate function, so that the others save no
+ * registers. */
+static __attribute__((noinline)) CH_PRESERVE_MOST uint64_t ch_for_of_next_general(ChVmState *vm, uint64_t iterVal) {
+    CH_MARK_DIRECT_UNSTAMPED(vm);
+    uint32_t shape;
+    memcpy(&shape, vm->cageBase + ch_as_ptr(iterVal) + offsetof(ChCellHeader, extra), 4);
+    uint64_t v = CH_ETAG_UNDEFINED;
+    int r = -1;
+    if (shape == vm->arrayIterShape) {
+        r = ch_interp_array_iter_step_kind(vm, iterVal, &v, 1);
+    } else if (shape == vm->mapIterShape || shape == vm->setIterShape) {
+        r = ch_interp_coll_iter_step_raw(vm, iterVal, shape == vm->setIterShape, &v);
+    } else if (shape == vm->stringIterShape) {
+        r = ch_interp_string_iter_step_raw(vm, iterVal, &v);
+    }
+    return r == 0 ? v : r > 0 ? CH_FOR_OF_DONE : CH_FOR_OF_STOP;
+}
+
+/* The next step of a for-of loop in AOT code, after a step that gave the state `how` (ch_aot_for_of_state): the
+ * value, CH_FOR_OF_DONE, or CH_FOR_OF_STOP with nothing changed. It makes no GC. */
+CH_PRESERVE_MOST uint64_t chamois_for_of_next(ChVmState *vm, uint64_t iterVal, uint64_t how) {
+    if (__builtin_expect(vm->hasFuelLimit != 0, 0)) return CH_FOR_OF_STOP;
+    uint64_t v;
+    int r = -1;
+    if (how == CH_FOR_OF_COLL_KEYS || how == CH_FOR_OF_COLL_VALUES) {
+        r = ch_interp_for_of_coll(vm, vm->cageBase, iterVal, how, &v);
+        if (__builtin_expect(r == 0, 1)) return v;
+    }
+    return r > 0 ? CH_FOR_OF_DONE : ch_for_of_next_general(vm, iterVal);
 }
 
 CH_PRESERVE_MOST int chamois_array_join_ascii(
@@ -8786,6 +8863,14 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
         return ch_interp_coll_make_iter(vm, thisVal, 1u, 1u, out);
     case CH_NATIVE_FAST_SET_ENTRIES:
         return ch_interp_coll_make_iter(vm, thisVal, 1u, 2u, out);
+    case CH_NATIVE_FAST_ARRAY_KEYS:
+    case CH_NATIVE_FAST_ARRAY_VALUES:
+    case CH_NATIVE_FAST_ARRAY_ENTRIES:
+        return ch_interp_array_make_iter(vm, thisVal, 0u, kind - CH_NATIVE_FAST_ARRAY_KEYS, out);
+    case CH_NATIVE_FAST_TA_KEYS:
+    case CH_NATIVE_FAST_TA_VALUES:
+    case CH_NATIVE_FAST_TA_ENTRIES:
+        return ch_interp_array_make_iter(vm, thisVal, 1u, kind - CH_NATIVE_FAST_TA_KEYS, out);
     case CH_NATIVE_FAST_ITER_SELF:
         *out = thisVal;
         return 1;
@@ -10418,8 +10503,18 @@ static inline uint32_t ch_interp_native_kind(const ChVmState *vm, uint64_t fn) {
 /* GetIterator(target) after ch_interp_get_array_iter returned 0. CH_DISPATCH_FALLBACK = nothing is done, and
  * Swift must do it. */
 static int32_t ch_interp_get_iterator_general(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint64_t target, uint64_t *out) {
-    uint64_t method;
-    if (vm->hasFuelLimit != 0 || ch_mega_get_fast(vm, vm->cageBase, target, vm->iteratorAtom, &method, NULL) != 1) {
+    uint64_t method, holder = target;
+    if (vm->hasFuelLimit != 0) return CH_DISPATCH_FALLBACK;
+    const uint8_t *const cage = vm->cageBase;
+    if (ch_is_object(target) && ch_as_ptr(target) != 0u && cage[ch_as_ptr(target)] == CH_CELL_TYPED_ARRAY) {
+        /* A typed array without properties of its own: the caches know only its prototype. */
+        ChCellHeader th;
+        memcpy(&th, cage + ch_as_ptr(target), sizeof(th));
+        if ((th.flags & CH_FLAG_TA_HAS_PROPS) != 0 || th.aux >= 12u || vm->typedArraySubProtos[th.aux] == 0u) return CH_DISPATCH_FALLBACK;
+        holder = CH_PTAG_OBJECT | (uint64_t)vm->typedArraySubProtos[th.aux];
+    }
+    if (ch_mega_get_fast(vm, cage, holder, vm->iteratorAtom, &method, NULL) != 1 &&
+        (holder == target || ch_shape_get_prop_cold(vm, cage, holder, vm->iteratorAtom, &method) != 1)) {
         return CH_DISPATCH_FALLBACK;
     }
     if (ch_interp_native_kind(vm, method) == CH_NATIVE_FAST_ITER_SELF) {

@@ -1041,6 +1041,7 @@ static const ChAotHelpers g_chamois_aot_helpers = {
     .iterStep                  = chamois_iter_step,
     .leafGetPropCold           = ch_aot_leaf_get_prop_known_obj_cold,
     .leafGetMethodCold         = ch_aot_leaf_get_method_cold,
+    .forOfNext                 = chamois_for_of_next,
 };
 
 const ChAotHelpers *chamois_aot_helpers_table(void) {
