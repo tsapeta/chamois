@@ -8148,6 +8148,24 @@ static inline uint64_t ch_aot_mod_num(uint64_t lb, uint64_t rb) {
     return ch_f64_to_u64(fmod(l, r));
 }
 
+/* 1 when vm->absentCache says that the plain object `obj` and its prototype have no property
+ * `globalAtom` (see ChAbsentCacheEntry): the read gives undefined. */
+CH_AOT_INLINE int ch_absent_cache_hit(const ChVmState *vm, const uint8_t *cage, uint64_t obj, uint32_t globalAtom) {
+    if (!ch_is_object(obj) || vm->absentCache == NULL || globalAtom == 0u) return 0;
+    const uint32_t off = ch_as_ptr(obj);
+    if (off == 0) return 0;
+    ChObjectCell oc;
+    memcpy(&oc, cage + off, sizeof(oc));
+    if (oc.header.kind != CH_CELL_OBJECT || (oc.header.flags & CH_FLAG_ARGUMENTS) != 0 || oc.proto == 0) return 0;
+    const ChAbsentCacheEntry *e = &vm->absentCache[CH_ABSENT_CACHE_INDEX(oc.header.extra, globalAtom)];
+    if (e->shapeId != oc.header.extra || e->atomId != globalAtom || e->protoOff != oc.proto || e->epoch != vm->picEpoch) {
+        return 0;
+    }
+    ChObjectCell po;
+    memcpy(&po, cage + oc.proto, sizeof(po));
+    return po.header.kind == CH_CELL_OBJECT && po.header.extra == e->protoShape;
+}
+
 #if !defined(CH_AOT_MODULE)
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_mega_obj_miss(
     const ChVmState *vm,
@@ -8160,7 +8178,11 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_mega_obj_miss(
     if (vm->megaGetCache == NULL) return 0;
     const uint32_t globalAtom = atomId < fm->atomMapCount ? fm->atomMap[atomId] : atomId;
     if (globalAtom == 0u) return 0;
-    const int hit = ch_mega_get_fast(vm, vm->cageBase, objVal, globalAtom, outVal, ic);
+    int hit = ch_mega_get_fast(vm, vm->cageBase, objVal, globalAtom, outVal, ic);
+    if (hit == 0 && ch_absent_cache_hit(vm, vm->cageBase, objVal, globalAtom)) {
+        *outVal = CH_ETAG_UNDEFINED;
+        hit = 1;
+    }
     if (hit == 1 && ch_is_object(objVal) && ic != NULL && ic->entries[0].shapeId != CH_PIC_MEGA_SENTINEL &&
         (ic->entries[3].kindEpoch & 0xffu) != CH_PIC_EMPTY &&
         (ic->entries[3].kindEpoch >> 8) == vm->picEpoch) {
@@ -9708,24 +9730,6 @@ CH_AOT_INLINE int ch_aot_lookup_ctor_init_wrapper(
         }
     }
     return ch_aot_lookup_ctor_init_wrapper_cold(vm, cage, epoch, protoOff, wFnId, wfm, initIc, applyIc, outInitClOff, outInitFnId);
-}
-
-/* 1 when vm->absentCache says that the plain object `obj` and its prototype have no property
- * `globalAtom` (see ChAbsentCacheEntry): the read gives undefined. */
-CH_AOT_INLINE int ch_absent_cache_hit(const ChVmState *vm, const uint8_t *cage, uint64_t obj, uint32_t globalAtom) {
-    if (!ch_is_object(obj) || vm->absentCache == NULL || globalAtom == 0u) return 0;
-    const uint32_t off = ch_as_ptr(obj);
-    if (off == 0) return 0;
-    ChObjectCell oc;
-    memcpy(&oc, cage + off, sizeof(oc));
-    if (oc.header.kind != CH_CELL_OBJECT || (oc.header.flags & CH_FLAG_ARGUMENTS) != 0 || oc.proto == 0) return 0;
-    const ChAbsentCacheEntry *e = &vm->absentCache[CH_ABSENT_CACHE_INDEX(oc.header.extra, globalAtom)];
-    if (e->shapeId != oc.header.extra || e->atomId != globalAtom || e->protoOff != oc.proto || e->epoch != vm->picEpoch) {
-        return 0;
-    }
-    ChObjectCell po;
-    memcpy(&po, cage + oc.proto, sizeof(po));
-    return po.header.kind == CH_CELL_OBJECT && po.header.extra == e->protoShape;
 }
 
 #if !defined(CH_AOT_MODULE)
