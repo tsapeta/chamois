@@ -721,6 +721,9 @@ typedef struct {
 #define CH_NATIVE_FAST_TA_KEYS           214u
 #define CH_NATIVE_FAST_TA_VALUES         215u
 #define CH_NATIVE_FAST_TA_ENTRIES        216u
+#define CH_NATIVE_FAST_PROMISE_ALL_SETTLED 217u
+#define CH_NATIVE_FAST_PROMISE_ANY       218u
+#define CH_NATIVE_FAST_PROMISE_RACE      219u
 
 /* The atoms: one number for each property name. AtomStore.h has the functions. */
 typedef struct {
@@ -890,6 +893,24 @@ static inline uint32_t ch_obj_rest_hash(uint32_t srcShapeId, const uint32_t *exc
 #define CH_MICROTASK_FLAG_REACTION        4u
 #define CH_MICROTASK_FLAG_ADOPT           8u
 #define CH_MICROTASK_PROMISE_JOB          14u /* one of the three flags above */
+/* Promise.all, allSettled, any, and race have one state object with these inline slots. The first two are the
+ * {promise, done} box of the resolve and reject functions of the result (promiseBoxShapeId). An element is a
+ * reaction record with the state in slot 2 and its index (a small integer) in slot 3. */
+// @ref LLP 0007#promise-combinators -- C and Swift use the same objects
+#define CH_COMB_PROMISE   0u
+#define CH_COMB_DONE      1u
+#define CH_COMB_VALUES    2u /* the array of the results or of the errors */
+#define CH_COMB_REMAINING 3u /* the elements without a result, plus 1 while Swift reads the iterable */
+#define CH_COMB_KIND      4u /* CH_COMB_KIND_* */
+#define CH_COMB_FINISH    5u /* undefined, or the function that gets the result for a subclass (Swift only) */
+#define CH_COMB_SLOTS     6u
+#define CH_COMB_KEYS      6u /* the names for allKeyed and allSettledKeyed (Swift only) */
+#define CH_COMB_KIND_ALL               0u
+#define CH_COMB_KIND_ALL_SETTLED       1u
+#define CH_COMB_KIND_ANY               2u
+#define CH_COMB_KIND_RACE              3u
+#define CH_COMB_KIND_ALL_KEYED         4u
+#define CH_COMB_KIND_ALL_SETTLED_KEYED 5u
 typedef struct {
     uint64_t callback;
     uint64_t arg0;              /* CH_ETAG_EMPTY = 0 args */
@@ -2419,6 +2440,9 @@ struct ChVmState {
     uint32_t promiseResolveFlags;
     /* 1 when the host tracks promises that are rejected without a handler (LLP 0007#promise-rejections). */
     uint32_t promiseRejectionHooks;
+    /* The objects that Promise.allSettled copies for each element: {status: "fulfilled", value} and
+     * {status: "rejected", reason}. 0 until Swift made the first ones, and after a restore. */
+    uint64_t promiseSettledEntries[2];
     /* Two roots of the active chamois_drain_c_microtasks_tail: the derived promise of the reaction that
      * runs now (microtaskCurSwallow == CH_MICROTASK_CUR_REACTION), and the result that Swift must
      * give to that promise (CH_DISPATCH_MICROTASK_REST). */

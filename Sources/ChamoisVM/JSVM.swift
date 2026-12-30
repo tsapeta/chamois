@@ -846,6 +846,9 @@ public final class JSVM: GCRootVisitor {
     var pristinePromiseCtorSpeciesSlot: UInt32 = .max
     var pristinePromiseCtorSpeciesGetterId: UInt32 = CH_NO_ACCESSOR_FN
     var promiseSettleFn: JSValue = .undefined
+    /// The models of the objects of `Promise.allSettled` (`ChVmState.promiseSettledEntries`): `undefined` until the
+    /// first call needs them, and after a restore.
+    var promiseSettledEntries: (JSValue, JSValue) = (.undefined, .undefined)
     var settlePromiseHook: ((JSVM, JSValue, Int, JSValue) throws -> Void)? = nil
     var allocPromiseHook: ((JSVM) throws -> JSValue)? = nil
     var runReactionHook: ((JSVM, JSValue, Int, JSValue) throws -> Void)? = nil
@@ -2294,6 +2297,10 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.promiseBoxShapeId = promiseBoxShapeId
         statePtr.pointee.promiseSettleFn = promiseSettleFn.isUndefined ? 0 : promiseSettleFn.raw
         statePtr.pointee.promiseRejectionHooks = promiseRejectionHooksFlag
+        statePtr.pointee.promiseSettledEntries = (
+            promiseSettledEntries.0.isUndefined ? 0 : promiseSettledEntries.0.raw,
+            promiseSettledEntries.1.isUndefined ? 0 : promiseSettledEntries.1.raw
+        )
         statePtr.pointee.stringIterShape = activeRealmId == 0 ? stringIterShapeId : 0
         statePtr.pointee.stringIterProto = activeRealmId == 0 ? stringIterProto.raw : 0
         statePtr.pointee.mapIterShape = activeRealmId == 0 ? mapIterShapeId : 0
@@ -3018,6 +3025,8 @@ public final class JSVM: GCRootVisitor {
         visitValue(&defaultDateCtor)
         visitValue(&defaultPromiseCtor)
         visitValue(&promiseSettleFn)
+        visitValue(&promiseSettledEntries.0)
+        visitValue(&promiseSettledEntries.1)
         for key in regExpFlagsStrings.keys {
             if var v = regExpFlagsStrings[key] {
                 visitValue(&v)

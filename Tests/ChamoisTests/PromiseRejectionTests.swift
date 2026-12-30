@@ -66,6 +66,15 @@ private let rejectionScript = #"""
         N("anyOk", Promise.any([N("z1", Promise.reject(1)), 2]));
         N("empty", Promise.any([]));
       },
+      combinatorsPending: function () {
+        ["all", "allSettled", "any", "race"].forEach(function (k) {
+          var a = deferred(), b = deferred(), c = deferred(); N(k + "A", a.p); N(k + "B", b.p); N(k + "C", c.p);
+          N(k, Promise[k]([a.p, b.p, a.p, c.p])).catch(noop);
+          N(k + "2", Promise[k]([b.p, 1, c.p]));
+          N(k + "3", Promise[k](new Set([N(k + "R", Promise.reject("r")), a.p, c.p])));
+          a.rej("a"); queueMicrotask(function () { b.rej("b"); queueMicrotask(function () { c.rej("c"); L("end " + k); }); });
+        });
+      },
       forOf: function () {
         N("loop", (async function () { for await (var x of [1, N("l1", Promise.reject("l"))]) L("item " + x); })());
         N("sync", (async function () { for await (var x of [Promise.resolve(1), 2]) L("item " + x); })());
@@ -150,6 +159,7 @@ private let rejectionExpected = #"""
     async: reject #1 1|reject #2 3|handle #2|reject #3 4|reject #4 5|handle #4|reject #5 6|reject g 2|caught 3|handle #3|finally|reject j 5|handle #5|reject i 4|caught 6
     adopt: reject #1 in|handle r|reject q thenable|reject self TypeError|reject o in
     combinators: reject #1 1|reject #2 2|handle a1|handle a2|reject #3 1|reject #4 2|handle r1|handle r2|reject #5 1|handle s1|reject #6 1|reject #7 2|handle y1|handle y2|reject #8 1|handle z1|reject #9 AggregateError|reject all 1|reject any AggregateError
+    combinatorsPending: reject #1 r|handle allR|reject #2 r|handle allSettledR|reject #3 r|handle anyR|reject #4 r|handle raceR|reject all3 r|reject race3 r|reject all2 b|end all|end allSettled|end any|end race|reject any3 AggregateError
     forOf: reject #1 l|item 1|handle l1|item 1|reject loop l|item 2
     generators: reject #1 bad|reject #2 bad|handle #2|reject #3 ret|handle rr|cleanup|reject n2 t|caught bad|reject ret ret|g 1|reject #4 g|handle ga|cleanup|reject gen g
     subclass: reject #1 1|reject #2 2|handle p2|true|run|reject #3 3|handle p3|reject p4 3

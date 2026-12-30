@@ -1415,9 +1415,6 @@ extension JSVM {
         let atomChild = internAtom("c")
         let atomP = internAtom("p")
         let atomDone = internAtom("done")
-        let atomRem = internAtom("rem")
-        let atomArr = internAtom("arr")
-        let atomRes = internAtom("res")
 
         // Tiny pre-built bytecode module for zero-leak, nursery-allocated Promise helper closures.
         // Avoids per-promise pinRoot and registerNativeFunction leaks.
@@ -1863,13 +1860,19 @@ extension JSVM {
             try vm.arrayPush(arrayVal: vm.tempRoot(at: rxIdx), element: vm.tempRoot(at: recIdx))
         }
 
+        /// New functions `resolve` and `reject` for the pending promise.
         func makeResolveRejectPair(_ vm: JSVM, promise: JSValue) throws -> (JSValue, JSValue) {
             let mark = vm.pushTempRoot(promise)
             defer { vm.popTempRoots(to: mark) }
-            let boxPtr = try vm.allocObjectCell(inlineCap: 2, proto: .null)
+            return try makeResolveRejectPair(vm, boxIdx: try allocPromiseBox(vm, promiseIdx: mark, inlineCap: 2))
+        }
+
+        /// Pushes a new {promise, done} box as a temp root. The state of a combinator is such a box with more slots.
+        func allocPromiseBox(_ vm: JSVM, promiseIdx: Int, inlineCap: UInt16) throws -> Int {
+            let boxPtr = try vm.allocObjectCell(inlineCap: inlineCap, proto: .null)
             let boxIdx = vm.pushTempRoot(.object(boxPtr))
             vm.syncFromC()
-            let svP = try vm.heap.packSmallValue(vm.tempRoot(at: mark), roots: vm)
+            let svP = try vm.heap.packSmallValue(vm.tempRoot(at: promiseIdx), roots: vm)
             let curBoxPtr = vm.tempRoot(at: boxIdx).asPtr!
             let raw = vm.heap.rawPtr(curBoxPtr)
             raw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = boxShapeId
@@ -1878,9 +1881,13 @@ extension JSVM {
             slots[1] = CH_SV_FALSE
             vm.heap.writeBarrier(container: curBoxPtr.raw, stored: svP)
             vm.syncToC()
+            return boxIdx
+        }
 
+        func makeResolveRejectPair(_ vm: JSVM, boxIdx: Int) throws -> (JSValue, JSValue) {
             let resFn = try allocClosure2(vm, fnId: resolveFnId, uv0: vm.tempRoot(at: boxIdx), uv1: vm.getOldIntrinsicRoot(settleBoxRoot))
             let rIdx = vm.pushTempRoot(resFn)
+            defer { vm.popTempRoots(to: rIdx) }
             let rejFn = try allocClosure2(vm, fnId: rejectFnId, uv0: vm.tempRoot(at: boxIdx), uv1: vm.getOldIntrinsicRoot(settleBoxRoot))
             if isMainRealm, vm.statePtr.pointee.promiseResolveFnId == 0 {
                 // ch_promise_construct makes copies of these closures.
@@ -2024,7 +2031,18 @@ extension JSVM {
             }
         }
 
-        // Single VM-scoped settle native helper (releases promise reference from box upon settling)
+        /// Does what `resolve(value)` (`state` 1) or `reject(value)` (`state` 2) does: settles the promise of the box, if
+        /// nobody called one of the two functions before.
+        func settleBox(_ vm: JSVM, boxIdx: Int, state: Int, valueIdx: Int) throws {
+            guard readInlineSlot(vm, vm.tempRoot(at: boxIdx), expectedShape: boxShapeId, slot: 1) == .bool(false) else { return }
+            let pIdx = vm.pushTempRoot(readInlineSlot(vm, vm.tempRoot(at: boxIdx), expectedShape: boxShapeId, slot: 0) ?? .undefined)
+            defer { vm.popTempRoots(to: pIdx) }
+            _ = try writeInlineSlot(vm, objRootIdx: boxIdx, expectedShape: boxShapeId, slot: 0, value: .undefined)
+            _ = try writeInlineSlot(vm, objRootIdx: boxIdx, expectedShape: boxShapeId, slot: 1, value: .bool(true))
+            try settlePromise(vm, promise: vm.tempRoot(at: pIdx), newState: state, value: vm.tempRoot(at: valueIdx))
+        }
+
+        // The native function behind the functions `resolve` and `reject`
         let settleBoxNative = try registerNativeFunction({ vm2, _, args in
             guard args.count >= 2 else { return .undefined }
             let b = args[0]
@@ -2033,24 +2051,7 @@ extension JSVM {
             let mark = vm2.pushTempRoot(b)
             let valIdx = vm2.pushTempRoot(v)
             defer { vm2.popTempRoots(to: mark) }
-            let curB = vm2.tempRoot(at: mark)
-            if let doneVal = readInlineSlot(vm2, curB, expectedShape: boxShapeId, slot: 1) {
-                if vm2.isTruthy(doneVal) { return .undefined }
-                let p = readInlineSlot(vm2, curB, expectedShape: boxShapeId, slot: 0) ?? .undefined
-                let pIdx = vm2.pushTempRoot(p)
-                let bPtr = vm2.tempRoot(at: mark).asPtr!
-                let slots = vm2.heap.rawPtr(bPtr).advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
-                slots[1] = CH_SV_TRUE
-                slots[0] = CH_SV_UNDEFINED
-                try settlePromise(vm2, promise: vm2.tempRoot(at: pIdx), newState: st, value: vm2.tempRoot(at: valIdx))
-                return .undefined
-            }
-            if vm2.isTruthy(vm2.getProperty(curB, atomId: atomDone)) { return .undefined }
-            let p = vm2.getProperty(curB, atomId: atomP)
-            let pIdx = vm2.pushTempRoot(p)
-            try vm2.setProperty(vm2.tempRoot(at: mark), atomId: atomDone, value: .bool(true))
-            try vm2.setProperty(vm2.tempRoot(at: mark), atomId: atomP, value: .undefined)
-            try settlePromise(vm2, promise: vm2.tempRoot(at: pIdx), newState: st, value: vm2.tempRoot(at: valIdx))
+            try settleBox(vm2, boxIdx: mark, state: st, valueIdx: valIdx)
             return .undefined
         }, name: "", length: 3)
         settleBoxRoot = pinOldIntrinsicRoot(settleBoxNative)
@@ -2062,6 +2063,11 @@ extension JSVM {
             let mark = vm.pushTempRoot(rec)
             let valIdx = vm.pushTempRoot(value)
             defer { vm.popTempRoots(to: mark) }
+            if let index = readInlineSlot(vm, rec, expectedShape: recShapeId, slot: 3)?.asNumber {
+                let boxIdx = vm.pushTempRoot(reactionSlot(vm, rec, 2, atomChild))
+                try combinatorStep(vm, boxIdx: boxIdx, index: Int(index), state: state, valueIdx: valIdx)
+                return
+            }
             let handler = state == 1 ? reactionSlot(vm, rec, 0, atomF) : reactionSlot(vm, rec, 1, atomR)
             let childIdx = vm.pushTempRoot(reactionSlot(vm, rec, 2, atomChild))
             var outState = state
@@ -2130,8 +2136,6 @@ extension JSVM {
 
         // Single VM-scoped NewPromiseCapability executor callback
         let atomCalled = internAtom("\(JSVM.internalPrefix)called")
-        let atomMode = internAtom("\(JSVM.internalPrefix)mode") // 0=all, 1=allSettled, 2=any(unused), 3=anyRej, 4=allKeyed, 5=allSettledKeyed
-        let atomKeys = internAtom("\(JSVM.internalPrefix)keys")
         let capExecNative = try registerNativeFunction({ vm2, _, args in
             guard args.count >= 1 else { return .undefined }
             let box = args[0]
@@ -2194,72 +2198,110 @@ extension JSVM {
             return vm2.tempRoot(at: objIdx)
         }
 
-        // Single VM-scoped combinator item handler for Promise.all, Promise.allSettled, Promise.any, Promise.allKeyed, Promise.allSettledKeyed
-        // Args: (stateBox, idxNum, flagAndKindBox, val)
-        // flagAndKindBox: { called: Bool, mode: 0=allFul, 1=allSettled, 3=anyRej, 4=allKeyed, 5=allSettledKeyed }
-        let combItemNative = try registerNativeFunction({ vm2, _, args in
-            guard args.count >= 3 else { return .undefined }
-            let b = args[0]
-            let idxNum = args[1]
-            let guardBox = args[2]
-            let v = args.count > 3 ? args[3] : .undefined
-            let mark = vm2.pushTempRoot(b)
-            let gIdx = vm2.pushTempRoot(guardBox)
-            let vIdx = vm2.pushTempRoot(v)
-            defer { vm2.popTempRoots(to: mark) }
-            if vm2.isTruthy(vm2.getProperty(vm2.tempRoot(at: gIdx), atomId: atomCalled)) {
-                return .undefined
-            }
-            try vm2.setProperty(vm2.tempRoot(at: gIdx), atomId: atomCalled, value: .bool(true))
-            let mode = Int(vm2.getProperty(vm2.tempRoot(at: gIdx), atomId: atomMode).asNumber ?? 0)
-            let rawIdx = Int(idxNum.asNumber ?? 0)
-            let actualIdx = rawIdx < 0 ? (-rawIdx - 1) : rawIdx
-            let isSettledMode = (mode == 1 || mode == 5)
-            let isSettledRej = (isSettledMode && rawIdx < 0)
+        // MARK: Promise.all, allSettled, any, race, allKeyed, and allSettledKeyed
+        // @ref LLP 0007#promise-combinators -- C (ch_interp_promise_combinator) uses the same objects
 
-            let storeVal: JSValue
-            if isSettledMode {
-                let objPtr = try vm2.allocObjectCell(inlineCap: 4, proto: vm2.objectProto)
-                let oIdx = vm2.pushTempRoot(.object(objPtr))
-                let stStr = try vm2.allocString(isSettledRej ? "rejected" : "fulfilled")
-                try vm2.setProperty(vm2.tempRoot(at: oIdx), atomId: vm2.internAtom("status"), value: stStr)
-                try vm2.setProperty(vm2.tempRoot(at: oIdx), atomId: vm2.internAtom(isSettledRej ? "reason" : "value"), value: vm2.tempRoot(at: vIdx))
-                storeVal = vm2.tempRoot(at: oIdx)
-            } else {
-                storeVal = vm2.tempRoot(at: vIdx)
+        func combSlot(_ vm: JSVM, boxIdx: Int, _ slot: UInt32) -> JSValue {
+            readInlineSlot(vm, vm.tempRoot(at: boxIdx), expectedShape: boxShapeId, slot: Int(slot)) ?? .undefined
+        }
+
+        func setCombSlot(_ vm: JSVM, boxIdx: Int, _ slot: UInt32, _ value: JSValue) throws {
+            _ = try writeInlineSlot(vm, objRootIdx: boxIdx, expectedShape: boxShapeId, slot: Int(slot), value: value)
+        }
+
+        /// The new element {status, value} or {status, reason} of `allSettled`. The first ones are the models for C.
+        func settledEntry(_ vm: JSVM, state: Int, valueIdx: Int) throws -> JSValue {
+            func make(_ value: JSValue, oldGen: Bool) throws -> JSValue {
+                let valIdx = vm.pushTempRoot(value)
+                defer { vm.popTempRoots(to: valIdx) }
+                let entryIdx = vm.pushTempRoot(.object(try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto, oldGen: oldGen)))
+                let status = try vm.allocString(state == 1 ? "fulfilled" : "rejected", oldGen: oldGen)
+                try vm.defineOwnProperty(vm.tempRoot(at: entryIdx), atomId: vm.internAtom("status"), value: status, attrs: .defaultData)
+                try vm.defineOwnProperty(vm.tempRoot(at: entryIdx), atomId: vm.internAtom(state == 1 ? "value" : "reason"),
+                    value: vm.tempRoot(at: valIdx), attrs: .defaultData)
+                return vm.tempRoot(at: entryIdx)
             }
-            let sIdx = vm2.pushTempRoot(storeVal)
-            let arr = vm2.getProperty(vm2.tempRoot(at: mark), atomId: atomArr)
-            vm2.syncToC()
-            _ = vm2.statePtr.pointee.ops.setElem(vm2.statePtr, arr.raw, JSValue.number(Double(actualIdx)).raw, vm2.tempRoot(at: sIdx).raw)
-            vm2.syncFromC()
-            let bNow = vm2.tempRoot(at: mark)
-            let rem = (vm2.getProperty(bNow, atomId: atomRem).asNumber ?? 1) - 1
-            try vm2.setProperty(bNow, atomId: atomRem, value: .number(rem))
-            if rem == 0 {
-                let fn = vm2.getProperty(vm2.tempRoot(at: mark), atomId: atomRes)
-                let finalArr = vm2.getProperty(vm2.tempRoot(at: mark), atomId: atomArr)
-                let finalKeys = (mode == 4 || mode == 5) ? vm2.getProperty(vm2.tempRoot(at: mark), atomId: atomKeys) : .undefined
-                let fnIdx = vm2.pushTempRoot(fn)
-                let faIdx = vm2.pushTempRoot(finalArr)
-                let fkIdx = vm2.pushTempRoot(finalKeys)
-                try vm2.setProperty(vm2.tempRoot(at: mark), atomId: atomArr, value: .undefined)
-                try vm2.setProperty(vm2.tempRoot(at: mark), atomId: atomRes, value: .undefined)
-                if mode == 4 || mode == 5 {
-                    try vm2.setProperty(vm2.tempRoot(at: mark), atomId: atomKeys, value: .undefined)
-                    let resObj = try buildKeyedCombinatorResult(vm2, keysArr: vm2.tempRoot(at: fkIdx), valsArr: vm2.tempRoot(at: faIdx))
-                    _ = try vm2.call(vm2.tempRoot(at: fnIdx), thisVal: .undefined, args: [resObj])
-                } else if mode == 3 {
-                    let msgVal = try vm2.allocString("All promises were rejected")
-                    let aggCtor = vm2.errorCtors["AggregateError"] ?? vm2.getGlobal("AggregateError")
-                    let aggErr = try [vm2.tempRoot(at: faIdx), msgVal].withUnsafeBufferPointer { buf in
-                        try vm2.constructValue(aggCtor, args: buf)
-                    }
-                    _ = try vm2.call(vm2.tempRoot(at: fnIdx), thisVal: .undefined, args: [aggErr])
-                } else {
-                    _ = try vm2.call(vm2.tempRoot(at: fnIdx), thisVal: .undefined, args: [vm2.tempRoot(at: faIdx)])
+            if isMainRealm, (state == 1 ? vm.promiseSettledEntries.0 : vm.promiseSettledEntries.1).isUndefined {
+                let model = try make(.undefined, oldGen: true)
+                if state == 1 { vm.promiseSettledEntries.0 = model } else { vm.promiseSettledEntries.1 = model }
+                vm.cStateDirty = true
+            }
+            return try make(vm.tempRoot(at: valueIdx), oldGen: false)
+        }
+
+        /// The element `index` of the combinator has the state `state` and the result at `valueIdx`.
+        func combinatorStep(_ vm: JSVM, boxIdx: Int, index: Int, state: Int, valueIdx: Int) throws {
+            guard combSlot(vm, boxIdx: boxIdx, CH_COMB_DONE) != .bool(true) else { return }
+            let kind = UInt32(combSlot(vm, boxIdx: boxIdx, CH_COMB_KIND).asNumber ?? 0)
+            let decides = switch kind {
+            case CH_COMB_KIND_ALL, CH_COMB_KIND_ALL_KEYED: state == 2
+            case CH_COMB_KIND_ANY: state == 1
+            case CH_COMB_KIND_RACE: true
+            default: false
+            }
+            if decides {
+                try setCombSlot(vm, boxIdx: boxIdx, CH_COMB_VALUES, .undefined)
+                try setCombSlot(vm, boxIdx: boxIdx, CH_COMB_KEYS, .undefined)
+                try settleBox(vm, boxIdx: boxIdx, state: state, valueIdx: valueIdx)
+                return
+            }
+            let mark = vm.tempRoots.count
+            defer { vm.popTempRoots(to: mark) }
+            let isSettled = kind == CH_COMB_KIND_ALL_SETTLED || kind == CH_COMB_KIND_ALL_SETTLED_KEYED
+            let storedIdx = isSettled ? vm.pushTempRoot(try settledEntry(vm, state: state, valueIdx: valueIdx)) : valueIdx
+            vm.syncFromC()
+            let sv = try vm.heap.packSmallValue(vm.tempRoot(at: storedIdx), roots: vm)
+            if let values = combSlot(vm, boxIdx: boxIdx, CH_COMB_VALUES).asPtr, !values.isNull {
+                let storage = HeapPtr32(unchecked: vm.heap.rawPtr(values).load(as: ChArrayCell.self).storage)
+                let raw = vm.heap.rawPtr(storage)
+                if index < Int(raw.load(as: ChSmallValueArrayCell.self).len) {
+                    raw.storeBytes(of: sv.raw, toByteOffset: MemoryLayout<ChSmallValueArrayCell>.stride + index * 4, as: UInt32.self)
+                    vm.heap.writeBarrier(container: storage.raw, stored: sv)
                 }
             }
+            vm.syncToC()
+            try countCombinatorElement(vm, boxIdx: boxIdx, kind: kind)
+        }
+
+        /// One element less has no result. After the last one, the promise of the combinator gets its result.
+        func countCombinatorElement(_ vm: JSVM, boxIdx: Int, kind: UInt32) throws {
+            let remaining = (combSlot(vm, boxIdx: boxIdx, CH_COMB_REMAINING).asNumber ?? 1) - 1
+            try setCombSlot(vm, boxIdx: boxIdx, CH_COMB_REMAINING, .number(remaining))
+            guard remaining == 0 else { return }
+            let valuesIdx = vm.pushTempRoot(combSlot(vm, boxIdx: boxIdx, CH_COMB_VALUES))
+            defer { vm.popTempRoots(to: valuesIdx) }
+            let keysIdx = vm.pushTempRoot(combSlot(vm, boxIdx: boxIdx, CH_COMB_KEYS))
+            try setCombSlot(vm, boxIdx: boxIdx, CH_COMB_VALUES, .undefined)
+            try setCombSlot(vm, boxIdx: boxIdx, CH_COMB_KEYS, .undefined)
+            var resultIdx = valuesIdx
+            if kind == CH_COMB_KIND_ANY {
+                resultIdx = vm.pushTempRoot(try vm.makeError(name: "AggregateError", message: "All promises were rejected"))
+                try vm.defineOwnProperty(vm.tempRoot(at: resultIdx), atomId: vm.internAtom("errors"),
+                    value: vm.tempRoot(at: valuesIdx), attrs: .builtinMethod)
+            } else if kind == CH_COMB_KIND_ALL_KEYED || kind == CH_COMB_KIND_ALL_SETTLED_KEYED {
+                resultIdx = vm.pushTempRoot(try buildKeyedCombinatorResult(vm, keysArr: vm.tempRoot(at: keysIdx), valsArr: vm.tempRoot(at: valuesIdx)))
+            }
+            let finish = combSlot(vm, boxIdx: boxIdx, CH_COMB_FINISH)
+            if finish.isUndefined {
+                try settleBox(vm, boxIdx: boxIdx, state: kind == CH_COMB_KIND_ANY ? 2 : 1, valueIdx: resultIdx)
+            } else {
+                _ = try vm.call(finish, thisVal: .undefined, args: [vm.tempRoot(at: resultIdx)])
+            }
+        }
+
+        // The native function behind the functions that a method `then` gets from a combinator, for promises that a
+        // reaction record cannot represent. Args: (state object, index or -1 - index for a rejection, {called}, value).
+        // The functions of one element share the {called} object.
+        let combItemNative = try registerNativeFunction({ vm2, _, args in
+            guard args.count >= 3 else { return .undefined }
+            let mark = vm2.pushTempRoot(args[0])
+            let gIdx = vm2.pushTempRoot(args[2])
+            let vIdx = vm2.pushTempRoot(args.count > 3 ? args[3] : .undefined)
+            defer { vm2.popTempRoots(to: mark) }
+            let index = Int(args[1].asNumber ?? 0)
+            if vm2.isTruthy(vm2.getProperty(vm2.tempRoot(at: gIdx), atomId: atomCalled)) { return .undefined }
+            try vm2.setProperty(vm2.tempRoot(at: gIdx), atomId: atomCalled, value: .bool(true))
+            try combinatorStep(vm2, boxIdx: mark, index: index < 0 ? -1 - index : index, state: index < 0 ? 2 : 1, valueIdx: vIdx)
             return .undefined
         }, name: "", length: 4)
         let combItemRoot = pinOldIntrinsicRoot(combItemNative)
@@ -2300,7 +2342,7 @@ extension JSVM {
             guard vm.isConstructorValue(ctor) else {
                 throw VMError.jsException("TypeError: Promise constructor is not a constructor")
             }
-            if ctor == vm.getGlobal("Promise") {
+            if vm.sameValue(ctor, vm.getOldIntrinsicRoot(promiseCtorRoot)) {
                 let p = try allocPromiseObject(vm)
                 let pIdx = vm.pushTempRoot(p)
                 let (resFn, rejFn) = try makeResolveRejectPair(vm, promise: vm.tempRoot(at: pIdx))
@@ -2341,8 +2383,9 @@ extension JSVM {
         promiseCtorRoot = pinOldIntrinsicRoot(promiseCtor)
         try defineBuiltin(pProtoVal, name: "constructor", value: promiseCtor, attrs: .builtinMethod)
         try defineBuiltin(pProtoVal, name: JSVM.symToStringTag, value: try allocString("Promise", oldGen: true), attrs: .builtinMeta)
-        /// Adds a reaction with the derived promise (or capability) at `childIdx` to the promise at `promiseIdx`.
-        func addReaction(_ vm: JSVM, promiseIdx: Int, onFIdx: Int, onRIdx: Int, childIdx: Int) throws {
+        /// Adds a reaction with the derived promise (or capability, or state of a combinator) at `childIdx` to the promise
+        /// at `promiseIdx`. `element` is the index of the element of the combinator.
+        func addReaction(_ vm: JSVM, promiseIdx: Int, onFIdx: Int, onRIdx: Int, childIdx: Int, element: Int? = nil) throws {
             let recPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
             let recIdx = vm.pushTempRoot(.object(recPtr))
             defer { vm.popTempRoots(to: recIdx) }
@@ -2357,6 +2400,7 @@ extension JSVM {
             slots[0] = svF.raw
             slots[1] = svR.raw
             slots[2] = svC.raw
+            if let element { slots[3] = SmallValue.smi(Int32(element))!.raw }
             vm.heap.writeBarrier(container: curRecPtr.raw, stored: svF)
             vm.heap.writeBarrier(container: curRecPtr.raw, stored: svR)
             vm.heap.writeBarrier(container: curRecPtr.raw, stored: svC)
@@ -2888,27 +2932,118 @@ extension JSVM {
             return vm.tempRoot(at: outIdx)
         }, name: "withResolvers", length: 0), attrs: .builtinMethod)
 
-        // Shared streaming combinator runner for all (0), allSettled (1), any (2), race (3)
         let iterSymAtom = internAtom(JSVM.symIterator)
-        let doneAtom = internAtom("done")
-        let valueAtom = internAtom("value")
-        let nextAtom = internAtom("next")
 
-        func runPromiseCombinator(_ vm: JSVM, thisVal: JSValue, iterableArg: JSValue, kind: Int) throws -> JSValue {
+        /// A combinator call: the indexes of the temp roots.
+        struct Combinator {
+            var kind: UInt32
+            var ctorIdx: Int
+            var promiseIdx: Int
+            var boxIdx: Int
+            /// The functions for `then`. For the intrinsic constructor, `undefined` until something needs them.
+            var resolveIdx: Int
+            var rejectIdx: Int
+            var isIntrinsic: Bool
+            /// Promise.resolve of the constructor.
+            var promiseResolveIdx = -1
+            var callsPromiseResolve = true
+        }
+
+        /// The steps before the first element that cannot reject the new promise.
+        func beginCombinator(_ vm: JSVM, ctorIdx: Int, kind: UInt32) throws -> Combinator {
+            let isIntrinsic = vm.sameValue(vm.tempRoot(at: ctorIdx), vm.getOldIntrinsicRoot(promiseCtorRoot))
+            let promiseIdx, resolveIdx, rejectIdx: Int
+            if isIntrinsic {
+                promiseIdx = vm.pushTempRoot(try allocPromiseObject(vm))
+                resolveIdx = vm.pushTempRoot(.undefined)
+                rejectIdx = vm.pushTempRoot(.undefined)
+            } else {
+                (promiseIdx, resolveIdx, rejectIdx) = try newPromiseCapability(vm, ctor: vm.tempRoot(at: ctorIdx))
+            }
+            let boxIdx = try allocPromiseBox(vm, promiseIdx: promiseIdx, inlineCap: UInt16(CH_COMB_KEYS) + 1)
+            try setCombSlot(vm, boxIdx: boxIdx, CH_COMB_REMAINING, .number(1))
+            try setCombSlot(vm, boxIdx: boxIdx, CH_COMB_KIND, .number(Double(kind)))
+            if !isIntrinsic {
+                try setCombSlot(vm, boxIdx: boxIdx, CH_COMB_FINISH, vm.tempRoot(at: kind == CH_COMB_KIND_ANY ? rejectIdx : resolveIdx))
+            }
+            return Combinator(kind: kind, ctorIdx: ctorIdx, promiseIdx: promiseIdx, boxIdx: boxIdx, resolveIdx: resolveIdx,
+                rejectIdx: rejectIdx, isIntrinsic: isIntrinsic)
+        }
+
+        /// Reads `resolve` of the constructor, and makes the arrays for the results. It pushes temp roots.
+        func openCombinator(_ vm: JSVM, _ comb: inout Combinator) throws {
+            let promiseResolve = try getPromiseResolve(vm, ctor: vm.tempRoot(at: comb.ctorIdx))
+            comb.promiseResolveIdx = vm.pushTempRoot(promiseResolve)
+            comb.callsPromiseResolve = !(isMainRealm && comb.isIntrinsic && vm.nativeFastKind(of: promiseResolve) == CH_NATIVE_FAST_PROMISE_RESOLVE)
+        }
+
+        /// The steps for one element: `then` of `Promise.resolve(item)` gets the functions for the element. When `then` is
+        /// the built-in function of an intrinsic promise, no script code can see these functions, and a
+        /// reaction record replaces them.
+        func addCombinatorElement(_ vm: JSVM, _ comb: Combinator, index: Int, item: JSValue) throws {
+            let mark = vm.pushTempRoot(item)
+            defer { vm.popTempRoots(to: mark) }
+            // The array is gone when the host ran jobs inside the iterator, and one of them settled the result.
+            if case let values = combSlot(vm, boxIdx: comb.boxIdx, CH_COMB_VALUES), values.isObject {
+                try vm.arrayPush(arrayVal: values, element: .undefined)
+            }
+            let promise = comb.callsPromiseResolve
+                ? try vm.call(vm.tempRoot(at: comb.promiseResolveIdx), thisVal: vm.tempRoot(at: comb.ctorIdx), args: [vm.tempRoot(at: mark)])
+                : try promiseResolveHelper(vm, ctor: vm.tempRoot(at: comb.ctorIdx), value: vm.tempRoot(at: mark))
+            let pIdx = vm.pushTempRoot(promise)
+            if comb.kind != CH_COMB_KIND_RACE {
+                let remaining = (combSlot(vm, boxIdx: comb.boxIdx, CH_COMB_REMAINING).asNumber ?? 1) + 1
+                try setCombSlot(vm, boxIdx: comb.boxIdx, CH_COMB_REMAINING, .number(remaining))
+            }
+            if comb.isIntrinsic, isPristinePromiseWithDefaultThen(vm, promise, defaultCtor: vm.getOldIntrinsicRoot(promiseCtorRoot)) {
+                let undefIdx = vm.pushTempRoot(.undefined)
+                try addReaction(vm, promiseIdx: pIdx, onFIdx: undefIdx, onRIdx: undefIdx, childIdx: comb.boxIdx, element: index)
+                return
+            }
+            if vm.tempRoot(at: comb.resolveIdx).isUndefined {
+                let (resolve, reject) = try makeResolveRejectPair(vm, boxIdx: comb.boxIdx)
+                vm.tempRoots[comb.resolveIdx] = resolve
+                vm.tempRoots[comb.rejectIdx] = reject
+            }
+            var onFulfilledIdx = comb.resolveIdx, onRejectedIdx = comb.rejectIdx
+            if comb.kind != CH_COMB_KIND_RACE {
+                let calledIdx = vm.pushTempRoot(.object(try vm.allocObjectCell(inlineCap: 2, proto: .null)))
+                try vm.setProperty(vm.tempRoot(at: calledIdx), atomId: atomCalled, value: .bool(false))
+                func elementFunction(_ number: Int) throws -> Int {
+                    vm.pushTempRoot(try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [
+                        vm.tempRoot(at: comb.boxIdx), .number(Double(number)), vm.tempRoot(at: calledIdx), vm.getOldIntrinsicRoot(combItemRoot),
+                    ]))
+                }
+                if comb.kind != CH_COMB_KIND_ANY { onFulfilledIdx = try elementFunction(index) }
+                if comb.kind != CH_COMB_KIND_ALL, comb.kind != CH_COMB_KIND_ALL_KEYED { onRejectedIdx = try elementFunction(-1 - index) }
+            }
+            let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: pIdx), atomId: thenAtom)
+            _ = try vm.call(thenFn, thisVal: vm.tempRoot(at: pIdx), args: [vm.tempRoot(at: onFulfilledIdx), vm.tempRoot(at: onRejectedIdx)])
+        }
+
+        /// Rejects the promise of the combinator after an error in one of its steps.
+        func failCombinator(_ vm: JSVM, _ comb: Combinator, errorIdx: Int) throws {
+            if comb.isIntrinsic {
+                try settleBox(vm, boxIdx: comb.boxIdx, state: 2, valueIdx: errorIdx)
+            } else {
+                _ = try vm.call(vm.tempRoot(at: comb.rejectIdx), thisVal: .undefined, args: [vm.tempRoot(at: errorIdx)])
+            }
+        }
+
+        // Promise.all, allSettled, any, and race for all iterables (ch_interp_promise_combinator does the usual cases in C)
+        func runPromiseCombinator(_ vm: JSVM, thisVal: JSValue, iterableArg: JSValue, kind: UInt32) throws -> JSValue {
             guard thisVal.isObject || thisVal.isClosure else {
                 throw VMError.jsException("TypeError: Promise combinator called on non-object")
             }
             let mark = vm.pushTempRoot(thisVal)
             let argIdx = vm.pushTempRoot(iterableArg)
             defer { vm.popTempRoots(to: mark) }
-            let cap = try newPromiseCapability(vm, ctor: vm.tempRoot(at: mark))
+            var comb = try beginCombinator(vm, ctorIdx: mark, kind: kind)
 
             var iterIdx = -1
             var iterDone = true
             do {
-                let promiseResolve = try getPromiseResolve(vm, ctor: vm.tempRoot(at: mark))
-                let pResIdx = vm.pushTempRoot(promiseResolve)
-
+                try openCombinator(vm, &comb)
                 let src = vm.tempRoot(at: argIdx)
                 if src.isNull || src.isUndefined {
                     throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
@@ -2917,155 +3052,39 @@ extension JSVM {
                 guard vm.isCallable(iterMethod) else {
                     throw VMError.jsException("TypeError: Argument is not iterable")
                 }
-                let iter = try vm.call(iterMethod, thisVal: src, args: [])
-                guard iter.isObject || iter.isClosure else {
-                    throw VMError.jsException("TypeError: Iterator result is not an object")
+                let nextIdx: Int
+                (iterIdx, nextIdx) = try vm.openIterator(itemsIdx: argIdx, methodIdx: vm.pushTempRoot(iterMethod))
+                if kind != CH_COMB_KIND_RACE {
+                    try setCombSlot(vm, boxIdx: comb.boxIdx, CH_COMB_VALUES, vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV)))
                 }
-                iterIdx = vm.pushTempRoot(iter)
-                let nextFn = try vm.getPropertyThrowing(vm.tempRoot(at: iterIdx), atomId: nextAtom)
-                guard vm.isCallable(nextFn) else {
-                    throw VMError.jsException("TypeError: Iterator next is not a function")
-                }
-                let nextIdx = vm.pushTempRoot(nextFn)
-                iterDone = false
-
-                if kind == 3 {
-                    // Promise.race
-                    while true {
-                        iterDone = true
-                        let step = try vm.call(vm.tempRoot(at: nextIdx), thisVal: vm.tempRoot(at: iterIdx), args: [])
-                        guard step.isObject || step.isClosure else {
-                            throw VMError.jsException("TypeError: Iterator result is not an object")
-                        }
-                        let sIdx = vm.pushTempRoot(step)
-                        let isDone = vm.isTruthy(try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: doneAtom))
-                        if isDone { vm.popTempRoots(to: sIdx); break }
-                        let item = try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: valueAtom)
-                        vm.popTempRoots(to: sIdx)
-                        iterDone = false
-                        let iIdx = vm.pushTempRoot(item)
-                        let wrapped = try vm.call(vm.tempRoot(at: pResIdx), thisVal: vm.tempRoot(at: mark), args: [vm.tempRoot(at: iIdx)])
-                        let wIdx = vm.pushTempRoot(wrapped)
-                        let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: wIdx), atomId: thenAtom)
-                        _ = try vm.call(thenFn, thisVal: vm.tempRoot(at: wIdx), args: [vm.tempRoot(at: cap.resIdx), vm.tempRoot(at: cap.rejIdx)])
-                        vm.popTempRoots(to: iIdx)
-                    }
-                    return vm.tempRoot(at: cap.pIdx)
-                }
-
-                // Promise.all (0), Promise.allSettled (1), Promise.any (2)
-                let valuesArr = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-                let valsIdx = vm.pushTempRoot(valuesArr)
-                let stateBox = try vm.allocObjectCell(inlineCap: 4, proto: .null)
-                let boxIdx = vm.pushTempRoot(.object(stateBox))
-                try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomRem, value: .number(1.0))
-                try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomArr, value: vm.tempRoot(at: valsIdx))
-                // For all & allSettled, completion calls cap.resolve; for any, all-rejected calls cap.reject
-                try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomRes, value: vm.tempRoot(at: kind == 2 ? cap.rejIdx : cap.resIdx))
-
                 var index = 0
-                while true {
-                    iterDone = true
-                    let step = try vm.call(vm.tempRoot(at: nextIdx), thisVal: vm.tempRoot(at: iterIdx), args: [])
-                    guard step.isObject || step.isClosure else {
-                        throw VMError.jsException("TypeError: Iterator result is not an object")
-                    }
-                    let sIdx = vm.pushTempRoot(step)
-                    let isDone = vm.isTruthy(try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: doneAtom))
-                    if isDone { vm.popTempRoots(to: sIdx); break }
-                    let item = try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: valueAtom)
-                    vm.popTempRoots(to: sIdx)
+                while let item = try vm.iteratorStepValue(iterIdx: iterIdx, nextIdx: nextIdx) {
                     iterDone = false
-
-                    let iIdx = vm.pushTempRoot(item)
-                    try vm.arrayPush(arrayVal: vm.tempRoot(at: valsIdx), element: .undefined)
-                    let wrapped = try vm.call(vm.tempRoot(at: pResIdx), thisVal: vm.tempRoot(at: mark), args: [vm.tempRoot(at: iIdx)])
-                    let wIdx = vm.pushTempRoot(wrapped)
-                    let curRem = (vm.getProperty(vm.tempRoot(at: boxIdx), atomId: atomRem).asNumber ?? 1.0) + 1.0
-                    try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomRem, value: .number(curRem))
-
-                    if kind == 0 {
-                        // Promise.all
-                        let gPtr = try vm.allocObjectCell(inlineCap: 2, proto: .null)
-                        let gIdx = vm.pushTempRoot(.object(gPtr))
-                        try vm.setProperty(vm.tempRoot(at: gIdx), atomId: atomCalled, value: .bool(false))
-                        try vm.setProperty(vm.tempRoot(at: gIdx), atomId: atomMode, value: .number(0.0))
-                        let onFul = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: boxIdx), .number(Double(index)), vm.tempRoot(at: gIdx), vm.getOldIntrinsicRoot(combItemRoot)])
-                        let fIdx = vm.pushTempRoot(onFul)
-                        let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: wIdx), atomId: thenAtom)
-                        _ = try vm.call(thenFn, thisVal: vm.tempRoot(at: wIdx), args: [vm.tempRoot(at: fIdx), vm.tempRoot(at: cap.rejIdx)])
-                    } else if kind == 1 {
-                        // Promise.allSettled (shared alreadyCalled box between ful and rej for same index)
-                        let gPtr = try vm.allocObjectCell(inlineCap: 2, proto: .null)
-                        let gIdx = vm.pushTempRoot(.object(gPtr))
-                        try vm.setProperty(vm.tempRoot(at: gIdx), atomId: atomCalled, value: .bool(false))
-                        try vm.setProperty(vm.tempRoot(at: gIdx), atomId: atomMode, value: .number(1.0))
-                        let onFul = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: boxIdx), .number(Double(index)), vm.tempRoot(at: gIdx), vm.getOldIntrinsicRoot(combItemRoot)])
-                        let fIdx = vm.pushTempRoot(onFul)
-                        let onRej = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: boxIdx), .number(Double(-index - 1)), vm.tempRoot(at: gIdx), vm.getOldIntrinsicRoot(combItemRoot)])
-                        let rIdx = vm.pushTempRoot(onRej)
-                        let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: wIdx), atomId: thenAtom)
-                        _ = try vm.call(thenFn, thisVal: vm.tempRoot(at: wIdx), args: [vm.tempRoot(at: fIdx), vm.tempRoot(at: rIdx)])
-                    } else {
-                        // Promise.any
-                        let gPtr = try vm.allocObjectCell(inlineCap: 2, proto: .null)
-                        let gIdx = vm.pushTempRoot(.object(gPtr))
-                        try vm.setProperty(vm.tempRoot(at: gIdx), atomId: atomCalled, value: .bool(false))
-                        try vm.setProperty(vm.tempRoot(at: gIdx), atomId: atomMode, value: .number(3.0))
-                        let onRej = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: boxIdx), .number(Double(index)), vm.tempRoot(at: gIdx), vm.getOldIntrinsicRoot(combItemRoot)])
-                        let rIdx = vm.pushTempRoot(onRej)
-                        let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: wIdx), atomId: thenAtom)
-                        _ = try vm.call(thenFn, thisVal: vm.tempRoot(at: wIdx), args: [vm.tempRoot(at: cap.resIdx), vm.tempRoot(at: rIdx)])
-                    }
-                    vm.popTempRoots(to: iIdx)
+                    try addCombinatorElement(vm, comb, index: index, item: item)
+                    iterDone = true
                     index += 1
                 }
-
-                let finalRem = (vm.getProperty(vm.tempRoot(at: boxIdx), atomId: atomRem).asNumber ?? 1.0) - 1.0
-                try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomRem, value: .number(finalRem))
-                if finalRem == 0 {
-                    let finalArr = vm.getProperty(vm.tempRoot(at: boxIdx), atomId: atomArr)
-                    let faIdx = vm.pushTempRoot(finalArr)
-                    if kind == 2 {
-                        let msgVal = try vm.allocString("All promises were rejected")
-                        let aggCtor = vm.errorCtors["AggregateError"] ?? vm.getGlobal("AggregateError")
-                        let aggErr = try [vm.tempRoot(at: faIdx), msgVal].withUnsafeBufferPointer { buf in
-                            try vm.constructValue(aggCtor, args: buf)
-                        }
-                        _ = try vm.call(vm.tempRoot(at: cap.rejIdx), thisVal: .undefined, args: [aggErr])
-                    } else {
-                        _ = try vm.call(vm.tempRoot(at: cap.resIdx), thisVal: .undefined, args: [vm.tempRoot(at: faIdx)])
-                    }
-                }
-                return vm.tempRoot(at: cap.pIdx)
+                if kind != CH_COMB_KIND_RACE { try countCombinatorElement(vm, boxIdx: comb.boxIdx, kind: kind) }
             } catch {
-                let errVal = captureThrownJSValue(vm, error)
-                let eIdx = vm.pushTempRoot(errVal)
-                if !iterDone && iterIdx >= 0 {
-                    vm.iteratorCloseAbrupt(vm.tempRoot(at: iterIdx))
-                }
-                _ = try vm.call(vm.tempRoot(at: cap.rejIdx), thisVal: .undefined, args: [vm.tempRoot(at: eIdx)])
-                return vm.tempRoot(at: cap.pIdx)
+                let errorIdx = vm.pushTempRoot(captureThrownJSValue(vm, error))
+                if !iterDone { vm.iteratorCloseAbrupt(vm.tempRoot(at: iterIdx)) }
+                try failCombinator(vm, comb, errorIdx: errorIdx)
             }
+            return vm.tempRoot(at: comb.promiseIdx)
         }
 
-        let promiseAllFn = try registerNativeFunction({ vm, thisVal, args in
-            try runPromiseCombinator(vm, thisVal: thisVal, iterableArg: args.first ?? .undefined, kind: 0)
-        }, name: "all", length: 1)
-        try defineBuiltin(promiseCtor, name: "all", value: promiseAllFn, attrs: .builtinMethod)
-        setNativeFastKind(promiseAllFn, CH_NATIVE_FAST_PROMISE_ALL)
-
-        try defineBuiltin(promiseCtor, name: "allSettled", value: try registerNativeFunction({ vm, thisVal, args in
-            try runPromiseCombinator(vm, thisVal: thisVal, iterableArg: args.first ?? .undefined, kind: 1)
-        }, name: "allSettled", length: 1), attrs: .builtinMethod)
-
-        try defineBuiltin(promiseCtor, name: "any", value: try registerNativeFunction({ vm, thisVal, args in
-            try runPromiseCombinator(vm, thisVal: thisVal, iterableArg: args.first ?? .undefined, kind: 2)
-        }, name: "any", length: 1), attrs: .builtinMethod)
-
-        try defineBuiltin(promiseCtor, name: "race", value: try registerNativeFunction({ vm, thisVal, args in
-            try runPromiseCombinator(vm, thisVal: thisVal, iterableArg: args.first ?? .undefined, kind: 3)
-        }, name: "race", length: 1), attrs: .builtinMethod)
+        for (name, kind, fastKind) in [
+            ("all", CH_COMB_KIND_ALL, CH_NATIVE_FAST_PROMISE_ALL),
+            ("allSettled", CH_COMB_KIND_ALL_SETTLED, CH_NATIVE_FAST_PROMISE_ALL_SETTLED),
+            ("any", CH_COMB_KIND_ANY, CH_NATIVE_FAST_PROMISE_ANY),
+            ("race", CH_COMB_KIND_RACE, CH_NATIVE_FAST_PROMISE_RACE),
+        ] {
+            let function = try registerNativeFunction({ vm, thisVal, args in
+                try runPromiseCombinator(vm, thisVal: thisVal, iterableArg: args.first ?? .undefined, kind: kind)
+            }, name: name, length: 1)
+            try defineBuiltin(promiseCtor, name: name, value: function, attrs: .builtinMethod)
+            if isMainRealm { setNativeFastKind(function, fastKind) }
+        }
 
         func runPromiseKeyedCombinator(_ vm: JSVM, thisVal: JSValue, promisesArg: JSValue, settled: Bool) throws -> JSValue {
             guard thisVal.isObject || thisVal.isClosure else {
@@ -3074,11 +3093,11 @@ extension JSVM {
             let mark = vm.pushTempRoot(thisVal)
             let argIdx = vm.pushTempRoot(promisesArg)
             defer { vm.popTempRoots(to: mark) }
-            let cap = try newPromiseCapability(vm, ctor: vm.tempRoot(at: mark))
+            let kind = settled ? CH_COMB_KIND_ALL_SETTLED_KEYED : CH_COMB_KIND_ALL_KEYED
+            var comb = try beginCombinator(vm, ctorIdx: mark, kind: kind)
 
             do {
-                let promiseResolve = try getPromiseResolve(vm, ctor: vm.tempRoot(at: mark))
-                let pResIdx = vm.pushTempRoot(promiseResolve)
+                try openCombinator(vm, &comb)
 
                 let src = vm.tempRoot(at: argIdx)
                 guard src.isObject || src.isClosure else {
@@ -3105,19 +3124,9 @@ extension JSVM {
                 let allKeysIdx = vm.pushTempRoot(allKeys)
                 let keyCount = vm.getArrayLikeLength(allKeys)
 
-                let keysArr = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-                let keysIdx = vm.pushTempRoot(keysArr)
-                let valuesArr = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-                let valsIdx = vm.pushTempRoot(valuesArr)
-                let stateBox = try vm.allocObjectCell(inlineCap: 4, proto: .null)
-                let boxIdx = vm.pushTempRoot(.object(stateBox))
-                try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomRem, value: .number(1.0))
-                try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomKeys, value: vm.tempRoot(at: keysIdx))
-                try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomArr, value: vm.tempRoot(at: valsIdx))
-                try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomRes, value: vm.tempRoot(at: cap.resIdx))
-
+                try setCombSlot(vm, boxIdx: comb.boxIdx, CH_COMB_KEYS, vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV)))
+                try setCombSlot(vm, boxIdx: comb.boxIdx, CH_COMB_VALUES, vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV)))
                 var index = 0
-                let modeNum: Double = settled ? 5.0 : 4.0
                 for ki in 0..<keyCount {
                     let kVal = vm.getIndexedElement(vm.tempRoot(at: allKeysIdx), index: ki)
                     let kValIdx = vm.pushTempRoot(kVal)
@@ -3137,52 +3146,18 @@ extension JSVM {
                     }
                     let propVal = try vm.getPropertyThrowing(vm.tempRoot(at: argIdx), atomId: vm.internAtom(keyStr))
                     let propIdx = vm.pushTempRoot(propVal)
-                    try vm.arrayPush(arrayVal: vm.tempRoot(at: keysIdx), element: vm.tempRoot(at: kValIdx))
-                    try vm.arrayPush(arrayVal: vm.tempRoot(at: valsIdx), element: .undefined)
-                    let wrapped = try vm.call(vm.tempRoot(at: pResIdx), thisVal: vm.tempRoot(at: mark), args: [vm.tempRoot(at: propIdx)])
-                    let wIdx = vm.pushTempRoot(wrapped)
-                    let curRem = (vm.getProperty(vm.tempRoot(at: boxIdx), atomId: atomRem).asNumber ?? 1.0) + 1.0
-                    try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomRem, value: .number(curRem))
-
-                    let gPtr = try vm.allocObjectCell(inlineCap: 2, proto: .null)
-                    let gIdx = vm.pushTempRoot(.object(gPtr))
-                    try vm.setProperty(vm.tempRoot(at: gIdx), atomId: atomCalled, value: .bool(false))
-                    try vm.setProperty(vm.tempRoot(at: gIdx), atomId: atomMode, value: .number(modeNum))
-                    let onFul = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: boxIdx), .number(Double(index)), vm.tempRoot(at: gIdx), vm.getOldIntrinsicRoot(combItemRoot)])
-                    let fIdx = vm.pushTempRoot(onFul)
-                    if settled {
-                        let onRej = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: boxIdx), .number(Double(-index - 1)), vm.tempRoot(at: gIdx), vm.getOldIntrinsicRoot(combItemRoot)])
-                        let rIdx = vm.pushTempRoot(onRej)
-                        let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: wIdx), atomId: thenAtom)
-                        _ = try vm.call(thenFn, thisVal: vm.tempRoot(at: wIdx), args: [vm.tempRoot(at: fIdx), vm.tempRoot(at: rIdx)])
-                    } else {
-                        let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: wIdx), atomId: thenAtom)
-                        _ = try vm.call(thenFn, thisVal: vm.tempRoot(at: wIdx), args: [vm.tempRoot(at: fIdx), vm.tempRoot(at: cap.rejIdx)])
+                    if case let keys = combSlot(vm, boxIdx: comb.boxIdx, CH_COMB_KEYS), keys.isObject {
+                        try vm.arrayPush(arrayVal: keys, element: vm.tempRoot(at: kValIdx))
                     }
+                    try addCombinatorElement(vm, comb, index: index, item: vm.tempRoot(at: propIdx))
                     vm.popTempRoots(to: kValIdx)
                     index += 1
                 }
-
-                let finalRem = (vm.getProperty(vm.tempRoot(at: boxIdx), atomId: atomRem).asNumber ?? 1.0) - 1.0
-                try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomRem, value: .number(finalRem))
-                if finalRem == 0 {
-                    let finalKeys = vm.getProperty(vm.tempRoot(at: boxIdx), atomId: atomKeys)
-                    let finalArr = vm.getProperty(vm.tempRoot(at: boxIdx), atomId: atomArr)
-                    let fkIdx = vm.pushTempRoot(finalKeys)
-                    let faIdx = vm.pushTempRoot(finalArr)
-                    try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomKeys, value: .undefined)
-                    try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomArr, value: .undefined)
-                    try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomRes, value: .undefined)
-                    let resObj = try buildKeyedCombinatorResult(vm, keysArr: vm.tempRoot(at: fkIdx), valsArr: vm.tempRoot(at: faIdx))
-                    _ = try vm.call(vm.tempRoot(at: cap.resIdx), thisVal: .undefined, args: [resObj])
-                }
-                return vm.tempRoot(at: cap.pIdx)
+                try countCombinatorElement(vm, boxIdx: comb.boxIdx, kind: kind)
             } catch {
-                let errVal = captureThrownJSValue(vm, error)
-                let eIdx = vm.pushTempRoot(errVal)
-                _ = try vm.call(vm.tempRoot(at: cap.rejIdx), thisVal: .undefined, args: [vm.tempRoot(at: eIdx)])
-                return vm.tempRoot(at: cap.pIdx)
+                try failCombinator(vm, comb, errorIdx: vm.pushTempRoot(captureThrownJSValue(vm, error)))
             }
+            return vm.tempRoot(at: comb.promiseIdx)
         }
 
         try defineBuiltin(promiseCtor, name: "allKeyed", value: try registerNativeFunction({ vm, thisVal, args in

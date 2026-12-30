@@ -704,6 +704,7 @@ extension JSVM {
         localSymbolByAtomId.removeAll(keepingCapacity: true)
 
         statePtr.pointee.promiseResolveFnId = 0
+        promiseSettledEntries = (.undefined, .undefined)
         statePtr.pointee.microtaskHead = 0
         statePtr.pointee.microtaskTail = 0
         if !cp.microtaskQueue.isEmpty {

@@ -6016,6 +6016,85 @@ static int ch_interp_promise_settle_box(ChVmState *vm, uint64_t box, uint32_t st
     return 1;
 }
 
+/* The bytes in the nursery that ch_interp_add_reaction needs at most for a pending promise with the
+ * value `rx` in its slot `reactions`, or UINT64_MAX when Swift must do it. For k more reactions, k times the
+ * result for the first one is sufficient. */
+static uint64_t ch_interp_reaction_room(const ChVmState *vm, const uint8_t *cage, uint32_t rx) {
+    uint32_t len = 1u;
+    if (rx == CH_SV_UNDEFINED) {
+        len = 0u;
+    } else if ((rx & CH_STAG_MASK) == CH_STAG_OBJECT && (rx & ~CH_STAG_MASK) != 0u) {
+        ChArrayCell list;
+        memcpy(&list.header, cage + (rx & ~CH_STAG_MASK), sizeof(list.header));
+        if (list.header.kind == CH_CELL_ARRAY) {
+            memcpy(&list, cage + (rx & ~CH_STAG_MASK), sizeof(list));
+            ChSmallValueArrayCell st;
+            if (list.header.aux != CH_ELEM_PACKED_SV || list.storage == 0u) return UINT64_MAX;
+            memcpy(&st, cage + list.storage, sizeof(st));
+            len = list.header.extra;
+            if (st.len != len) return UINT64_MAX;
+        } else if (list.header.kind != CH_CELL_OBJECT || list.header.extra != vm->promiseRecShapeId) {
+            return UINT64_MAX;
+        }
+    } else if ((rx & CH_STAG_MASK) != CH_STAG_CLOSURE) {
+        return UINT64_MAX;
+    }
+    return 64u + 16u * (uint64_t)len;
+}
+
+/* Adds the reaction `sv` (a record, or a closure of `await`) to the pending promise at pOff, like
+ * appendReaction in Swift. The caller checked that the nursery has ch_interp_reaction_room bytes. */
+static void ch_interp_add_reaction(ChVmState *vm, uint32_t pOff, uint32_t sv) {
+    uint8_t *cage = vm->cageBase;
+    uint32_t rx;
+    memcpy(&rx, cage + pOff + sizeof(ChObjectCell) + 8u, 4);
+    if (rx != CH_SV_UNDEFINED) {
+        const uint32_t rxOff = rx & ~CH_STAG_MASK;
+        ChArrayCell list = { { CH_CELL_ARRAY, vm->allocFlags, CH_ELEM_PACKED_SV, 1u }, 0u, vm->arrayProto };
+        const uint8_t *old = (const uint8_t *)&rx;
+        ChCellHeader header;
+        memcpy(&header, cage + rxOff, sizeof(header));
+        const int isList = (rx & CH_STAG_MASK) == CH_STAG_OBJECT && header.kind == CH_CELL_ARRAY;
+        if (isList) {
+            memcpy(&list, cage + rxOff, sizeof(list));
+            old = cage + list.storage + sizeof(ChSmallValueArrayCell);
+        }
+        const uint32_t len = list.header.extra;
+        const uint32_t newLen = len + 1u;
+        ChSmallValueArrayCell st = { { CH_CELL_SV_ARRAY, vm->allocFlags, 0u, 0u }, 0u, 0u };
+        if (isList) memcpy(&st, cage + list.storage, sizeof(st));
+        const int hasSpace = len < st.header.extra;
+        if (!hasSpace) {
+            const uint32_t cap = len < 2u ? 4u : len * 2u;
+            const uint32_t stOff = vm->nurseryPtr;
+            vm->nurseryPtr = stOff + (uint32_t)((sizeof(ChSmallValueArrayCell) + (size_t)cap * 4u + 7u) & ~(size_t)7u);
+            const ChSmallValueArrayCell larger = { { CH_CELL_SV_ARRAY, vm->allocFlags, 0u, cap }, newLen, 0u };
+            memcpy(cage + stOff, &larger, sizeof(larger));
+            memcpy(cage + stOff + sizeof(larger), old, (size_t)len * 4u);
+            list.storage = stOff;
+        } else {
+            memcpy(cage + list.storage + offsetof(ChSmallValueArrayCell, len), &newLen, 4);
+        }
+        memcpy(cage + list.storage + sizeof(ChSmallValueArrayCell) + (size_t)len * 4u, &sv, 4);
+        ch_check_write_barrier(vm, list.storage, sv);
+        list.header.extra = newLen;
+        if (isList) {
+            memcpy(cage + rxOff + offsetof(ChArrayCell, header.extra), &newLen, 4);
+            if (!hasSpace) {
+                memcpy(cage + rxOff + offsetof(ChArrayCell, storage), &list.storage, 4);
+                ch_check_write_barrier(vm, rxOff, list.storage | CH_STAG_OBJECT);
+            }
+            return;
+        }
+        const uint32_t listOff = vm->nurseryPtr;
+        vm->nurseryPtr = listOff + (uint32_t)((sizeof(ChArrayCell) + 7u) & ~(size_t)7u);
+        memcpy(cage + listOff, &list, sizeof(list));
+        sv = listOff | CH_STAG_OBJECT;
+    }
+    memcpy(cage + pOff + sizeof(ChObjectCell) + 8u, &sv, 4);
+    ch_check_write_barrier(vm, pOff, sv);
+}
+
 /* Adds a reaction to the pristine promise at pOff: the record {onF, onR, child}, or a job with it when
  * the promise is settled. `childOff` = 0 makes the derived promise and returns it in *out. */
 static int ch_interp_promise_react(ChVmState *vm, uint32_t pOff, uint64_t onF, uint64_t onR, uint32_t childOff, uint64_t *out) {
@@ -6024,11 +6103,12 @@ static int ch_interp_promise_react(ChVmState *vm, uint32_t pOff, uint64_t onF, u
     memcpy(pSlots, cage + pOff + sizeof(ChObjectCell), sizeof(pSlots));
     const int isPending = pSlots[0] == CH_STAG_SMI;
     /* A settled promise has a value here only when the host must know about its first handler. */
-    if (pSlots[2] != CH_SV_UNDEFINED || (!isPending && !ch_interp_microtask_has_room(vm))) return 0;
+    if (!isPending && (pSlots[2] != CH_SV_UNDEFINED || !ch_interp_microtask_has_room(vm))) return 0;
+    const uint64_t room = isPending && pSlots[2] != CH_SV_UNDEFINED ? ch_interp_reaction_room(vm, cage, pSlots[2]) : 0u;
     const uint32_t size = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~(size_t)7u);
     const uint32_t recOff = vm->nurseryPtr;
     const uint32_t end = recOff + (childOff == 0u ? 2u * size : size);
-    if (end > vm->nurseryEnd || end < recOff) return 0;
+    if (end > vm->nurseryEnd || end < recOff || room > vm->nurseryEnd - end) return 0;
     vm->nurseryPtr = end;
     if (childOff == 0u) {
         childOff = recOff + size;
@@ -6046,9 +6126,7 @@ static int ch_interp_promise_react(ChVmState *vm, uint32_t pOff, uint64_t onF, u
     memcpy(cage + recOff, &rec, sizeof(rec));
     memcpy(cage + recOff + sizeof(rec), slots, sizeof(slots));
     if (isPending) {
-        const uint32_t recSv = recOff | CH_STAG_OBJECT;
-        memcpy(cage + pOff + sizeof(ChObjectCell) + 8u, &recSv, 4);
-        ch_check_write_barrier(vm, pOff, recSv);
+        ch_interp_add_reaction(vm, pOff, recOff | CH_STAG_OBJECT);
     } else {
         const uint32_t isRejected = pSlots[0] == ((2u << 3) | CH_STAG_SMI) ? CH_MICROTASK_FLAG_ARG1_TRUE : 0u;
         (void)ch_interp_queue_microtask_fast(vm, CH_PTAG_OBJECT | (uint64_t)recOff, ch_unpack_sv(cage, pSlots[1]), 0u,
@@ -6078,6 +6156,78 @@ static int ch_interp_adopt_promise(ChVmState *vm, uint64_t child, uint64_t val) 
     return ch_interp_promise_react(vm, vOff, CH_ETAG_UNDEFINED, CH_ETAG_UNDEFINED, ch_as_ptr(child), &ignored);
 }
 
+/* The object of Promise.allSettled for an element with the state `state` and the result `val`. */
+static int ch_interp_settled_entry(ChVmState *vm, uint32_t state, uint64_t val, uint32_t *sv) {
+    const uint64_t model = vm->promiseSettledEntries[state - 1u];
+    const uint32_t size = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~(size_t)7u);
+    uint32_t valSv;
+    if (!ch_is_object(model) || ch_as_ptr(model) == 0u || !ch_try_pack_sv_fast(vm, val, &valSv) ||
+        size > vm->nurseryEnd - vm->nurseryPtr) {
+        return 0;
+    }
+    const uint32_t off = vm->nurseryPtr;
+    vm->nurseryPtr = off + size;
+    uint8_t *cage = vm->cageBase;
+    ChObjectCell oc;
+    uint32_t slots[4];
+    memcpy(&oc, cage + ch_as_ptr(model), sizeof(oc));
+    memcpy(slots, cage + ch_as_ptr(model) + sizeof(oc), sizeof(slots));
+    oc.header.flags = vm->allocFlags;
+    slots[1] = valSv;
+    memcpy(cage + off, &oc, sizeof(oc));
+    memcpy(cage + off + sizeof(oc), slots, sizeof(slots));
+    *sv = off | CH_STAG_OBJECT;
+    return 1;
+}
+
+/* The job of an element of Promise.all, allSettled, any, or race: `r` has the slots of its reaction record.
+ * Returns 0 when Swift must do it. Swift can then repeat all steps. */
+// @ref LLP 0007#promise-combinators -- the same steps as combinatorStep in Swift
+static int ch_interp_combinator_step(ChVmState *vm, const uint32_t r[4], uint32_t state, uint64_t val) {
+    uint8_t *cage = vm->cageBase;
+    const uint32_t boxOff = r[2] & ~CH_STAG_MASK;
+    if (vm->gcStress != 0u || (r[2] & CH_STAG_MASK) != CH_STAG_OBJECT || boxOff == 0u) return 0;
+    ChObjectCell oc;
+    memcpy(&oc, cage + boxOff, sizeof(oc));
+    if (oc.header.kind != CH_CELL_OBJECT || oc.header.extra != vm->promiseBoxShapeId || oc.header.aux < CH_COMB_SLOTS) return 0;
+    uint32_t s[CH_COMB_SLOTS];
+    memcpy(s, cage + boxOff + sizeof(oc), sizeof(s));
+    if (s[CH_COMB_DONE] == CH_SV_TRUE) return 1;
+    const uint32_t kind = s[CH_COMB_KIND] >> 3;
+    if (s[CH_COMB_FINISH] != CH_SV_UNDEFINED || kind > CH_COMB_KIND_RACE) return 0;
+    const uint64_t box = CH_PTAG_OBJECT | (uint64_t)boxOff;
+    const uint32_t none = CH_SV_UNDEFINED;
+    if (kind == CH_COMB_KIND_RACE || (kind == CH_COMB_KIND_ALL && state == 2u) || (kind == CH_COMB_KIND_ANY && state == 1u)) {
+        if (!ch_interp_promise_settle_box(vm, box, state, val)) return 0;
+        memcpy(cage + boxOff + sizeof(oc) + CH_COMB_VALUES * 4u, &none, 4);
+        return 1;
+    }
+    /* Swift makes the AggregateError of `any`. */
+    const int isLast = s[CH_COMB_REMAINING] == ((1u << 3) | CH_STAG_SMI);
+    if ((isLast && kind == CH_COMB_KIND_ANY) || (s[CH_COMB_VALUES] & CH_STAG_MASK) != CH_STAG_OBJECT) return 0;
+    const uint32_t valuesOff = s[CH_COMB_VALUES] & ~CH_STAG_MASK;
+    const uint32_t index = r[3] >> 3;
+    ChArrayCell values;
+    ChSmallValueArrayCell st;
+    memcpy(&values, cage + valuesOff, sizeof(values));
+    if (values.header.kind != CH_CELL_ARRAY || values.header.aux != CH_ELEM_PACKED_SV || values.storage == 0u) return 0;
+    memcpy(&st, cage + values.storage, sizeof(st));
+    uint32_t sv;
+    if (index >= st.len ||
+        !(kind == CH_COMB_KIND_ALL_SETTLED ? ch_interp_settled_entry(vm, state, val, &sv) : ch_try_pack_sv_fast(vm, val, &sv))) {
+        return 0;
+    }
+    memcpy(cage + values.storage + sizeof(st) + (size_t)index * 4u, &sv, 4);
+    ch_check_write_barrier(vm, values.storage, sv);
+    if (isLast) {
+        if (!ch_interp_promise_settle_box(vm, box, 1u, CH_PTAG_OBJECT | (uint64_t)valuesOff)) return 0;
+        memcpy(cage + boxOff + sizeof(oc) + CH_COMB_VALUES * 4u, &none, 4);
+    }
+    const uint32_t remaining = s[CH_COMB_REMAINING] - (1u << 3);
+    memcpy(cage + boxOff + sizeof(oc) + CH_COMB_REMAINING * 4u, &remaining, 4);
+    return 1;
+}
+
 /* The parts of the reaction job `e` (CH_MICROTASK_FLAG_REACTION): the handler for its state, and the
  * derived promise. Returns 0 when the derived promise is no intrinsic promise (a subclass). */
 static int ch_interp_reaction_parts(const ChVmState *vm, const ChMicrotaskEntry *e, uint64_t *handler, uint64_t *child) {
@@ -6101,7 +6251,17 @@ static int ch_interp_promise_job_no_call(ChVmState *vm, const ChMicrotaskEntry *
     if ((e->pad & CH_MICROTASK_FLAG_RESOLVE_PROMISE) != 0u) return ch_interp_settle_promise(vm, e->callback, state, e->arg0);
     if ((e->pad & CH_MICROTASK_FLAG_ADOPT) != 0u) return ch_interp_adopt_promise(vm, e->callback, e->arg0);
     uint64_t handler, child;
-    if (!ch_interp_reaction_parts(vm, e, &handler, &child) || ch_is_object(handler) || ch_is_closure(handler)) return 0;
+    if (!ch_interp_reaction_parts(vm, e, &handler, &child)) {
+        /* The derived promise is a capability of a subclass, or the state of a combinator. */
+        const uint32_t recOff = ch_as_ptr(e->callback);
+        ChCellHeader rec;
+        memcpy(&rec, vm->cageBase + recOff, sizeof(rec));
+        if (rec.extra != vm->promiseRecShapeId || rec.aux < 4u) return 0;
+        uint32_t r[4];
+        memcpy(r, vm->cageBase + recOff + sizeof(ChObjectCell), sizeof(r));
+        return (r[3] & CH_STAG_MASK) == CH_STAG_SMI && ch_interp_combinator_step(vm, r, state, e->arg0);
+    }
+    if (ch_is_object(handler) || ch_is_closure(handler)) return 0;
     return ch_interp_settle_promise(vm, child, state, e->arg0);
 }
 
@@ -6154,142 +6314,227 @@ static inline void ch_interp_microtask_pop(ChVmState *vm) {
     }
 }
 
-/* C fast path for Promise.all(array) when Promise / Promise.resolve / Promise.prototype /
- * Array.prototype[@@iterator] are pristine and every element of the dense array is either a
- * primitive or an already-fulfilled pristine Promise. Preserves exact spec 1-tick microtask order. */
-static __attribute__((noinline)) int ch_interp_promise_all(
-    ChVmState *vm, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out
+/* ---- Promise.all, allSettled, any, and race in C ---- */
+
+/* 1 when Promise.resolve and the properties `then` and `constructor` of Promise.prototype are the built-in
+ * functions, and `thisVal` is Promise. */
+static int ch_interp_combinator_is_default(const ChVmState *vm, const uint8_t *cage, uint64_t thisVal) {
+    if (vm->promiseCtor == 0u || thisVal != vm->promiseCtor || vm->promiseProto == 0u || vm->promiseShapeId == 0u ||
+        vm->promiseRecShapeId == 0u || vm->promiseBoxShapeId == 0u || vm->promiseProtoPristineShape == 0u ||
+        vm->promiseCtorPristineShape == 0u || vm->promiseCtorResolveSlot == UINT32_MAX) {
+        return 0;
+    }
+    /* The combinators call the method `then` of each promise, also for elements that are no promises. */
+    ChObjectCell proto;
+    uint32_t sv;
+    memcpy(&proto, cage + vm->promiseProto, sizeof(proto));
+    if (proto.header.extra != vm->promiseProtoPristineShape || !ch_interp_promise_then_is_default(vm, cage) ||
+        !ch_interp_plain_slot_sv(cage, vm->promiseProto, &proto, vm->promiseProtoCtorSlot, &sv) ||
+        ch_unpack_sv(cage, sv) != vm->promiseCtor) {
+        return 0;
+    }
+    ChNativeFnCell ctor;
+    memcpy(&ctor, cage + ch_as_ptr(vm->promiseCtor), sizeof(ctor));
+    if (ctor.header.kind != CH_CELL_NATIVE_FN || ctor.hostId == 0u) return 0;
+    ChObjectCell props;
+    memcpy(&props, cage + ctor.hostId, sizeof(props));
+    if (props.header.kind != CH_CELL_OBJECT || props.header.extra != vm->promiseCtorPristineShape ||
+        !ch_interp_plain_slot_sv(cage, ctor.hostId, &props, vm->promiseCtorResolveSlot, &sv) ||
+        (sv & CH_STAG_MASK) != CH_STAG_OBJECT || (sv & ~CH_STAG_MASK) == 0u) {
+        return 0;
+    }
+    ChCellHeader fn;
+    memcpy(&fn, cage + (sv & ~CH_STAG_MASK), sizeof(fn));
+    return fn.kind == CH_CELL_NATIVE_FN && (fn.flags & CH_FLAG_JSI_HOST_FN) == 0u && fn.aux == CH_NATIVE_FAST_PROMISE_RESOLVE;
+}
+
+/* The promise that Promise.resolve(item) gives after ch_interp_combinator_is_default, without the promise object for
+ * a value: 0 = the pending promise at *pOff, 1 = fulfilled with *val, 2 = rejected with *val, -1 = Swift must do it. */
+static int ch_interp_combinator_element(const ChVmState *vm, const uint8_t *cage, uint64_t item, uint64_t *val, uint32_t *pOff) {
+    *val = item;
+    if (!ch_is_object(item)) return ch_is_closure(item) ? -1 : 1;
+    const uint32_t off = ch_as_ptr(item);
+    if (off == 0u) return -1;
+    ChObjectCell oc;
+    memcpy(&oc.header, cage + off, sizeof(oc.header));
+    if (oc.header.kind == CH_CELL_OBJECT && oc.header.extra == vm->promiseShapeId) {
+        memcpy(&oc, cage + off, sizeof(oc));
+        if (oc.proto != vm->promiseProto || oc.header.aux < 3u) return -1;
+        uint32_t p[3];
+        memcpy(p, cage + off + sizeof(oc), sizeof(p));
+        *pOff = off;
+        if (p[0] == CH_STAG_SMI) return 0;
+        *val = ch_unpack_sv(cage, p[1]);
+        if (p[0] == ((1u << 3) | CH_STAG_SMI)) return 1;
+        /* The host must know about the first handler of a rejected promise with a mark. */
+        return p[2] == CH_SV_UNDEFINED ? 2 : -1;
+    }
+    if (!ch_interp_then_is_absent(vm, cage, item)) return -1;
+    if (oc.header.kind == CH_CELL_ARRAY) return 1;
+    /* Promise.resolve can return a promise with a different prototype. */
+    const ChShapeDesc *shape = ch_shape_desc(vm->shapeStore, oc.header.extra);
+    const ChShapeDesc *promise = ch_shape_desc(vm->shapeStore, vm->promiseShapeId);
+    if (shape == NULL || promise == NULL) return -1;
+    return ch_shape_find(vm->shapeStore, shape, ch_prop_entries(vm->shapeStore, promise->table)[0].atom) == NULL ? 1 : -1;
+}
+
+/* The same for an element that ch_interp_combinator_element accepted. */
+static inline int ch_interp_accepted_element(const ChVmState *vm, const uint8_t *cage, uint64_t item, uint64_t *val, uint32_t *pOff) {
+    *val = item;
+    if (!ch_is_object(item)) return 1;
+    ChCellHeader header;
+    memcpy(&header, cage + ch_as_ptr(item), sizeof(header));
+    if (header.kind != CH_CELL_OBJECT || header.extra != vm->promiseShapeId) return 1;
+    uint32_t p[2];
+    memcpy(p, cage + ch_as_ptr(item) + sizeof(ChObjectCell), sizeof(p));
+    *pOff = ch_as_ptr(item);
+    *val = ch_unpack_sv(cage, p[1]);
+    return (int)(p[0] >> 3);
+}
+
+/* Element `i` of the array, or CH_ETAG_EMPTY for a hole. */
+static inline uint64_t ch_interp_dense_item(const uint8_t *cage, const ChInterpDense *d, uint32_t i) {
+    if (d->isDouble) {
+        double v;
+        memcpy(&v, d->el + (size_t)i * 8u, 8);
+        return ch_f64_to_u64(v);
+    }
+    uint32_t sv;
+    memcpy(&sv, d->el + (size_t)i * 4u, 4);
+    return sv == CH_SV_EMPTY ? CH_ETAG_EMPTY : ch_unpack_sv(cage, sv);
+}
+
+/* Promise.all(array), and allSettled, any, and race (`kind`), when script code did not change Promise or the
+ * iteration of arrays, and all elements are values or intrinsic promises. No script code can run before the jobs of
+ * the elements that are settled now. So these elements need no jobs: the function stores their results, and only
+ * the last step of the group is a job. */
+// @ref LLP 0007#promise-combinators -- the order of the jobs is that of the specification
+static __attribute__((noinline)) int ch_interp_promise_combinator(
+    ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out
 ) {
-    if (vm->gcStress != 0 || argc < 1u || vm->promiseCtor == 0u || thisVal != vm->promiseCtor ||
-        vm->promiseProto == 0u || vm->promiseShapeId == 0u || vm->promiseProtoPristineShape == 0u ||
-        vm->promiseCtorPristineShape == 0u || vm->promiseCtorResolveSlot == UINT32_MAX ||
-        vm->arrayProto == 0u || !ch_is_object(args[0])) {
-        return 0;
-    }
     uint8_t *cage = vm->cageBase;
-    /* Promise.all calls the method `then` of each promise, also for elements that are no promises. */
-    ChCellHeader protoHeader;
-    memcpy(&protoHeader, cage + vm->promiseProto, sizeof(protoHeader));
-    if (protoHeader.extra != vm->promiseProtoPristineShape || !ch_interp_promise_then_is_default(vm, cage)) return 0;
-    /* Verify Promise.resolve is still the pristine CH_NATIVE_FAST_PROMISE_RESOLVE function. */
-    const uint32_t ctorOff = ch_as_ptr(vm->promiseCtor);
-    if (ctorOff == 0u) return 0;
-    ChNativeFnCell pnf;
-    memcpy(&pnf, cage + ctorOff, sizeof(pnf));
-    if (pnf.header.kind != CH_CELL_NATIVE_FN || pnf.hostId == 0u) return 0;
-    ChObjectCell pProps;
-    memcpy(&pProps, cage + pnf.hostId, sizeof(pProps));
-    if (pProps.header.kind != CH_CELL_OBJECT || pProps.header.extra != vm->promiseCtorPristineShape) return 0;
-    uint32_t resFnSv;
-    if (vm->promiseCtorResolveSlot < pProps.header.aux) {
-        memcpy(&resFnSv, cage + pnf.hostId + sizeof(ChObjectCell) + (size_t)vm->promiseCtorResolveSlot * 4u, 4);
-    } else {
-        if (pProps.overflow == 0u) return 0;
-        ChSmallValueArrayCell ov;
-        memcpy(&ov, cage + pProps.overflow, sizeof(ov));
-        const uint32_t ovIdx = vm->promiseCtorResolveSlot - pProps.header.aux;
-        if (ovIdx >= ov.header.extra) return 0;
-        memcpy(&resFnSv, cage + pProps.overflow + sizeof(ChSmallValueArrayCell) + (size_t)ovIdx * 4u, 4);
-    }
-    if ((resFnSv & CH_STAG_MASK) != CH_STAG_OBJECT) return 0;
-    const uint32_t resFnOff = resFnSv & ~CH_STAG_MASK;
-    if (resFnOff == 0u) return 0;
-    ChCellHeader rfh;
-    memcpy(&rfh, cage + resFnOff, sizeof(rfh));
-    if (rfh.kind != CH_CELL_NATIVE_FN || (rfh.flags & CH_FLAG_JSI_HOST_FN) != 0 || rfh.aux != CH_NATIVE_FAST_PROMISE_RESOLVE) {
+    if (vm->gcStress != 0u || argc < 1u || vm->arrayProto == 0u || !ch_is_object(args[0]) || ch_as_ptr(args[0]) == 0u ||
+        !ch_interp_combinator_is_default(vm, cage, thisVal)) {
         return 0;
     }
-
-    const uint32_t srcOff = ch_as_ptr(args[0]);
-    if (srcOff == 0u) return 0;
     ChArrayCell sc;
-    memcpy(&sc, cage + srcOff, sizeof(sc));
-    if (!ch_interp_array_has_intrinsic_iter(vm, cage, &sc) || !ch_interp_array_iter_next_is_intrinsic(vm, cage)) {
+    ChInterpDense src;
+    memcpy(&sc, cage + ch_as_ptr(args[0]), sizeof(sc));
+    if (!ch_interp_array_has_intrinsic_iter(vm, cage, &sc) || !ch_interp_array_iter_next_is_intrinsic(vm, cage) ||
+        !ch_interp_dense(cage, &sc, &src)) {
         return 0;
     }
-    const uint32_t n = sc.header.extra;
-    if (n > 256u) return 0;
-    if (n > 0u && !ch_interp_microtask_has_room(vm)) return 0;
-
-    uint64_t vals[256];
-    if (n > 0u) {
-        if (sc.storage == 0u) return 0;
-        if (sc.header.aux == CH_ELEM_PACKED_DOUBLE) {
-            ChDoubleArrayCell ds;
-            memcpy(&ds, cage + sc.storage, sizeof(ds));
-            if (ds.len < n) return 0;
-            for (uint32_t i = 0u; i < n; i++) {
-                double d;
-                memcpy(&d, cage + sc.storage + sizeof(ChDoubleArrayCell) + (size_t)i * 8u, 8);
-                vals[i] = ch_f64_to_u64(d);
-            }
-        } else if (sc.header.aux == CH_ELEM_PACKED_SV) {
-            ChSmallValueArrayCell ss;
-            memcpy(&ss, cage + sc.storage, sizeof(ss));
-            if (ss.len < n) return 0;
-            for (uint32_t i = 0u; i < n; i++) {
-                uint32_t sv;
-                memcpy(&sv, cage + sc.storage + sizeof(ChSmallValueArrayCell) + (size_t)i * 4u, 4);
-                if (sv == CH_SV_EMPTY) return 0;
-                const uint64_t item = ch_unpack_sv(cage, sv);
-                if (!ch_is_object(item) && !ch_is_closure(item)) {
-                    vals[i] = item;
-                } else {
-                    uint32_t pOff = 0u;
-                    if (!ch_interp_is_pristine_promise(vm, cage, item, &pOff)) return 0;
-                    uint32_t ps[3];
-                    memcpy(ps, cage + pOff + sizeof(ChObjectCell), sizeof(ps));
-                    if (ps[0] != ((1u << 3) | CH_STAG_SMI)) return 0; /* pending or rejected -> Swift */
-                    vals[i] = ch_unpack_sv(cage, ps[1]);
-                }
-            }
-        } else {
-            return 0;
-        }
+    const uint32_t n = src.len;
+    if (n == 0u && (kind == CH_COMB_KIND_ANY ||
+        (kind != CH_COMB_KIND_RACE && !ch_interp_absent_cache_hit(vm, cage, CH_PTAG_OBJECT | (uint64_t)vm->arrayProto, vm->thenAtom)))) {
+        return 0;
     }
 
-    const uint32_t savedNursery = vm->nurseryPtr;
+    /* 1: the results that are known now, and the memory for the other steps. */
+    const uint32_t start = vm->nurseryPtr;
+    const uint32_t promiseSize = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~(size_t)7u);
+    const uint32_t boxSize = (uint32_t)((sizeof(ChObjectCell) + CH_COMB_SLOTS * 4u + 7u) & ~(size_t)7u);
     const uint32_t cap = n < 4u ? 4u : n;
-    const uint32_t stSz = (uint32_t)((sizeof(ChSmallValueArrayCell) + (size_t)cap * 4u + 7u) & ~(size_t)7u);
-    const uint32_t arrSz = (uint32_t)((sizeof(ChArrayCell) + 7u) & ~(size_t)7u);
-    const uint32_t promSz = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~(size_t)7u);
-    const uint32_t base = vm->nurseryPtr;
-    if (base + stSz + arrSz + promSz > vm->nurseryEnd || base + stSz + arrSz + promSz < base) {
-        return 0;
+    const uint32_t stSize = (uint32_t)((sizeof(ChSmallValueArrayCell) + (uint64_t)cap * 4u + 7u) & ~(uint64_t)7u);
+    const uint32_t arrSize = (uint32_t)((sizeof(ChArrayCell) + 7u) & ~(size_t)7u);
+    const uint32_t valuesOff = start + stSize;
+    uint8_t *el = NULL;
+    uint32_t valuesSv = CH_SV_UNDEFINED;
+    if (kind != CH_COMB_KIND_RACE) {
+        if ((uint64_t)n * 4u + 256u > (uint64_t)(vm->nurseryEnd - start)) return 0;
+        vm->nurseryPtr = valuesOff + arrSize;
+        const ChSmallValueArrayCell st = { { CH_CELL_SV_ARRAY, vm->allocFlags, 0u, cap }, n, 0u };
+        const ChArrayCell values = { { CH_CELL_ARRAY, vm->allocFlags, CH_ELEM_PACKED_SV, n }, start, vm->arrayProto };
+        memcpy(cage + start, &st, sizeof(st));
+        memcpy(cage + valuesOff, &values, sizeof(values));
+        el = cage + start + sizeof(st);
+        for (uint32_t i = n; i < cap; i++) {
+            const uint32_t empty = CH_SV_EMPTY;
+            memcpy(el + (size_t)i * 4u, &empty, 4);
+        }
+        valuesSv = valuesOff | CH_STAG_OBJECT;
     }
-    vm->nurseryPtr = base + stSz + arrSz + promSz;
-
-    ChSmallValueArrayCell stCell = { { CH_CELL_SV_ARRAY, 0u, 0u, cap }, n, 0u };
-    memcpy(cage + base, &stCell, sizeof(stCell));
-    uint32_t *elOut = (uint32_t *)(cage + base + sizeof(ChSmallValueArrayCell));
+    uint64_t size = (uint64_t)promiseSize + boxSize;
+    uint32_t pending = 0u, decidedState = 0u;
+    uint64_t decidedVal = CH_ETAG_UNDEFINED;
     for (uint32_t i = 0u; i < n; i++) {
-        uint32_t sv;
-        if (!ch_try_pack_sv_fast(vm, vals[i], &sv)) {
-            vm->nurseryPtr = savedNursery;
+        const uint64_t item = ch_interp_dense_item(cage, &src, i);
+        uint64_t val;
+        uint32_t pOff = 0u, sv = CH_SV_UNDEFINED;
+        const int state = item == CH_ETAG_EMPTY ? -1 : ch_interp_combinator_element(vm, cage, item, &val, &pOff);
+        int done = state >= 0;
+        if (state == 0) {
+            uint32_t rx;
+            memcpy(&rx, cage + pOff + sizeof(ChObjectCell) + 8u, 4);
+            const uint64_t room = ch_interp_reaction_room(vm, cage, rx);
+            done = room != UINT64_MAX;
+            pending++;
+            size += promiseSize + room;
+        } else if (state > 0 && decidedState == 0u) {
+            if (kind == CH_COMB_KIND_RACE || (kind == CH_COMB_KIND_ALL && state == 2) || (kind == CH_COMB_KIND_ANY && state == 1)) {
+                decidedState = (uint32_t)state;
+                decidedVal = val;
+            } else {
+                done = kind == CH_COMB_KIND_ALL_SETTLED ? ch_interp_settled_entry(vm, (uint32_t)state, val, &sv) : ch_try_pack_sv_fast(vm, val, &sv);
+            }
+        }
+        if (!done) {
+            vm->nurseryPtr = start;
             return 0;
         }
-        elOut[i] = sv;
+        if (el != NULL) memcpy(el + (size_t)i * 4u, &sv, 4);
     }
-    for (uint32_t i = n; i < cap; i++) elOut[i] = CH_SV_EMPTY;
-
-    const uint32_t arrOff = base + stSz;
-    ChArrayCell ac = { { CH_CELL_ARRAY, 0u, CH_ELEM_PACKED_SV, n }, base, vm->arrayProto };
-    memcpy(cage + arrOff, &ac, sizeof(ac));
-
-    const uint32_t promOff = arrOff + arrSz;
-    ChObjectCell poc = { { CH_CELL_OBJECT, 0u, 4u, vm->promiseShapeId }, 0u, vm->promiseProto };
-    memcpy(cage + promOff, &poc, sizeof(poc));
-    const uint64_t arrVal = CH_PTAG_OBJECT | (uint64_t)arrOff;
-    const uint64_t promVal = CH_PTAG_OBJECT | (uint64_t)promOff;
-    if (n == 0u) {
-        const uint32_t pSlots[4] = { (1u << 3) | CH_STAG_SMI, arrOff | CH_STAG_OBJECT, CH_SV_UNDEFINED, CH_SV_UNDEFINED };
-        memcpy(cage + promOff + sizeof(ChObjectCell), pSlots, sizeof(pSlots));
-    } else {
-        const uint32_t pSlots[4] = { CH_STAG_SMI, CH_SV_UNDEFINED, CH_SV_UNDEFINED, CH_SV_UNDEFINED };
-        memcpy(cage + promOff + sizeof(ChObjectCell), pSlots, sizeof(pSlots));
-        (void)ch_interp_queue_microtask_fast(vm, promVal, arrVal, 1u, CH_MICROTASK_FLAG_RESOLVE_PROMISE);
+    const int needsJob = decidedState != 0u || (pending == 0u && n != 0u);
+    if (decidedState != 0u) {
+        /* Nobody needs the array. */
+        vm->nurseryPtr = start;
+        valuesSv = CH_SV_UNDEFINED;
     }
-    *out = promVal;
+    if (size > (uint64_t)(vm->nurseryEnd - vm->nurseryPtr) || (needsJob && !ch_interp_microtask_has_room(vm)) ||
+        (kind == CH_COMB_KIND_ANY && decidedState == 0u && pending == 0u)) {
+        vm->nurseryPtr = start;
+        return 0;
+    }
+
+    /* 2: the promise, and a reaction for each pending element. Nothing here can fail. */
+    const uint32_t resultOff = vm->nurseryPtr;
+    vm->nurseryPtr = resultOff + promiseSize;
+    const ChObjectCell result = { { CH_CELL_OBJECT, vm->allocFlags, 4u, vm->promiseShapeId }, 0u, vm->promiseProto };
+    const int isEmpty = n == 0u && kind != CH_COMB_KIND_RACE;
+    const uint32_t resultSlots[4] = {
+        ((isEmpty ? 1u : 0u) << 3) | CH_STAG_SMI, isEmpty ? valuesSv : CH_SV_UNDEFINED, CH_SV_UNDEFINED, CH_SV_UNDEFINED
+    };
+    memcpy(cage + resultOff, &result, sizeof(result));
+    memcpy(cage + resultOff + sizeof(result), resultSlots, sizeof(resultSlots));
+    *out = CH_PTAG_OBJECT | (uint64_t)resultOff;
+    if (needsJob) {
+        const uint64_t val = decidedState != 0u ? decidedVal : ch_unpack_sv(cage, valuesSv);
+        (void)ch_interp_queue_microtask_fast(vm, *out, val, 1u,
+            CH_MICROTASK_FLAG_RESOLVE_PROMISE | (decidedState == 2u ? CH_MICROTASK_FLAG_ARG1_TRUE : 0u));
+    }
+    if (pending == 0u) return 1;
+    const uint32_t boxOff = vm->nurseryPtr;
+    vm->nurseryPtr = boxOff + boxSize;
+    const ChObjectCell box = { { CH_CELL_OBJECT, vm->allocFlags, CH_COMB_SLOTS, vm->promiseBoxShapeId }, 0u, 0u };
+    /* With a job that settles the result, the reactions only show that the promises have a handler. */
+    const uint32_t boxSlots[CH_COMB_SLOTS] = {
+        decidedState != 0u ? CH_SV_UNDEFINED : resultOff | CH_STAG_OBJECT, decidedState != 0u ? CH_SV_TRUE : CH_SV_FALSE,
+        valuesSv, (pending << 3) | CH_STAG_SMI, (kind << 3) | CH_STAG_SMI, CH_SV_UNDEFINED
+    };
+    memcpy(cage + boxOff, &box, sizeof(box));
+    memcpy(cage + boxOff + sizeof(box), boxSlots, sizeof(boxSlots));
+    for (uint32_t i = 0u; i < n; i++) {
+        uint64_t val;
+        uint32_t pOff = 0u;
+        if (ch_interp_accepted_element(vm, cage, ch_interp_dense_item(cage, &src, i), &val, &pOff) != 0) continue;
+        const uint32_t recOff = vm->nurseryPtr;
+        vm->nurseryPtr = recOff + promiseSize;
+        const ChObjectCell rec = { { CH_CELL_OBJECT, vm->allocFlags, 4u, vm->promiseRecShapeId }, 0u, 0u };
+        const uint32_t slots[4] = { CH_SV_UNDEFINED, CH_SV_UNDEFINED, boxOff | CH_STAG_OBJECT, (i << 3) | CH_STAG_SMI };
+        memcpy(cage + recOff, &rec, sizeof(rec));
+        memcpy(cage + recOff + sizeof(rec), slots, sizeof(slots));
+        ch_interp_add_reaction(vm, pOff, recOff | CH_STAG_OBJECT);
+    }
     return 1;
 }
 
@@ -8403,6 +8648,23 @@ CH_HOT_INLINE int ch_interp_await_then_step_fast(ChVmState *vm, uint64_t awaited
     return 0;
 }
 
+/* `await` of a pending promise that has reactions already: the case that ch_interp_await_then_step_fast leaves. */
+static __attribute__((noinline)) int ch_interp_await_next_reaction(ChVmState *vm, uint64_t awaited, uint64_t stepFn) {
+    uint32_t pOff = 0u;
+    if (vm->gcStress != 0u || !ch_is_closure(stepFn) || ch_as_ptr(stepFn) == 0u ||
+        !ch_interp_is_pristine_promise(vm, vm->cageBase, awaited, &pOff)) {
+        return 0;
+    }
+    uint32_t pSlots[3];
+    memcpy(pSlots, vm->cageBase + pOff + sizeof(ChObjectCell), sizeof(pSlots));
+    if (pSlots[0] != CH_STAG_SMI ||
+        ch_interp_reaction_room(vm, vm->cageBase, pSlots[2]) > (uint64_t)(vm->nurseryEnd - vm->nurseryPtr)) {
+        return 0;
+    }
+    ch_interp_add_reaction(vm, pOff, ch_as_ptr(stepFn) | CH_STAG_CLOSURE);
+    return 1;
+}
+
 /* `arr.pop()`: the same fast case as the Swift Array.prototype.pop. */
 static __attribute__((noinline)) int ch_interp_array_pop(ChVmState *vm, uint64_t thisVal, uint64_t *out) {
     const uint8_t *cage = vm->cageBase;
@@ -9111,7 +9373,7 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
         if (vm->gcStress != 0 || argc < 2u || vm->promiseRecShapeId == 0u) return 0;
         const uint64_t awaited = args[0];
         if (argc == 2u) {
-            if (!ch_interp_await_then_step_fast(vm, awaited, args[1])) return 0;
+            if (!ch_interp_await_then_step_fast(vm, awaited, args[1]) && !ch_interp_await_next_reaction(vm, awaited, args[1])) return 0;
             *out = CH_ETAG_UNDEFINED;
             return 1;
         }
@@ -9372,7 +9634,11 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
     case CH_NATIVE_FAST_PRIV_IN:
         return argc >= 2u && ch_private_in(vm, args[0], args[1], out);
     case CH_NATIVE_FAST_PROMISE_ALL:
-        return ch_interp_promise_all(vm, thisVal, args, argc, out);
+        return ch_interp_promise_combinator(vm, CH_COMB_KIND_ALL, thisVal, args, argc, out);
+    case CH_NATIVE_FAST_PROMISE_ALL_SETTLED:
+    case CH_NATIVE_FAST_PROMISE_ANY:
+    case CH_NATIVE_FAST_PROMISE_RACE:
+        return ch_interp_promise_combinator(vm, kind - CH_NATIVE_FAST_PROMISE_ALL_SETTLED + CH_COMB_KIND_ALL_SETTLED, thisVal, args, argc, out);
     case CH_NATIVE_FAST_ARRAY_WITH:
     case CH_NATIVE_FAST_ARRAY_TO_REVERSED:
     case CH_NATIVE_FAST_ARRAY_TO_SPLICED:
