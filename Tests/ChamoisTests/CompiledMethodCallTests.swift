@@ -441,4 +441,34 @@ struct CompiledMethodCallTests {
         #expect(throws: (any Error).self) { _ = try vm.evaluate("start(60)") }
         #expect(try vm.evaluate("leaves").asNumber! < 100_000)
     }
+
+    @Test("getters, constructors, and callbacks use fuel", arguments: ["interpreter", "JIT", "AOT"])
+    func fuelWithoutCallInstructions(mode: String) throws {
+        let bytecode = try JSCompiler.compile(#"""
+            var leaves = 0;
+            class Sum { constructor(n) { this.n = n; } get sum() { if (this.n === 0) { leaves++; return 1; } const o = new Sum(this.n - 1); return o.sum + o.sum; } }
+            class Tree { constructor(n) { if (n > 0) { this.a = new Tree(n - 1); this.b = new Tree(n - 1); } else leaves++; } }
+            class Value { constructor(n) { this.n = n; } valueOf() { if (this.n === 0) { leaves++; return 1; } const o = new Value(this.n - 1); return +o + +o; } }
+            const list = [1, 2];
+            function each(n) { let s = 0; if (n === 0) { leaves++; return 1; } list.forEach(() => { s += each(n - 1); }); return s; }
+            const start = { getter: (n) => new Sum(n).sum, constructor: (n) => { leaves = 0; new Tree(n); return leaves; }, valueOf: (n) => +new Value(n), callback: each };
+            """#, moduleName: "fuelwithoutcalls.js")
+        let aotLib = mode == "AOT" ? try ClangAOTDriver.compileAndLoad(bytecode, ubsan: false) : nil
+        defer { withExtendedLifetime(aotLib) {} }
+        let vm = JSVM(nurseryBytes: 256 * 1024, oldSemiSpaceBytes: 8 * 1024 * 1024)
+        vm.jitEnabled = mode == "JIT"
+        let loaded = try vm.loadModule(bytecode, sourceURL: "fuelwithoutcalls.js")
+        if let aotLib { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
+        _ = try vm.run(loaded)
+        for name in ["getter", "constructor", "valueOf", "callback"] {
+            vm.setFuelBudget(nil)
+            #expect(try vm.evaluate("start.\(name)(8)").asNumber == 256, "\(name)")
+            vm.setFuelBudget(1_000_000)
+            #expect(try vm.evaluate("start.\(name)(8)").asNumber == 256, "\(name)")
+            _ = try vm.evaluate("leaves = 0")
+            vm.setFuelBudget(100_000)
+            #expect(throws: (any Error).self, "\(name)") { _ = try vm.evaluate("start.\(name)(40)") }
+            #expect(try vm.evaluate("leaves").asNumber! < 100_000, "\(name)")
+        }
+    }
 }

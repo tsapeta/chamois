@@ -4351,6 +4351,13 @@ public final class JSVM: GCRootVisitor {
             throw err
         }
 
+        // @ref LLP 0001#source-positions-and-debugger-markers -- a call from here has no call instruction that pays for it
+        if statePtr.pointee.hasFuelLimit != 0 && statePtr.pointee.fp != nil {
+            statePtr.pointee.fuelSpent &+= 1
+            statePtr.pointee.fuelBudgetLeft &-= 1
+            if statePtr.pointee.fuelBudgetLeft <= 0 { throw VMError.outOfFuel }
+        }
+
         let prevFp = statePtr.pointee.fp
         let frame: UnsafeMutablePointer<ChCallFrame>
         let baseRegs: UnsafeMutablePointer<UInt64>
