@@ -3482,6 +3482,49 @@ static inline uint8_t ch_f64_to_u8_clamped(double d) {
     return (uint8_t)c;
 }
 
+/* Element `idx` of the typed array data at `base`. Returns 0 for the kinds with BigInts, which need an allocation. */
+static inline __attribute__((always_inline)) int ch_typed_array_load(uint16_t taKind, const uint8_t *base, uint32_t idx, uint64_t *outVal) {
+    double d;
+    switch (taKind) {
+    case CH_TA_UINT8:
+    case CH_TA_UINT8_CLAMPED: d = (double)base[idx]; break;
+    case CH_TA_INT8: d = (double)(int8_t)base[idx]; break;
+    case CH_TA_INT16: { int16_t v; memcpy(&v, base + (size_t)idx * 2u, 2); d = (double)v; break; }
+    case CH_TA_UINT16: { uint16_t v; memcpy(&v, base + (size_t)idx * 2u, 2); d = (double)v; break; }
+    case CH_TA_INT32: { int32_t v; memcpy(&v, base + (size_t)idx * 4u, 4); d = (double)v; break; }
+    case CH_TA_UINT32: { uint32_t v; memcpy(&v, base + (size_t)idx * 4u, 4); d = (double)v; break; }
+    case CH_TA_FLOAT32: {
+        float f;
+        memcpy(&f, base + (size_t)idx * 4u, 4);
+        *outVal = ch_f64_to_u64((double)f);
+        return 1;
+    }
+    case CH_TA_FLOAT64:
+        memcpy(&d, base + (size_t)idx * 8u, 8);
+        *outVal = ch_f64_to_u64(d);
+        return 1;
+    default: return 0;
+    }
+    *outVal = ch_f64_to_u64_nonan(d);
+    return 1;
+}
+
+/* Writes the number `d` to element `idx` of the typed array data at `base`. Returns 0 for the kinds with BigInts. */
+static inline __attribute__((always_inline)) int ch_typed_array_store(uint16_t taKind, uint8_t *base, uint32_t idx, double d) {
+    switch (taKind) {
+    case CH_TA_UINT8:
+    case CH_TA_INT8: base[idx] = (uint8_t)ch_f64_to_i32(d); return 1;
+    case CH_TA_UINT8_CLAMPED: base[idx] = ch_f64_to_u8_clamped(d); return 1;
+    case CH_TA_INT16:
+    case CH_TA_UINT16: { const uint16_t v = (uint16_t)ch_f64_to_i32(d); memcpy(base + (size_t)idx * 2u, &v, 2); return 1; }
+    case CH_TA_INT32:
+    case CH_TA_UINT32: { const uint32_t v = ch_f64_to_u32(d); memcpy(base + (size_t)idx * 4u, &v, 4); return 1; }
+    case CH_TA_FLOAT32: { const float f = (float)d; memcpy(base + (size_t)idx * 4u, &f, 4); return 1; }
+    case CH_TA_FLOAT64: memcpy(base + (size_t)idx * 8u, &d, 8); return 1;
+    default: return 0;
+    }
+}
+
 static inline uint32_t ch_closure_fn_id(const uint8_t *cage, uint64_t val) {
     uint32_t off = ch_as_ptr(val);
     ChCellHeader hdr;
@@ -5602,30 +5645,7 @@ static inline __attribute__((always_inline)) int ch_get_typed_array_elem_idx(con
         *outVal = CH_ETAG_UNDEFINED;
         return 1;
     }
-    const uint8_t *const base = ab.data + ta.byteOffset;
-    double d;
-    switch (ta.header.aux) {
-    case CH_TA_UINT8:
-    case CH_TA_UINT8_CLAMPED: d = (double)base[idx]; break;
-    case CH_TA_INT8: d = (double)(int8_t)base[idx]; break;
-    case CH_TA_INT16: { int16_t v; memcpy(&v, base + (size_t)idx * 2u, 2); d = (double)v; break; }
-    case CH_TA_UINT16: { uint16_t v; memcpy(&v, base + (size_t)idx * 2u, 2); d = (double)v; break; }
-    case CH_TA_INT32: { int32_t v; memcpy(&v, base + (size_t)idx * 4u, 4); d = (double)v; break; }
-    case CH_TA_UINT32: { uint32_t v; memcpy(&v, base + (size_t)idx * 4u, 4); d = (double)v; break; }
-    case CH_TA_FLOAT32: {
-        float f;
-        memcpy(&f, base + (size_t)idx * 4u, 4);
-        *outVal = ch_f64_to_u64((double)f);
-        return 1;
-    }
-    case CH_TA_FLOAT64:
-        memcpy(&d, base + (size_t)idx * 8u, 8);
-        *outVal = ch_f64_to_u64(d);
-        return 1;
-    default: return 0;
-    }
-    *outVal = ch_f64_to_u64_nonan(d);
-    return 1;
+    return ch_typed_array_load(ta.header.aux, ab.data + ta.byteOffset, idx, outVal);
 }
 
 /* Inline fast-path indexed element read for Arrays, TypedArrays, ASCII strings, arguments, and ByVal Objects */
@@ -5754,20 +5774,7 @@ static inline __attribute__((always_inline)) int ch_set_typed_array_elem_idx(con
     }
     if (idx >= len || ab.data == NULL) return 1;
     if (__builtin_expect((ab.header.aux & CH_AB_AUX_IMMUTABLE) != 0, 0)) return 0;
-    uint8_t *const base = ab.data + ta.byteOffset;
-    const double d = ch_u64_to_f64(val);
-    switch (ta.header.aux) {
-    case CH_TA_UINT8:
-    case CH_TA_INT8: base[idx] = (uint8_t)ch_f64_to_i32(d); return 1;
-    case CH_TA_UINT8_CLAMPED: base[idx] = ch_f64_to_u8_clamped(d); return 1;
-    case CH_TA_INT16:
-    case CH_TA_UINT16: { const uint16_t v = (uint16_t)ch_f64_to_i32(d); memcpy(base + (size_t)idx * 2u, &v, 2); return 1; }
-    case CH_TA_INT32:
-    case CH_TA_UINT32: { const uint32_t v = ch_f64_to_u32(d); memcpy(base + (size_t)idx * 4u, &v, 4); return 1; }
-    case CH_TA_FLOAT32: { const float f = (float)d; memcpy(base + (size_t)idx * 4u, &f, 4); return 1; }
-    case CH_TA_FLOAT64: memcpy(base + (size_t)idx * 8u, &d, 8); return 1;
-    default: return 0;
-    }
+    return ch_typed_array_store(ta.header.aux, ab.data + ta.byteOffset, idx, ch_u64_to_f64(val));
 }
 
 /* Inline fast-path indexed element write for Arrays, TypedArrays, and ByVal string-keyed Objects */
@@ -9946,6 +9953,31 @@ CH_HOT_INLINE int ch_aot_try_pack_smi_d(double d, uint32_t *outSv) {
 #endif
 }
 
+/* Element `idx` of a typed array when the buffer has a fixed length and has the element, else CH_ETAG_EMPTY (then the
+ * general path does the read). The inline element read calls this function directly, and the result needs no memory. */
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST uint64_t ch_aot_typed_elem(const uint8_t *cage, uint32_t off, uint32_t idx) {
+    ChTypedArrayCell ta;
+    ChArrayBufferCell ab;
+    memcpy(&ta, cage + off, sizeof(ta));
+    if (__builtin_expect(ta.buffer == 0u || idx >= ta.header.extra, 0)) return CH_ETAG_EMPTY;
+    memcpy(&ab, cage + ta.buffer, sizeof(ab));
+    if (__builtin_expect((ab.header.flags & (CH_FLAG_DETACHED | CH_FLAG_AB_RESIZABLE)) != 0u || ab.data == NULL, 0)) return CH_ETAG_EMPTY;
+    uint64_t v;
+    return ch_typed_array_load(ta.header.aux, ab.data + ta.byteOffset, idx, &v) ? v : CH_ETAG_EMPTY;
+}
+
+/* Writes the number `val` to element `idx` of such a typed array. Returns 0 when the general path must do it. */
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_set_typed_elem(const uint8_t *cage, uint32_t off, uint32_t idx, uint64_t val) {
+    ChTypedArrayCell ta;
+    ChArrayBufferCell ab;
+    memcpy(&ta, cage + off, sizeof(ta));
+    if (__builtin_expect(ta.buffer == 0u || idx >= ta.header.extra || !ch_is_number(val), 0)) return 0;
+    memcpy(&ab, cage + ta.buffer, sizeof(ab));
+    if (__builtin_expect((ab.header.flags & (CH_FLAG_DETACHED | CH_FLAG_AB_RESIZABLE)) != 0u || (ab.header.aux & CH_AB_AUX_IMMUTABLE) != 0u ||
+                         ab.data == NULL, 0)) return 0;
+    return ch_typed_array_store(ta.header.aux, ab.data + ta.byteOffset, idx, ch_u64_to_f64(val));
+}
+
 CH_AOT_INLINE int ch_aot_get_elem(
     const ChVmState *vm,
     const uint8_t *cage,
@@ -9982,6 +10014,12 @@ CH_AOT_INLINE int ch_aot_get_elem(
                                 *outVal = ch_f64_to_u64(d);
                                 return 1;
                             }
+                        }
+                    } else if (ac.header.kind == CH_CELL_TYPED_ARRAY) {
+                        const uint64_t v = ch_aot_typed_elem(cage, off, idx);
+                        if (__builtin_expect(v != CH_ETAG_EMPTY, 1)) {
+                            *outVal = v;
+                            return 1;
                         }
                     }
                 }
@@ -10077,6 +10115,12 @@ CH_AOT_INLINE int ch_aot_get_elem_idx(
                         *outVal = ch_f64_to_u64(d);
                         return 1;
                     }
+                }
+            } else if (ac.header.kind == CH_CELL_TYPED_ARRAY) {
+                const uint64_t v = ch_aot_typed_elem(cage, off, idx);
+                if (__builtin_expect(v != CH_ETAG_EMPTY, 1)) {
+                    *outVal = v;
+                    return 1;
                 }
             }
         }
@@ -11034,6 +11078,8 @@ CH_AOT_INLINE int ch_aot_set_elem(
                                 return 1;
                             }
                         }
+                    } else if (ac.header.kind == CH_CELL_TYPED_ARRAY && ch_aot_set_typed_elem(cage, off, idx, val)) {
+                        return 1;
                     }
                 }
 #if !defined(CH_AOT_SIZE_MODE)
