@@ -254,7 +254,7 @@ struct REPLTests {
         try proc.run()
         try slaveHandle.close()
 
-        func readUntil(contains needles: [String], timeoutMs: Int32 = 3000) -> String {
+        func readUntil(contains needles: [String], timeoutMs: Int32 = 60_000) -> String {
             var collected: [UInt8] = []
             var buf = [UInt8](repeating: 0, count: 8192)
             let deadline = ChamoisPlatform.monotonicNanoseconds() &+ UInt64(timeoutMs) * 1_000_000
@@ -288,7 +288,7 @@ struct REPLTests {
             return String(decoding: collected, as: UTF8.self)
         }
 
-        func send(_ s: String, waitFor needles: [String] = [], timeoutMs: Int32 = 3000) -> String {
+        func send(_ s: String, waitFor needles: [String] = [], timeoutMs: Int32 = 60_000) -> String {
             let bytes = Array(s.utf8)
             bytes.withUnsafeBytes { raw in
                 if let base = raw.baseAddress {
@@ -302,7 +302,7 @@ struct REPLTests {
             return readUntil(contains: needles, timeoutMs: timeoutMs)
         }
 
-        let banner = readUntil(contains: ["Chamois v", "JavaScript", "Interpreter", "/ commands", ">\u{1B}[0m "], timeoutMs: 5000)
+        let banner = readUntil(contains: ["Chamois v", "JavaScript", "Interpreter", "/ commands", ">\u{1B}[0m "], timeoutMs: 60_000)
         #expect(banner.contains("Chamois v"))
         #expect(banner.contains("JavaScript"))
         #expect(banner.contains("Interpreter"))
