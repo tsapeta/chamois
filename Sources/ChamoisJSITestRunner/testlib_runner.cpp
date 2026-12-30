@@ -2328,6 +2328,36 @@ TEST_P(JSITest, ChamoisQuickenedJsiMethodDispatch) {
   EXPECT_TRUE(errStr.find("triggerBoom") != std::string::npos);
 }
 
+TEST_P(JSITest, ChamoisMicrotaskErrors) {
+  // drainMicrotasks throws the value that a microtask throws. The next call continues with the queue.
+  eval(
+      "var log = [];"
+      "queueMicrotask(function () { log.push('a'); });"
+      "queueMicrotask(function () { throw new RangeError('first'); });"
+      "queueMicrotask(function () { throw 'second'; });"
+      "queueMicrotask(function () { log.push('b'); });");
+  bool threw = false;
+  try {
+    rt.drainMicrotasks();
+  } catch (const JSError& error) {
+    threw = true;
+    EXPECT_EQ(error.getMessage(), "first");
+    EXPECT_TRUE(error.value().isObject());
+    EXPECT_TRUE(error.value().getObject(rt).instanceOf(rt, rt.global().getPropertyAsFunction(rt, "RangeError")));
+  }
+  EXPECT_TRUE(threw);
+  threw = false;
+  try {
+    rt.drainMicrotasks();
+  } catch (const JSError& error) {
+    threw = true;
+    EXPECT_TRUE(error.value().isString());
+  }
+  EXPECT_TRUE(threw);
+  EXPECT_TRUE(rt.drainMicrotasks());
+  EXPECT_EQ(eval("log.join()").getString(rt).utf8(rt), "a,b");
+}
+
 namespace facebook::jsi {
 
 std::vector<RuntimeFactory> runtimeGenerators() {

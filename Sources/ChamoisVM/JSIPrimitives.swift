@@ -1305,12 +1305,8 @@ extension JSVM {
                     let cStatus = chamois_drain_c_microtasks(statePtr, rem, &cExec, &fallbackEntry)
                     syncFromC()
                     executed += Int(cExec)
-                    if cStatus == CH_DISPATCH_THROW {
-                        let exc = JSValue(raw: statePtr.pointee.exception)
-                        statePtr.pointee.exception = CH_ETAG_UNDEFINED
-                        hasPendingJSException = true
-                        throw VMError.jsException(safeExceptionSummary(exc))
-                    }
+                    // The caller reads the thrown value from `ChVmState.exception`, as after `callLocked`.
+                    if cStatus == CH_DISPATCH_THROW { throw dispatchFailure(cStatus) }
                     if cStatus == CH_DISPATCH_OOM || cStatus == CH_DISPATCH_BUDGET {
                         let error: VMError = cStatus == CH_DISPATCH_OOM ? .outOfMemory : .outOfFuel
                         guard fallbackEntry.callback != CH_ETAG_EMPTY else { throw error }
