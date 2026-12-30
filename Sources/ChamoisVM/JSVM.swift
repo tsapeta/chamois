@@ -6878,22 +6878,7 @@ public final class JSVM: GCRootVisitor {
     /// Captures compact `(fnId, pc)` frame tuples without resolving symbols or allocating strings.
     /// Formatted lazily on the first `Error.prototype.stack` read (`materializeErrorStack`).
     func captureLazyErrorStack(owner: HeapPtr32, header: String) -> JSValue {
-        var frames: [LazyErrorStackFrame] = []
-        if let topFp = statePtr.pointee.fp {
-            frames.reserveCapacity(8)
-            var cur = topFp
-            var above: UnsafeMutablePointer<ChCallFrame>? = nil
-            var count = 0
-            while cur >= frameStack && count < 64 {
-                let fnId = cur.pointee.fnId
-                let pc = framePc(cur, above: above).map { Int32($0) } ?? -1
-                frames.append(LazyErrorStackFrame(fnId: fnId, pc: pc))
-                if cur == frameStack { break }
-                above = cur
-                cur = cur.advanced(by: -1)
-                count += 1
-            }
-        }
+        let frames = captureErrorStackFrames()
         let id = nextLazyErrorStackId
         nextLazyErrorStackId = nextLazyErrorStackId == UInt32.max ? 1 : (nextLazyErrorStackId &+ 1)
         lazyErrorStacks[id] = LazyErrorStack(ownerPtr: owner, header: header, frames: frames)
@@ -6902,6 +6887,58 @@ public final class JSVM: GCRootVisitor {
 
     /// The text of `entry`. An app makes many errors while it starts, so this works with bytes.
     func formatLazyErrorStack(_ entry: LazyErrorStack) -> WTF8Builder {
+    /// The frames for `Error.stack`, the last call first. With `below`, only the frames below the last call
+    /// of this function (none, if it does not run now).
+    private func captureErrorStackFrames(below function: HeapPtr32? = nil) -> [LazyErrorStackFrame] {
+        var frames: [LazyErrorStackFrame] = []
+        guard let topFp = statePtr.pointee.fp else { return frames }
+        frames.reserveCapacity(8)
+        var cur = topFp
+        var above: UnsafeMutablePointer<ChCallFrame>? = nil
+        var isSkipping = function != nil
+        while cur >= frameStack && frames.count <= 64 {
+            if !isSkipping {
+                let pc = framePc(cur, above: above).map { Int32($0) } ?? -1
+                frames.append(LazyErrorStackFrame(fnId: cur.pointee.fnId, pc: pc))
+            } else if cur.pointee.closure == function?.raw {
+                isSkipping = false
+            }
+            if cur == frameStack { break }
+            above = cur
+            cur = cur.advanced(by: -1)
+        }
+        return frames
+    }
+
+    /// `Error.captureStackTrace(target, function)`: gives `target` an own property `stack` with the
+    /// current stack. The stack starts at the caller of `function`, if there is one.
+    func defineCapturedStack(on target: JSValue, below function: JSValue) throws {
+        guard target.isObject || target.isClosure || isNativeFunction(target) else {
+            throw VMError.jsException("TypeError: Invalid object passed to Error.captureStackTrace")
+        }
+        let mark = pushTempRoot(target)
+        let functionIdx = pushTempRoot(function)
+        defer { popTempRoots(to: mark) }
+        let nameVal = try getPropertyThrowing(tempRoot(at: mark), atomId: internAtom("name"))
+        let name = nameVal.isUndefined ? "Error" : try toJSString(nameVal)
+        let messageVal = try getPropertyThrowing(tempRoot(at: mark), atomId: internAtom("message"))
+        let message = messageVal.isUndefined ? "" : try toJSString(messageVal)
+        let header = name.isEmpty ? message : (message.isEmpty ? name : "\(name): \(message)")
+
+        let below = tempRoot(at: functionIdx)
+        let frames: [LazyErrorStackFrame]
+        if isNativeFunction(below) {
+            frames = [] // A native function has no frame, so it is never on the stack.
+        } else {
+            frames = captureErrorStackFrames(below: below.isClosure ? below.asPtr : nil)
+        }
+        let text = formatLazyErrorStack(LazyErrorStack(ownerPtr: HeapPtr32(unchecked: 0), header: header, frames: frames))
+        let descriptor = try allocDataPropertyDescriptor(value: try allocString(text), attrs: .builtinMethod, isInternal: true)
+        _ = try definePropertyWithDescriptor(
+            target: tempRoot(at: mark), key: "stack", desc: descriptor, throwOnReject: true
+        )
+    }
+
         var text = WTF8Builder()
         text.reserveCapacity(entry.header.utf8.count + entry.frames.count * 96)
         text.append(entry.header)

@@ -591,6 +591,11 @@ extension JSVM {
             guard let arg = args.first else { return .bool(false) }
             return .bool(vm.hasErrorDataSlot(arg))
         }, name: "isError", length: 1), attrs: .builtinMethod)
+        // Not in ECMAScript, but V8, JavaScriptCore, and Hermes have it, and libraries for Node.js call it.
+        try defineBuiltin(baseErrorCtor, name: "captureStackTrace", value: try registerNativeFunction({ vm, _, args in
+            try vm.defineCapturedStack(on: args.first ?? .undefined, below: args.count > 1 ? args[1] : .undefined)
+            return .undefined
+        }, name: "captureStackTrace", length: 2), attrs: .builtinMethod)
         for subName in ["TypeError", "SyntaxError", "ReferenceError", "RangeError", "URIError", "EvalError"] {
             let subProto = try allocObjectCell(inlineCap: 6, proto: errorProto, oldGen: true)
             try installErrorType(subName, protoPtr: subProto)
