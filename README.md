@@ -28,7 +28,7 @@ Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built from scratch
 - **Microsecond VM fork &amp; atomic rollback (transactional sandboxing):** Because every internal heap reference is a 32-bit offset inside one contiguous cage, Chamois checkpoints, forks (`22,750 ns`, ~44,000 isolated sandboxes/sec), and rolls back (`5,792 ns`, ~173,000 rollbacks/sec) even a ~1 MiB warmed VM in constant time via OS Copy-on-Write with zero object-graph deserialization. Paired with deterministic fuel limits, strict cage memory caps, no JIT (`MAP_JIT`) pages unless the host turns the JIT on, and capability-only globals, untrusted plugin or LLM-generated code can even trigger OOM or infinite loops and rewind cleanly via `vm.withTransaction`.
 - **Modern cross-platform Swift 6 alternative to `JavaScriptCore`:** Zero C++ runtime, zero bundled ICU tables, and zero external SwiftPM dependencies. Compiles out of the box with SwiftPM (`from: "0.6.0"`) on **macOS, iOS, Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`)**. Share pre-shaped `JSRecord` structs, Swift classes with real JS prototype chains and `extends`, raw binary buffers (`JSReadView`, `DetachedBufferScope` via Swift 6 `~Copyable` lifetimes, 10 ns property reads), and native Swift `async`/`await` <-> JS `Promise` calls (`LockedJSVM`, `JSEventLoop`, opt-in Web/WinterCG globals).
 - **Direct TypeScript, JSX/TSX, `node_modules` resolution &amp; standalone binaries:** Parses and runs `.ts`, `.jsx`, and `.tsx` directly (classic and React 17+ automatic JSX runtimes, `@jsx`/`@jsxImportSource` pragmas), resolves `node_modules` (`package.json` `exports`/`imports`, scoped packages, symlinks, CommonJS interop), and uses `: number` and `TypedArray` annotations in C11 AOT for SIMD-friendly loops (**11.11x to 89.73x** faster than untyped JS AOT). Bundle JS/TS/TSX, ESM, CJS, and `node_modules` graphs into self-contained executables (`chamois build app.tsx -o myapp [--aot]`) on macOS (Mach-O), Linux (ELF), and Windows (PE), or emit App Store-safe static `.a` archives (`chamois compile-aot --target ios-arm64 --pgo app.cpuprofile --aot-size`).
-- **Battle-tested compatibility (99.97% Test262 &amp; experimental React Native JSI):** Passes **43,092 / 43,103** across 91 `built-ins/*` and `language/*` suites (88 at 100.0%, zero skips, 8.4 s full run) plus **941 / 1,221** ECMA-402 `intl402` tests using system Foundation APIs (zero ICU bloat). An optional experimental `ChamoisJSI` adapter already boots a React Native iOS app on a physical iPhone 16 Pro with **14.6% less startup memory** (`34,146,096 B` vs `39,995,184 B`) than Hermes, and averages **1.22x faster than Hermes** across 176 JSI benchmarks.
+- **Battle-tested compatibility (99.97% Test262 &amp; experimental React Native JSI):** Passes **43,092 / 43,103** across 91 `built-ins/*` and `language/*` suites (88 at 100.0%, zero skips, 8.4 s full run) plus **941 / 1,221** ECMA-402 `intl402` tests using system Foundation APIs (zero ICU bloat). An optional experimental `ChamoisJSI` adapter runs BareExpo, the test app of the Expo repository, on a physical iPhone 16 Pro. The app starts as fast as with Hermes and uses **18.4% less memory** at first content (`34,883,448 B` vs `42,764,080 B`). The adapter averages **1.35x faster than Hermes** across the 183 benchmarks of `expo-modules-jsi`.
 
 ## When to Use (and Not Use) Chamois
 
@@ -341,7 +341,7 @@ swift run -c release chamois-bench --gc
 swift run -c release chamois-test262 --suite built-ins --suite language --exclude built-ins/Temporal/ \
   --expect-failures Tests/test262-expected-failures.txt
 
-# Opt-in React Native JSI target and JSI compliance suite (71 tests; 142 with GC stress)
+# Opt-in React Native JSI target and JSI compliance suite (74 tests; 148 with GC stress)
 CHAMOIS_ENABLE_JSI=1 CHAMOIS_RN_JSI_PATH=/path/to/react-native/packages/react-native/ReactCommon/jsi \
   swift run -c release chamois-jsi-tests
 CHAMOIS_JSI_GC_STRESS=1 CHAMOIS_ENABLE_JSI=1 CHAMOIS_RN_JSI_PATH=/path/to/react-native/packages/react-native/ReactCommon/jsi \
@@ -499,14 +499,35 @@ Identical workloads compiled as untyped JavaScript vs TypeScript with `: number`
 
 ### Experimental React Native iOS App on iPhone 16 Pro (Release)
 
-Measured on a physical iPhone 16 Pro running a React Native Release app (median of 11 cold launches after 1 warmup), loading the full React Native bundle from zero-copy `mmap` bytecode (`.chbc` v2 via the experimental `ChamoisJSI` adapter vs `.hbc` via Hermes):
+BareExpo, the test app of the Expo repository (5,672 modules, 28,589,531 B of JavaScript, React Native 0.89.1), on a physical iPhone 16 Pro. One Release build has all three engines. Median of 11 cold launches for each engine in alternating order, after one warm-up launch. All engines load bytecode and run without AOT code. Ibex is `56b98ec9`:
 
-| Metric | Chamois (`.chbc` v2) | Hermes (`.hbc`) | Delta |
+| Metric | Chamois | Hermes | Ibex |
 | :--- | ---: | ---: | ---: |
-| Cold launch to first content (`contentDidAppear`, median) | 139,000,000 ns | 135,800,000 ns | +2.4% |
-| Cold launch to first content (`contentDidAppear`, min) | 135,800,000 ns | 131,600,000 ns | +3.2% |
-| Memory footprint at first content (`fp0`, median) | **34,146,096 B** | 39,995,184 B | **-14.6%** |
-| Settled memory footprint at +5s (`fp5`, median) | **89,933,784 B** | 95,422,400 B | **-5.8%** |
+| Process start to first content | 364,560,000 ns | 364,510,000 ns | 379,050,000 ns |
+| Creation of the runtime factory to interactive | **153,630,000 ns** | 157,490,000 ns | 164,560,000 ns |
+| Bundle load and top-level code | **11,270,000 ns** | 14,540,000 ns | 15,230,000 ns |
+| Memory footprint at first content | **34,883,448 B** | 42,764,080 B | 43,976,544 B |
+| Memory footprint 5 s later | **89,671,616 B** | 94,603,248 B | 93,636,616 B |
+| Instructions up to first content | **1,884,976,865** | 1,983,600,712 | 2,484,849,502 |
+| Bundle as bytecode | 23,561,400 B | 20,026,705 B | **16,316,151 B** |
+| Bundle as bytecode, `brotli -q 11` | **5,172,645 B** | 5,846,486 B | 5,663,534 B |
+| Stripped engine with its JSI adapter | 7,841,920 B | **2,501,120 B** | 8,089,048 B |
+
+The Chamois library includes the JavaScript compiler and the debugger (1,728,723 B).
+
+Benchmarks in the same app, median of 3 runs:
+
+| Benchmark | Chamois | Hermes | Ibex |
+| :--- | ---: | ---: | ---: |
+| React: render 200 rows again | **7,507,584 ns** | 7,999,292 ns | 7,695,354 ns |
+| 500 `React.createElement` calls | **226,768 ns** | 453,597 ns | 258,347 ns |
+| Expo Modules: empty synchronous function | **156 ns** | 173 ns | 180 ns |
+| `JSON.parse`, 100 KB | 105,500 ns | 167,356 ns | **66,029 ns** |
+| `JSON.stringify`, 100 KB | **25,169 ns** | 194,829 ns | 50,435 ns |
+| Sort 5,000 numbers | 229,117 ns | 2,743,117 ns | **165,133 ns** |
+| Map and Set, 5,000 changes | **471,100 ns** | 1,128,283 ns | 580,267 ns |
+| Allocations of one frame, median | **63,146 ns** | 191,354 ns | 75,750 ns |
+| Allocations of one frame, maximum | 1,338,250 ns | 1,047,125 ns | **268,625 ns** |
 
 ### Exact `expo/ibex3` Suite (16 Workloads)
 
