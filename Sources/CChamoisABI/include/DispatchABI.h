@@ -3506,18 +3506,28 @@ static inline double ch_js_math_round(double x) {
     return (x - f >= 0.5) ? (f + 1.0) : f;
 }
 
+/* Math.min and Math.max of two numbers. The results of FMIN and FMAX are those of JavaScript, also for -0. A NaN
+ * can have the bits of the operand, so callers use ch_f64_to_u64. */
 static inline double ch_js_math_min2(double a, double b) {
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__swift__)
+    return vget_lane_f64(vmin_f64(vdup_n_f64(a), vdup_n_f64(b)), 0);
+#else
     if (isnan(a) || isnan(b)) return NAN;
     if (a < b) return a;
     if (b < a) return b;
     return signbit(a) ? a : b;
+#endif
 }
 
 static inline double ch_js_math_max2(double a, double b) {
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__swift__)
+    return vget_lane_f64(vmax_f64(vdup_n_f64(a), vdup_n_f64(b)), 0);
+#else
     if (isnan(a) || isnan(b)) return NAN;
     if (a > b) return a;
     if (b > a) return b;
     return signbit(a) ? b : a;
+#endif
 }
 
 /* Number::exponentiate. Squares and square roots are common and have exact rounding this way (the `pow` of

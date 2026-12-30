@@ -184,17 +184,20 @@ CH_AN_MATH1(ch_an_math_sqrt, sqrt(x))
 CH_AN_MATH1(ch_an_math_round, ch_js_math_round(x))
 #undef CH_AN_MATH1
 
-/* Two numbers. For equal numbers the sign of zero decides, and NaN is the result for a NaN. */
-#define CH_AN_MATH2(name, expr) \
+#define CH_AN_MATH_MINMAX(name, fn) \
     static int32_t name(CH_AN_PARAMS) { \
-        if (__builtin_expect(argc != 2u || !ch_is_number(args[0]) || !ch_is_number(args[1]), 0)) return ch_an_leaf(CH_AN_ARGS); \
-        const double x = ch_u64_to_f64(args[0]), y = ch_u64_to_f64(args[1]); \
-        *out = ch_f64_to_u64(expr); \
+        if (__builtin_expect(argc == 0u || !ch_is_number(args[0]), 0)) return ch_an_leaf(CH_AN_ARGS); \
+        double x = ch_u64_to_f64(args[0]); \
+        for (uint32_t i = 1u; i < argc; i++) { \
+            if (__builtin_expect(!ch_is_number(args[i]), 0)) return ch_an_leaf(CH_AN_ARGS); \
+            x = fn(x, ch_u64_to_f64(args[i])); \
+        } \
+        *out = ch_f64_to_u64(x); \
         return CH_DISPATCH_OK; \
     }
-CH_AN_MATH2(ch_an_math_min, ch_js_math_min2(x, y))
-CH_AN_MATH2(ch_an_math_max, ch_js_math_max2(x, y))
-#undef CH_AN_MATH2
+CH_AN_MATH_MINMAX(ch_an_math_min, ch_js_math_min2)
+CH_AN_MATH_MINMAX(ch_an_math_max, ch_js_math_max2)
+#undef CH_AN_MATH_MINMAX
 
 /* f.call(thisArg, ...args): the arguments are already one after the other, after `thisArg`. */
 static int32_t ch_an_fn_call(CH_AN_PARAMS) {

@@ -9,13 +9,16 @@ enum UnboxedNumCallTarget: Equatable {
 }
 
 /// Supported pure IEEE-754 `Math.*` builtins for unboxed C `double` emission.
-enum UnboxedMathOp: Equatable {
-    case sqrt, abs, floor, ceil, trunc, round, min2, max2
+enum UnboxedMathOp: Hashable {
+    case sqrt, abs, floor, ceil, trunc, round
+    /// The number of arguments is 2, 3, or 4.
+    case min(Int), max(Int)
     case pow2, sin, cos, log, exp, atan2, imul2, clz32
 
     var arity: Int {
         switch self {
-        case .min2, .max2, .pow2, .atan2, .imul2: return 2
+        case .min(let count), .max(let count): return count
+        case .pow2, .atan2, .imul2: return 2
         default: return 1
         }
     }
@@ -28,8 +31,8 @@ enum UnboxedMathOp: Equatable {
         case .ceil: return "CH_NATIVE_FAST_MATH_CEIL"
         case .trunc: return "CH_NATIVE_FAST_MATH_TRUNC"
         case .round: return "CH_NATIVE_FAST_MATH_ROUND"
-        case .min2: return "CH_NATIVE_FAST_MATH_MIN"
-        case .max2: return "CH_NATIVE_FAST_MATH_MAX"
+        case .min: return "CH_NATIVE_FAST_MATH_MIN"
+        case .max: return "CH_NATIVE_FAST_MATH_MAX"
         case .pow2: return "CH_NATIVE_FAST_MATH_POW"
         case .sin: return "CH_NATIVE_FAST_MATH_SIN"
         case .cos: return "CH_NATIVE_FAST_MATH_COS"
@@ -49,8 +52,8 @@ enum UnboxedMathOp: Equatable {
         case ("ceil", 1): return .ceil
         case ("trunc", 1): return .trunc
         case ("round", 1): return .round
-        case ("min", 2): return .min2
-        case ("max", 2): return .max2
+        case ("min", 2...4): return .min(argc)
+        case ("max", 2...4): return .max(argc)
         case ("pow", 2): return .pow2
         case ("sin", 1): return .sin
         case ("cos", 1): return .cos
@@ -71,8 +74,8 @@ enum UnboxedMathOp: Equatable {
         case .ceil: return "ceil(\(args[0]))"
         case .trunc: return "trunc(\(args[0]))"
         case .round: return "ch_js_math_round(\(args[0]))"
-        case .min2: return "ch_js_math_min2(\(args[0]), \(args[1]))"
-        case .max2: return "ch_js_math_max2(\(args[0]), \(args[1]))"
+        case .min: return args.dropFirst().reduce(args[0]) { "ch_js_math_min2(\($0), \($1))" }
+        case .max: return args.dropFirst().reduce(args[0]) { "ch_js_math_max2(\($0), \($1))" }
         case .pow2: return "ch_js_math_pow(\(args[0]), \(args[1]))"
         case .sin: return "sin(\(args[0]))"
         case .cos: return "cos(\(args[0]))"

@@ -5,7 +5,7 @@ import Testing
 
 // Method calls of compiled code (`LLP 0003#calls-of-builtins-from-compiled-code`): sites that see receivers of all kinds,
 // methods that change, `call`, `apply`, and `bind`, getters, the `size` of collections, arguments that allocate, and too
-// many nested calls. The expected string comes from Node.js.
+// many nested calls. A second program calls methods on global names. The expected strings come from Node.js.
 private let methodCallScript = #"""
     const out = [];
     const str = (v) => typeof v === "string" ? JSON.stringify(v) : typeof v === "bigint" ? v + "n" : typeof v === "function" ? "function" : Object.is(v, -0) ? "-0" : Array.isArray(v) ? "[" + v.map(str).join() + "]" : String(v);
@@ -219,6 +219,135 @@ private let methodCallExpected = #"""
     unused results [1,0,1,1] [1,3,0,1]
     """#
 
+// Method calls on receivers from global names. Compiled code takes the inline lookup for the name of the method, also for
+// classes with static methods of that name. The names have no `const` in a function, so they are global in the script.
+private let globalReceiverScript = #"""
+    var out = [];
+    var text = (v) => typeof v === "bigint" ? v + "n" : typeof v === "function" ? "function" : typeof v === "string" ? JSON.stringify(v) : Object.is(v, -0) ? "-0" : Array.isArray(v) ? "[" + v.map(text).join() + "]" : v instanceof Map || v instanceof Set ? "[" + [...v].map(text).join() + "]" : String(v);
+    // Runs `f` for each number below `n` until all caches are warm. All rounds must give the same results.
+    var rounds = (name, n, count, f) => { const texts = new Set(); for (let r = 0; r < count; r++) { const parts = []; for (let i = 0; i < n; i++) { let v; try { v = text(f(i)); } catch (e) { v = e && e.name || "thrown"; } parts.push(v); } texts.add(parts.join(" ")); } out.push(name + " " + [...texts].join(" | ")); };
+
+    // Math.min and Math.max with 0 to 6 arguments: numbers, and values that need a conversion.
+    var min0 = () => Math.min(), min1 = (a) => Math.min(a), min2 = (a, b) => Math.min(a, b), min3 = (a, b, c) => Math.min(a, b, c), min4 = (a, b, c, d) => Math.min(a, b, c, d), min5 = (a, b, c, d, e) => Math.min(a, b, c, d, e), min6 = (a, b, c, d, e) => Math.min(a, b, c, d, e, 7);
+    var max0 = () => Math.max(), max1 = (a) => Math.max(a), max2 = (a, b) => Math.max(a, b), max3 = (a, b, c) => Math.max(a, b, c), max4 = (a, b, c, d) => Math.max(a, b, c, d), max5 = (a, b, c, d, e) => Math.max(a, b, c, d, e), max6 = (a, b, c, d, e) => Math.max(a, b, c, d, e, -7);
+    var numbers = [0, -0, 1, -1, 2.5, -2.5, NaN, Infinity, -Infinity, 5e-324, 2147483647, -2147483648, 4294967296.5, 9007199254740993];
+    var values = [3, "2", null, undefined, true, [], [4], {}, { valueOf() { return -3; } }, { valueOf() { throw new RangeError("x"); } }, "x", "", new Date(5), 1n, Symbol("s"), () => 1];
+    var pick = (list, i) => list[(i * 7 + (i >> 3)) % list.length];
+    for (var list of [numbers, values]) {
+      let m = list;
+      rounds("min", 60, 6, (i) => { const a = pick(m, i), b = pick(m, i + 1), c = pick(m, i * 3 + 2), d = pick(m, i * 5 + 1), e = pick(m, i + 9); return [[min0(), max0()], [min1, max1], [min2, max2], [min3, max3], [min4, max4], [min5, max5], [min6, max6]][i % 7].map((f) => typeof f === "function" ? f(a, b, c, d, e) : f); });
+      rounds("max", 60, 6, (i) => max4(pick(m, i), 1, pick(m, i + 3), -0) + max3(0, pick(m, i * 3), -0) + min4(-0, 0, pick(m, i), pick(m, i)));
+    }
+    // Every order of zeros and NaN.
+    rounds("zeros", 81, 4, (i) => { const z = [0, -0, NaN]; const a = z[i % 3], b = z[(i / 3 | 0) % 3], c = z[(i / 9 | 0) % 3], d = z[i / 27 | 0]; return [min4(a, b, c, d), max4(a, b, c, d), min3(a, b, c), max3(a, b, c), min2(a, b), max2(a, b)]; });
+    // The conversions happen in the order of the arguments, also after a NaN.
+    rounds("order", 3, 20, (i) => { const log = []; const v = (n) => ({ valueOf() { log.push(n); return n === 2 ? NaN : n; } }); [() => min3(v(1), v(2), v(3)), () => max4(v(4), v(2), v(3), v(1)), () => min5(v(5), 1, v(2), v(4), v(3))][i](); return log; });
+    // Functions that only work with numbers.
+    function clamp(x, low, high) { return Math.max(low, Math.min(x, high)); }
+    function cell(a, b, c) { return Math.min(a + 1, b + 1, c); }
+    function widest(a, b, c, d) { return Math.max(a, b, c, d) - Math.min(a, b, c, d); }
+    var sum = (n) => { let t = 0; for (let i = 0; i < n; i++) t += clamp(i - 20, -3.5, i % 7) + cell(i, i % 5, 3) + widest(i, -i, i * 0.5, 4) + Math.min(i, 9, -i, 2) * Math.max(i & 3, 1, 2); return t; };
+    rounds("number functions", 4, 10, (i) => [sum(40 * i), clamp(NaN, 0, 1), clamp("5", 0, 3), cell(0, -0, -0), cell(-1, 5, -0), widest(-0, 0, -0, 0), widest(1, NaN, 2, 3), widest(Infinity, 1, 2, -Infinity)]);
+
+    // Global names with arrays, strings, Maps, Sets, patterns, and classes with static methods of the same name.
+    var arr = [1, 2, 3], map = new Map([["a", 1]]), set = new Set([5]), word = " some words ", pattern = /o(\w)/g;
+    var useArray = (i) => [arr.push(i), arr.indexOf(i), arr.includes(2), arr.pop(), arr.unshift(i), arr.shift(), arr.slice(1), arr.join("-")];
+    var useMap = (i) => [map.set("k" + i, i).size, map.get("k" + i), map.has("a"), map.delete("k" + i), map.get("zz")];
+    var useSet = (i) => [set.add(i).size, set.has(i), set.delete(i), set.has(i)];
+    var useWord = (i) => [word.trim(), word.substring(i, 5), word.charCodeAt(i), word.split("o").length, word.replace("s", "S"), word.toUpperCase(), word.startsWith(" s"), word.endsWith("x"), word.match(/w/).index, word.substr(1, i)];
+    var usePattern = (i) => { pattern.lastIndex = i; return [pattern.test("foo bor"), pattern.lastIndex, (pattern.exec("foo bor") || [])[1]]; };
+    rounds("builtins", 6, 12, (i) => [useArray(i), useMap(i), useSet(i), useWord(i), usePattern(i)]);
+    class Store {
+      static items = [];
+      static get(k) { return "get " + k + this.items.length; }
+      static set(k, v) { return this === Store || this.name; }
+      static has(k) { return super.has === undefined; }
+      static push(...v) { return v.length + "p"; }
+      static min(a, b, c) { return "min" + a + b + c; }
+      static floor(a) { return this.min(a, a, a); }
+      static trim() { return "t"; }
+      static join(s) { return s + s; }
+    }
+    class SubStore extends Store { static items = [1]; static floor(a) { return "sub" + super.floor(a); } }
+    function Old() {} Old.get = (k) => "old" + k; Old.push = Array.prototype.push; Old.min = Math.min; Old.floor = Math.ceil;
+    var useClass = (i) => [Store.get(i), Store.set(i, 1), Store.has(i), Store.push(i, i), Store.min(1, 2, i), Store.floor(i), Store.trim(), Store.join("x")];
+    var useSub = (i) => [SubStore.get(i), SubStore.set(i, 1), SubStore.has(i), SubStore.push(i), SubStore.min(1, 2, i), SubStore.floor(i), SubStore.trim(), SubStore.join("y")];
+    var useOld = (i) => { let e; try { e = Old.push(i); } catch (x) { e = x.name; } return [Old.get(i), e, Old.min(3, i, 2), Old.floor(i + 0.5)]; };
+    rounds("static methods", 5, 12, (i) => [useClass(i), useSub(i), useOld(i)]);
+
+    // One site and one global name with receivers of all kinds, one after the other.
+    var any;
+    var callGet = (k) => any.get(k), callPush = (v) => any.push(v), callMin = (a, b, c) => any.min(a, b, c), callFloor = (a) => any.floor(a), callTrim = () => any.trim(), callJoin = (s) => any.join(s);
+    var kinds = [Store, new Map([[1, "one"]]), Math, SubStore, [7, 8], "  w ", Old, { get: (k) => "own" + k, push: Math.max, min: (...a) => a.length, floor: String, trim: () => 1, join: Number }, null, 5, new Proxy(Store, {}), Object.create(Math), undefined, new WeakMap(), new Float64Array([1.5, 2]), Object.assign(() => 1, { get: () => "f" }), new Proxy([1], {})];
+    rounds("receivers", kinds.length, 14, (i) => { any = kinds[(i * 5) % kinds.length]; if (Array.isArray(any)) any.length = 1; return [() => callGet(1), () => callPush(4), () => callMin(3, 1, 2), () => callFloor(1.5), () => callTrim(), () => callJoin("+")].map((f) => { try { return f(); } catch (e) { return e.name; } }); });
+
+    // The functions change while the sites are warm.
+    var steps = [];
+    var floorOf = (x) => Math.floor(x), realMin = Math.min, realFloor = Math.floor;
+    for (var step = 0; step < 240; step++) {
+      if (step === 40) Math.min = (...a) => "min" + a.length;
+      if (step === 60) Math.min = realMin;
+      if (step === 80) Math.floor = Math.ceil;
+      if (step === 100) Object.defineProperty(Math, "floor", { get() { return realFloor; }, configurable: true });
+      if (step === 120) Object.defineProperty(Math, "floor", { value: realFloor, configurable: true, writable: true });
+      if (step === 140) Store.get = 5;
+      if (step === 150) Store.get = (k) => "new" + k;
+      if (step === 160) delete SubStore.floor;
+      if (step === 180) Object.setPrototypeOf(SubStore, Old);
+      if (step === 200) arr.push = (v) => "own push";
+      if (step === 210) delete arr.push;
+      if (step === 220) map = Store;
+      let line; try { line = text([min3(4, 2, 3), min2(1, 2), floorOf(1.5), cell(1, 1, 5), step === 140 ? 0 : Store.get(1), SubStore.floor(2.5), arr.push(1), arr.pop(), map.get("a")]); } catch (e) { line = e.name; }
+      if (steps[steps.length - 1] !== line) steps.push(step, line);
+    }
+    out.push(steps.join("\n"));
+    out.join("\n");
+    """#
+private let globalReceiverExpected = #"""
+    min [Infinity,-Infinity] [Infinity,Infinity] [0,Infinity] [-Infinity,Infinity] [-0,Infinity] [-1,Infinity] [-Infinity,Infinity] [Infinity,-Infinity] [-0,-0] [-Infinity,-0] [-Infinity,2.5] [-Infinity,Infinity] [-Infinity,2.5] [-Infinity,4294967296.5] [Infinity,-Infinity] [-Infinity,-Infinity] [5e-324,1] [5e-324,9007199254740992] [5e-324,Infinity] [-1,4294967296.5] [-2.5,Infinity] [Infinity,-Infinity] [1,1] [-1,5e-324] [-1,2147483647] [-1,2147483647] [-2147483648,2147483647] [-1,2147483647] [Infinity,-Infinity] [2147483647,2147483647] [-1,2147483647] [2.5,2147483647] [-2147483648,9007199254740992] [NaN,NaN] [-2147483648,9007199254740992] [Infinity,-Infinity] [2.5,2.5] [-2147483648,2.5] [-2147483648,2.5] [-2147483648,Infinity] [-2.5,9007199254740992] [NaN,NaN] [Infinity,-Infinity] [4294967296.5,4294967296.5] [-2.5,4294967296.5] [-2.5,4294967296.5] [-2.5,Infinity] [NaN,NaN] [NaN,NaN] [Infinity,-Infinity] [NaN,NaN] [NaN,NaN] [NaN,NaN] [NaN,NaN] [NaN,NaN] [NaN,NaN] [Infinity,-Infinity] [0,0] [0,Infinity] [-0,Infinity]
+    max Infinity Infinity Infinity Infinity Infinity Infinity 2 Infinity 1 -Infinity 1 -Infinity 3.5 -Infinity 1 -Infinity NaN 9007199254740992 NaN 1 Infinity 1 2147483647 1 2147483646 2147483648 2147483646 2147483647 4294967293 2147483647 0 2147483649.5 4294967299 -2147483645.5 4294967299 NaN 9007199254740994 NaN 4294967296.5 Infinity 4294967294 4294967296.5 4294967294 4294967296.5 4294967295 NaN 9007199254740990 NaN NaN NaN NaN NaN NaN Infinity NaN Infinity Infinity Infinity Infinity Infinity
+    min [Infinity,-Infinity] [NaN,NaN] TypeError TypeError [NaN,NaN] RangeError TypeError [Infinity,-Infinity] RangeError [NaN,NaN] TypeError TypeError TypeError [NaN,NaN] [Infinity,-Infinity] [NaN,NaN] RangeError RangeError [NaN,NaN] TypeError TypeError [Infinity,-Infinity] [5,5] [NaN,NaN] [NaN,NaN] RangeError RangeError RangeError [Infinity,-Infinity] TypeError [0,5] [1,5] [NaN,NaN] TypeError RangeError [Infinity,-Infinity] [3,3] TypeError TypeError TypeError TypeError [NaN,NaN] [Infinity,-Infinity] [0,0] RangeError [NaN,NaN] TypeError TypeError TypeError [Infinity,-Infinity] [1,1] [0,0] RangeError RangeError [NaN,NaN] TypeError [Infinity,-Infinity] [4,4] TypeError [0,1]
+    max 6 NaN TypeError NaN 5 RangeError NaN NaN RangeError 6 NaN TypeError NaN 5 RangeError NaN NaN RangeError 6 NaN TypeError 4 9 RangeError 5 NaN RangeError 5 NaN TypeError 3 9 RangeError 5 NaN RangeError 5 TypeError TypeError 3 TypeError RangeError 5 NaN RangeError 6 TypeError TypeError 4 TypeError RangeError 3 NaN RangeError 4 TypeError TypeError 4 TypeError RangeError
+    zeros [0,0,0,0,0,0] [-0,0,-0,0,-0,0] [NaN,NaN,NaN,NaN,NaN,NaN] [-0,0,-0,0,-0,0] [-0,0,-0,0,-0,-0] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [-0,0,-0,0,0,0] [-0,0,-0,0,-0,0] [NaN,NaN,NaN,NaN,NaN,NaN] [-0,0,-0,0,-0,0] [-0,0,-0,-0,-0,-0] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,0,0] [NaN,NaN,NaN,NaN,-0,0] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,-0,0] [NaN,NaN,NaN,NaN,-0,-0] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [-0,0,0,0,0,0] [-0,0,-0,0,-0,0] [NaN,NaN,NaN,NaN,NaN,NaN] [-0,0,-0,0,-0,0] [-0,0,-0,0,-0,-0] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [-0,0,-0,0,0,0] [-0,0,-0,0,-0,0] [NaN,NaN,NaN,NaN,NaN,NaN] [-0,0,-0,0,-0,0] [-0,-0,-0,-0,-0,-0] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,0,0] [NaN,NaN,NaN,NaN,-0,0] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,-0,0] [NaN,NaN,NaN,NaN,-0,-0] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,0,0,0,0] [NaN,NaN,-0,0,-0,0] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,-0,0,-0,0] [NaN,NaN,-0,0,-0,-0] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,-0,0,0,0] [NaN,NaN,-0,0,-0,0] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,-0,0,-0,0] [NaN,NaN,-0,-0,-0,-0] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,0,0] [NaN,NaN,NaN,NaN,-0,0] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,-0,0] [NaN,NaN,NaN,NaN,-0,-0] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN]
+    order [1,2,3] [4,2,3,1] [5,2,4,3]
+    number functions [0,NaN,3,-0,-0,0,NaN,Infinity] [-117.5,NaN,3,-0,-0,0,NaN,Infinity] [-512.5,NaN,3,-0,-0,0,NaN,Infinity] [-1303.5,NaN,3,-0,-0,0,NaN,Infinity]
+    builtins [[4,3,true,0,4,0,[2,3],"1-2-3"],[2,0,true,true,undefined],[2,true,true,false],["some words"," some",32,3," Some words "," SOME WORDS ",true,false,6,""],[true,3,"r"]] [[4,0,true,1,4,1,[2,3],"1-2-3"],[2,1,true,true,undefined],[2,true,true,false],["some words","some",115,3," Some words "," SOME WORDS ",true,false,6,"s"],[true,3,"r"]] [[4,1,true,2,4,2,[2,3],"1-2-3"],[2,2,true,true,undefined],[2,true,true,false],["some words","ome",111,3," Some words "," SOME WORDS ",true,false,6,"so"],[true,7,undefined]] [[4,2,true,3,4,3,[2,3],"1-2-3"],[2,3,true,true,undefined],[2,true,true,false],["some words","me",109,3," Some words "," SOME WORDS ",true,false,6,"som"],[true,7,undefined]] [[4,3,true,4,4,4,[2,3],"1-2-3"],[2,4,true,true,undefined],[2,true,true,false],["some words","e",101,3," Some words "," SOME WORDS ",true,false,6,"some"],[true,7,undefined]] [[4,3,true,5,4,5,[2,3],"1-2-3"],[2,5,true,true,undefined],[1,true,true,false],["some words","",32,3," Some words "," SOME WORDS ",true,false,6,"some "],[true,7,undefined]] | [[4,3,true,0,4,0,[2,3],"1-2-3"],[2,0,true,true,undefined],[1,true,true,false],["some words"," some",32,3," Some words "," SOME WORDS ",true,false,6,""],[true,3,"r"]] [[4,0,true,1,4,1,[2,3],"1-2-3"],[2,1,true,true,undefined],[1,true,true,false],["some words","some",115,3," Some words "," SOME WORDS ",true,false,6,"s"],[true,3,"r"]] [[4,1,true,2,4,2,[2,3],"1-2-3"],[2,2,true,true,undefined],[1,true,true,false],["some words","ome",111,3," Some words "," SOME WORDS ",true,false,6,"so"],[true,7,undefined]] [[4,2,true,3,4,3,[2,3],"1-2-3"],[2,3,true,true,undefined],[1,true,true,false],["some words","me",109,3," Some words "," SOME WORDS ",true,false,6,"som"],[true,7,undefined]] [[4,3,true,4,4,4,[2,3],"1-2-3"],[2,4,true,true,undefined],[1,true,true,false],["some words","e",101,3," Some words "," SOME WORDS ",true,false,6,"some"],[true,7,undefined]] [[4,3,true,5,4,5,[2,3],"1-2-3"],[2,5,true,true,undefined],[1,true,true,false],["some words","",32,3," Some words "," SOME WORDS ",true,false,6,"some "],[true,7,undefined]]
+    static methods [["get 00",true,true,"2p","min120","min000","t","xx"],["get 01","SubStore",true,"1p","min120","submin000","t","yy"],["old0","TypeError",0,1]] [["get 10",true,true,"2p","min121","min111","t","xx"],["get 11","SubStore",true,"1p","min121","submin111","t","yy"],["old1","TypeError",1,2]] [["get 20",true,true,"2p","min122","min222","t","xx"],["get 21","SubStore",true,"1p","min122","submin222","t","yy"],["old2","TypeError",2,3]] [["get 30",true,true,"2p","min123","min333","t","xx"],["get 31","SubStore",true,"1p","min123","submin333","t","yy"],["old3","TypeError",2,4]] [["get 40",true,true,"2p","min124","min444","t","xx"],["get 41","SubStore",true,"1p","min124","submin444","t","yy"],["old4","TypeError",2,5]]
+    receivers ["get 10","1p","min312","min1.51.51.5","t","++"] ["TypeError","TypeError","TypeError","TypeError","w","TypeError"] ["get 10","1p","min312","min1.51.51.5","t","++"] ["f","TypeError","TypeError","TypeError","TypeError","TypeError"] ["get 11","1p","min312","submin1.51.51.5","t","++"] ["TypeError","TypeError","TypeError","TypeError","TypeError","TypeError"] [undefined,"TypeError","TypeError","TypeError","TypeError","TypeError"] ["one","TypeError","TypeError","TypeError","TypeError","TypeError"] ["old1","TypeError",1,2,"TypeError","TypeError"] ["TypeError","TypeError",1,1,"TypeError","TypeError"] ["TypeError",2,"TypeError","TypeError","TypeError","1+4"] ["TypeError",2,"TypeError","TypeError","TypeError","7+4"] ["TypeError","TypeError","TypeError","TypeError","TypeError","TypeError"] ["TypeError","TypeError","TypeError","TypeError","TypeError","1.5+2"] ["TypeError","TypeError",1,1,"TypeError","TypeError"] ["own1",4,3,"1.5",1,NaN] ["TypeError","TypeError","TypeError","TypeError","TypeError","TypeError"]
+    0
+    [2,1,1,2,"get 10","submin2.52.52.5",4,1,1]
+    40
+    ["min3","min2",1,"min3","get 10","submin2.52.52.5",4,1,1]
+    60
+    [2,1,1,2,"get 10","submin2.52.52.5",4,1,1]
+    80
+    [2,1,2,2,"get 10","submin2.52.52.5",4,1,1]
+    100
+    [2,1,1,2,"get 10","submin2.52.52.5",4,1,1]
+    140
+    [2,1,1,2,0,"submin2.52.52.5",4,1,1]
+    141
+    TypeError
+    150
+    [2,1,1,2,"new1","submin2.52.52.5",4,1,1]
+    160
+    [2,1,1,2,"new1","min2.52.52.5",4,1,1]
+    180
+    [2,1,1,2,"new1",3,4,1,1]
+    200
+    [2,1,1,2,"new1",3,"own push",3,1]
+    201
+    [2,1,1,2,"new1",3,"own push",2,1]
+    202
+    [2,1,1,2,"new1",3,"own push",1,1]
+    203
+    [2,1,1,2,"new1",3,"own push",undefined,1]
+    210
+    [2,1,1,2,"new1",3,1,1,1]
+    220
+    [2,1,1,2,"new1",3,1,1,"newa"]
+    """#
+
 /// Functions that do nothing. In a module with more than 64 functions, compiled code has shorter code for calls.
 private let otherFunctions = (0..<70).map { "function other\($0)(a) { return a + \($0); }" }.joined(separator: "\n") + "\n"
 
@@ -244,6 +373,50 @@ struct CompiledMethodCallTests {
             let difference = textDifference(vm.readString(try vm.run(loaded)), methodCallExpected)
             #expect(difference == nil, "\(mode), many functions: \(manyFunctions), nursery: \(nurseryBytes), GC stress: \(gcStress)")
         }
+    }
+
+    @Test(
+        "method calls on global names match Node.js",
+        arguments: ["interpreter", "mapped image", "JIT", "AOT with UBSan"], ["script", "many functions", "function"]
+    )
+    func globalReceivers(mode: String, form: String) throws {
+        let source = form == "script" ? globalReceiverScript
+            : form == "many functions" ? otherFunctions + globalReceiverScript
+            : "(function () {" + globalReceiverScript.replacing("\nout.join(\"\\n\");", with: "\nreturn out.join(\"\\n\");") + "})()"
+        let bytecode = try JSCompiler.compile(source, moduleName: "globalreceivers.js")
+        let aotLib = mode == "AOT with UBSan" ? try ClangAOTDriver.compileAndLoad(bytecode, ubsan: true) : nil
+        defer { withExtendedLifetime(aotLib) {} }
+        let image = bytecode.serialized()
+        for (nurseryBytes, gcStress) in [(2 * 1024 * 1024, false), (4096, false), (5120, false), (32_768, true)] {
+            let vm = JSVM(nurseryBytes: nurseryBytes, oldSemiSpaceBytes: 16 * 1024 * 1024)
+            vm.jitEnabled = mode == "JIT"
+            vm.heap.gcStress = gcStress
+            let loaded = mode == "mapped image"
+                ? try vm.loadMappedModule(image.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }, sourceURL: "globalreceivers.js")
+                : try vm.loadModule(bytecode, sourceURL: "globalreceivers.js")
+            if let aotLib { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
+            let difference = textDifference(vm.readString(try vm.run(loaded)), globalReceiverExpected)
+            #expect(difference == nil, "\(mode), \(form), nursery: \(nurseryBytes), GC stress: \(gcStress)")
+        }
+    }
+
+    // The inline lookup depends on the name of the method. The lookup for functions alone never finds the methods of
+    // `Math`, arrays, and collections in a global variable.
+    @Test("calls on global names use the inline code of builtins")
+    func globalReceiversAreInline() throws {
+        let code = try AOTEmitter.emitCModule(JSCompiler.compile(#"""
+            var list = [], table = new Map();
+            class Local { static own(v) { return v; } }
+            function builtins(a, b, c) { list.push(a); table.set(a, b); return [Math.min(a, b, c), Math.floor(a)]; }
+            function script(a) { return Local.own(a); }
+            builtins(1, 2, 3); script(1);
+            """#, moduleName: "inline.js"))
+        for lookup in ["ch_aot_find_method_arr(", "ch_aot_find_method_native(", "ch_aot_find_method_math("] {
+            #expect(code.contains("(ch_is_closure(_thisVal) ? ch_aot_get_fn_own_inline(cage, vm->picEpoch, _thisVal"), "closures")
+            #expect(code.contains(": " + lookup), "\(lookup)")
+        }
+        #expect(code.contains("ch_js_math_min2(ch_js_math_min2("))
+        #expect(code.contains("ch_aot_find_method_fn(cage, "))
     }
 
     // A program without loops: only the calls use fuel. Without a limit it would do 2^60 calls.

@@ -4916,15 +4916,16 @@ public enum AOTEmitter {
             default:      return nil
             }
         }()
+        // Two arguments, or up to four for `min` and `max`.
         let emitMath2Fast: (kind: String, cFn: String)? = {
-            guard argc == 2, let name = methodName else { return nil }
+            guard (2...4).contains(argc), let name = methodName else { return nil }
             switch name {
-            case "min":   return ("CH_NATIVE_FAST_MATH_MIN", "ch_js_math_min2")
-            case "max":   return ("CH_NATIVE_FAST_MATH_MAX", "ch_js_math_max2")
-            case "pow":   return ("CH_NATIVE_FAST_MATH_POW", "ch_js_math_pow")
-            case "atan2": return ("CH_NATIVE_FAST_MATH_ATAN2", "atan2")
-            case "imul":  return ("CH_NATIVE_FAST_MATH_IMUL", "ch_js_math_imul")
-            default:      return nil
+            case "min": return ("CH_NATIVE_FAST_MATH_MIN", "ch_js_math_min2")
+            case "max": return ("CH_NATIVE_FAST_MATH_MAX", "ch_js_math_max2")
+            case "pow" where argc == 2:   return ("CH_NATIVE_FAST_MATH_POW", "ch_js_math_pow")
+            case "atan2" where argc == 2: return ("CH_NATIVE_FAST_MATH_ATAN2", "atan2")
+            case "imul" where argc == 2:  return ("CH_NATIVE_FAST_MATH_IMUL", "ch_js_math_imul")
+            default: return nil
             }
         }()
         let emitCollFast: String? = {
@@ -4965,19 +4966,25 @@ public enum AOTEmitter {
         }
 
         // The inline lookup of the method. On a miss the site calls `ch_aot_call_method`.
-        let findMethodFn: String
-        if isClosureReceiverHint {
-            findMethodFn = "ch_aot_find_method_fn(cage, "
-        } else {
+        let findMethod: String
+        do {
+            let lookup: String?
             switch methodName {
             case "push", "pop", "slice", "shift", "unshift", "indexOf", "includes", "join":
-                findMethodFn = "ch_aot_find_method_arr(cage, "
+                lookup = "ch_aot_find_method_arr(cage, "
             case "replace", "split", "charCodeAt", "substring", "substr", "trim", "startsWith", "endsWith", "toLowerCase", "toUpperCase", "match":
-                findMethodFn = "ch_aot_find_method_str(vm, cage, "
+                lookup = "ch_aot_find_method_str(vm, cage, "
             case "exec", "test", "get", "set", "has", "add", "delete", "hasOwnProperty":
-                findMethodFn = "ch_aot_find_method_native(cage, "
+                lookup = "ch_aot_find_method_native(cage, "
             default:
-                findMethodFn = emitMath1Fast != nil || emitMath2Fast != nil ? "ch_aot_find_method_math(cage, " : "ch_aot_find_method(cage, "
+                lookup = emitMath1Fast != nil || emitMath2Fast != nil ? "ch_aot_find_method_math(cage, " : nil
+            }
+            let site = "vm->picEpoch, _thisVal, &ics[\(icIdx ?? 0)], &_callee)"
+            if let lookup, isClosureReceiverHint {
+                // A global variable can hold a class with a static method, but also an array, a Map, or `Math`.
+                findMethod = "(ch_is_closure(_thisVal) ? ch_aot_get_fn_own_inline(cage, \(site) : \(lookup)\(site))"
+            } else {
+                findMethod = (lookup ?? (isClosureReceiverHint ? "ch_aot_find_method_fn(cage, " : "ch_aot_find_method(cage, ")) + site
             }
         }
         out += "    {\n"
@@ -5006,13 +5013,13 @@ public enum AOTEmitter {
                 out += "            } else {\n"
                 out += "                CH_SRA_MAT_SLOT(\(spillMask.w0)ULL, _cs, \(calleeReg)u);\n"
                 out += "                _thisVal = r\(calleeReg);\n"
-                out += "                _hit = \(findMethodFn)vm->picEpoch, _thisVal, &ics[\(ic)], &_callee);\n"
+                out += "                _hit = \(findMethod);\n"
                 out += "            }\n"
                 out += "        } else {\n"
-                out += "            _hit = \(findMethodFn)vm->picEpoch, _thisVal, &ics[\(ic)], &_callee);\n"
+                out += "            _hit = \(findMethod);\n"
                 out += "        }\n"
             } else {
-                out += "        int _hit = \(findMethodFn)vm->picEpoch, _thisVal, &ics[\(ic)], &_callee);\n"
+                out += "        int _hit = \(findMethod);\n"
             }
             out += "        if (__builtin_expect(!_hit, 0)) {\n"
             if sraThisTracked {
@@ -5327,10 +5334,13 @@ public enum AOTEmitter {
         }
         if let m2 = emitMath2Fast {
             var cond = "ch_is_native_fast_kind(cage, _callee, \(m2.kind))"
-            if !knownNums.contains(argBase) { cond += " && ch_is_number(r\(argBase))" }
-            if !knownNums.contains(argBase + 1) { cond += " && ch_is_number(r\(argBase + 1))" }
+            var value = "ch_u64_to_f64(r\(argBase))"
+            for arg in argBase..<argBase + argc {
+                if !knownNums.contains(arg) { cond += " && ch_is_number(r\(arg))" }
+                if arg > argBase { value = "\(m2.cFn)(\(value), ch_u64_to_f64(r\(arg)))" }
+            }
             out += "        if (__builtin_expect(\(cond), 1)) {\n"
-            out += "            r\(dst) = ch_f64_to_u64(\(m2.cFn)(ch_u64_to_f64(r\(argBase)), ch_u64_to_f64(r\(argBase + 1))));\n"
+            out += "            r\(dst) = ch_f64_to_u64(\(value));\n"
             out += "            goto L_call_done_\(callPc);\n"
             out += "        }\n"
         }
