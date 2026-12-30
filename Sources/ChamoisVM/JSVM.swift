@@ -1517,7 +1517,9 @@ public final class JSVM: GCRootVisitor {
         public var ctorValue: JSValue
     }
     var swiftClasses: [ObjectIdentifier: RegisteredSwiftClass] = [:]
-    var derivedHostShapes: [UInt64: UInt32] = [:]
+    /// The name of the hidden property with the shape for a prototype, by the shape of the Swift class
+    /// (`setHostObjectPrototype`).
+    var hostShapeSlotNames: [UInt32: UInt32] = [:]
 
     // Native Swift functions (mapped to ChNativeFnCell.extra)
     var nativeFunctions: [NativeFunction] = []
@@ -2415,10 +2417,11 @@ public final class JSVM: GCRootVisitor {
     /// prototype chain are in `picPrototypeHolders`. So a new prototype of an array, or of a plain
     /// object that is not a holder, makes no entry wrong. `class List extends Array` and
     /// `Object.setPrototypeOf(this, new.target.prototype)` in a constructor do this for each object.
+    /// A Swift object with a new prototype has a new shape, and no entry looks through a Swift object.
     // @ref LLP 0003#pic-invalidation-and-epochs -- the receiver's prototype is part of each prototype cache key
     private func invalidatePICsAfterPrototypeChange(_ target: HeapPtr32) {
         switch UInt32(heap.rawPtr(target).load(as: ChCellHeader.self).kind) {
-        case CH_CELL_ARRAY:
+        case CH_CELL_ARRAY, CH_CELL_HOST_OBJECT:
             return
         case CH_CELL_OBJECT where !isPICPrototypeHolder(target)
             && target.raw != regexpProto.raw && !isAnyRealmGlobalObject(target):
@@ -6292,7 +6295,7 @@ public final class JSVM: GCRootVisitor {
         cell.pointee.hostId = hostId
         cell.pointee.proto = resolvedProto.raw
         cell.pointee.expando = 0
-        cell.pointee.pad = 0
+        cell.pointee.classShape = 0
         heap.registerFinalizer(ptr)
         hostIdentityMap[objId] = ptr
         return .object(ptr)
@@ -12655,10 +12658,7 @@ public final class JSVM: GCRootVisitor {
                 heap.writeBarrier(container: op0.raw, stored: .object(HeapPtr32(unchecked: initialProtoOff)))
             }
         case CH_CELL_HOST_OBJECT:
-            raw0.assumingMemoryBound(to: ChHostObjectCell.self).pointee.proto = initialProtoOff
-            if initialProtoOff != 0 {
-                heap.writeBarrier(container: op0.raw, stored: .object(HeapPtr32(unchecked: initialProtoOff)))
-            }
+            try setHostObjectPrototype(objectIdx: mark, protoIdx: protoIdx)
         case CH_CELL_JSI_HOST_OBJ:
             raw0.assumingMemoryBound(to: ChJsiHostObjectCell.self).pointee.proto = initialProtoOff
             if initialProtoOff != 0 {
@@ -12724,68 +12724,45 @@ public final class JSVM: GCRootVisitor {
         return true
     }
 
+    /// Returns `instance`. The base constructor gives the object its prototype (`constructValue`).
+    @available(*, deprecated, message: "The base constructor gives the object its prototype.")
     public func superInit(instance: JSValue, targetCtor: JSValue) -> JSValue {
-        guard instance.isObject, let instPtr = instance.asPtr, !instPtr.isNull else {
-            return instance
+        instance
+    }
+
+    /// Gives a Swift object a prototype that its class does not have (`class Child extends SwiftClass`,
+    /// `Object.setPrototypeOf`). Property caches compare only the shape of a Swift object, so its shape must say which
+    /// prototype it has. The prototype keeps the shape for each Swift class in a hidden property. So the shape ends
+    /// with the prototype, and no other object can get it.
+    // @ref LLP 0003#shapes-of-swift-objects -- why a table with the offsets of the prototypes is wrong
+    private func setHostObjectPrototype(objectIdx: Int, protoIdx: Int) throws {
+        func cell() -> UnsafeMutablePointer<ChHostObjectCell> {
+            heap.rawPtr(tempRoot(at: objectIdx).asPtr!).assumingMemoryBound(to: ChHostObjectCell.self)
         }
-        var targetProto: UInt32 = 0
-        if targetCtor.isClosure, let cp = targetCtor.asPtr, !cp.isNull {
-            targetProto = heap.rawPtr(cp).load(as: ChClosureCell.self).env
-        } else if targetCtor.isObject, let cp = targetCtor.asPtr, !cp.isNull {
-            let hdr = heap.rawPtr(cp).load(as: ChCellHeader.self)
-            if UInt32(hdr.kind) == CH_CELL_NATIVE_FN {
-                targetProto = heap.rawPtr(cp).load(as: ChNativeFnCell.self).proto
+        let classShape = cell().pointee.classShape != 0 ? cell().pointee.classShape : cell().pointee.header.extra
+        let slotName: UInt32
+        if let known = hostShapeSlotNames[classShape] {
+            slotName = known
+        } else {
+            slotName = internAtom("\(JSVM.internalPrefix)hostShape\(classShape)")
+            hostShapeSlotNames[classShape] = slotName
+        }
+        let shape: UInt32
+        if hasOwnSlot(tempRoot(at: protoIdx), atomId: slotName), let known = getProperty(tempRoot(at: protoIdx), atomId: slotName).asNumber {
+            shape = UInt32(known)
+        } else {
+            shape = shapes.transitionAdd(from: shapes.rootShapeId, atomId: slotName, inlineCap: ShapeTable.allInline, unique: true).nextShape
+            if plainObjectShape(tempRoot(at: protoIdx)) != nil {
+                try defineOwnProperty(tempRoot(at: protoIdx), atomId: slotName, value: .number(Double(shape)), attrs: [.writable])
             }
         }
-        guard targetProto != 0 else { return instance }
-        let raw = heap.rawPtr(instPtr)
-        let hdr = raw.load(as: ChCellHeader.self)
-        let kind = UInt32(hdr.kind)
-        // The base constructor usually made the object with newTarget.prototype already; then there
-        // is nothing to change (and no PIC to invalidate).
-        if (kind == CH_CELL_OBJECT && raw.load(as: ChObjectCell.self).proto == targetProto) ||
-           (kind == CH_CELL_ARRAY && raw.load(as: ChArrayCell.self).proto == targetProto) {
-            return instance
+        let proto = tempRoot(at: protoIdx).asPtr ?? .null
+        cell().pointee.proto = proto.raw
+        cell().pointee.classShape = classShape
+        cell().pointee.header.extra = shape
+        if !proto.isNull {
+            heap.writeBarrier(container: tempRoot(at: objectIdx).asPtr!.raw, stored: .object(proto))
         }
-        if kind == CH_CELL_HOST_OBJECT {
-            let ho = raw.assumingMemoryBound(to: ChHostObjectCell.self)
-            ho.pointee.proto = targetProto
-            // Mint a distinct shapeId for this JS subclass of the Swift base class so PICs stay sound
-            let key = (UInt64(ho.pointee.header.extra) << 32) | UInt64(targetProto)
-            let derivedShape: UInt32
-            if let existing = derivedHostShapes[key] {
-                derivedShape = existing
-            } else {
-                let marker = internAtom("__derived_host_\(derivedHostShapes.count)")
-                let (sid, _) = shapes.transitionAdd(from: shapes.rootShapeId, atomId: marker, inlineCap: ShapeTable.allInline, unique: true)
-                derivedHostShapes[key] = sid
-                derivedShape = sid
-            }
-            ho.pointee.header.extra = derivedShape
-            heap.writeBarrier(container: instPtr.raw, stored: .object(HeapPtr32(unchecked: targetProto)))
-        } else if kind == CH_CELL_OBJECT {
-            raw.assumingMemoryBound(to: ChObjectCell.self).pointee.proto = targetProto
-            heap.writeBarrier(container: instPtr.raw, stored: .object(HeapPtr32(unchecked: targetProto)))
-        } else if kind == CH_CELL_ARRAY {
-            raw.assumingMemoryBound(to: ChArrayCell.self).pointee.proto = targetProto
-            heap.writeBarrier(container: instPtr.raw, stored: .object(HeapPtr32(unchecked: targetProto)))
-        } else if kind == CH_CELL_TYPED_ARRAY || kind == CH_CELL_ARRAY_BUFFER || kind == CH_CELL_DATA_VIEW {
-            let mark = pushTempRoot(instance)
-            let protoIdx = pushTempRoot(.object(HeapPtr32(unchecked: targetProto)))
-            defer { popTempRoots(to: mark) }
-            if let expPtr = try? ensureGenericExpando(tempRoot(at: mark)) {
-                let pVal = tempRoot(at: protoIdx)
-                let pOff = pVal.asPtr?.raw ?? 0
-                heap.rawPtr(expPtr).assumingMemoryBound(to: ChObjectCell.self).pointee.proto = pOff
-                if pOff != 0 {
-                    heap.writeBarrier(container: expPtr.raw, stored: .object(HeapPtr32(unchecked: pOff)))
-                }
-            }
-            invalidatePICs()
-            return tempRoot(at: mark)
-        }
-        invalidatePICsAfterPrototypeChange(instPtr)
-        return instance
     }
 
     @_spi(ChamoisInternal)

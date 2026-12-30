@@ -162,7 +162,6 @@ typedef enum {
     T2_TYPEOF,          /* in[0]=ANY -> ANY */
     T2_INSTANCEOF,      /* in[0]=ANY, in[1]=ANY -> ANY (safepoint) */
     T2_SET_PROTO,       /* in[0]=ANY, in[1]=ANY (safepoint) */
-    T2_SUPER_INIT,      /* in[0]=ANY, in[1]=ANY -> ANY (safepoint) */
 
     /* Calls & Control Flow */
     T2_CALL,            /* in[0]=callee(ANY), in[1]=thisVal(ANY/T2_NONE), extraPool=args[0..argc-1], imm0=argc, imm1=hintFnId -> ANY (safepoint) */
@@ -3585,15 +3584,9 @@ static int t2_build_frame_ir(T2FrameBuilder *fb, const uint16_t *inArgs, uint32_
                 break;
             }
 
-            case CH_OP_SUPER_INIT: {
-                uint16_t lAny = fb_as_any(fb, fb_read_var(fb, fb->curBlock, rb));
-                uint16_t rAny = fb_as_any(fb, fb_read_var(fb, fb->curBlock, rc));
-                uint16_t n = t2_emit(f, fb->curBlock, T2_SUPER_INIT, T2_TY_ANY, T2F_SAFEPOINT | T2F_SIDE_EFF, T2_NONE);
-                f->nodes[n].in[0] = lAny;
-                f->nodes[n].in[1] = rAny;
-                fb_write_var(fb, fb->curBlock, a, n);
+            case CH_OP_SUPER_INIT:
+                fb_write_var(fb, fb->curBlock, a, fb_as_any(fb, fb_read_var(fb, fb->curBlock, rb)));
                 break;
-            }
 
             case CH_OP_RET: {
                 uint16_t rv = fb_read_var(fb, fb->curBlock, a);
@@ -3750,7 +3743,7 @@ static void t2_resolve_phi_types(T2Func *f) {
             n->op == T2_GENERIC_CMP || n->op == T2_GET_PROP_GENERIC || n->op == T2_SET_PROP_GENERIC ||
             n->op == T2_SET_GLOBAL_GENERIC || n->op == T2_GET_LENGTH || n->op == T2_ARRAY_PUSH ||
             n->op == T2_TYPEOF || n->op == T2_INSTANCEOF || n->op == T2_SET_PROTO ||
-            n->op == T2_SUPER_INIT || n->op == T2_LOAD_CELL || n->op == T2_STORE_CELL ||
+            n->op == T2_LOAD_CELL || n->op == T2_STORE_CELL ||
             n->op == T2_NEW_CELL || n->op == T2_SET_CL_UPVAL || n->op == T2_THROW ||
             n->op == T2_SWITCH_INT || n->op == T2_CALL || n->op == T2_CALL_METHOD || n->op == T2_CONSTRUCT) {
             for (int k = 0; k < 3; k++) {
@@ -9759,33 +9752,17 @@ static int t2_codegen_and_commit(
                 }
 
                 case T2_NEW_OBJ_BUF:
-                case T2_NEW_ARR_BUF:
-                case T2_SUPER_INIT: {
+                case T2_NEW_ARR_BUF: {
                     T2SafeSave ss;
                     cg_safepoint_collect(&cg, nid, &ss);
-                    uint32_t extra = 0;
-                    if (n->op == T2_SUPER_INIT) {
-                        cg_load_as_any(&cg, b, n->in[0], 10u);
-                        cg_load_as_any(&cg, b, n->in[1], 16u);
-                        e_str64(b, 10u, R_SP, cg.rootSlotsOff + ss.nGc * 8u);
-                        e_str64(b, 16u, R_SP, cg.rootSlotsOff + (ss.nGc + 1u) * 8u);
-                        extra = 2u;
-                    }
-                    cg_safepoint_save(&cg, b, &ss, extra);
+                    cg_safepoint_save(&cg, b, &ss, 0u);
                     e_mov64(b, 0u, R_VM);
-                    if (n->op == T2_NEW_OBJ_BUF || n->op == T2_NEW_ARR_BUF) {
-                        e_mov64(b, 1u, R_FP);
-                        e_imm32(b, 2u, n->imm0);
-                        e_add64_imm(b, 3u, R_SP, cg.scratch0Off);
-                        e_ldr64(b, 16u, R_HELPERS, (n->op == T2_NEW_OBJ_BUF)
-                            ? (uint32_t)offsetof(ChJitHelpers, newObjBuf)
-                            : (uint32_t)offsetof(ChJitHelpers, newArrBuf));
-                    } else {
-                        e_ldr64(b, 1u, R_SP, cg.rootSlotsOff + ss.nGc * 8u);
-                        e_ldr64(b, 2u, R_SP, cg.rootSlotsOff + (ss.nGc + 1u) * 8u);
-                        e_add64_imm(b, 3u, R_SP, cg.scratch0Off);
-                        e_ldr64(b, 16u, R_HELPERS, (uint32_t)offsetof(ChJitHelpers, superInit));
-                    }
+                    e_mov64(b, 1u, R_FP);
+                    e_imm32(b, 2u, n->imm0);
+                    e_add64_imm(b, 3u, R_SP, cg.scratch0Off);
+                    e_ldr64(b, 16u, R_HELPERS, (n->op == T2_NEW_OBJ_BUF)
+                        ? (uint32_t)offsetof(ChJitHelpers, newObjBuf)
+                        : (uint32_t)offsetof(ChJitHelpers, newArrBuf));
                     e_blr(b, 16u);
                     cg_safepoint_unlink(&cg, b, &ss);
                     /* Tail-return fast exit: when immediately followed by T2_RETURN(nid) with no live state! */

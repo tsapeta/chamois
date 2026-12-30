@@ -748,11 +748,6 @@ extension JSVM {
             return CH_DISPATCH_OK
         } }
 
-        ops.superInit = { state, instRaw, ctorRaw, outVal in recoverVM(state)._withUnsafeGuaranteedRef { vm in
-            outVal!.pointee = vm.superInit(instance: JSValue(raw: instRaw), targetCtor: JSValue(raw: ctorRaw)).raw
-            return CH_DISPATCH_OK
-        } }
-
         ops.newArguments = { state, fp, restStart, outVal in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             defer { vm.syncToC() }

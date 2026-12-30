@@ -16099,34 +16099,9 @@ L_set_proto: {
     DISPATCH();
 }
 
-L_super_init: {
-    {
-        /* The base constructor made the object with newTarget.prototype: nothing to change
-         * (JSVM.superInit returns it as is). */
-        const uint64_t inst = regs[B_OF(w)];
-        const uint64_t tc = regs[C_OF(w)];
-        if (ch_is_object(inst) && ch_is_closure(tc) && ch_as_ptr(inst) != 0) {
-            const uint32_t io = ch_as_ptr(inst);
-            ChCellHeader ih;
-            memcpy(&ih, cage + io, sizeof(ih));
-            uint32_t env;
-            memcpy(&env, cage + ch_as_ptr(tc) + offsetof(ChClosureCell, env), sizeof(env));
-            if (ih.kind == CH_CELL_OBJECT && env != 0) {
-                uint32_t proto;
-                memcpy(&proto, cage + io + offsetof(ChObjectCell, proto), sizeof(proto));
-                if (proto == env) {
-                    regs[A_OF(w)] = inst;
-                    DISPATCH();
-                }
-            }
-        }
-    }
-    ch_sync_before_slow(vm, fp, ip);
-    uint64_t out = CH_ETAG_UNDEFINED;
-    HANDLE_STATUS(vm->ops.superInit(vm, regs[B_OF(w)], regs[C_OF(w)], &out));
-    regs[A_OF(w)] = out;
+L_super_init:
+    regs[A_OF(w)] = regs[B_OF(w)];
     DISPATCH();
-}
 
 L_load_arguments: {
     uint8_t dst = A_OF(w);

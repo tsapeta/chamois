@@ -917,14 +917,6 @@ static int32_t jit_h_set_proto(ChVmState *vm, uint64_t obj, uint64_t proto) {
     return ch_slow_set_proto(vm, obj, proto);
 }
 
-static int32_t jit_h_super_init(ChVmState *vm, uint64_t inst, uint64_t targetCtor, uint64_t *outVal) {
-    if (ch_super_init_fast(vm->cageBase, inst, targetCtor)) {
-        *outVal = inst;
-        return CH_DISPATCH_OK;
-    }
-    return ch_slow_super_init(vm, inst, targetCtor, outVal);
-}
-
 static int32_t jit_h_load_arguments(ChVmState *vm, ChCallFrame *fp, uint32_t restStart, uint64_t *outVal) {
     return ch_slow_new_arguments(vm, fp, restStart, outVal);
 }
@@ -1031,7 +1023,6 @@ const ChJitHelpers g_jit_helpers = {
     .loadThisSloppy      = jit_h_load_this_sloppy,
     .instanceOf          = jit_h_instanceof,
     .setProto            = jit_h_set_proto,
-    .superInit           = jit_h_super_init,
     .loadArguments       = jit_h_load_arguments,
     .unpackSv            = jit_h_unpack_sv,
     .regexpTest          = jit_h_regexp_test,
@@ -20292,13 +20283,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 break;
 
             case CH_OP_SUPER_INIT:
-                e_mov64(b, 0, R_VM);
-                e_load_reg(b, 1, rb);
-                e_load_reg(b, 2, rc);
-                e_add64_imm(b, 3, R_SP, jc.scratch0Off);
-                e_call_helper(b, (uint32_t)offsetof(ChJitHelpers, superInit));
-                e_check_status_cold(&jc, b, 0);
-                e_ldr64(b, 0, R_SP, jc.scratch0Off);
+                e_load_reg(b, 0, rb);
                 e_store_reg(b, 0, a);
                 kn_clr(&jc, a);
                 bb_obj_clear(&jc);

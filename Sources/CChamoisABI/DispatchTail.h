@@ -5288,34 +5288,9 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_set_proto(CH_TC_PARAMS
     CH_TC_DISPATCH();
 }
 
-static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_super_init_slow(CH_TC_PARAMS) {
-    ch_sync_before_slow(vm, fp, ip);
-    uint64_t out = CH_ETAG_UNDEFINED;
-    CH_TC_HANDLE_STATUS(vm->ops.superInit(vm, regs[B_OF(w)], regs[C_OF(w)], &out));
-    CH_TC_RELOAD_SLOW();
-    regs[A_OF(w)] = out;
-    CH_TC_DISPATCH();
-}
-
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_super_init(CH_TC_PARAMS) {
-    const uint64_t inst = regs[B_OF(w)];
-    const uint64_t tc = regs[C_OF(w)];
-    if (ch_is_object(inst) && ch_is_closure(tc) && ch_as_ptr(inst) != 0) {
-        const uint32_t io = ch_as_ptr(inst);
-        ChCellHeader ih;
-        memcpy(&ih, cage + io, sizeof(ih));
-        uint32_t env;
-        memcpy(&env, cage + ch_as_ptr(tc) + offsetof(ChClosureCell, env), sizeof(env));
-        if (ih.kind == CH_CELL_OBJECT && env != 0) {
-            uint32_t proto;
-            memcpy(&proto, cage + io + offsetof(ChObjectCell, proto), sizeof(proto));
-            if (proto == env) {
-                regs[A_OF(w)] = inst;
-                CH_TC_DISPATCH();
-            }
-        }
-    }
-    CH_TC_TAIL(ch_tc_super_init_slow);
+    regs[A_OF(w)] = regs[B_OF(w)];
+    CH_TC_DISPATCH();
 }
 
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_load_arguments(CH_TC_PARAMS) {

@@ -137,7 +137,7 @@ public final class VMCheckpoint: @unchecked Sendable {
     let fastGetters: [ChFastGetterFn?]
     let fastSetters: [ChFastSetterFn?]
     let swiftClasses: [ObjectIdentifier: JSVM.RegisteredSwiftClass]
-    let derivedHostShapes: [UInt64: UInt32]
+    let hostShapeSlotNames: [UInt32: UInt32]
 
     // Native functions & bound function metadata
     let dynamicCodeCompiler: DynamicCodeCompiler?
@@ -391,7 +391,7 @@ public final class VMCheckpoint: @unchecked Sendable {
             ? Array(UnsafeBufferPointer(start: vm.fastSetterBuf, count: vm.fastSetterCount))
             : []
         self.swiftClasses = vm.swiftClasses
-        self.derivedHostShapes = vm.derivedHostShapes
+        self.hostShapeSlotNames = vm.hostShapeSlotNames
 
         self.dynamicCodeCompiler = vm.dynamicCodeCompiler
         self.nativeFunctions = vm.nativeFunctions
@@ -819,7 +819,7 @@ extension JSVM {
         statePtr.pointee.fastSetterCount = UInt32(fastSetterCount)
 
         swiftClasses = cp.swiftClasses
-        derivedHostShapes = cp.derivedHostShapes
+        hostShapeSlotNames = cp.hostShapeSlotNames
 
         // 9. Restore native function & accessor tables. A fork gets the compiler of the source
         // VM; a rollback keeps the one that this VM has now. The cached modules are gone.

@@ -143,7 +143,6 @@ typedef struct {
     int32_t (*loadThisSloppy)(ChVmState *vm, ChCallFrame *fp, uint64_t *outVal);
     int32_t (*instanceOf)(ChVmState *vm, uint64_t lhs, uint64_t rhs, uint64_t *outVal);
     int32_t (*setProto)(ChVmState *vm, uint64_t obj, uint64_t proto);
-    int32_t (*superInit)(ChVmState *vm, uint64_t inst, uint64_t targetCtor, uint64_t *outVal);
     int32_t (*loadArguments)(ChVmState *vm, ChCallFrame *fp, uint32_t restStart, uint64_t *outVal);
     uint64_t (*unpackSv)(const uint8_t *cage, uint32_t sv);
     int32_t (*regexpTest)(ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t *outVal);

@@ -418,13 +418,15 @@ static inline uint32_t ch_typed_array_live_len(const uint8_t *cage, uint32_t off
     return ta.header.extra;
 }
 
-/* header.extra = shapeId; maps directly to Swift class instance in HostObjectTable */
+/* header.extra = shapeId; maps directly to Swift class instance in HostObjectTable. Property caches compare only the
+ * shape, so all objects with one shape have the same prototype. */
+// @ref LLP 0003#shapes-of-swift-objects -- an object with another prototype gets another shape
 typedef struct {
     ChCellHeader header;
     uint32_t hostId;
     uint32_t proto;
     uint32_t expando;   /* optional lazy ChObjectCell for JS-added own properties, or 0 */
-    uint32_t pad;
+    uint32_t classShape; /* the shape of the Swift class when header.extra is a different shape, else 0 */
 } ChHostObjectCell;
 
 /* header.extra = nativeFnId; proto holds `.prototype` for Swift class constructors */
@@ -1090,7 +1092,9 @@ enum ChOpcode {
     CH_OP_LOAD_THIS = 55,     /* a = fp->thisVal */
     CH_OP_INSTANCEOF = 56,    /* a = (b instanceof c) */
     CH_OP_SET_PROTO = 57,     /* set [[Prototype]] of obj(a) to proto(b) */
-    CH_OP_SUPER_INIT = 58,    /* a = adopt(superInstance=b, targetProto=c) */
+    /* a = b: the object that super() made or returned (c = new.target, not used). */
+    // @ref LLP 0007#super-calls -- the base constructor gives the object its prototype, never this instruction
+    CH_OP_SUPER_INIT = 58,
     CH_OP_LOAD_ARGUMENTS = 59, /* a = arguments object (bx=0xffff) or rest array (bx=startIdx) */
     CH_OP_BIT_NOT = 60,        /* a = ~b */
     CH_OP_DEC_REG = 61,        /* a = a - 1 (Number or BigInt) */
@@ -1910,7 +1914,6 @@ typedef struct {
     int32_t (*typeOf)(ChVmState *vm, uint64_t val, uint64_t *outVal);
     int32_t (*instanceOf)(ChVmState *vm, uint64_t lhs, uint64_t rhs);
     int32_t (*setProto)(ChVmState *vm, uint64_t obj, uint64_t proto);
-    int32_t (*superInit)(ChVmState *vm, uint64_t instance, uint64_t targetCtor, uint64_t *outVal);
     int32_t (*newArguments)(ChVmState *vm, ChCallFrame *fp, uint32_t restStart, uint64_t *outVal);
     int32_t (*dispatchInterpreted)(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet);
     int32_t (*binaryOp)(ChVmState *vm, uint32_t op, uint64_t lhs, uint64_t rhs, uint64_t *outVal);
@@ -3057,9 +3060,6 @@ static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_instance_o
 }
 static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_set_proto(ChVmState *vm, uint64_t obj, uint64_t proto) {
     return vm->ops.setProto(vm, obj, proto);
-}
-static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_super_init(ChVmState *vm, uint64_t instance, uint64_t targetCtor, uint64_t *outVal) {
-    return vm->ops.superInit(vm, instance, targetCtor, outVal);
 }
 static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_new_arguments(ChVmState *vm, ChCallFrame *fp, uint32_t restStart, uint64_t *outVal) {
     return vm->aotNewArguments ? vm->aotNewArguments(vm, fp, restStart, outVal) : vm->ops.newArguments(vm, fp, restStart, outVal);
@@ -12390,42 +12390,6 @@ static inline int ch_objloop_store_f64(uint8_t *cage, uint32_t objOff, uint32_t 
     if (ch_aot_pack_sv_noalloc(ch_box_arith_result(d), &sv)) {
         memcpy(cage + slotOff, &sv, 4);
         return 1;
-    }
-    return 0;
-}
-
-/* Fast-path check for CH_OP_SUPER_INIT: when the base constructor already set inst.proto == newTarget.prototype,
- * JSVM.superInit returns `inst` unchanged with zero side effects and zero Swift FFI. */
-static inline int ch_super_init_fast(const uint8_t *cage, uint64_t inst, uint64_t targetCtor) {
-    if (__builtin_expect(!ch_is_object(inst), 0)) return 1;
-    uint32_t instOff = ch_as_ptr(inst);
-    if (__builtin_expect(instOff == 0, 0)) return 1;
-    uint32_t targetProto = 0;
-    if (__builtin_expect(ch_is_closure(targetCtor), 1)) {
-        uint32_t cp = ch_as_ptr(targetCtor);
-        if (cp != 0) memcpy(&targetProto, cage + cp + offsetof(ChClosureCell, env), 4);
-    } else if (ch_is_object(targetCtor)) {
-        uint32_t cp = ch_as_ptr(targetCtor);
-        if (cp != 0) {
-            ChCellHeader ch;
-            memcpy(&ch, cage + cp, sizeof(ch));
-            if (ch.kind == CH_CELL_NATIVE_FN) {
-                memcpy(&targetProto, cage + cp + offsetof(ChNativeFnCell, proto), 4);
-            }
-        }
-    }
-    if (__builtin_expect(targetProto == 0, 0)) return 1;
-    ChCellHeader hdr;
-    memcpy(&hdr, cage + instOff, sizeof(hdr));
-    if (__builtin_expect(hdr.kind == CH_CELL_OBJECT, 1)) {
-        uint32_t proto;
-        memcpy(&proto, cage + instOff + offsetof(ChObjectCell, proto), 4);
-        return proto == targetProto;
-    }
-    if (hdr.kind == CH_CELL_ARRAY) {
-        uint32_t proto;
-        memcpy(&proto, cage + instOff + offsetof(ChArrayCell, proto), 4);
-        return proto == targetProto;
     }
     return 0;
 }

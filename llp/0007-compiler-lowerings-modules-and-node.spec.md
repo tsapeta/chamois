@@ -23,6 +23,12 @@
 - **Unboxed write-before-capture and self-bound closures (`Compiler.swift`):** In non-top-level, non-eval functions with simple parameters, `findSelfBoundVarFuncs` identifies single-assignment unnamed plain function expressions executed at most once per invocation (never written inside `try`, nested closures, or loops unless unconditionally exiting with no intervening `break`/`continue`) and binds their own name via `CH_OP_LOAD_THIS (b=2)` instead of boxing in a `ChUpvalCell`. `mayWriteAfterCapture` performs conservative forward AST dataflow (with a unified labeled/loop/switch control stack, sequential `switch` case test threading, and `try`/`finally` abrupt-completion capture propagation) so locals that are never mutated after their first closure capture are captured by value in `ChClosureCell` slots.
 - **Guaranteed primitive property keys (`isGuaranteedNumOrStringKey`):** `emitToPropKey` skips `__ch_to_prop_key` (while still emitting `RequireObjectCoercible` when required) when the key expression is guaranteed to evaluate to a JS Number or String (literals, unary `+`/`typeof`, `>>>`, string-literal `+`, or arithmetic/bitwise ops with a number-literal operand).
 
+## Super Calls
+
+The base constructor makes the object of `super(...)` and gives it the `prototype` of `new.target`: `JSVM.constructValue` does this for script classes, functions, builtins, and Swift classes. The derived constructor must not change the prototype again. A base constructor can return an object of its own (`constructor(o) { return o; }`), and this object keeps its prototype.
+
+`CH_OP_SUPER_INIT` had this error: it set the prototype of the derived class on each object. Now it only copies a register. The compiler still emits it, because the AOT passes use it to find the end of `super(...)`.
+
 ## Tagged Templates
 
 ECMA-262 keeps one template object for each template of a parse (`GetTemplateObject`). The parser lowers ``tag`...` `` to `tag(__ch_template_site(id, [cooked], [raw]), ...)`, and `__ch_template_site` keeps the object in `JSVM.templateSites`.

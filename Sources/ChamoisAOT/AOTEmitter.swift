@@ -4029,16 +4029,7 @@ public enum AOTEmitter {
                 out += "    }\n"
 
             case UInt32(CH_OP_SUPER_INIT.rawValue):
-                out += "    if (__builtin_expect(ch_super_init_fast(cage, r\(b), r\(c)), 1)) {\n"
-                out += "        r\(a) = r\(b);\n"
-                out += "    } else {\n"
-                emitSpillMask(spillMask)
-                out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        int32_t _st = ch_slow_super_init(vm, r\(b), r\(c), &_out);\n"
-                emitReloadMask(reloadEndMask)
-                emitCheckStatus("_st")
-                out += "        r\(a) = _out;\n"
-                out += "    }\n"
+                out += "    r\(a) = r\(b);\n"
 
             case UInt32(CH_OP_LOAD_ARGUMENTS.rawValue):
                 // `fp->argPtr` can point to `fregs`, so the arguments after the last parameter can be in
