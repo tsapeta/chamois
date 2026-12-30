@@ -2609,7 +2609,11 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_method_slow(CH_TC_PARAMS)
                     OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_BUILTIN || OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_BUILTIN_DEAD ||
                     OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_PROMISE_RESOLVE ||
                     OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_MAP_GET ||
-                    OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_MAP_SET || OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_STATIC ||
+                    OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_MAP_SET ||
+                    OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_WEAKMAP_GET ||
+                    OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_WEAKMAP_HAS ||
+                    OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_WEAKMAP_SET ||
+                    OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_STATIC ||
                     OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_LEAF || OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_POLY) {
                     ch_interp_quicken(fm, ip - 2, CH_XOP_CALL_METHOD_MEGA);
                 }
@@ -2654,13 +2658,19 @@ L_have_callee:
                 ChCellHeader _bhdr;
                 memcpy(&_bhdr, cage + _boff, sizeof(_bhdr));
                 if (_bhdr.kind == CH_CELL_NATIVE_FN && (_bhdr.flags & CH_FLAG_JSI_HOST_FN) == 0u) {
-                    if ((_bhdr.aux == CH_NATIVE_FAST_MAP_GET || _bhdr.aux == CH_NATIVE_FAST_MAP_SET) &&
+                    if ((_bhdr.aux == CH_NATIVE_FAST_MAP_GET || _bhdr.aux == CH_NATIVE_FAST_MAP_SET ||
+                         _bhdr.aux == CH_NATIVE_FAST_WEAKMAP_GET || _bhdr.aux == CH_NATIVE_FAST_WEAKMAP_HAS ||
+                         _bhdr.aux == CH_NATIVE_FAST_WEAKMAP_SET) &&
                         vm->collShape != 0u &&
                         ic->entries[0].shapeId == vm->collShape &&
                         ic->entries[0].aux != 0u &&
                         ic->entries[0].kindEpoch == ((vm->picEpoch << 8) | CH_PIC_PROTO_INLINE)) {
-                        const uint32_t mop = (_bhdr.aux == CH_NATIVE_FAST_MAP_GET)
-                            ? CH_XOP_CALL_METHOD_MAP_GET : CH_XOP_CALL_METHOD_MAP_SET;
+                        uint32_t mop;
+                        if (_bhdr.aux == CH_NATIVE_FAST_MAP_GET) mop = CH_XOP_CALL_METHOD_MAP_GET;
+                        else if (_bhdr.aux == CH_NATIVE_FAST_MAP_SET) mop = CH_XOP_CALL_METHOD_MAP_SET;
+                        else if (_bhdr.aux == CH_NATIVE_FAST_WEAKMAP_GET) mop = CH_XOP_CALL_METHOD_WEAKMAP_GET;
+                        else if (_bhdr.aux == CH_NATIVE_FAST_WEAKMAP_HAS) mop = CH_XOP_CALL_METHOD_WEAKMAP_HAS;
+                        else mop = CH_XOP_CALL_METHOD_WEAKMAP_SET;
                         ch_interp_quicken(fm, ip - 2, mop);
                     } else if (ch_is_builtin_quicken_kind(_bhdr.aux) &&
                                ch_is_builtin_quicken_pic_entry(&ic->entries[0], vm->picEpoch)) {
@@ -4149,6 +4159,174 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_map_set(CH_TC_PA
             if (t->youngAddressKeys == 0u) t->minorGCs = vm->minorGCs;
             t->youngAddressKeys = 1u;
         }
+    }
+    if (t->slots[insertSlot] == CH_COLL_EMPTY_SLOT) {
+        t->used++;
+    }
+    t->slots[insertSlot] = pos + 1u;
+    ip++;
+    regs[dst] = thisVal;
+    CH_TC_DISPATCH();
+}
+
+// @ref LLP 0003#pic-invalidation-and-epochs -- Spill-free quickened WeakMap.prototype.get
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_weakmap_get(CH_TC_PARAMS) {
+    if (__builtin_expect(ics == NULL || vm->hasFuelLimit != 0u, 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    const uint8_t dst = A_OF(w);
+    const uint8_t reg = B_OF(w);
+    const uint8_t argc = C_OF(w);
+    ChCollTable *t = ch_interp_coll_method_table(vm, cage, regs[reg], &ics[ip[0] >> 16], CH_NATIVE_FAST_WEAKMAP_GET, CH_COLL_KIND_WEAKMAP);
+    if (__builtin_expect(t == NULL, 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+    const uint64_t raw = argc > 0u ? regs[reg + 1u] : CH_ETAG_UNDEFINED;
+    const uint64_t ptag = raw & CH_PTAG_MASK;
+    if (__builtin_expect(ptag != CH_PTAG_OBJECT && ptag != CH_PTAG_CLOSURE, 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    if (__builtin_expect(ch_as_ptr(raw) == 0u || (t->addressKeys != 0u && t->validEpoch != vm->gcEpoch), 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    if (__builtin_expect(t->slotCount == 0u, 0)) {
+        ip++;
+        regs[dst] = CH_ETAG_UNDEFINED;
+        CH_TC_DISPATCH();
+    }
+    const uint32_t mask = t->slotCount - 1u;
+    const uint32_t *slots = t->slots;
+    const ChCollEntry *entries = t->entries;
+    uint32_t i = ch_coll_mix(raw) & mask;
+    for (;;) {
+        const uint32_t s = slots[i];
+        if (s == CH_COLL_EMPTY_SLOT) {
+            ip++;
+            regs[dst] = CH_ETAG_UNDEFINED;
+            CH_TC_DISPATCH();
+        }
+        if (s != CH_COLL_DELETED_SLOT) {
+            const ChCollEntry *e = &entries[s - 1u];
+            if (e->key == raw) {
+                ip++;
+                regs[dst] = e->value;
+                CH_TC_DISPATCH();
+            }
+        }
+        i = (i + 1u) & mask;
+    }
+}
+
+// @ref LLP 0003#pic-invalidation-and-epochs -- Spill-free quickened WeakMap.prototype.has
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_weakmap_has(CH_TC_PARAMS) {
+    if (__builtin_expect(ics == NULL || vm->hasFuelLimit != 0u, 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    const uint8_t dst = A_OF(w);
+    const uint8_t reg = B_OF(w);
+    const uint8_t argc = C_OF(w);
+    ChCollTable *t = ch_interp_coll_method_table(vm, cage, regs[reg], &ics[ip[0] >> 16], CH_NATIVE_FAST_WEAKMAP_HAS, CH_COLL_KIND_WEAKMAP);
+    if (__builtin_expect(t == NULL, 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+    const uint64_t raw = argc > 0u ? regs[reg + 1u] : CH_ETAG_UNDEFINED;
+    const uint64_t ptag = raw & CH_PTAG_MASK;
+    if (__builtin_expect(ptag != CH_PTAG_OBJECT && ptag != CH_PTAG_CLOSURE, 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    if (__builtin_expect(ch_as_ptr(raw) == 0u || (t->addressKeys != 0u && t->validEpoch != vm->gcEpoch), 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    if (__builtin_expect(t->slotCount == 0u, 0)) {
+        ip++;
+        regs[dst] = CH_ETAG_FALSE;
+        CH_TC_DISPATCH();
+    }
+    const uint32_t mask = t->slotCount - 1u;
+    const uint32_t *slots = t->slots;
+    const ChCollEntry *entries = t->entries;
+    uint32_t i = ch_coll_mix(raw) & mask;
+    for (;;) {
+        const uint32_t s = slots[i];
+        if (s == CH_COLL_EMPTY_SLOT) {
+            ip++;
+            regs[dst] = CH_ETAG_FALSE;
+            CH_TC_DISPATCH();
+        }
+        if (s != CH_COLL_DELETED_SLOT) {
+            const ChCollEntry *e = &entries[s - 1u];
+            if (e->key == raw) {
+                ip++;
+                regs[dst] = CH_ETAG_TRUE;
+                CH_TC_DISPATCH();
+            }
+        }
+        i = (i + 1u) & mask;
+    }
+}
+
+// @ref LLP 0003#pic-invalidation-and-epochs -- Spill-free quickened WeakMap.prototype.set
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_weakmap_set(CH_TC_PARAMS) {
+    if (__builtin_expect(ics == NULL || vm->hasFuelLimit != 0u, 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    const uint8_t dst = A_OF(w);
+    const uint8_t reg = B_OF(w);
+    const uint8_t argc = C_OF(w);
+    const uint64_t thisVal = regs[reg];
+    ChCollTable *t = ch_interp_coll_method_table(vm, cage, thisVal, &ics[ip[0] >> 16], CH_NATIVE_FAST_WEAKMAP_SET, CH_COLL_KIND_WEAKMAP);
+    if (__builtin_expect(t == NULL || t->slotCount == 0u, 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+    const uint64_t raw = argc > 0u ? regs[reg + 1u] : CH_ETAG_UNDEFINED;
+    const uint64_t val = argc > 1u ? regs[reg + 2u] : CH_ETAG_UNDEFINED;
+    const uint64_t ptag = raw & CH_PTAG_MASK;
+    if (__builtin_expect((ptag != CH_PTAG_OBJECT && ptag != CH_PTAG_CLOSURE) ||
+                         ch_as_ptr(raw) == 0u ||
+                         (t->addressKeys != 0u && t->validEpoch != vm->gcEpoch), 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    const uint32_t hash = ch_coll_mix(raw);
+    const uint32_t mask = t->slotCount - 1u;
+    const uint32_t *slots = t->slots;
+    ChCollEntry *entries = t->entries;
+    uint32_t i = hash & mask;
+    uint32_t firstDeleted = UINT32_MAX;
+    uint32_t insertSlot;
+    for (;;) {
+        const uint32_t s = slots[i];
+        if (s == CH_COLL_EMPTY_SLOT) {
+            insertSlot = (firstDeleted != UINT32_MAX) ? firstDeleted : i;
+            break;
+        }
+        if (s != CH_COLL_DELETED_SLOT) {
+            ChCollEntry *e = &entries[s - 1u];
+            if (e->key == raw) {
+                e->value = val;
+                ch_coll_note_store(vm, t, s - 1u, 0u, val);
+                ip++;
+                regs[dst] = thisVal;
+                CH_TC_DISPATCH();
+            }
+        } else if (firstDeleted == UINT32_MAX) {
+            firstDeleted = i;
+        }
+        i = (i + 1u) & mask;
+    }
+    const uint32_t pos = t->count;
+    if (__builtin_expect(pos >= t->cap || ((uint64_t)t->used + 1u) * 2u > (uint64_t)t->slotCount, 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    const ChCollEntry ne = { raw, val, hash, 1u, 1u, 0u };
+    t->entries[pos] = ne;
+    ch_coll_note_store(vm, t, pos, raw, val);
+    t->count = pos + 1u;
+    t->liveCount++;
+    if (t->addressKeys == 0u) {
+        t->minorGCs = vm->minorGCs;
+        t->majorGCs = vm->majorGCs;
+        t->youngAddressKeys = 0u;
+        t->validEpoch = vm->gcEpoch;
+    }
+    t->addressKeys++;
+    const uint32_t koff = (uint32_t)raw;
+    if (koff >= vm->nurseryStart && koff < vm->nurseryEnd) {
+        if (t->youngAddressKeys == 0u) t->minorGCs = vm->minorGCs;
+        t->youngAddressKeys = 1u;
     }
     if (t->slots[insertSlot] == CH_COLL_EMPTY_SLOT) {
         t->used++;
@@ -7993,6 +8171,9 @@ static const ChTcHandler ch_tc_dispatch[CH_XOP_COUNT] = {
     [CH_XOP_CALL_METHOD_PROMISE_RESOLVE] = ch_tc_x_call_method_promise_resolve,
     [CH_XOP_CALL_METHOD_MAP_GET] = ch_tc_x_call_method_map_get,
     [CH_XOP_CALL_METHOD_MAP_SET] = ch_tc_x_call_method_map_set,
+    [CH_XOP_CALL_METHOD_WEAKMAP_GET] = ch_tc_x_call_method_weakmap_get,
+    [CH_XOP_CALL_METHOD_WEAKMAP_HAS] = ch_tc_x_call_method_weakmap_has,
+    [CH_XOP_CALL_METHOD_WEAKMAP_SET] = ch_tc_x_call_method_weakmap_set,
     [CH_XOP_CALL_METHOD_STATIC] = ch_tc_x_call_method_static,
     [CH_XOP_CALL_METHOD_LEAF] = ch_tc_x_call_method_leaf,
     [CH_XOP_CALL_METHOD_POLY] = ch_tc_x_call_method_poly,

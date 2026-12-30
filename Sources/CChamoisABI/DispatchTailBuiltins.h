@@ -249,6 +249,9 @@ CH_TC_BM_CALL(ch_tc_bm_str_match, ch_interp_string_match_ascii(cage, CH_TC_BM_KI
 /* Arrays: a receiver that is not an array has no fast path. */
 CH_TC_BM_CALL(ch_tc_bm_array_pop, ch_interp_array_pop(vm, CH_TC_BM_THIS, &out))
 CH_TC_BM_CALL(ch_tc_bm_array_slice, ch_interp_array_slice(vm, CH_TC_BM_THIS, args, argc, &out))
+CH_TC_BM_CALL(ch_tc_bm_array_shift, ch_interp_array_shift(vm, CH_TC_BM_THIS, &out))
+CH_TC_BM_CALL(ch_tc_bm_array_unshift, ch_interp_array_unshift(vm, CH_TC_BM_THIS, args, argc, &out))
+CH_TC_BM_CALL(ch_tc_bm_array_splice, ch_interp_array_splice(vm, CH_TC_BM_THIS, args, argc, &out))
 /* Functions that do not use `this`. */
 CH_TC_BM_CALL(ch_tc_bm_object_keys, argc >= 1u && ch_object_keys(vm, args[0], &out))
 CH_TC_BM_CALL(ch_tc_bm_object_values, argc >= 1u && ch_object_values(vm, args[0], &out))
@@ -594,6 +597,9 @@ static const ChTcHandler ch_tc_bm_table[256] = {
     [CH_NATIVE_FAST_STR_INDEX_OF] = ch_tc_bm_str_match,
     [CH_NATIVE_FAST_ARRAY_POP] = ch_tc_bm_array_pop,
     [CH_NATIVE_FAST_ARRAY_SLICE] = ch_tc_bm_array_slice,
+    [CH_NATIVE_FAST_ARRAY_SHIFT] = ch_tc_bm_array_shift,
+    [CH_NATIVE_FAST_ARRAY_UNSHIFT] = ch_tc_bm_array_unshift,
+    [CH_NATIVE_FAST_ARRAY_SPLICE] = ch_tc_bm_array_splice,
     [CH_NATIVE_FAST_OBJECT_KEYS] = ch_tc_bm_object_keys,
     [CH_NATIVE_FAST_OBJECT_VALUES] = ch_tc_bm_object_values,
     [CH_NATIVE_FAST_OBJECT_ENTRIES] = ch_tc_bm_object_entries,
