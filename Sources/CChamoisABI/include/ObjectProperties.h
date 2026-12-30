@@ -40,8 +40,8 @@ static inline int ch_object_has_property(ChVmState *vm, uint64_t keyVal, uint64_
 /* Object.defineProperty and Reflect.defineProperty for a property that the object does not have. */
 int ch_object_define_property(ChVmState *vm, const uint64_t *args, uint32_t argc, uint64_t *out, int isReflect);
 int ch_object_get_own_property_descriptor(ChVmState *vm, const uint64_t *args, uint32_t argc, uint64_t *out);
-/* `__ch_def_priv(object, key, value, writable)`: a private field or method. */
-int ch_object_define_private(ChVmState *vm, const uint64_t *args, uint32_t argc, uint64_t *out);
+/* `__ch_priv_in(object, key)`, `#x in object` (see also ch_private_get in DispatchABI.h). */
+int ch_private_in(const ChVmState *vm, uint64_t objVal, uint64_t key, uint64_t *out);
 
 /* Object.assign(target, sources...). When it returns 0, it can have copied the first sources: Swift copies them again,
  * and this has the same result, because no setter ran. */

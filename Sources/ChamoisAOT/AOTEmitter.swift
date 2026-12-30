@@ -678,6 +678,18 @@ public enum AOTEmitter {
         let upvalCandidates: [Int: [Int: [Int]]]
         /// The functions that a `LOAD_CELL` of a cell of the same function can read: function id, then pc.
         let cellReadCandidates: [Int: [Int: [Int]]]
+        let privateNames: PrivateNameSites
+    }
+
+    /// The places where a function uses the key of a private name (`#x`), found in the code that makes the keys.
+    // @ref LLP 0003#private-names -- a hint only: the code checks the key
+    struct PrivateNameSites {
+        /// The pc of each GET_ELEM and SET_ELEM with such a key, by function.
+        var elements: [Int: Set<Int>] = [:]
+        /// The captured variables with a key, by function.
+        var upvalues: [Int: Set<Int>] = [:]
+        /// The captured variables with the array of all keys of a class.
+        var listUpvalues: [Int: Set<Int>] = [:]
     }
 
     /// The first element of a property path that starts at a captured variable: this bit and the index of the variable.
@@ -764,6 +776,7 @@ public enum AOTEmitter {
             }
         }
 
+        var privateNames = PrivateNameSites()
         var cellReadMap: [Int: [Int: [Int]]] = [:]
         var paramMap: [Int: [Int: [Int]]] = [:]
         func recordParam(_ targetFn: Int, _ paramIdx: Int, _ argFn: Int) {
@@ -802,15 +815,20 @@ public enum AOTEmitter {
                 var upvalCellLinks: [(childFn: Int, uvIdx: Int, cellId: Int)] = []
                 var regGlobalName: [Int: String] = [:]
                 var regConstStr: [Int: String] = [:]
+                var privateKeyRegs: Set<Int> = [], privateListRegs: Set<Int> = []
 
                 for ins in insts {
                     if labels.contains(ins.pc) {
+                        privateKeyRegs.removeAll()
+                        privateListRegs.removeAll()
                         clRegToFnIds.removeAll()
                         regGlobalName.removeAll()
                         regConstStr.removeAll()
                         regInt.removeAll()
                     }
                     if ins.op == UInt32(CH_OP_LOAD_INT.rawValue) { regInt[ins.a] = ins.sbx }
+                    trackPrivateNames(ins, in: id, calledGlobal: regGlobalName[ins.b], capturingFunction: clRegToFnIds[ins.a],
+                                      keys: &privateKeyRegs, lists: &privateListRegs, sites: &privateNames)
                     switch ins.op {
                     case UInt32(CH_OP_NEW_CLOSURE.rawValue):
                         let tid = closureTargets.id(fn, ins.bx)
@@ -1031,8 +1049,47 @@ public enum AOTEmitter {
             propCandidates: filteredProps,
             widePropCandidates: filteredWideProps,
             upvalCandidates: filteredUpvals,
-            cellReadCandidates: cellReadMap.mapValues { $0.filter { $0.value.count <= 4 } }
+            cellReadCandidates: cellReadMap.mapValues { $0.filter { $0.value.count <= 4 } },
+            privateNames: privateNames
         )
+    }
+
+    /// Follows the keys of private names from the calls that make them to the instructions that use them.
+    private static func trackPrivateNames(
+        _ ins: DecodedInst, in fnId: Int, calledGlobal: String?, capturingFunction: [Int]?,
+        keys: inout Set<Int>, lists: inout Set<Int>, sites: inout PrivateNameSites
+    ) {
+        var isKey = false, isList = false
+        switch ins.op {
+        case UInt32(CH_OP_CALL.rawValue):
+            isKey = calledGlobal == "__ch_priv_name" || calledGlobal == "__ch_priv_brand" || calledGlobal == "__ch_priv_define_key"
+            isList = calledGlobal == "__ch_priv_names"
+        case UInt32(CH_OP_MOVE.rawValue):
+            isKey = keys.contains(ins.b)
+            isList = lists.contains(ins.b)
+        case UInt32(CH_OP_GET_UPVAL.rawValue):
+            isKey = sites.upvalues[fnId]?.contains(ins.b) == true
+            isList = sites.listUpvalues[fnId]?.contains(ins.b) == true
+        case UInt32(CH_OP_GET_ELEM.rawValue):
+            if keys.contains(ins.c) { sites.elements[fnId, default: []].insert(ins.pc) }
+            isKey = lists.contains(ins.b)
+        case UInt32(CH_OP_SET_ELEM.rawValue):
+            if keys.contains(ins.b) { sites.elements[fnId, default: []].insert(ins.pc) }
+            return
+        case UInt32(CH_OP_SET_CL_UPVAL.rawValue):
+            guard let target = capturingFunction, target.count == 1 else { return }
+            if keys.contains(ins.c) { sites.upvalues[target[0], default: []].insert(ins.b) }
+            if lists.contains(ins.c) { sites.listUpvalues[target[0], default: []].insert(ins.b) }
+            return
+        case UInt32(CH_OP_SET_PROP.rawValue), UInt32(CH_OP_SET_GLOBAL.rawValue), UInt32(CH_OP_STORE_CELL.rawValue),
+             UInt32(CH_OP_ARRAY_PUSH.rawValue), UInt32(CH_OP_SET_PROTO.rawValue), UInt32(CH_OP_JMP_FALSE.rawValue),
+             UInt32(CH_OP_JMP_TRUE.rawValue), UInt32(CH_OP_JMP.rawValue), UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_RET.rawValue):
+            return
+        default:
+            break
+        }
+        if isKey { keys.insert(ins.a) } else { keys.remove(ins.a) }
+        if isList { lists.insert(ins.a) } else { lists.remove(ins.a) }
     }
 
     private static func emitFunction(
@@ -3562,7 +3619,8 @@ public enum AOTEmitter {
                 }
 
             case UInt32(CH_OP_GET_ELEM.rawValue):
-                let siteGetElemFn = (!useCompactOps && kn.contains(c)) ? "ch_aot_get_elem_idx" : getElemFn
+                let siteGetElemFn = !useCompactOps && calleeHints.privateNames.elements[fnId]?.contains(pc) == true
+                    ? "ch_aot_get_private" : (!useCompactOps && kn.contains(c)) ? "ch_aot_get_elem_idx" : getElemFn
                 if virtualArgRegs.contains(b) {
                     out += "    {\n"
                     out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
@@ -3609,7 +3667,9 @@ public enum AOTEmitter {
                 }
 
             case UInt32(CH_OP_SET_ELEM.rawValue):
-                out += "    if (__builtin_expect(!\(setElemFn)(vm, r\(a), r\(b), r\(c)), 0)) {\n"
+                let siteSetElemFn = !useCompactOps && calleeHints.privateNames.elements[fnId]?.contains(pc) == true
+                    ? "ch_aot_set_private" : setElemFn
+                out += "    if (__builtin_expect(!\(siteSetElemFn)(vm, r\(a), r\(b), r\(c)), 0)) {\n"
                 emitSpillMask(spillMask)
                 out += "        int32_t _st = ch_slow_set_elem(vm, r\(a), r\(b), r\(c));\n"
                 emitReloadMask(reloadEndMask)
@@ -3695,7 +3755,8 @@ public enum AOTEmitter {
                 out += "    {\n"
                 out += "        uint32_t _sv;\n"
                 out += "        memcpy(&_sv, cage + _curClOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4);\n"
-                if pc + 1 < fn.code.count && (fn.code[pc + 1] & 0xff) == UInt32(CH_OP_LOAD_CELL.rawValue) {
+                if calleeHints.privateNames.upvalues[fnId]?.contains(b) == true ||
+                    pc + 1 < fn.code.count && (fn.code[pc + 1] & 0xff) == UInt32(CH_OP_LOAD_CELL.rawValue) {
                     out += "        r\(a) = (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_CELL, 1)) ? (CH_PTAG_CELL | (uint64_t)(_sv & ~7u)) : ch_aot_unpack_sv(cage, _sv);\n"
                 } else {
                     out += "        r\(a) = ch_aot_unpack_sv(cage, _sv);\n"

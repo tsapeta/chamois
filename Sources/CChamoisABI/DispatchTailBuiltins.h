@@ -262,9 +262,6 @@ CH_TC_BM_CALL(ch_tc_bm_for_in_has, argc >= 2u && ch_interp_for_in_has(vm, args[0
 CH_TC_BM_CALL(ch_tc_bm_plain_array, (out = argc >= 1u && ch_interp_plain_array(vm, args[0]) ? CH_ETAG_TRUE : CH_ETAG_FALSE, 1))
 CH_TC_BM_CALL(ch_tc_bm_spread_new, argc >= 2u && ch_interp_spread_new(vm, args[0], args[1], &out))
 CH_TC_BM_CALL(ch_tc_bm_spread_into, argc >= 3u && (out = args[0], ch_interp_spread_array(vm, out, args[1], ch_interp_spread_reserve(args[2]))))
-CH_TC_BM_CALL(ch_tc_bm_priv_get, argc >= 2u && ch_interp_priv_get_byval(vm, cage, args[0], args[1], &out))
-CH_TC_BM_CALL(ch_tc_bm_priv_set, argc >= 3u && ch_interp_priv_set(vm, args[0], args[1], args[2], &out))
-CH_TC_BM_CALL(ch_tc_bm_def_priv, ch_object_define_private(vm, args, argc, &out))
 CH_TC_BM_CALL(ch_tc_bm_tpl_concat, ch_interp_tpl_concat(vm, args, argc, &out))
 #undef CH_TC_BM_CALL
 
@@ -612,9 +609,6 @@ static const ChTcHandler ch_tc_bm_table[256] = {
     [CH_NATIVE_FAST_OBJ_SPREAD] = ch_tc_bm_object_spread,
     [CH_NATIVE_FAST_OBJ_REST] = ch_tc_bm_object_rest,
     [CH_NATIVE_FAST_ITER_CLOSE] = ch_tc_bm_iter_close,
-    [CH_NATIVE_FAST_PRIV_GET] = ch_tc_bm_priv_get,
-    [CH_NATIVE_FAST_PRIV_SET] = ch_tc_bm_priv_set,
-    [CH_NATIVE_FAST_DEF_PRIV] = ch_tc_bm_def_priv,
     [CH_NATIVE_FAST_STR_CHAR_CODE_AT] = ch_tc_bm_char_code_at,
     [CH_NATIVE_FAST_STR_CHAR_AT] = ch_tc_bm_char_at,
     [CH_NATIVE_FAST_ARRAY_IS_ARRAY] = ch_tc_bm_array_is_array,

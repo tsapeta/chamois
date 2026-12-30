@@ -1525,18 +1525,23 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_set_prop(CH_TC_PARAMS) {
     CH_TC_TAIL(ch_tc_set_prop_slow);
 }
 
+/* GET_ELEM, also as the first part of a fused form for arrays. */
+static inline int ch_is_plain_get_elem(uint32_t op) {
+    return op == CH_OP_GET_ELEM || op == CH_XOP_GET_ELEM_ADD || op == CH_XOP_GET_ELEM_KI_AND;
+}
+
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_elem_slow(CH_TC_PARAMS) {
     uint64_t obj = regs[B_OF(w)];
     uint64_t key = regs[C_OF(w)];
     uint64_t hitVal;
     if (__builtin_expect(ch_get_elem_fast(vm, cage, obj, key, &hitVal), 1)) {
         if ((fm->pad0 & CH_FUNC_FLAG_COLD) == 0 && ch_is_string(key) && ch_is_object(obj) &&
-            OP_OF(ip[-1]) == CH_OP_GET_ELEM) {
+            ch_is_plain_get_elem(OP_OF(ip[-1]))) {
             const uint32_t _off = ch_as_ptr(obj);
             if (_off != 0u && cage[_off] == CH_CELL_OBJECT) {
                 ch_interp_quicken(fm, ip - 1, CH_XOP_GET_ELEM_BYVAL);
             }
-        } else if (ch_is_number(key) && OP_OF(ip[-1]) == CH_XOP_GET_ELEM_BYVAL) {
+        } else if ((ch_is_number(key) && OP_OF(ip[-1]) == CH_XOP_GET_ELEM_BYVAL) || OP_OF(ip[-1]) == CH_XOP_GET_ELEM_SYMBOL) {
             ch_interp_quicken(fm, ip - 1, CH_OP_GET_ELEM);
         }
         regs[A_OF(w)] = hitVal;
@@ -1554,8 +1559,8 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_elem_slow(CH_TC_PARAMS) {
     if (atom != 0u) {
         const int mhit = ch_mega_get_fast(vm, cage, obj, atom, &hitVal, NULL);
         if (mhit == 1 || (mhit == 0 && ch_interp_absent_cache_hit(vm, cage, obj, atom))) {
-            if (ch_is_string(key) && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0 && OP_OF(ip[-1]) == CH_OP_GET_ELEM) {
-                ch_interp_quicken(fm, ip - 1, CH_XOP_GET_ELEM_BYVAL);
+            if ((ch_is_string(key) || ch_is_cell(key)) && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0 && ch_is_plain_get_elem(OP_OF(ip[-1]))) {
+                ch_interp_quicken(fm, ip - 1, ch_is_string(key) ? CH_XOP_GET_ELEM_BYVAL : CH_XOP_GET_ELEM_SYMBOL);
             }
             regs[A_OF(w)] = mhit == 1 ? hitVal : CH_ETAG_UNDEFINED;
             CH_TC_DISPATCH();
@@ -1573,6 +1578,11 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_elem_slow(CH_TC_PARAMS) {
             }
             obj = regs[B_OF(w)];
             key = regs[C_OF(w)];
+        } else if (mhit == 0 && ch_private_key_bits(cage, key) != 0u) {
+            if (ch_private_get(vm, obj, key, &hitVal)) {
+                regs[A_OF(w)] = hitVal;
+                CH_TC_DISPATCH();
+            }
         } else if (mhit == 0 && (fm->pad0 & CH_FUNC_FLAG_COLD) != 0u) {
             const int shit = ch_shape_get_prop_cold(vm, cage, obj, atom, &hitVal);
             if (shit == 1) {
@@ -1743,7 +1753,16 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_get_elem(CH_TC_PARAMS) {
 
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_get_elem_byval(CH_TC_PARAMS) {
     uint64_t hitVal;
-    if (__builtin_expect(ch_interp_byval_get_fast(vm, cage, regs[B_OF(w)], regs[C_OF(w)], &hitVal), 1)) {
+    if (__builtin_expect(ch_interp_byval_get_fast(vm, cage, regs[B_OF(w)], regs[C_OF(w)], 0, &hitVal), 1)) {
+        regs[A_OF(w)] = hitVal;
+        CH_TC_DISPATCH();
+    }
+    CH_TC_TAIL(ch_tc_get_elem_slow);
+}
+
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_get_elem_symbol(CH_TC_PARAMS) {
+    uint64_t hitVal;
+    if (__builtin_expect(ch_interp_byval_get_fast(vm, cage, regs[B_OF(w)], regs[C_OF(w)], 1, &hitVal), 1)) {
         regs[A_OF(w)] = hitVal;
         CH_TC_DISPATCH();
     }
@@ -1761,7 +1780,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_set_elem_slow(CH_TC_PARAMS) {
             if (_off != 0u && cage[_off] == CH_CELL_OBJECT) {
                 ch_interp_quicken(fm, ip - 1, CH_XOP_SET_ELEM_BYVAL);
             }
-        } else if (ch_is_number(key) && OP_OF(ip[-1]) == CH_XOP_SET_ELEM_BYVAL) {
+        } else if ((ch_is_number(key) && OP_OF(ip[-1]) == CH_XOP_SET_ELEM_BYVAL) || OP_OF(ip[-1]) == CH_XOP_SET_ELEM_SYMBOL) {
             ch_interp_quicken(fm, ip - 1, CH_OP_SET_ELEM);
         }
         CH_TC_DISPATCH();
@@ -1770,10 +1789,9 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_set_elem_slow(CH_TC_PARAMS) {
         CH_TC_DISPATCH();
     }
     const uint32_t atom = ch_elem_key_atom(vm, cage, obj, key);
-    if (atom != 0u && (ch_mega_set_fast(vm, obj, atom, val, 0, NULL) ||
-                       ((fm->pad0 & CH_FUNC_FLAG_COLD) != 0u && ch_shape_set_prop_cold(vm, obj, atom, val, 0)))) {
-        if (ch_is_string(key) && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0 && OP_OF(ip[-1]) == CH_OP_SET_ELEM) {
-            ch_interp_quicken(fm, ip - 1, CH_XOP_SET_ELEM_BYVAL);
+    if (atom != 0u && ch_interp_set_elem_atom(vm, obj, key, atom, val, (fm->pad0 & CH_FUNC_FLAG_COLD) != 0u)) {
+        if ((ch_is_string(key) || ch_is_cell(key)) && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0 && OP_OF(ip[-1]) == CH_OP_SET_ELEM) {
+            ch_interp_quicken(fm, ip - 1, ch_is_string(key) ? CH_XOP_SET_ELEM_BYVAL : CH_XOP_SET_ELEM_SYMBOL);
         }
         CH_TC_DISPATCH();
     }
@@ -1791,7 +1809,14 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_set_elem(CH_TC_PARAMS) {
 }
 
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_set_elem_byval(CH_TC_PARAMS) {
-    if (__builtin_expect(ch_interp_byval_set_fast(vm, cage, regs[A_OF(w)], regs[B_OF(w)], regs[C_OF(w)]), 1)) {
+    if (__builtin_expect(ch_interp_byval_set_fast(vm, cage, regs[A_OF(w)], regs[B_OF(w)], 0, regs[C_OF(w)]), 1)) {
+        CH_TC_DISPATCH();
+    }
+    CH_TC_TAIL(ch_tc_set_elem_slow);
+}
+
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_set_elem_symbol(CH_TC_PARAMS) {
+    if (__builtin_expect(ch_interp_byval_set_fast(vm, cage, regs[A_OF(w)], regs[B_OF(w)], 1, regs[C_OF(w)]), 1)) {
         CH_TC_DISPATCH();
     }
     CH_TC_TAIL(ch_tc_set_elem_slow);
@@ -5699,6 +5724,36 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_upval_load_cell(CH_TC_PARAMS
     CH_TC_DISPATCH();
 }
 
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_upval_get_elem(CH_TC_PARAMS) {
+    uint32_t sv;
+    memcpy(&sv, cage + fp->closure + sizeof(ChClosureCell) + (size_t)B_OF(w) * 4u, 4);
+    if (__builtin_expect((sv & CH_STAG_MASK) == CH_STAG_CELL, 1)) {
+        const uint64_t key = CH_PTAG_CELL | (uint64_t)(sv ^ CH_STAG_CELL);
+        const uint32_t w2 = ip[0];
+        uint64_t hitVal;
+        regs[A_OF(w)] = key;
+        if (__builtin_expect(ch_interp_byval_get_fast(vm, cage, regs[B_OF(w2)], key, 1, &hitVal), 1)) {
+            regs[A_OF(w2)] = hitVal;
+            ip++;
+        }
+        CH_TC_DISPATCH();
+    }
+    CH_TC_SET_SV_DISPATCH(A_OF(w), sv, 0);
+}
+
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_upval_set_elem(CH_TC_PARAMS) {
+    uint32_t sv;
+    memcpy(&sv, cage + fp->closure + sizeof(ChClosureCell) + (size_t)B_OF(w) * 4u, 4);
+    if (__builtin_expect((sv & CH_STAG_MASK) == CH_STAG_CELL, 1)) {
+        const uint64_t key = CH_PTAG_CELL | (uint64_t)(sv ^ CH_STAG_CELL);
+        const uint32_t w2 = ip[0];
+        regs[A_OF(w)] = key;
+        if (__builtin_expect(ch_interp_byval_set_fast(vm, cage, regs[A_OF(w2)], key, 1, regs[C_OF(w2)]), 1)) ip++;
+        CH_TC_DISPATCH();
+    }
+    CH_TC_SET_SV_DISPATCH(A_OF(w), sv, 0);
+}
+
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_upval_store_cell(CH_TC_PARAMS) {
     uint32_t sv;
     memcpy(&sv, cage + fp->closure + sizeof(ChClosureCell) + (size_t)B_OF(w) * 4u, 4);
@@ -7874,6 +7929,8 @@ static const ChTcHandler ch_tc_dispatch[CH_XOP_COUNT] = {
     [CH_XOP_KI_STRICT_EQ_JT] = ch_tc_x_ki_strict_eq_jt,
     [CH_XOP_UPVAL_LOAD_CELL] = ch_tc_x_upval_load_cell,
     [CH_XOP_UPVAL_STORE_CELL] = ch_tc_x_upval_store_cell,
+    [CH_XOP_UPVAL_GET_ELEM] = ch_tc_x_upval_get_elem,
+    [CH_XOP_UPVAL_SET_ELEM] = ch_tc_x_upval_set_elem,
     [CH_XOP_IMM_STRICT_JMP] = ch_tc_x_imm_strict_jmp,
     [CH_XOP_IMM_NULLISH_JMP] = ch_tc_x_imm_nullish_jmp,
     [CH_XOP_IMM_RET] = ch_tc_x_imm_ret,
@@ -7912,7 +7969,9 @@ static const ChTcHandler ch_tc_dispatch[CH_XOP_COUNT] = {
     [CH_XOP_GET_ELEM_BYVAL] = ch_tc_x_get_elem_byval,
     [CH_XOP_GET_ELEM_TYPED] = ch_tc_x_get_elem_typed,
     [CH_XOP_GET_ELEM_STR] = ch_tc_x_get_elem_str,
+    [CH_XOP_GET_ELEM_SYMBOL] = ch_tc_x_get_elem_symbol,
     [CH_XOP_SET_ELEM_BYVAL] = ch_tc_x_set_elem_byval,
+    [CH_XOP_SET_ELEM_SYMBOL] = ch_tc_x_set_elem_symbol,
     [CH_XOP_GET_PROP_PRIM] = ch_tc_x_get_prop_prim,
     [CH_XOP_GET_PROP_PROTO] = ch_tc_x_get_prop_proto,
     [CH_XOP_CALL_THIS_BUILTIN] = ch_tc_x_call_this_builtin,

@@ -86,9 +86,6 @@ CH_AN_CALL(ch_an_object_to_string, ch_interp_object_to_string(vm, thisVal, out))
 CH_AN_CALL(ch_an_in, argc >= 2u && ch_object_has_property(vm, args[0], args[1], out))
 CH_AN_CALL(ch_an_for_in_has, argc >= 2u && ch_interp_for_in_has(vm, args[0], args[1], out))
 CH_AN_CALL(ch_an_iter_next, ch_interp_raw_iter_next(vm, thisVal, ch_an_kind(vm, fnOff), out))
-CH_AN_CALL(ch_an_priv_get, argc >= 2u && ch_interp_priv_get_byval(vm, cage, args[0], args[1], out))
-CH_AN_CALL(ch_an_priv_set, argc >= 3u && ch_interp_priv_set(vm, args[0], args[1], args[2], out))
-CH_AN_CALL(ch_an_def_priv, ch_object_define_private(vm, args, argc, out))
 CH_AN_CALL(ch_an_tpl_concat, ch_interp_tpl_concat(vm, args, argc, out))
 CH_AN_CALL(ch_an_number_ctor, ch_interp_number_ctor(cage, args, argc, out))
 CH_AN_CALL(ch_an_coll, ch_interp_coll_op(vm, ch_an_kind(vm, fnOff), thisVal, args, argc, out))
@@ -428,9 +425,6 @@ const ChAotNativeFn chamois_aot_native_table[256] = {
     [CH_NATIVE_FAST_MAP_ITER_NEXT] = ch_an_iter_next,
     [CH_NATIVE_FAST_SET_ITER_NEXT] = ch_an_iter_next,
     [CH_NATIVE_FAST_STRING_ITER_NEXT] = ch_an_iter_next,
-    [CH_NATIVE_FAST_PRIV_GET] = ch_an_priv_get,
-    [CH_NATIVE_FAST_PRIV_SET] = ch_an_priv_set,
-    [CH_NATIVE_FAST_DEF_PRIV] = ch_an_def_priv,
     [CH_NATIVE_FAST_MAP_GET] = ch_an_coll,
     [CH_NATIVE_FAST_MAP_HAS] = ch_an_coll,
     [CH_NATIVE_FAST_MAP_SET] = ch_an_coll,

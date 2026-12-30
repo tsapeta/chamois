@@ -38,7 +38,7 @@ While an app starts, most functions run a small number of times. A cold function
 
 ## Object Functions in C
 
-`Sources/CChamoisABI/ObjectProperties.c` has the functions of `Object` and the operators that work with the properties of plain objects: `defineProperty` (also of `Reflect`), `getOwnPropertyDescriptor`, `assign`, `keys`, `values`, `entries`, `hasOwn`, `hasOwnProperty`, `in`, the keys of `for...in`, object spread, object rest, and private fields. They read the shapes and the atoms, so the first use of a shape also stays in C. The interpreters, AOT code, and JIT code call the same functions.
+`Sources/CChamoisABI/ObjectProperties.c` has the functions of `Object` and the operators that work with the properties of plain objects: `defineProperty` (also of `Reflect`), `getOwnPropertyDescriptor`, `assign`, `keys`, `values`, `entries`, `hasOwn`, `hasOwnProperty`, `in`, the keys of `for...in`, object spread, object rest, and [private fields](#private-names). They read the shapes and the atoms, so the first use of a shape also stays in C. The interpreters, AOT code, and JIT code call the same functions.
 
 - **0 means Swift:** A function returns 0 when Swift must do the operation, and then no object is different. `Object.assign` can return 0 after it copied some sources. Swift then copies them again, and this has the same result, because no setter ran.
 - **Plain objects only:** `ch_plain_object` accepts an object cell with a shared shape. It refuses `arguments` objects, wrapper objects of primitive values, objects with lazy properties, and dictionary shapes. The kind of each name (`ch_name_kind`) tells which properties are symbols, array indexes, internal slots, or private names.
@@ -72,6 +72,20 @@ An object literal with more than 255 constant properties (`LLP 0007#constant-lit
 Shapes whose `shapeId` identifies an internal exotic or host kind (`Date`, `Promise`, `Map`, `Set`, `WeakMap`, `WeakSet`, `RegExp`, iterators, `arguments`, `Intl` objects, Swift host classes) must be created with `unique: true`. This prevents ordinary script property transitions from ever producing a plain object that aliases an internal shape ID.
 
 The names of internal slots start with U+E002, and the names of private fields with U+E001 (`JSVM.isHiddenAtom`). `Object.freeze` and `Object.seal` do not change these properties, and `Object.isFrozen` and `Object.isSealed` do not look at them: a method can still write a private field of a frozen object, and a frozen generator can still run. So a write path that tests `CH_FLAG_FROZEN` of an object must permit writes of hidden properties, or go to `setProperty`, which does.
+
+## Private Names
+
+Two evaluations of a class have different private names (`#x`), so the code of the class makes a key for each name when it runs. The key of a private field is a symbol cell with `CH_SYMBOL_PRIVATE` in `aux` (`PrivateNames.swift`). Script code can never get it, and its atom starts with U+E001, which hides the property. `ClassPrivateNames.swift` in the compiler emits this code. No instruction exists only for private names, so the bytecode format is the same.
+
+- **Fields:** `obj.#x` is `GET_ELEM` and `obj.#x = v` is `SET_ELEM` with the key. A read or a write of an object without the field throws. It never looks at a prototype or a proxy trap, and a proxy keeps its private fields in its expando object.
+- **Definitions:** Each field has a second key, with `CH_SYMBOL_PRIVATE_DEFINE`, an atom of its own, and the atom of the field in `extra`. `SET_ELEM` with this key adds the field, or throws when the object has it. The second atom lets one cache tell a definition from a write: a write to an object without the field must not add it.
+- **Methods and accessors:** These are not properties. The closures are constant variables of the class code, and the class has a brand: a private field without a name, one for the instances and one for the constructor (`CH_SYMBOL_BRAND`). Each use reads the brand first, which throws when the object does not have it, and then uses the closure. So an object needs one slot for all private methods of its class.
+- **Many names:** A class with more than 16 private fields has its keys in an array, and a class with more than 32 private methods has the closures in an array. Else such a class would use all registers.
+- **Caches:** `ch_private_get` and `ch_private_set` (`ObjectProperties.c`) find the field in the shape of the object and add an entry to `megaGetCache` or `megaSetCache`. The entry has the kind of a normal own property. The entry of a definition is `CH_PIC_ADD_INLINE` with `CH_MEGA_SET_DEFINE_KEY` in `pad`. It needs no check of the prototype, because no other object can have a setter with this atom. A key that is absent has no entry in `absentCache`: the operation throws.
+- **Interpreter:** A warm site becomes `CH_XOP_GET_ELEM_SYMBOL` or `CH_XOP_SET_ELEM_SYMBOL`, which look only at these caches. `CH_XOP_UPVAL_GET_ELEM` and `CH_XOP_UPVAL_SET_ELEM` also read the captured key in the same handler. These instructions are also correct for all other symbols.
+- **AOT code:** `trackPrivateNames` finds the sites whose key comes from `__ch_priv_name` or `__ch_priv_define_key`. They get the inline look at the caches (`ch_aot_get_private`, `ch_aot_set_private`). This is only a hint, and the code checks the key.
+- **Direct `eval`:** The code of a direct `eval` knows only the names. It calls `__ch_priv_get`, `__ch_priv_set`, and `__ch_priv_in`. The key of a method or an accessor is an array there, with the brand, the name, and the functions.
+- **Old bytecode:** Files of older compilers have strings as keys (`__ch_priv_key`, `__ch_def_priv`). These functions stay, and use the same Swift code.
 
 ## Dictionary Shapes
 

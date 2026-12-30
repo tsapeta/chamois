@@ -625,14 +625,11 @@ typedef struct {
 #define CH_NATIVE_FAST_STR_REPLACE_ALL       126u
 #define CH_NATIVE_FAST_STR_PAD_START         127u
 #define CH_NATIVE_FAST_STR_PAD_END           128u
-#define CH_NATIVE_FAST_PRIV_GET              129u
-#define CH_NATIVE_FAST_PRIV_SET              130u
 #define CH_NATIVE_FAST_PRIV_IN               131u
 #define CH_NATIVE_FAST_PROMISE_ALL           132u
 #define CH_NATIVE_FAST_MAP_ITER_NEXT         133u
 #define CH_NATIVE_FAST_SET_ITER_NEXT         134u
 #define CH_NATIVE_FAST_FOR_IN_HAS            135u
-#define CH_NATIVE_FAST_DEF_PRIV              136u
 #define CH_NATIVE_FAST_MATH_POW              137u
 #define CH_NATIVE_FAST_NUMBER_TO_FIXED       138u
 #define CH_NATIVE_FAST_MAP_KEYS              139u
@@ -967,9 +964,16 @@ typedef struct {
     ChCellHeader header;
 } ChBigIntCell;
 
-/* Symbol cell under CH_PTAG_CELL.
- * header.aux: bit 0 = 1 if registered in global Symbol.for registry.
- * header.extra: unique symbol id. */
+/* Symbol cell under CH_PTAG_CELL. The keys of private names (`#x`) are such cells too, but no script
+ * code can get them.
+ * header.aux: CH_SYMBOL_* bits.
+ * header.extra: unique symbol id, or, with CH_SYMBOL_PRIVATE_DEFINE, the atom of the private name. */
+// @ref LLP 0003#private-names -- a read or a write with a private key never looks at a prototype or a proxy trap
+#define CH_SYMBOL_REGISTERED     1u /* in the registry of Symbol.for */
+#define CH_SYMBOL_PRIVATE        2u /* the key of a private field, or the brand of a class */
+#define CH_SYMBOL_PRIVATE_DEFINE 4u /* with CH_SYMBOL_PRIVATE: a write with this key adds the field */
+#define CH_SYMBOL_BRAND          8u /* with CH_SYMBOL_PRIVATE: shows that an object has the private methods of a class */
+#define CH_SYMBOL_STATIC_BRAND  16u /* with CH_SYMBOL_BRAND: the brand is for the class itself */
 typedef struct {
     ChCellHeader header;
     uint32_t atomId;   /* pre-interned ShapeTable atomId for O(1) property & JSI PropNameID lookup */
@@ -1426,8 +1430,10 @@ typedef struct {
                          * (inline capacity << 16 | overflow index) for ADD_OVERFLOW */
     uint32_t kindEpoch; /* low 8 bits = CH_PIC_*, upper 24 = picEpoch */
     uint32_t pad;       /* protoOff (ADD_OVERFLOW), else 1 if OWN_* property has defaultData attrs (safe
-                         * for define mode), else 0 */
+                         * for define mode), CH_MEGA_SET_DEFINE_KEY (ADD_INLINE), else 0 */
 } ChMegaSetEntry;
+/* The atom of the entry is that of a key with CH_SYMBOL_PRIVATE_DEFINE, so each write with it adds the field. */
+#define CH_MEGA_SET_DEFINE_KEY 2u
 
 /* -------------------------------------------------------------------------
  * Dispatch Statuses & AOT ABI
@@ -5046,8 +5052,8 @@ static inline int ch_mega_set_fast(ChVmState *vm, uint64_t objVal, uint32_t glob
         memcpy(cage + ovfOff + sizeof(ChSmallValueArrayCell) + (size_t)e->slot * 4u, &sv, 4);
         ch_check_write_barrier(vm, ovfOff, sv);
     } else if (kind == CH_PIC_ADD_INLINE) {
-        if (!isDefine || e->slot >= hdr.aux || (hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_PROTO_HOLDER)) != 0 ||
-            off == vm->globalObj) return 0;
+        if ((!isDefine && e->pad != CH_MEGA_SET_DEFINE_KEY) || e->slot >= hdr.aux ||
+            (hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_PROTO_HOLDER)) != 0 || off == vm->globalObj) return 0;
         uint32_t sv;
         if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
         memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, &sv, 4);
@@ -7242,6 +7248,14 @@ void ch_gc_free_list_return_span(
     uint64_t *freeListBytes
 );
 void ch_gc_stamp_old_gen(uint8_t *base, uint32_t start, uint32_t end);
+
+/* The CH_SYMBOL_PRIVATE* bits of a key, or 0 for all keys that script code can have. */
+static inline CH_UNUSED uint32_t ch_private_key_bits(const uint8_t *cage, uint64_t key) {
+    if (!ch_is_cell(key) || ch_as_ptr(key) == 0u) return 0u;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + ch_as_ptr(key), sizeof(hdr));
+    return hdr.kind == CH_CELL_SYMBOL ? hdr.aux & (CH_SYMBOL_PRIVATE | CH_SYMBOL_PRIVATE_DEFINE) : 0u;
+}
 
 #if !defined(__swift__)
 /* Stores undefined in n registers, two per store pair. The empty asm statements keep Clang from
@@ -9692,6 +9706,11 @@ static CH_UNUSED int ch_number_key_absent(const ChVmState *vm, const uint8_t *ca
            op.header.extra == vm->safeObjectProtoShape && op.proto == 0u;
 }
 
+/* Reads or writes the private field with the key `key`, or adds it (CH_SYMBOL_PRIVATE_DEFINE), and puts the
+ * operation in megaGetCache or megaSetCache. These return 0 when the Swift path must run, which also throws the errors. */
+int ch_private_get(const ChVmState *vm, uint64_t objVal, uint64_t key, uint64_t *outVal);
+int ch_private_set(ChVmState *vm, uint64_t objVal, uint64_t key, uint64_t val);
+
 /* The global atom of the computed key `key` when C code can find it: the atom of a symbol, or, for a
  * plain object, the atom that an ASCII string cell keeps or intAtomCache has. Else 0. */
 static CH_UNUSED uint32_t ch_elem_key_atom(const ChVmState *vm, const uint8_t *cage, uint64_t obj, uint64_t key) {
@@ -9778,6 +9797,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_elem_general(
             ch_byval_fill_from_mega(vm, cage, objVal, keyVal, atom);
             return 1;
         }
+        if (ch_private_key_bits(cage, keyVal) != 0u) return ch_private_get(vm, objVal, keyVal, outVal);
         if (ch_absent_cache_hit(vm, cage, objVal, atom)) {
             *outVal = CH_ETAG_UNDEFINED;
             return 1;
@@ -10876,6 +10896,11 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_set_elem_general(
     uint64_t keyVal,
     uint64_t val
 ) {
+    if (ch_is_cell(keyVal)) {
+        const uint32_t atom = ch_elem_key_atom(vm, vm->cageBase, objVal, keyVal);
+        return atom != 0u && (ch_mega_set_fast(vm, objVal, atom, val, 0, NULL) ||
+                              (ch_private_key_bits(vm->cageBase, keyVal) != 0u && ch_private_set(vm, objVal, keyVal, val)));
+    }
     if (ch_set_elem_fast(vm, objVal, keyVal, val)) return 1;
     return ch_set_elem_append_fast(vm, objVal, keyVal, val);
 }
@@ -10903,6 +10928,63 @@ static inline int ch_aot_set_elem_cold(
     return vm->aotHelpers->setElemCold(vm, objVal, keyVal, val);
 }
 #endif
+
+/* obj[key] for a key that the compiler knows as a private name: an inline look at the property caches, and then all
+ * other cases as ch_aot_get_elem. */
+// @ref LLP 0003#private-names -- why the caches need no check of the prototype
+CH_AOT_INLINE int ch_aot_get_private(const ChVmState *vm, const uint8_t *cage, uint64_t objVal, uint64_t key, uint64_t *outVal) {
+    if (__builtin_expect(ch_is_object(objVal) && ch_is_cell(key) && ch_as_ptr(objVal) != 0u && vm->megaGetCache != NULL, 1)) {
+        const uint32_t off = ch_as_ptr(objVal);
+        ChCellHeader hdr;
+        ChSymbolCell name;
+        memcpy(&hdr, cage + off, sizeof(hdr));
+        memcpy(&name, cage + ch_as_ptr(key), sizeof(name));
+        const ChMegaGetEntry *e = &vm->megaGetCache[CH_MEGA_GET_INDEX(hdr.extra, name.atomId)];
+        if (__builtin_expect(hdr.kind == CH_CELL_OBJECT && name.header.kind == CH_CELL_SYMBOL && (hdr.flags & CH_FLAG_ARGUMENTS) == 0u &&
+                             ((e->shapeId ^ hdr.extra) | (e->atomId ^ name.atomId) |
+                              (e->kindEpoch ^ ((vm->picEpoch << 8) | CH_PIC_OWN_INLINE))) == 0u, 1)) {
+            uint32_t sv;
+            memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, 4);
+            *outVal = ch_aot_unpack_sv(cage, sv);
+            return 1;
+        }
+    }
+    return ch_aot_get_elem_cold(vm, cage, objVal, key, outVal);
+}
+
+/* obj[key] = val for such a key, or the definition of the field with the key for definitions. */
+CH_AOT_INLINE int ch_aot_set_private(ChVmState *vm, uint64_t objVal, uint64_t key, uint64_t val) {
+    uint32_t sv;
+    if (__builtin_expect(ch_is_object(objVal) && ch_is_cell(key) && ch_as_ptr(objVal) != 0u && vm->megaSetCache != NULL &&
+                         ch_aot_pack_sv_noalloc(val, &sv), 1)) {
+        uint8_t *const cage = vm->cageBase;
+        const uint32_t off = ch_as_ptr(objVal);
+        ChCellHeader hdr;
+        ChSymbolCell name;
+        memcpy(&hdr, cage + off, sizeof(hdr));
+        memcpy(&name, cage + ch_as_ptr(key), sizeof(name));
+        const ChMegaSetEntry *e = &vm->megaSetCache[CH_MEGA_SET_INDEX(hdr.extra, name.atomId)];
+        if (__builtin_expect(hdr.kind == CH_CELL_OBJECT && name.header.kind == CH_CELL_SYMBOL &&
+                             (hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_PROTO_HOLDER)) == 0u &&
+                             ((e->shapeId ^ hdr.extra) | (e->atomId ^ name.atomId) | ((e->kindEpoch >> 8) ^ vm->picEpoch)) == 0u, 1)) {
+            const uint32_t kind = e->kindEpoch & 0xffu;
+            uint8_t *const slot = cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u;
+            if (kind == CH_PIC_OWN_INLINE &&
+                !((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_barrier_ptr(vm->barrierLimit, sv))) {
+                memcpy(slot, &sv, 4);
+                return 1;
+            }
+            if (kind == CH_PIC_ADD_INLINE && e->pad == CH_MEGA_SET_DEFINE_KEY && e->slot < hdr.aux &&
+                (hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN)) == 0u) {
+                memcpy(slot, &sv, 4);
+                hdr.extra = e->aux;
+                memcpy(cage + off, &hdr, sizeof(hdr));
+                return 1;
+            }
+        }
+    }
+    return ch_aot_set_elem_cold(vm, objVal, key, val);
+}
 
 CH_AOT_INLINE int ch_aot_set_elem(
     ChVmState *vm,

@@ -1082,35 +1082,42 @@ static inline __attribute__((always_inline)) int ch_interp_pack_sv_noalloc(uint6
     return 1;
 }
 
-/* Interpreter-only cached-atom string-keyed object property read for quickened
- * CH_XOP_GET_ELEM_BYVAL. Zero function calls and zero stack frame in preserve_none handlers.
- * ASCII ChStringInlineCell keys with a cached global atomId in `pad` (len > 0) probe
- * vm->megaGetCache / vm->absentCache in O(1); uncached or non-ASCII keys tail-call
- * ch_tc_get_elem_slow (which probes vm->byValGet via ch_get_elem_fast). */
+/* The atom that the string or symbol key at `kOff` keeps, or 0. For the quickened element handlers. */
+// @ref LLP 0001#string-inline-pad -- ASCII ChStringInlineCell.pad (len > 0) caches its global atomId
+static inline __attribute__((always_inline)) uint32_t ch_interp_key_atom(const uint8_t *cage, uint32_t kOff, int isSymbol) {
+    if (isSymbol) {
+        ChSymbolCell cell;
+        memcpy(&cell, cage + kOff, sizeof(cell));
+        return cell.header.kind == CH_CELL_SYMBOL ? cell.atomId : 0u;
+    }
+    ChStringInlineCell cell;
+    memcpy(&cell, cage + kOff, sizeof(cell));
+    return cell.header.kind == CH_CELL_STRING_INLINE && (cell.header.flags & CH_FLAG_ASCII) != 0u && cell.header.extra != 0u
+        ? cell.pad : 0u;
+}
+
+/* Interpreter-only read with a string or symbol key for quickened CH_XOP_GET_ELEM_BYVAL and
+ * CH_XOP_GET_ELEM_SYMBOL. Zero function calls and zero stack frame in preserve_none handlers.
+ * Symbols, and ASCII strings with a cached global atomId, probe vm->megaGetCache / vm->absentCache in
+ * O(1); other keys tail-call ch_tc_get_elem_slow (which probes vm->byValGet via ch_get_elem_fast). */
 static inline __attribute__((always_inline)) int ch_interp_byval_get_fast(
     const ChVmState *vm,
     const uint8_t *cage,
     uint64_t objVal,
     uint64_t keyVal,
+    int isSymbol,
     uint64_t *outVal
 ) {
-    if (__builtin_expect(!ch_is_object(objVal) || !ch_is_string(keyVal) || vm->megaGetCache == NULL, 0)) return 0;
+    if (__builtin_expect(!ch_is_object(objVal) || !(isSymbol ? ch_is_cell(keyVal) : ch_is_string(keyVal)) || vm->megaGetCache == NULL, 0)) return 0;
     const uint32_t off = ch_as_ptr(objVal);
     const uint32_t kOff = ch_as_ptr(keyVal);
     if (__builtin_expect(off == 0u || kOff == 0u, 0)) return 0;
     ChCellHeader hdr;
     memcpy(&hdr, cage + off, sizeof(hdr));
     if (__builtin_expect(hdr.kind != CH_CELL_OBJECT || (hdr.flags & CH_FLAG_ARGUMENTS) != 0u, 0)) return 0;
-    // @ref LLP 0001#string-inline-pad -- ASCII ChStringInlineCell.pad (len > 0) caches its global atomId
-    ChStringInlineCell ksc;
-    memcpy(&ksc, cage + kOff, sizeof(ksc));
-    if (__builtin_expect(ksc.header.kind != CH_CELL_STRING_INLINE ||
-            (ksc.header.flags & CH_FLAG_ASCII) == 0u ||
-            ksc.header.extra == 0u || ksc.pad == 0u, 0)) {
-        return 0;
-    }
     const uint32_t shapeId = hdr.extra;
-    const uint32_t atom = ksc.pad;
+    const uint32_t atom = ch_interp_key_atom(cage, kOff, isSymbol);
+    if (__builtin_expect(atom == 0u, 0)) return 0;
     const uint32_t epoch = vm->picEpoch;
     const ChMegaGetEntry *me = &vm->megaGetCache[CH_MEGA_GET_INDEX(shapeId, atom)];
     const uint32_t ownInlineKE = (epoch << 8) | CH_PIC_OWN_INLINE;
@@ -1161,37 +1168,30 @@ static inline __attribute__((always_inline)) int ch_interp_byval_get_fast(
     return 0;
 }
 
-/* Interpreter-only cached-atom string-keyed object property write for quickened
- * CH_XOP_SET_ELEM_BYVAL. Zero function calls and zero stack frame in preserve_none handlers.
- * ASCII ChStringInlineCell keys with a cached global atomId in `pad` (len > 0) probe
- * vm->megaSetCache in O(1); uncached, non-ASCII, boxed-double, or barrier stores tail-call
- * ch_tc_set_elem_slow (which probes vm->byValSet via ch_set_elem_fast and ch_mega_set_fast). */
+/* Interpreter-only write with a string or symbol key for quickened CH_XOP_SET_ELEM_BYVAL and
+ * CH_XOP_SET_ELEM_SYMBOL. Zero function calls and zero stack frame in preserve_none handlers.
+ * Symbols, and ASCII strings with a cached global atomId, probe vm->megaSetCache in O(1); other keys
+ * and boxed-double or barrier stores tail-call ch_tc_set_elem_slow (which probes vm->byValSet via
+ * ch_set_elem_fast and ch_mega_set_fast). */
 static inline __attribute__((always_inline)) int ch_interp_byval_set_fast(
     const ChVmState *vm,
     uint8_t *cage,
     uint64_t objVal,
     uint64_t keyVal,
+    int isSymbol,
     uint64_t val
 ) {
-    if (__builtin_expect(!ch_is_object(objVal) || !ch_is_string(keyVal) || vm->megaSetCache == NULL, 0)) return 0;
+    if (__builtin_expect(!ch_is_object(objVal) || !(isSymbol ? ch_is_cell(keyVal) : ch_is_string(keyVal)) || vm->megaSetCache == NULL, 0)) return 0;
     const uint32_t off = ch_as_ptr(objVal);
     const uint32_t kOff = ch_as_ptr(keyVal);
     if (__builtin_expect(off == 0u || kOff == 0u || off == vm->arrayProto, 0)) return 0;
     ChCellHeader hdr;
     memcpy(&hdr, cage + off, sizeof(hdr));
     if (__builtin_expect(hdr.kind != CH_CELL_OBJECT || (hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_PROTO_HOLDER)) != 0u, 0)) return 0;
-    // @ref LLP 0001#string-inline-pad -- ASCII ChStringInlineCell.pad (len > 0) caches its global atomId
-    ChStringInlineCell ksc;
-    memcpy(&ksc, cage + kOff, sizeof(ksc));
-    if (__builtin_expect(ksc.header.kind != CH_CELL_STRING_INLINE ||
-            (ksc.header.flags & CH_FLAG_ASCII) == 0u ||
-            ksc.header.extra == 0u || ksc.pad == 0u, 0)) {
-        return 0;
-    }
+    const uint32_t atom = ch_interp_key_atom(cage, kOff, isSymbol);
     uint32_t sv;
-    if (__builtin_expect(!ch_interp_pack_sv_noalloc(val, &sv), 0)) return 0;
+    if (__builtin_expect(atom == 0u || !ch_interp_pack_sv_noalloc(val, &sv), 0)) return 0;
     const uint32_t shapeId = hdr.extra;
-    const uint32_t atom = ksc.pad;
     const uint32_t epoch = vm->picEpoch;
     const ChMegaSetEntry *me = &vm->megaSetCache[CH_MEGA_SET_INDEX(shapeId, atom)];
     if (__builtin_expect(((me->shapeId ^ shapeId) | (me->atomId ^ atom) | ((me->kindEpoch >> 8) ^ epoch)) != 0u, 0)) {
@@ -1224,7 +1224,22 @@ static inline __attribute__((always_inline)) int ch_interp_byval_set_fast(
             return 1;
         }
     }
+    if (isSymbol && mkind == CH_PIC_ADD_INLINE && me->pad == CH_MEGA_SET_DEFINE_KEY && me->slot < hdr.aux &&
+        (hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN | CH_FLAG_PROTO_HOLDER)) == 0u) {
+        memcpy(cage + off + sizeof(ChObjectCell) + (size_t)me->slot * 4u, &sv, 4);
+        hdr.extra = me->aux;
+        memcpy(cage + off, &hdr, sizeof(hdr));
+        return 1;
+    }
     return 0;
+}
+
+/* A write with a computed key that has the atom `atom`. `isCold`: the function runs for the first time and has no
+ * caches, so the write uses the shape. */
+static int ch_interp_set_elem_atom(ChVmState *vm, uint64_t obj, uint64_t key, uint32_t atom, uint64_t val, int isCold) {
+    if (ch_mega_set_fast(vm, obj, atom, val, 0, NULL)) return 1;
+    if (ch_private_key_bits(vm->cageBase, key) != 0u) return ch_private_set(vm, obj, key, val);
+    return isCold && ch_shape_set_prop_cold(vm, obj, atom, val, 0);
 }
 
 /* Predicate for the functions that CH_XOP_CALL_METHOD_BUILTIN calls: all native functions (the
@@ -6555,77 +6570,6 @@ static inline int ch_interp_for_in_has(const ChVmState *vm, uint64_t objVal, uin
     return 0;
 }
 
-static inline int ch_interp_priv_get_byval(
-    const ChVmState *vm, const uint8_t *cage, uint64_t objVal, uint64_t keyVal, uint64_t *outVal
-) {
-    if (!ch_is_object(objVal) || !ch_is_string(keyVal) || vm->byValGet == NULL) return 0;
-    const uint32_t off = ch_as_ptr(objVal);
-    if (off == 0u) return 0;
-    ChCellHeader hdr;
-    memcpy(&hdr, cage + off, sizeof(hdr));
-    if (hdr.kind != CH_CELL_OBJECT || (hdr.flags & CH_FLAG_ARGUMENTS) != 0u) return 0;
-    uint64_t lo, hi, hi2, hi3;
-    uint32_t len, cIdx;
-    if (!ch_byval_pack_key(cage, keyVal, &lo, &hi, &hi2, &hi3, &len, &cIdx, hdr.extra)) return 0;
-    const ChByValEntry *e = ch_byval_find(vm->byValGet, cIdx, hdr.extra, lo, hi, hi2, hi3, len, vm->picEpoch);
-    if (e == NULL) return 0;
-    const uint32_t kind = e->kindEpoch & 0xffu;
-    if (kind == CH_PIC_OWN_INLINE) {
-        uint32_t sv;
-        memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, 4);
-        *outVal = ch_unpack_sv_hot(cage, sv);
-        return 1;
-    }
-    if (kind == CH_PIC_OWN_OVERFLOW) {
-        uint32_t ovfOff;
-        memcpy(&ovfOff, cage + off + offsetof(ChObjectCell, overflow), 4);
-        if (ovfOff == 0u) return 0;
-        uint32_t sv;
-        memcpy(&sv, cage + ovfOff + sizeof(ChSmallValueArrayCell) + (size_t)e->slot * 4u, 4);
-        *outVal = ch_unpack_sv_hot(cage, sv);
-        return 1;
-    }
-    return 0;
-}
-
-static __attribute__((noinline)) int ch_interp_priv_set(
-    ChVmState *vm, uint64_t objVal, uint64_t keyVal, uint64_t val, uint64_t *out
-) {
-    if (!ch_is_object(objVal) || !ch_is_string(keyVal) || vm->byValSet == NULL) return 0;
-    uint8_t *cage = vm->cageBase;
-    const uint32_t off = ch_as_ptr(objVal);
-    if (off == 0u) return 0;
-    ChCellHeader hdr;
-    memcpy(&hdr, cage + off, sizeof(hdr));
-    if (hdr.kind != CH_CELL_OBJECT || (hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_PROTO_HOLDER)) != 0u) return 0;
-    uint64_t lo, hi, hi2, hi3;
-    uint32_t len, cIdx;
-    if (!ch_byval_pack_key(cage, keyVal, &lo, &hi, &hi2, &hi3, &len, &cIdx, hdr.extra)) return 0;
-    const ChByValEntry *e = ch_byval_find(vm->byValSet, cIdx, hdr.extra, lo, hi, hi2, hi3, len, vm->picEpoch);
-    if (e == NULL) return 0;
-    const uint32_t kind = e->kindEpoch & 0xffu;
-    if (kind == CH_PIC_OWN_INLINE) {
-        uint32_t sv;
-        if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
-        memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, &sv, 4);
-        ch_check_write_barrier(vm, off, sv);
-        *out = val;
-        return 1;
-    }
-    if (kind == CH_PIC_OWN_OVERFLOW) {
-        uint32_t ovfOff;
-        memcpy(&ovfOff, cage + off + offsetof(ChObjectCell, overflow), 4);
-        if (ovfOff == 0u) return 0;
-        uint32_t sv;
-        if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
-        memcpy(cage + ovfOff + sizeof(ChSmallValueArrayCell) + (size_t)e->slot * 4u, &sv, 4);
-        ch_check_write_barrier(vm, ovfOff, sv);
-        *out = val;
-        return 1;
-    }
-    return 0;
-}
-
 static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out);
 
 static __attribute__((noinline)) int ch_interp_apply_builtin_list(
@@ -9418,20 +9362,8 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
         return ch_interp_str_pad(vm, 1, thisVal, args, argc, out);
     case CH_NATIVE_FAST_STR_PAD_END:
         return ch_interp_str_pad(vm, 0, thisVal, args, argc, out);
-    case CH_NATIVE_FAST_DEF_PRIV:
-        return ch_object_define_private(vm, args, argc, out);
-    case CH_NATIVE_FAST_PRIV_GET:
-        return argc >= 2u && ch_interp_priv_get_byval(vm, cage, args[0], args[1], out);
-    case CH_NATIVE_FAST_PRIV_SET:
-        return argc >= 3u && ch_interp_priv_set(vm, args[0], args[1], args[2], out);
-    case CH_NATIVE_FAST_PRIV_IN: {
-        uint64_t tmp = CH_ETAG_UNDEFINED;
-        if (argc >= 2u && ch_interp_priv_get_byval(vm, cage, args[0], args[1], &tmp)) {
-            *out = CH_ETAG_TRUE;
-            return 1;
-        }
-        return 0;
-    }
+    case CH_NATIVE_FAST_PRIV_IN:
+        return argc >= 2u && ch_private_in(vm, args[0], args[1], out);
     case CH_NATIVE_FAST_PROMISE_ALL:
         return ch_interp_promise_all(vm, thisVal, args, argc, out);
     case CH_NATIVE_FAST_ARRAY_WITH:
@@ -11952,6 +11884,10 @@ enum {
      * GET_UPVAL a, i + STORE_CELL a, v (a write to one). */
     CH_XOP_UPVAL_LOAD_CELL,
     CH_XOP_UPVAL_STORE_CELL,
+    /* GET_UPVAL k, i + GET_ELEM d, o, k and GET_UPVAL k, i + SET_ELEM o, k, v (reads and writes of private fields).
+     * A key that is not a symbol takes the canonical handlers. */
+    CH_XOP_UPVAL_GET_ELEM,
+    CH_XOP_UPVAL_SET_ELEM,
     /* The run of LOAD_IMM undefined that starts a function (its hoisted `var`s), when the run has
      * at least 2 instructions and no jump goes to pc 0. B = the run length, C = the lowest register
      * in the run (see L_x_undef_prologue). */
@@ -12040,10 +11976,13 @@ enum {
     /* Adaptive runtime-quickened ByVal string-keyed object element read/write sites
      * (CH_OP_GET_ELEM / CH_OP_SET_ELEM -> ByVal fast path without numeric array miss). */
     CH_XOP_GET_ELEM_BYVAL,
-    /* GET_ELEM of a typed array, and of a string (tail-call interpreter only). */
+    /* GET_ELEM of a typed array, of a string, and with a symbol or private name as the key (tail-call
+     * interpreter only). */
     CH_XOP_GET_ELEM_TYPED,
     CH_XOP_GET_ELEM_STR,
+    CH_XOP_GET_ELEM_SYMBOL,
     CH_XOP_SET_ELEM_BYVAL,
+    CH_XOP_SET_ELEM_SYMBOL,
     /* Adaptive runtime-quickened primitive/function/prototype GET_PROP site
      * (CH_OP_GET_PROP -> ch_interp_get_prim_method directly for Object.assign, fn.apply, etc.). */
     CH_XOP_GET_PROP_PRIM,
@@ -12158,6 +12097,8 @@ static inline int ch_interp_reg_dead_soon_static(
         case CH_OP_LOAD_IMM:
         case CH_OP_LOAD_STR:
         case CH_OP_GET_UPVAL:
+        case CH_XOP_UPVAL_GET_ELEM:
+        case CH_XOP_UPVAL_SET_ELEM:
         case CH_OP_NEW_OBJECT:
         case CH_OP_NEW_ARRAY:
         case CH_OP_NEW_CLOSURE:
@@ -12216,6 +12157,7 @@ static inline int ch_interp_reg_dead_soon_static(
         case CH_XOP_GET_ELEM_BYVAL:
         case CH_XOP_GET_ELEM_TYPED:
         case CH_XOP_GET_ELEM_STR:
+        case CH_XOP_GET_ELEM_SYMBOL:
         case CH_XOP_GET_ELEM_ARGS:
             if (nb == dst || nc == dst) return 0;
             if (na == dst) return 1;
@@ -13960,6 +13902,8 @@ static int32_t chamois_dispatch_run_impl(
         [CH_XOP_KI_STRICT_EQ_JT] = &&L_x_ki_strict_eq_jt,
         [CH_XOP_UPVAL_LOAD_CELL] = &&L_x_upval_load_cell,
         [CH_XOP_UPVAL_STORE_CELL] = &&L_x_upval_store_cell,
+        [CH_XOP_UPVAL_GET_ELEM] = &&L_get_upval,
+        [CH_XOP_UPVAL_SET_ELEM] = &&L_get_upval,
         [CH_XOP_IMM_STRICT_JMP] = &&L_x_imm_strict_jmp,
         [CH_XOP_IMM_NULLISH_JMP] = &&L_x_imm_nullish_jmp,
         [CH_XOP_IMM_RET] = &&L_x_imm_ret,
@@ -13998,7 +13942,9 @@ static int32_t chamois_dispatch_run_impl(
         [CH_XOP_GET_ELEM_BYVAL] = &&L_x_get_elem_byval,
         [CH_XOP_GET_ELEM_TYPED] = &&L_get_elem,
         [CH_XOP_GET_ELEM_STR] = &&L_get_elem,
+        [CH_XOP_GET_ELEM_SYMBOL] = &&L_get_elem,
         [CH_XOP_SET_ELEM_BYVAL] = &&L_x_set_elem_byval,
+        [CH_XOP_SET_ELEM_SYMBOL] = &&L_set_elem,
         [CH_XOP_GET_PROP_PRIM] = &&L_x_get_prop_prim,
         [CH_XOP_GET_PROP_PROTO] = &&L_x_get_prop_proto,
         [CH_XOP_CALL_THIS_BUILTIN] = &&L_x_call_this_builtin,
@@ -15179,6 +15125,11 @@ L_get_elem: {
             } else if (ch_interp_absent_cache_hit(vm, cage, obj, atom)) {
                 regs[A_OF(w)] = CH_ETAG_UNDEFINED;
                 DISPATCH();
+            } else if (ch_private_key_bits(cage, key) != 0u) {
+                if (ch_private_get(vm, obj, key, &hitVal)) {
+                    regs[A_OF(w)] = hitVal;
+                    DISPATCH();
+                }
             } else if ((fm->pad0 & CH_FUNC_FLAG_COLD) != 0u) {
                 const int shit = ch_shape_get_prop_cold(vm, cage, obj, atom, &hitVal);
                 if (shit == 1) {
@@ -15225,8 +15176,7 @@ L_set_elem: {
         DISPATCH();
     }
     const uint32_t atom = ch_elem_key_atom(vm, cage, obj, key);
-    if (atom != 0u && (ch_mega_set_fast(vm, obj, atom, val, 0, NULL) ||
-                       ((fm->pad0 & CH_FUNC_FLAG_COLD) != 0u && ch_shape_set_prop_cold(vm, obj, atom, val, 0)))) {
+    if (atom != 0u && ch_interp_set_elem_atom(vm, obj, key, atom, val, (fm->pad0 & CH_FUNC_FLAG_COLD) != 0u)) {
         DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
@@ -17592,7 +17542,7 @@ L_x_call_builtin: {
 
 L_x_get_elem_byval: {
     uint64_t hitVal;
-    if (__builtin_expect(ch_interp_byval_get_fast(vm, cage, regs[B_OF(w)], regs[C_OF(w)], &hitVal), 1)) {
+    if (__builtin_expect(ch_interp_byval_get_fast(vm, cage, regs[B_OF(w)], regs[C_OF(w)], 0, &hitVal), 1)) {
         regs[A_OF(w)] = hitVal;
         DISPATCH();
     }
@@ -17600,7 +17550,7 @@ L_x_get_elem_byval: {
 }
 
 L_x_set_elem_byval: {
-    if (__builtin_expect(ch_interp_byval_set_fast(vm, cage, regs[A_OF(w)], regs[B_OF(w)], regs[C_OF(w)]), 1)) {
+    if (__builtin_expect(ch_interp_byval_set_fast(vm, cage, regs[A_OF(w)], regs[B_OF(w)], 0, regs[C_OF(w)]), 1)) {
         DISPATCH();
     }
     goto L_set_elem;
@@ -19563,6 +19513,10 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
                     fused = CH_XOP_STEP_SAVE;
                     while (OP_OF(code[fusedEnd]) != CH_OP_RET) fusedEnd++;
                 }
+            } else if (op2 == CH_OP_GET_ELEM && C_OF(w2) == A_OF(w1) && B_OF(w2) != A_OF(w1)) {
+                fused = CH_XOP_UPVAL_GET_ELEM;
+            } else if (op2 == CH_OP_SET_ELEM && B_OF(w2) == A_OF(w1) && A_OF(w2) != A_OF(w1) && C_OF(w2) != A_OF(w1)) {
+                fused = CH_XOP_UPVAL_SET_ELEM;
             }
             break;
         default:
@@ -19665,6 +19619,7 @@ void chamois_interp_unfuse_copy(const uint32_t *src, uint32_t *dst, uint32_t cod
                     case CH_XOP_GET_ELEM_BYVAL:
                     case CH_XOP_GET_ELEM_TYPED:
                     case CH_XOP_GET_ELEM_STR:
+                    case CH_XOP_GET_ELEM_SYMBOL:
                     case CH_XOP_GET_ELEM_ARGS:
                     case CH_XOP_GET_ELEM_ADD:
                     case CH_XOP_GET_ELEM_KI_AND:
@@ -19674,6 +19629,7 @@ void chamois_interp_unfuse_copy(const uint32_t *src, uint32_t *dst, uint32_t cod
                     case CH_XOP_LOAD_LAZY_ARGS:
                         canonOp = CH_OP_LOAD_ARGUMENTS; break;
                     case CH_XOP_SET_ELEM_BYVAL:
+                    case CH_XOP_SET_ELEM_SYMBOL:
                     case CH_XOP_SET_ELEM_MOVE:
                         canonOp = CH_OP_SET_ELEM; break;
                     case CH_XOP_ADD_MOVE:
@@ -19723,6 +19679,8 @@ void chamois_interp_unfuse_copy(const uint32_t *src, uint32_t *dst, uint32_t cod
                         continue;
                     case CH_XOP_UPVAL_LOAD_CELL:
                     case CH_XOP_UPVAL_STORE_CELL:
+                    case CH_XOP_UPVAL_GET_ELEM:
+                    case CH_XOP_UPVAL_SET_ELEM:
                     case CH_XOP_STEP_RESUME:
                     case CH_XOP_STEP_SAVE:
                         canonOp = CH_OP_GET_UPVAL; break;
@@ -20178,7 +20136,7 @@ static int32_t chamois_aot_set_elem_slow_c(ChVmState *vm, ChCallFrame *fp, uint6
         return CH_DISPATCH_OK;
     }
     const uint32_t atom = ch_elem_key_atom(vm, vm->cageBase, obj, key);
-    if (atom != 0u && ch_mega_set_fast(vm, obj, atom, val, 0, NULL)) return CH_DISPATCH_OK;
+    if (atom != 0u && ch_interp_set_elem_atom(vm, obj, key, atom, val, 0)) return CH_DISPATCH_OK;
     return vm->ops.setElem(vm, obj, key, val);
 }
 

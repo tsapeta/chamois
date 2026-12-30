@@ -298,11 +298,12 @@ extension JSVM {
             let obj = JSValue(raw: objRaw)
             let key = JSValue(raw: keyRaw)
             do {
-                if obj.isNull || obj.isUndefined {
+                let isPrivate = vm.isPrivateKey(key)
+                if (obj.isNull || obj.isUndefined) && !isPrivate {
                     throw VMError.jsException("TypeError: Cannot read properties of \(obj.isNull ? "null" : "undefined")")
                 }
                 if let symAtom = vm.symbolAtomId(key) {
-                    let val = try vm.getPropertyThrowing(obj, atomId: symAtom)
+                    let val = try isPrivate ? vm.privateGet(obj, key: key) : vm.getPropertyThrowing(obj, atomId: symAtom)
                     vm.syncToC()
                     outVal!.pointee = val.raw
                     return CH_DISPATCH_OK
@@ -385,11 +386,16 @@ extension JSVM {
             let val = JSValue(raw: valRaw)
             let strict = vm.isCurrentFrameStrict()
             do {
-                if obj.isNull || obj.isUndefined {
+                let isPrivate = vm.isPrivateKey(key)
+                if (obj.isNull || obj.isUndefined) && !isPrivate {
                     throw VMError.jsException("TypeError: Cannot set properties of \(obj.isNull ? "null" : "undefined")")
                 }
                 if let symAtom = vm.symbolAtomId(key) {
-                    try vm.setProperty(obj, atomId: symAtom, value: val, strict: strict)
+                    if isPrivate {
+                        try vm.privateSet(obj, key: key, value: val)
+                    } else {
+                        try vm.setProperty(obj, atomId: symAtom, value: val, strict: strict)
+                    }
                     vm.syncToC()
                     return CH_DISPATCH_OK
                 }

@@ -473,6 +473,95 @@ int ch_object_has_property_cold(ChVmState *vm, uint64_t keyVal, uint64_t objVal,
     return 0;
 }
 
+/* ---- Private names ---- */
+
+/* A private field is an own data property with an atom that no other name has. So these functions look only at the
+ * shape of the object itself. The entries that they make have the kinds of normal own properties, except that the key
+ * for definitions has an atom of its own: a write with the key of the field must not add it. */
+// @ref LLP 0003#private-names -- one cache entry for each shape and key, in all modes
+
+static inline ChSymbolCell ch_private_key(const ChVmState *vm, uint64_t key) {
+    ChSymbolCell cell;
+    memcpy(&cell, vm->cageBase + ch_as_ptr(key), sizeof(cell));
+    return cell;
+}
+
+int ch_private_get(const ChVmState *vm, uint64_t objVal, uint64_t key, uint64_t *outVal) {
+    ChPlainObject o;
+    if (!ch_plain_object(vm, objVal, &o)) return 0;
+    const uint32_t atom = ch_private_key(vm, key).atomId;
+    const ChPropEntry *prop = ch_shape_find(vm->shapeStore, o.shape, atom);
+    if (prop == NULL) return 0;
+    const uint32_t sv = ch_plain_slot(vm->cageBase, &o, prop->slot);
+    if (ch_sv_is_special(vm->cageBase, sv)) return 0;
+    if (vm->megaGetCache != NULL) {
+        const uint32_t inlineCap = o.cell.header.aux;
+        const int isInline = prop->slot < inlineCap;
+        const uint32_t kind = isInline ? CH_PIC_OWN_INLINE : CH_PIC_OWN_OVERFLOW;
+        const ChMegaGetEntry entry = {
+            o.cell.header.extra, atom, 0u, isInline ? prop->slot : prop->slot - inlineCap, (vm->picEpoch << 8) | kind, 0u,
+        };
+        vm->megaGetCache[CH_MEGA_GET_INDEX(entry.shapeId, atom)] = entry;
+    }
+    *outVal = ch_unpack_sv(vm->cageBase, sv);
+    return 1;
+}
+
+static void ch_private_note_set(const ChVmState *vm, uint32_t shape, uint32_t atom, uint32_t kind, uint32_t slot, uint32_t aux, uint32_t pad) {
+    if (vm->megaSetCache == NULL) return;
+    const ChMegaSetEntry entry = { shape, atom, aux, slot, (vm->picEpoch << 8) | kind, pad };
+    vm->megaSetCache[CH_MEGA_SET_INDEX(shape, atom)] = entry;
+}
+
+static int ch_private_define(ChVmState *vm, uint64_t objVal, const ChSymbolCell *key, uint64_t val) {
+    ChPlainObject o;
+    const uint32_t atom = key->header.extra;
+    if (!ch_is_object(objVal) || !ch_open_object_at(vm, ch_as_ptr(objVal), &o) || ch_shape_find(vm->shapeStore, o.shape, atom) != NULL) return 0;
+    const uint32_t oldShape = o.cell.header.extra, slot = o.shape->propCount, inlineCap = o.cell.header.aux;
+    const uint32_t newShape = ch_shape_with_property(vm->shapeStore, oldShape, atom, CH_PROP_WRITABLE, 0, inlineCap);
+    const uint32_t savedNursery = vm->nurseryPtr;
+    uint32_t sv;
+    if (newShape == CH_SHAPE_NONE || !ch_try_pack_sv_fast(vm, val, &sv)) return 0;
+    if (!ch_add_slot(vm, &o, newShape, slot, sv)) {
+        vm->nurseryPtr = savedNursery;
+        return 0;
+    }
+    if (slot < inlineCap && !CH_SHAPE_IS_DICT(oldShape) && !CH_SHAPE_IS_DICT(newShape)) {
+        ch_private_note_set(vm, oldShape, key->atomId, CH_PIC_ADD_INLINE, slot, newShape, CH_MEGA_SET_DEFINE_KEY);
+    }
+    return 1;
+}
+
+int ch_private_set(ChVmState *vm, uint64_t objVal, uint64_t keyVal, uint64_t val) {
+    const ChSymbolCell key = ch_private_key(vm, keyVal);
+    if ((key.header.aux & CH_SYMBOL_PRIVATE_DEFINE) != 0u) return ch_private_define(vm, objVal, &key, val);
+    ChPlainObject o;
+    if (!ch_plain_object(vm, objVal, &o) || (o.cell.header.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)) != 0u) return 0;
+    uint8_t *const cage = vm->cageBase;
+    const ChPropEntry *prop = ch_shape_find(vm->shapeStore, o.shape, key.atomId);
+    uint32_t sv;
+    if (prop == NULL || (prop->attrs & CH_PROP_WRITABLE) == 0u || ch_sv_is_special(cage, ch_plain_slot(cage, &o, prop->slot)) ||
+        !ch_try_pack_sv_fast(vm, val, &sv)) {
+        return 0;
+    }
+    const uint32_t inlineCap = o.cell.header.aux;
+    const int isInline = prop->slot < inlineCap;
+    const uint32_t slot = isInline ? prop->slot : prop->slot - inlineCap;
+    if (!isInline && slot >= o.overflowLen) return 0;
+    const uint32_t holder = isInline ? o.off : o.cell.overflow;
+    memcpy(cage + holder + (isInline ? sizeof(ChObjectCell) : sizeof(ChSmallValueArrayCell)) + (size_t)slot * 4u, &sv, 4);
+    ch_check_write_barrier(vm, holder, sv);
+    ch_private_note_set(vm, o.cell.header.extra, key.atomId, isInline ? CH_PIC_OWN_INLINE : CH_PIC_OWN_OVERFLOW, slot, 0u, 0u);
+    return 1;
+}
+
+int ch_private_in(const ChVmState *vm, uint64_t objVal, uint64_t key, uint64_t *out) {
+    ChPlainObject o;
+    if (ch_private_key_bits(vm->cageBase, key) == 0u || !ch_plain_object(vm, objVal, &o)) return 0;
+    *out = ch_shape_find(vm->shapeStore, o.shape, ch_private_key(vm, key).atomId) != NULL ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    return 1;
+}
+
 /* ---- Definitions of properties ---- */
 
 enum { CH_FIELD_VALUE, CH_FIELD_WRITABLE, CH_FIELD_ENUMERABLE, CH_FIELD_CONFIGURABLE, CH_FIELD_GET, CH_FIELD_SET, CH_FIELDS };
@@ -580,26 +669,6 @@ int ch_object_define_property(ChVmState *vm, const uint64_t *args, uint32_t argc
         return 0;
     }
     *out = isReflect ? CH_ETAG_TRUE : args[0];
-    return 1;
-}
-
-int ch_object_define_private(ChVmState *vm, const uint64_t *args, uint32_t argc, uint64_t *out) {
-    ChPlainObject o;
-    if (argc < 3u || !ch_is_object(args[0]) || !ch_is_string(args[1]) || !ch_open_object_at(vm, ch_as_ptr(args[0]), &o)) return 0;
-    if (argc >= 4u && args[3] != CH_ETAG_TRUE && args[3] != CH_ETAG_FALSE) return 0;
-    const uint32_t attrs = argc >= 4u && args[3] == CH_ETAG_FALSE ? 0u : CH_PROP_WRITABLE;
-    const uint32_t atom = ch_key_atom(vm, args[1], 1);
-    if (atom == 0u || ch_shape_find(vm->shapeStore, o.shape, atom) != NULL) return 0;
-    const uint32_t slot = o.shape->propCount;
-    const uint32_t newShape = ch_shape_with_property(vm->shapeStore, o.cell.header.extra, atom, attrs, 0, o.cell.header.aux);
-    const uint32_t savedNursery = vm->nurseryPtr;
-    uint32_t sv;
-    if (newShape == CH_SHAPE_NONE || !ch_try_pack_sv_fast(vm, args[2], &sv)) return 0;
-    if (!ch_add_slot(vm, &o, newShape, slot, sv)) {
-        vm->nurseryPtr = savedNursery;
-        return 0;
-    }
-    *out = args[0];
     return 1;
 }
 

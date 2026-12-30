@@ -42,7 +42,7 @@ public final class JSCompiler {
     private var litObjMap: [LitObjKey: UInt16] = [:]
     private var litArrMap: [LitArrKey: UInt16] = [:]
     private var nextClassId: Int = 1
-    private var privateScopes: [[String: Expr]] = []
+    var privateScopes: [[String: PrivateName]] = []
     private var currentModuleName: String = "<main>"
     /// The script's top-level lexical names (`let`, `const`, `class`), which __ch_script_init binds
     /// before any code of the script runs. A `typeof` of such a name that no inner scope binds is a
@@ -66,13 +66,6 @@ public final class JSCompiler {
     /// The byte offsets of functions that the lexer skipped, but that can use variables of the code around
     /// them. `compile` then parses the source again and keeps the bodies of these functions.
     private var undeferrableFunctions: Set<Int> = []
-
-    private func resolvePrivateKey(_ name: String) throws -> Expr {
-        for scope in privateScopes.reversed() {
-            if let key = scope[name] { return key }
-        }
-        throw CompileError.codegenError("Private field '\(name)' must be declared in an enclosing class")
-    }
 
     public init() {
         stackGuard = StackGuard()
@@ -360,9 +353,9 @@ public final class JSCompiler {
             }
         }
         if !context.privateNames.isEmpty {
-            var privMap: [String: Expr] = [:]
+            var privMap: [String: PrivateName] = [:]
             for pName in context.privateNames {
-                privMap[pName] = .member(.member(.identifier("__ch_eval_env"), "__priv"), pName)
+                privMap[pName] = .dynamic(.member(.member(.identifier("__ch_eval_env"), "__priv"), pName))
             }
             privateScopes.append(privMap)
         }
@@ -2984,7 +2977,7 @@ public final class JSCompiler {
     /// Compiles one function. When the function needs more than 250 registers, it compiles the
     /// function again with deep sub-expressions moved into arrow functions (RegisterOutlining.swift),
     /// first every 32 nesting levels, then every 16, 8, and 4. Functions that fit compile once.
-    private func compileFunction(
+    func compileFunction(
         name: String,
         params: [String],
         formalLength: Int? = nil,
@@ -4624,19 +4617,6 @@ public final class JSCompiler {
         let classId = nextClassId
         nextClassId += 1
 
-        // Collect unique private member names in this class (each evaluation gets a fresh runtime brand key)
-        var uniquePrivNames: [String] = []
-        var seenPrivNames: Set<String> = []
-        for m in methods where m.isPrivate {
-            if let pName = m.name, seenPrivNames.insert(pName).inserted {
-                uniquePrivNames.append(pName)
-            }
-        }
-        for f in fields where f.isPrivate {
-            if let pName = f.name, seenPrivNames.insert(pName).inserted {
-                uniquePrivNames.append(pName)
-            }
-        }
         let prevStrict = fb.isStrict
         fb.isStrict = true
         fb.scopeDepth += 1
@@ -4677,27 +4657,10 @@ public final class JSCompiler {
             superLocalName = sName
             superCtorReg = sReg
         }
-        var privMap: [String: Expr] = [:]
-        if uniquePrivNames.count <= 16 {
-            for (pIdx, pName) in uniquePrivNames.enumerated() {
-                let pkReg = try fb.allocReg()
-                try emitExpr(.call(.identifier("__ch_priv_key"), [.string(pName)]), into: pkReg, fb: fb)
-                let pkLocal = "__ch_pk_\(classId)_\(pIdx)"
-                fb.addLocal(.init(name: pkLocal, reg: pkReg, isBoxed: false, isConst: true, declKind: .constKind, depth: fb.scopeDepth))
-                privMap[pName] = .identifier(pkLocal)
-            }
-        } else {
-            // Single per-class brand prefix local avoids register overflow on classes with hundreds of private fields
-            let pbReg = try fb.allocReg()
-            try emitExpr(.call(.identifier("__ch_priv_key"), [.string("")]), into: pbReg, fb: fb)
-            let pbLocal = "__ch_pb_\(classId)"
-            fb.addLocal(.init(name: pbLocal, reg: pbReg, isBoxed: false, isConst: true, declKind: .constKind, depth: fb.scopeDepth))
-            for pName in uniquePrivNames {
-                privMap[pName] = .binary(.add, .identifier(pbLocal), .string(pName))
-            }
-        }
-        privateScopes.append(privMap)
+        let privateMembers = try emitPrivateNames(className: name ?? "", classId: classId, methods: methods, fields: fields, fb: fb)
+        privateScopes.append(privateMembers.names)
         pushedPrivScope = true
+        try emitPrivateMethods(methods, of: privateMembers, constructorName: clsBinding, fb: fb)
 
         // The computed names of fields run before the constructor function is created, because that
         // function captures them. The computed names of methods that come before such a field in the
@@ -4725,48 +4688,17 @@ public final class JSCompiler {
             computedFieldKeyNames[idx] = kName
         }
 
-        // Prepare instance initialization statements (private instance methods/accessors + instance fields).
-        // Private instance methods/getters/setters are created ONCE at class evaluation time and shared across all instances.
+        // Prepare instance initialization statements (the brand of the private methods + instance fields).
         var instInitStmts: [Stmt] = []
         let instHomeObj = Expr.member(.identifier(clsBinding), "prototype")
         let staticHomeObj = Expr.identifier(clsBinding)
-
-        for (mIdx, m) in methods.enumerated() where m.isPrivate && !m.isStatic {
-            guard let pName = m.name, let mKeyExpr = privMap[pName] else { continue }
-            let fnName = m.kind == .getter ? "get \(pName)" : (m.kind == .setter ? "set \(pName)" : pName)
-            let pmFnId = try compileFunction(
-                name: fnName,
-                params: m.params,
-                formalLength: m.formalLength,
-                restParam: m.restParam,
-                body: m.body,
-                parent: fb,
-                isTopLevel: false,
-                isNonConstructor: true,
-                hasNonSimpleParams: m.hasNonSimpleParams,
-                generatorKind: m.generatorKind,
-                forceStrict: true,
-                homeObjectExpr: instHomeObj,
-                typeHints: m.typeHints
-            )
-            let pmReg = try fb.allocReg()
-            try emitNewClosure(fnId: pmFnId, into: pmReg, fb: fb)
-            let pmLocal = "__ch_pm_\(classId)_\(mIdx)"
-            fb.addLocal(.init(name: pmLocal, reg: pmReg, isBoxed: false, isConst: true, declKind: .constKind, depth: fb.scopeDepth))
-            let fnRef = Expr.identifier(pmLocal)
-            switch m.kind {
-            case .method:
-                instInitStmts.append(.expr(.call(.identifier("__ch_def_priv"), [.this, mKeyExpr, fnRef, .bool(false)])))
-            case .getter:
-                instInitStmts.append(.expr(.call(.identifier("__ch_def_accessor"), [.this, mKeyExpr, fnRef, .undefined, .bool(false), .bool(false)])))
-            case .setter:
-                instInitStmts.append(.expr(.call(.identifier("__ch_def_accessor"), [.this, mKeyExpr, .undefined, fnRef, .bool(false), .bool(false)])))
-            }
+        if let brandKey = privateMembers.instanceBrandDefinition {
+            instInitStmts.append(.expr(.assign(.index(.this, brandKey), .assign, .bool(true))))
         }
         for (idx, f) in fields.enumerated() where !f.isStatic {
             let valExpr = f.initExpr ?? .undefined
-            if f.isPrivate, let pName = f.name, let mKeyExpr = privMap[pName] {
-                instInitStmts.append(.expr(.call(.identifier("__ch_def_priv"), [.this, mKeyExpr, valExpr, .bool(true)])))
+            if f.isPrivate, let pName = f.name, let defineKey = privateMembers.names[pName]?.defineKey {
+                instInitStmts.append(.expr(.assign(.index(.this, defineKey), .assign, valExpr)))
             } else if let kName = computedFieldKeyNames[idx] {
                 instInitStmts.append(.expr(.call(.identifier("__ch_def_field"), [.this, .identifier(kName), valExpr])))
             } else if let fName = f.name {
@@ -4831,9 +4763,8 @@ public final class JSCompiler {
             fb.nextReg = protoReg &+ 1
         }
 
-        // Install public methods/accessors (non-enumerable) and static private methods/accessors
-        for (mIdx, m) in methods.enumerated() {
-            if m.isPrivate && !m.isStatic { continue }
+        // Install public methods/accessors (non-enumerable)
+        for (mIdx, m) in methods.enumerated() where !m.isPrivate {
             let targetReg = m.isStatic ? ctorReg : protoReg
             let homeObj = m.isStatic ? staticHomeObj : instHomeObj
             let mDisplayName: String
@@ -4864,78 +4795,51 @@ public final class JSCompiler {
             let mReg = try fb.allocReg()
             try emitNewClosure(fnId: mFnId, into: mReg, fb: fb)
 
-            if m.isPrivate, let pName = m.name, let mKeyExpr = privMap[pName] {
-                let tmpRet = try fb.allocReg()
-                switch m.kind {
-                case .method:
-                    let base = try fb.allocContiguous(5)
-                    try emitExpr(.identifier("__ch_def_priv"), into: base, fb: fb)
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: targetReg))
-                    try emitExpr(mKeyExpr, into: base &+ 2, fb: fb)
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 3, b: mReg))
-                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 4, b: 2)) // false (non-writable)
-                    fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: base, c: 4))
-                case .getter:
-                    let base = try fb.allocContiguous(7)
-                    try emitExpr(.identifier("__ch_def_accessor"), into: base, fb: fb)
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: targetReg))
-                    try emitExpr(mKeyExpr, into: base &+ 2, fb: fb)
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 3, b: mReg))
-                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 4, b: 0))
-                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 5, b: 2)) // enumerable = false
-                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 6, b: 2)) // configurable = false
-                    fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: base, c: 6))
-                case .setter:
-                    let base = try fb.allocContiguous(7)
-                    try emitExpr(.identifier("__ch_def_accessor"), into: base, fb: fb)
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: targetReg))
-                    try emitExpr(mKeyExpr, into: base &+ 2, fb: fb)
-                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 3, b: 0))
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 4, b: mReg))
-                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 5, b: 2)) // enumerable = false
-                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 6, b: 2)) // configurable = false
-                    fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: base, c: 6))
-                }
-                fb.nextReg = mReg
+            let keyReg = try fb.allocReg()
+            if let evaluated = methodKeyRegs[mIdx] {
+                fb.emit(Insn.abc(CH_OP_MOVE, a: keyReg, b: evaluated))
+            } else if let ke = m.keyExpr {
+                try emitExpr(ke, into: keyReg, fb: fb)
             } else {
-                let keyReg = try fb.allocReg()
-                if let evaluated = methodKeyRegs[mIdx] {
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: keyReg, b: evaluated))
-                } else if let ke = m.keyExpr {
-                    try emitExpr(ke, into: keyReg, fb: fb)
-                } else {
-                    try emitExpr(.string(m.name ?? ""), into: keyReg, fb: fb)
-                }
-                let tmpRet = try fb.allocReg()
-                switch m.kind {
-                case .method:
-                    let base = try fb.allocContiguous(4)
-                    try emitExpr(.identifier("__ch_def_method"), into: base, fb: fb)
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: targetReg))
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 2, b: keyReg))
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 3, b: mReg))
-                    fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: base, c: 3))
-                case .getter:
-                    let base = try fb.allocContiguous(6)
-                    try emitExpr(.identifier("__ch_def_accessor"), into: base, fb: fb)
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: targetReg))
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 2, b: keyReg))
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 3, b: mReg))
-                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 4, b: 0))
-                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 5, b: 2)) // enumerable = false
-                    fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: base, c: 5))
-                case .setter:
-                    let base = try fb.allocContiguous(6)
-                    try emitExpr(.identifier("__ch_def_accessor"), into: base, fb: fb)
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: targetReg))
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 2, b: keyReg))
-                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 3, b: 0))
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 4, b: mReg))
-                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 5, b: 2)) // enumerable = false
-                    fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: base, c: 5))
-                }
-                fb.nextReg = mReg
+                try emitExpr(.string(m.name ?? ""), into: keyReg, fb: fb)
             }
+            let tmpRet = try fb.allocReg()
+            switch m.kind {
+            case .method:
+                let base = try fb.allocContiguous(4)
+                try emitExpr(.identifier("__ch_def_method"), into: base, fb: fb)
+                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: targetReg))
+                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 2, b: keyReg))
+                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 3, b: mReg))
+                fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: base, c: 3))
+            case .getter:
+                let base = try fb.allocContiguous(6)
+                try emitExpr(.identifier("__ch_def_accessor"), into: base, fb: fb)
+                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: targetReg))
+                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 2, b: keyReg))
+                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 3, b: mReg))
+                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 4, b: 0))
+                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 5, b: 2)) // enumerable = false
+                fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: base, c: 5))
+            case .setter:
+                let base = try fb.allocContiguous(6)
+                try emitExpr(.identifier("__ch_def_accessor"), into: base, fb: fb)
+                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: targetReg))
+                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 2, b: keyReg))
+                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 3, b: 0))
+                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 4, b: mReg))
+                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 5, b: 2)) // enumerable = false
+                fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: base, c: 5))
+            }
+            fb.nextReg = mReg
+        }
+        if let brandKey = privateMembers.staticBrandDefinition {
+            let mark = fb.nextReg
+            let keyReg = try emitExprRead(brandKey, fb: fb, allowDirectLocal: true)
+            let flagReg = try fb.allocReg()
+            fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: flagReg, b: 3))
+            fb.emit(Insn.abc(CH_OP_SET_ELEM, a: ctorReg, b: keyReg, c: flagReg))
+            fb.nextReg = mark
         }
 
         // Run static field initializers & static initialization blocks in exact source-text order,
@@ -4977,8 +4881,8 @@ public final class JSCompiler {
                 continue
             }
             let valExpr = f.initExpr ?? .undefined
-            if f.isPrivate, let pName = f.name, let mKeyExpr = privMap[pName] {
-                pendingFieldStmts.append(.expr(.call(.identifier("__ch_def_priv"), [.this, mKeyExpr, valExpr, .bool(true)])))
+            if f.isPrivate, let pName = f.name, let defineKey = privateMembers.names[pName]?.defineKey {
+                pendingFieldStmts.append(.expr(.assign(.index(.this, defineKey), .assign, valExpr)))
             } else if let kName = computedFieldKeyNames[idx] {
                 pendingFieldStmts.append(.expr(.call(.identifier("__ch_def_field"), [.this, .identifier(kName), valExpr])))
             } else if let fName = f.name {
@@ -5269,7 +5173,13 @@ public final class JSCompiler {
         }
     }
 
-    private func emitNewClosure(fnId: Int, into dst: UInt8, fb: FuncBuilder) throws {
+    func emitNewClosure(fnId: Int, into dst: UInt8, fb: FuncBuilder) throws {
+        try emitClosureCell(fnId: fnId, into: dst, fb: fb)
+        try emitClosureUpvalues(fnId: fnId, closure: dst, fb: fb)
+    }
+
+    /// Makes the closure without its captured variables. `emitClosureUpvalues` must follow before a call of it.
+    func emitClosureCell(fnId: Int, into dst: UInt8, fb: FuncBuilder) throws {
         let index: Int
         if let known = fb.closureIndex[fnId] {
             index = known
@@ -5282,6 +5192,9 @@ public final class JSCompiler {
             fb.closureIndex[fnId] = index
         }
         fb.emit(Insn.abx(CH_OP_NEW_CLOSURE, a: dst, bx: UInt16(index)))
+    }
+
+    func emitClosureUpvalues(fnId: Int, closure dst: UInt8, fb: FuncBuilder) throws {
         if let upvals = upvalueTables[fnId] {
             for (idx, uv) in upvals.enumerated() {
                 if let localReg = uv.fromParentLocalReg {
@@ -6281,7 +6194,7 @@ public final class JSCompiler {
         }
     }
 
-    private func emitExprRead(_ expr: Expr, fb: FuncBuilder, allowDirectLocal: Bool) throws -> UInt8 {
+    func emitExprRead(_ expr: Expr, fb: FuncBuilder, allowDirectLocal: Bool) throws -> UInt8 {
         if case .this = expr, let tr = fb.cachedThisReg, !fb.isEvalDerivedCtorInScope() {
             return tr
         }
@@ -6633,12 +6546,13 @@ public final class JSCompiler {
             fb.nextReg = savedReg
 
         case .privateMember(let obj, let pName):
-            let mKeyExpr = try resolvePrivateKey(pName)
-            try emitExpr(.call(.identifier("__ch_priv_get"), [obj, mKeyExpr]), into: dst, fb: fb)
+            let objReg = try emitExprRead(obj, fb: fb, allowDirectLocal: true)
+            try emitPrivateRead(pName, object: objReg, into: dst, fb: fb)
+            fb.nextReg = savedReg
 
         case .privateIn(let pName, let obj):
-            let mKeyExpr = try resolvePrivateKey(pName)
-            try emitExpr(.call(.identifier("__ch_priv_in"), [obj, mKeyExpr]), into: dst, fb: fb)
+            let key = try resolvePrivateName(pName).presenceKey
+            try emitExpr(.call(.identifier("__ch_priv_in"), [obj, key]), into: dst, fb: fb)
 
         case .index(let obj, let idx):
             let objAllowDirect: Bool
@@ -7697,15 +7611,9 @@ public final class JSCompiler {
                 fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
             }
         case .privateMember(let o, let pName):
-            let mKeyExpr = try resolvePrivateKey(pName)
             try emitExpr(o, into: recvReg, fb: fb)
             fb.nextReg = stepScratch
-            let callBase = try fb.allocContiguous(3)
-            try emitExpr(.identifier("__ch_priv_get"), into: callBase, fb: fb)
-            fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 1, b: recvReg))
-            try emitExpr(mKeyExpr, into: callBase &+ 2, fb: fb)
-            fb.emit(Insn.abc(CH_OP_CALL, a: curReg, b: callBase, c: 2))
-            fb.nextReg = stepScratch
+            try emitPrivateRead(pName, object: recvReg, into: curReg, fb: fb)
         case .index(let o, let keyExpr):
             try emitExpr(o, into: recvReg, fb: fb)
             fb.nextReg = stepScratch
@@ -7779,14 +7687,8 @@ public final class JSCompiler {
                     fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
                 }
             case .privateMember(let pName, _):
-                let mKeyExpr = try resolvePrivateKey(pName)
                 fb.emit(Insn.abc(CH_OP_MOVE, a: recvReg, b: curReg))
-                let callBase = try fb.allocContiguous(3)
-                try emitExpr(.identifier("__ch_priv_get"), into: callBase, fb: fb)
-                fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 1, b: recvReg))
-                try emitExpr(mKeyExpr, into: callBase &+ 2, fb: fb)
-                fb.emit(Insn.abc(CH_OP_CALL, a: curReg, b: callBase, c: 2))
-                fb.nextReg = stepScratch
+                try emitPrivateRead(pName, object: recvReg, into: curReg, fb: fb)
             case .index(let keyExpr, _):
                 fb.emit(Insn.abc(CH_OP_MOVE, a: recvReg, b: curReg))
                 let keyReg = try fb.allocReg()
@@ -7993,18 +7895,12 @@ public final class JSCompiler {
             return
         }
         if case .privateMember(let receiver, let pName) = callee {
-            let mKeyExpr = try resolvePrivateKey(pName)
             let base = try fb.allocContiguous(2 + args.count)
             let end = base &+ UInt8(2 + args.count)
             fb.nextReg = end
             try emitExpr(receiver, into: base &+ 1, fb: fb)
             fb.nextReg = end
-            let getBase = try fb.allocContiguous(3)
-            try emitExpr(.identifier("__ch_priv_get"), into: getBase, fb: fb)
-            fb.emit(Insn.abc(CH_OP_MOVE, a: getBase &+ 1, b: base &+ 1))
-            try emitExpr(mKeyExpr, into: getBase &+ 2, fb: fb)
-            fb.emit(Insn.abc(CH_OP_CALL, a: base, b: getBase, c: 2))
-            fb.nextReg = end
+            try emitPrivateRead(pName, object: base &+ 1, into: base, fb: fb)
             for (i, arg) in args.enumerated() {
                 try emitExpr(arg, into: base &+ UInt8(2 + i), fb: fb)
                 fb.nextReg = end
@@ -8223,19 +8119,13 @@ public final class JSCompiler {
         }
         let hasSpread = args.contains { if case .spread = $0 { return true }; return false }
         if case .privateMember(let receiver, let pName) = callee {
-            let mKeyExpr = try resolvePrivateKey(pName)
             let direct = !hasSpread && args.count <= 200
             let base = try fb.allocContiguous(direct ? 2 + args.count : 4)
             let end = fb.nextReg, fnReg = direct ? base : base &+ 1, recvReg = fnReg &+ 1
             if !direct { try emitExpr(.identifier("__ch_call_with_this"), into: base, fb: fb) }
             try emitExpr(receiver, into: recvReg, fb: fb)
             fb.nextReg = end
-            let getBase = try fb.allocContiguous(3)
-            try emitExpr(.identifier("__ch_priv_get"), into: getBase, fb: fb)
-            fb.emit(Insn.abc(CH_OP_MOVE, a: getBase &+ 1, b: recvReg))
-            try emitExpr(mKeyExpr, into: getBase &+ 2, fb: fb)
-            fb.emit(Insn.abc(CH_OP_CALL, a: fnReg, b: getBase, c: 2))
-            fb.nextReg = end
+            try emitPrivateRead(pName, object: recvReg, into: fnReg, fb: fb)
             if direct {
                 for (i, arg) in args.enumerated() {
                     try emitExpr(arg, into: base &+ UInt8(2 + i), fb: fb)
@@ -8627,9 +8517,9 @@ public final class JSCompiler {
             try emitExpr(.call(.identifier("__ch_new_null_obj"), []), into: privReg, fb: fb)
             var seenPriv: Set<String> = []
             for scope in privateScopes.reversed() {
-                for (pName, keyExpr) in scope {
+                for (pName, member) in scope {
                     if seenPriv.insert(pName).inserted {
-                        try emitExpr(keyExpr, into: tmpReg, fb: fb)
+                        try emitExpr(member.dynamicKey(name: pName), into: tmpReg, fb: fb)
                         setEnvProp(privReg, pName, from: tmpReg)
                     }
                 }
@@ -8678,21 +8568,25 @@ public final class JSCompiler {
                     idxAllowDirect = Self.isSideEffectFree(rhs)
                 }
                 let objReg = try emitExprRead(obj, fb: fb, allowDirectLocal: objAllowDirect)
+                if PrivateName.isDefineKey(idx) {
+                    try emitExpr(rhs, into: valReg, fb: fb)
+                    let keyReg = try emitExprRead(idx, fb: fb, allowDirectLocal: true)
+                    fb.emit(Insn.abc(CH_OP_SET_ELEM, a: objReg, b: keyReg, c: valReg))
+                    break
+                }
                 let idxReg = try emitExprRead(idx, fb: fb, allowDirectLocal: idxAllowDirect)
                 try emitExpr(rhs, into: valReg, fb: fb)
                 fb.emit(Insn.abc(CH_OP_SET_ELEM, a: objReg, b: idxReg, c: valReg))
             case .privateMember(let obj, let pName):
-                let mKeyExpr = try resolvePrivateKey(pName)
-                let objReg = try fb.allocReg()
-                try emitExpr(obj, into: objReg, fb: fb)
+                let objAllowDirect: Bool
+                if case .identifier(let objName) = obj, let local = fb.lookupLocal(objName), local.reg != valReg {
+                    objAllowDirect = Self.isSideEffectFree(rhs) || !Self.mayAssignLocal(objName, in: rhs)
+                } else {
+                    objAllowDirect = Self.isSideEffectFree(rhs)
+                }
+                let objReg = try emitExprRead(obj, fb: fb, allowDirectLocal: objAllowDirect)
                 try emitExpr(rhs, into: valReg, fb: fb)
-                let tmpRet = try fb.allocReg()
-                let base = try fb.allocContiguous(4)
-                try emitExpr(.identifier("__ch_priv_set"), into: base, fb: fb)
-                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: objReg))
-                try emitExpr(mKeyExpr, into: base &+ 2, fb: fb)
-                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 3, b: valReg))
-                fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: base, c: 3))
+                try emitPrivateWrite(pName, object: objReg, value: valReg, fb: fb)
             case .superMember(let prop):
                 guard let homeObj = fb.homeObjectExpr else {
                     throw CompileError.codegenError("'super' property store used outside class/method")
@@ -8791,7 +8685,7 @@ public final class JSCompiler {
         enum ResolvedTarget {
             case member(objReg: UInt8, prop: String)
             case index(objReg: UInt8, keyReg: UInt8)
-            case priv(objReg: UInt8, mKey: Expr)
+            case priv(objReg: UInt8, name: String)
             case superIdx(baseReg: UInt8, thisReg: UInt8, keyReg: UInt8)
             case withIdent(objReg: UInt8, name: String)
             case evarIdent(evReg: UInt8, name: String)
@@ -8820,16 +8714,10 @@ public final class JSCompiler {
             fb.emit(Insn.abc(CH_OP_GET_ELEM, a: curReg, b: objReg, c: keyReg))
             resolved = .index(objReg: objReg, keyReg: keyReg)
         case .privateMember(let obj, let pName):
-            let mKeyExpr = try resolvePrivateKey(pName)
             let objReg = try fb.allocReg()
             try emitExpr(obj, into: objReg, fb: fb)
-            let base = try fb.allocContiguous(3)
-            try emitExpr(.identifier("__ch_priv_get"), into: base, fb: fb)
-            fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: objReg))
-            try emitExpr(mKeyExpr, into: base &+ 2, fb: fb)
-            fb.emit(Insn.abc(CH_OP_CALL, a: curReg, b: base, c: 2))
-            fb.nextReg = objReg &+ 1
-            resolved = .priv(objReg: objReg, mKey: mKeyExpr)
+            try emitPrivateRead(pName, object: objReg, into: curReg, fb: fb)
+            resolved = .priv(objReg: objReg, name: pName)
         case .superIndex(let idx):
             guard let homeObj = fb.homeObjectExpr else {
                 throw CompileError.codegenError("'super' property access used outside class/method")
@@ -8889,14 +8777,8 @@ public final class JSCompiler {
                 fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
             case .index(let objReg, let keyReg):
                 fb.emit(Insn.abc(CH_OP_SET_ELEM, a: objReg, b: keyReg, c: srcReg))
-            case .priv(let objReg, let mKeyExpr):
-                let tmpRet = try fb.allocReg()
-                let base = try fb.allocContiguous(4)
-                try emitExpr(.identifier("__ch_priv_set"), into: base, fb: fb)
-                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: objReg))
-                try emitExpr(mKeyExpr, into: base &+ 2, fb: fb)
-                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 3, b: srcReg))
-                fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: base, c: 3))
+            case .priv(let objReg, let pName):
+                try emitPrivateWrite(pName, object: objReg, value: srcReg, fb: fb)
             case .superIdx(let superBaseReg, let thisReg, let keyReg):
                 let tmpRet = try fb.allocReg()
                 let base = try fb.allocContiguous(6)
@@ -9040,23 +8922,10 @@ public final class JSCompiler {
             emitUpdate()
             fb.emit(Insn.abc(CH_OP_SET_ELEM, a: objReg, b: keyReg, c: newReg))
         case .privateMember(let obj, let pName):
-            let mKeyExpr = try resolvePrivateKey(pName)
-            let objReg = try fb.allocReg()
-            try emitExpr(obj, into: objReg, fb: fb)
-            let gBase = try fb.allocContiguous(3)
-            try emitExpr(.identifier("__ch_priv_get"), into: gBase, fb: fb)
-            fb.emit(Insn.abc(CH_OP_MOVE, a: gBase &+ 1, b: objReg))
-            try emitExpr(mKeyExpr, into: gBase &+ 2, fb: fb)
-            fb.emit(Insn.abc(CH_OP_CALL, a: oldReg, b: gBase, c: 2))
-            fb.nextReg = objReg &+ 1
+            let objReg = try emitExprRead(obj, fb: fb, allowDirectLocal: false)
+            try emitPrivateRead(pName, object: objReg, into: oldReg, fb: fb)
             emitUpdate()
-            let tmpRet = try fb.allocReg()
-            let sBase = try fb.allocContiguous(4)
-            try emitExpr(.identifier("__ch_priv_set"), into: sBase, fb: fb)
-            fb.emit(Insn.abc(CH_OP_MOVE, a: sBase &+ 1, b: objReg))
-            try emitExpr(mKeyExpr, into: sBase &+ 2, fb: fb)
-            fb.emit(Insn.abc(CH_OP_MOVE, a: sBase &+ 3, b: newReg))
-            fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: sBase, c: 3))
+            try emitPrivateWrite(pName, object: objReg, value: newReg, fb: fb)
         case .superIndex(let idx):
             guard let homeObj = fb.homeObjectExpr else {
                 throw CompileError.codegenError("'super' property access used outside class/method")
@@ -9225,16 +9094,9 @@ public final class JSCompiler {
             fb.emit(Insn.abc(CH_OP_SET_PROP, a: objReg, b: valueReg))
             fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
         case .privateMember(let obj, let pName):
-            let mKeyExpr = try resolvePrivateKey(pName)
             let objReg = try fb.allocReg()
             try emitExpr(obj, into: objReg, fb: fb)
-            let tmpRet = try fb.allocReg()
-            let base = try fb.allocContiguous(4)
-            try emitExpr(.identifier("__ch_priv_set"), into: base, fb: fb)
-            fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: objReg))
-            try emitExpr(mKeyExpr, into: base &+ 2, fb: fb)
-            fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 3, b: valueReg))
-            fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: base, c: 3))
+            try emitPrivateWrite(pName, object: objReg, value: valueReg, fb: fb)
         case .superMember(let prop):
             guard let homeObj = fb.homeObjectExpr else {
                 throw CompileError.codegenError("'super' property store used outside class/method")
@@ -9308,7 +9170,7 @@ public final class JSCompiler {
             enum PreEvalTarget {
                 case member(objReg: UInt8, prop: String)
                 case index(objReg: UInt8, idxReg: UInt8)
-                case priv(objReg: UInt8, mKey: Expr)
+                case priv(objReg: UInt8, name: String)
                 case plain(Expr)
             }
             func preEvalAssignTarget(_ tgt: Expr) throws -> PreEvalTarget {
@@ -9324,10 +9186,9 @@ public final class JSCompiler {
                     try emitExpr(k, into: kReg, fb: fb)
                     return .index(objReg: oReg, idxReg: kReg)
                 case .privateMember(let o, let pName):
-                    let mKey = try resolvePrivateKey(pName)
                     let oReg = try fb.allocReg()
                     try emitExpr(o, into: oReg, fb: fb)
-                    return .priv(objReg: oReg, mKey: mKey)
+                    return .priv(objReg: oReg, name: pName)
                 default:
                     return .plain(tgt)
                 }
@@ -9341,14 +9202,8 @@ public final class JSCompiler {
                     fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
                 case .index(let oReg, let kReg):
                     fb.emit(Insn.abc(CH_OP_SET_ELEM, a: oReg, b: kReg, c: valReg))
-                case .priv(let oReg, let mKey):
-                    let tmpRet = try fb.allocReg()
-                    let base = try fb.allocContiguous(4)
-                    try emitExpr(.identifier("__ch_priv_set"), into: base, fb: fb)
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: oReg))
-                    try emitExpr(mKey, into: base &+ 2, fb: fb)
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 3, b: valReg))
-                    fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: base, c: 3))
+                case .priv(let oReg, let pName):
+                    try emitPrivateWrite(pName, object: oReg, value: valReg, fb: fb)
                 case .plain(let expr):
                     try emitStore(target: expr, valueReg: valReg, fb: fb)
                 }
@@ -9483,25 +9338,24 @@ public final class JSCompiler {
                 let preObjReg: UInt8?
                 let preIdxReg: UInt8?
                 let preProp: String?
-                let prePrivKey: Expr?
+                let prePrivName: String?
                 switch subT {
                 case .member(let o, let p):
                     let oReg = try fb.allocReg()
                     try emitExpr(o, into: oReg, fb: fb)
-                    preObjReg = oReg; preIdxReg = nil; preProp = p; prePrivKey = nil
+                    preObjReg = oReg; preIdxReg = nil; preProp = p; prePrivName = nil
                 case .index(let o, let idx):
                     let oReg = try fb.allocReg()
                     try emitExpr(o, into: oReg, fb: fb)
                     let iReg = try fb.allocReg()
                     try emitExpr(idx, into: iReg, fb: fb)
-                    preObjReg = oReg; preIdxReg = iReg; preProp = nil; prePrivKey = nil
+                    preObjReg = oReg; preIdxReg = iReg; preProp = nil; prePrivName = nil
                 case .privateMember(let o, let pName):
-                    let mKey = try resolvePrivateKey(pName)
                     let oReg = try fb.allocReg()
                     try emitExpr(o, into: oReg, fb: fb)
-                    preObjReg = oReg; preIdxReg = nil; preProp = nil; prePrivKey = mKey
+                    preObjReg = oReg; preIdxReg = nil; preProp = nil; prePrivName = pName
                 default:
-                    preObjReg = nil; preIdxReg = nil; preProp = nil; prePrivKey = nil
+                    preObjReg = nil; preIdxReg = nil; preProp = nil; prePrivName = nil
                 }
                 let afterPreReg = fb.nextReg
                 let atom = internAtom(k)
@@ -9525,14 +9379,8 @@ public final class JSCompiler {
                     fb.emit(Insn.propExt(atomId: pAtom, icIdx: pIc))
                 } else if let oReg = preObjReg, let iReg = preIdxReg {
                     fb.emit(Insn.abc(CH_OP_SET_ELEM, a: oReg, b: iReg, c: itemReg))
-                } else if let oReg = preObjReg, let mKey = prePrivKey {
-                    let tmpRet = try fb.allocReg()
-                    let base = try fb.allocContiguous(4)
-                    try emitExpr(.identifier("__ch_priv_set"), into: base, fb: fb)
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: oReg))
-                    try emitExpr(mKey, into: base &+ 2, fb: fb)
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 3, b: itemReg))
-                    fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: base, c: 3))
+                } else if let oReg = preObjReg, let pName = prePrivName {
+                    try emitPrivateWrite(pName, object: oReg, value: itemReg, fb: fb)
                 } else {
                     try emitStore(target: subT, valueReg: itemReg, fb: fb)
                 }
@@ -9563,25 +9411,24 @@ public final class JSCompiler {
                 let preObjReg: UInt8?
                 let preIdxReg: UInt8?
                 let preProp: String?
-                let prePrivKey: Expr?
+                let prePrivName: String?
                 switch subT {
                 case .member(let o, let p):
                     let oReg = try fb.allocReg()
                     try emitExpr(o, into: oReg, fb: fb)
-                    preObjReg = oReg; preIdxReg = nil; preProp = p; prePrivKey = nil
+                    preObjReg = oReg; preIdxReg = nil; preProp = p; prePrivName = nil
                 case .index(let o, let idx):
                     let oReg = try fb.allocReg()
                     try emitExpr(o, into: oReg, fb: fb)
                     let iReg = try fb.allocReg()
                     try emitExpr(idx, into: iReg, fb: fb)
-                    preObjReg = oReg; preIdxReg = iReg; preProp = nil; prePrivKey = nil
+                    preObjReg = oReg; preIdxReg = iReg; preProp = nil; prePrivName = nil
                 case .privateMember(let o, let pName):
-                    let mKey = try resolvePrivateKey(pName)
                     let oReg = try fb.allocReg()
                     try emitExpr(o, into: oReg, fb: fb)
-                    preObjReg = oReg; preIdxReg = nil; preProp = nil; prePrivKey = mKey
+                    preObjReg = oReg; preIdxReg = nil; preProp = nil; prePrivName = pName
                 default:
-                    preObjReg = nil; preIdxReg = nil; preProp = nil; prePrivKey = nil
+                    preObjReg = nil; preIdxReg = nil; preProp = nil; prePrivName = nil
                 }
                 let afterPreReg = fb.nextReg
                 try fetchIntoItem()
@@ -9602,14 +9449,8 @@ public final class JSCompiler {
                     fb.emit(Insn.propExt(atomId: pAtom, icIdx: pIc))
                 } else if let oReg = preObjReg, let iReg = preIdxReg {
                     fb.emit(Insn.abc(CH_OP_SET_ELEM, a: oReg, b: iReg, c: itemReg))
-                } else if let oReg = preObjReg, let mKey = prePrivKey {
-                    let tmpRet = try fb.allocReg()
-                    let base = try fb.allocContiguous(4)
-                    try emitExpr(.identifier("__ch_priv_set"), into: base, fb: fb)
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: oReg))
-                    try emitExpr(mKey, into: base &+ 2, fb: fb)
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 3, b: itemReg))
-                    fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: base, c: 3))
+                } else if let oReg = preObjReg, let pName = prePrivName {
+                    try emitPrivateWrite(pName, object: oReg, value: itemReg, fb: fb)
                 } else {
                     try emitStore(target: subT, valueReg: itemReg, fb: fb)
                 }

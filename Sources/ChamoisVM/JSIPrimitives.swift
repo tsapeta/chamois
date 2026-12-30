@@ -138,40 +138,47 @@ extension JSVM {
         let atomId = internAtom(atomKey)
 
         let mark = tempRoots.count
-        var descIdx = -1
+        var descIdx: Int? = nil
         if let desc = description {
             let sVal = try allocString(desc, oldGen: oldGen)
             descIdx = pushTempRoot(sVal)
         }
         defer { popTempRoots(to: mark) }
-
-        syncFromC()
-        let ptr = oldGen
-            ? try heap.allocOld(bytes: MemoryLayout<ChSymbolCell>.stride, roots: self)
-            : try heap.alloc(bytes: MemoryLayout<ChSymbolCell>.stride, roots: self)
-        syncToC()
-
-        let descPtr: HeapPtr32 = descIdx >= 0 ? (tempRoot(at: descIdx).asPtr ?? .null) : .null
-        let isOld = !heap.isInNursery(ptr.raw)
-        let cell = heap.rawPtr(ptr).assumingMemoryBound(to: ChSymbolCell.self)
-        cell.pointee.header = ChCellHeader(
-            kind: UInt8(CH_CELL_SYMBOL),
-            flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
-            aux: isRegistered ? 1 : 0,
-            extra: symId
+        let symVal = try allocSymbolCell(
+            atomId: atomId, aux: isRegistered ? CH_SYMBOL_REGISTERED : 0, extra: symId, descriptionRoot: descIdx, oldGen: oldGen
         )
-        cell.pointee.atomId = atomId
-        cell.pointee.descOff = descPtr.raw
-        if !descPtr.isNull {
-            heap.writeBarrier(container: ptr.raw, stored: .string(descPtr))
-        }
-        let symVal = JSValue.cell(ptr)
+        let isOld = symVal.asPtr.map { !heap.isInNursery($0.raw) } ?? false
         if isOld {
             oldSymbolByAtomId[atomId] = symVal
         } else {
             localSymbolByAtomId[atomId] = symVal
         }
         return symVal
+    }
+
+    /// A new symbol cell. The description is the string in the temporary root `descriptionRoot`.
+    func allocSymbolCell(atomId: UInt32, aux: UInt32, extra: UInt32, descriptionRoot: Int?, oldGen: Bool) throws -> JSValue {
+        syncFromC()
+        let ptr = oldGen
+            ? try heap.allocOld(bytes: MemoryLayout<ChSymbolCell>.stride, roots: self)
+            : try heap.alloc(bytes: MemoryLayout<ChSymbolCell>.stride, roots: self)
+        syncToC()
+
+        let descPtr: HeapPtr32 = descriptionRoot.flatMap { tempRoot(at: $0).asPtr } ?? .null
+        let isOld = !heap.isInNursery(ptr.raw)
+        let cell = heap.rawPtr(ptr).assumingMemoryBound(to: ChSymbolCell.self)
+        cell.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_SYMBOL),
+            flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+            aux: UInt16(aux),
+            extra: extra
+        )
+        cell.pointee.atomId = atomId
+        cell.pointee.descOff = descPtr.raw
+        if !descPtr.isNull {
+            heap.writeBarrier(container: ptr.raw, stored: .string(descPtr))
+        }
+        return .cell(ptr)
     }
 
     public func symbolFor(_ key: String) throws -> JSValue {
