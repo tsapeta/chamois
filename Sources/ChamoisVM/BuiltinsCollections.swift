@@ -2819,10 +2819,10 @@ extension JSVM {
         // slots (`ch_interp_coll_iter_order`). The kind is 0 = keys, 1 = values, 2 = entries.
         func iteratorAtoms(kindName: String) -> CollectionIteratorAtoms {
             CollectionIteratorAtoms(
-                target: internAtom("\(JSVM.internalPrefix)collIterTgt"),
-                orderLow: internAtom("\(JSVM.internalPrefix)collIterIdx"),
-                kind: internAtom("\(JSVM.internalPrefix)\(kindName)"),
-                orderHigh: internAtom("\(JSVM.internalPrefix)collIterIdxHigh")
+                target: internAtom(JSVM.collectionIteratorTargetAtomName),
+                orderLow: internAtom(JSVM.collectionIteratorOrderAtomName),
+                kind: internAtom(kindName),
+                orderHigh: internAtom(JSVM.collectionIteratorOrderHighAtomName)
             )
         }
         func iteratorShape(_ atoms: CollectionIteratorAtoms) -> UInt32 {
@@ -2830,8 +2830,8 @@ extension JSVM {
                 shapes.transitionAdd(from: shape, atomId: atom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
             }
         }
-        let mapIterAtoms = iteratorAtoms(kindName: "collMapIterKind")
-        let setIterAtoms = iteratorAtoms(kindName: "collSetIterKind")
+        let mapIterAtoms = iteratorAtoms(kindName: JSVM.mapIteratorKindAtomName)
+        let setIterAtoms = iteratorAtoms(kindName: JSVM.setIteratorKindAtomName)
         let finalMapIterShape = iteratorShape(mapIterAtoms)
         if activeRealmId == 0 { self.mapIterShapeId = finalMapIterShape }
         let finalSetIterShape = iteratorShape(setIterAtoms)

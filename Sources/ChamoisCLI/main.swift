@@ -159,16 +159,6 @@ func makeVM(options: CLIOptions, entryScriptName: String? = nil, forSnapshot: Bo
     }
     // eval and the Function constructors compile with the compiler that the CLI links.
     vm.dynamicCodeCompiler = .javaScript
-    vm.onConsoleLog = { line in
-        print(line)
-        ChamoisPlatform.flushStdout()
-    }
-    vm.onConsoleWarn = { line in
-        writeStderr("\(line)\n")
-    }
-    vm.onConsoleError = { line in
-        writeStderr("\(line)\n")
-    }
     let timers = try vm.withBoundary {
         let printFn = try vm.registerNativeFunction({ vm, _, args in
             let line = args.map { vm.toDisplayString($0) }.joined(separator: " ")
@@ -194,10 +184,48 @@ func makeVM(options: CLIOptions, entryScriptName: String? = nil, forSnapshot: Bo
         }
         return loop.timers
     }
+    connectConsole(of: vm)
     if let fuel = options.fuel {
         vm.setFuelBudget(fuel)
     }
     return (vm, timers)
+}
+
+/// Writes the lines of `console` to the standard streams, also those of workers. Call this after the installers, because
+/// they set the options of the workers.
+private func connectConsole(of vm: JSVM) {
+    vm.onConsoleLog = { line in
+        print(line)
+        ChamoisPlatform.flushStdout()
+    }
+    vm.onConsoleWarn = { line in
+        writeStderr("\(line)\n")
+    }
+    vm.onConsoleError = { line in
+        writeStderr("\(line)\n")
+    }
+    vm.keepsConsoleOutput = false
+    vm.consoleHasColors = { isError in isError ? ConsoleColors.standardError : ConsoleColors.standardOutput }
+    var options = JSWorkers.workerOptions(for: vm)
+    let attach = options.onAttachWorkerLoader
+    options.onAttachWorkerLoader = { worker, loader, context in
+        connectConsole(of: worker)
+        try attach?(worker, loader, context)
+    }
+    JSWorkers.setWorkerOptions(options, for: vm)
+}
+
+/// The rules of Node.js for the colors of `console`.
+private enum ConsoleColors {
+    static let standardOutput = isOn(fileDescriptor: 1)
+    static let standardError = isOn(fileDescriptor: 2)
+
+    private static func isOn(fileDescriptor: Int32) -> Bool {
+        func variable(_ name: String) -> String? { getenv(name).map { String(cString: $0) } }
+        if let force = variable("FORCE_COLOR") { return ["", "1", "2", "3", "true"].contains(force) }
+        let isOff = variable("NO_COLOR") ?? "" != "" || variable("NODE_DISABLE_COLORS") ?? "" != "" || variable("TERM") == "dumb"
+        return !isOff && ch_fd_isatty(fileDescriptor) != 0
+    }
 }
 
 func makeCLISnapshotHostBinder() -> DictionarySnapshotHostBinder {
@@ -233,16 +261,7 @@ func refreshCLIProcessGlobals(vm: JSVM, options: CLIOptions, entryScriptName: St
         if let th = options.jitThreshold { vm.jitThreshold = th }
         vm.jitEnabled = true
     }
-    vm.onConsoleLog = { line in
-        print(line)
-        ChamoisPlatform.flushStdout()
-    }
-    vm.onConsoleWarn = { line in
-        writeStderr("\(line)\n")
-    }
-    vm.onConsoleError = { line in
-        writeStderr("\(line)\n")
-    }
+    connectConsole(of: vm)
     try vm.withBoundary {
         let envIdx = vm.pushTempRoot(try makeEnvironmentObject(vm: vm))
         defer { vm.popTempRoots(to: envIdx) }
@@ -671,9 +690,7 @@ final class CLIModuleLoader {
 @discardableResult
 private func reportUncaughtErrors(of vm: JSVM) -> NodeUncaughtErrorHandler {
     if let handler = vm.uncaughtErrorHandler as? NodeUncaughtErrorHandler { return handler }
-    let handler = NodeUncaughtErrorHandler { vm, value in
-        (try? REPLInspector(vm: vm))?.format(value, useColor: false) ?? vm.toDisplayString(value)
-    }
+    let handler = NodeUncaughtErrorHandler()
     vm.uncaughtErrorHandler = handler
     return handler
 }
@@ -819,7 +836,7 @@ private func runSnapshotOnly(options: CLIOptions) throws {
     defer { withExtendedLifetime(mappedImages) {} }
     let result = try invokeSnapshotEntryIfPresent(vm: vm, timers: timers)
     if options.printResult {
-        print(vm.toDisplayString(result))
+        print(NodeBuiltins.consoleText(of: result, on: vm))
     }
     let exitCode = try NodeBuiltins.finishProcess(on: vm, timers: timers)
     if exitCode != 0 { ChamoisPlatform.exitProcess(exitCode) }
@@ -989,7 +1006,7 @@ private func runFile(path: String, options: CLIOptions) throws {
     }
 
     if options.printResult {
-        print(vm.toDisplayString(result))
+        print(NodeBuiltins.consoleText(of: result, on: vm))
     }
     let exitCode = try NodeBuiltins.finishProcess(on: vm, timers: timers)
     try finishProfilingIfEnabled(vm: vm, options: options)
@@ -1045,7 +1062,7 @@ private func runEval(code: String, options: CLIOptions) throws {
         onIdle: onIdle
     )
     if options.printResult {
-        print(vm.toDisplayString(result))
+        print(NodeBuiltins.consoleText(of: result, on: vm))
     }
     let exitCode = try NodeBuiltins.finishProcess(on: vm, timers: timers)
     try finishProfilingIfEnabled(vm: vm, options: options)

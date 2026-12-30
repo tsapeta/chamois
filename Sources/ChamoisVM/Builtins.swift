@@ -1019,37 +1019,13 @@ extension JSVM {
         // 4. console (log, info, debug, warn, error) and performance.now()
         let consolePtr = try allocObjectCell(inlineCap: 8, proto: objectProto, oldGen: true)
         let consoleObj = JSValue.object(consolePtr)
-        let consoleLogFn = try registerNativeFunction({ vm, _, args in
-            let line = args.map { vm.toDisplayString($0) }.joined(separator: " ")
-            vm.consoleOutput.append(line)
-            vm.onConsoleLog?(line)
-            return .undefined
-        }, name: "log", length: 0)
-        try setProperty(consoleObj, atomId: internAtom("log"), value: consoleLogFn)
-        try setProperty(consoleObj, atomId: internAtom("info"), value: try registerNativeFunction({ vm, _, args in
-            let line = args.map { vm.toDisplayString($0) }.joined(separator: " ")
-            vm.consoleOutput.append(line)
-            vm.onConsoleLog?(line)
-            return .undefined
-        }, name: "info", length: 0))
-        try setProperty(consoleObj, atomId: internAtom("debug"), value: try registerNativeFunction({ vm, _, args in
-            let line = args.map { vm.toDisplayString($0) }.joined(separator: " ")
-            vm.consoleOutput.append(line)
-            vm.onConsoleLog?(line)
-            return .undefined
-        }, name: "debug", length: 0))
-        try setProperty(consoleObj, atomId: internAtom("warn"), value: try registerNativeFunction({ vm, _, args in
-            let line = args.map { vm.toDisplayString($0) }.joined(separator: " ")
-            vm.consoleOutput.append(line)
-            (vm.onConsoleWarn ?? vm.onConsoleLog)?(line)
-            return .undefined
-        }, name: "warn", length: 0))
-        try setProperty(consoleObj, atomId: internAtom("error"), value: try registerNativeFunction({ vm, _, args in
-            let line = args.map { vm.toDisplayString($0) }.joined(separator: " ")
-            vm.consoleOutput.append(line)
-            (vm.onConsoleError ?? vm.onConsoleLog)?(line)
-            return .undefined
-        }, name: "error", length: 0))
+        for (name, level) in [("log", ConsoleLevel.log), ("info", .log), ("debug", .log), ("warn", .warn), ("error", .error)] {
+            let function = try registerNativeFunction({ vm, _, args in
+                vm.writeConsoleLine(args.map { vm.toDisplayString($0) }.joined(separator: " "), level: level)
+                return .undefined
+            }, name: name, length: 0)
+            try setProperty(consoleObj, atomId: internAtom(name), value: function)
+        }
         try setGlobal("console", consoleObj)
 
         let perfPtr = try allocObjectCell(inlineCap: 4, proto: objectProto, oldGen: true)
@@ -6563,7 +6539,7 @@ private func resolveRelativeIndex(_ d: Double, length: Int) -> Int {
     return t >= Double(length) ? length : Int(t)
 }
 
-private func jsParseInt(_ input: String, radixArg: Double) -> Double {
+func jsParseInt(_ input: String, radixArg: Double) -> Double {
     let trimmed = JSVM.trimJSWhitespaceStart(input)
     if trimmed.isEmpty { return .nan }
     let scalars = Array(trimmed.unicodeScalars)
@@ -6601,7 +6577,7 @@ private func jsParseInt(_ input: String, radixArg: Double) -> Double {
     return sawDigit ? sign * result : .nan
 }
 
-private func jsParseFloat(_ input: String) -> Double {
+func jsParseFloat(_ input: String) -> Double {
     let trimmed = JSVM.trimJSWhitespaceStart(input)
     if trimmed.isEmpty { return .nan }
     if trimmed.hasPrefix("Infinity") || trimmed.hasPrefix("+Infinity") { return .infinity }

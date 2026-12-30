@@ -1631,7 +1631,11 @@ public final class JSVM: GCRootVisitor {
     public var onConsoleLog: ((String) -> Void)?
     public var onConsoleWarn: ((String) -> Void)?
     public var onConsoleError: ((String) -> Void)?
+    /// The lines of all `console` functions. A host that runs for a long time turns this off with `keepsConsoleOutput`.
     public var consoleOutput: [String] = []
+    @_spi(ChamoisInternal) public var keepsConsoleOutput = true
+    /// Does the text of values in lines of `console.log` (or `console.error`, for true) have colors? Nil for never.
+    @_spi(ChamoisInternal) public var consoleHasColors: ((_ isError: Bool) -> Bool)?
     let vmStartUptimeNs: UInt64 = ChamoisPlatform.monotonicNanoseconds()
     let vmTimeOriginMs: Double = Date().timeIntervalSince1970 * 1000.0
 
@@ -6922,7 +6926,7 @@ public final class JSVM: GCRootVisitor {
 
     /// The frames for `Error.stack`, the last call first. With `below`, only the frames below the last call
     /// of this function (none, if it does not run now).
-    private func captureErrorStackFrames(below function: HeapPtr32? = nil) -> [LazyErrorStackFrame] {
+    func captureErrorStackFrames(below function: HeapPtr32? = nil) -> [LazyErrorStackFrame] {
         var frames: [LazyErrorStackFrame] = []
         guard let topFp = statePtr.pointee.fp else { return frames }
         frames.reserveCapacity(8)

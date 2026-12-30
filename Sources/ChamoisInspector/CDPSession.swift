@@ -1509,9 +1509,11 @@ public final class CDPSession: @unchecked Sendable {
 
     private func emitConsoleEvent(type: String, text: String) {
         guard runtimeEnabled else { return }
+        // The CLI writes values with colors when it runs in a terminal.
+        let plainText = text.contains("\u{1B}[") ? text.replacingOccurrences(of: "\u{1B}\\[[0-9;]*m", with: "", options: .regularExpression) : text
         broadcastEvent(method: "Runtime.consoleAPICalled", params: [
             "type": type,
-            "args": [["type": "string", "value": text]],
+            "args": [["type": "string", "value": plainText]],
             "executionContextId": executionContextId,
             "timestamp": Date().timeIntervalSince1970 * 1000.0,
         ])

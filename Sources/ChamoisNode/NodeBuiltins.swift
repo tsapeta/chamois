@@ -138,6 +138,7 @@ public enum NodeBuiltins {
             let bufferCtor = try NodeBuffer.ensureInstalled(on: vm, installGlobal: options.installGlobals)
             let bufPin = vm.pinRoot(bufferCtor)
             defer { vm.unpinRoot(bufPin) }
+            if options.installGlobals { try NodeConsole.install(on: vm, lazily: false) }
 
             if options.enableProcess {
                 _ = try NodeProcess.ensureInstalled(
@@ -179,6 +180,7 @@ public enum NodeBuiltins {
             try vm.defineLazyProperty(on: .object(vm.globalObject), name: "Buffer") { vm, _, _ in
                 try NodeBuffer.ensureInstalled(on: vm, installGlobal: false)
             }
+            try NodeConsole.install(on: vm, lazily: true)
             if options.enableProcess {
                 try NodeProcess.prepareLazily(on: vm, process: vm.tempRoot(at: mark))
                 try vm.defineLazyProperty(on: .object(vm.globalObject), name: "process") { vm, _, _ in
@@ -309,6 +311,19 @@ public enum NodeBuiltins {
         try NodeProcess.finishProcess(on: vm, timers: timers)
     }
 
+    /// The line that `console.log(value)` writes.
+    @_spi(ChamoisInternal)
+    public static func consoleText(of value: JSValue, on vm: JSVM) -> String {
+        let mark = vm.pushTempRoot(value)
+        defer { vm.popTempRoots(to: mark) }
+        do {
+            return try vm.withBoundary { String(decoding: try NodeConsole.text(mark..<mark + 1, isError: false, on: vm), as: UTF8.self) }
+        } catch {
+            _ = vm.takePendingExceptionValue()
+            return vm.toDisplayString(vm.tempRoot(at: mark))
+        }
+    }
+
     /// Returns all symbolic `snapshotKey` native functions registered by `ChamoisNode`.
     /// Merge these into a `DictionarySnapshotHostBinder` (or use `makeSnapshotHostBinder()`)
     /// when restoring `.chsnap` snapshots captured from VMs with `ChamoisNode` installed.
@@ -318,6 +333,7 @@ public enum NodeBuiltins {
         NodeBuffer.registerSnapshotFunctions(into: &map)
         NodeChildProcess.registerSnapshotFunctions(into: &map)
         NodeFS.registerSnapshotFunctions(into: &map)
+        NodeConsole.registerSnapshotFunctions(into: &map)
         NodeCrypto.registerSnapshotFunctions(into: &map)
         NodeEvents.registerSnapshotFunctions(into: &map)
         NodeModule.registerSnapshotFunctions(into: &map)
@@ -423,11 +439,17 @@ enum NodeHelper {
         let tMark = vm.pushTempRoot(target)
         defer { vm.popTempRoots(to: tMark) }
         let gFn = try vm.registerNativeFunction(getter, name: "get \(name)", length: 0, snapshotKey: snapshotKey)
-        let gIdx = vm.pushTempRoot(gFn)
+        try defineAccessor(on: tMark, name: name, getter: vm.pushTempRoot(gFn), isEnumerable: true, vm: vm)
+    }
+
+    /// Defines a configurable property with the functions at the temp roots `getter` and `setter`.
+    static func defineAccessor(on target: Int, name: String, getter: Int, setter: Int? = nil, isEnumerable: Bool = false, vm: JSVM) throws {
         let desc = JSValue.object(try vm.allocObjectCell(inlineCap: 4))
         let dIdx = vm.pushTempRoot(desc)
-        try vm.setProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("get"), value: vm.tempRoot(at: gIdx))
-        try vm.setProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("enumerable"), value: .bool(true))
+        defer { vm.popTempRoots(to: dIdx) }
+        try vm.setProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("get"), value: vm.tempRoot(at: getter))
+        if let setter { try vm.setProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("set"), value: vm.tempRoot(at: setter)) }
+        try vm.setProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("enumerable"), value: .bool(isEnumerable))
         try vm.setProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("configurable"), value: .bool(true))
         let objCtor = vm.getGlobal("Object")
         let oIdx = vm.pushTempRoot(objCtor)
@@ -438,7 +460,7 @@ enum NodeHelper {
         _ = try vm.call(
             vm.tempRoot(at: dfIdx),
             thisVal: vm.tempRoot(at: oIdx),
-            args: [vm.tempRoot(at: tMark), vm.tempRoot(at: nIdx), vm.tempRoot(at: dIdx)]
+            args: [vm.tempRoot(at: target), vm.tempRoot(at: nIdx), vm.tempRoot(at: dIdx)]
         )
     }
 

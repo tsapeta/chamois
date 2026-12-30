@@ -8,15 +8,11 @@ import ChamoisCore
 // @ref LLP 0007#uncaught-errors -- the order of the events is the order of Node.js
 @_spi(ChamoisInternal)
 public final class NodeUncaughtErrorHandler: UncaughtErrorHandler {
-    /// The text for a value that is not an error.
-    private let describe: (JSVM, JSValue) -> String
     /// The promise of the main module. Node.js ends the program when it is rejected, without the event
     /// `unhandledRejection`.
     private var mainPromise: HostRoot?
 
-    public init(describe: @escaping (JSVM, JSValue) -> String) {
-        self.describe = describe
-    }
+    public init() {}
 
     public func setMainPromise(_ promise: JSValue, on vm: JSVM) {
         if let mainPromise { vm.unpinRoot(mainPromise) }
@@ -69,16 +65,22 @@ public final class NodeUncaughtErrorHandler: UncaughtErrorHandler {
         }
         let display = vm.toDisplayString(vm.tempRoot(at: errorIdx))
         let (name, message, errorStack) = (text("name") ?? "Error", text("message") ?? display, text("stack") ?? display)
-        var description = "Uncaught " + (isRejection ? "(in promise) " : "") + (stack(of: vm.tempRoot(at: valueIdx), vm) ?? describe(vm, vm.tempRoot(at: valueIdx)))
-        var cause = vm.pushTempRoot(vm.tempRoot(at: valueIdx))
-        for _ in 0..<8 {
-            guard vm.tempRoot(at: cause).isObject else { break }
-            cause = vm.pushTempRoot(vm.getProperty(vm.tempRoot(at: cause), atomId: vm.internAtom("cause")))
-            guard let next = stack(of: vm.tempRoot(at: cause), vm) else { break }
-            description += "\n[cause]: " + next
-        }
+        let description = "Uncaught " + (isRejection ? "(in promise) " : "") + describe(vm, valueIdx)
         NodeProcess.emitExit(code: 1, on: vm)
         throw UncaughtScriptError(description: description, name: name, message: message, stack: errorStack)
+    }
+
+    /// The value as `util.inspect` shows it, with the colors of `console.error`.
+    private func describe(_ vm: JSVM, _ valueIdx: Int) -> String {
+        do {
+            var options = InspectOptions()
+            options.colors = vm.consoleHasColors?(true) ?? false
+            return String(decoding: try NodeInspector.text(at: valueIdx, on: vm, options: options), as: UTF8.self)
+        } catch {
+            // A function of the script threw an error.
+            _ = vm.takePendingExceptionValue()
+            return stack(of: vm.tempRoot(at: valueIdx), vm) ?? vm.toDisplayString(vm.tempRoot(at: valueIdx))
+        }
     }
 
     /// The property `stack` of an error, or `nil` for all other values.

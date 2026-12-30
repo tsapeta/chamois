@@ -116,7 +116,7 @@ struct UncaughtErrorTests {
         let vm = JSVM(nurseryBytes: nurseryBytes, oldSemiSpaceBytes: 8 * 1024 * 1024)
         let loop = try vm.installWebGlobals()
         if lazy { try NodeBuiltins.installLazily(on: vm) } else { try NodeBuiltins.install(on: vm) }
-        vm.uncaughtErrorHandler = NodeUncaughtErrorHandler { "value " + $0.toDisplayString($1) }
+        vm.uncaughtErrorHandler = NodeUncaughtErrorHandler()
         return (vm, loop)
     }
 
@@ -152,10 +152,13 @@ struct UncaughtErrorTests {
     func descriptions() throws {
         for (program, lines) in [
             ("throw new TypeError('one')", ["Uncaught TypeError: one", "    at main.js:1:1"]),
-            ("throw 5", ["Uncaught value 5"]),
-            ("Promise.reject({})", ["Uncaught (in promise) value [object Object]"]),
+            ("throw 5", ["Uncaught 5"]),
+            ("throw 'text'", ["Uncaught 'text'"]),
+            ("Promise.reject({ a: [1] })", ["Uncaught (in promise) { a: [ 1 ] }"]),
+            ("throw Object.assign(new Error('five'), { code: 'E5' })", ["Uncaught Error: five", "    at main.js:1:1 {", "  code: 'E5'", "}"]),
+            ("throw { [Symbol.for('nodejs.util.inspect.custom')]() { throw 1; } }", ["Uncaught [object Object]"]),
             ("(async function f() { throw new Error('two', { cause: new RangeError('three', { cause: 4 }) }); })()",
-             ["Uncaught (in promise) Error: two", "[cause]: RangeError: three"]),
+             ["Uncaught (in promise) Error: two", "  [cause]: RangeError: three", "    [cause]: 4"]),
         ] {
             let (vm, loop) = try makeVM()
             let error = try finish(vm, loop) { _ = try vm.evaluate(program, moduleName: "main.js") }

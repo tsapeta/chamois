@@ -2794,3 +2794,26 @@ extension JSVM {
         try defineBuiltin(.object(globalObject), name: "fetch", value: getRoot(fetchPin), attrs: .builtinMethod)
     }
 }
+
+// MARK: - Text of the objects
+
+// @ref LLP 0007#text-of-values -- the VM does not know these classes
+extension JSURLBox: InspectableHostObject {
+    var inspectedHostObject: InspectedHostObject { .url }
+}
+
+extension JSURLSearchParamsBox: InspectableHostObject {
+    var inspectedHostObject: InspectedHostObject { .searchParams(pairs.map { (name: $0.0, value: $0.1) }) }
+}
+
+extension JSHeadersBox: InspectableHostObject {
+    var inspectedHostObject: InspectedHostObject { .headers(entries) }
+}
+
+extension JSResponseBox: InspectableHostObject {
+    var inspectedHostObject: InspectedHostObject { .response }
+}
+
+extension JSRequestBox: InspectableHostObject {
+    var inspectedHostObject: InspectedHostObject { .request }
+}

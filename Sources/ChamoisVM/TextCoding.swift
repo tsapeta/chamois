@@ -353,3 +353,11 @@ extension JSVM {
         return try units[start...].withUnsafeBufferPointer { try allocStringFromUTF16($0.baseAddress, count: $0.count) }
     }
 }
+
+extension JSTextEncoderBox: InspectableHostObject {
+    var inspectedHostObject: InspectedHostObject { .textEncoder }
+}
+
+extension JSTextDecoderBox: InspectableHostObject {
+    var inspectedHostObject: InspectedHostObject { .textDecoder }
+}

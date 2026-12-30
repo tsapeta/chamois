@@ -116,8 +116,10 @@ enum NodeUtil {
         let o = { vm.tempRoot(at: mark) }
         try NodeHelper.setProp(on: o(), name: "TextEncoder", value: te, vm: vm)
         try NodeHelper.setProp(on: o(), name: "TextDecoder", value: td, vm: vm)
-        try NodeHelper.defineMethod(on: o(), name: "format", length: 1, snapshotKey: "chamois.node.util.format", vm: vm, utilFormatFn)
-        try NodeHelper.defineMethod(on: o(), name: "inspect", length: 1, snapshotKey: "chamois.node.util.inspect", vm: vm, utilInspectFn)
+        try NodeHelper.defineMethod(on: o(), name: "format", length: 1, snapshotKey: "chamois.node.util.format", vm: vm, formatFn)
+        try NodeHelper.defineMethod(on: o(), name: "formatWithOptions", length: 1, snapshotKey: "chamois.node.util.formatWithOptions", vm: vm, formatWithOptionsFn)
+        let inspect = try inspectFunction(on: vm)
+        try NodeHelper.setProp(on: o(), name: "inspect", value: inspect, vm: vm)
         let promFn = try NodeHelper.defineMethod(on: o(), name: "promisify", length: 1, snapshotKey: "chamois.node.util.promisify", vm: vm, utilPromisifyFn)
         let pIdx = vm.pushTempRoot(promFn)
         let customSym = try NodeHelper.symbolFor("nodejs.util.promisify.custom", vm: vm)
@@ -154,8 +156,7 @@ enum NodeUtil {
     }
 
     static func registerSnapshotFunctions(into map: inout [String: NativeFunction]) {
-        map["chamois.node.util.format"] = utilFormatFn
-        map["chamois.node.util.inspect"] = utilInspectFn
+        registerInspectSnapshotFunctions(into: &map)
         map["chamois.node.util.promisify"] = utilPromisifyFn
         map["chamois.node.util.callbackify"] = utilCallbackifyFn
         map["chamois.node.util.inherits"] = utilInheritsFn
@@ -464,87 +465,6 @@ enum NodeUtil {
             return { values: values, positionals: positionals };
         })
         """, moduleName: "<node:util:parseArgs>")
-    }
-
-    private nonisolated(unsafe) static let utilFormatFn: NativeFunction = { vm, _, args in
-        if args.isEmpty { return try vm.allocString("") }
-        var roots: [Int] = []
-        let mark = vm.pushTempRoot(args[0])
-        roots.append(mark)
-        for i in 1..<args.count { roots.append(vm.pushTempRoot(args[i])) }
-        defer { vm.popTempRoots(to: mark) }
-
-        let first = vm.tempRoot(at: roots[0])
-        guard first.isString, let fmt = vm.readString(first) else {
-            let parts = roots.map { vm.toDisplayString(vm.tempRoot(at: $0)) }
-            return try vm.allocString(parts.joined(separator: " "))
-        }
-        var out = ""
-        var argIdx = 1
-        let chars = Array(fmt)
-        var i = 0
-        while i < chars.count {
-            if chars[i] == "%" && i + 1 < chars.count {
-                let spec = chars[i + 1]
-                if spec == "%" {
-                    out.append("%")
-                    i += 2
-                    continue
-                }
-                if argIdx < roots.count {
-                    let v = vm.tempRoot(at: roots[argIdx])
-                    switch spec {
-                    case "s":
-                        out.append(try vm.toJSString(v))
-                        argIdx += 1; i += 2; continue
-                    case "d":
-                        out.append(vm.toDisplayString(.number(try vm.toNumberThrowing(v))))
-                        argIdx += 1; i += 2; continue
-                    case "i":
-                        let n = try vm.toNumberThrowing(v)
-                        out.append(n.isFinite ? vm.toDisplayString(.number(n.rounded(.towardZero))) : "NaN")
-                        argIdx += 1; i += 2; continue
-                    case "f":
-                        out.append(vm.toDisplayString(.number(try vm.toNumberThrowing(v))))
-                        argIdx += 1; i += 2; continue
-                    case "j":
-                        let jsonObj = vm.getGlobal("JSON")
-                        let jIdx = vm.pushTempRoot(jsonObj)
-                        let sFn = try vm.getPropertyThrowing(vm.tempRoot(at: jIdx), atomId: vm.internAtom("stringify"))
-                        let sfIdx = vm.pushTempRoot(sFn)
-                        if let res = try? vm.call(vm.tempRoot(at: sfIdx), thisVal: vm.tempRoot(at: jIdx), args: [vm.tempRoot(at: roots[argIdx])]),
-                           let s = vm.readString(res) {
-                            out.append(s)
-                        } else {
-                            out.append("[Circular]")
-                        }
-                        vm.popTempRoots(to: jIdx)
-                        argIdx += 1; i += 2; continue
-                    case "o", "O":
-                        out.append(vm.toDisplayString(v))
-                        argIdx += 1; i += 2; continue
-                    default:
-                        break
-                    }
-                }
-            }
-            out.append(chars[i])
-            i += 1
-        }
-        while argIdx < roots.count {
-            if !out.isEmpty { out.append(" ") }
-            out.append(vm.toDisplayString(vm.tempRoot(at: roots[argIdx])))
-            argIdx += 1
-        }
-        return try vm.allocString(out)
-    }
-
-    private nonisolated(unsafe) static let utilInspectFn: NativeFunction = { vm, _, args in
-        guard let v = args.first else { return try vm.allocString("undefined") }
-        if v.isString, let s = vm.readString(v) {
-            return try vm.allocString("'\(s)'")
-        }
-        return try vm.allocString(vm.toDisplayString(v))
     }
 
     private nonisolated(unsafe) static let utilPromisifyFn: NativeFunction = { vm, _, args in
@@ -1855,11 +1775,12 @@ enum NodeProcess {
     }
 
     private nonisolated(unsafe) static let processEmitWarningFn: NativeFunction = { vm, _, args in
-        let msg = args.first.map { vm.toDisplayString($0) } ?? "Warning"
-        if let warnHandler = vm.onConsoleWarn {
-            warnHandler("Warning: \(msg)")
-        }
+        warn(args.first.map { vm.toDisplayString($0) } ?? "Warning", on: vm)
         return .undefined
+    }
+
+    static func warn(_ message: String, on vm: JSVM) {
+        vm.onConsoleWarn?("Warning: \(message)")
     }
 
     private nonisolated(unsafe) static let processHrtimeFn: NativeFunction = { vm, _, args in
