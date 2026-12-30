@@ -11,10 +11,19 @@
 
 Own-property inline caches (`ChPic4`) compare only `obj->header.extra` (the `shapeId`) and then read or write slot `i` either inline (`i < header.aux`) or from the overflow array (`slots[i - header.aux]`).
 
-**Core invariant:** Every object carrying a given `shapeId` must place the exact same slot indices inline vs in overflow, even when objects are constructed with different inline capacities (1-to-2-property non-spread object literals allocate `inlineCap = 2`, `{}` allocates `inlineCap = 4`, `new F()` allocates `inlineCap = 8`, `JSON.parse` allocates one inline slot per key).
+**Core invariant:** Every object carrying a given `shapeId` must place the exact same slot indices inline vs in overflow, even when objects are constructed with different inline capacities (1-to-2-property non-spread object literals allocate `inlineCap = 2`, `{}` allocates `inlineCap = 4`, `new F()` allocates 8 to 64, `JSON.parse` allocates one inline slot per key).
 
 - Always call `ShapeTable.transitionAdd(from:atomId:inlineCap:)` with the target object's actual `header.aux`, or pass `ShapeTable.allInline` only when every object receiving that shape is guaranteed to store all slots inline.
 - Any path that assigns an existing shape directly (`Object.assign`, `JSON.parse` object templates, pre-built `JSRecord` shapes, class constructors) must uphold the same inline/overflow split.
+
+## Inline Slots of Constructors
+
+`ChFuncMeta.ctorInlineCap` is the number of inline slots of the objects that `new` makes when the function is `new.target`: a multiple of 4 from 8 (`CH_CTOR_INLINE_DEFAULT`) to 64 (`CH_CTOR_INLINE_MAX`). Properties past the inline slots are in the overflow array, which costs one more load for each read, and which most fast paths of AOT and JIT code do not know.
+
+- **First object:** The value is 0 before the first `new`. Then `ch_ctor_first_inline_cap` counts the names that the bytecode of the constructor and of its parent classes writes to `this` (`ch_ctor_scan_names`). Parsers, decoders, and stores often have only one object of a class, and it lives as long as the program.
+- **The count is a hint:** The scan follows `this` through registers and through the cell of a derived constructor. It does not follow jumps or calls. The code can be the shared stub of a function that no interpreter prepared yet (also when the function has native code): then `ops.ctorNames` scans the code of the module. It prepares nothing and runs no GC, so the callers keep their offsets.
+- **Later objects:** When a property goes to the overflow array while a constructor of the object runs, `ch_note_ctor_overflow` raises the value. It looks at the last 4 frames for a `new.target` whose `prototype` is the prototype of the object. So it also learns fields that a method, a parent function (`Parent.call(this)`), or `Object.defineProperty` in a helper adds.
+- **Zero is not a size:** Native code of AOT modules and the tail-call handlers read the field directly. For 0 they take the general path, which computes it. JIT code makes the object inline only for the value 8.
 
 ## Shared Property Store
 

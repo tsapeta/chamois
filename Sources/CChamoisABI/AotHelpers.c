@@ -206,7 +206,7 @@ static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_construct_generic_impl(
                         ChCallFrame *nxt = fp + 1;
                         uint64_t *base = fp->regs + nregs;
                         uint64_t *newRegs = base + extra;
-                        uint32_t cap = isDerived ? 0u : ch_ctor_inline_cap(cfm);
+                        uint32_t cap = isDerived ? 0u : ch_ctor_inline_cap(vm, cfm, clOff);
                         uint32_t objSize = isDerived ? 0u : (uint32_t)((sizeof(ChObjectCell) + (size_t)cap * 4u + 7u) & ~7u);
                         uint32_t objOff = vm->nurseryPtr;
                         if (__builtin_expect(nxt < vm->frameEnd &&

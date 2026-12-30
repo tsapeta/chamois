@@ -7211,23 +7211,14 @@ public final class JSVM: GCRootVisitor {
     func constructorInlineCap(_ newTarget: JSValue) -> UInt16 {
         guard newTarget.isClosure, let p = newTarget.asPtr, !p.isNull else { return UInt16(CH_CTOR_INLINE_DEFAULT) }
         guard let denseId = resolveDenseFnId(heap.rawPtr(p).load(as: ChCellHeader.self).extra) else { return UInt16(CH_CTOR_INLINE_DEFAULT) }
-        return UInt16(ch_ctor_inline_cap(funcMetaPtr.advanced(by: Int(denseId))))
+        let known = funcMetaPtr[Int(denseId)].ctorInlineCap
+        return known != 0 ? known : UInt16(ch_ctor_first_inline_cap(statePtr, p.raw))
     }
 
-    /// Called when a property add puts `slot` of `obj` in the overflow array. When the current frame
-    /// is the constructor that made `obj`, later objects from that new.target get enough inline
-    /// slots for it, so their property adds and reads stay on the inline PIC paths.
-    @inline(never)
+    /// Called when a property add puts `slot` of `obj` in the overflow array (see ch_note_ctor_overflow).
     func noteConstructorOverflow(_ obj: JSValue, slot: UInt32) {
-        guard let fp = statePtr.pointee.fp, fp.pointee.thisVal == obj.raw else { return }
-        let nt = JSValue(raw: fp.pointee.newTarget)
-        guard nt.isClosure, let p = nt.asPtr, !p.isNull else { return }
-        guard let denseId = resolveDenseFnId(heap.rawPtr(p).load(as: ChCellHeader.self).extra) else { return }
-        let fnId = Int(denseId)
-        let want = UInt16(min((Int(slot) + 4) & ~3, Int(CH_CTOR_INLINE_MAX)))
-        if funcMetaPtr[fnId].pad1 != 0 && want > funcMetaPtr[fnId].ctorInlineCap {
-            funcMetaPtr[fnId].ctorInlineCap = want
-        }
+        guard obj.isObject, let p = obj.asPtr, !p.isNull else { return }
+        ch_note_ctor_overflow(statePtr, p.raw, slot)
     }
 
     func funcFlagsWithoutMaterialize(_ fnId: Int) -> UInt8 {

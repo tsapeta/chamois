@@ -4289,8 +4289,8 @@ struct ChamoisTests {
 
     @Test("Constructors that add many properties give later objects enough inline slots")
     func constructorsSizeInlineSlotsFromEarlierObjects() throws {
-        // `new F()` starts with 8 inline slots. When the constructor adds a property past them, later
-        // objects from F get enough inline slots for that property (a multiple of 4, at most 64).
+        // The first `new F()` counts the fields that the code of F shows. When the constructor adds more properties,
+        // later objects from F get enough inline slots for them (a multiple of 4, at most 64).
         let script = ##"""
             var out = [];
             function Fiber(tag, key) {
@@ -4332,7 +4332,7 @@ struct ChamoisTests {
             moduleName: "ctor_inline_cap"
         )
 
-        // Fiber adds 22 properties: the first object overflows, later ones keep all 22 inline.
+        // Fiber adds 22 properties: all objects keep them inline.
         let vm = JSVM()
         _ = try vm.evaluate(script)
         for expr in ["new Fiber(9, 'k')", "Reflect.construct(Fiber, [9, 'k'])"] {
@@ -5295,8 +5295,8 @@ struct ChamoisTests {
     func setFastPathsScanOtherPICEntriesMatchNode() throws {
         // The interpreter set fast paths (L_set_prop and the store-item runs) also try PIC entries 1
         // to 3 when entry 0 has another shape (ch_interp_set_scan). The first object of a constructor
-        // with more than 8 properties has other shapes than the later ones, so sites that see it first
-        // keep it in entry 0. These cases cover own stores and adds on later entries, adds that must
+        // that calls a function for its properties past 8 has other shapes than the later ones, so sites
+        // that see it first keep it in entry 0. These cases cover own stores and adds on later entries, adds that must
         // check the prototype (a setter or a read-only property on another prototype), non-extensible
         // and frozen objects, and sites with more shapes than entries.
         let script = ##"""
@@ -5304,10 +5304,11 @@ struct ChamoisTests {
             function put(s) { out += s + ';'; }
             // The first Node keeps the properties past its 8 inline slots in its overflow array, so it has other
             // shapes than the Nodes made after it. Each site below sees it first, so it fills PIC entry 0.
-            function Node(t) {
+            function fields(t) {
               this.t = t; this.a = null; this.b = null; this.c = null; this.d = null; this.e = null;
               this.f = 0; this.g = 0; this.h = 0; this.i = 0; this.j = null; this.k = null; this.m = t;
             }
+            function Node(t) { fields.call(this, t); }
             var nodes = [];
             for (var n = 0; n < 40; n++) nodes.push(new Node(n));
             var log = '';

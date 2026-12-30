@@ -3301,7 +3301,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_leaf_call(CH_TC_PARAMS) {
                                 } else {
                                     ok = 0;
                                 }
-                                const uint32_t cap = ch_ctor_inline_cap(ctorFm);
+                                const uint32_t cap = ctorFm->ctorInlineCap; /* 0 before the first `new` */
                                 if (__builtin_expect(ok && s0 < cap && s1 < cap, 1)) {
                                     const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + (size_t)cap * 4u + 7u) & ~7u);
                                     const uint32_t savedNursery = vm->nurseryPtr;
@@ -4574,7 +4574,7 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_construct_leaf_miss(CH
     uint32_t protoOff;
     memcpy(&protoOff, cage + clOff + offsetof(ChClosureCell, env), 4);
     const uint32_t fnId = (uint32_t)(cfm - vm->funcs);
-    const uint32_t cap = ch_ctor_inline_cap(cfm);
+    const uint32_t cap = ch_ctor_inline_cap(vm, cfm, clOff);
     const ChCtorPlanEntry *plan = ch_interp_build_ctor_plan(vm, cage, cfm, fnId, protoOff, cap);
     if (__builtin_expect(plan != NULL, 1)) {
         uint64_t outObj;
@@ -4602,7 +4602,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_construct_leaf(CH_TC_PARAMS) {
     uint32_t protoOff;
     memcpy(&protoOff, cage + clOff + offsetof(ChClosureCell, env), 4);
     const uint32_t fnId = (uint32_t)(cfm - vm->funcs);
-    const uint32_t cap = ch_ctor_inline_cap(cfm);
+    const uint32_t cap = cfm->ctorInlineCap; /* 0 before the first `new`: no plan has it */
     const uint32_t cidx = ((protoOff >> 3) ^ fnId) & (CH_CTOR_PLAN_CACHE_SIZE - 1u);
     const ChCtorPlanEntry *plan = &vm->ctorPlanCache[cidx];
     if (__builtin_expect(plan->fnId != fnId || plan->protoOff != protoOff ||
@@ -4642,7 +4642,7 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_construct_apply_init_m
                           (uintptr_t)initFm->aotFn) != 0u, 0)) {
         CH_TC_TAIL(ch_tc_construct_slow);
     }
-    const uint32_t cap = ch_ctor_inline_cap(wfm);
+    const uint32_t cap = ch_ctor_inline_cap(vm, wfm, clOff);
     const uint8_t ilk = initFm->leafKind;
     if (ilk == CH_LEAF_CTOR_SET_PROPS || ilk == CH_LEAF_THIS_SET_PROP_ARG0 || ilk == CH_LEAF_THIS_SET_PROP_IMM) {
         const ChCtorPlanEntry *plan = ch_interp_build_ctor_plan(vm, cage, initFm, initFnId, protoOff, cap);
@@ -4696,7 +4696,12 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_construct_apply_init(CH_TC_PAR
                           (uintptr_t)initFm->aotFn) != 0u, 0)) {
         CH_TC_TAIL(ch_tc_construct_slow);
     }
-    const uint32_t cap = ch_ctor_inline_cap(wfm);
+    const uint32_t cap = wfm->ctorInlineCap;
+    if (__builtin_expect(cap == 0u, 0)) {
+        /* The first `new`. */
+        fp = (ChCallFrame *)wfm;
+        CH_TC_TAIL(ch_tc_construct_apply_init_miss);
+    }
     const uint8_t ilk = initFm->leafKind;
     if (__builtin_expect(ilk == CH_LEAF_CTOR_SET_PROPS ||
                          ilk == CH_LEAF_THIS_SET_PROP_ARG0 ||
@@ -4835,10 +4840,11 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_construct(CH_TC_PARAMS) {
     if (__builtin_expect((cfm->pad0 & CH_FUNC_FLAG_DERIVED_CTOR) != 0u, 0)) {
         instVal = CH_ETAG_UNDEFINED;
     } else {
-        const uint32_t cap = ch_ctor_inline_cap(cfm);
+        const uint32_t cap = cfm->ctorInlineCap;
         const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + (size_t)cap * 4u + 7u) & ~7u);
         const uint32_t objOff = vm->nurseryPtr;
-        if (__builtin_expect(objOff + objSize > vm->nurseryEnd, 0)) {
+        /* The slow path computes the capacity for the first `new`. */
+        if (__builtin_expect(cap == 0u || objOff + objSize > vm->nurseryEnd, 0)) {
             CH_TC_TAIL(ch_tc_construct_slow);
         }
         vm->nurseryPtr = objOff + objSize;

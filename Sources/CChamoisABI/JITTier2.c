@@ -3476,7 +3476,7 @@ static int t2_build_frame_ir(T2FrameBuilder *fb, const uint16_t *inArgs, uint32_
                         ccl.env >= vm->nurseryEnd) {
                         uint32_t ctorFnId = ccl.header.extra;
                         const ChFuncMeta *wfm = &vm->funcs[ctorFnId];
-                        uint32_t ctorCap = ch_ctor_inline_cap(wfm);
+                        uint32_t ctorCap = ch_ctor_inline_cap(vm, wfm, fb->peekSv[rb] & ~7u);
                         if ((wfm->pad0 & CH_FUNC_FLAG_DERIVED_CTOR) == 0u && ctorCap <= T2_MAX_VOBJ_SLOTS) {
                             uint32_t initIc = 0u, applyIc = 0u, fnProtoShape = 0u;
                             uint8_t returnsInit = 0u;
@@ -6956,7 +6956,7 @@ static void cg_emit_shared_subroutines(T2Cg *cg) {
         cg_fix(cg, 0u, e_cbz64_raw(b, 16u, 0), 1u, 1u, coldCtor);
         e_ldr16(b, 9u, 11u, (uint32_t)offsetof(ChFuncMeta, ctorInlineCap));
         e_cmp32_imm(b, 9u, CH_CTOR_INLINE_DEFAULT);
-        cg_fix(cg, 0u, e_bcond_raw(b, A64_HI, 0), 1u, 1u, coldCtor);
+        cg_fix(cg, 0u, e_bcond_raw(b, A64_NE, 0), 1u, 1u, coldCtor);
         e_ldr32(b, 14u, R_VM, (uint32_t)offsetof(ChVmState, aotDepth));
         e_cmp32_imm(b, 14u, CH_AOT_MAX_DEPTH);
         cg_fix(cg, 0u, e_bcond_raw(b, A64_HS, 0), 1u, 1u, coldCtor);

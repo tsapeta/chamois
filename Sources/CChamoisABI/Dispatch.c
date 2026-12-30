@@ -11363,7 +11363,7 @@ static int ch_interp_list_elems(const ChVmState *vm, uint64_t list, uint64_t *ds
  * caller applies the same kind, epoch, and prototype checks as for entry 0, so a found entry of
  * another kind or an old epoch goes to the general path. Sites that see more than one shape need
  * this: for example, the first object that a constructor makes keeps some properties in its overflow
- * array (see JSVM.noteConstructorOverflow), so it has other shapes than the objects made after it,
+ * array (see ch_note_ctor_overflow), so it has other shapes than the objects made after it,
  * and it can fill entry 0. Returns NULL when no entry has the shape. */
 static inline __attribute__((always_inline)) const ChPicEntry *ch_interp_set_scan(const ChPic4 *ic, uint32_t shape) {
     for (int i = 1; i < 4; i++) {
@@ -13273,7 +13273,7 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_construct_frame(ChVmStat
     if (nxt >= vm->frameEnd || newRegs + calleeRegs > vm->regEnd) return NULL;
 
     /* The callee is new.target here; its hint is even (8 or a multiple of 4). */
-    const uint32_t cap = ch_ctor_inline_cap(cfm);
+    const uint32_t cap = derived ? 0u : ch_ctor_inline_cap(vm, cfm, clOff);
     const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + (size_t)cap * 4u + 7u) & ~7u);
     uint32_t objOff = vm->nurseryPtr;
     if (derived) {
@@ -13355,7 +13355,7 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_reflect_construct_frame(
     if (fp + 1 >= vm->frameEnd || base >= vm->regEnd) return NULL;
 
     const uint32_t ntDenseId = ch_resolve_dense_fn_id(vm, nt.header.extra);
-    const uint32_t objCap = ntDenseId != UINT32_MAX ? ch_ctor_inline_cap(&vm->funcs[ntDenseId]) : CH_CTOR_INLINE_DEFAULT;
+    const uint32_t objCap = !derived && ntDenseId != UINT32_MAX ? ch_ctor_inline_cap(vm, &vm->funcs[ntDenseId], ntOff) : CH_CTOR_INLINE_DEFAULT;
     const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + (size_t)objCap * 4u + 7u) & ~7u);
     uint32_t objOff = vm->nurseryPtr;
     if (derived) {
@@ -19508,162 +19508,171 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
     }
 }
 
+/* The first word of the instruction at `pc` as the compiler wrote it, for code that chamois_interp_fuse and the handlers
+ * changed. *outOp gets its opcode. */
+static uint32_t ch_interp_canon_word(const uint32_t *src, uint32_t pc, uint32_t codeLen, uint32_t *outOp) {
+    uint32_t w = src[pc];
+    uint32_t op = OP_OF(w);
+    if (pc == 0 && op == CH_XOP_FUSE_ENTRY) {
+        w = src[codeLen];
+        op = OP_OF(w);
+    }
+    uint32_t canonOp = op;
+    uint32_t outW = w;
+    if (op >= CH_OP_COUNT) {
+        if (op >= CH_XOP_LT_JF && op <= CH_XOP_STRICT_NEQ_JF) {
+            canonOp = CH_OP_LT + (op - CH_XOP_LT_JF);
+            outW = (w & ~0xffu) | canonOp;
+        } else if (op >= CH_XOP_LT_JT && op <= CH_XOP_STRICT_NEQ_JT) {
+            canonOp = CH_OP_LT + (op - CH_XOP_LT_JT);
+            outW = (w & ~0xffu) | canonOp;
+        } else if (op == CH_XOP_INC_JMP || (op >= CH_XOP_INC_LOOP_KI_LT && op <= CH_XOP_INC_LOOP_UPVAL_LE)) {
+            canonOp = CH_OP_INC_REG;
+            outW = (w & 0xff00u) | canonOp;
+        } else if (op == CH_XOP_NEW_OBJECT_PROPS || op == CH_XOP_STEP_RESULT) {
+            canonOp = CH_OP_NEW_OBJECT;
+            outW = (w & 0xffff00u) | canonOp;
+        } else if (op == CH_XOP_UNDEF_PROLOGUE) {
+            canonOp = CH_OP_LOAD_IMM;
+            outW = (w & 0xff00u) | canonOp;
+        } else if ((op >= CH_XOP_KI_ADD && op <= CH_XOP_KI_USHR) ||
+                   (op >= CH_XOP_KI_LT_JF && op <= CH_XOP_KI_STRICT_NEQ_JF) ||
+                   op == CH_XOP_KI_SET_PROP || op == CH_XOP_KI_STRICT_EQ_JT ||
+                   op == CH_XOP_KI_ARRAY_PUSH || op == CH_XOP_KI_GET_ELEM ||
+                   op == CH_XOP_KI_AND_SHL || op == CH_XOP_KI_SHR_ADD) {
+            canonOp = CH_OP_LOAD_INT;
+            outW = (w & ~0xffu) | canonOp;
+        } else if ((op >= CH_XOP_KC_ADD && op <= CH_XOP_KC_BIT_XOR) ||
+                   (op >= CH_XOP_KC_LT_JF && op <= CH_XOP_KC_STRICT_NEQ_JF) ||
+                   op == CH_XOP_KC_ARRAY_PUSH || op == CH_XOP_KC_AND_SET_ELEM) {
+            canonOp = CH_OP_LOAD_CONST;
+            outW = (w & ~0xffu) | canonOp;
+        } else {
+            switch (op) {
+                case CH_XOP_GET_PROP2:
+                case CH_XOP_GET_PROP2_ADD:
+                case CH_XOP_GET_PROP2_SUB:
+                case CH_XOP_GET_PROP2_MUL:
+                case CH_XOP_GET_PROP_MUL:
+                case CH_XOP_GET_PROP_MEGA:
+                case CH_XOP_GET_PROP_PRIM:
+                case CH_XOP_GET_PROP_PROTO:
+                case CH_XOP_GET_PROP_NULLISH_JMP:
+                    canonOp = CH_OP_GET_PROP; break;
+                case CH_XOP_CALL_METHOD_MEGA:
+                case CH_XOP_CALL_METHOD_JSI:
+                case CH_XOP_CALL_METHOD_BUILTIN:
+                case CH_XOP_CALL_METHOD_BUILTIN_DEAD:
+                case CH_XOP_CALL_METHOD_PROMISE_RESOLVE:
+                case CH_XOP_CALL_METHOD_MAP_GET:
+                case CH_XOP_CALL_METHOD_MAP_SET:
+                case CH_XOP_CALL_METHOD_STATIC:
+                case CH_XOP_CALL_METHOD_LEAF:
+                case CH_XOP_CALL_METHOD_POLY:
+                case CH_XOP_CALL_APPLY_LAZY_ARGS:
+                    canonOp = CH_OP_CALL_METHOD; break;
+                case CH_XOP_CALL_BUILTIN:
+                case CH_XOP_CALL_ASYNC:
+                case CH_XOP_FOR_OF_START:
+                    canonOp = CH_OP_CALL; break;
+                case CH_XOP_CALL_THIS_BUILTIN:
+                    canonOp = CH_OP_CALL_THIS; break;
+                case CH_XOP_GET_ELEM_BYVAL:
+                case CH_XOP_GET_ELEM_TYPED:
+                case CH_XOP_GET_ELEM_STR:
+                case CH_XOP_GET_ELEM_SYMBOL:
+                case CH_XOP_GET_ELEM_ARGS:
+                case CH_XOP_GET_ELEM_ADD:
+                case CH_XOP_GET_ELEM_KI_AND:
+                    canonOp = CH_OP_GET_ELEM; break;
+                case CH_XOP_GET_LENGTH_ARGS:
+                    canonOp = CH_OP_GET_LENGTH; break;
+                case CH_XOP_LOAD_LAZY_ARGS:
+                    canonOp = CH_OP_LOAD_ARGUMENTS; break;
+                case CH_XOP_SET_ELEM_BYVAL:
+                case CH_XOP_SET_ELEM_SYMBOL:
+                case CH_XOP_SET_ELEM_MOVE:
+                    canonOp = CH_OP_SET_ELEM; break;
+                case CH_XOP_ADD_MOVE:
+                case CH_XOP_ADD_STR3:
+                    canonOp = CH_OP_ADD; break;
+                case CH_XOP_SUB_MOVE: canonOp = CH_OP_SUB; break;
+                case CH_XOP_MUL_MOVE:
+                case CH_XOP_MUL_ADD:
+                case CH_XOP_MUL_ADD_MUL:
+                case CH_XOP_MUL2_ADD:
+                    canonOp = CH_OP_MUL; break;
+                case CH_XOP_MV_SET_PROP:
+                case CH_XOP_ITER_MOVE3:
+                case CH_XOP_ITER_MOVE2:
+                case CH_XOP_MOVE_RET:
+                case CH_XOP_MOVE2:
+                case CH_XOP_MOVE_CALL:
+                case CH_XOP_MOVE_CALL_METHOD:
+                case CH_XOP_MV_ARRAY_PUSH:
+                case CH_XOP_POSTINC_GET_ELEM:
+                case CH_XOP_POSTINC_GET_ELEM_KI_SHR:
+                case CH_XOP_MOVE_GET_ELEM:
+                case CH_XOP_POSTINC:
+                    canonOp = CH_OP_MOVE; break;
+                case CH_XOP_IMM_SET_PROP:
+                case CH_XOP_IMM_STRICT_JMP:
+                case CH_XOP_IMM_NULLISH_JMP:
+                case CH_XOP_IMM_RET:
+                case CH_XOP_IMM_ARRAY_PUSH:
+                    canonOp = CH_OP_LOAD_IMM; break;
+                case CH_XOP_STR_SET_PROP:
+                case CH_XOP_STR_ARRAY_PUSH:
+                    canonOp = CH_OP_LOAD_STR; break;
+                case CH_XOP_TYPEOF_IS:
+                case CH_XOP_TYPEOF_IS_JMP:
+                    canonOp = CH_OP_TYPEOF; break;
+                case CH_XOP_NEW_CLOSURE_UPVALS:
+                    canonOp = CH_OP_NEW_CLOSURE; break;
+                case CH_XOP_ITER_STEP:
+                case CH_XOP_ITER_STEP_IMM:
+                case CH_XOP_ITER_STEP_NOT:
+                    canonOp = CH_OP_CALL; break;
+                case CH_XOP_LEAVE_TRY_JMP:
+                    canonOp = CH_OP_LEAVE_TRY; break;
+                case CH_XOP_FOR_OF_NEXT:
+                    *outOp = CH_OP_LEAVE_TRY;
+                    return CH_OP_LEAVE_TRY;
+                case CH_XOP_UPVAL_LOAD_CELL:
+                case CH_XOP_UPVAL_STORE_CELL:
+                case CH_XOP_UPVAL_GET_ELEM:
+                case CH_XOP_UPVAL_SET_ELEM:
+                case CH_XOP_STEP_RESUME:
+                case CH_XOP_STEP_SAVE:
+                    canonOp = CH_OP_GET_UPVAL; break;
+                case CH_XOP_INC_GET_ELEM:
+                case CH_XOP_INC_GET_ELEM_ADD:
+                    canonOp = CH_OP_INC_REG; break;
+                case CH_XOP_DEC_KI_GE_JF:
+                case CH_XOP_DEC_KI_GT_JF:
+                    canonOp = CH_OP_DEC_REG; break;
+                case CH_XOP_JMP_DEC_LOOP_GE:
+                case CH_XOP_JMP_DEC_LOOP_GT:
+                    canonOp = CH_OP_JMP; break;
+                case CH_XOP_THIS_GET_PROP:
+                case CH_XOP_THIS_SET_PROP:
+                case CH_XOP_THIS_CALL_METHOD:
+                    canonOp = CH_OP_LOAD_THIS; break;
+                default:
+                    canonOp = CH_OP_NOP; break;
+            }
+            outW = (w & ~0xffu) | canonOp;
+        }
+    }
+    *outOp = canonOp;
+    return outW;
+}
+
 void chamois_interp_unfuse_copy(const uint32_t *src, uint32_t *dst, uint32_t codeLen) {
     uint32_t pc = 0;
     while (pc < codeLen) {
-        uint32_t w = src[pc];
-        uint32_t op = OP_OF(w);
-        if (pc == 0 && op == CH_XOP_FUSE_ENTRY) {
-            w = src[codeLen];
-            op = OP_OF(w);
-        }
-        uint32_t canonOp = op;
-        uint32_t outW = w;
-        if (op >= CH_OP_COUNT) {
-            if (op >= CH_XOP_LT_JF && op <= CH_XOP_STRICT_NEQ_JF) {
-                canonOp = CH_OP_LT + (op - CH_XOP_LT_JF);
-                outW = (w & ~0xffu) | canonOp;
-            } else if (op >= CH_XOP_LT_JT && op <= CH_XOP_STRICT_NEQ_JT) {
-                canonOp = CH_OP_LT + (op - CH_XOP_LT_JT);
-                outW = (w & ~0xffu) | canonOp;
-            } else if (op == CH_XOP_INC_JMP || (op >= CH_XOP_INC_LOOP_KI_LT && op <= CH_XOP_INC_LOOP_UPVAL_LE)) {
-                canonOp = CH_OP_INC_REG;
-                outW = (w & 0xff00u) | canonOp;
-            } else if (op == CH_XOP_NEW_OBJECT_PROPS || op == CH_XOP_STEP_RESULT) {
-                canonOp = CH_OP_NEW_OBJECT;
-                outW = (w & 0xffff00u) | canonOp;
-            } else if (op == CH_XOP_UNDEF_PROLOGUE) {
-                canonOp = CH_OP_LOAD_IMM;
-                outW = (w & 0xff00u) | canonOp;
-            } else if ((op >= CH_XOP_KI_ADD && op <= CH_XOP_KI_USHR) ||
-                       (op >= CH_XOP_KI_LT_JF && op <= CH_XOP_KI_STRICT_NEQ_JF) ||
-                       op == CH_XOP_KI_SET_PROP || op == CH_XOP_KI_STRICT_EQ_JT ||
-                       op == CH_XOP_KI_ARRAY_PUSH || op == CH_XOP_KI_GET_ELEM ||
-                       op == CH_XOP_KI_AND_SHL || op == CH_XOP_KI_SHR_ADD) {
-                canonOp = CH_OP_LOAD_INT;
-                outW = (w & ~0xffu) | canonOp;
-            } else if ((op >= CH_XOP_KC_ADD && op <= CH_XOP_KC_BIT_XOR) ||
-                       (op >= CH_XOP_KC_LT_JF && op <= CH_XOP_KC_STRICT_NEQ_JF) ||
-                       op == CH_XOP_KC_ARRAY_PUSH || op == CH_XOP_KC_AND_SET_ELEM) {
-                canonOp = CH_OP_LOAD_CONST;
-                outW = (w & ~0xffu) | canonOp;
-            } else {
-                switch (op) {
-                    case CH_XOP_GET_PROP2:
-                    case CH_XOP_GET_PROP2_ADD:
-                    case CH_XOP_GET_PROP2_SUB:
-                    case CH_XOP_GET_PROP2_MUL:
-                    case CH_XOP_GET_PROP_MUL:
-                    case CH_XOP_GET_PROP_MEGA:
-                    case CH_XOP_GET_PROP_PRIM:
-                    case CH_XOP_GET_PROP_PROTO:
-                    case CH_XOP_GET_PROP_NULLISH_JMP:
-                        canonOp = CH_OP_GET_PROP; break;
-                    case CH_XOP_CALL_METHOD_MEGA:
-                    case CH_XOP_CALL_METHOD_JSI:
-                    case CH_XOP_CALL_METHOD_BUILTIN:
-                    case CH_XOP_CALL_METHOD_BUILTIN_DEAD:
-                    case CH_XOP_CALL_METHOD_PROMISE_RESOLVE:
-                    case CH_XOP_CALL_METHOD_MAP_GET:
-                    case CH_XOP_CALL_METHOD_MAP_SET:
-                    case CH_XOP_CALL_METHOD_STATIC:
-                    case CH_XOP_CALL_METHOD_LEAF:
-                    case CH_XOP_CALL_METHOD_POLY:
-                    case CH_XOP_CALL_APPLY_LAZY_ARGS:
-                        canonOp = CH_OP_CALL_METHOD; break;
-                    case CH_XOP_CALL_BUILTIN:
-                    case CH_XOP_CALL_ASYNC:
-                    case CH_XOP_FOR_OF_START:
-                        canonOp = CH_OP_CALL; break;
-                    case CH_XOP_CALL_THIS_BUILTIN:
-                        canonOp = CH_OP_CALL_THIS; break;
-                    case CH_XOP_GET_ELEM_BYVAL:
-                    case CH_XOP_GET_ELEM_TYPED:
-                    case CH_XOP_GET_ELEM_STR:
-                    case CH_XOP_GET_ELEM_SYMBOL:
-                    case CH_XOP_GET_ELEM_ARGS:
-                    case CH_XOP_GET_ELEM_ADD:
-                    case CH_XOP_GET_ELEM_KI_AND:
-                        canonOp = CH_OP_GET_ELEM; break;
-                    case CH_XOP_GET_LENGTH_ARGS:
-                        canonOp = CH_OP_GET_LENGTH; break;
-                    case CH_XOP_LOAD_LAZY_ARGS:
-                        canonOp = CH_OP_LOAD_ARGUMENTS; break;
-                    case CH_XOP_SET_ELEM_BYVAL:
-                    case CH_XOP_SET_ELEM_SYMBOL:
-                    case CH_XOP_SET_ELEM_MOVE:
-                        canonOp = CH_OP_SET_ELEM; break;
-                    case CH_XOP_ADD_MOVE:
-                    case CH_XOP_ADD_STR3:
-                        canonOp = CH_OP_ADD; break;
-                    case CH_XOP_SUB_MOVE: canonOp = CH_OP_SUB; break;
-                    case CH_XOP_MUL_MOVE:
-                    case CH_XOP_MUL_ADD:
-                    case CH_XOP_MUL_ADD_MUL:
-                    case CH_XOP_MUL2_ADD:
-                        canonOp = CH_OP_MUL; break;
-                    case CH_XOP_MV_SET_PROP:
-                    case CH_XOP_ITER_MOVE3:
-                    case CH_XOP_ITER_MOVE2:
-                    case CH_XOP_MOVE_RET:
-                    case CH_XOP_MOVE2:
-                    case CH_XOP_MOVE_CALL:
-                    case CH_XOP_MOVE_CALL_METHOD:
-                    case CH_XOP_MV_ARRAY_PUSH:
-                    case CH_XOP_POSTINC_GET_ELEM:
-                    case CH_XOP_POSTINC_GET_ELEM_KI_SHR:
-                    case CH_XOP_MOVE_GET_ELEM:
-                    case CH_XOP_POSTINC:
-                        canonOp = CH_OP_MOVE; break;
-                    case CH_XOP_IMM_SET_PROP:
-                    case CH_XOP_IMM_STRICT_JMP:
-                    case CH_XOP_IMM_NULLISH_JMP:
-                    case CH_XOP_IMM_RET:
-                    case CH_XOP_IMM_ARRAY_PUSH:
-                        canonOp = CH_OP_LOAD_IMM; break;
-                    case CH_XOP_STR_SET_PROP:
-                    case CH_XOP_STR_ARRAY_PUSH:
-                        canonOp = CH_OP_LOAD_STR; break;
-                    case CH_XOP_TYPEOF_IS:
-                    case CH_XOP_TYPEOF_IS_JMP:
-                        canonOp = CH_OP_TYPEOF; break;
-                    case CH_XOP_NEW_CLOSURE_UPVALS:
-                        canonOp = CH_OP_NEW_CLOSURE; break;
-                    case CH_XOP_ITER_STEP:
-                    case CH_XOP_ITER_STEP_IMM:
-                    case CH_XOP_ITER_STEP_NOT:
-                        canonOp = CH_OP_CALL; break;
-                    case CH_XOP_LEAVE_TRY_JMP:
-                        canonOp = CH_OP_LEAVE_TRY; break;
-                    case CH_XOP_FOR_OF_NEXT:
-                        dst[pc++] = CH_OP_LEAVE_TRY;
-                        continue;
-                    case CH_XOP_UPVAL_LOAD_CELL:
-                    case CH_XOP_UPVAL_STORE_CELL:
-                    case CH_XOP_UPVAL_GET_ELEM:
-                    case CH_XOP_UPVAL_SET_ELEM:
-                    case CH_XOP_STEP_RESUME:
-                    case CH_XOP_STEP_SAVE:
-                        canonOp = CH_OP_GET_UPVAL; break;
-                    case CH_XOP_INC_GET_ELEM:
-                    case CH_XOP_INC_GET_ELEM_ADD:
-                        canonOp = CH_OP_INC_REG; break;
-                    case CH_XOP_DEC_KI_GE_JF:
-                    case CH_XOP_DEC_KI_GT_JF:
-                        canonOp = CH_OP_DEC_REG; break;
-                    case CH_XOP_JMP_DEC_LOOP_GE:
-                    case CH_XOP_JMP_DEC_LOOP_GT:
-                        canonOp = CH_OP_JMP; break;
-                    case CH_XOP_THIS_GET_PROP:
-                    case CH_XOP_THIS_SET_PROP:
-                    case CH_XOP_THIS_CALL_METHOD:
-                        canonOp = CH_OP_LOAD_THIS; break;
-                    default:
-                        canonOp = CH_OP_NOP; break;
-                }
-                outW = (w & ~0xffu) | canonOp;
-            }
-        }
+        uint32_t canonOp;
+        const uint32_t outW = ch_interp_canon_word(src, pc, codeLen, &canonOp);
         dst[pc] = outW;
         const uint32_t nwords = ch_interp_insn_words(canonOp, outW);
         for (uint32_t k = 1u; k < nwords && pc + k < codeLen; k++) {
@@ -19671,6 +19680,108 @@ void chamois_interp_unfuse_copy(const uint32_t *src, uint32_t *dst, uint32_t cod
         }
         pc += nwords;
     }
+}
+
+/* It follows `this` through registers and one cell, in the order of the code and without its jumps: the count is a hint.
+ * `this` is in a cell when an arrow function uses it, and in each derived constructor, where the call
+ * `__ch_bind_this(cell, value)` after super() writes the cell and returns `this`. The code can be of a function that no
+ * verifier read yet. */
+uint32_t ch_ctor_scan_names(const uint32_t *code, uint32_t codeLen, const uint32_t *atomMap, ChCtorName *names, uint32_t count) {
+    uint64_t isThis[4] = { 0, 0, 0, 0 };
+    uint32_t thisCell = UINT32_MAX;
+    int binds = 0; /* the call of __ch_bind_this is next */
+    uint8_t copyOf[256];
+    for (uint32_t i = 0; i < 256u; i++) copyOf[i] = (uint8_t)i;
+    for (uint32_t pc = 0; pc < codeLen && count < CH_CTOR_INLINE_MAX;) {
+        uint32_t op;
+        const uint32_t w = ch_interp_canon_word(code, pc, codeLen, &op);
+        const uint32_t a = A_OF(w), b = B_OF(w);
+        const uint64_t bit = UINT64_C(1) << (a & 63u);
+        const int bIsThis = (isThis[b >> 6] >> (b & 63u)) & 1u;
+        int writesThis = 0;
+        switch (op) {
+            case CH_OP_LOAD_THIS:
+                writesThis = 1;
+                break;
+            case CH_OP_SUPER_INIT:
+                writesThis = 1;
+                binds = 1;
+                break;
+            case CH_OP_MOVE:
+                writesThis = bIsThis;
+                copyOf[a] = copyOf[b];
+                break;
+            case CH_OP_NEW_CELL:
+                if (bIsThis) thisCell = a;
+                break;
+            case CH_OP_LOAD_CELL:
+                writesThis = b == thisCell;
+                break;
+            case CH_OP_STORE_CELL:
+                if (bIsThis) thisCell = a;
+                goto next;
+            case CH_OP_CALL: {
+                const uint32_t value = (b + 2u) & 255u;
+                if (!binds || C_OF(w) != 2u || ((isThis[value >> 6] >> (value & 63u)) & 1u) == 0u) break;
+                binds = 0;
+                thisCell = copyOf[(b + 1u) & 255u];
+                writesThis = 1;
+                break;
+            }
+            case CH_OP_SET_PROP: {
+                if ((isThis[a >> 6] & bit) == 0u || pc + 1u >= codeLen) goto next;
+                const uint32_t atomId = code[pc + 1u] & 0xffffu;
+                uint32_t i = 0;
+                while (i < count && (names[i].atomId != atomId || names[i].atomMap != atomMap)) i++;
+                if (i == count) names[count++] = (ChCtorName){ atomMap, atomId };
+                goto next;
+            }
+            case CH_OP_NOP: case CH_OP_JMP: case CH_OP_JMP_FALSE: case CH_OP_JMP_TRUE:
+            case CH_OP_SET_ELEM: case CH_OP_ARRAY_PUSH: case CH_OP_SET_CL_UPVAL: case CH_OP_SET_GLOBAL:
+            case CH_OP_RET: case CH_OP_THROW: case CH_OP_ENTER_TRY: case CH_OP_LEAVE_TRY: case CH_OP_SET_PROTO:
+            case CH_OP_SWITCH_INT: case CH_OP_SWITCH_STR:
+                goto next;
+            default:
+                break;
+        }
+        if (op != CH_OP_MOVE) copyOf[a] = (uint8_t)a;
+        if (writesThis) isThis[a >> 6] |= bit;
+        else isThis[a >> 6] &= ~bit;
+    next:
+        pc += ch_interp_insn_words(op, w);
+    }
+    return count;
+}
+
+// @ref LLP 0003#inline-slots-of-constructors -- the first object of a class often lives as long as the program
+uint32_t ch_ctor_first_inline_cap(ChVmState *vm, uint32_t newTargetOff) {
+    const uint8_t *const cage = vm->cageBase;
+    ChCtorName names[CH_CTOR_INLINE_MAX];
+    uint32_t count = 0;
+    ChFuncMeta *target = NULL;
+    /* The parent classes run too, and they made their functions ready before the base class makes the object. */
+    for (uint32_t off = newTargetOff, depth = 0; off != 0u && depth < 32u; depth++) {
+        ChClosureCell cl;
+        memcpy(&cl, cage + off, sizeof(cl));
+        if (cl.header.kind != CH_CELL_CLOSURE) break;
+        const uint32_t fnId = ch_resolve_dense_fn_id(vm, cl.header.extra);
+        if (fnId == UINT32_MAX) break;
+        ChFuncMeta *const fm = &vm->funcs[fnId];
+        if (target == NULL) target = fm;
+        const int derived = (fm->pad0 & CH_FUNC_FLAG_DERIVED_CTOR) != 0u;
+        /* Each write has an inline cache of its own. */
+        if (derived || depth > 0u || fm->numIcs > CH_CTOR_INLINE_DEFAULT) {
+            /* A function that never ran in the interpreter has no code here, also when it has native code. */
+            count = fm->code == NULL || fm->code == chamois_interp_prep_stub_ptr()
+                ? vm->ops.ctorNames(vm, fnId, names, count)
+                : ch_ctor_scan_names(fm->code, fm->codeLen, fm->atomMap, names, count);
+        }
+        if (!derived || cl.pad == 0u) break;
+        memcpy(&off, cage + cl.pad + offsetof(ChObjectCell, proto), 4);
+    }
+    const uint32_t cap = count <= CH_CTOR_INLINE_DEFAULT ? CH_CTOR_INLINE_DEFAULT : (count + 3u) & ~3u;
+    if (target != NULL && target->pad1 != 0u) target->ctorInlineCap = (uint16_t)cap;
+    return cap;
 }
 
 /*
@@ -19956,7 +20067,7 @@ static int32_t ch_aot_construct_closure(ChVmState *vm, ChCallFrame *fp, uint64_t
     uint64_t thisObj = CH_ETAG_UNDEFINED;
     if (!derived) {
         const uint32_t ntDenseId = ch_resolve_dense_fn_id(vm, nt.header.extra);
-        const uint32_t cap = ntDenseId != UINT32_MAX ? ch_ctor_inline_cap(&vm->funcs[ntDenseId]) : CH_CTOR_INLINE_DEFAULT;
+        const uint32_t cap = ntDenseId != UINT32_MAX ? ch_ctor_inline_cap(vm, &vm->funcs[ntDenseId], ntOff) : CH_CTOR_INLINE_DEFAULT;
         const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + (size_t)cap * 4u + 7u) & ~7u);
         const uint32_t objOff = vm->nurseryPtr;
         if (objOff + objSize > vm->nurseryEnd || objOff + objSize < objOff) return CH_DISPATCH_FALLBACK;

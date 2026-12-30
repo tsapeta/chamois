@@ -1811,9 +1811,9 @@ typedef struct {
     uint8_t closureFlags;
     uint8_t pad0; /* CH_FUNC_FLAG_* */
     uint16_t pad1; /* realmId */
-    /* Inline slots of the objects that `new` makes when this function is new.target; 0 means
-     * CH_CTOR_INLINE_DEFAULT. JSVM.noteConstructorOverflow raises it (a multiple of 4, at most
-     * CH_CTOR_INLINE_MAX) when the constructor adds a property past the inline slots of `this`. */
+    /* Inline slots of the objects that `new` makes when this function is new.target: a multiple of 4 from
+     * CH_CTOR_INLINE_DEFAULT to CH_CTOR_INLINE_MAX, or 0 before the first `new`, which computes it
+     * (ch_ctor_inline_cap). ch_note_ctor_overflow raises it when an object gets more properties. */
     uint16_t ctorInlineCap;
     /* Zero-frame tiny-leaf interpreter classification (CH_LEAF_NONE when unset). Fills the
      * 2-byte alignment gap before closureBase so sizeof(ChFuncMeta) stays 96 bytes. */
@@ -1858,9 +1858,6 @@ _Static_assert(sizeof(ChFuncMeta) == 96u, "ChFuncMeta must remain 96 bytes");
 #define CH_CTOR_INLINE_DEFAULT 8u
 #define CH_CTOR_INLINE_MAX     64u
 
-static inline uint32_t ch_ctor_inline_cap(const ChFuncMeta *fm) {
-    return fm->ctorInlineCap > CH_CTOR_INLINE_DEFAULT ? (uint32_t)fm->ctorInlineCap : CH_CTOR_INLINE_DEFAULT;
-}
 
 typedef struct {
     uint32_t catchPc;
@@ -1893,6 +1890,12 @@ struct ChCallFrame {
 #if !defined(__swift__) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(ChCallFrame) == 64u, "ChCallFrame must be 64 bytes (2 frames per 128B cache line)");
 #endif
+
+/* A property name in the code of a constructor (ch_ctor_scan_names). */
+typedef struct {
+    const uint32_t *atomMap; /* the module of the name */
+    uint32_t atomId;
+} ChCtorName;
 
 /* Slow-path C callbacks populated by Swift ChamoisVM on init */
 typedef struct {
@@ -1962,6 +1965,9 @@ typedef struct {
     /* Set(obj, index, val, true): throws a TypeError when the store is not possible, also when the
      * running function is not in strict mode. */
     int32_t (*setIndexStrict)(ChVmState *vm, uint64_t obj, uint32_t index, uint64_t val);
+    /* ch_ctor_scan_names with the code of a function that the interpreter did not prepare yet. It prepares nothing and
+     * runs no GC. */
+    uint32_t (*ctorNames)(ChVmState *vm, uint32_t fnId, ChCtorName *names, uint32_t count);
 } ChSlowOps;
 
 /* Heap values that C code keeps across a call back into JS (which can run a moving GC). The block
@@ -2731,6 +2737,22 @@ int32_t ch_append_iterable(ChVmState *vm, uint64_t arr, uint64_t items, uint64_t
 /* 1 when the result object of a generator step ends the generator. It runs no getter. */
 uint32_t ch_generator_result_is_done(ChVmState *vm, uint64_t res);
 void chamois_interp_unfuse_copy(const uint32_t *src, uint32_t *dst, uint32_t codeLen);
+
+/* ChFuncMeta.ctorInlineCap for the first `new` with the function at newTargetOff as new.target: the number of names
+ * that the constructor and its parent classes write to `this`. */
+uint32_t ch_ctor_first_inline_cap(ChVmState *vm, uint32_t newTargetOff);
+/* Adds the names of the properties that the code of a constructor writes to `this` to names[0..<count] and returns the
+ * new count, at most CH_CTOR_INLINE_MAX. */
+uint32_t ch_ctor_scan_names(const uint32_t *code, uint32_t codeLen, const uint32_t *atomMap, ChCtorName *names, uint32_t count);
+
+#if !defined(CH_AOT_MODULE)
+/* The inline slots of a new object. `fm` is the function of new.target, the closure at newTargetOff. Code in AOT modules
+ * reads ctorInlineCap itself and takes the general path when it is 0. */
+static inline uint32_t ch_ctor_inline_cap(ChVmState *vm, const ChFuncMeta *fm, uint32_t newTargetOff) {
+    const uint32_t cap = fm->ctorInlineCap;
+    return __builtin_expect(cap != 0u, 1) ? cap : ch_ctor_first_inline_cap(vm, newTargetOff);
+}
+#endif
 
 /* Opt-in runtime native JIT (ARM64 on macOS/Linux when CH_ENABLE_JIT=1; stubs elsewhere). */
 void chamois_jit_init(ChVmState *vm);
@@ -5049,20 +5071,30 @@ static CH_NOINLINE CH_UNUSED int ch_add_overflow_slot(ChVmState *vm, uint32_t of
     return 1;
 }
 
-/* Property `slot` of the object at `off` is in the overflow array. When the current frame is the constructor that made
- * the object, later objects from that new.target get enough inline slots for it (ChFuncMeta.ctorInlineCap), so their
- * property adds and reads stay on the inline paths. */
+/* Property `slot` of the object at `off` is in the overflow array. When a constructor of the object runs, later objects
+ * from that new.target get enough inline slots for it (ChFuncMeta.ctorInlineCap), so their property adds and reads stay
+ * on the inline paths. The write can be in the constructor or in a function that it calls: the prototype of the object
+ * shows which of the last frames is the constructor. */
+// @ref LLP 0003#inline-slots-of-constructors -- the count for the first object does not see all writes
 static inline void ch_note_ctor_overflow(const ChVmState *vm, uint32_t off, uint32_t slot) {
+    uint32_t proto;
+    memcpy(&proto, vm->cageBase + off + offsetof(ChObjectCell, proto), 4);
+    if (proto == 0u || proto == vm->objectProto) return;
     const ChCallFrame *fp = vm->fp;
-    if (fp == NULL || fp->thisVal != (CH_PTAG_OBJECT | (uint64_t)off) || !ch_is_closure(fp->newTarget) || ch_as_ptr(fp->newTarget) == 0u) return;
-    ChCellHeader hdr;
-    memcpy(&hdr, vm->cageBase + ch_as_ptr(fp->newTarget), sizeof(hdr));
-    const uint32_t fnId = ch_resolve_dense_fn_id(vm, hdr.extra);
-    if (fnId == UINT32_MAX) return;
-    ChFuncMeta *fm = &vm->funcs[fnId];
-    uint32_t want = (slot + 4u) & ~3u;
-    if (want > CH_CTOR_INLINE_MAX) want = CH_CTOR_INLINE_MAX;
-    if (fm->pad1 != 0u && want > fm->ctorInlineCap) fm->ctorInlineCap = (uint16_t)want;
+    for (uint32_t depth = 0; fp != NULL && fp >= vm->frames && depth < 4u; depth++, fp--) {
+        const uint32_t ntOff = ch_is_closure(fp->newTarget) ? ch_as_ptr(fp->newTarget) : 0u;
+        if (ntOff == 0u) continue;
+        ChClosureCell nt;
+        memcpy(&nt, vm->cageBase + ntOff, sizeof(nt));
+        if (nt.env != proto) continue;
+        const uint32_t fnId = ch_resolve_dense_fn_id(vm, nt.header.extra);
+        if (fnId == UINT32_MAX) return;
+        ChFuncMeta *fm = &vm->funcs[fnId];
+        uint32_t want = (slot + 4u) & ~3u;
+        if (want > CH_CTOR_INLINE_MAX) want = CH_CTOR_INLINE_MAX;
+        if (fm->pad1 != 0u && want > fm->ctorInlineCap) fm->ctorInlineCap = (uint16_t)want;
+        return;
+    }
 }
 
 /* A [[Set]] that adds a property to the plain object at `off` in the overflow array

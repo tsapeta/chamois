@@ -888,6 +888,21 @@ extension JSVM {
             return recoverVM(state)._withUnsafeGuaranteedRef { UInt32($0.rawCodePc(fnId: Int(fnId), ip: ip) ?? 0) }
         }
 
+        ops.ctorNames = { state, fnId, names, count in recoverVM(state)._withUnsafeGuaranteedRef { vm in
+            guard let (mod, localId) = vm.resolveFunctionCode(fnId), localId >= 0, localId < mod.functionCount else { return count }
+            let atomMap = vm.funcMetaPtr[Int(fnId)].atomMap
+            switch mod.backing {
+            case .mapped(let img):
+                let d = img.funcDesc(at: localId)
+                return ch_ctor_scan_names(img.codePointer(for: d), UInt32(d.codeLen), atomMap, names, count)
+            case .bytecode:
+                // Empty for a function that the compiler did not compile yet (lazy mode).
+                return mod.pendingBytecodeCode[localId].withUnsafeBufferPointer {
+                    ch_ctor_scan_names($0.baseAddress, UInt32($0.count), atomMap, names, count)
+                }
+            }
+        } }
+
         ops.settleNursery = { state in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             guard vm.statePtr.pointee.nurserySettled == 0,
                   vm.statePtr.pointee.gcStress == 0 else {

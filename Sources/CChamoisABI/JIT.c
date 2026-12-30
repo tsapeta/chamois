@@ -11746,7 +11746,7 @@ static int jit_resolve_ctor_cand(
     const ChFuncMeta *wfm = &vm->funcs[wFnId];
     if (wFnId == rootCallerFnId || wfm->pad1 != (uint16_t)vm->padFast) return 0;
     if ((wfm->pad0 & CH_FUNC_FLAG_DERIVED_CTOR) != 0u) return 0;
-    uint32_t cap = ch_ctor_inline_cap(wfm);
+    uint32_t cap = ch_ctor_inline_cap(vm, wfm, clOff);
     if (cap > 16u) return 0;
 
     uint32_t cCanonTmp[JIT_INL_MAX_WORDS];
@@ -19990,7 +19990,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 uint32_t brNoEnv = e_cbz32_raw(cbC, 5, 0);
                 jc_add_fixup(&jc, cStr, brNoEnv, FIX_BC19, TGT_COLD, coldIdx);
 
-                /* 3. Check calleeFnId < numFuncs, pad1 == padFast, !DERIVED_CTOR, CH_FUNC_FLAG_JIT, ctorInlineCap <= 8 */
+                /* 3. Check calleeFnId < numFuncs, pad1 == padFast, !DERIVED_CTOR, CH_FUNC_FLAG_JIT, ctorInlineCap == 8 */
                 e_ldr32(cbC, 3, 10, (uint32_t)offsetof(ChCellHeader, extra)); /* w3 = fnId */
                 e_ldr32(cbC, 9, R_VM, (uint32_t)offsetof(ChVmState, numFuncs));
                 e_cmp32(cbC, 3, 9);
@@ -20016,7 +20016,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 jc_add_fixup(&jc, cStr, brNoFn, FIX_BC19, TGT_COLD, coldIdx);
                 e_ldr16(cbC, 9, 11, (uint32_t)offsetof(ChFuncMeta, ctorInlineCap));
                 e_cmp32_imm(cbC, 9, CH_CTOR_INLINE_DEFAULT);
-                uint32_t brBigCap = e_bcond_raw(cbC, A64_HI, 0);
+                uint32_t brBigCap = e_bcond_raw(cbC, A64_NE, 0);
                 jc_add_fixup(&jc, cStr, brBigCap, FIX_BC19, TGT_COLD, coldIdx);
 
                 /* 4. Check frame/reg bounds and nursery space (48 bytes for cap=8) BEFORE mutating nurseryPtr! */
