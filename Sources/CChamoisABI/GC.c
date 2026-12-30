@@ -380,6 +380,21 @@ static inline __attribute__((always_inline)) void ch_gc_push_evac(ChGcCtx * __re
     ctx->evacStack[ctx->evacStackCount++] = off;
 }
 
+static uint32_t ch_gc_sweep_slice_core(
+    uint8_t *base,
+    uint32_t cursor,
+    uint32_t sweepEnd,
+    uint32_t byteBudget,
+    const uint64_t *markBitmap,
+    uint32_t markBase,
+    uint32_t *freeListHeads,
+    uint32_t *freeListMask,
+    uint64_t *freeListBytes,
+    uint32_t *oldPtrInOut,
+    uint64_t *sweptLiveBytesInOut,
+    uint32_t *scannedOut
+);
+
 static int ch_gc_refill_lab(ChGcCtx * __restrict ctx, uint32_t neededSize, int allowGrowDst) {
     /* Close the active LAB */
     if (ctx->curLabIsFrontier != 0u) {
@@ -395,16 +410,21 @@ static int ch_gc_refill_lab(ChGcCtx * __restrict ctx, uint32_t neededSize, int a
     }
     ctx->labRefills++;
 
+    uint32_t frontierAvail = (ctx->frontierEnd > ctx->frontierPtr) ? (ctx->frontierEnd - ctx->frontierPtr) : 0u;
+
     /* 1. Try reusing a free-list block (large LABs first, then best-fit). While lazy sweep is
-     *    active, uncover fresh >= 1 KiB blocks from [sweepCursor ..< sweepEnd) before draining
-     *    tiny leftover fragments. */
+     *    active with remaining per-pause sweepBudget, uncover fresh >= 1 KiB blocks from
+     *    [sweepCursor ..< sweepEnd) before draining tiny leftover fragments.
+     *    Once labRefills exceeds 1024 and the bump frontier still has ample reserve (>= 8 MiB),
+     *    avoid chasing thousands of tiny (< 1 KiB) fragments one object at a time. */
     if (ctx->freeListHeads != NULL) {
-        for (int attempt = 0; attempt < 4; attempt++) {
-            int lazyActive = (ctx->sweepCursor < ctx->sweepEnd && ctx->markBitmap != NULL);
+        const int avoidTiny = (ctx->labRefills >= 1024u && frontierAvail >= (8u * 1024u * 1024u) && neededSize <= frontierAvail) ? 1 : 0;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            int lazyActive = (ctx->sweepCursor < ctx->sweepEnd && ctx->markBitmap != NULL && ctx->sweepBudget > 0u);
             if (ctx->freeListMask != 0u) {
                 uint32_t blkSize = 0u;
                 uint32_t blkOff = ch_gc_free_pop(
-                    ctx->base, neededSize, lazyActive ? 2 : 1,
+                    ctx->base, neededSize, (lazyActive || avoidTiny) ? 2 : 1,
                     ctx->freeListHeads, &ctx->freeListMask, &ctx->freeListBytes,
                     &blkSize
                 );
@@ -418,8 +438,10 @@ static int ch_gc_refill_lab(ChGcCtx * __restrict ctx, uint32_t neededSize, int a
             }
             if (lazyActive) {
                 uint32_t noShrink = 0u;
-                uint32_t stepBudget = neededSize > (4u * 1024u * 1024u) ? neededSize : (4u * 1024u * 1024u);
-                ctx->sweepCursor = ch_gc_sweep_slice(
+                uint32_t targetStep = neededSize > (512u * 1024u) ? neededSize : (512u * 1024u);
+                uint32_t stepBudget = targetStep < ctx->sweepBudget ? targetStep : ctx->sweepBudget;
+                uint32_t scanned = 0u;
+                ctx->sweepCursor = ch_gc_sweep_slice_core(
                     ctx->base,
                     ctx->sweepCursor,
                     ctx->sweepEnd,
@@ -430,13 +452,15 @@ static int ch_gc_refill_lab(ChGcCtx * __restrict ctx, uint32_t neededSize, int a
                     &ctx->freeListMask,
                     &ctx->freeListBytes,
                     &noShrink,
-                    &ctx->sweptLiveBytes
+                    &ctx->sweptLiveBytes,
+                    &scanned
                 );
+                ctx->sweepBudget = scanned < ctx->sweepBudget ? (ctx->sweepBudget - scanned) : 0u;
             } else {
                 break;
             }
         }
-        if (ctx->freeListMask != 0u) {
+        if (ctx->freeListMask != 0u && !avoidTiny) {
             uint32_t blkSize = 0u;
             uint32_t blkOff = ch_gc_free_pop(
                 ctx->base, neededSize, 1,
@@ -454,7 +478,6 @@ static int ch_gc_refill_lab(ChGcCtx * __restrict ctx, uint32_t neededSize, int a
     }
 
     /* 2. Switch to the contiguous bump frontier. */
-    uint32_t frontierAvail = (ctx->frontierEnd > ctx->frontierPtr) ? (ctx->frontierEnd - ctx->frontierPtr) : 0u;
     if (neededSize <= frontierAvail) {
         uint32_t start = ctx->frontierPtr;
         ctx->curLabStart = start;
@@ -1315,7 +1338,7 @@ uint32_t ch_gc_mark_slice(ChGcCtx *ctx, uint32_t byteBudget) {
     return delta > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)delta;
 }
 
-uint32_t ch_gc_sweep_slice(
+static uint32_t ch_gc_sweep_slice_core(
     uint8_t *base,
     uint32_t cursor,
     uint32_t sweepEnd,
@@ -1326,7 +1349,8 @@ uint32_t ch_gc_sweep_slice(
     uint32_t *freeListMask,
     uint64_t *freeListBytes,
     uint32_t *oldPtrInOut,
-    uint64_t *sweptLiveBytesInOut
+    uint64_t *sweptLiveBytesInOut,
+    uint32_t *scannedOut
 ) {
     uint32_t scanned = 0u;
     uint32_t endGran = (sweepEnd - markBase) >> 3;
@@ -1382,5 +1406,29 @@ uint32_t ch_gc_sweep_slice(
     if (sweptLiveBytesInOut != NULL) {
         *sweptLiveBytesInOut += liveAcc;
     }
+    if (scannedOut != NULL) {
+        *scannedOut = scanned;
+    }
     return cursor;
+}
+
+uint32_t ch_gc_sweep_slice(
+    uint8_t *base,
+    uint32_t cursor,
+    uint32_t sweepEnd,
+    uint32_t byteBudget,
+    const uint64_t *markBitmap,
+    uint32_t markBase,
+    uint32_t *freeListHeads,
+    uint32_t *freeListMask,
+    uint64_t *freeListBytes,
+    uint32_t *oldPtrInOut,
+    uint64_t *sweptLiveBytesInOut
+) {
+    return ch_gc_sweep_slice_core(
+        base, cursor, sweepEnd, byteBudget,
+        markBitmap, markBase,
+        freeListHeads, freeListMask, freeListBytes,
+        oldPtrInOut, sweptLiveBytesInOut, NULL
+    );
 }

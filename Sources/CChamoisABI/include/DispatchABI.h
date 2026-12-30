@@ -7248,7 +7248,7 @@ typedef struct {
     uint32_t freeListMask;
     uint32_t sweepCursor;       /* on-demand lazy sweep cursor during minor GC (.sweeping phase) */
     uint32_t sweepEnd;
-    uint32_t sweepPad;
+    uint32_t sweepBudget;       /* remaining weighted sweep budget for lazy sweep inside minor GC */
     uint64_t freeListBytes;
     uint64_t sweptLiveBytes;    /* exact live bytes seen by ch_gc_sweep_slice */
     uint64_t promotedBytes;
