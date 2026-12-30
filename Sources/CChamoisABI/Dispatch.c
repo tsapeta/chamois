@@ -6167,6 +6167,10 @@ static __attribute__((noinline)) int ch_interp_promise_all(
         return 0;
     }
     uint8_t *cage = vm->cageBase;
+    /* Promise.all calls the method `then` of each promise, also for elements that are no promises. */
+    ChCellHeader protoHeader;
+    memcpy(&protoHeader, cage + vm->promiseProto, sizeof(protoHeader));
+    if (protoHeader.extra != vm->promiseProtoPristineShape || !ch_interp_promise_then_is_default(vm, cage)) return 0;
     /* Verify Promise.resolve is still the pristine CH_NATIVE_FAST_PROMISE_RESOLVE function. */
     const uint32_t ctorOff = ch_as_ptr(vm->promiseCtor);
     if (ctorOff == 0u) return 0;

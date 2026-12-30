@@ -1704,6 +1704,36 @@ extension JSVM {
             return ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + Int(oi) * 4).load(as: UInt32.self)
         }
 
+        let constructorAtom = internAtom("constructor")
+        let resolveAtom = internAtom("resolve")
+        let speciesAtom = internAtom("\(JSVM.symPrefix)species")
+
+        /// True when the slots that the fast paths read are the same in `shape`, the shape of Promise.prototype.
+        /// A new property of the prototype does not change them. C then gets the new shape (main realm).
+        // @ref LLP 0007#promise-jobs -- React Native adds a symbol to Promise.prototype in each app
+        func keepsPrototypeSlots(_ vm: JSVM, _ shape: UInt32) -> Bool {
+            guard isMainRealm else { return shape == realmPristinePromiseProtoShape }
+            if shape == vm.pristinePromiseProtoShape { return true }
+            guard !ShapeTable.isDictionary(shape),
+                  vm.shapes.lookupSlot(shapeId: shape, atomId: constructorAtom) == realmPromiseProtoCtorSlot,
+                  vm.shapes.lookupSlot(shapeId: shape, atomId: thenAtom) == realmPromiseProtoThenSlot else { return false }
+            vm.pristinePromiseProtoShape = shape
+            vm.statePtr.pointee.promiseProtoPristineShape = shape
+            return true
+        }
+
+        /// The same for the properties of the function Promise.
+        func keepsConstructorSlots(_ vm: JSVM, _ shape: UInt32) -> Bool {
+            guard isMainRealm else { return shape == realmPristinePromiseCtorShape }
+            if shape == vm.pristinePromiseCtorShape { return true }
+            guard !ShapeTable.isDictionary(shape),
+                  vm.shapes.lookupSlot(shapeId: shape, atomId: resolveAtom) == vm.pristinePromiseCtorResolveSlot,
+                  vm.shapes.lookupSlot(shapeId: shape, atomId: speciesAtom) == realmPromiseCtorSpeciesSlot else { return false }
+            vm.pristinePromiseCtorShape = shape
+            vm.cStateDirty = true
+            return true
+        }
+
         func isPristineIntrinsicPromise(_ vm: JSVM, _ val: JSValue, defaultCtor: JSValue) -> Bool {
             guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return false }
             let oc = vm.heap.rawPtr(ptr).load(as: ChObjectCell.self)
@@ -1715,7 +1745,7 @@ extension JSVM {
                   realmPromiseProtoCtorSlot != .max else { return false }
             let ppRaw = vm.heap.rawPtr(vm.promiseProto)
             let ppHdr = ppRaw.load(as: ChCellHeader.self)
-            guard ppHdr.extra == realmPristinePromiseProtoShape,
+            guard keepsPrototypeSlots(vm, ppHdr.extra),
                   let ctorSv = readObjSlotRaw(vm, objPtr: vm.promiseProto, slot: realmPromiseProtoCtorSlot) else { return false }
             return vm.heap.unpackSmallValue(SmallValue(raw: ctorSv)) == defaultCtor
         }
@@ -1734,7 +1764,7 @@ extension JSVM {
             guard nf.hostId != 0 else { return false }
             let propsPtr = HeapPtr32(unchecked: nf.hostId)
             let propsHdr = vm.heap.rawPtr(propsPtr).load(as: ChCellHeader.self)
-            guard propsHdr.extra == realmPristinePromiseCtorShape,
+            guard keepsConstructorSlots(vm, propsHdr.extra),
                   let spSv = readObjSlotRaw(vm, objPtr: propsPtr, slot: realmPromiseCtorSpeciesSlot),
                   (spSv & CH_STAG_MASK) == CH_STAG_OBJECT else { return false }
             let accOff = spSv & ~UInt32(7)

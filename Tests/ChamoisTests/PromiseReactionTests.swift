@@ -276,6 +276,88 @@ private let promiseExpected = #"""
     protoProp: done|n|done
     """#
 
+// Changes of Promise and Promise.prototype after the fast paths know them. New properties do not matter
+// for the fast paths (React Native adds a symbol to Promise.prototype), but new functions do.
+private let promiseChangesScript = #"""
+    var log = [], thenBuiltin = Promise.prototype.then, resolveBuiltin = Promise.resolve;
+    function L(x) { log.push(x); }
+    function warm(n) {
+      for (var i = 0; i < n; i++) {
+        Promise.resolve(i).then(function (v) { return v; }).catch(function () {});
+        Promise.all([1, Promise.resolve(2)]);
+        (async function () { await Promise.resolve(3); })();
+      }
+    }
+    async function use(name) {
+      L(name);
+      L(await Promise.resolve(1).then(function (v) { return Promise.resolve(v + 1); }));
+      L((await Promise.all([1, Promise.resolve(2), 3])).join(""));
+      L((await Promise.all([4, 5])).join(""));
+      L(await new Promise(function (r) { r(Promise.resolve("adopted")); }));
+      L(await Promise.reject(4).catch(function (e) { return "caught " + e; }));
+    }
+    var steps = [
+      function () { Promise.prototype[Symbol("mark")] = true; },
+      function () { Promise.prototype.extra = 1; Promise.extra = 2; Promise.other = 3; },
+      function () { Object.defineProperty(Promise.prototype, "getter", { get: function () { return 1; }, configurable: true }); },
+      function () { Promise.prototype.then = function (f, r) { L("then"); return thenBuiltin.call(this, f, r); }; },
+      function () { Promise.prototype.more = 1; },
+      function () { Promise.prototype.then = thenBuiltin; },
+      function () { Promise.resolve = function (v) { L("resolve"); return resolveBuiltin.call(this, v); }; },
+      function () { Promise.another = 1; },
+      function () { Promise.resolve = resolveBuiltin; },
+      function () { delete Promise.prototype.then; Promise.prototype.then = function (f, r) { L("new then"); return thenBuiltin.call(this, f, r); }; },
+      function () { Promise.prototype.then = thenBuiltin; delete Promise.prototype.extra; },
+      function () { Object.defineProperty(Promise.prototype, "constructor", { get: function () { L("constructor"); return Promise; }, configurable: true }); },
+      function () { Promise.prototype.last = 1; },
+      function () { Object.defineProperty(Promise.prototype, "constructor", { value: Promise, writable: true, configurable: true }); },
+      function () { Object.defineProperty(Promise, Symbol.species, { get: function () { L("species"); return Promise; }, configurable: true }); },
+      function () { for (var i = 0; i < 40; i++) delete Promise.prototype[(Promise.prototype["p" + i] = i, "p" + i)]; },
+    ];
+    async function main() {
+      await use("start");
+      for (var i = 0; i < steps.length; i++) {
+        var n = log.length;
+        warm(20);
+        for (var k = 0; k < 9; k++) await null;
+        steps[i]();
+        warm(3);
+        for (var k = 0; k < 9; k++) await null;
+        log.length = n;
+        await use("step " + i);
+      }
+      // Equal entries in a row: one entry with a count.
+      var out = [];
+      for (var i = 0, n = 1; i < log.length; i++, n++) if (log[i] !== log[i + 1]) { out.push(log[i] + (n > 1 ? "*" + n : "")); n = 0; }
+      result = out.join("|").replace(/\|step/g, "\nstep");
+    }
+    var result = "";
+    main();
+    """#
+
+private let promiseChangesExpected = #"""
+    start|2|123|45|adopted|caught 4
+    step 0|2|123|45|adopted|caught 4
+    step 1|2|123|45|adopted|caught 4
+    step 2|2|123|45|adopted|caught 4
+    step 3|then*2|2|then*3|123|then*2|45|then|adopted|then|caught 4
+    step 4|then*2|2|then*3|123|then*2|45|then|adopted|then|caught 4
+    step 5|2|123|45|adopted|caught 4
+    step 6|resolve*2|2|resolve*4|123|resolve*2|45|resolve|adopted|caught 4
+    step 7|resolve*2|2|resolve*4|123|resolve*2|45|resolve|adopted|caught 4
+    step 8|2|123|45|adopted|caught 4
+    step 9|new then*2|2|new then*3|123|new then*2|45|new then|adopted|new then|caught 4
+    step 10|2|123|45|adopted|caught 4
+    step 11|constructor*4|2|constructor*5|123|constructor*3|45|constructor*2|adopted|constructor*2|caught 4
+    step 12|constructor*4|2|constructor*5|123|constructor*3|45|constructor*2|adopted|constructor*2|caught 4
+    step 13|2|123|45|adopted|caught 4
+    step 14|species*2|2|species*3|123|species*2|45|species|adopted|species|caught 4
+    step 15|species*2|2|species*3|123|species*2|45|species|adopted|species|caught 4
+    """#
+
+private nonisolated(unsafe) var promiseOps = ChSlowOps()
+private nonisolated(unsafe) var promiseSwiftCalls = 0
+
 @Suite("Promise Reactions")
 struct PromiseReactionTests {
     @Test("promise jobs run in the order of Node.js (interpreter, mapped image, JIT, AOT with UBSan, GC stress)")
@@ -301,6 +383,64 @@ struct PromiseReactionTests {
                 )
             }
         }
+    }
+
+    @Test("changes of Promise and its prototype", arguments: ["interpreter", "mapped image", "JIT", "AOT"])
+    func changedBuiltins(mode: String) throws {
+        let bytecode = try JSCompiler.compile(promiseChangesScript, moduleName: "changes.js")
+        let aotLib = mode == "AOT" ? try ClangAOTDriver.compileAndLoad(bytecode, ubsan: true) : nil
+        defer { withExtendedLifetime(aotLib) {} }
+        for (nurseryBytes, gcStress) in [(2 * 1024 * 1024, false), (4096, false), (32_768, true)] {
+            let vm = JSVM(nurseryBytes: nurseryBytes, oldSemiSpaceBytes: 8 * 1024 * 1024)
+            vm.jitEnabled = mode == "JIT"
+            let start = try vm.checkpoint()
+            // After the rollback, the shapes of the first run have other meanings.
+            for run in ["first", "rollback", "fork"] {
+                if run == "rollback" { try vm.rollback(to: start) }
+                let target = run == "fork" ? try start.fork() : vm
+                target.heap.gcStress = gcStress
+                let loaded = mode == "mapped image"
+                    ? try target.loadMappedModule(bytecode.serialized().withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }, sourceURL: "changes.js")
+                    : try target.loadModule(bytecode, sourceURL: "changes.js")
+                if let aotLib { try target.registerAOTModule(aotLib.modulePointer, for: loaded) }
+                _ = try target.run(loaded)
+                #expect(try target.drainMicrotasks())
+                let difference = textDifference(target.readString(try target.evaluate("result")), promiseChangesExpected)
+                #expect(difference == nil, "\(mode), \(run), nursery: \(nurseryBytes), GC stress: \(gcStress): \(difference ?? "")")
+            }
+        }
+    }
+
+    @Test("new properties of Promise and its prototype keep the paths in C")
+    func newPropertiesStayInC() throws {
+        let vm = JSVM()
+        _ = try vm.evaluate("""
+            var sum = 0;
+            function add(v) { sum += v; }
+            function work() {
+              for (var i = 0; i < 100; i++) {
+                Promise.resolve(1).then(add).catch(add);
+                Promise.all([1, Promise.resolve(2)]).then(function (v) { add(v.length); });
+                (async function () { add(await Promise.resolve(3)); })();
+              }
+            }
+            work();
+            """)
+        #expect(try vm.drainMicrotasks())
+        promiseOps = vm.statePtr.pointee.ops
+        vm.statePtr.pointee.ops.callNative = { state, callee, receiver, arguments, count, result in
+            promiseSwiftCalls += 1
+            return promiseOps.callNative(state, callee, receiver, arguments, count, result)
+        }
+        for change in ["", "Promise.prototype[Symbol('mark')] = true", "Promise.extra = 1", "Object.defineProperty(Promise.prototype, 'x', { get() { return 1; } })"] {
+            _ = try vm.evaluate(change + "; work()")
+            #expect(try vm.drainMicrotasks())
+            promiseSwiftCalls = 0
+            _ = try vm.call(vm.getGlobal("work"))
+            #expect(try vm.drainMicrotasks())
+            #expect(promiseSwiftCalls < 20, "\(change): \(promiseSwiftCalls) calls")
+        }
+        #expect(try vm.evaluate("sum").asNumber == 5400)
     }
 
     // The first GC gave these facts to C before, so the fast paths for promises did not run at the start of a program.
