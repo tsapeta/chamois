@@ -2029,7 +2029,15 @@ enum AllocLoopOpt {
         if loop.hasBackJumpTarget {
             out += "        \(contLbl): ;\n"
         }
-        out += "            _fl_wait_\(tid) = 0u; _fl_last_\(tid) = 0u;\n"
+        // A completed step resets the wait. When the loop carries values that are not integers, a store in each step
+        // also makes Clang peel the first step, and after it Clang knows the kinds of these values. A loop with only
+        // integers has no such advantage, so it finds out after a failed step (see 9).
+        let resetsAfterFailedStep = !sortedIntRegs.isEmpty && loop.upvalCells.isEmpty
+            && loop.loopCarriedRegs.allSatisfy { loop.intRegs.contains($0) }
+            && !loop.variables.contains(where: \.isWritten)
+        if !resetsAfterFailedStep {
+            out += "            _fl_wait_\(tid) = 0u; _fl_last_\(tid) = 0u;\n"
+        }
         out += "        }\n"
 
         // `fp->pad = 0` makes the GC read all registers of the frame, so the dead ones must not have an old pointer.
@@ -2116,6 +2124,12 @@ enum AllocLoopOpt {
 
         // 9. Bailout (nursery full or dynamic guard failure): roll back current iteration & fall through to general loop!
         out += "        L_fl_bail_\(tid): ;\n"
+        if resetsAfterFailedStep {
+            // The values at the start of the failed step differ from the values at the start of the loop only
+            // after a completed step.
+            let changes = ["_snap_nPtr != vm->nurseryPtr"] + sortedIntRegs.map { "_snap_ir\($0) != (int64_t)_id_\($0)" }
+            out += "        if (\(changes.joined(separator: " || "))) { _fl_wait_\(tid) = 0u; _fl_last_\(tid) = 0u; }\n"
+        }
         out += "        vm->nurseryPtr = _snap_nPtr;\n"
         for r in sortedIntRegs {
             out += "        r\(r) = ch_f64_to_u64_nonan((double)_snap_ir\(r));\n"
