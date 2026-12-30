@@ -402,16 +402,16 @@ public final class JSEventLoop: @unchecked Sendable {
         shouldStop: (() -> Bool)? = nil
     ) throws {
         while true {
-            _ = try drainHostCallbacks(on: vm)
-            _ = try vm.pollAtomicAsyncWaiters()
-            _ = try vm.drainMicrotasks()
+            try vm.runHostTask { try drainHostCallbacks(on: vm) }
+            try vm.runHostTask { try vm.pollAtomicAsyncWaiters() }
+            try vm.drainHostMicrotasks()
 
             if shouldStop?() == true { return }
 
             let now = ChamoisPlatform.monotonicNanoseconds()
-            if try timers.fireNextDueTimer(on: vm, now: now) {
-                continue
-            }
+            var fired = true
+            try vm.runHostTask { fired = try timers.fireNextDueTimer(on: vm, now: now) }
+            if fired { continue }
 
             if vm.hasPendingMicrotasks || hasPendingCallbacks {
                 continue

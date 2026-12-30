@@ -893,6 +893,10 @@ static inline uint32_t ch_obj_rest_hash(uint32_t srcShapeId, const uint32_t *exc
 #define CH_MICROTASK_FLAG_REACTION        4u
 #define CH_MICROTASK_FLAG_ADOPT           8u
 #define CH_MICROTASK_PROMISE_JOB          14u /* one of the three flags above */
+/* ChVmState.promiseRejectionHooks */
+#define CH_REJECTIONS_HOOKS 1u /* functions of JSVM.setPromiseRejectionHooks: Swift does these cases */
+#define CH_REJECTIONS_LIST  2u /* JSVM.uncaughtErrorHandler: C adds the promise to rejectedPromises */
+
 /* Promise.all, allSettled, any, and race have one state object with these inline slots. The first two are the
  * {promise, done} box of the resolve and reject functions of the result (promiseBoxShapeId). An element is a
  * reaction record with the state in slot 2 and its index (a small integer) in slot 3. */
@@ -2438,11 +2442,17 @@ struct ChVmState {
     uint32_t promiseResolveFnId;
     uint32_t promiseRejectFnId;
     uint32_t promiseResolveFlags;
-    /* 1 when the host tracks promises that are rejected without a handler (LLP 0007#promise-rejections). */
+    /* Who tracks the promises that are rejected without a handler (LLP 0007#promise-rejections): bits CH_REJECTIONS_*,
+     * or 0. */
     uint32_t promiseRejectionHooks;
     /* The objects that Promise.allSettled copies for each element: {status: "fulfilled", value} and
      * {status: "rejected", reason}. 0 until Swift made the first ones, and after a restore. */
     uint64_t promiseSettledEntries[2];
+    /* The promises that were rejected without a handler since the last report (CH_REJECTIONS_LIST). Some of them can
+     * have a handler now. Swift allocates the list and makes it larger. */
+    uint64_t *rejectedPromises;
+    uint32_t rejectedCount;
+    uint32_t rejectedCap;
     /* Two roots of the active chamois_drain_c_microtasks_tail: the derived promise of the reaction that
      * runs now (microtaskCurSwallow == CH_MICROTASK_CUR_REACTION), and the result that Swift must
      * give to that promise (CH_DISPATCH_MICROTASK_REST). */

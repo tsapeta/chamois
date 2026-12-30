@@ -5948,7 +5948,8 @@ static __attribute__((noinline)) int ch_interp_settle_promise(ChVmState *vm, uin
     memcpy(pSlots, cage + pOff + sizeof(ChObjectCell), sizeof(pSlots));
     if (pSlots[0] != CH_STAG_SMI) return 1;
     // @ref LLP 0007#promise-rejections -- Swift calls the function of the host
-    if (state == 2u && pSlots[2] == CH_SV_UNDEFINED && vm->promiseRejectionHooks != 0u) return 0;
+    const int isTracked = state == 2u && pSlots[2] == CH_SV_UNDEFINED && vm->promiseRejectionHooks != 0u;
+    if (isTracked && (vm->promiseRejectionHooks != CH_REJECTIONS_LIST || vm->rejectedCount >= vm->rejectedCap)) return 0;
     if (state == 1u && (ch_is_object(val) || ch_is_closure(val))) {
         uint32_t vOff = 0u;
         if (val == pVal) return 0;
@@ -5994,9 +5995,10 @@ static __attribute__((noinline)) int ch_interp_settle_promise(ChVmState *vm, uin
         memcpy(&sv, list + (size_t)i * 4u, 4);
         if (ch_interp_reaction_job(vm, cage, sv, state, val, &e) > 0) vm->microtasks[vm->microtaskTail++] = e;
     }
-    const uint32_t newSlots[3] = { (state << 3) | CH_STAG_SMI, valSv, CH_SV_UNDEFINED };
+    const uint32_t newSlots[3] = { (state << 3) | CH_STAG_SMI, valSv, isTracked ? CH_SV_TRUE : CH_SV_UNDEFINED };
     memcpy(vm->cageBase + pOff + sizeof(ChObjectCell), newSlots, sizeof(newSlots));
     ch_check_write_barrier(vm, pOff, valSv);
+    if (isTracked) vm->rejectedPromises[vm->rejectedCount++] = pVal;
     return 1;
 }
 
@@ -6095,6 +6097,18 @@ static void ch_interp_add_reaction(ChVmState *vm, uint32_t pOff, uint32_t sv) {
     ch_check_write_barrier(vm, pOff, sv);
 }
 
+/* 1 when a settled promise with the value `sv` in its slot `reactions` can get a handler in C. The value `true` is the
+ * mark of a rejected promise that the host does not know yet. The caller removes it. */
+// @ref LLP 0007#uncaught-errors -- with the mark `false`, the host must know about the handler
+static inline int ch_interp_can_handle_settled(const ChVmState *vm, uint32_t sv) {
+    return sv == CH_SV_UNDEFINED || (sv == CH_SV_TRUE && vm->promiseRejectionHooks == CH_REJECTIONS_LIST);
+}
+
+static inline void ch_interp_clear_reactions(ChVmState *vm, uint32_t pOff) {
+    const uint32_t none = CH_SV_UNDEFINED;
+    memcpy(vm->cageBase + pOff + sizeof(ChObjectCell) + 8u, &none, 4);
+}
+
 /* Adds a reaction to the pristine promise at pOff: the record {onF, onR, child}, or a job with it when
  * the promise is settled. `childOff` = 0 makes the derived promise and returns it in *out. */
 static int ch_interp_promise_react(ChVmState *vm, uint32_t pOff, uint64_t onF, uint64_t onR, uint32_t childOff, uint64_t *out) {
@@ -6102,8 +6116,7 @@ static int ch_interp_promise_react(ChVmState *vm, uint32_t pOff, uint64_t onF, u
     uint32_t pSlots[3];
     memcpy(pSlots, cage + pOff + sizeof(ChObjectCell), sizeof(pSlots));
     const int isPending = pSlots[0] == CH_STAG_SMI;
-    /* A settled promise has a value here only when the host must know about its first handler. */
-    if (!isPending && (pSlots[2] != CH_SV_UNDEFINED || !ch_interp_microtask_has_room(vm))) return 0;
+    if (!isPending && (!ch_interp_can_handle_settled(vm, pSlots[2]) || !ch_interp_microtask_has_room(vm))) return 0;
     const uint64_t room = isPending && pSlots[2] != CH_SV_UNDEFINED ? ch_interp_reaction_room(vm, cage, pSlots[2]) : 0u;
     const uint32_t size = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~(size_t)7u);
     const uint32_t recOff = vm->nurseryPtr;
@@ -6131,6 +6144,7 @@ static int ch_interp_promise_react(ChVmState *vm, uint32_t pOff, uint64_t onF, u
         const uint32_t isRejected = pSlots[0] == ((2u << 3) | CH_STAG_SMI) ? CH_MICROTASK_FLAG_ARG1_TRUE : 0u;
         (void)ch_interp_queue_microtask_fast(vm, CH_PTAG_OBJECT | (uint64_t)recOff, ch_unpack_sv(cage, pSlots[1]), 0u,
             CH_MICROTASK_FLAG_REACTION | isRejected);
+        if (pSlots[2] != CH_SV_UNDEFINED) ch_interp_clear_reactions(vm, pOff);
     }
     return 1;
 }
@@ -6366,8 +6380,8 @@ static int ch_interp_combinator_element(const ChVmState *vm, const uint8_t *cage
         if (p[0] == CH_STAG_SMI) return 0;
         *val = ch_unpack_sv(cage, p[1]);
         if (p[0] == ((1u << 3) | CH_STAG_SMI)) return 1;
-        /* The host must know about the first handler of a rejected promise with a mark. */
-        return p[2] == CH_SV_UNDEFINED ? 2 : -1;
+        /* The host must know about the first handler of some rejected promises. */
+        return ch_interp_can_handle_settled(vm, p[2]) ? 2 : -1;
     }
     if (!ch_interp_then_is_absent(vm, cage, item)) return -1;
     if (oc.header.kind == CH_CELL_ARRAY) return 1;
@@ -6455,7 +6469,7 @@ static __attribute__((noinline)) int ch_interp_promise_combinator(
         valuesSv = valuesOff | CH_STAG_OBJECT;
     }
     uint64_t size = (uint64_t)promiseSize + boxSize;
-    uint32_t pending = 0u, decidedState = 0u;
+    uint32_t pending = 0u, rejected = 0u, decidedState = 0u;
     uint64_t decidedVal = CH_ETAG_UNDEFINED;
     for (uint32_t i = 0u; i < n; i++) {
         const uint64_t item = ch_interp_dense_item(cage, &src, i);
@@ -6463,6 +6477,7 @@ static __attribute__((noinline)) int ch_interp_promise_combinator(
         uint32_t pOff = 0u, sv = CH_SV_UNDEFINED;
         const int state = item == CH_ETAG_EMPTY ? -1 : ch_interp_combinator_element(vm, cage, item, &val, &pOff);
         int done = state >= 0;
+        rejected += state == 2;
         if (state == 0) {
             uint32_t rx;
             memcpy(&rx, cage + pOff + sizeof(ChObjectCell) + 8u, 4);
@@ -6511,6 +6526,12 @@ static __attribute__((noinline)) int ch_interp_promise_combinator(
         const uint64_t val = decidedState != 0u ? decidedVal : ch_unpack_sv(cage, valuesSv);
         (void)ch_interp_queue_microtask_fast(vm, *out, val, 1u,
             CH_MICROTASK_FLAG_RESOLVE_PROMISE | (decidedState == 2u ? CH_MICROTASK_FLAG_ARG1_TRUE : 0u));
+    }
+    /* The rejected promises have a handler now. */
+    for (uint32_t i = 0u; i < n && rejected != 0u && vm->promiseRejectionHooks != 0u; i++) {
+        uint64_t val;
+        uint32_t pOff = 0u;
+        if (ch_interp_accepted_element(vm, cage, ch_interp_dense_item(cage, &src, i), &val, &pOff) == 2) ch_interp_clear_reactions(vm, pOff);
     }
     if (pending == 0u) return 1;
     const uint32_t boxOff = vm->nurseryPtr;
@@ -8648,7 +8669,8 @@ CH_HOT_INLINE int ch_interp_await_then_step_fast(ChVmState *vm, uint64_t awaited
     return 0;
 }
 
-/* `await` of a pending promise that has reactions already: the case that ch_interp_await_then_step_fast leaves. */
+/* `await` of a pending promise that has reactions already, and of a rejected promise that the host does not know yet:
+ * the cases that ch_interp_await_then_step_fast leaves. */
 static __attribute__((noinline)) int ch_interp_await_next_reaction(ChVmState *vm, uint64_t awaited, uint64_t stepFn) {
     uint32_t pOff = 0u;
     if (vm->gcStress != 0u || !ch_is_closure(stepFn) || ch_as_ptr(stepFn) == 0u ||
@@ -8657,6 +8679,11 @@ static __attribute__((noinline)) int ch_interp_await_next_reaction(ChVmState *vm
     }
     uint32_t pSlots[3];
     memcpy(pSlots, vm->cageBase + pOff + sizeof(ChObjectCell), sizeof(pSlots));
+    if (pSlots[0] == ((2u << 3) | CH_STAG_SMI) && ch_interp_can_handle_settled(vm, pSlots[2])) {
+        if (!ch_interp_queue_microtask_fast(vm, stepFn, ch_unpack_sv(vm->cageBase, pSlots[1]), 1u, CH_MICROTASK_FLAG_ARG1_TRUE)) return 0;
+        ch_interp_clear_reactions(vm, pOff);
+        return 1;
+    }
     if (pSlots[0] != CH_STAG_SMI ||
         ch_interp_reaction_room(vm, vm->cageBase, pSlots[2]) > (uint64_t)(vm->nurseryEnd - vm->nurseryPtr)) {
         return 0;

@@ -1006,7 +1006,7 @@ enum NodeOS {
 private let nodeProcessStartNs: UInt64 = ch_monotonic_ns()
 
 enum NodeProcess {
-    private static let internalObjName = "__ch_node_process"
+    static let internalObjName = "__ch_node_process"
     /// The plain object that becomes `process` when the global is lazy.
     private static let pendingObjName = "__ch_node_process_pending"
     private static let stdinAsyncIterKey = "__ch_node_process_stdinAsyncIter"
@@ -1370,11 +1370,13 @@ enum NodeProcess {
                     let evStr = try vm.allocString("beforeExit")
                     let evIdx = vm.pushTempRoot(evStr)
                     let code = currentExitCode()
-                    _ = try vm.call(
-                        vm.tempRoot(at: emitIdx),
-                        thisVal: vm.tempRoot(at: pMark),
-                        args: [vm.tempRoot(at: evIdx), .number(Double(code))]
-                    )
+                    try vm.runHostTask {
+                        _ = try vm.call(
+                            vm.tempRoot(at: emitIdx),
+                            thisVal: vm.tempRoot(at: pMark),
+                            args: [vm.tempRoot(at: evIdx), .number(Double(code))]
+                        )
+                    }
                     vm.popTempRoots(to: evIdx)
                     if try !drain(vm, timers) { break }
                 }
@@ -1386,11 +1388,13 @@ enum NodeProcess {
                     let evStr = try vm.allocString("exit")
                     let evIdx = vm.pushTempRoot(evStr)
                     let finalCode = currentExitCode()
-                    _ = try vm.call(
-                        vm.tempRoot(at: emitIdx),
-                        thisVal: vm.tempRoot(at: pMark),
-                        args: [vm.tempRoot(at: evIdx), .number(Double(finalCode))]
-                    )
+                    try vm.runHostTask {
+                        _ = try vm.call(
+                            vm.tempRoot(at: emitIdx),
+                            thisVal: vm.tempRoot(at: pMark),
+                            args: [vm.tempRoot(at: evIdx), .number(Double(finalCode))]
+                        )
+                    }
                     vm.popTempRoots(to: evIdx)
                 }
             }
@@ -1704,7 +1708,7 @@ enum NodeProcess {
         return .undefined
     }
 
-    private static func resolveAndEmitExit(vm: JSVM, thisVal: JSValue, arg: JSValue?) -> Int32 {
+    static func resolveAndEmitExit(vm: JSVM, thisVal: JSValue, arg: JSValue?) -> Int32 {
         let code: Int32
         if let arg, let num = arg.asNumber, num.isFinite {
             code = Int32(truncatingIfNeeded: Int(num))

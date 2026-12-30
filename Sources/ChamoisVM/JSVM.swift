@@ -849,6 +849,19 @@ public final class JSVM: GCRootVisitor {
     /// The models of the objects of `Promise.allSettled` (`ChVmState.promiseSettledEntries`): `undefined` until the
     /// first call needs them, and after a restore.
     var promiseSettledEntries: (JSValue, JSValue) = (.undefined, .undefined)
+    /// Gets the errors that no script code handles, from the event loop (`JSTimerScheduler.drain`). `nil`: the
+    /// event loop throws exceptions, and nobody knows about promises that are rejected without a handler.
+    /// Checkpoints, forks, and snapshots do not have it.
+    @_spi(ChamoisInternal) public var uncaughtErrorHandler: (any UncaughtErrorHandler)? {
+        didSet {
+            statePtr.pointee.rejectedCount = 0
+            lateHandledPromises = []
+            cStateDirty = true
+        }
+    }
+    /// Promises that got a handler after the report to `uncaughtErrorHandler`.
+    var lateHandledPromises: [JSValue] = []
+    var isReportingRejections = false
     var settlePromiseHook: ((JSVM, JSValue, Int, JSValue) throws -> Void)? = nil
     var allocPromiseHook: ((JSVM) throws -> JSValue)? = nil
     var runReactionHook: ((JSVM, JSValue, Int, JSValue) throws -> Void)? = nil
@@ -2108,6 +2121,7 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.microtaskTail = 0
         statePtr.pointee.microtaskCap = 0
         if let buf = microtasksBuf { free(buf) }
+        free(statePtr.pointee.rejectedPromises)
         hostPtrBuf.deallocate()
         jsiHostFnCtxBuf.deallocate()
         jsiHostObjCtxBuf.deallocate()
@@ -2296,7 +2310,7 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.promiseCtorSpeciesGetterId = pristinePromiseCtorSpeciesGetterId
         statePtr.pointee.promiseBoxShapeId = promiseBoxShapeId
         statePtr.pointee.promiseSettleFn = promiseSettleFn.isUndefined ? 0 : promiseSettleFn.raw
-        statePtr.pointee.promiseRejectionHooks = promiseRejectionHooksFlag
+        statePtr.pointee.promiseRejectionHooks = promiseRejectionHooksFlag | (uncaughtErrorHandler == nil ? 0 : CH_REJECTIONS_LIST)
         statePtr.pointee.promiseSettledEntries = (
             promiseSettledEntries.0.isUndefined ? 0 : promiseSettledEntries.0.raw,
             promiseSettledEntries.1.isUndefined ? 0 : promiseSettledEntries.1.raw
@@ -2839,6 +2853,12 @@ public final class JSVM: GCRootVisitor {
                     }
                 }
             }
+        }
+        for i in lateHandledPromises.indices { visitValue(&lateHandledPromises[i]) }
+        for i in 0..<Int(statePtr.pointee.rejectedCount) {
+            var promise = JSValue(raw: statePtr.pointee.rejectedPromises![i])
+            visitValue(&promise)
+            statePtr.pointee.rejectedPromises![i] = promise.raw
         }
         if !keptAliveValues.isEmpty {
             for i in 0..<keptAliveValues.count {

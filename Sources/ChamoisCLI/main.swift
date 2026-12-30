@@ -327,6 +327,7 @@ private func invokeSnapshotEntryIfPresent(vm: JSVM, timers: JSTimerScheduler) th
             entryFn = vm.getGlobal("main")
         }
         guard vm.isCallable(entryFn) else {
+            reportUncaughtErrors(of: vm)
             try timers.drain(on: vm)
             return .undefined
         }
@@ -343,7 +344,7 @@ private func invokeSnapshotEntryIfPresent(vm: JSVM, timers: JSTimerScheduler) th
         }
         let argsPin = vm.pinRoot(argsVal)
         defer { vm.unpinRoot(argsPin) }
-        let res = try vm.call(vm.getRoot(fnPin), thisVal: .undefined, args: [vm.getRoot(argsPin)])
+        let res = try runMain(on: vm) { try vm.call(vm.getRoot(fnPin), thisVal: .undefined, args: [vm.getRoot(argsPin)]) }
         return try drainModulePromiseAndMicrotasks(vm: vm, timers: timers, result: res)
     }
 }
@@ -665,36 +666,37 @@ final class CLIModuleLoader {
     }
 }
 
+/// Errors that no script code handles end the program, as in Node.js. The returned handler must know the
+/// promise of the main module.
+@discardableResult
+private func reportUncaughtErrors(of vm: JSVM) -> NodeUncaughtErrorHandler {
+    if let handler = vm.uncaughtErrorHandler as? NodeUncaughtErrorHandler { return handler }
+    let handler = NodeUncaughtErrorHandler { vm, value in
+        (try? REPLInspector(vm: vm))?.format(value, useColor: false) ?? vm.toDisplayString(value)
+    }
+    vm.uncaughtErrorHandler = handler
+    return handler
+}
+
+/// Runs `body`, the main program. After an exception that `process.on("uncaughtException")` handles, the result is
+/// `undefined`, and the event loop runs as usual.
+private func runMain(on vm: JSVM, _ body: () throws -> JSValue) throws -> JSValue {
+    reportUncaughtErrors(of: vm)
+    var result = JSValue.undefined
+    try vm.runHostTask { result = try body() }
+    return result
+}
+
 private func drainModulePromiseAndMicrotasks(
     vm: JSVM,
     timers: JSTimerScheduler,
     result: JSValue,
     onIdle: (() -> Void)? = nil
 ) throws -> JSValue {
-    var rejectionMessage: String?
     let resPin = vm.pinRoot(result)
     defer { vm.unpinRoot(resPin) }
-    if result.isObject,
-       let thenFn = try? vm.getPropertyThrowing(vm.getRoot(resPin), atomId: vm.internAtom("then")),
-       vm.isCallable(thenFn)
-    {
-        let thenPin = vm.pinRoot(thenFn)
-        let onReject = try vm.registerNativeFunction({ vm, _, args in
-            let arg = args.first ?? .undefined
-            rejectionMessage = (try? vm.toJSString(arg)) ?? "Unhandled Promise rejection"
-            return .undefined
-        }, name: "", length: 1)
-        let rejPin = vm.pinRoot(onReject)
-        defer {
-            vm.unpinRoot(thenPin)
-            vm.unpinRoot(rejPin)
-        }
-        _ = try vm.call(vm.getRoot(thenPin), thisVal: vm.getRoot(resPin), args: [.undefined, vm.getRoot(rejPin)])
-    }
+    reportUncaughtErrors(of: vm).setMainPromise(result, on: vm)
     try timers.drain(on: vm, onIdle: onIdle)
-    if let rej = rejectionMessage {
-        throw VMError.jsException(rej)
-    }
     return vm.getRoot(resPin)
 }
 
@@ -741,7 +743,7 @@ private func runEmbeddedBundle(_ bundle: LoadedEmbeddedBundle) throws {
 
     if bundle.isESModule {
         _ = try vm.withBoundary {
-            let res = try loader.loadAndEvaluate(vm: vm, path: entryPath)
+            let res = try runMain(on: vm) { try loader.loadAndEvaluate(vm: vm, path: entryPath) }
             return try drainModulePromiseAndMicrotasks(vm: vm, timers: timers, result: res)
         }
         let exitCode = try NodeBuiltins.finishProcess(on: vm, timers: timers)
@@ -765,7 +767,7 @@ private func runEmbeddedBundle(_ bundle: LoadedEmbeddedBundle) throws {
     _ = try vm.withBoundary {
         let loaded = try vm.loadMappedModule(image, sourceURL: entryPath)
         if let aotLibrary { try vm.registerAOTModule(aotLibrary.modulePointer, for: loaded) }
-        let res = try vm.run(loaded)
+        let res = try runMain(on: vm) { try vm.run(loaded) }
         let resPin = vm.pinRoot(res)
         defer { vm.unpinRoot(resPin) }
         try timers.drain(on: vm)
@@ -839,7 +841,7 @@ private func runSource(
         let res = try vm.withBoundary {
             let loaded = try vm.loadModule(bytecode, sourceURL: moduleName)
             try vm.registerAOTModule(lib.modulePointer, for: loaded)
-            return try vm.run(loaded)
+            return try runMain(on: vm) { try vm.run(loaded) }
         }
         let resPin = vm.pinRoot(res)
         defer { vm.unpinRoot(resPin) }
@@ -849,10 +851,12 @@ private func runSource(
         return vm.getRoot(resPin)
     } else {
         // With the inspector, each statement gets a debugger marker (line breakpoints, steps).
-        let res = try vm.evaluate(
-            source, moduleName: moduleName, language: language, jsx: options.jsxOptions,
-            debugStatements: options.inspectConfig != nil,
-            lazy: options.lazy)
+        let res = try runMain(on: vm) {
+            try vm.evaluate(
+                source, moduleName: moduleName, language: language, jsx: options.jsxOptions,
+                debugStatements: options.inspectConfig != nil,
+                lazy: options.lazy)
+        }
         let resPin = vm.pinRoot(res)
         defer { vm.unpinRoot(resPin) }
         try timers.drain(on: vm, onIdle: onIdle)
@@ -935,7 +939,7 @@ private func runFile(path: String, options: CLIOptions) throws {
             result = try vm.withBoundary {
                 let loaded = try vm.loadMappedModule(MappedBytecodeImage(contentsOfFile: path), sourceURL: path)
                 try vm.registerAOTModule(lib.modulePointer, for: loaded)
-                let res = try vm.run(loaded)
+                let res = try runMain(on: vm) { try vm.run(loaded) }
                 let resPin = vm.pinRoot(res)
                 defer { vm.unpinRoot(resPin) }
                 try timers.drain(on: vm, onIdle: onIdle)
@@ -946,7 +950,7 @@ private func runFile(path: String, options: CLIOptions) throws {
             let image = try MappedBytecodeImage(contentsOfFile: path)
             result = try vm.withBoundary {
                 let loaded = try vm.loadMappedModule(image, sourceURL: path)
-                let res = try vm.run(loaded)
+                let res = try runMain(on: vm) { try vm.run(loaded) }
                 let resPin = vm.pinRoot(res)
                 defer { vm.unpinRoot(resPin) }
                 try timers.drain(on: vm, onIdle: onIdle)
@@ -961,13 +965,13 @@ private func runFile(path: String, options: CLIOptions) throws {
         let language = parseLanguage(path: path, override: options.languageOverride)
         if options.forceModule || looksLikeESModule(path: path, source: source, language: language, jsxOptions: options.jsxOptions) {
             result = try vm.withBoundary {
-                let res = try loader.loadAndEvaluate(vm: vm, path: path, formatOverride: .esm)
+                let res = try runMain(on: vm) { try loader.loadAndEvaluate(vm: vm, path: path, formatOverride: .esm) }
                 return try drainModulePromiseAndMicrotasks(vm: vm, timers: timers, result: res, onIdle: onIdle)
             }
             withExtendedLifetime(loader.keptAOTLibraries) {}
         } else if looksLikeCommonJSEntry(path: path) {
             result = try vm.withBoundary {
-                let res = try loader.loadAndEvaluate(vm: vm, path: path, formatOverride: .commonJS)
+                let res = try runMain(on: vm) { try loader.loadAndEvaluate(vm: vm, path: path, formatOverride: .commonJS) }
                 return try drainModulePromiseAndMicrotasks(vm: vm, timers: timers, result: res, onIdle: onIdle)
             }
             withExtendedLifetime(loader.keptAOTLibraries) {}
@@ -1489,6 +1493,9 @@ private func runCLI() {
         case .repl:
             try runREPL(options: options)
         }
+    } catch let error as UncaughtScriptError {
+        writeStderr("\(error)\n")
+        ChamoisPlatform.exitProcess(1)
     } catch {
         fail("\(error)")
     }

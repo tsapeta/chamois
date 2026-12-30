@@ -1900,11 +1900,11 @@ extension JSVM {
             return (vm.tempRoot(at: rIdx), rejFn)
         }
 
-        /// True for a rejected promise that `onReject` got and that has no handler yet: the slot `reactions`
-        /// is `true` (setPromiseRejectionHooks).
+        /// The mark of a rejected promise without a handler that the host tracks, in the slot `reactions`: `true`, or
+        /// `false` after the report to `uncaughtErrorHandler`. `nil` for all other settled promises.
         // @ref LLP 0007#promise-rejections -- the code in C reads the same mark
-        func hasUnhandledMark(_ vm: JSVM, _ promise: JSValue) -> Bool {
-            (readInlineSlot(vm, promise, expectedShape: promiseShapeId, slot: 2) ?? vm.getProperty(promise, atomId: reactionsAtom)) == .bool(true)
+        func unhandledMark(_ vm: JSVM, _ promise: JSValue) -> Bool? {
+            (readInlineSlot(vm, promise, expectedShape: promiseShapeId, slot: 2) ?? vm.getProperty(promise, atomId: reactionsAtom)).asBool
         }
 
         func setUnhandledMark(_ vm: JSVM, promiseIdx: Int, _ value: JSValue) throws {
@@ -1915,8 +1915,9 @@ extension JSVM {
 
         /// The rejected promise at `promiseIdx` gets a handler.
         func trackHandler(_ vm: JSVM, promiseIdx: Int) throws {
-            guard hasUnhandledMark(vm, vm.tempRoot(at: promiseIdx)) else { return }
+            guard let mark = unhandledMark(vm, vm.tempRoot(at: promiseIdx)) else { return }
             try setUnhandledMark(vm, promiseIdx: promiseIdx, .undefined)
+            if !mark, vm.uncaughtErrorHandler != nil { vm.lateHandledPromises.append(vm.tempRoot(at: promiseIdx)) }
             try vm.callPromiseRejectionHook(.promiseHandleHook, args: promiseIdx)
         }
 
@@ -2016,6 +2017,7 @@ extension JSVM {
             if reactions.isUndefined {
                 if newState == 2, vm.tracksPromiseRejections {
                     try setUnhandledMark(vm, promiseIdx: mark, .bool(true))
+                    vm.addRejectedPromise(at: mark)
                     try vm.callPromiseRejectionHook(.promiseRejectHook, args: mark, valIdx)
                 }
                 return
@@ -2729,7 +2731,7 @@ extension JSVM {
                 if isPristineIntrinsicPromise(vm, awaited, defaultCtor: pCtor),
                    let stVal = readInlineSlot(vm, awaited, expectedShape: promiseShapeId, slot: 0) {
                     let st = Int(stVal.asNumber ?? 0)
-                    if st == 1 || (st == 2 && !hasUnhandledMark(vm, awaited)) {
+                    if st == 1 || (st == 2 && unhandledMark(vm, awaited) == nil) {
                         let resVal = readInlineSlot(vm, awaited, expectedShape: promiseShapeId, slot: 1) ?? .undefined
                         vm.queueMicrotaskWithFlags(
                             resumeCl,
@@ -2833,7 +2835,7 @@ extension JSVM {
             if isPristineIntrinsicPromise(vm, awaited, defaultCtor: pCtor),
                let stVal = readInlineSlot(vm, awaited, expectedShape: promiseShapeId, slot: 0) {
                 let st = Int(stVal.asNumber ?? 0)
-                if st == 1 || (st == 2 && !hasUnhandledMark(vm, awaited)) {
+                if st == 1 || (st == 2 && unhandledMark(vm, awaited) == nil) {
                     let resVal = readInlineSlot(vm, awaited, expectedShape: promiseShapeId, slot: 1) ?? .undefined
                     if isDirectStep {
                         vm.queueMicrotaskWithFlags(

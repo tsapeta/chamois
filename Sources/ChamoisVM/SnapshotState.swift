@@ -705,6 +705,8 @@ extension JSVM {
 
         statePtr.pointee.promiseResolveFnId = 0
         promiseSettledEntries = (.undefined, .undefined)
+        statePtr.pointee.rejectedCount = 0
+        lateHandledPromises.removeAll()
         statePtr.pointee.microtaskHead = 0
         statePtr.pointee.microtaskTail = 0
         if !cp.microtaskQueue.isEmpty {

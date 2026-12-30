@@ -264,6 +264,7 @@ public final class JSTimerScheduler {
 
     /// Runs the full timer + async host callback + microtask + `Atomics.waitAsync` event loop until
     /// no pending timers, host ops, microtasks, or async waiters remain (or `shouldStop()` returns `true`).
+    /// An exception ends the loop, unless the VM has an `uncaughtErrorHandler`.
     public func drain(
         on vm: JSVM,
         onIdle: (() -> Void)? = nil,
@@ -272,17 +273,17 @@ public final class JSTimerScheduler {
         let loop = vm.attachedEventLoop
         while true {
             if let loop {
-                _ = try loop.drainHostCallbacks(on: vm)
+                try vm.runHostTask { try loop.drainHostCallbacks(on: vm) }
             }
-            _ = try vm.pollAtomicAsyncWaiters()
-            _ = try vm.drainMicrotasks()
+            try vm.runHostTask { try vm.pollAtomicAsyncWaiters() }
+            try vm.drainHostMicrotasks()
 
             if shouldStop?() == true { return }
 
             let now = ChamoisPlatform.monotonicNanoseconds()
-            if try fireNextDueTimer(on: vm, now: now) {
-                continue
-            }
+            var fired = true
+            try vm.runHostTask { fired = try fireNextDueTimer(on: vm, now: now) }
+            if fired { continue }
 
             if vm.hasPendingMicrotasks || (loop?.hasPendingCallbacks == true) {
                 continue

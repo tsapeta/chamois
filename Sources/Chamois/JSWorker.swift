@@ -1287,25 +1287,27 @@ public enum JSWorkers {
             postParentLifecycle(handle: handle, kind: "online")
 
             let language = SourceLanguage.infer(fromPath: resolved.virtualPath)
-            if resolved.isModule {
-                let evalRes = try vm.evaluateModule(
-                    resolved.source,
-                    virtualPath: resolved.virtualPath,
-                    language: language,
-                    loader: loader,
-                    format: .esm
-                )
-                try observeWorkerPromiseIfAny(evalRes, on: vm, handle: handle)
-            } else if spec.mode == .node {
-                _ = try vm.evaluateModule(
-                    resolved.source,
-                    virtualPath: resolved.virtualPath,
-                    language: language,
-                    loader: loader,
-                    format: .commonJS
-                )
-            } else {
-                _ = try vm.evaluate(resolved.source, moduleName: resolved.virtualPath, language: language)
+            try vm.runHostTask {
+                if resolved.isModule {
+                    let evalRes = try vm.evaluateModule(
+                        resolved.source,
+                        virtualPath: resolved.virtualPath,
+                        language: language,
+                        loader: loader,
+                        format: .esm
+                    )
+                    try observeWorkerPromiseIfAny(evalRes, on: vm, handle: handle)
+                } else if spec.mode == .node {
+                    _ = try vm.evaluateModule(
+                        resolved.source,
+                        virtualPath: resolved.virtualPath,
+                        language: language,
+                        loader: loader,
+                        format: .commonJS
+                    )
+                } else {
+                    _ = try vm.evaluate(resolved.source, moduleName: resolved.virtualPath, language: language)
+                }
             }
 
             try loop.drain(on: vm, shouldStop: {
@@ -1359,6 +1361,9 @@ public enum JSWorkers {
                 }
             }
             return ("Error", msg, msg)
+        }
+        if let error = error as? UncaughtScriptError {
+            return (error.name, error.message, error.stack)
         }
         let desc = String(describing: error)
         return ("Error", desc, desc)

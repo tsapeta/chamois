@@ -63,6 +63,8 @@ enum NodeWorkerThreads {
                 try updateWorkerProcessOverrides(on: workerVM, argv: ctx.argv, env: ctx.env)
             }
             try installWorkerContext(on: workerVM, ctx: ctx)
+            // The parent gets the event `error` for errors that no code of the worker handles.
+            if ctx.isNodeWorker { workerVM.uncaughtErrorHandler = NodeUncaughtErrorHandler { $0.toDisplayString($1) } }
             // Ensure nested workers spawned by this worker also inherit ChamoisNode options.
             configureWorkerOptions(for: workerVM, nodeOptions: workerNodeOpts)
         }
