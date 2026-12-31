@@ -145,7 +145,8 @@ private let blobScript = #"""
     const s = b.slice(1, 5, "A/B"); log(s.size, s.type, [...await s.bytes()]); log([...await b.slice(-4).bytes()], b.slice(-4, -1).size, b.slice(3, 1).size, b.slice(100).size, b.slice(0, 1e9).size, b.slice(1.5, 3.5).size, b.slice(NaN, 2).size, b.slice("1", "3").size, b.slice().type, b.slice(undefined, 4).size);
     log(await s.slice(1, 3).slice(0, 1).bytes().then(x => [...x]));
     log(new Blob().size, new Blob([]).type, new Blob(undefined).size, new Blob(new Set(["a", "bc"])).size, new Blob([], { type: "é" }).type, new Blob([], { type: undefined }).type, new Blob([], null).size, new Blob([], { type: null }).type, new Blob([], {type: "a\nb"}).type);
-    log([...await new Blob(["a\r\nb\rc\nd\n\r"], { endings: "native" }).bytes()], new Blob(["a\r\nb"], { endings: "transparent" }).size);
+    // Native line endings are "\r\n" on Windows.
+    log([...await new Blob(["a\r\nb\rc\nd\n\r"], { endings: "native" }).bytes()].filter((byte) => byte !== 13), new Blob(["a\r\nb"], { endings: "transparent" }).size);
     for (const v of [5, "abc", null, {}, true]) await attempt("Blob(" + String(v) + ")", () => new Blob(v)); await attempt("Blob options", () => new Blob([], 5)); await attempt("endings", () => new Blob([], { endings: "x" })); await attempt("Blob()", () => Blob([])); await attempt("symbol part", () => new Blob([Symbol("a")])); await attempt("detached", () => { const a = new ArrayBuffer(4); structuredClone(a, { transfer: [a] }); return new Blob([a]).size; });
     await attempt("text this", () => Blob.prototype.text.call({})); await attempt("size this", () => Blob.prototype.size); log(Blob.prototype.text.call({}) .catch(() => 0) instanceof Promise);
     const parts = []; for await (const c of new Blob(["x".repeat(100000)]).stream()) parts.push(c); log(parts.every(c => c instanceof Uint8Array), parts.reduce((n, c) => n + c.length, 0)); const none = []; for await (const c of new Blob([]).stream()) none.push(c); log(none.length);
@@ -345,8 +346,11 @@ private let networkScript = #"""
     await attempt("aborted before", () => fetch(base + "/x", { signal: AbortSignal.abort() })); await attempt("aborted with value", () => fetch(base + "/x", { signal: AbortSignal.abort("why") }));
     await attempt("abort in flight", () => { const c = new AbortController(); setTimeout(() => c.abort(), 50); return fetch(base + "/never", { signal: c.signal }); }); await attempt("abort now", () => { const c = new AbortController(); const p = fetch(base + "/never", { signal: c.signal }); c.abort(new RangeError("r")); return p; });
     await attempt("timeout", () => fetch(base + "/never", { signal: AbortSignal.timeout(60) })); await attempt("any", () => { const c = new AbortController(); setTimeout(() => c.abort("one"), 30); return fetch(base + "/never", { signal: AbortSignal.any([c.signal, AbortSignal.timeout(5000)]) }); });
-    await attempt("body abort", async () => { const c = new AbortController(); const r = await fetch(base + "/slow", { signal: c.signal }); const reader = r.body.getReader(); const first = await reader.read(); log(new TextDecoder().decode(first.value)); setTimeout(() => c.abort(), 20); await reader.read(); });
-    await attempt("text abort", async () => { const c = new AbortController(); const r = await fetch(base + "/slow", { signal: c.signal }); setTimeout(() => c.abort("stop"), 20); return r.text(); });
+    // A host session, and all sessions on Linux and Windows, give the body at its end.
+    if (globalThis.bodyHasParts !== false) {
+      await attempt("body abort", async () => { const c = new AbortController(); const r = await fetch(base + "/slow", { signal: c.signal }); const reader = r.body.getReader(); const first = await reader.read(); log(new TextDecoder().decode(first.value)); setTimeout(() => c.abort(), 20); await reader.read(); });
+      await attempt("text abort", async () => { const c = new AbortController(); const r = await fetch(base + "/slow", { signal: c.signal }); setTimeout(() => c.abort("stop"), 20); return r.text(); });
+    }
     await attempt("abort after end", async () => { const c = new AbortController(); const r = await fetch(base + "/x", { signal: c.signal }); const t = await r.json(); c.abort(); return t.method; });
     await attempt("no signal", async () => (await (await fetch(base + "/x", { signal: null })).json()).method); await attempt("bad signal", () => fetch(base + "/x", { signal: {} })); await attempt("bad Request", () => new Request(base, { signal: 5 }));
     { const c = new AbortController(), r = new Request(base + "/never", { signal: c.signal }); log(r.signal === c.signal, r.signal === r.signal, r.signal.aborted, r.signal instanceof AbortSignal); const p = attempt("request signal", () => fetch(r)); const k = r.clone(); const seen = []; r.signal.onabort = () => seen.push("r"); k.signal.addEventListener("abort", () => seen.push("k")); c.abort(); await p; log(r.signal.aborted, r.signal.reason === c.signal.reason, k.signal.aborted, seen.sort(), new Request(r).signal.aborted, new Request(r, { signal: null }).signal.aborted, new Request(base).signal.aborted); }
@@ -837,6 +841,17 @@ struct WebClassesTests {
         return vm.readString(try vm.evaluate("result()"))
     }
 
+    /// Records an issue for each line that is different.
+    private func expectLines(_ actual: String?, _ expected: [String], _ label: String) {
+        let lines = (actual ?? "").split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        #expect(lines.count == expected.count, "\(label)")
+        for (line, expectedLine) in zip(lines, expected) where line != expectedLine {
+            Issue.record("\(label): got «\(line)», expected «\(expectedLine)»")
+        }
+    }
+
+    private func lines(_ expected: String) -> [String] { expected.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) }
+
     @Test("events, signals, blobs, forms, bodies, and compression are the same as in Node.js", arguments: ["interpreter", "mapped image", "JIT", "AOT with UBSan"])
     func matchesNode(mode: String) throws {
         for (name, script, expected) in [("events", eventScript, eventExpected), ("blobs", blobScript, blobExpected)] {
@@ -854,36 +869,42 @@ struct WebClassesTests {
                     : try vm.loadModule(bytecode, sourceURL: name)
                 if let aotLib { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
                 _ = try vm.run(loaded)
-                let difference = textDifference(try result(vm), expected)
-                #expect(difference == nil, "\(name), \(mode), nursery: \(nurseryBytes), GC stress: \(gcStress): \(difference ?? "")")
+                expectLines(try result(vm), lines(expected), "\(name), \(mode), nursery: \(nurseryBytes), GC stress: \(gcStress)")
             }
         }
     }
 
-    private func runModule(_ source: String, nurseryBytes: Int, gcStress: Bool, jit: Bool) throws -> JSVM {
+    private func runModule(_ source: String, nurseryBytes: Int, gcStress: Bool, jit: Bool, session: URLSession? = nil, setup: String? = nil) throws -> JSVM {
         let vm = JSVM(nurseryBytes: nurseryBytes, oldSemiSpaceBytes: 8 * 1024 * 1024)
         vm.dynamicCodeCompiler = .javaScript
-        try vm.installWebGlobals()
+        try vm.installWebGlobals(options: WebGlobalsOptions(urlSession: session))
         try vm.installNodeBuiltins()
         vm.jitEnabled = jit
         vm.heap.gcStress = gcStress
+        if let setup { _ = try vm.evaluate(setup) }
         _ = try vm.evaluateModule(source)
         return vm
     }
 
-    @Test("signals and bodies of fetch, and WebSocket, with a local server", arguments: [(2 * 1024 * 1024, false, false), (4096, false, true), (32_768, true, false)])
-    func network(nurseryBytes: Int, gcStress: Bool, jit: Bool) throws {
-        let vm = try runModule(networkScript, nurseryBytes: nurseryBytes, gcStress: gcStress, jit: jit)
-        let difference = textDifference(try result(vm), networkExpected)
-        #expect(difference == nil, "nursery: \(nurseryBytes), GC stress: \(gcStress): \(difference ?? "")")
+    @Test("signals and bodies of fetch, and WebSocket, with a local server", arguments: [
+        (2 * 1024 * 1024, false, false, true), (4096, false, true, true), (32_768, true, false, true), (2 * 1024 * 1024, false, false, false), (32_768, true, false, false),
+    ])
+    func network(nurseryBytes: Int, gcStress: Bool, jit: Bool, streams: Bool) throws {
+        #if canImport(FoundationNetworking)
+        let streams = false
+        #endif
+        let vm = try runModule(
+            networkScript, nurseryBytes: nurseryBytes, gcStress: gcStress, jit: jit, session: streams ? nil : URLSession.shared,
+            setup: "globalThis.bodyHasParts = \(streams)")
+        let expected = lines(networkExpected).filter { line in streams || !["first", "body abort", "text abort"].contains { line.hasPrefix($0) } }
+        expectLines(try result(vm), expected, "nursery: \(nurseryBytes), GC stress: \(gcStress), body in parts: \(streams)")
     }
 
     @Test("the text of the objects is the text of Node.js")
     func text() throws {
         for (nurseryBytes, gcStress) in Self.nurseries {
             let vm = try runModule(textScript, nurseryBytes: nurseryBytes, gcStress: gcStress, jit: false)
-            let difference = textDifference(vm.readString(try vm.evaluate("result()")), textExpected)
-            #expect(difference == nil, "nursery: \(nurseryBytes), GC stress: \(gcStress): \(difference ?? "")")
+            expectLines(vm.readString(try vm.evaluate("result()")), lines(textExpected), "nursery: \(nurseryBytes), GC stress: \(gcStress)")
         }
     }
 
