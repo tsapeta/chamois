@@ -6,12 +6,16 @@ import Testing
 
 @Suite("WebSocket, node:tls, and node:https")
 struct NetworkingTLSTests {
-    // Hermetic self-signed test certificates (valid 2026-01-01 to 2027-01-31, <= 398 days for Apple SecTrust, SAN: DNS:localhost, IP:127.0.0.1)
+    // Self-signed test certificates (valid 2019-01-01 to 2049-12-31, SAN: DNS:localhost, IP:127.0.0.1). Apple platforms reject a
+    // certificate with such a long period if it starts after 2019-06-30, so new certificates must keep the start date:
+    //   openssl req -x509 -new -key test.key -sha256 -not_before 20190101000000Z -not_after 20491231235959Z -subj /CN=localhost \
+    //     -config /dev/null -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign \
+    //     -addext extendedKeyUsage=serverAuth -addext subjectAltName=DNS:localhost,IP:127.0.0.1
     private static let testRSACert = """
     -----BEGIN CERTIFICATE-----
-    MIIDCjCCAfKgAwIBAgIUUc2hKdeGT7QG+3IO/Z5EdsMdT3gwDQYJKoZIhvcNAQEL
-    BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEz
-    MTAwMDAwMFowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEF
+    MIIDCjCCAfKgAwIBAgIUdRi7O2qmPHRq+VXHaMcumezKpKEwDQYJKoZIhvcNAQEL
+    BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTE5MDEwMTAwMDAwMFoXDTQ5MTIz
+    MTIzNTk1OVowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEF
     AAOCAQ8AMIIBCgKCAQEAtN98WVf5WGRs0WNXeklCOBdhoedN/L5KxgH/+DIyhYij
     NH0NEk7mhZ8/iYO1mWPw8HlfpHc/WFU8xF1Z+KaMifUoTAnfy4x9piVMUSb9hYGN
     cHYXn9prIk7EaAl4w/JDcgvFH7Anp8H+RGJcp2qU7rKbIlFdHFD0Jl0MmZ66bpo6
@@ -19,13 +23,13 @@ struct NetworkingTLSTests {
     /sKzLpznusRuWkYpvQABOWq/x8TsI2srOFNfaCoImlahT1jxdKas/gPagMLGV5Pd
     rx44wJGSct0nzBivCD/qzjJJM4PQT/ZM2Ck+n0G9ewIDAQABo1QwUjAPBgNVHRMB
     Af8EBTADAQH/MA4GA1UdDwEB/wQEAwICpDATBgNVHSUEDDAKBggrBgEFBQcDATAa
-    BgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwDQYJKoZIhvcNAQELBQADggEBADea
-    UAshSyka0A55k4ZiOARIIRrBx+7fc3KicP7Vv8HhPx8ncFOBMFdf/bQ4/lqvY0tB
-    66tJFeHaQ/ZmlUCsOZyvV1taqvGN5FzPQZ2k8r2K5KZVHPk+y+4e5lVYikbpBp8z
-    glFu3pAR+RYdX0ptFGtHvnEm4shZl4uUEwfQArevRI/tW7rhsSGSNPNokGwWOByF
-    V6DiIk5zSodviTffLALt0c34MB6i5W1DJse39LErDC1YWIU669ijnqADCOJePuUs
-    3HcqC6/5NuetyYyDEU1IXxedHRsJeUMlNblsDse51XHA0EBjCz7ZUS1ddaGdbULU
-    ukr3r5ITZwkRVqkBCNs=
+    BgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwDQYJKoZIhvcNAQELBQADggEBAClK
+    gBx7G4F0QGWCqgym/0HimtO9C77mDcCcGHB0wS0byYyKI+Hcnx3vPIyDNmfV1Bhj
+    Mz3Dq3oVX91TXqy5uMvSKzzYyYN5T+037GmZ7gLsdazwIR2ammXydR8IRlmAWcHE
+    IQ31JFIhLkpR/VZiIxsJUFZPdt+WxK9wbX6SY/wKgOyBCNt3GIM7qeRss4Dkjkmc
+    HQPUeSqtiJ02ykPrus5hcIT4kftg+eiR+9+JaclVXARe8pJrJMDX7frxa97i+MzV
+    5EZe540/QAl3eolZTl2D6QU9Bhs5Kdh10FjvQVZ4kwMJwvT3+Y131kR86BH29z1W
+    KgC6gcThT/YiVL6Lz2E=
     -----END CERTIFICATE-----
     """
 
@@ -62,15 +66,15 @@ struct NetworkingTLSTests {
 
     private static let testECCert = """
     -----BEGIN CERTIFICATE-----
-    MIIBfTCCASSgAwIBAgIUdFZm6UIEY93pBe/eEGZCZa86OfMwCgYIKoZIzj0EAwIw
-    FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEzMTAw
-    MDAwMFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+    MIIBfjCCASSgAwIBAgIUEhE/BV1H+/cvGN1j/XCkOiV+6W8wCgYIKoZIzj0EAwIw
+    FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTE5MDEwMTAwMDAwMFoXDTQ5MTIzMTIz
+    NTk1OVowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
     AQcDQgAEuQlkBhWEIyiSBHSNz5KR64Em2DC5FQ6TcSncYi+ZMm4B4cek8oXWrwLq
     brkXMsRtl7d2MCQxT6pZ4p9ZwTm4tKNUMFIwDwYDVR0TAQH/BAUwAwEB/zAOBgNV
     HQ8BAf8EBAMCAqQwEwYDVR0lBAwwCgYIKwYBBQUHAwEwGgYDVR0RBBMwEYIJbG9j
-    YWxob3N0hwR/AAABMAoGCCqGSM49BAMCA0cAMEQCICZbD0jO2vKTfsNpSUv7hWDC
-    C/08M9EfRtMQnoBe9M6nAiAI7kIkDDQFTEvjJPxYnhtiOec3eYxpIi+hnoeoBDdl
-    3w==
+    YWxob3N0hwR/AAABMAoGCCqGSM49BAMCA0gAMEUCIQCTUI4M527uDjjhNBfv9SdX
+    DWEQR5wL3+ko3oQUN9KLoAIgEYprGAEl9v0atpIRsJIuxzQBA/fDb97u0LbW3/ZN
+    1E0=
     -----END CERTIFICATE-----
     """
 
