@@ -1033,7 +1033,7 @@ enum NodeProcess {
         let versionsObj = JSValue.object(try vm.allocObjectCell(inlineCap: 4))
         let verIdx = vm.pushTempRoot(versionsObj)
         try NodeHelper.setStringProp(on: vm.tempRoot(at: verIdx), name: "node", value: "22.0.0", vm: vm)
-        try NodeHelper.setStringProp(on: vm.tempRoot(at: verIdx), name: "chamois", value: "0.6.0", vm: vm)
+        try NodeHelper.setStringProp(on: vm.tempRoot(at: verIdx), name: "chamois", value: "0.7.0", vm: vm)
         try NodeHelper.setProp(on: p(), name: "versions", value: vm.tempRoot(at: verIdx), vm: vm)
         vm.popTempRoots(to: verIdx)
 

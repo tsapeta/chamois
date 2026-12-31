@@ -1,6 +1,6 @@
 {
   "name": "@chamois/react-native",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Chamois as the JavaScript engine of React Native and Expo apps for iOS (experimental)",
   "license": "MIT",
   "author": "Tomasz Sapeta",
@@ -31,7 +31,7 @@
     "access": "public"
   },
   "dependencies": {
-    "chamois": "0.6.0"
+    "chamois": "0.7.0"
   },
   "peerDependencies": {
     "expo": "*",

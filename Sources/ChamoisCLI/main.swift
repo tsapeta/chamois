@@ -6,7 +6,7 @@ import CChamoisABI
 import ChamoisInspector
 @_spi(ChamoisInternal) import ChamoisVM
 
-let chamoisVersion = "0.6.0"
+let chamoisVersion = "0.7.0"
 
 struct CDPTargetConfig {
     let host: String
