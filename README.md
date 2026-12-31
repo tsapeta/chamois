@@ -505,12 +505,12 @@ BareExpo, the test app of the Expo repository (5,673 modules, 28,592,576 B of Ja
 
 | Metric | Chamois | Hermes | Ibex |
 | :--- | ---: | ---: | ---: |
-| Process start to first content | **401,730,000 ns** | 402,540,000 ns | 408,420,000 ns |
-| Creation of the runtime factory to interactive | **158,630,000 ns** | 161,150,000 ns | 168,090,000 ns |
-| Bundle load and top-level code | **12,630,000 ns** | 14,500,000 ns | 15,760,000 ns |
-| Memory footprint at first content | **34,064,224 B** | 40,355,608 B | 41,469,768 B |
-| Memory footprint 5 s later | **91,031,512 B** | 91,080,592 B | 91,949,040 B |
-| Instructions up to first content | **1,614,164,235** | 1,706,480,471 | 2,190,659,705 |
+| Process start to first content | **127,390,000 ns** | 130,260,000 ns | 136,730,000 ns |
+| Creation of the runtime factory to interactive | **117,690,000 ns** | 121,370,000 ns | 126,220,000 ns |
+| Bundle load and top-level code | **9,660,000 ns** | 11,480,000 ns | 11,990,000 ns |
+| Memory footprint at first content | **33,785,672 B** | 39,946,032 B | 40,961,840 B |
+| Memory footprint 5 s later | **91,359,264 B** | 92,719,040 B | 91,785,200 B |
+| Instructions up to first content | **1,446,342,527** | 1,524,749,666 | 2,026,401,246 |
 | Bundle as bytecode | 17,903,296 B | 20,055,732 B | **16,318,738 B** |
 | Bundle as bytecode, `brotli -q 11` | **4,775,237 B** | 5,846,896 B | 5,668,745 B |
 | Stripped engine with its JSI adapter | 6,497,152 B | **2,501,120 B** | 8,072,664 B |
