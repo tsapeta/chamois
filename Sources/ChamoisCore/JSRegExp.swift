@@ -1,5 +1,4 @@
 import CChamoisABI
-import Foundation
 
 public struct JSRegExpFlags: OptionSet, Hashable, Sendable {
     public let rawValue: UInt8
@@ -88,7 +87,7 @@ public final class CompiledJSRegExp: @unchecked Sendable {
     public let flags: JSRegExpFlags
     /// The pattern for ICU, or nil until ICU must run a pattern that `ch_re_scan_simple` accepted.
     private var cachedICUPattern: String?
-    private var cachedICURegex: NSRegularExpression?
+    private var cachedICURegex: ICURegExp?
     public let totalCaptures: Int
     public let namedGroups: [JSRegExpNamedGroup]
     private var cachedNativeRegex: OpaquePointer?
@@ -132,17 +131,16 @@ public final class CompiledJSRegExp: @unchecked Sendable {
         return translated
     }
 
-    public func resolvedICURegex() throws -> NSRegularExpression {
+    @_spi(ChamoisInternal)
+    public func resolvedICURegex() throws -> ICURegExp {
         if let cached = cachedICURegex {
             return cached
         }
-        do {
-            let compiled = try NSRegularExpression(pattern: icuPattern, options: JSRegExpCompiler.icuOptions(flags))
-            cachedICURegex = compiled
-            return compiled
-        } catch {
+        guard let compiled = ICURegExp(pattern: icuPattern, flags: flags) else {
             throw JSRegExpError.invalidPattern("/\(pattern)/\(flags.canonicalString)")
         }
+        cachedICURegex = compiled
+        return compiled
     }
 
     init(
@@ -150,7 +148,7 @@ public final class CompiledJSRegExp: @unchecked Sendable {
         nativePattern: String,
         flags: JSRegExpFlags,
         icuPattern: String?,
-        icuRegex: NSRegularExpression?,
+        icuRegex: ICURegExp?,
         totalCaptures: Int,
         namedGroups: [JSRegExpNamedGroup],
         nativeRegex: OpaquePointer? = nil,
@@ -275,13 +273,6 @@ public enum JSRegExpCompiler {
         return try compile(units: Array(pattern.utf16), pattern: pattern, flags: flags)
     }
 
-    static func icuOptions(_ flags: JSRegExpFlags) -> NSRegularExpression.Options {
-        var options: NSRegularExpression.Options = []
-        if flags.contains(.ignoreCase) { options.insert(.caseInsensitive) }
-        if flags.contains(.multiline) { options.insert(.anchorsMatchLines) }
-        return options
-    }
-
     static func icuPattern(units: [UInt16], flags: JSRegExpFlags) throws -> String {
         var translator = Translator(units: units, flags: flags)
         let translated = try translator.translate().0
@@ -329,22 +320,20 @@ public enum JSRegExpCompiler {
                     nativeRegexChecked: true
                 )
             }
-            do {
-                let regex = try NSRegularExpression(pattern: effective, options: icuOptions(flags))
-                return CompiledJSRegExp(
-                    pattern: pattern,
-                    nativePattern: nativePattern,
-                    flags: flags,
-                    icuPattern: effective,
-                    icuRegex: regex,
-                    totalCaptures: totalCaptures,
-                    namedGroups: namedGroups,
-                    nativeRegex: nil,
-                    nativeRegexChecked: true
-                )
-            } catch {
+            guard let regex = ICURegExp(pattern: effective, flags: flags) else {
                 throw JSRegExpError.invalidPattern("/\(pattern)/\(flags.canonicalString)")
             }
+            return CompiledJSRegExp(
+                pattern: pattern,
+                nativePattern: nativePattern,
+                flags: flags,
+                icuPattern: effective,
+                icuRegex: regex,
+                totalCaptures: totalCaptures,
+                namedGroups: namedGroups,
+                nativeRegex: nil,
+                nativeRegexChecked: true
+            )
         }
         return CompiledJSRegExp(
             pattern: pattern,
@@ -1202,7 +1191,7 @@ public enum JSRegExpCompiler {
                             break
                         }
                     }
-                    return (String(format: "\\x%02X", oct), false)
+                    return ("\\x" + hexText(oct, digits: 2, uppercase: true), false)
                 }
                 return ("\\x00", false)
             case 0x31...0x39: // \1..\9 backreference or legacy octal
@@ -1239,7 +1228,7 @@ public enum JSRegExpCompiler {
                             break
                         }
                     }
-                    return (String(format: "\\x%02X", oct), false)
+                    return ("\\x" + hexText(oct, digits: 2, uppercase: true), false)
                 }
                 // \8 or \9 in non-u mode -> literal '8' or '9'
                 let digitCh = Character(UnicodeScalar(units[pos])!)
@@ -1251,7 +1240,7 @@ public enum JSRegExpCompiler {
                     let c = units[pos]
                     if (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) {
                         pos += 1
-                        return (String(format: "\\x%02X", c & 0x1F), false)
+                        return ("\\x" + hexText(c & 0x1F, digits: 2, uppercase: true), false)
                     }
                 }
                 if isUnicode {
@@ -1264,7 +1253,7 @@ public enum JSRegExpCompiler {
                    let d0 = Self.hexDigit(units[pos]),
                    let d1 = Self.hexDigit(units[pos + 1]) {
                     pos += 2
-                    return (String(format: "\\x%02X", (d0 << 4) | d1), false)
+                    return ("\\x" + hexText((d0 << 4) | d1, digits: 2, uppercase: true), false)
                 }
                 if isUnicode {
                     throw JSRegExpError.invalidPattern("Invalid hex escape \\x")
@@ -1772,7 +1761,7 @@ public enum JSRegExpCompiler {
                             break
                         }
                     }
-                    return .single(UInt32(oct), String(format: "\\x%02X", oct))
+                    return .single(UInt32(oct), "\\x" + hexText(oct, digits: 2, uppercase: true))
                 }
                 return .single(0, "\\x00")
             case 0x31...0x37:
@@ -1791,7 +1780,7 @@ public enum JSRegExpCompiler {
                         break
                     }
                 }
-                return .single(UInt32(oct), String(format: "\\x%02X", oct))
+                return .single(UInt32(oct), "\\x" + hexText(oct, digits: 2, uppercase: true))
             case 0x38, 0x39:
                 if isUnicode {
                     throw JSRegExpError.invalidPattern("Invalid decimal escape in Unicode character class")
@@ -1805,7 +1794,7 @@ public enum JSRegExpCompiler {
                     if (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (!isUnicode && ((c >= 0x30 && c <= 0x39) || c == 0x5F)) {
                         pos += 1
                         let v = UInt32(c & 0x1F)
-                        return .single(v, String(format: "\\x%02X", v))
+                        return .single(v, "\\x" + hexText(v, digits: 2, uppercase: true))
                     }
                 }
                 if isUnicode {
@@ -1820,7 +1809,7 @@ public enum JSRegExpCompiler {
                    let d1 = Self.hexDigit(units[pos + 1]) {
                     pos += 2
                     let v = (d0 << 4) | d1
-                    return .single(v, String(format: "\\x%02X", v))
+                    return .single(v, "\\x" + hexText(v, digits: 2, uppercase: true))
                 }
                 if isUnicode {
                     throw JSRegExpError.invalidPattern("Invalid \\x escape in Unicode character class")
@@ -1998,12 +1987,12 @@ public enum JSRegExpCompiler {
 
         private static func icuEscapeScalar(_ cp: UInt32) -> String {
             if cp <= 0xFF {
-                return String(format: "\\x%02X", cp)
+                return "\\x" + hexText(cp, digits: 2, uppercase: true)
             }
             if cp <= 0xFFFF {
-                return String(format: "\\u%04X", cp)
+                return "\\u" + hexText(cp, digits: 4, uppercase: true)
             }
-            return String(format: "\\U%08X", cp)
+            return "\\U" + hexText(cp, digits: 8, uppercase: true)
         }
 
         private static func icuEmitUnit(_ u: UInt16) -> String {

@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 // MARK: - GC-Tracked Collection Backings (Map, Set, WeakMap, WeakSet)
 

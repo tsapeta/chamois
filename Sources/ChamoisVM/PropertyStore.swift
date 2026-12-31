@@ -1,5 +1,4 @@
 import CChamoisABI
-import Foundation
 
 extension ChPropEntry {
     @inline(__always)

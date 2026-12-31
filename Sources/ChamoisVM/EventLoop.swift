@@ -1,7 +1,6 @@
 import CChamoisABI
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 import Dispatch
-import Foundation
 
 /// Same-VM handle for a newly created ES `Promise` and its `resolve` / `reject` callbacks.
 ///
@@ -175,7 +174,7 @@ public final class JSAsyncPromiseHandle: @unchecked Sendable {
             default: message = "\(vmErr)"
             }
         } else {
-            message = error.localizedDescription.isEmpty ? "\(error)" : error.localizedDescription
+            message = errorText(error)
         }
         reject { vm in
             try vm.makeErrorFromExceptionMessage(message)
@@ -734,7 +733,7 @@ public extension JSVM {
                     return try makeError(name: "Error", message: "\(vmErr)")
                 }
             }
-            let desc = error.localizedDescription.isEmpty ? "\(error)" : error.localizedDescription
+            let desc = errorText(error)
             return try makeErrorFromExceptionMessage(desc)
         }
     }

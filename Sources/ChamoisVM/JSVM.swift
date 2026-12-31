@@ -1,6 +1,5 @@
 import CChamoisABI
 @_spi(ChamoisInternal) import ChamoisCore
-import Foundation
 
 public enum VMError: Error, CustomStringConvertible {
     case jsException(String)
@@ -1697,7 +1696,7 @@ public final class JSVM: GCRootVisitor {
     /// Does the text of values in lines of `console.log` (or `console.error`, for true) have colors? Nil for never.
     @_spi(ChamoisInternal) public var consoleHasColors: ((_ isError: Bool) -> Bool)?
     let vmStartUptimeNs: UInt64 = ChamoisPlatform.monotonicNanoseconds()
-    let vmTimeOriginMs: Double = Date().timeIntervalSince1970 * 1000.0
+    let vmTimeOriginMs: Double = ChamoisPlatform.millisecondsSince1970()
 
     /// - Parameters:
     ///   - oldSemiSpaceBytes: Initial size of the old generation. The GC moves the limit to about
@@ -7388,7 +7387,7 @@ public final class JSVM: GCRootVisitor {
         for name in knownNames {
             let prefix = "\(name):"
             if rawMessage.hasPrefix(prefix) {
-                let rest = String(rawMessage.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                let rest = String(rawMessage.dropFirst(prefix.count)).trimmedSpaces()
                 return try makeError(name: name, message: rest)
             }
             if rawMessage == name {

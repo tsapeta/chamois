@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 /// Describes a lazy property registered on a normal `CH_CELL_OBJECT`.
 ///

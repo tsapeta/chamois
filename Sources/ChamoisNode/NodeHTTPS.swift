@@ -1,6 +1,5 @@
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
-import Foundation
 
 /// Implements `node:https` (`Server`, `Agent`, `globalAgent`, `createServer`, `request`, `get`)
 /// on top of `node:tls` and `node:http`'s RFC 9112 HTTP/1.1 parser, `IncomingMessage`,

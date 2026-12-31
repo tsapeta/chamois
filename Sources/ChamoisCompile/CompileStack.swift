@@ -1,5 +1,4 @@
 import ChamoisCore
-import Foundation
 
 /// Stack protection for the compiler.
 ///

@@ -1,8 +1,7 @@
 import CChamoisABI
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
 import Dispatch
-import Foundation
 
 /// Implements `node:child_process` (`spawnSync`, `execFileSync`, `execSync`, `spawn`, `execFile`, `exec`).
 /// Disabled in `NodeBuiltinsOptions.sandboxed`.
@@ -129,9 +128,8 @@ enum NodeChildProcess {
                 let cIdx = vm.pushTempRoot(cwdVal)
                 let hrefVal = try vm.getPropertyThrowing(vm.tempRoot(at: cIdx), atomId: vm.internAtom("href"))
                 vm.popTempRoots(to: cIdx)
-                if hrefVal.isString, let href = vm.readString(hrefVal), href.hasPrefix("file://"),
-                   let u = URL(string: href) {
-                    cwd = u.path
+                if hrefVal.isString, let path = vm.readString(hrefVal).flatMap({ HostPath.path(ofFileURL: $0) }) {
+                    cwd = path
                 }
             }
 
@@ -273,112 +271,101 @@ enum NodeChildProcess {
 
     #if os(macOS) || os(Linux) || os(Windows)
 
-    private static func resolveExecutablePath(command: String, env: [String: String], cwd: String?) -> URL? {
-        let fm = FileManager.default
-        let isExplicitPath: Bool
+    private static func resolveExecutablePath(command: String, env: [String: String], cwd: String?) -> String? {
         #if os(Windows)
-        isExplicitPath = command.contains("\\") || command.contains("/") || command.contains(":")
+        let isExplicitPath = command.contains("\\") || command.contains("/") || command.contains(":")
+        let extensions = [""] + (env["PATHEXT"] ?? HostEnvironment["PATHEXT"] ?? ".COM;.EXE;.BAT;.CMD").split(separator: ";").map(String.init)
+        func find(_ path: String) -> String? { extensions.lazy.map { path + $0 }.first { HostFiles.isFile($0) } }
+        let pathVar = env["PATH"] ?? env["Path"] ?? HostEnvironment["PATH"] ?? HostEnvironment["Path"] ?? ""
+        let separator: Character = ";"
         #else
-        isExplicitPath = command.contains("/")
+        let isExplicitPath = command.contains("/")
+        func find(_ path: String) -> String? { HostFiles.isExecutable(path) ? path : nil }
+        let pathVar = env["PATH"] ?? HostEnvironment["PATH"] ?? "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        let separator: Character = ":"
         #endif
-
-        func checkCandidate(_ candidate: String) -> URL? {
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: candidate, isDirectory: &isDir), !isDir.boolValue else {
-                return nil
-            }
-            #if !os(Windows)
-            guard fm.isExecutableFile(atPath: candidate) else { return nil }
-            #endif
-            return URL(fileURLWithPath: candidate)
-        }
-
-        if isExplicitPath {
-            let full: String
-            if command.hasPrefix("/") || command.hasPrefix("\\") || (command.count >= 2 && command[command.index(after: command.startIndex)] == ":") {
-                full = command
-            } else {
-                let base = cwd ?? fm.currentDirectoryPath
-                full = URL(fileURLWithPath: base).appendingPathComponent(command).path
-            }
-            if let hit = checkCandidate(full) { return hit }
-            #if os(Windows)
-            let pathext = (env["PATHEXT"] ?? ".COM;.EXE;.BAT;.CMD").split(separator: ";").map(String.init)
-            for ext in pathext {
-                if let hit = checkCandidate(full + ext) { return hit }
-            }
-            #endif
-            return nil
-        }
-
-        #if os(Windows)
-        let pathSep: Character = ";"
-        let pathVar = env["PATH"] ?? env["Path"] ?? ProcessInfo.processInfo.environment["PATH"] ?? ProcessInfo.processInfo.environment["Path"] ?? ""
-        let pathext = (env["PATHEXT"] ?? ProcessInfo.processInfo.environment["PATHEXT"] ?? ".COM;.EXE;.BAT;.CMD")
-            .split(separator: ";").map(String.init)
-        #else
-        let pathSep: Character = ":"
-        let pathVar = env["PATH"] ?? ProcessInfo.processInfo.environment["PATH"] ?? "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        #endif
-
-        for dirSub in pathVar.split(separator: pathSep) {
-            let dir = String(dirSub)
-            guard !dir.isEmpty else { continue }
-            let candidate = URL(fileURLWithPath: dir).appendingPathComponent(command).path
-            if let hit = checkCandidate(candidate) { return hit }
-            #if os(Windows)
-            for ext in pathext {
-                if let hit = checkCandidate(candidate + ext) { return hit }
-            }
-            #endif
-        }
-        return nil
+        if isExplicitPath { return find(HostPath.isAbsolute(command) ? command : HostPath.resolve(command, in: cwd)) }
+        return pathVar.split(separator: separator).lazy.compactMap { find(HostPath.join(String($0), command)) }.first
     }
 
-    private static func buildProcess(from cfg: SpawnConfig) -> (process: Process?, errorCode: String?, errorMessage: String?) {
-        let effectiveEnv = cfg.env ?? ProcessInfo.processInfo.environment
-        let execURL: URL
-        let finalArgs: [String]
+    private struct SpawnError: Error {
+        let code: String
+        let message: String
 
-        if let shellOpt = cfg.shell {
-            let fullCmd = cfg.args.isEmpty ? cfg.command : ([cfg.command] + cfg.args).joined(separator: " ")
+        init(_ command: String, code: String, detail: String = "") {
+            self.code = code
+            message = "spawn \(command) \(code)\(detail)"
+        }
+    }
+
+    /// Starts the program of the options. It throws a `SpawnError`.
+    private static func start(_ cfg: SpawnConfig) throws -> HostProcess {
+        let environment = cfg.env ?? HostEnvironment.all
+        var command = cfg.command, arguments = cfg.args
+        if let shell = cfg.shell {
+            let line = ([cfg.command] + cfg.args).joined(separator: " ")
             #if os(Windows)
-            let shellPath = shellOpt.isEmpty ? (effectiveEnv["ComSpec"] ?? ProcessInfo.processInfo.environment["ComSpec"] ?? "cmd.exe") : shellOpt
-            guard let resolved = resolveExecutablePath(command: shellPath, env: effectiveEnv, cwd: cfg.cwd) else {
-                return (nil, "ENOENT", "spawn \(shellPath) ENOENT")
-            }
-            execURL = resolved
-            finalArgs = ["/d", "/s", "/c", fullCmd]
+            command = shell.isEmpty ? environment["ComSpec"] ?? HostEnvironment["ComSpec"] ?? "cmd.exe" : shell
+            arguments = ["/d", "/s", "/c", line]
             #else
-            let shellPath = shellOpt.isEmpty ? "/bin/sh" : shellOpt
-            guard let resolved = resolveExecutablePath(command: shellPath, env: effectiveEnv, cwd: cfg.cwd) else {
-                return (nil, "ENOENT", "spawn \(shellPath) ENOENT")
-            }
-            execURL = resolved
-            finalArgs = ["-c", fullCmd]
+            command = shell.isEmpty ? "/bin/sh" : shell
+            arguments = ["-c", line]
             #endif
-        } else {
-            guard let resolved = resolveExecutablePath(command: cfg.command, env: effectiveEnv, cwd: cfg.cwd) else {
-                return (nil, "ENOENT", "spawn \(cfg.command) ENOENT")
-            }
-            execURL = resolved
-            finalArgs = cfg.args
         }
+        guard let path = resolveExecutablePath(command: command, env: environment, cwd: cfg.cwd) else { throw SpawnError(command, code: "ENOENT") }
+        if let cwd = cfg.cwd, !HostFiles.isDirectory(cwd) {
+            throw SpawnError(cfg.command, code: "ENOENT", detail: " (cwd '\(cwd)' does not exist)")
+        }
+        func stream(_ mode: StdioMode) -> HostProcess.Stream {
+            switch mode {
+            case .pipe: .pipe
+            case .ignore: .null
+            case .inherit: .inherit
+            }
+        }
+        do {
+            return try HostProcess(
+                path: path, arguments: arguments, environment: cfg.env, directory: cfg.cwd,
+                input: stream(cfg.stdinMode), output: stream(cfg.stdoutMode), error: stream(cfg.stderrMode))
+        } catch let error as HostFileError {
+            throw SpawnError(cfg.command, code: error.reason.code)
+        }
+    }
 
-        let proc = Process()
-        proc.executableURL = execURL
-        proc.arguments = finalArgs
-        if let cwd = cfg.cwd {
-            var isDir: ObjCBool = false
-            if !FileManager.default.fileExists(atPath: cwd, isDirectory: &isDir) || !isDir.boolValue {
-                return (nil, "ENOENT", "spawn \(cfg.command) ENOENT (cwd '\(cwd)' does not exist)")
-            }
-            proc.currentDirectoryURL = URL(fileURLWithPath: cwd)
+    private static func kill(_ pid: Int32, _ signal: Int32) {
+        var errNo: Int32 = 0
+        _ = ch_process_kill(pid, signal, &errNo)
+    }
+
+    /// Waits for the end of the process, and kills it after the time limit.
+    private static func wait(for process: HostProcess, _ cfg: SpawnConfig, onTimeout: () -> Void) {
+        guard let timeoutMs = cfg.timeoutMs else {
+            process.wait()
+            return
         }
-        if let env = cfg.env {
-            proc.environment = env
+        let end = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            process.wait()
+            end.signal()
         }
-        return (proc, nil, nil)
+        guard end.wait(timeout: .now() + .milliseconds(timeoutMs)) == .timedOut else { return }
+        onTimeout()
+        kill(process.id, cfg.killSignal)
+        if end.wait(timeout: .now() + .milliseconds(250)) == .timedOut {
+            // Escalate to SIGKILL if a child (for example /bin/sh waiting on a foreground job)
+            // defers or ignores the configured killSignal.
+            kill(process.id, 9)
+            _ = end.wait(timeout: .now() + .seconds(2))
+        }
+    }
+
+    /// The exit code or the signal of a process after `wait`.
+    private static func result(of process: HostProcess, _ cfg: SpawnConfig) -> (status: Int32?, signal: String?) {
+        switch process.ended {
+        case .code(let code): (code, nil)
+        case .signal(let signal): (nil, signalName(from: signal))
+        case nil: (nil, signalName(from: cfg.killSignal))
+        }
     }
 
     private struct SyncRunResult: Sendable {
@@ -391,155 +378,57 @@ enum NodeChildProcess {
         var errorMessage: String? = nil
     }
 
-    private static func readPipeToEnd(_ handle: FileHandle, maxBytes: Int?, onOverflow: @escaping @Sendable () -> Void) -> ([UInt8], Bool) {
+    private static func readPipeToEnd(_ pipe: HostPipeEnd, maxBytes: Int?, onOverflow: () -> Void) -> ([UInt8], Bool) {
         var acc: [UInt8] = []
-        var overflowed = false
         while true {
-            let chunk = handle.availableData
-            if chunk.isEmpty { break }
+            let chunk = pipe.read()
+            if chunk.isEmpty { return (acc, false) }
             if let maxBytes, acc.count + chunk.count > maxBytes {
-                overflowed = true
                 onOverflow()
-                break
+                return (acc, true)
             }
             acc.append(contentsOf: chunk)
         }
-        return (acc, overflowed)
     }
 
     private static func executeSync(_ cfg: SpawnConfig) -> SyncRunResult {
         var res = SyncRunResult()
-        let (maybeProc, errCode, errMsg) = buildProcess(from: cfg)
-        guard let proc = maybeProc else {
-            res.errorCode = errCode ?? "ENOENT"
-            res.errorMessage = errMsg ?? "spawn \(cfg.command) ENOENT"
-            return res
-        }
-
-        var stdinPipe: Pipe? = nil
-        var stdoutPipe: Pipe? = nil
-        var stderrPipe: Pipe? = nil
-
-        switch cfg.stdinMode {
-        case .pipe:
-            let p = Pipe()
-            proc.standardInput = p
-            stdinPipe = p
-        case .ignore:
-            proc.standardInput = FileHandle.nullDevice
-        case .inherit:
-            break
-        }
-
-        switch cfg.stdoutMode {
-        case .pipe:
-            let p = Pipe()
-            proc.standardOutput = p
-            stdoutPipe = p
-        case .ignore:
-            proc.standardOutput = FileHandle.nullDevice
-        case .inherit:
-            break
-        }
-
-        switch cfg.stderrMode {
-        case .pipe:
-            let p = Pipe()
-            proc.standardError = p
-            stderrPipe = p
-        case .ignore:
-            proc.standardError = FileHandle.nullDevice
-        case .inherit:
-            break
-        }
-
+        let process: HostProcess
         do {
-            try proc.run()
+            process = try start(cfg)
         } catch {
-            res.errorCode = "ENOENT"
-            res.errorMessage = "spawn \(cfg.command): \(error.localizedDescription)"
+            res.errorCode = (error as? SpawnError)?.code ?? "ENOENT"
+            res.errorMessage = (error as? SpawnError)?.message ?? "\(error)"
             return res
         }
-        res.pid = proc.processIdentifier
+        res.pid = process.id
 
         // Concurrently write stdin and drain stdout/stderr so pipes never deadlock.
         let ioGroup = DispatchGroup()
         let stateLock = ChamoisLock<(stdout: [UInt8], stderr: [UInt8], overflowed: Bool, timedOut: Bool)>(
             initialState: ([], [], false, false)
         )
-        let pidForKill = proc.processIdentifier
-        let killSig = cfg.killSignal
-
-        if let stdinPipe {
-            let inputData = cfg.input
-            ioGroup.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                defer {
-                    try? stdinPipe.fileHandleForWriting.close()
-                    ioGroup.leave()
-                }
-                if let inputData, !inputData.isEmpty {
-                    try? stdinPipe.fileHandleForWriting.write(contentsOf: Data(inputData))
+        if let input = process.input {
+            DispatchQueue.global(qos: .userInitiated).async(group: ioGroup) {
+                if let bytes = cfg.input { input.write(bytes) }
+                input.close()
+            }
+        }
+        func collect(_ pipe: HostPipeEnd?, _ store: @escaping @Sendable (inout (stdout: [UInt8], stderr: [UInt8], overflowed: Bool, timedOut: Bool), [UInt8]) -> Void) {
+            guard let pipe else { return }
+            DispatchQueue.global(qos: .userInitiated).async(group: ioGroup) {
+                let (bytes, over) = readPipeToEnd(pipe, maxBytes: cfg.maxBuffer) { kill(process.id, cfg.killSignal) }
+                pipe.close()
+                stateLock.withLock { state in
+                    store(&state, bytes)
+                    if over { state.overflowed = true }
                 }
             }
         }
+        collect(process.output) { $0.stdout = $1 }
+        collect(process.error) { $0.stderr = $1 }
 
-        if let stdoutPipe {
-            let maxBuf = cfg.maxBuffer
-            ioGroup.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                let (bytes, over) = readPipeToEnd(stdoutPipe.fileHandleForReading, maxBytes: maxBuf) {
-                    var errNo: Int32 = 0
-                    _ = ch_process_kill(pidForKill, killSig, &errNo)
-                }
-                try? stdoutPipe.fileHandleForReading.close()
-                stateLock.withLock { s in
-                    s.stdout = bytes
-                    if over { s.overflowed = true }
-                }
-                ioGroup.leave()
-            }
-        }
-
-        if let stderrPipe {
-            let maxBuf = cfg.maxBuffer
-            ioGroup.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                let (bytes, over) = readPipeToEnd(stderrPipe.fileHandleForReading, maxBytes: maxBuf) {
-                    var errNo: Int32 = 0
-                    _ = ch_process_kill(pidForKill, killSig, &errNo)
-                }
-                try? stderrPipe.fileHandleForReading.close()
-                stateLock.withLock { s in
-                    s.stderr = bytes
-                    if over { s.overflowed = true }
-                }
-                ioGroup.leave()
-            }
-        }
-
-        var processExited = true
-        if let timeoutMs = cfg.timeoutMs {
-            let waitSem = DispatchSemaphore(value: 0)
-            DispatchQueue.global(qos: .userInitiated).async {
-                proc.waitUntilExit()
-                waitSem.signal()
-            }
-            let waitRes = waitSem.wait(timeout: .now() + .milliseconds(timeoutMs))
-            if waitRes == .timedOut {
-                stateLock.withLock { $0.timedOut = true }
-                var errNo: Int32 = 0
-                _ = ch_process_kill(pidForKill, killSig, &errNo)
-                if waitSem.wait(timeout: .now() + .milliseconds(250)) == .timedOut {
-                    // Escalate to SIGKILL if a child (for example /bin/sh waiting on a foreground job)
-                    // defers or ignores the configured killSignal.
-                    _ = ch_process_kill(pidForKill, 9, &errNo)
-                    processExited = (waitSem.wait(timeout: .now() + .seconds(2)) == .success)
-                }
-            }
-        } else {
-            proc.waitUntilExit()
-        }
+        wait(for: process, cfg) { stateLock.withLock { $0.timedOut = true } }
 
         let killedEarly = stateLock.withLock { $0.timedOut || $0.overflowed }
         if killedEarly {
@@ -560,32 +449,18 @@ enum NodeChildProcess {
             res.errorCode = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
             res.errorMessage = "stdout/stderr maxBuffer length exceeded"
         }
-
-        // Guard terminationReason/terminationStatus because swift-corelibs-foundation on Linux
-        // traps if queried while proc.isRunning is still true.
-        if processExited && !proc.isRunning {
-            if proc.terminationReason == .uncaughtSignal {
-                res.status = nil
-                res.signal = signalName(from: proc.terminationStatus)
-            } else {
-                res.status = proc.terminationStatus
-                res.signal = nil
-            }
-        } else {
-            res.status = nil
-            res.signal = signalName(from: killSig)
-        }
+        (res.status, res.signal) = result(of: process, cfg)
         return res
     }
 
     // Active child registry for async ChildProcess `.kill()` and `.stdin.write()`/`.end()`
     private final class ActiveChildBox: @unchecked Sendable {
         let pid: Int32
-        let stdinHandle: FileHandle?
+        let stdin: HostPipeEnd?
         var stdinClosed = false
-        init(pid: Int32, stdinHandle: FileHandle?) {
+        init(pid: Int32, stdin: HostPipeEnd?) {
             self.pid = pid
-            self.stdinHandle = stdinHandle
+            self.stdin = stdin
         }
     }
 
@@ -596,20 +471,18 @@ enum NodeChildProcess {
 
     private static let activeRegistry = ChamoisLock<ActiveRegistryState>(initialState: ActiveRegistryState())
 
-    private static func registerActiveChild(pid: Int32, stdinHandle: FileHandle?) -> Int64 {
+    private static func registerActiveChild(pid: Int32, stdin: HostPipeEnd?) -> Int64 {
         activeRegistry.withLock { s in
             let id = s.nextId
             s.nextId += 1
-            s.boxes[id] = ActiveChildBox(pid: pid, stdinHandle: stdinHandle)
+            s.boxes[id] = ActiveChildBox(pid: pid, stdin: stdin)
             return id
         }
     }
 
     private static func unregisterActiveChild(_ id: Int64) {
         let box = activeRegistry.withLock { $0.boxes.removeValue(forKey: id) }
-        if let h = box?.stdinHandle, box?.stdinClosed == false {
-            try? h.close()
-        }
+        if box?.stdinClosed == false { box?.stdin?.close() }
     }
 
     #endif
@@ -923,7 +796,7 @@ enum NodeChildProcess {
         let idVal = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("_procId"))
         guard let idNum = idVal.asNumber, idNum.isFinite else { return .bool(false) }
         let box = activeRegistry.withLock { $0.boxes[Int64(idNum)] }
-        guard let box, let handle = box.stdinHandle, !box.stdinClosed else { return .bool(false) }
+        guard let box, let stdin = box.stdin, !box.stdinClosed else { return .bool(false) }
         let bytes: [UInt8]
         if let raw = try NodeHelper.extractBytes(from: vm.tempRoot(at: dIdx), vm: vm) {
             bytes = raw
@@ -934,9 +807,7 @@ enum NodeChildProcess {
             if eVal.isString, let es = vm.readString(eVal), let parsed = NodeEncoding.parse(es) { enc = parsed }
             bytes = NodeHelper.encodeString(s, encoding: enc)
         }
-        if !bytes.isEmpty {
-            try? handle.write(contentsOf: Data(bytes))
-        }
+        stdin.write(bytes)
         return .bool(true)
         #else
         return .bool(false)
@@ -952,12 +823,12 @@ enum NodeChildProcess {
         }
         let idVal = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("_procId"))
         if let idNum = idVal.asNumber, idNum.isFinite {
-            let handle: FileHandle? = activeRegistry.withLock { s in
+            let stdin: HostPipeEnd? = activeRegistry.withLock { s in
                 guard let box = s.boxes[Int64(idNum)], !box.stdinClosed else { return nil }
                 box.stdinClosed = true
-                return box.stdinHandle
+                return box.stdin
             }
-            if let handle { try? handle.close() }
+            stdin?.close()
         }
         return vm.tempRoot(at: mark)
         #else
@@ -1014,14 +885,14 @@ enum NodeChildProcess {
         let errStreamIdx = vm.pushTempRoot(stderrStream ?? .null)
         try NodeHelper.setProp(on: c(), name: "stderr", value: vm.tempRoot(at: errStreamIdx), vm: vm)
 
-        let (maybeProc, buildErrCode, buildErrMsg) = buildProcess(from: cfg)
         let loop = vm.ensureEventLoop()
-
-        guard let proc = maybeProc else {
+        let process: HostProcess
+        do {
+            process = try start(cfg)
+        } catch let error as SpawnError {
             try NodeHelper.setProp(on: c(), name: "pid", value: .undefined, vm: vm)
             try NodeHelper.setProp(on: c(), name: "stdin", value: .null, vm: vm)
-            let code = buildErrCode ?? "ENOENT"
-            let msg = buildErrMsg ?? "spawn \(cfg.command) ENOENT"
+            let code = error.code, msg = error.message
             if let promiseHandle {
                 promiseHandle.reject { vm in
                     try buildErrorObject(code: code, message: msg, status: nil, signal: nil, pid: 0, stdoutVal: try vm.allocString(""), stderrVal: try vm.allocString(""), vm: vm)
@@ -1053,71 +924,12 @@ enum NodeChildProcess {
             return c()
         }
 
-        var stdinPipe: Pipe? = nil
-        var stdoutPipe: Pipe? = nil
-        var stderrPipe: Pipe? = nil
-
-        switch cfg.stdinMode {
-        case .pipe:
-            let p = Pipe(); proc.standardInput = p; stdinPipe = p
-        case .ignore:
-            proc.standardInput = FileHandle.nullDevice
-        case .inherit: break
-        }
-        switch cfg.stdoutMode {
-        case .pipe:
-            let p = Pipe(); proc.standardOutput = p; stdoutPipe = p
-        case .ignore:
-            proc.standardOutput = FileHandle.nullDevice
-        case .inherit: break
-        }
-        switch cfg.stderrMode {
-        case .pipe:
-            let p = Pipe(); proc.standardError = p; stderrPipe = p
-        case .ignore:
-            proc.standardError = FileHandle.nullDevice
-        case .inherit: break
-        }
-
-        do {
-            try proc.run()
-        } catch {
-            let msg = "spawn \(cfg.command): \(error.localizedDescription)"
-            try NodeHelper.setProp(on: c(), name: "pid", value: .undefined, vm: vm)
-            try NodeHelper.setProp(on: c(), name: "stdin", value: .null, vm: vm)
-            if let promiseHandle {
-                promiseHandle.reject { vm in
-                    try buildErrorObject(code: "ENOENT", message: msg, status: nil, signal: nil, pid: 0, stdoutVal: try vm.allocString(""), stderrVal: try vm.allocString(""), vm: vm)
-                }
-            } else {
-                loop.beginAsyncOp()
-                let childPin = vm.pinRoot(c())
-                let cbPin = vm.isCallable(vm.tempRoot(at: cbIdx)) ? vm.pinRoot(vm.tempRoot(at: cbIdx)) : nil
-                loop.post { vm in
-                    defer {
-                        vm.unpinRoot(childPin)
-                        if let cbPin { vm.unpinRoot(cbPin) }
-                        loop.endAsyncOp()
-                    }
-                    let errObj = try buildErrorObject(code: "ENOENT", message: msg, status: nil, signal: nil, pid: 0, stdoutVal: try vm.allocString(""), stderrVal: try vm.allocString(""), vm: vm)
-                    let eoIdx = vm.pushTempRoot(errObj)
-                    defer { vm.popTempRoots(to: eoIdx) }
-                    if let cbPin {
-                        _ = try vm.call(vm.getRoot(cbPin), thisVal: .undefined, args: [vm.tempRoot(at: eoIdx)])
-                    } else {
-                        try emitOnObject(vm: vm, target: vm.getRoot(childPin), event: "error", args: [vm.tempRoot(at: eoIdx)])
-                    }
-                }
-            }
-            return c()
-        }
-
-        let pid = proc.processIdentifier
-        let procId = registerActiveChild(pid: pid, stdinHandle: stdinPipe?.fileHandleForWriting)
+        let pid = process.id
+        let procId = registerActiveChild(pid: pid, stdin: process.input)
         try NodeHelper.setProp(on: c(), name: "pid", value: .number(Double(pid)), vm: vm)
         try NodeHelper.setProp(on: c(), name: "_procId", value: .number(Double(procId)), vm: vm)
 
-        if stdinPipe != nil {
+        if process.input != nil {
             let stdinObj = try buildChildStdin(procId: procId, eeProtoIdx: eeProtoIdx, vm: vm)
             try NodeHelper.setProp(on: c(), name: "stdin", value: stdinObj, vm: vm)
         } else {
@@ -1126,11 +938,11 @@ enum NodeChildProcess {
 
         // For exec/execFile, close child stdin immediately so children waiting on stdin do not hang.
         let isExecBuffered = (callback != nil || promiseHandle != nil)
-        if isExecBuffered, let stdinPipe {
+        if isExecBuffered, let input = process.input {
             activeRegistry.withLock { s in
                 s.boxes[procId]?.stdinClosed = true
             }
-            try? stdinPipe.fileHandleForWriting.close()
+            input.close()
         }
 
         loop.beginAsyncOp()
@@ -1140,155 +952,68 @@ enum NodeChildProcess {
         let cbPin = vm.isCallable(vm.tempRoot(at: cbIdx)) ? vm.pinRoot(vm.tempRoot(at: cbIdx)) : nil
 
         let ioGroup = DispatchGroup()
-        let accLock = ChamoisLock<(stdout: [UInt8], stderr: [UInt8], overflowed: Bool, timedOut: Bool, closed: Bool)>(
-            initialState: ([], [], false, false, false)
-        )
-        let maxBuf = cfg.maxBuffer
-        let killSig = cfg.killSignal
+        typealias Output = (stdout: [UInt8], stderr: [UInt8], overflowed: Bool, timedOut: Bool, closed: Bool)
+        let accLock = ChamoisLock<Output>(initialState: ([], [], false, false, false))
 
-        if let stdoutPipe {
-            ioGroup.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                defer {
-                    try? stdoutPipe.fileHandleForReading.close()
-                    ioGroup.leave()
-                }
+        /// Reads a stream of the child on a thread of its own, and gives its parts to the stream object `pin`.
+        func read(_ pipe: HostPipeEnd?, _ pin: HostRoot?, _ bytesOf: @escaping @Sendable (inout Output, (inout [UInt8]) -> Bool) -> Bool) {
+            guard let pipe else { return }
+            DispatchQueue.global(qos: .userInitiated).async(group: ioGroup) {
+                defer { pipe.close() }
                 while true {
-                    let chunk = stdoutPipe.fileHandleForReading.availableData
-                    if chunk.isEmpty { break }
-                    let bytes = Array(chunk)
+                    let bytes = pipe.read()
+                    if bytes.isEmpty { break }
                     if isExecBuffered {
-                        let over: Bool = accLock.withLock { s in
-                            if let maxBuf, s.stdout.count + bytes.count > maxBuf {
-                                s.overflowed = true
-                                return true
+                        let isOver = accLock.withLock { output in
+                            let isOver = bytesOf(&output) { all in
+                                if let limit = cfg.maxBuffer, all.count + bytes.count > limit { return true }
+                                all.append(contentsOf: bytes)
+                                return false
                             }
-                            s.stdout.append(contentsOf: bytes)
-                            return false
+                            if isOver { output.overflowed = true }
+                            return isOver
                         }
-                        if over {
-                            var errNo: Int32 = 0
-                            _ = ch_process_kill(pid, killSig, &errNo)
+                        if isOver {
+                            kill(pid, cfg.killSignal)
                             break
                         }
                     }
-                    if let outPin {
-                        accLock.withLock { s in
-                            guard !s.closed else { return }
-                            loop.post { vm in
-                                let sObj = vm.getRoot(outPin)
-                                let sMark = vm.pushTempRoot(sObj)
-                                defer { vm.popTempRoots(to: sMark) }
-                                let encVal = try vm.getPropertyThrowing(vm.tempRoot(at: sMark), atomId: vm.internAtom("_encoding"))
-                                let payload: JSValue
-                                if encVal.isString, let es = vm.readString(encVal), let enc = NodeEncoding.parse(es) {
-                                    let str = bytes.withUnsafeBufferPointer { NodeHelper.decodeBytes($0, encoding: enc) }
-                                    payload = try vm.allocString(str)
-                                } else {
-                                    payload = try NodeBuffer.makeBuffer(copying: bytes, vm: vm)
-                                }
-                                try emitOnObject(vm: vm, target: vm.tempRoot(at: sMark), event: "data", args: [payload])
+                    guard let pin else { continue }
+                    accLock.withLock { output in
+                        guard !output.closed else { return }
+                        loop.post { vm in
+                            let stream = vm.pushTempRoot(vm.getRoot(pin))
+                            defer { vm.popTempRoots(to: stream) }
+                            let encVal = try vm.getPropertyThrowing(vm.tempRoot(at: stream), atomId: vm.internAtom("_encoding"))
+                            let payload: JSValue
+                            if encVal.isString, let es = vm.readString(encVal), let enc = NodeEncoding.parse(es) {
+                                let str = bytes.withUnsafeBufferPointer { NodeHelper.decodeBytes($0, encoding: enc) }
+                                payload = try vm.allocString(str)
+                            } else {
+                                payload = try NodeBuffer.makeBuffer(copying: bytes, vm: vm)
                             }
+                            try emitOnObject(vm: vm, target: vm.tempRoot(at: stream), event: "data", args: [payload])
                         }
                     }
                 }
-                if let outPin {
-                    accLock.withLock { s in
-                        guard !s.closed else { return }
-                        loop.post { vm in
-                            let sObj = vm.getRoot(outPin)
-                            let sMark = vm.pushTempRoot(sObj)
-                            defer { vm.popTempRoots(to: sMark) }
-                            try NodeHelper.setProp(on: vm.tempRoot(at: sMark), name: "_ended", value: .bool(true), vm: vm)
-                            try emitOnObject(vm: vm, target: vm.tempRoot(at: sMark), event: "end", args: [])
-                        }
+                guard let pin else { return }
+                accLock.withLock { output in
+                    guard !output.closed else { return }
+                    loop.post { vm in
+                        let stream = vm.pushTempRoot(vm.getRoot(pin))
+                        defer { vm.popTempRoots(to: stream) }
+                        try NodeHelper.setProp(on: vm.tempRoot(at: stream), name: "_ended", value: .bool(true), vm: vm)
+                        try emitOnObject(vm: vm, target: vm.tempRoot(at: stream), event: "end", args: [])
                     }
                 }
             }
         }
-
-        if let stderrPipe {
-            ioGroup.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                defer {
-                    try? stderrPipe.fileHandleForReading.close()
-                    ioGroup.leave()
-                }
-                while true {
-                    let chunk = stderrPipe.fileHandleForReading.availableData
-                    if chunk.isEmpty { break }
-                    let bytes = Array(chunk)
-                    if isExecBuffered {
-                        let over: Bool = accLock.withLock { s in
-                            if let maxBuf, s.stderr.count + bytes.count > maxBuf {
-                                s.overflowed = true
-                                return true
-                            }
-                            s.stderr.append(contentsOf: bytes)
-                            return false
-                        }
-                        if over {
-                            var errNo: Int32 = 0
-                            _ = ch_process_kill(pid, killSig, &errNo)
-                            break
-                        }
-                    }
-                    if let errPin {
-                        accLock.withLock { s in
-                            guard !s.closed else { return }
-                            loop.post { vm in
-                                let sObj = vm.getRoot(errPin)
-                                let sMark = vm.pushTempRoot(sObj)
-                                defer { vm.popTempRoots(to: sMark) }
-                                let encVal = try vm.getPropertyThrowing(vm.tempRoot(at: sMark), atomId: vm.internAtom("_encoding"))
-                                let payload: JSValue
-                                if encVal.isString, let es = vm.readString(encVal), let enc = NodeEncoding.parse(es) {
-                                    let str = bytes.withUnsafeBufferPointer { NodeHelper.decodeBytes($0, encoding: enc) }
-                                    payload = try vm.allocString(str)
-                                } else {
-                                    payload = try NodeBuffer.makeBuffer(copying: bytes, vm: vm)
-                                }
-                                try emitOnObject(vm: vm, target: vm.tempRoot(at: sMark), event: "data", args: [payload])
-                            }
-                        }
-                    }
-                }
-                if let errPin {
-                    accLock.withLock { s in
-                        guard !s.closed else { return }
-                        loop.post { vm in
-                            let sObj = vm.getRoot(errPin)
-                            let sMark = vm.pushTempRoot(sObj)
-                            defer { vm.popTempRoots(to: sMark) }
-                            try NodeHelper.setProp(on: vm.tempRoot(at: sMark), name: "_ended", value: .bool(true), vm: vm)
-                            try emitOnObject(vm: vm, target: vm.tempRoot(at: sMark), event: "end", args: [])
-                        }
-                    }
-                }
-            }
-        }
+        read(process.output, outPin) { $1(&$0.stdout) }
+        read(process.error, errPin) { $1(&$0.stderr) }
 
         // Wait for process exit (+ optional timeout) and pipe completion on a background thread.
         DispatchQueue.global(qos: .userInitiated).async {
-            var processExited = true
-            if let timeoutMs = cfg.timeoutMs {
-                let sem = DispatchSemaphore(value: 0)
-                DispatchQueue.global(qos: .userInitiated).async {
-                    proc.waitUntilExit()
-                    sem.signal()
-                }
-                if sem.wait(timeout: .now() + .milliseconds(timeoutMs)) == .timedOut {
-                    accLock.withLock { $0.timedOut = true }
-                    var errNo: Int32 = 0
-                    _ = ch_process_kill(pid, killSig, &errNo)
-                    if sem.wait(timeout: .now() + .milliseconds(250)) == .timedOut {
-                        _ = ch_process_kill(pid, 9, &errNo)
-                        processExited = (sem.wait(timeout: .now() + .seconds(2)) == .success)
-                    }
-                }
-            } else {
-                proc.waitUntilExit()
-            }
+            wait(for: process, cfg) { accLock.withLock { $0.timedOut = true } }
 
             let killedEarly = accLock.withLock { $0.timedOut || $0.overflowed }
             if killedEarly {
@@ -1297,20 +1022,7 @@ enum NodeChildProcess {
                 ioGroup.wait()
             }
 
-            let exitStatus: Int32?
-            let exitSignal: String?
-            if processExited && !proc.isRunning {
-                if proc.terminationReason == .uncaughtSignal {
-                    exitStatus = nil
-                    exitSignal = signalName(from: proc.terminationStatus)
-                } else {
-                    exitStatus = proc.terminationStatus
-                    exitSignal = nil
-                }
-            } else {
-                exitStatus = nil
-                exitSignal = signalName(from: killSig)
-            }
+            let (exitStatus, exitSignal) = result(of: process, cfg)
             unregisterActiveChild(procId)
 
             // Mark closed and enqueue the final close/unpin callback under accLock so late

@@ -1,4 +1,4 @@
-import Foundation
+import CChamoisABI
 
 /// A key for sets and dictionaries that compares the UTF-8 bytes of strings. `String` is not a correct
 /// key for JavaScript strings: Swift says that "\u{e9}" and "e\u{301}" are equal (canonical equivalence).

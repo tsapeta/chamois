@@ -1,7 +1,6 @@
 import Chamois
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
-import Foundation
 
 // MARK: - node:module
 
@@ -147,10 +146,10 @@ enum NodeModule {
             try NodeHelper.throwNodeError(vm: vm, code: "ERR_INVALID_ARG_VALUE", message: "The argument 'filename' must be a file URL object, file URL string, or absolute path string", ctorName: "TypeError")
         }
         if raw.lowercased().hasPrefix("file://") {
-            guard let url = URL(string: raw) else {
+            guard let path = HostPath.path(ofFileURL: raw) else {
                 try NodeHelper.throwNodeError(vm: vm, code: "ERR_INVALID_URL", message: "Invalid file URL: \(raw)", ctorName: "TypeError")
             }
-            return url.path
+            return path
         }
         guard !raw.isEmpty else {
             try NodeHelper.throwNodeError(vm: vm, code: "ERR_INVALID_ARG_VALUE", message: "The argument 'filename' must be a non-empty path or file URL", ctorName: "TypeError")

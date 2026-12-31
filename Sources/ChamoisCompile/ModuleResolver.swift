@@ -1,4 +1,4 @@
-import Foundation
+@_spi(ChamoisInternal) import ChamoisCore
 
 /// Detected module format for a resolved file.
 public enum ModuleFormat: String, Codable, Equatable, Sendable {
@@ -130,16 +130,14 @@ enum OrderedJSON: Equatable {
                     case 116: out.append(9)
                     case 117: // \uXXXX
                         guard i + 4 <= bytes.count,
-                              let hexStr = String(bytes: bytes[i..<(i + 4)], encoding: .utf8),
-                              let code = UInt32(hexStr, radix: 16) else {
+                              let code = UInt32(String(decoding: bytes[i..<(i + 4)], as: UTF8.self), radix: 16) else {
                             throw ModuleResolutionError.invalidPackageConfig(path: "", detail: "Invalid unicode escape")
                         }
                         i += 4
                         var cp = code
                         if cp >= 0xD800 && cp <= 0xDBFF,
                            i + 6 <= bytes.count && bytes[i] == 92 && bytes[i + 1] == 117,
-                           let loStr = String(bytes: bytes[(i + 2)..<(i + 6)], encoding: .utf8),
-                           let lo = UInt32(loStr, radix: 16), lo >= 0xDC00 && lo <= 0xDFFF {
+                           let lo = UInt32(String(decoding: bytes[(i + 2)..<(i + 6)], as: UTF8.self), radix: 16), lo >= 0xDC00 && lo <= 0xDFFF {
                             cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
                             i += 6
                         }
@@ -286,7 +284,7 @@ public final class ModuleResolver {
         }
 
         public static func defaultNodePaths() -> [String] {
-            guard let raw = ProcessInfo.processInfo.environment["NODE_PATH"], !raw.isEmpty else {
+            guard let raw = HostEnvironment["NODE_PATH"], !raw.isEmpty else {
                 return []
             }
             #if os(Windows)
@@ -310,7 +308,6 @@ public final class ModuleResolver {
     }
 
     private let options: Options
-    private let fm = FileManager.default
     /// Cache keyed by `package.json` directory path (`nil` value means no `package.json` in that directory).
     private var pkgCache: [String: CachedPackageJSON?] = [:]
 
@@ -337,10 +334,10 @@ public final class ModuleResolver {
 
         // 1. `file://` URL specifier
         if trimmed.hasPrefix("file://") {
-            guard let url = URL(string: trimmed), url.isFileURL else {
+            guard let path = HostPath.path(ofFileURL: trimmed) else {
                 throw ModuleResolutionError.invalidSpecifier(specifier: specifier, detail: "Malformed file URL")
             }
-            let filePath = canonicalizePath(url.path)
+            let filePath = canonicalizePath(path)
             if let hit = resolveFileOrDirectory(filePath, isRequire: isRequire) {
                 return buildResult(path: hit, isRequire: isRequire)
             }
@@ -359,10 +356,9 @@ public final class ModuleResolver {
         if Self.isRelativeOrAbsolutePath(trimmed) {
             let rawTarget: String
             if Self.isAbsolutePath(trimmed) {
-                rawTarget = URL(fileURLWithPath: trimmed).standardizedFileURL.path
+                rawTarget = HostPath.resolve(trimmed)
             } else {
-                rawTarget = URL(fileURLWithPath: trimmed, relativeTo: URL(fileURLWithPath: baseDir, isDirectory: true))
-                    .standardizedFileURL.path
+                rawTarget = HostPath.resolve(trimmed, in: baseDir)
             }
             if let hit = resolveFileOrDirectory(rawTarget, isRequire: isRequire) {
                 return buildResult(path: hit, isRequire: isRequire)
@@ -389,11 +385,8 @@ public final class ModuleResolver {
         // 4b. Walk ancestor `node_modules` directories + optional `NODE_PATH`
         let searchRoots = nodeModulesSearchDirectories(fromDir: baseDir)
         for nmDir in searchRoots {
-            let pkgDirCandidate = URL(fileURLWithPath: nmDir, isDirectory: true)
-                .appendingPathComponent(pkgName, isDirectory: true)
-                .standardizedFileURL.path
-            var isDir: ObjCBool = false
-            if fm.fileExists(atPath: pkgDirCandidate, isDirectory: &isDir), isDir.boolValue {
+            let pkgDirCandidate = HostPath.resolve(pkgName, in: nmDir)
+            if HostFiles.isDirectory(pkgDirCandidate) {
                 let realPkgDir = canonicalizePath(pkgDirCandidate)
                 if let resolvedPath = try resolveInsidePackage(
                     pkgDir: realPkgDir,
@@ -426,7 +419,7 @@ public final class ModuleResolver {
         if lower.hasSuffix(".cjs") || lower.hasSuffix(".cts") { return .commonJS }
 
         let lang = language ?? SourceLanguage.infer(fromPath: path)
-        let dir = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        let dir = HostPath.directory(of: path)
         let pkgType = findNearestPackage(fromDir: dir)?.typeField
 
         if let src = source {
@@ -651,7 +644,7 @@ public final class ModuleResolver {
         } else if lower.hasSuffix(".cjs") || lower.hasSuffix(".cts") {
             format = .commonJS
         } else {
-            let src = try? String(contentsOfFile: canonical, encoding: .utf8)
+            let src = try? HostFiles.readText(canonical)
             format = detectFormat(path: canonical, source: src, language: lang)
         }
         return ResolvedModule(path: canonical, format: format, language: lang)
@@ -659,17 +652,14 @@ public final class ModuleResolver {
 
     private func baseDirectory(for referrer: String) -> String {
         if referrer.isEmpty {
-            return fm.currentDirectoryPath
+            return HostPath.currentDirectory
         }
-        return URL(fileURLWithPath: referrer).deletingLastPathComponent().path
+        return HostPath.directory(of: referrer)
     }
 
     private func canonicalizePath(_ path: String) -> String {
-        let url = URL(fileURLWithPath: path).standardizedFileURL
-        if fm.fileExists(atPath: url.path) {
-            return url.resolvingSymlinksInPath().path
-        }
-        return url.path
+        let path = HostPath.resolve(path)
+        return HostPath.realPath(path) ?? path
     }
 
     private static func isAbsolutePath(_ s: String) -> Bool {
@@ -714,13 +704,13 @@ public final class ModuleResolver {
 
     private func nodeModulesSearchDirectories(fromDir startDir: String) -> [String] {
         var dirs: [String] = []
-        var cur = URL(fileURLWithPath: startDir, isDirectory: true).standardizedFileURL
+        var cur = HostPath.resolve(startDir)
         while true {
-            if cur.lastPathComponent != "node_modules" {
-                dirs.append(cur.appendingPathComponent("node_modules", isDirectory: true).path)
+            if HostPath.lastComponent(of: cur) != "node_modules" {
+                dirs.append(HostPath.join(cur, "node_modules"))
             }
-            let parent = cur.deletingLastPathComponent()
-            if parent.path == cur.path { break }
+            let parent = HostPath.directory(of: cur)
+            if parent == cur { break }
             cur = parent
         }
         dirs.append(contentsOf: options.additionalNodePaths)
@@ -733,11 +723,8 @@ public final class ModuleResolver {
         if let cached = pkgCache[dir] {
             return cached
         }
-        let pkgPath = URL(fileURLWithPath: dir, isDirectory: true)
-            .appendingPathComponent("package.json").path
-        guard fm.fileExists(atPath: pkgPath),
-              let data = try? Data(contentsOf: URL(fileURLWithPath: pkgPath)),
-              let text = String(data: data, encoding: .utf8),
+        let pkgPath = HostPath.join(dir, "package.json")
+        guard let text = try? HostFiles.readText(pkgPath),
               let json = try? OrderedJSON.parse(text) else {
             pkgCache[dir] = .some(nil)
             return nil
@@ -757,13 +744,13 @@ public final class ModuleResolver {
     }
 
     private func findNearestPackage(fromDir startDir: String) -> CachedPackageJSON? {
-        var cur = URL(fileURLWithPath: startDir, isDirectory: true).standardizedFileURL
+        var cur = HostPath.resolve(startDir)
         while true {
-            if let pkg = loadPackageJSON(inDir: cur.path) {
+            if let pkg = loadPackageJSON(inDir: cur) {
                 return pkg
             }
-            let parent = cur.deletingLastPathComponent()
-            if parent.path == cur.path { break }
+            let parent = HostPath.directory(of: cur)
+            if parent == cur { break }
             cur = parent
         }
         return nil
@@ -791,15 +778,13 @@ public final class ModuleResolver {
         if subpath == "." {
             if let pkg {
                 if !isRequire, let modField = pkg.moduleField, !modField.isEmpty {
-                    let modTarget = URL(fileURLWithPath: modField, relativeTo: URL(fileURLWithPath: pkgDir, isDirectory: true))
-                        .standardizedFileURL.path
+                    let modTarget = HostPath.resolve(modField, in: pkgDir)
                     if let hit = resolveFileOrDirectory(modTarget, isRequire: isRequire) {
                         return hit
                     }
                 }
                 if let mainField = pkg.mainField, !mainField.isEmpty {
-                    let mainTarget = URL(fileURLWithPath: mainField, relativeTo: URL(fileURLWithPath: pkgDir, isDirectory: true))
-                        .standardizedFileURL.path
+                    let mainTarget = HostPath.resolve(mainField, in: pkgDir)
                     if let hit = resolveFileOrDirectory(mainTarget, isRequire: isRequire) {
                         return hit
                     }
@@ -810,8 +795,7 @@ public final class ModuleResolver {
 
         // Legacy subpath: `./foo` -> `<pkgDir>/foo`
         let rel = subpath.hasPrefix("./") ? String(subpath.dropFirst(2)) : subpath
-        let target = URL(fileURLWithPath: rel, relativeTo: URL(fileURLWithPath: pkgDir, isDirectory: true))
-            .standardizedFileURL.path
+        let target = HostPath.resolve(rel, in: pkgDir)
         return resolveFileOrDirectory(target, isRequire: isRequire)
     }
 
@@ -846,7 +830,7 @@ public final class ModuleResolver {
             return entries.allSatisfy { $0.0.hasPrefix(".") }
         }()
 
-        let pkgName = pkg.name ?? URL(fileURLWithPath: pkg.dir).lastPathComponent
+        let pkgName = pkg.name ?? HostPath.lastComponent(of: pkg.dir)
 
         if !isSubpathMap {
             guard subpath == "." else {
@@ -1064,7 +1048,7 @@ public final class ModuleResolver {
         case .string(let raw):
             let substituted: String
             if let pm = patternMatch {
-                substituted = raw.replacingOccurrences(of: "*", with: pm)
+                substituted = raw.replacingText("*", with: pm)
             } else {
                 substituted = raw
             }
@@ -1079,8 +1063,7 @@ public final class ModuleResolver {
                     detail: "Export target '\(substituted)' must start with './'"
                 )
             }
-            let targetPath = URL(fileURLWithPath: substituted, relativeTo: URL(fileURLWithPath: pkgDir, isDirectory: true))
-                .standardizedFileURL.path
+            let targetPath = HostPath.resolve(substituted, in: pkgDir)
             // Ensure target does not escape the package root
             let cleanPkgRoot = pkgDir.hasSuffix("/") ? pkgDir : pkgDir + "/"
             guard targetPath.hasPrefix(cleanPkgRoot) || targetPath == pkgDir else {
@@ -1137,16 +1120,17 @@ public final class ModuleResolver {
         if let fileHit = resolveAsFile(path) {
             return fileHit
         }
-        var isDir: ObjCBool = false
-        if fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
+        if HostFiles.isDirectory(path) {
             return resolveAsDirectory(path, isRequire: isRequire)
         }
         return nil
     }
 
+    /// Also for files that are not regular, for example `/dev/stdin`.
+    private static func isFile(_ path: String) -> Bool { HostFiles.status(path).map { $0.kind != 2 } ?? false }
+
     private func resolveAsFile(_ path: String) -> String? {
-        var isDir: ObjCBool = false
-        if fm.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue {
+        if Self.isFile(path) {
             return canonicalizePath(path)
         }
         // TypeScript specifier rewriting (`./foo.js` -> `./foo.ts` / `./foo.tsx`, etc.)
@@ -1154,30 +1138,30 @@ public final class ModuleResolver {
             let stem = String(path.dropLast(3))
             for ext in [".ts", ".tsx"] {
                 let cand = stem + ext
-                if fm.fileExists(atPath: cand, isDirectory: &isDir), !isDir.boolValue {
+                if Self.isFile(cand) {
                     return canonicalizePath(cand)
                 }
             }
         } else if path.hasSuffix(".jsx") {
             let cand = String(path.dropLast(4)) + ".tsx"
-            if fm.fileExists(atPath: cand, isDirectory: &isDir), !isDir.boolValue {
+            if Self.isFile(cand) {
                 return canonicalizePath(cand)
             }
         } else if path.hasSuffix(".mjs") {
             let cand = String(path.dropLast(4)) + ".mts"
-            if fm.fileExists(atPath: cand, isDirectory: &isDir), !isDir.boolValue {
+            if Self.isFile(cand) {
                 return canonicalizePath(cand)
             }
         } else if path.hasSuffix(".cjs") {
             let cand = String(path.dropLast(4)) + ".cts"
-            if fm.fileExists(atPath: cand, isDirectory: &isDir), !isDir.boolValue {
+            if Self.isFile(cand) {
                 return canonicalizePath(cand)
             }
         }
         // Extensionless probing
         for ext in Self.sourceExtensions {
             let cand = path + ext
-            if fm.fileExists(atPath: cand, isDirectory: &isDir), !isDir.boolValue {
+            if Self.isFile(cand) {
                 return canonicalizePath(cand)
             }
         }
@@ -1191,15 +1175,13 @@ public final class ModuleResolver {
                 return hit
             }
             if !isRequire, let modField = pkg.moduleField, !modField.isEmpty {
-                let target = URL(fileURLWithPath: modField, relativeTo: URL(fileURLWithPath: dirPath, isDirectory: true))
-                    .standardizedFileURL.path
+                let target = HostPath.resolve(modField, in: dirPath)
                 if let hit = resolveFileOrDirectory(target, isRequire: isRequire) {
                     return hit
                 }
             }
             if let mainField = pkg.mainField, !mainField.isEmpty {
-                let target = URL(fileURLWithPath: mainField, relativeTo: URL(fileURLWithPath: dirPath, isDirectory: true))
-                    .standardizedFileURL.path
+                let target = HostPath.resolve(mainField, in: dirPath)
                 if let hit = resolveFileOrDirectory(target, isRequire: isRequire) {
                     return hit
                 }
@@ -1209,11 +1191,9 @@ public final class ModuleResolver {
     }
 
     private func resolveIndexFile(inDir dirPath: String) -> String? {
-        var isDir: ObjCBool = false
         for ext in Self.sourceExtensions {
-            let cand = URL(fileURLWithPath: dirPath, isDirectory: true)
-                .appendingPathComponent("index" + ext).path
-            if fm.fileExists(atPath: cand, isDirectory: &isDir), !isDir.boolValue {
+            let cand = HostPath.join(dirPath, "index" + ext)
+            if Self.isFile(cand) {
                 return canonicalizePath(cand)
             }
         }

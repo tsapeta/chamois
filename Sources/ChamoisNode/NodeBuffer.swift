@@ -1,7 +1,6 @@
 import CChamoisABI
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
-import Foundation
 
 /// Implements `node:buffer` and `globalThis.Buffer` (a true `Uint8Array` subclass).
 enum NodeBuffer {

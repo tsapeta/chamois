@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 /// A recursive function with one number parameter whose values are all small integers (such as
 /// `fib(n)`). Its helper with `int64_t` values is the fast path at the start of the helper with

@@ -1,4 +1,3 @@
-import Foundation
 
 /// Scalar replacement of object literals that never escape (the same transform as `hermesc -O`).
 ///

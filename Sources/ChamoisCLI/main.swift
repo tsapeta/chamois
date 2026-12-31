@@ -1,8 +1,10 @@
 import CChamoisABI
 @_spi(ChamoisInternal) import Chamois
+@_spi(ChamoisInternal) import ChamoisAOT
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisNode
 import ChamoisInspector
-import Foundation
+@_spi(ChamoisInternal) import ChamoisVM
 
 let chamoisVersion = "0.6.0"
 
@@ -75,7 +77,7 @@ Options:
 """
 
 func writeStderr(_ message: String) {
-    FileHandle.standardError.write(Data(message.utf8))
+    HostOutput.writeToStandardError(message)
 }
 
 private func fail(_ message: String) -> Never {
@@ -252,7 +254,7 @@ func makeCLISnapshotHostBinder() -> DictionarySnapshotHostBinder {
                 ChamoisPlatform.exitProcess(code)
             },
             "chamois.cli.cwd": { vm, _, _ in
-                try vm.allocString(FileManager.default.currentDirectoryPath)
+                try vm.allocString(HostPath.currentDirectory)
             },
         ]
     )
@@ -309,7 +311,7 @@ private func makeOrRestoreVM(
             hostBinder: makeCLISnapshotHostBinder(),
             configuration: JSVMConfiguration(allowsDynamicCode: options.allowsDynamicCode)
         )
-        let vm = try JSVM(snapshotURL: URL(fileURLWithPath: snapPath), options: loadOpts)
+        let vm = try JSVM(snapshotPath: snapPath, options: loadOpts)
         vm.dynamicCodeCompiler = .javaScript
         try refreshCLIProcessGlobals(vm: vm, options: options, entryScriptName: entryScriptName)
         let timers = vm.ensureEventLoop().timers
@@ -375,11 +377,11 @@ func buildWarmedSnapshotVM(
     options: CLIOptions,
     routeConsoleToStderr: Bool = false
 ) throws -> (vm: JSVM, isESModule: Bool) {
-    let data: Data
+    let data: [UInt8]
     do {
-        data = try Data(contentsOf: URL(fileURLWithPath: inputPath))
+        data = try HostFiles.read(inputPath)
     } catch {
-        throw SnapshotError.ioError("cannot read '\(inputPath)': \(error.localizedDescription)")
+        throw SnapshotError.ioError("cannot read '\(inputPath)': \(reasonText(error))")
     }
     let isBytecode = data.withUnsafeBytes { BytecodeModule.isSerialized($0) }
     var warmOpts = options
@@ -404,7 +406,7 @@ func buildWarmedSnapshotVM(
         return (vm, false)
     }
 
-    guard let source = String(data: data, encoding: .utf8) else {
+    guard let source = HostFiles.text(of: data) else {
         throw SnapshotError.ioError("'\(inputPath)' is not valid UTF-8")
     }
     let language = parseLanguage(path: inputPath, override: options.languageOverride)
@@ -458,7 +460,7 @@ private func makeStringArray(_ strings: [String], vm: JSVM) throws -> JSValue {
 private func makeEnvironmentObject(vm: JSVM) throws -> JSValue {
     let object = vm.pushTempRoot(.object(try vm.allocObjectCell(inlineCap: 8)))
     defer { vm.popTempRoots(to: object) }
-    for (name, string) in ProcessInfo.processInfo.environment {
+    for (name, string) in HostEnvironment.all {
         let value = vm.pushTempRoot(try vm.allocString(string))
         try vm.setProperty(vm.tempRoot(at: object), atomId: vm.internAtom(name), value: vm.tempRoot(at: value))
         vm.popTempRoots(to: value)
@@ -479,7 +481,7 @@ private func makeChamoisObject(vm: JSVM, options: CLIOptions) throws -> JSValue 
     try set("isStandalone", .bool(options.isStandalone))
     try set("args", makeStringArray(options.scriptArgs, vm: vm))
     try set("cwd", vm.registerNativeFunction({ vm, _, _ in
-        try vm.allocString(FileManager.default.currentDirectoryPath)
+        try vm.allocString(HostPath.currentDirectory)
     }, name: "cwd", length: 0, snapshotKey: "chamois.cli.cwd"))
     try set("exit", vm.registerNativeFunction({ _, _, args in
         let code: Int32
@@ -595,9 +597,7 @@ final class CLIModuleLoader {
                         language: .javaScript
                     )
                 }
-                let baseDir = referrer.isEmpty ? "/" : URL(fileURLWithPath: referrer).deletingLastPathComponent().path
-                let path = URL(fileURLWithPath: specifier, relativeTo: URL(fileURLWithPath: baseDir, isDirectory: true))
-                    .standardizedFileURL.path
+                let path = HostPath.resolve(specifier, in: referrer.isEmpty ? "/" : HostPath.directory(of: referrer))
                 if let entry = bundle.modulesByPath[path] {
                     return ResolvedModule(path: path, format: Self.formatFromBundleKind(entry.kind), language: .javaScript)
                 }
@@ -633,8 +633,8 @@ final class CLIModuleLoader {
                 }
                 let fmt = formatOverride ?? Self.formatFromBundleKind(entry.kind)
                 if fmt == .json {
-                    guard let data = bundle.copyData(offset: entry.payloadOffset, length: entry.payloadLength),
-                          let src = String(data: data, encoding: .utf8) else {
+                    guard let data = bundle.copyBytes(offset: entry.payloadOffset, length: entry.payloadLength),
+                          let src = HostFiles.text(of: data) else {
                         throw VMError.jsException("SyntaxError: Corrupt bundled JSON module '\(path)'")
                     }
                     return .json(src)
@@ -809,11 +809,11 @@ private func runBuild(inputPath: String, outputPath: String, options: CLIOptions
     let sizeMB = Double(info.outputBytes) / (1024.0 * 1024.0)
     if info.isSnapshot {
         let heapKB = Double(info.heapBytes) / 1024.0
-        print("Built \(outputPath) (\(String(format: "%.2f", sizeMB)) MiB, snapshot heap \(String(format: "%.0f", heapKB)) KiB, \(String(format: "%.0f", elapsedMs)) ms)")
+        print("Built \(outputPath) (\(fixedText(sizeMB, decimals: 2)) MiB, snapshot heap \(fixedText(heapKB, decimals: 0)) KiB, \(fixedText(elapsedMs, decimals: 0)) ms)")
     } else {
         let modeLabel = info.hasAOT ? "C11 AOT + bytecode" : "bytecode"
         let kindLabel = info.isESModule ? "\(info.moduleCount) module\(info.moduleCount == 1 ? "" : "s")" : "1 script"
-        print("Built \(outputPath) (\(String(format: "%.2f", sizeMB)) MiB, \(kindLabel), \(modeLabel), \(String(format: "%.0f", elapsedMs)) ms)")
+        print("Built \(outputPath) (\(fixedText(sizeMB, decimals: 2)) MiB, \(kindLabel), \(modeLabel), \(fixedText(elapsedMs, decimals: 0)) ms)")
     }
 }
 
@@ -826,11 +826,10 @@ private func runSnapshotSave(inputPath: String, outputPath: String, options: CLI
         embedInMemoryBytecode: true,
         embedMappedBytecode: !options.externalBytecode
     )
-    let outURL = URL(fileURLWithPath: outputPath)
-    try vm.saveSnapshot(to: outURL, options: saveOpts)
+    try vm.saveSnapshot(toPath: outputPath, options: saveOpts)
     let elapsedMs = Double(ChamoisPlatform.monotonicNanoseconds() &- t0) / 1_000_000.0
-    let fileBytes = (try? FileManager.default.attributesOfItem(atPath: outputPath)[.size] as? NSNumber)?.intValue ?? 0
-    print("Saved snapshot \(outputPath) (heap: \(vm.heap.oldUsedBytes) B, file: \(fileBytes) B, \(String(format: "%.0f", elapsedMs)) ms)")
+    let fileBytes = HostFiles.size(outputPath)
+    print("Saved snapshot \(outputPath) (heap: \(vm.heap.oldUsedBytes) B, file: \(fileBytes) B, \(fixedText(elapsedMs, decimals: 0)) ms)")
 }
 
 private func runSnapshotOnly(options: CLIOptions) throws {
@@ -890,43 +889,42 @@ private func finishProfilingIfEnabled(vm: JSVM, options: CLIOptions) throws {
         writeStderr("\n\(report.formatSummaryText())\n")
     }
     if let outPath = options.profileOutPath {
-        let data = try report.profile.toJSONData(prettyPrinted: false)
-        try data.write(to: URL(fileURLWithPath: outPath))
+        try HostFiles.write(report.profile.jsonBytes(), to: outPath)
         writeStderr("Wrote CPU profile (\(report.totalSamples) samples) to \(outPath)\n")
     }
 }
 
 private func runFile(path: String, options: CLIOptions) throws {
-    let data: Data
+    let data: [UInt8]
     do {
-        data = try Data(contentsOf: URL(fileURLWithPath: path))
+        data = try HostFiles.read(path)
     } catch {
-        fail("cannot read '\(path)': \(error.localizedDescription)")
+        fail("cannot read '\(path)': \(reasonText(error))")
     }
 
     let isBytecode = data.withUnsafeBytes { BytecodeModule.isSerialized($0) }
     let (vm, timers, snapshotMappedImages) = try makeOrRestoreVM(options: options, entryScriptName: path)
     defer { withExtendedLifetime(snapshotMappedImages) {} }
-    let absPath = URL(fileURLWithPath: path).standardizedFileURL.path
+    let absPath = HostPath.resolve(path)
     let inspector: CDPInspectorServer?
     if let cfg = options.inspectConfig {
         let srv = CDPInspectorServer(
             host: cfg.host,
             port: cfg.port,
-            title: URL(fileURLWithPath: absPath).lastPathComponent,
+            title: HostPath.lastComponent(of: absPath),
             scriptURL: "file://\(absPath)",
             breakOnStart: cfg.breakOnStart,
             productVersion: chamoisVersion
         )
-        if !isBytecode, let src = String(data: data, encoding: .utf8) {
+        if !isBytecode, let src = HostFiles.text(of: data) {
             srv.registerScript(scriptId: "1", url: "file://\(absPath)", source: src)
         }
         // Imported modules: the debugger client gets their source from the file.
         srv.session.scriptSourceProvider = { url in
             let filePath = url.hasPrefix("file://") ? String(url.dropFirst("file://".count)) : url
-            guard let bytes = FileManager.default.contents(atPath: filePath),
+            guard let bytes = try? HostFiles.read(filePath),
                   !bytes.withUnsafeBytes({ BytecodeModule.isSerialized($0) }) else { return nil }
-            return String(data: bytes, encoding: .utf8)
+            return HostFiles.text(of: bytes)
         }
         srv.attach(to: vm)
         try srv.start()
@@ -978,7 +976,7 @@ private func runFile(path: String, options: CLIOptions) throws {
             withExtendedLifetime(image) {}
         }
     } else {
-        guard let source = String(data: data, encoding: .utf8) else {
+        guard let source = HostFiles.text(of: data) else {
             fail("'\(path)' is not valid UTF-8")
         }
         let language = parseLanguage(path: path, override: options.languageOverride)
@@ -1076,9 +1074,9 @@ private func runEval(code: String, options: CLIOptions) throws {
 private func runCompile(inputPath: String, outputPath: String, options: CLIOptions) throws {
     let source: String
     do {
-        source = try String(contentsOfFile: inputPath, encoding: .utf8)
+        source = try HostFiles.readText(inputPath)
     } catch {
-        fail("cannot read '\(inputPath)': \(error.localizedDescription)")
+        fail("cannot read '\(inputPath)': \(reasonText(error))")
     }
     let language = parseLanguage(path: inputPath, override: options.languageOverride)
     let module = try JSCompiler.compile(
@@ -1089,26 +1087,26 @@ private func runCompile(inputPath: String, outputPath: String, options: CLIOptio
     )
     if let sourceMapPath = options.sourceMapPath {
         let map = module.sourceMapJSON(
-            file: URL(fileURLWithPath: outputPath).lastPathComponent,
-            source: options.sourceName ?? URL(fileURLWithPath: inputPath).lastPathComponent)
-        try Data(map.utf8).write(to: URL(fileURLWithPath: sourceMapPath))
+            file: HostPath.lastComponent(of: outputPath),
+            source: options.sourceName ?? HostPath.lastComponent(of: inputPath))
+        try HostFiles.write(map, to: sourceMapPath)
     }
     var shipped = options.stripDebug ? module.withoutSourcePositions() : module
     if !options.keepSourceText { shipped = shipped.withoutSourceText() }
-    try Data(shipped.serialized()).write(to: URL(fileURLWithPath: outputPath))
+    try HostFiles.write(shipped.serialized(), to: outputPath)
 }
 
 private func loadOrCompileBytecode(inputPath: String, options: CLIOptions) throws -> BytecodeModule {
-    let data: Data
+    let data: [UInt8]
     do {
-        data = try Data(contentsOf: URL(fileURLWithPath: inputPath))
+        data = try HostFiles.read(inputPath)
     } catch {
-        fail("cannot read '\(inputPath)': \(error.localizedDescription)")
+        fail("cannot read '\(inputPath)': \(reasonText(error))")
     }
     if data.withUnsafeBytes({ BytecodeModule.isSerialized($0) }) {
         return try data.withUnsafeBytes { try BytecodeModule(serialized: $0) }
     }
-    guard let source = String(data: data, encoding: .utf8) else {
+    guard let source = HostFiles.text(of: data) else {
         fail("'\(inputPath)' is not valid UTF-8")
     }
     let language = parseLanguage(path: inputPath, override: options.languageOverride)
@@ -1122,7 +1120,7 @@ private func loadOrCompileBytecode(inputPath: String, options: CLIOptions) throw
 
 private func runEmitC(inputPath: String, options: CLIOptions) throws {
     let module = try loadOrCompileBytecode(inputPath: inputPath, options: options)
-    let stem = URL(fileURLWithPath: inputPath).deletingPathExtension().lastPathComponent
+    let stem = HostPath.lastComponent(of: HostPath.removingExtension(inputPath))
     let prefix = options.symbolPrefix.map(AOTEmitOptions.sanitizeSymbolPrefix)
         ?? (options.emitStatic ? AOTEmitOptions.sanitizeSymbolPrefix("chamois_\(stem)") : "chamois_aot")
     let emitOpts = try resolveAOTEmitOptions(
@@ -1135,11 +1133,7 @@ private func runEmitC(inputPath: String, options: CLIOptions) throws {
     )
     let cSource = try AOTEmitter.emitCModule(module, options: emitOpts)
     if let outPath = options.outputPath {
-        #if os(Windows)
-        try cSource.write(toFile: outPath, atomically: false, encoding: .utf8)
-        #else
-        try cSource.write(toFile: outPath, atomically: true, encoding: .utf8)
-        #endif
+        try HostFiles.write(cSource, to: outPath)
     } else {
         print(cSource)
     }
@@ -1148,8 +1142,8 @@ private func runEmitC(inputPath: String, options: CLIOptions) throws {
 private func runCompileAOT(inputPath: String, outputPath: String, options: CLIOptions) throws {
     let t0 = ChamoisPlatform.monotonicNanoseconds()
     let module = try loadOrCompileBytecode(inputPath: inputPath, options: options)
-    let outURL = URL(fileURLWithPath: outputPath)
-    let stem = outURL.deletingPathExtension().lastPathComponent
+    let output = HostPath.resolve(outputPath)
+    let stem = HostPath.lastComponent(of: HostPath.removingExtension(output))
     let prefix = options.symbolPrefix.map(AOTEmitOptions.sanitizeSymbolPrefix)
         ?? AOTEmitOptions.sanitizeSymbolPrefix(stem.hasPrefix("lib") ? String(stem.dropFirst(3)) : stem)
     let emitOpts = try resolveAOTEmitOptions(
@@ -1161,37 +1155,37 @@ private func runCompileAOT(inputPath: String, outputPath: String, options: CLIOp
         linked: true
     )
 
-    let makeArchive = options.staticArchive || outURL.pathExtension.lowercased() == "a"
-    let finalURL: URL
-    if makeArchive {
-        finalURL = outURL.pathExtension.lowercased() == "a" ? outURL : outURL.appendingPathExtension("a")
+    let fileExtension = HostPath.fileExtension(of: output).lowercased()
+    let finalPath: String
+    if options.staticArchive || fileExtension == "a" {
+        finalPath = fileExtension == "a" ? output : output + ".a"
         try ClangAOTDriver.compileStaticArchive(
             module,
-            outputArchiveURL: finalURL,
+            outputArchivePath: finalPath,
             options: emitOpts,
             target: options.aotTarget
         )
     } else {
-        finalURL = outURL.pathExtension.lowercased() == "o" ? outURL : outURL.appendingPathExtension("o")
+        finalPath = fileExtension == "o" ? output : output + ".o"
         try ClangAOTDriver.emitStaticObject(
             module,
-            outputObjectURL: finalURL,
+            outputObjectPath: finalPath,
             options: emitOpts,
             target: options.aotTarget
         )
     }
 
     if options.emitChbc {
-        let chbcURL = finalURL.deletingPathExtension().appendingPathExtension("chbc")
-        try Data((options.keepSourceText ? module : module.withoutSourceText()).serialized()).write(to: chbcURL)
+        let shipped = options.keepSourceText ? module : module.withoutSourceText()
+        try HostFiles.write(shipped.serialized(), to: HostPath.removingExtension(finalPath) + ".chbc")
     }
 
     let elapsedMs = Double(ChamoisPlatform.monotonicNanoseconds() &- t0) / 1_000_000.0
-    let outBytes = (try? FileManager.default.attributesOfItem(atPath: finalURL.path)[.size] as? NSNumber)?.intValue ?? 0
+    let outBytes = HostFiles.size(finalPath)
     let compiledCount = emitOpts.compileMask.map { $0.filter { $0 }.count } ?? module.functions.count
     let modeTag = options.aotSize ? "size/-Os" : "speed/-O3"
     let hashHex = String(module.contentHash, radix: 16)
-    print("Compiled static AOT \(finalURL.path) (\(options.aotTarget.rawValue), \(modeTag), \(compiledCount)/\(module.functions.count) fns, \(outBytes) B, symbol: \(prefix)_module, hash: 0x\(hashHex), \(String(format: "%.0f", elapsedMs)) ms)")
+    print("Compiled static AOT \(finalPath) (\(options.aotTarget.rawValue), \(modeTag), \(compiledCount)/\(module.functions.count) fns, \(outBytes) B, symbol: \(prefix)_module, hash: 0x\(hashHex), \(fixedText(elapsedMs, decimals: 0)) ms)")
 }
 
 private func runREPL(options: CLIOptions) throws {
@@ -1212,18 +1206,18 @@ private enum Command {
 }
 
 private func defaultBuildOutputPath(for input: String) -> String {
-    let url = URL(fileURLWithPath: input)
-    let stem = url.deletingPathExtension().lastPathComponent
+    let name = HostPath.lastComponent(of: input)
+    let stem = HostPath.removingExtension(name)
     #if os(Windows)
     let base: String
-    if stem.isEmpty || stem == url.lastPathComponent {
+    if stem.isEmpty || stem == name {
         base = stem.isEmpty ? "chamois-app" : stem
     } else {
         base = stem
     }
     return base.lowercased().hasSuffix(".exe") ? base : "\(base).exe"
     #else
-    if stem.isEmpty || stem == url.lastPathComponent {
+    if stem.isEmpty || stem == name {
         return stem.isEmpty ? "chamois-app" : "\(stem).out"
     }
     return stem

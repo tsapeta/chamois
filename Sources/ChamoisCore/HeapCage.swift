@@ -2,7 +2,6 @@
 // @ref LLP 0002#incremental-mark-sweep-old-generation -- Incremental tri-color mark-sweep old gen with barrierLimit switch and free-list LAB reuse
 // @ref LLP 0002#host-finalization-and-verification -- HostStringArena copy-on-promotion and deterministic ARC sweep
 import CChamoisABI
-import Foundation
 
 public enum HeapError: Error, Equatable {
     case outOfMemory
@@ -35,7 +34,7 @@ public final class HeapSnapshotImage: @unchecked Sendable {
         public let maxByteLength: Int?
         public let isShared: Bool
         public let sharedBox: ExternalBufferBox?
-        public let bytes: Data?
+        public let bytes: [UInt8]?
 
         public init(
             id: UInt32,
@@ -43,7 +42,7 @@ public final class HeapSnapshotImage: @unchecked Sendable {
             maxByteLength: Int?,
             isShared: Bool,
             sharedBox: ExternalBufferBox?,
-            bytes: Data?
+            bytes: [UInt8]?
         ) {
             self.id = id
             self.byteLength = byteLength
@@ -1659,14 +1658,15 @@ public final class HeapCage {
         pageSize: Int,
         arrayBufferOffsets: [UInt32],
         stringRelocOffsets: [UInt32]
-    ) -> Data {
+    ) -> [UInt8] {
         let used = Int(oldPtr &- oldFromStart)
         let alignedLen = used > 0 ? ((used + pageSize - 1) & ~(pageSize - 1)) : 0
-        if alignedLen == 0 { return Data() }
-        var data = Data(count: alignedLen)
-        data.withUnsafeMutableBytes { dstRaw in
-            guard let dst = dstRaw.baseAddress else { return }
+        if alignedLen == 0 { return [] }
+        return [UInt8](unsafeUninitializedCapacity: alignedLen) { buffer, count in
+            let dst = UnsafeMutableRawPointer(buffer.baseAddress!)
             memcpy(dst, base.advanced(by: Int(oldFromStart)), used)
+            memset(dst + used, 0, alignedLen - used)
+            count = alignedLen
             // Scrub process-local pointers before persisting to disk.
             let abDataOff = MemoryLayout<ChArrayBufferCell>.offset(of: \ChArrayBufferCell.data)!
             let extPtrOff = MemoryLayout<ChStringExternalCell>.offset(of: \ChStringExternalCell.ptr)!
@@ -1688,7 +1688,6 @@ public final class HeapCage {
                 }
             }
         }
-        return data
     }
 
     /// Exports external `ArrayBuffer` / `SharedArrayBuffer` state for `.chsnap` disk serialization.
@@ -1707,9 +1706,9 @@ public final class HeapCage {
             if box.externalOwner != nil {
                 throw HeapError.externalBufferNotSnapshotable
             }
-            let data: Data?
+            let data: [UInt8]?
             if box.byteLength > 0, let p = box.pointer {
-                data = Data(bytes: p, count: box.byteLength)
+                data = [UInt8](UnsafeRawBufferPointer(start: p, count: box.byteLength))
             } else {
                 data = nil
             }
@@ -1880,9 +1879,9 @@ public final class HeapCage {
                     bytes: nil
                 ))
             } else {
-                let data: Data?
+                let data: [UInt8]?
                 if box.byteLength > 0, let p = box.pointer {
-                    data = Data(bytes: p, count: box.byteLength)
+                    data = [UInt8](UnsafeRawBufferPointer(start: p, count: box.byteLength))
                 } else {
                     data = nil
                 }

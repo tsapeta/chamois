@@ -1,8 +1,7 @@
 import CChamoisABI
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
 import Dispatch
-import Foundation
 
 /// Implements `node:net` (`Socket`, `Server`, `createServer`, `connect`, `createConnection`,
 /// `isIP`, `isIPv4`, `isIPv6`) backed by portable C11 TCP sockets in `CChamoisABI/Platform.c`
@@ -321,7 +320,7 @@ enum NodeNet {
             return b
         }
 
-        let thread = Thread {
+        HostThread.start(name: "chamois.net.server.\(box.id)") {
             while true {
                 let snap = box.state.withLock { ($0.fd, $0.closed) }
                 if snap.1 || snap.0 < 0 { break }
@@ -411,8 +410,6 @@ enum NodeNet {
                 registry.withLock { _ = $0.servers.removeValue(forKey: box.id) }
             }
         }
-        thread.name = "chamois.net.server.\(box.id)"
-        thread.start()
 
         let loc = cAddrToStrings(localInfo)
         try NodeHelper.setProp(on: vm.tempRoot(at: rIdx), name: "ok", value: .bool(true), vm: vm)
@@ -480,7 +477,7 @@ enum NodeNet {
             return b
         }
 
-        let thread = Thread {
+        HostThread.start(name: "chamois.net.client.\(box.id)") {
             var localInfo = ChTcpAddrInfo()
             var peerInfo = ChTcpAddrInfo()
             var errCode: Int32 = 0
@@ -550,8 +547,6 @@ enum NodeNet {
 
             runSocketReadLoop(box)
         }
-        thread.name = "chamois.net.client.\(box.id)"
-        thread.start()
 
         return .number(Double(box.id))
     }
@@ -578,11 +573,9 @@ enum NodeNet {
             return .undefined
         }
 
-        let thread = Thread {
+        HostThread.start(name: "chamois.net.accepted.\(box.id)") {
             runSocketReadLoop(box)
         }
-        thread.name = "chamois.net.accepted.\(box.id)"
-        thread.start()
         return .undefined
     }
 

@@ -1,6 +1,5 @@
 import CChamoisABI
-import ChamoisCore
-import Foundation
+@_spi(ChamoisInternal) import ChamoisCore
 
 // MARK: - V8 / Chrome DevTools `.cpuprofile` Format & PGO AOT Recommender
 
@@ -34,23 +33,28 @@ public struct CPUProfile: Codable, Sendable {
     public let samples: [Int]
     public let timeDeltas: [Int64]
 
-    public func toJSONData(prettyPrinted: Bool = false) throws -> Data {
-        let encoder = JSONEncoder()
-        if prettyPrinted {
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    /// The JSON text of the profile, as V8 and Chrome DevTools write it.
+    @_spi(ChamoisInternal)
+    public func jsonBytes(prettyPrinted: Bool = false) -> [UInt8] {
+        let nodes: [Any] = nodes.map { node in
+            let frame = node.callFrame
+            return [
+                "id": node.id, "hitCount": node.hitCount, "children": node.children,
+                "callFrame": [
+                    "functionName": frame.functionName, "scriptId": frame.scriptId, "url": frame.url,
+                    "lineNumber": frame.lineNumber, "columnNumber": frame.columnNumber,
+                ] as [String: Any],
+            ] as [String: Any]
         }
-        return try encoder.encode(self)
-    }
-
-    /// Decode a standard V8 / Chrome DevTools `.cpuprofile` JSON blob.
-    public static func fromJSONData(_ data: Data) throws -> CPUProfile {
-        try JSONDecoder().decode(CPUProfile.self, from: data)
+        let profile: [String: Any] = [
+            "nodes": nodes, "startTime": startTime, "endTime": endTime, "samples": samples, "timeDeltas": timeDeltas,
+        ]
+        return JSONTree.bytes(profile, isPretty: prettyPrinted)
     }
 
     /// Load a `.cpuprofile` JSON file from disk.
     public static func fromFile(at path: String) throws -> CPUProfile {
-        let data = try Data(contentsOf: URL(fileURLWithPath: path))
-        return try fromJSONData(data)
+        try CPUProfile(json: HostFiles.read(path))
     }
 
     /// Build a PGO-guided selective AOT compile mask directly from a saved `.cpuprofile`
@@ -71,7 +75,7 @@ public struct CPUProfile: Codable, Sendable {
         var mask = [Bool](repeating: false, count: module.functions.count)
         guard !nodes.isEmpty else { return mask }
         let targetBase: String? = sourceURL.flatMap { s in
-            s.isEmpty ? nil : URL(fileURLWithPath: s).lastPathComponent
+            s.isEmpty ? nil : HostPath.lastComponent(of: s)
         }
 
         /// A function in the profile. Minified bundles have many functions with the same name or without one.
@@ -83,7 +87,7 @@ public struct CPUProfile: Codable, Sendable {
         /// The base name of the URL of `frame`, and the key of `frame` when it can be in this script.
         func identify(_ frame: CPUProfileCallFrame) -> (base: String, frame: Frame?) {
             let base = baseOfURL[frame.url] ?? {
-                let name = frame.url.isEmpty ? "" : URL(fileURLWithPath: frame.url).lastPathComponent
+                let name = frame.url.isEmpty ? "" : HostPath.lastComponent(of: frame.url)
                 baseOfURL[frame.url] = name
                 return name
             }()
@@ -176,6 +180,33 @@ public struct CPUProfile: Codable, Sendable {
     }
 }
 
+extension CPUProfile {
+    /// Reads a profile of Chamois, V8, or Chrome DevTools.
+    @_spi(ChamoisInternal)
+    public init(json: [UInt8]) throws {
+        func fail(_ part: String) -> VMError { VMError.jsException("Error: invalid .cpuprofile file: \(part)") }
+        guard let profile = try JSONTree.parse(json) as? [String: Any] else { throw fail("no object") }
+        guard let nodes = profile["nodes"] as? [Any] else { throw fail("no nodes") }
+        let list = try nodes.map { node in
+            guard let node = node as? [String: Any], let id = node["id"] as? Int, let frame = node["callFrame"] as? [String: Any] else { throw fail("a node") }
+            return CPUProfileNode(
+                id: id,
+                callFrame: CPUProfileCallFrame(
+                    functionName: frame["functionName"] as? String ?? "",
+                    scriptId: frame["scriptId"] as? String ?? (frame["scriptId"] as? Int).map { String($0) } ?? "",
+                    url: frame["url"] as? String ?? "",
+                    lineNumber: frame["lineNumber"] as? Int ?? -1,
+                    columnNumber: frame["columnNumber"] as? Int ?? -1),
+                hitCount: node["hitCount"] as? Int ?? 0,
+                children: node["children"] as? [Int] ?? [])
+        }
+        func time(_ name: String) -> Int64 { (profile[name] as? Int).map { Int64($0) } ?? (profile[name] as? Double).map { Int64($0) } ?? 0 }
+        self.init(
+            nodes: list, startTime: time("startTime"), endTime: time("endTime"), samples: profile["samples"] as? [Int] ?? [],
+            timeDeltas: (profile["timeDeltas"] as? [Int])?.map { Int64($0) } ?? [])
+    }
+}
+
 public struct ProfileHotFunction: Sendable {
     public let fnId: Int
     public let localId: Int
@@ -248,11 +279,11 @@ public struct CPUProfileReport: Sendable {
             if hf.sourceURL.isEmpty {
                 label = hf.functionName
             } else {
-                let base = URL(fileURLWithPath: hf.sourceURL).lastPathComponent
+                let base = HostPath.lastComponent(of: hf.sourceURL)
                 label = "\(hf.functionName) (\(base))"
             }
-            let padded = label.count > 30 ? String(label.prefix(29)) + "~" : label.padding(toLength: 30, withPad: " ", startingAt: 0)
-            let pct = String(format: "%7.1f%%", hf.selfPercent)
+            let padded = label.count > 30 ? String(label.prefix(29)) + "~" : label + String(repeating: " ", count: 30 - label.count)
+            let pct = Self.padLeft(fixedText(hf.selfPercent, decimals: 1), 7) + "%"
             let samps = Self.padLeft(Self.formatInt(UInt64(hf.selfSamples)), 8)
             let calls = Self.padLeft(Self.formatInt(hf.calls), 10)
             let loops = Self.padLeft(Self.formatInt(hf.loopBackEdges), 10)
@@ -346,7 +377,7 @@ final class VMProfilerSession {
     var funcCap: Int
 
     init(samplingIntervalUs: Int, funcCap: Int) {
-        let nowUs = Int64(Date().timeIntervalSince1970 * 1_000_000.0)
+        let nowUs = Int64(ChamoisPlatform.secondsSince1970() * 1_000_000)
         let nowMono = ChamoisPlatform.monotonicNanoseconds()
         self.startTimeUs = nowUs
         self.startMonotonicNs = nowMono
@@ -544,10 +575,10 @@ extension JSVM {
                     reason = "frequently called (\(calls) calls)"
                 } else if pct >= 5.0 && !isTopLevel {
                     aotRec = true
-                    reason = String(format: "%.1f%% self CPU time", pct)
+                    reason = "\(fixedText(pct, decimals: 1))% self CPU time"
                 } else if pct >= 25.0 {
                     aotRec = true
-                    reason = String(format: "%.1f%% self CPU time (hot top-level)", pct)
+                    reason = "\(fixedText(pct, decimals: 1))% self CPU time (hot top-level)"
                 }
 
                 let localId: Int

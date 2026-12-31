@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 /// Loop-invariant scalar limit/pitch source for a tiled 2D numeric stencil.
 // @ref LLP 0004#alloc-and-array-loop-bailouts -- Prove complete 2D tile bounds before strip-mining rows

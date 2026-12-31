@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 // Rejected promises that have no handler (HostPromiseRejectionTracker, ECMA-262 27.2.1.9).
 

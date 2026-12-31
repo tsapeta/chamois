@@ -5,7 +5,6 @@
 @_exported import ChamoisSeam
 @_exported import ChamoisCompile
 @_exported import ChamoisAOT
-import Foundation
 
 public extension JSVM {
     /// Convenience helper: compile JS, TypeScript, JSX, or TSX source to bytecode, load it, and run it in the interpreter.
@@ -160,26 +159,6 @@ public extension JSVM {
         return defaultModuleLoader
     }
 
-    /// Load, link, and evaluate an ES, CommonJS, or JSON module from a file URL (with full `node_modules`,
-    /// TypeScript, JSX/TSX, and CommonJS interop). Returns the module namespace `JSValue` (or a `Promise`
-    /// if the module graph uses top-level `await`).
-    @discardableResult
-    func evaluateModule(
-        at url: URL,
-        loader: JSModuleLoader? = nil,
-        options: JSModuleLoaderOptions? = nil,
-        formatOverride: ModuleFormat? = nil,
-        drainMicrotasks shouldDrain: Bool = true
-    ) throws -> JSValue {
-        try evaluateModule(
-            atPath: url.path,
-            loader: loader,
-            options: options,
-            formatOverride: formatOverride,
-            drainMicrotasks: shouldDrain
-        )
-    }
-
     /// Load, link, and evaluate an ES, CommonJS, or JSON module at `path` (with full `node_modules`,
     /// TypeScript, JSX/TSX, and CommonJS interop).
     @discardableResult
@@ -270,8 +249,9 @@ public extension LockedJSVM {
 
     /// Load, link, and evaluate a module graph (including top-level `await`) on a locked VM,
     /// awaiting settlement asynchronously without blocking Swift's cooperative thread pool.
+    @_spi(ChamoisInternal)
     func evaluateModuleAsync(
-        at url: URL,
+        atPath path: String,
         languageOverride: SourceLanguage? = nil,
         jsx: JSXOptions = .classic,
         resolverOptions: ModuleResolver.Options = ModuleResolver.Options(),
@@ -279,7 +259,6 @@ public extension LockedJSVM {
         formatOverride: ModuleFormat? = nil,
         eventLoop: JSEventLoop? = nil
     ) async throws {
-        let path = url.path
         try await awaitVoidPromise(eventLoop: eventLoop) { vm in
             let loader = JSModuleLoader(options: JSModuleLoaderOptions(
                 languageOverride: languageOverride,

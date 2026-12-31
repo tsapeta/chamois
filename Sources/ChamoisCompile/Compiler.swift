@@ -1,6 +1,5 @@
 import CChamoisABI
 @_spi(ChamoisInternal) import ChamoisCore
-import Foundation
 
 extension DynamicCodeCompiler {
     /// The Chamois JavaScript compiler, for `JSVM.dynamicCodeCompiler` (`eval`, `Function`, and lazy dev functions).

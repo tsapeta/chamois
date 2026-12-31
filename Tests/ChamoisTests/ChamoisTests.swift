@@ -1,5 +1,6 @@
 import CChamoisABI
 import Chamois
+@_spi(ChamoisInternal) import ChamoisCore
 import Dispatch
 import Foundation
 #if canImport(FoundationNetworking)
@@ -13,6 +14,9 @@ import Glibc
 import Musl
 #endif
 import Testing
+
+/// The path without symbolic links, as Node.js gives it. `resolvingSymlinksInPath` removes `/private` on macOS.
+private func realPath(_ url: URL) -> String { HostPath.realPath(url.path) ?? url.path }
 
 // MARK: - Sample JSRecord & JSSharedObject (Expo Modules v2 macro-ready patterns)
 
@@ -12989,7 +12993,7 @@ struct ChamoisTests {
             executableURL: symlinkBin,
             sourceFilePath: fakeSource
         )
-        #expect(npmResolved == npmIncDir.resolvingSymlinksInPath().path)
+        #expect(npmResolved == realPath(npmIncDir))
 
         // 3. Flat bundle <exeDir>/include
         let flatDir = root.appendingPathComponent("flat", isDirectory: true)
@@ -13004,7 +13008,7 @@ struct ChamoisTests {
             executableURL: flatBin,
             sourceFilePath: fakeSource
         )
-        #expect(flatResolved == flatIncDir.resolvingSymlinksInPath().path)
+        #expect(flatResolved == realPath(flatIncDir))
 
         // 4. Share layout <exeDir>/../share/chamois/include
         let shareRoot = root.appendingPathComponent("prefix", isDirectory: true)
@@ -13021,7 +13025,7 @@ struct ChamoisTests {
             executableURL: shareBin,
             sourceFilePath: fakeSource
         )
-        #expect(shareResolved == shareIncDir.resolvingSymlinksInPath().path)
+        #expect(shareResolved == realPath(shareIncDir))
 
         // 5. Fallback to compile-time source path when no packaged headers exist
         let bareDir = root.appendingPathComponent("bare", isDirectory: true)
@@ -18046,7 +18050,7 @@ struct ChamoisTests {
             let url = root.appendingPathComponent(relPath)
             try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Self.writeTextFile(content, to: url)
-            return url.resolvingSymlinksInPath().path
+            return realPath(url)
         }
 
         // Root package with self-reference & `#` subpath imports

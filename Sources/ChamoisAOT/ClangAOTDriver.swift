@@ -1,8 +1,7 @@
 import CChamoisABI
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 import ChamoisVM
 import Dispatch
-import Foundation
 
 public enum AOTDriverError: Error, CustomStringConvertible {
     case clangFailed(Int32, String)
@@ -53,20 +52,21 @@ public enum AOTTarget: String, Sendable, CaseIterable {
 /// Immutable read-only code and function pointers; safe to share across independent parallel `JSVM`s.
 public final class CompiledAOTLibrary: @unchecked Sendable {
     public let cSource: String
-    public let dylibURL: URL
+    @_spi(ChamoisInternal)
+    public let dylibPath: String
     private let dlHandle: UnsafeMutableRawPointer
     public let modulePointer: UnsafePointer<ChAotModule>
     private let deleteParentOnDeinit: Bool
 
     init(
         cSource: String,
-        dylibURL: URL,
+        dylibPath: String,
         dlHandle: UnsafeMutableRawPointer,
         modulePointer: UnsafePointer<ChAotModule>,
         deleteParentOnDeinit: Bool = true
     ) {
         self.cSource = cSource
-        self.dylibURL = dylibURL
+        self.dylibPath = dylibPath
         self.dlHandle = dlHandle
         self.modulePointer = modulePointer
         self.deleteParentOnDeinit = deleteParentOnDeinit
@@ -75,7 +75,7 @@ public final class CompiledAOTLibrary: @unchecked Sendable {
     deinit {
         ch_dlclose(dlHandle)
         if deleteParentOnDeinit {
-            try? FileManager.default.removeItem(at: dylibURL.deletingLastPathComponent())
+            try? HostFiles.remove(HostPath.directory(of: dylibPath))
         }
     }
 }
@@ -85,18 +85,18 @@ public enum ClangAOTDriver {
     /// Caps concurrent Clang invocations so parallel test suites on low-core CI runners
     /// do not spawn dozens of simultaneous `-O3` / UBSan compiler processes and thrash memory.
     private static let clangConcurrencyLimit: Int = {
-        if let raw = ProcessInfo.processInfo.environment["CHAMOIS_AOT_CONCURRENCY"],
+        if let raw = HostEnvironment["CHAMOIS_AOT_CONCURRENCY"],
            let parsed = Int(raw), parsed >= 1 {
             return parsed
         }
-        return max(2, min(ProcessInfo.processInfo.activeProcessorCount, 8))
+        return max(2, min(ChamoisPlatform.processorCount, 8))
     }()
     private static let clangSemaphore = DispatchSemaphore(value: clangConcurrencyLimit)
     /// The compilers of the parts of large modules. A part needs much less memory than a complete large module, so all
     /// cores can work.
     private static let partSemaphore = DispatchSemaphore(
-        value: ProcessInfo.processInfo.environment["CHAMOIS_AOT_CONCURRENCY"] == nil
-            ? max(2, ProcessInfo.processInfo.activeProcessorCount) : clangConcurrencyLimit)
+        value: HostEnvironment["CHAMOIS_AOT_CONCURRENCY"] == nil
+            ? max(2, ChamoisPlatform.processorCount) : clangConcurrencyLimit)
 
     private static func runSubprocessCapturingStderr(
         executablePath: String,
@@ -105,17 +105,11 @@ public enum ClangAOTDriver {
     ) throws -> (status: Int32, stderr: String) {
         throttle?.wait()
         defer { throttle?.signal() }
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: executablePath)
-        proc.arguments = arguments
-        let errPipe = Pipe()
-        proc.standardError = errPipe
-        proc.standardOutput = FileHandle.nullDevice
-        try proc.run()
-        // Drain stderr before waitUntilExit() to prevent a POSIX pipe-buffer deadlock on verbose output.
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        return (proc.terminationStatus, String(decoding: errData, as: UTF8.self))
+        let (end, _, errors) = try HostProcess.run(executablePath, arguments)
+        switch end {
+        case .code(let code): return (code, errors)
+        case .signal(let signal): return (signal, errors)
+        }
     }
 
     /// Host shared library extension (`.dylib` on macOS, `.so` on Linux, `.dll` on Windows).
@@ -131,13 +125,12 @@ public enum ClangAOTDriver {
 
     /// Write UTF-8 text without atomic temp-file rename races (which hit `ERROR_SHARING_VIOLATION`
     /// under Windows Defender / concurrent temp scans on Windows).
-    private static func writeUTF8File(_ text: String, to url: URL) throws {
-        let data = Data(text.utf8)
+    private static func writeUTF8File(_ text: String, to path: String) throws {
         #if os(Windows)
         var lastError: Error?
         for attempt in 0..<6 {
             do {
-                try data.write(to: url, options: [])
+                try HostFiles.write(text, to: path)
                 return
             } catch {
                 lastError = error
@@ -148,16 +141,18 @@ public enum ClangAOTDriver {
         }
         throw lastError!
         #else
-        try data.write(to: url, options: [])
+        try HostFiles.write(text, to: path)
         #endif
     }
 
     /// Locate a CLI tool across explicit environment override, `PATH` (case-insensitive on Windows), and fallback paths.
     private static func findExecutable(envVar: String, names: [String], fallbacks: [String]) -> String {
-        let env = ProcessInfo.processInfo.environment
-        let fm = FileManager.default
-        if let override = env[envVar] ?? env.first(where: { $0.key.caseInsensitiveCompare(envVar) == .orderedSame })?.value,
-           !override.isEmpty {
+        // The names of variables on Windows can have capital or small letters.
+        let env = HostEnvironment.all
+        func variable(_ name: String) -> String? {
+            env[name] ?? env.first { $0.key.lowercased() == name.lowercased() }?.value
+        }
+        if let override = variable(envVar), !override.isEmpty {
             return override
         }
         #if os(Windows)
@@ -165,29 +160,22 @@ public enum ClangAOTDriver {
         #else
         let pathSep: Character = ":"
         #endif
-        let pathEnv = env["PATH"]
-            ?? env["Path"]
-            ?? env.first(where: { $0.key.caseInsensitiveCompare("PATH") == .orderedSame })?.value
-        if let pathEnv {
+        if let pathEnv = variable("PATH") {
             for dir in pathEnv.split(separator: pathSep) {
-                let dirStr = String(dir).trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+                let dirStr = dir.trimmed { $0 == "\"" || $0 == " " }
                 guard !dirStr.isEmpty else { continue }
                 for name in names {
-                    let candidate = URL(fileURLWithPath: dirStr).appendingPathComponent(name).path
-                    if fm.fileExists(atPath: candidate) {
-                        #if os(Windows)
-                        return candidate
-                        #else
-                        if fm.isExecutableFile(atPath: candidate) {
-                            return candidate
-                        }
-                        #endif
-                    }
+                    let candidate = HostPath.join(dirStr, name)
+                    #if os(Windows)
+                    if HostFiles.exists(candidate) { return candidate }
+                    #else
+                    if HostFiles.isExecutable(candidate) { return candidate }
+                    #endif
                 }
             }
         }
         for fb in fallbacks {
-            if fm.fileExists(atPath: fb) {
+            if HostFiles.exists(fb) {
                 return fb
             }
         }
@@ -221,12 +209,12 @@ public enum ClangAOTDriver {
 
     private static func resolveArPath() -> String {
         #if os(Windows)
-        let clangDir = URL(fileURLWithPath: resolveClangPath()).deletingLastPathComponent().path
+        let clangDir = HostPath.directory(of: resolveClangPath())
         return findExecutable(
             envVar: "CHAMOIS_AR",
             names: ["llvm-ar.exe", "ar.exe"],
             fallbacks: [
-                URL(fileURLWithPath: clangDir).appendingPathComponent("llvm-ar.exe").path,
+                HostPath.join(clangDir, "llvm-ar.exe"),
                 "C:\\Program Files\\LLVM\\bin\\llvm-ar.exe",
                 "llvm-ar.exe",
             ]
@@ -248,25 +236,24 @@ public enum ClangAOTDriver {
         }
     }
 
-    /// Compiles the parts of the generated file `cURL` at the same time, and gives their object files to `link`.
+    /// Compiles the parts of the generated file `cPath` at the same time, and gives their object files to `link`.
     // @ref LLP 0004#parts-of-large-modules -- one compiler process for each part
     private static func compileParts(
         _ partCount: Int,
-        of cURL: URL,
+        of cPath: String,
         executablePath: String,
         flags: [String],
         link: ([String]) throws -> Void
     ) throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("chamois-aot-parts-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let objects = (0..<partCount).map { directory.appendingPathComponent("part\($0).o").path }
-        let lock = NSLock()
+        let directory = try HostFiles.makeTemporaryDirectory(prefix: "chamois-aot-parts-")
+        defer { try? HostFiles.remove(directory) }
+        let objects = (0..<partCount).map { HostPath.join(directory, "part\($0).o") }
+        let lock = HostCondition()
         nonisolated(unsafe) var firstError: (any Error)?
         DispatchQueue.concurrentPerform(iterations: partCount) { part in
             guard lock.withLock({ firstError == nil }) else { return }
             do {
-                try runClang(executablePath, flags + ["-DCH_AOT_PART=\(part)", "-c", cURL.path, "-o", objects[part]], throttle: partSemaphore)
+                try runClang(executablePath, flags + ["-DCH_AOT_PART=\(part)", "-c", cPath, "-o", objects[part]], throttle: partSemaphore)
             } catch {
                 lock.withLock { firstError = firstError ?? error }
             }
@@ -275,25 +262,25 @@ public enum ClangAOTDriver {
         try link(objects)
     }
 
-    /// Compiles the generated file `cURL` to a shared library.
+    /// Compiles the generated file `cPath` to a shared library.
     private static func buildSharedLibrary(
-        cURL: URL,
+        cPath: String,
         partCount: Int,
-        outputURL: URL,
+        outputPath: String,
         includePath: String,
         effectiveOpt: String,
         ubsan: Bool
     ) throws {
         let clang = resolveClangPath()
         let flags = sharedLibraryFlags(effectiveOpt: effectiveOpt, ubsan: ubsan) + ["-I", includePath]
-        var output = ["-shared", "-o", outputURL.path]
+        var output = ["-shared", "-o", outputPath]
         #if !os(Windows)
         output.append("-lm")
         #endif
         if partCount == 1 {
-            try runClang(clang, flags + [cURL.path] + output, throttle: clangSemaphore)
+            try runClang(clang, flags + [cPath] + output, throttle: clangSemaphore)
         } else {
-            try compileParts(partCount, of: cURL, executablePath: clang, flags: flags) { objects in
+            try compileParts(partCount, of: cPath, executablePath: clang, flags: flags) { objects in
                 try runClang(clang, flags + objects + output, throttle: clangSemaphore)
             }
         }
@@ -331,17 +318,9 @@ public enum ClangAOTDriver {
     }
 
     /// Resolve the actual path to the current executable, following symlinks.
-    private static func resolvedExecutableURL() -> URL? {
-        if let rawPath = ChamoisPlatform.currentExecutablePath(), !rawPath.isEmpty {
-            return URL(fileURLWithPath: rawPath).resolvingSymlinksInPath()
-        }
-        if let bundleExe = Bundle.main.executableURL {
-            return bundleExe.resolvingSymlinksInPath()
-        }
-        if let arg0 = CommandLine.arguments.first, !arg0.isEmpty {
-            return URL(fileURLWithPath: arg0).resolvingSymlinksInPath()
-        }
-        return nil
+    private static func resolvedExecutablePath() -> String? {
+        let path = ChamoisPlatform.currentExecutablePath() ?? CommandLine.arguments.first ?? ""
+        return path.isEmpty ? nil : HostPath.realPath(path) ?? HostPath.resolve(path)
     }
 
     /// Locate the directory containing `DispatchABI.h` for C11 AOT compilation.
@@ -350,40 +329,27 @@ public enum ClangAOTDriver {
     /// 2. Directories relative to the resolved executable path (covers npm, Homebrew, and tarballs):
     ///    `<exeDir>/../include`, `<exeDir>/include`, and `<exeDir>/../share/chamois/include`
     /// 3. Compile-time source tree (`Sources/CChamoisABI/include`, covers `swift run` / `swift test`)
+    @_spi(ChamoisInternal)
     public static func resolveABIIncludePath(
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        executableURL: URL? = nil,
-        sourceFilePath: String = #filePath
+        environment: [String: String], executablePath: String?, sourceFilePath: String = #filePath
     ) -> String {
         if let envPath = environment["CHAMOIS_ABI_INCLUDE"], !envPath.isEmpty {
             return envPath
         }
-
-        let fm = FileManager.default
-        let resolvedExe = executableURL?.resolvingSymlinksInPath() ?? resolvedExecutableURL()
-        if let exeDir = resolvedExe?.deletingLastPathComponent() {
-            let candidates = [
-                exeDir.deletingLastPathComponent().appendingPathComponent("include", isDirectory: true),
-                exeDir.appendingPathComponent("include", isDirectory: true),
-                exeDir.deletingLastPathComponent().appendingPathComponent("share/chamois/include", isDirectory: true),
-            ]
-            for dir in candidates {
-                if fm.fileExists(atPath: dir.appendingPathComponent("DispatchABI.h").path) {
-                    return dir.path
-                }
+        if let executable = executablePath.map({ HostPath.realPath($0) ?? HostPath.resolve($0) }) ?? resolvedExecutablePath() {
+            let directory = HostPath.directory(of: executable)
+            for include in ["../include", "include", "../share/chamois/include"] {
+                let candidate = HostPath.resolve(include, in: directory)
+                if HostFiles.exists(HostPath.join(candidate, "DispatchABI.h")) { return candidate }
             }
         }
-
-        return URL(fileURLWithPath: sourceFilePath)
-            .deletingLastPathComponent() // ChamoisAOT
-            .deletingLastPathComponent() // Sources
-            .appendingPathComponent("CChamoisABI/include", isDirectory: true)
-            .path
+        // Sources/ChamoisAOT/ClangAOTDriver.swift
+        return HostPath.resolve("../CChamoisABI/include", in: HostPath.directory(of: sourceFilePath))
     }
 
     /// Locate the directory containing `DispatchABI.h` for C11 AOT compilation.
     public static var defaultABIIncludePath: String {
-        resolveABIIncludePath()
+        resolveABIIncludePath(environment: HostEnvironment.all, executablePath: nil)
     }
 
     /// Compile a `BytecodeModule` to C11, build a native shared library with Clang `-O3`,
@@ -408,37 +374,35 @@ public enum ClangAOTDriver {
     ) throws -> CompiledAOTLibrary {
         let emitted = try AOTEmitter.emitCModuleInParts(module, options: options, partSize: partSize)
         let cSource = emitted.source
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("chamois-aot-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-
-        let cURL = tmpDir.appendingPathComponent("\(options.symbolPrefix).c")
-        let dylibURL = tmpDir.appendingPathComponent("lib\(options.symbolPrefix).\(sharedLibraryExtension)")
-        try writeUTF8File(cSource, to: cURL)
+        let directory = try HostFiles.makeTemporaryDirectory(prefix: "chamois-aot-")
+        let cPath = HostPath.join(directory, "\(options.symbolPrefix).c")
+        let dylibPath = HostPath.join(directory, "lib\(options.symbolPrefix).\(sharedLibraryExtension)")
+        try writeUTF8File(cSource, to: cPath)
 
         let effectiveOpt = optLevel ?? (options.sizeMode ? "-Os" : "-O3")
         try buildSharedLibrary(
-            cURL: cURL,
+            cPath: cPath,
             partCount: emitted.partCount,
-            outputURL: dylibURL,
+            outputPath: dylibPath,
             includePath: includePath,
             effectiveOpt: effectiveOpt,
             ubsan: ubsan
         )
 
         return try loadDylib(
-            at: dylibURL,
+            atPath: dylibPath,
             symbolPrefix: options.symbolPrefix,
             cSource: cSource,
             deleteParentOnDeinit: true
         )
     }
 
-    /// Emit C11 and compile a standalone shared library (`.dylib` / `.so` / `.dll`) to `outputDylibURL` without loading it.
+    /// Emit C11 and compile a standalone shared library (`.dylib` / `.so` / `.dll`) to `outputPath` without loading it.
+    @_spi(ChamoisInternal)
     @discardableResult
     public static func compileDylib(
         _ module: BytecodeModule,
-        outputDylibURL: URL,
+        outputPath: String,
         options: AOTEmitOptions = AOTEmitOptions(),
         includePath: String = defaultABIIncludePath,
         ubsan: Bool = false,
@@ -447,19 +411,16 @@ public enum ClangAOTDriver {
         let partSize = AOTEmitter.defaultPartSize
         let emitted = try AOTEmitter.emitCModuleInParts(module, options: options, partSize: partSize)
         let cSource = emitted.source
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("chamois-aot-build-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-        let cURL = tmpDir.appendingPathComponent("\(options.symbolPrefix).c")
-        try writeUTF8File(cSource, to: cURL)
+        let directory = try HostFiles.makeTemporaryDirectory(prefix: "chamois-aot-build-")
+        defer { try? HostFiles.remove(directory) }
+        let cPath = HostPath.join(directory, "\(options.symbolPrefix).c")
+        try writeUTF8File(cSource, to: cPath)
 
         let effectiveOpt = optLevel ?? (options.sizeMode ? "-Os" : "-O3")
         try buildSharedLibrary(
-            cURL: cURL,
+            cPath: cPath,
             partCount: emitted.partCount,
-            outputURL: outputDylibURL,
+            outputPath: outputPath,
             includePath: includePath,
             effectiveOpt: effectiveOpt,
             ubsan: ubsan
@@ -469,7 +430,7 @@ public enum ClangAOTDriver {
         // Ad-hoc sign so the embedded dylib loads cleanly on Apple Silicon macOS.
         _ = try? runSubprocessCapturingStderr(
             executablePath: "/usr/bin/codesign",
-            arguments: ["--force", "--sign", "-", outputDylibURL.path]
+            arguments: ["--force", "--sign", "-", outputPath]
         )
         #endif
 
@@ -477,15 +438,16 @@ public enum ClangAOTDriver {
     }
 
     /// Load a previously compiled AOT shared library from disk.
+    @_spi(ChamoisInternal)
     public static func loadDylib(
-        at dylibURL: URL,
+        atPath dylibPath: String,
         symbolPrefix: String,
         cSource: String = "",
         deleteParentOnDeinit: Bool = false
     ) throws -> CompiledAOTLibrary {
         var errBuf = [CChar](repeating: 0, count: 512)
         let handle = errBuf.withUnsafeMutableBufferPointer { errPtr in
-            ch_dlopen(dylibURL.path, errPtr.baseAddress, errPtr.count)
+            ch_dlopen(dylibPath, errPtr.baseAddress, errPtr.count)
         }
         guard let handle else {
             let err = errBuf.withUnsafeBufferPointer { ptr -> String in
@@ -503,7 +465,7 @@ public enum ClangAOTDriver {
         let modPtr = UnsafePointer<ChAotModule>(sym.assumingMemoryBound(to: ChAotModule.self))
         return CompiledAOTLibrary(
             cSource: cSource,
-            dylibURL: dylibURL,
+            dylibPath: dylibPath,
             dlHandle: handle,
             modulePointer: modPtr,
             deleteParentOnDeinit: deleteParentOnDeinit
@@ -537,10 +499,11 @@ public enum ClangAOTDriver {
     /// Emit a standalone C11 file, optional companion `.h` header, and static `.o` object file
     /// (for zero-dlopen iOS / macOS / Xcode static AOT linking).
     // @ref LLP 0004#static-aot-and-pgo -- Emit static .o/.a archives with CH_AOT_STATIC_OBJECT and auto-registration
+    @_spi(ChamoisInternal)
     @discardableResult
     public static func emitStaticObject(
         _ module: BytecodeModule,
-        outputObjectURL: URL,
+        outputObjectPath: String,
         options: AOTEmitOptions = AOTEmitOptions(),
         target: AOTTarget = .host,
         includePath: String = defaultABIIncludePath,
@@ -548,13 +511,13 @@ public enum ClangAOTDriver {
         writeHeader: Bool = true
     ) throws -> String {
         try emitStaticObject(
-            module, outputObjectURL: outputObjectURL, options: options, target: target, includePath: includePath,
+            module, outputObjectPath: outputObjectPath, options: options, target: target, includePath: includePath,
             optLevel: optLevel, writeHeader: writeHeader, partSize: AOTEmitter.defaultPartSize)
     }
 
     static func emitStaticObject(
         _ module: BytecodeModule,
-        outputObjectURL: URL,
+        outputObjectPath: String,
         options: AOTEmitOptions,
         target: AOTTarget = .host,
         includePath: String = defaultABIIncludePath,
@@ -564,17 +527,16 @@ public enum ClangAOTDriver {
     ) throws -> String {
         let emitted = try AOTEmitter.emitCModuleInParts(module, options: options, partSize: partSize)
         let cSource = emitted.source
-        let cURL = outputObjectURL.deletingPathExtension().appendingPathExtension("c")
-        try writeUTF8File(cSource, to: cURL)
+        let cPath = HostPath.removingExtension(outputObjectPath) + ".c"
+        try writeUTF8File(cSource, to: cPath)
 
         if writeHeader {
-            let hURL = outputObjectURL.deletingPathExtension().appendingPathExtension("h")
             let hSource = emitStaticHeader(
                 symbolPrefix: options.symbolPrefix,
                 moduleHash: module.contentHash,
                 functionCount: module.functions.count
             )
-            try writeUTF8File(hSource, to: hURL)
+            try writeUTF8File(hSource, to: HostPath.removingExtension(outputObjectPath) + ".h")
         }
 
         let effectiveOpt = optLevel ?? (options.sizeMode ? "-Os" : "-O3")
@@ -625,10 +587,10 @@ public enum ClangAOTDriver {
         let partCount = emitted.partCount
         #endif
         if partCount == 1 {
-            try runClang(executablePath, args + ["-c", cURL.path, "-o", outputObjectURL.path], throttle: clangSemaphore)
+            try runClang(executablePath, args + ["-c", cPath, "-o", outputObjectPath], throttle: clangSemaphore)
         } else {
-            try compileParts(partCount, of: cURL, executablePath: executablePath, flags: args) { objects in
-                try runClang(executablePath, tool + ["-r", "-nostdlib"] + objects + ["-o", outputObjectURL.path], throttle: clangSemaphore)
+            try compileParts(partCount, of: cPath, executablePath: executablePath, flags: args) { objects in
+                try runClang(executablePath, tool + ["-r", "-nostdlib"] + objects + ["-o", outputObjectPath], throttle: clangSemaphore)
             }
         }
         return cSource
@@ -636,10 +598,11 @@ public enum ClangAOTDriver {
 
     /// Emit C11 + companion `.h` + static `.o` and archive into a linkable `.a` static library
     /// ready for Xcode, CocoaPods, or SwiftPM on iOS (`ios-arm64` / `iossim-arm64`) or macOS.
+    @_spi(ChamoisInternal)
     @discardableResult
     public static func compileStaticArchive(
         _ module: BytecodeModule,
-        outputArchiveURL: URL,
+        outputArchivePath: String,
         options: AOTEmitOptions = AOTEmitOptions(),
         target: AOTTarget = .host,
         includePath: String = defaultABIIncludePath,
@@ -647,10 +610,10 @@ public enum ClangAOTDriver {
         keepObjectFile: Bool = false,
         writeHeader: Bool = true
     ) throws -> String {
-        let objURL = outputArchiveURL.deletingPathExtension().appendingPathExtension("o")
+        let objectPath = HostPath.removingExtension(outputArchivePath) + ".o"
         let cSource = try emitStaticObject(
             module,
-            outputObjectURL: objURL,
+            outputObjectPath: objectPath,
             options: options,
             target: target,
             includePath: includePath,
@@ -659,14 +622,14 @@ public enum ClangAOTDriver {
         )
         defer {
             if !keepObjectFile {
-                try? FileManager.default.removeItem(at: objURL)
+                try? HostFiles.remove(objectPath)
             }
         }
         // Remove stale archive so ar creates a clean single-member archive
-        try? FileManager.default.removeItem(at: outputArchiveURL)
+        try? HostFiles.remove(outputArchivePath)
         let (status, errMsg) = try runSubprocessCapturingStderr(
             executablePath: resolveArPath(),
-            arguments: ["rcs", outputArchiveURL.path, objURL.path]
+            arguments: ["rcs", outputArchivePath, objectPath]
         )
         if status != 0 {
             throw AOTDriverError.arFailed(status, errMsg)

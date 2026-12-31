@@ -1,5 +1,4 @@
 import CChamoisABI
-import Foundation
 
 /// Errors from `BytecodeModule(serialized:)` and `MappedBytecodeImage`.
 public enum BytecodeFileError: Error, Equatable, CustomStringConvertible {

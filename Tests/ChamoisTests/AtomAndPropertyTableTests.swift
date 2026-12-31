@@ -215,8 +215,8 @@ struct AtomAndPropertyTableTests {
         let names = 1...100
         let targets = names.map { shapes.transitionAdd(from: shapes.rootShapeId, atomId: UInt32($0), inlineCap: ShapeTable.allInline).nextShape }
         let data = shapes.captureSnapshot().encodeToData()
-        func u32(_ d: Data, _ offset: Int) -> UInt32 { d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self) } }
-        func decode(_ d: Data) -> ShapeTable.Snapshot? { d.withUnsafeBytes { ShapeTable.Snapshot.decode(from: $0) } }
+        func u32(_ d: [UInt8], _ offset: Int) -> UInt32 { d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self) } }
+        func decode(_ d: [UInt8]) -> ShapeTable.Snapshot? { d.withUnsafeBytes { ShapeTable.Snapshot.decode(from: $0) } }
         // The transitions are after the shapes (32 bytes each) and the tables.
         let shapeCount = u32(data, 8)
         var offset = 12 + 32 * Int(shapeCount)

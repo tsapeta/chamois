@@ -149,6 +149,14 @@ jobs:
           test "$("$tmp/app")" = "2870"
           rm -rf "$tmp"
 
+      # The release CLI must start without Foundation (LLP 0006, Start Without Foundation).
+      - name: Fast build without Foundation
+        run: |
+          export CHAMOIS_FAST_BUILD=1
+          swift build -c release --product chamois --scratch-path .build/fast
+          bin="$(swift build -c release --scratch-path .build/fast --show-bin-path)/chamois"
+          ./scripts/check-start.sh "$bin"
+
       # Fails when a Test262 test fails that is not in Tests/test262-expected-failures.txt.
       # After a fix, remove the tests that pass now from that file (the runner prints them).
       - name: Test262 conformance

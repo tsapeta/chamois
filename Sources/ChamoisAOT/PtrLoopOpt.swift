@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 enum PtrLoopPropKind: Equatable {
     case unknown

@@ -1,5 +1,4 @@
-import ChamoisCore
-import Foundation
+@_spi(ChamoisInternal) import ChamoisCore
 
 public enum TokenKind: Equatable, Sendable {
     case number(Double)
@@ -1238,7 +1237,7 @@ public struct Lexer {
                     throw CompileError.lexError("Invalid hex literal", startLine, startCol)
                 }
                 if peek() == 110 /* 'n' */ {
-                    let lit = String(decoding: bytes[start..<idx], as: UTF8.self).replacingOccurrences(of: "_", with: "")
+                    let lit = String(decoding: bytes[start..<idx], as: UTF8.self).replacingText("_", with: "")
                     advance()
                     try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
                     return (.bigInt(lit), false)
@@ -1267,7 +1266,7 @@ public struct Lexer {
                     throw CompileError.lexError("Invalid binary literal", startLine, startCol)
                 }
                 if peek() == 110 /* 'n' */ {
-                    let lit = String(decoding: bytes[start..<idx], as: UTF8.self).replacingOccurrences(of: "_", with: "")
+                    let lit = String(decoding: bytes[start..<idx], as: UTF8.self).replacingText("_", with: "")
                     advance()
                     try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
                     return (.bigInt(lit), false)
@@ -1296,7 +1295,7 @@ public struct Lexer {
                     throw CompileError.lexError("Invalid octal literal", startLine, startCol)
                 }
                 if peek() == 110 /* 'n' */ {
-                    let lit = String(decoding: bytes[start..<idx], as: UTF8.self).replacingOccurrences(of: "_", with: "")
+                    let lit = String(decoding: bytes[start..<idx], as: UTF8.self).replacingText("_", with: "")
                     advance()
                     try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
                     return (.bigInt(lit), false)
@@ -1357,7 +1356,7 @@ public struct Lexer {
             if startsWithZero && intDigits > 1 {
                 throw CompileError.lexError("Invalid BigInt literal with leading zero", startLine, startCol)
             }
-            let lit = String(decoding: bytes[start..<idx], as: UTF8.self).replacingOccurrences(of: "_", with: "")
+            let lit = String(decoding: bytes[start..<idx], as: UTF8.self).replacingText("_", with: "")
             advance()
             try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
             return (.bigInt(lit), false)
@@ -1410,7 +1409,7 @@ public struct Lexer {
         }
 
         try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
-        let s = String(decoding: bytes[start..<idx], as: UTF8.self).replacingOccurrences(of: "_", with: "")
+        let s = String(decoding: bytes[start..<idx], as: UTF8.self).replacingText("_", with: "")
         guard let val = Double(s) else {
             throw CompileError.lexError("Invalid number '\(s)'", startLine, startCol)
         }
@@ -1427,7 +1426,7 @@ public struct Lexer {
     private func appendCodePoint(_ cp: UInt32, to out: inout [UInt8]) {
         if (cp >= 0xD800 && cp <= 0xDFFF) || cp == 0xE004 {
             // Lossless sentinel for lone UTF-16 surrogates (and escaped U+E004) across Swift String AST -> BytecodeModule
-            let hex = String(format: "%04x", cp)
+            let hex = hexText(cp, digits: 4)
             out.append(contentsOf: "\u{E004}\(hex)".utf8)
         } else if let scalar = UnicodeScalar(cp) {
             out.append(contentsOf: String(scalar).utf8)
@@ -2385,7 +2384,7 @@ public struct Lexer {
 
             // Replace tabs with spaces per JSX spec (Babel/TS normalize tabs on multiline JSX text)
             if line.contains("\t") {
-                line = line.replacingOccurrences(of: "\t", with: " ")
+                line = line.replacingText("\t", with: " ")
             }
             if !isFirst {
                 while line.first == " " { line.removeFirst() }

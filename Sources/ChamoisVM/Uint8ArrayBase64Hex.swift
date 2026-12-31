@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 extension JSVM {
     // MARK: - ES2025 Uint8Array Base64 & Hex Methods

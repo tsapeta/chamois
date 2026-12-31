@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 /// The VM of a callback from C. The caller of the C code keeps the VM alive, so the callbacks use
 /// `_withUnsafeGuaranteedRef`: a call then has no atomic retain and release of the VM.

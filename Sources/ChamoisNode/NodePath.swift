@@ -1,6 +1,5 @@
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
-import Foundation
 
 /// Implements `node:path`, `node:path/posix`, and `node:path/win32`.
 enum NodePath {
@@ -135,7 +134,7 @@ enum NodePath {
             if i >= 0 {
                 seg = try requirePathString(args[i], name: "path", vm: vm)
             } else {
-                seg = FileManager.default.currentDirectoryPath
+                seg = HostPath.currentDirectory
             }
             if seg.isEmpty { continue }
             resolved = resolved.isEmpty ? seg : "\(seg)/\(resolved)"
@@ -160,7 +159,7 @@ enum NodePath {
             if i >= 0 {
                 path = try requirePathString(args[i], name: "path", vm: vm)
             } else if resolvedDevice.isEmpty {
-                path = FileManager.default.currentDirectoryPath.replacingOccurrences(of: "/", with: "\\")
+                path = HostPath.currentDirectory.replacingText("/", with: "\\")
             } else {
                 path = "\\"
             }

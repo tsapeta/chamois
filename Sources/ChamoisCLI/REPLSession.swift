@@ -1,5 +1,6 @@
 import Chamois
-import Foundation
+@_spi(ChamoisInternal) import ChamoisAOT
+@_spi(ChamoisInternal) import ChamoisCore
 
 final class REPLSession {
     private struct UndoEntry {
@@ -123,9 +124,7 @@ final class REPLSession {
     }
 
     private static func currentREPLReferrer() -> String {
-        URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent("<repl>")
-            .path
+        HostPath.join(HostPath.currentDirectory, "<repl>")
     }
 
     private func currentLoaderOptions() -> CLIOptions {
@@ -290,7 +289,7 @@ final class REPLSession {
     /// Distinguishes REPL `/cmd` (and legacy `.cmd`) inputs from JS regex literals (`/foo/g`,
     /// `/hello world/i`), comments (`//`, `/*`), and decimal literals (`.5`).
     private func isREPLCommand(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = raw.trimmedSpacesAndLines()
         guard !trimmed.isEmpty, !trimmed.contains("\n") else { return false }
         guard let first = trimmed.first, first == "/" || first == "." else { return false }
 
@@ -415,7 +414,7 @@ final class REPLSession {
                     continue
                 case .line(let source):
                     emptyCtrlCCount = 0
-                    let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let trimmed = source.trimmedSpacesAndLines()
                     if trimmed.isEmpty { continue }
                     if isREPLCommand(trimmed) {
                         editor.addHistory(trimmed)
@@ -447,7 +446,7 @@ final class REPLSession {
                     pipedBufferLines.removeAll()
                     continue
                 case .line(let line):
-                    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let trimmed = line.trimmedSpacesAndLines()
                     if pipedBufferLines.isEmpty {
                         if trimmed.isEmpty { continue }
                         if isREPLCommand(trimmed) {
@@ -485,7 +484,7 @@ final class REPLSession {
               lastCheckpointNs < 5_000_000 else {
             return nil
         }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = text.trimmedSpacesAndLines()
         guard !trimmed.isEmpty,
               !isREPLCommand(trimmed),
               !containsTopLevelAwait(trimmed),
@@ -620,7 +619,7 @@ final class REPLSession {
         let parts = commandLine.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" })
         let rawCmd = String(parts[0])
         let cmd = String(rawCmd.dropFirst()) // normalize `/cmd` and `.cmd` to `cmd`
-        let arg = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespaces) : ""
+        let arg = parts.count > 1 ? String(parts[1]).trimmedSpaces() : ""
 
         switch cmd {
         case "exit", "quit":
@@ -835,7 +834,7 @@ final class REPLSession {
             print(color("1;33", "Saved checkpoints:"))
             for name in snapshotOrder {
                 if let s = namedSnapshots[name] {
-                    print("  \(color("33", name.padding(toLength: 16, withPad: " ", startingAt: 0))) \(formatBytes(s.heapBytes))  \(color("90", "(captured in \(formatMicros(s.captureUs)))"))")
+                    print("  \(color("33", name.padded(to: 16))) \(formatBytes(s.heapBytes))  \(color("90", "(captured in \(formatMicros(s.captureUs)))"))")
                 }
             }
 
@@ -881,11 +880,7 @@ final class REPLSession {
             let outPath = Self.expandTildePath(arg)
             let body = sessionTranscript.joined(separator: "\n") + (sessionTranscript.isEmpty ? "" : "\n")
             do {
-                #if os(Windows)
-                try body.write(toFile: outPath, atomically: false, encoding: .utf8)
-                #else
-                try body.write(toFile: outPath, atomically: true, encoding: .utf8)
-                #endif
+                try HostFiles.write(body, to: outPath)
                 print("\(color("32", "Saved")) \(sessionTranscript.count) entr\(sessionTranscript.count == 1 ? "y" : "ies") to \(outPath)")
             } catch {
                 writeStderr("\(color("31", "Save error")): \(error)\n")
@@ -946,9 +941,8 @@ final class REPLSession {
 
     private func resolveCodeOrFile(_ arg: String, defaultModuleName: String) throws -> (source: String, lang: SourceLanguage, moduleName: String) {
         let expanded = Self.expandTildePath(arg)
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), !isDir.boolValue {
-            let src = try String(contentsOfFile: expanded, encoding: .utf8)
+        if HostFiles.exists(expanded), !HostFiles.isDirectory(expanded) {
+            let src = try HostFiles.readText(expanded)
             let lang = parseLanguage(path: expanded, override: tsMode ? .typeScript : nil)
             return (src, lang, expanded)
         }
@@ -1075,7 +1069,7 @@ final class REPLSession {
         let baseNs = Double(max(1, rows.first?.medianNs ?? 1))
         print("\(color("1;33", "Benchmark")) \(color("90", "(median of 7 calibrated runs, all times in ns)"))")
         for row in rows {
-            let tierPad = row.tier.padding(toLength: 13, withPad: " ", startingAt: 0)
+            let tierPad = row.tier.padded(to: 13)
             let nsStr = formatWithCommas(row.medianNs) + " ns"
             let nsPad = String(repeating: " ", count: max(0, 16 - nsStr.count)) + nsStr
             let ratio = baseNs / Double(max(1, row.medianNs))
@@ -1083,7 +1077,7 @@ final class REPLSession {
             if row.tier == "Interpreter" {
                 ratioStr = color("90", "baseline")
             } else {
-                let mult = String(format: "%.2fx", ratio)
+                let mult = fixedText(ratio, decimals: 2) + "x"
                 ratioStr = ratio >= 1.05 ? color("1;32", "\(mult) vs Interp") : color("90", "\(mult) vs Interp")
             }
             print("  \(color("1", tierPad)) \(color("33", nsPad))   \(ratioStr)")
@@ -1112,7 +1106,7 @@ final class REPLSession {
             if rounded == rounded.rounded() {
                 return "\(UInt64(rounded))\(suffix)"
             }
-            return String(format: "%.1f%@", rounded, suffix)
+            return fixedText(rounded, decimals: 1) + suffix
         }
         if value >= 1_000_000_000 { return fmt(Double(value) / 1_000_000_000.0, "B") }
         if value >= 1_000_000 { return fmt(Double(value) / 1_000_000.0, "M") }
@@ -1126,10 +1120,10 @@ final class REPLSession {
     }
 
     private static func parseFuelLimit(_ raw: String) -> ParsedFuelLimit? {
-        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let s = raw.trimmedSpacesAndLines()
             .lowercased()
-            .replacingOccurrences(of: "_", with: "")
-            .replacingOccurrences(of: ",", with: "")
+            .replacingText("_", with: "")
+            .replacingText(",", with: "")
         guard !s.isEmpty else { return nil }
         if s == "off" || s == "none" || s == "unlimited" || s == "0" {
             return .unlimited
@@ -1172,10 +1166,10 @@ final class REPLSession {
     }
 
     private static func parseByteLimit(_ raw: String) -> ParsedByteLimit? {
-        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let s = raw.trimmedSpacesAndLines()
             .lowercased()
-            .replacingOccurrences(of: "_", with: "")
-            .replacingOccurrences(of: ",", with: "")
+            .replacingText("_", with: "")
+            .replacingText(",", with: "")
         guard !s.isEmpty else { return nil }
         if s == "off" || s == "none" || s == "unlimited" || s == "default" || s == "0" {
             return .defaultReservation
@@ -1216,17 +1210,17 @@ final class REPLSession {
 
     private func formatMicros(_ us: UInt64) -> String {
         if us >= 1_000 {
-            return String(format: "%.2f ms", Double(us) / 1_000.0)
+            return fixedText(Double(us) / 1_000.0, decimals: 2) + " ms"
         }
         return "\(us) μs"
     }
 
     private func formatDuration(_ ns: UInt64) -> String {
         if ns >= 1_000_000_000 {
-            return String(format: "%.2f s", Double(ns) / 1_000_000_000.0)
+            return fixedText(Double(ns) / 1_000_000_000.0, decimals: 2) + " s"
         }
         if ns >= 1_000_000 {
-            return String(format: "%.2f ms", Double(ns) / 1_000_000.0)
+            return fixedText(Double(ns) / 1_000_000.0, decimals: 2) + " ms"
         }
         if ns >= 1_000 {
             return "\(ns / 1_000) μs"
@@ -1238,8 +1232,7 @@ final class REPLSession {
         guard path == "~" || path.hasPrefix("~/") || path.hasPrefix("~\\") else {
             return path
         }
-        let env = ProcessInfo.processInfo.environment
-        guard let home = env["HOME"] ?? env["USERPROFILE"], !home.isEmpty else {
+        guard let home = HostEnvironment["HOME"] ?? HostEnvironment["USERPROFILE"], !home.isEmpty else {
             return path
         }
         if path == "~" { return home }
@@ -1250,7 +1243,7 @@ final class REPLSession {
         let resolvedPath = Self.expandTildePath(path)
         let preCP = cachedBaseCheckpoint ?? (try? vm.checkpoint(drainMicrotasks: true))
         do {
-            let data = try Data(contentsOf: URL(fileURLWithPath: resolvedPath))
+            let data = try HostFiles.read(resolvedPath)
             let isBytecode = data.withUnsafeBytes { BytecodeModule.isSerialized($0) }
             let result: JSValue = try {
                 vm.setFuelBudget(fuelLimit)
@@ -1286,7 +1279,7 @@ final class REPLSession {
                         }
                     }
                 } else {
-                    guard let source = String(data: data, encoding: .utf8) else {
+                    guard let source = HostFiles.text(of: data) else {
                         throw VMError.runtimeError("'\(path)' is not valid UTF-8")
                     }
                     if looksLikeESModule(path: resolvedPath, source: source) {
@@ -1404,7 +1397,7 @@ final class REPLSession {
     }
 
     private func compileREPLSource(_ rawSource: String, moduleName: String, language: SourceLanguage) throws -> CompiledREPLPlan {
-        let trimmed = rawSource.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = rawSource.trimmedSpacesAndLines()
 
         // 0. Top-level static `import` declarations (`import path from 'node:path'`, `import { join } from '...'`).
         if let rewritten = REPLImports.rewrite(trimmed) {
@@ -1591,12 +1584,12 @@ final class REPLSession {
 
     private func extractTopLevelDeclaredNames(_ source: String) -> [String] {
         var names: [String] = []
-        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = source.trimmedSpacesAndLines()
         let prefixes = ["const ", "let ", "var "]
         guard let matchedPrefix = prefixes.first(where: { trimmed.hasPrefix($0) }) else {
             return []
         }
-        let rest = String(trimmed.dropFirst(matchedPrefix.count)).trimmingCharacters(in: .whitespaces)
+        let rest = String(trimmed.dropFirst(matchedPrefix.count)).trimmedSpaces()
         if rest.hasPrefix("{") || rest.hasPrefix("[") {
             let openCh = rest.first!
             let closeCh: Character = openCh == "{" ? "}" : "]"
@@ -1615,11 +1608,11 @@ final class REPLSession {
             }
             let inner = pattern.dropFirst().dropLast()
             for part in inner.split(separator: ",") {
-                var item = part.trimmingCharacters(in: .whitespaces)
+                var item = part.trimmedSpaces()
                 if item.hasPrefix("...") { item = String(item.dropFirst(3)) }
-                if let eq = item.firstIndex(of: "=") { item = String(item[..<eq]).trimmingCharacters(in: .whitespaces) }
+                if let eq = item.firstIndex(of: "=") { item = String(item[..<eq]).trimmedSpaces() }
                 if openCh == "{", let colon = item.firstIndex(of: ":") {
-                    item = String(item[item.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                    item = String(item[item.index(after: colon)...]).trimmedSpaces()
                 }
                 if isValidIdent(item) { names.append(item) }
             }
@@ -1651,10 +1644,10 @@ final class REPLSession {
 
     private func formatBytes(_ bytes: Int) -> String {
         if bytes >= 1024 * 1024 {
-            return String(format: "%.2f MiB", Double(bytes) / (1024.0 * 1024.0))
+            return fixedText(Double(bytes) / (1024.0 * 1024.0), decimals: 2) + " MiB"
         }
         if bytes >= 1024 {
-            return String(format: "%.1f KiB", Double(bytes) / 1024.0)
+            return fixedText(Double(bytes) / 1024.0, decimals: 1) + " KiB"
         }
         return "\(bytes) B"
     }

@@ -695,7 +695,7 @@ struct ChamoisNodeTests {
 
     @Test("node:zlib gzip/deflate/raw/unzip/crc32/brotli + Node.js reference vectors (normal + gcStress)")
     func testNodeZlib() throws {
-        #if canImport(Compression)
+        #if canImport(Darwin)
         let testBrotli = "true"
         #else
         let testBrotli = "false"

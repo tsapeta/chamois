@@ -1,5 +1,4 @@
-import ChamoisCore
-import Foundation
+@_spi(ChamoisInternal) import ChamoisCore
 
 public struct EvalParseContext: Sendable {
     public var isStrict: Bool
@@ -4267,7 +4266,7 @@ public struct Parser {
                 let mant = String(s[mantStart..<eIdx])
                 let expStr = String(s[s.index(after: eIdx)...])
                 if let exp = Int(expStr) {
-                    var digits = mant.replacingOccurrences(of: ".", with: "")
+                    var digits = mant.replacingText(".", with: "")
                     while digits.count > 1 && digits.last == "0" { digits.removeLast() }
                     let sign = neg ? "-" : ""
                     let dotPos = 1 + exp

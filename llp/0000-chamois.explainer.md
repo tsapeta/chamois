@@ -56,11 +56,11 @@ Source positions are a per-function table (`SourcePositionTable`, [LLP 0001](./0
 
 ### Zero external SwiftPM dependencies
 
-Chamois links no C++ runtime, no bundled ICU tables, and no external Swift packages. ECMA-402 `Intl` uses public Apple `Foundation` APIs on Apple platforms and portable Swift/Foundation fallbacks on Linux and Windows. Pure-C SHA-1/256/384/512 and POSIX/WinSock2 TCP sockets live in `CChamoisABI/Platform.c` so `crypto.subtle` and the CDP inspector work identically without `CryptoKit` or third-party packages.
+Chamois links no C++ runtime, no bundled ICU tables, and no external Swift packages. On Apple platforms, ECMA-402 `Intl`, `fetch`, and TLS use the public frameworks of the system, which load at the first use ([LLP 0006](./0006-snapshots-checkpoints-and-bundling.spec.md#start-without-foundation)), and the ICU of the system (`libicucore`) runs some patterns and domain names. Linux and Windows use the Foundation of the Swift toolchain. Pure-C SHA-1/256/384/512 and POSIX/WinSock2 TCP sockets live in `CChamoisABI/Platform.c` so `crypto.subtle` and the CDP inspector work identically without `CryptoKit` or third-party packages.
 
 ### Release-only unchecked exclusivity
 
-`Package.swift` has zero `unsafeFlags` by default so downstream SwiftPM and Xcode packages can depend on Chamois by semver tag (`from: "0.4.0"`). Official release CLI and benchmark builds set `CHAMOIS_FAST_BUILD=1`, which passes `-enforce-exclusivity=unchecked` to runtime targets in `.release` configuration only (saving 40% to 60% on short builtin calls that read `JSVM` and `HeapCage` fields frequently) and `-O3` on `CChamoisABI`. Debug builds, `swift test`, and default semver consumers keep dynamic exclusivity checks enabled.
+`Package.swift` has zero `unsafeFlags` by default so downstream SwiftPM and Xcode packages can depend on Chamois by semver tag (`from: "0.4.0"`). Official release CLI and benchmark builds set `CHAMOIS_FAST_BUILD=1`, which passes `-enforce-exclusivity=unchecked` to runtime targets in `.release` configuration only (saving 40% to 60% on short builtin calls that read `JSVM` and `HeapCage` fields frequently) and `-O3` on `CChamoisABI`. On macOS, these release builds also leave out the public API with types of Foundation and link a fixed list of libraries, so that the CLI starts without Foundation ([LLP 0006](./0006-snapshots-checkpoints-and-bundling.spec.md#start-without-foundation)). Debug builds, `swift test`, and default semver consumers keep dynamic exclusivity checks enabled.
 
 ## Corpus Map
 

@@ -1,6 +1,5 @@
 import CChamoisABI
-import ChamoisCore
-import Foundation
+@_spi(ChamoisInternal) import ChamoisCore
 
 final class JSTextEncoderBox {}
 
@@ -194,7 +193,7 @@ extension JSVM {
 
             var label = "utf-8"
             if let labelArg = args.first, !labelArg.isUndefined {
-                label = try vm.toJSString(labelArg).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                label = try vm.toJSString(labelArg).trimmedSpacesAndLines().lowercased()
             }
             let name: String
             let kind: JSTextDecoderBox.EncodingKind

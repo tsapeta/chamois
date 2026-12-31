@@ -1,4 +1,5 @@
-import Foundation
+
+import ChamoisCore
 
 /// The results of a function for the arguments that were used last. An app uses few different
 /// locales and options, so a search through some entries finds nearly all of them.
@@ -20,23 +21,13 @@ struct RecentResults<Key: Equatable, Value> {
     }
 }
 
-/// The Foundation objects and the resolved locales of the `Intl` functions of one VM.
+/// The formatters and the resolved locales of the `Intl` functions of one VM.
 ///
 /// Foundation needs 10,000 to 80,000 ns to set up a formatter, and a script calls
 /// `toLocaleDateString()` or `format()` for each row of a list. Each key has all the values that the
 /// result depends on (also the time zone), so no entry becomes invalid. The cache belongs to one VM,
 /// because a formatter must not be in use on two threads. A checkpoint or a snapshot does not have it.
 final class IntlCache {
-    struct NumberSymbols {
-        let decimal: String
-        let grouping: String
-        let minus: String
-        let plus: String
-        let percent: String
-        let nan: String
-        let infinity: String
-    }
-
     struct CurrencyKey: Equatable {
         let locale: String
         let code: String
@@ -61,31 +52,12 @@ final class IntlCache {
         var timeZone = ""
     }
 
-    final class DateFormatters {
-        let formatter: DateFormatter
-        /// One formatter for each field of the pattern, for `formatToParts`.
-        private var fields: [String: DateFormatter] = [:]
-
-        init(_ formatter: DateFormatter) { self.formatter = formatter }
-
-        func field(_ pattern: String) -> DateFormatter {
-            if let field = fields[pattern] { return field }
-            let field = DateFormatter()
-            field.locale = formatter.locale
-            field.timeZone = formatter.timeZone
-            field.calendar = formatter.calendar
-            field.dateFormat = pattern
-            fields[pattern] = field
-            return field
-        }
-    }
-
     private var canonicalTags = RecentResults<String, String>(limit: 8)
     private var resolvedLocales = RecentResults<ResolveKey, ResolvedLocale>(limit: 8)
-    private var locales = RecentResults<String, Locale>(limit: 8)
-    private var symbols = RecentResults<String, NumberSymbols>(limit: 8)
+    private var locales = RecentResults<String, IntlLocale>(limit: 8)
+    private var symbols = RecentResults<String, IntlHost.NumberSymbols>(limit: 8)
     private var currencies = RecentResults<CurrencyKey, CurrencyDisplay>(limit: 8)
-    private var dateFormatters = RecentResults<IntlDateTimeFormatData, DateFormatters>(limit: 8)
+    private var dateFormatters = RecentResults<IntlDateTimeFormatData, IntlDateFormatter>(limit: 8)
     private var hourCycles = RecentResults<String, Bool>(limit: 8)
 
     #if canImport(Darwin)
@@ -95,19 +67,12 @@ final class IntlCache {
         let style: String
     }
 
-    private var relativeFormatters = RecentResults<RelativeKey, RelativeDateTimeFormatter>(limit: 4)
+    private var relativeFormatters = RecentResults<RelativeKey, IntlRelativeFormatter>(limit: 4)
 
-    func relativeFormatter(_ data: IntlRelativeTimeFormatData) -> RelativeDateTimeFormatter {
+    func relativeFormatter(_ data: IntlRelativeTimeFormatData) -> IntlRelativeFormatter {
         let key = RelativeKey(locale: data.locale, numeric: data.numeric, style: data.style)
         if let hit = relativeFormatters.find(key) { return hit }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.locale = locale(data.locale)
-        formatter.dateTimeStyle = data.numeric == "auto" ? .named : .numeric
-        switch data.style {
-        case "short": formatter.unitsStyle = .short
-        case "narrow": formatter.unitsStyle = .abbreviated
-        default: formatter.unitsStyle = .full
-        }
+        let formatter = IntlRelativeFormatter(locale: locale(data.locale), usesNames: data.numeric == "auto", style: data.style)
         relativeFormatters.add(formatter, for: key)
         return formatter
     }
@@ -132,27 +97,16 @@ final class IntlCache {
         return resolved
     }
 
-    func locale(_ tag: String) -> Locale {
+    func locale(_ tag: String) -> IntlLocale {
         if let hit = locales.find(tag) { return hit }
-        let locale = IntlTagEngine.foundationLocale(for: tag)
+        let locale = IntlLocale(tag)
         locales.add(locale, for: tag)
         return locale
     }
 
-    func numberSymbols(_ tag: String) -> NumberSymbols {
+    func numberSymbols(_ tag: String) -> IntlHost.NumberSymbols {
         if let hit = symbols.find(tag) { return hit }
-        let formatter = NumberFormatter()
-        formatter.locale = locale(tag)
-        let infinity = formatter.positiveInfinitySymbol
-        let result = NumberSymbols(
-            decimal: formatter.decimalSeparator ?? ".",
-            grouping: formatter.groupingSeparator ?? ",",
-            minus: formatter.minusSign ?? "-",
-            plus: formatter.plusSign ?? "+",
-            percent: formatter.percentSymbol ?? "%",
-            nan: formatter.notANumberSymbol ?? "NaN",
-            infinity: infinity.hasPrefix("+") ? String(infinity.dropFirst()) : infinity
-        )
+        let result = locale(tag).numberSymbols
         symbols.add(result, for: tag)
         return result
     }
@@ -160,14 +114,14 @@ final class IntlCache {
     func currencyDisplay(_ data: IntlNumberFormatData) -> CurrencyDisplay {
         let key = CurrencyKey(locale: data.locale, code: data.currency ?? "USD", display: data.currencyDisplay ?? "symbol")
         if let hit = currencies.find(key) { return hit }
-        let result = IntlFormatterEngine.resolveCurrencyDisplay(data: data, loc: locale(data.locale))
+        let result = IntlFormatterEngine.resolveCurrencyDisplay(data: data, locale: locale(data.locale))
         currencies.add(result, for: key)
         return result
     }
 
-    func dateFormatters(_ data: IntlDateTimeFormatData) -> DateFormatters {
+    func dateFormatter(_ data: IntlDateTimeFormatData) -> IntlDateFormatter {
         if let hit = dateFormatters.find(data) { return hit }
-        let result = DateFormatters(IntlFormatterEngine.buildDateFormatter(data))
+        let result = IntlFormatterEngine.buildDateFormatter(data, locale: locale(data.locale))
         dateFormatters.add(result, for: data)
         return result
     }
@@ -175,7 +129,7 @@ final class IntlCache {
     /// Whether the locale shows 12 hours and a day period (`j` in a date format template).
     func usesTwelveHours(_ tag: String) -> Bool {
         if let hit = hourCycles.find(tag) { return hit }
-        let sample = DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: locale(tag)) ?? "H"
+        let sample = locale(tag).datePattern(template: "j") ?? "H"
         let result = sample.contains("h") || sample.contains("K")
         hourCycles.add(result, for: tag)
         return result

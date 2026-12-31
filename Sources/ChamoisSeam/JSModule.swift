@@ -1,7 +1,6 @@
 import CChamoisABI
 import ChamoisCore
 import ChamoisVM
-import Foundation
 
 // MARK: - Expo Modules v2-Style Typed Module & SharedObject Builder
 

@@ -1,6 +1,5 @@
 import CChamoisABI
 import Chamois
-import Foundation
 
 /// Disassembles a compiled `BytecodeModule` into a readable, colorized listing for `.bc`.
 enum REPLBytecodeDisassembler {
@@ -96,11 +95,11 @@ enum REPLBytecodeDisassembler {
                     operand = "r\(a), r\(b), r\(cOp)"
                 case UInt32(CH_OP_JMP.rawValue):
                     let target = pc + 1 + sbx
-                    operand = c("35", String(format: "-> %04d", target))
+                    operand = c("35", "-> \(fourDigits(target))")
                 case UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue),
                      UInt32(CH_OP_ENTER_TRY.rawValue):
                     let target = pc + 1 + sbx
-                    operand = "r\(a), \(c("35", String(format: "-> %04d", target)))"
+                    operand = "r\(a), \(c("35", "-> \(fourDigits(target))"))"
                 case UInt32(CH_OP_LEAVE_TRY.rawValue):
                     operand = ""
                 case UInt32(CH_OP_NEW_OBJECT.rawValue):
@@ -189,8 +188,8 @@ enum REPLBytecodeDisassembler {
                     operand = "a=\(a), b=\(b), c=\(cOp)"
                 }
 
-                let pcCol = c("90", String(format: "  %04d:", startPC))
-                let opCol = c("1", name.padding(toLength: 15, withPad: " ", startingAt: 0))
+                let pcCol = c("90", "  \(fourDigits(startPC)):")
+                let opCol = c("1", name.padded(to: 15))
                 lines.append("\(pcCol) \(opCol) \(operand)")
                 pc += 1
             }
@@ -376,7 +375,7 @@ enum REPLErrorFormatter {
             if lineNo <= srcLines.count {
                 let highlighted = REPLHighlighter.highlight(source, cursor: nil, tsMode: tsMode, useColor: useColor)
                 let gutterWidth = max(2, String(lineNo).count)
-                let numStr = String(lineNo).padding(toLength: gutterWidth, withPad: " ", startingAt: 0)
+                let numStr = String(lineNo).padded(to: gutterWidth)
                 let blankGutter = String(repeating: " ", count: gutterWidth)
                 let renderedLine = (lineNo - 1 < highlighted.count) ? highlighted[lineNo - 1] : srcLines[lineNo - 1]
                 let clampedCol = max(1, min(colNo, srcLines[lineNo - 1].count + 1))
@@ -397,7 +396,7 @@ enum REPLErrorFormatter {
     private static func extractLocation(fromStack lines: [String], moduleName: String) -> (Int, Int)? {
         let needle = "\(moduleName):"
         for line in lines {
-            guard let range = line.range(of: needle) else { continue }
+            guard let range = line.firstRange(of: needle) else { continue }
             let rest = line[range.upperBound...]
             let comps = rest.split(separator: ":", maxSplits: 2)
             guard comps.count >= 2,

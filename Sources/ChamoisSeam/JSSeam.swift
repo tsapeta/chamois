@@ -1,7 +1,6 @@
 import CChamoisABI
 import ChamoisCore
 @_spi(ChamoisSeam) import ChamoisVM
-import Foundation
 
 public enum SeamError: Error, CustomStringConvertible {
     case typeMismatch(expected: String, got: String)
@@ -182,20 +181,13 @@ public struct DetachedBufferScope: ~Copyable {
     }
 
     public mutating func allocUint8Array(copying bytes: borrowing [UInt8]) throws -> JSValue {
-        try bytes.withUnsafeBufferPointer { buf in
-            let (ta, ab) = try vm.allocTypedArray(copying: buf)
-            trackedBuffers.append(vm.pinRoot(ab))
-            return ta
-        }
+        try bytes.withUnsafeBufferPointer { try allocUint8Array(copying: $0) }
     }
 
-    public mutating func allocUint8Array(copying data: borrowing Data) throws -> JSValue {
-        try data.withUnsafeBytes { raw in
-            let buf = raw.bindMemory(to: UInt8.self)
-            let (ta, ab) = try vm.allocTypedArray(copying: buf)
-            trackedBuffers.append(vm.pinRoot(ab))
-            return ta
-        }
+    mutating func allocUint8Array(copying bytes: UnsafeBufferPointer<UInt8>) throws -> JSValue {
+        let (ta, ab) = try vm.allocTypedArray(copying: bytes)
+        trackedBuffers.append(vm.pinRoot(ab))
+        return ta
     }
 
     /// Expose a caller-owned Swift byte buffer directly to JS with zero copy.
@@ -362,22 +354,6 @@ extension Array: JSConvertible where Element == Double {
             out.append(try Double.fromJSValue(JSValue(raw: raw), in: vm))
         }
         return out
-    }
-}
-
-extension Data: JSConvertible {
-    public func toJSValue(in vm: JSVM) throws -> JSValue {
-        try self.withUnsafeBytes { raw in
-            let buf = raw.bindMemory(to: UInt8.self)
-            return try vm.allocTypedArray(copying: buf).typedArray
-        }
-    }
-
-    public static func fromJSValue(_ val: JSValue, in vm: JSVM) throws -> Data {
-        guard let bytes = vm.withReadView({ $0.uint8Bytes(of: val) }) else {
-            throw SeamError.typeMismatch(expected: "Uint8Array", got: vm.toDisplayString(val))
-        }
-        return Data(buffer: bytes)
     }
 }
 

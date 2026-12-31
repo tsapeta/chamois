@@ -13,6 +13,10 @@
 
 #include <stddef.h>
 #include <stdint.h>
+/* The Swift modules get malloc, memcpy, and the math functions through these headers. */
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,10 +50,18 @@ void ch_munmap_file(void *ptr, size_t size);
 /* Thread stack bounds and synchronous large-stack worker thread */
 int ch_thread_stack_bounds(uintptr_t *outLow, size_t *outSize);
 int ch_run_on_large_stack(size_t stackBytes, void (*fn)(void *), void *ctx);
+/* Starts a thread that runs fn(ctx). `stackBytes` 0 is the default size, `name` can be NULL. Returns 0 without a thread. */
+int ch_thread_start(size_t stackBytes, const char *name, void (*fn)(void *), void *ctx);
 
 /* Monotonic clock (nanoseconds), wall-clock Unix epoch (milliseconds), and microsecond sleep */
 uint64_t ch_monotonic_ns(void);
 int64_t ch_epoch_ms(void);
+/* The time since 1970-01-01 in seconds, with the precision of the system clock. */
+double ch_epoch_seconds(void);
+#if !defined(_WIN32)
+/* The seconds from UTC to the local time of the computer at a time. */
+int32_t ch_local_time_offset(int64_t secondsSince1970);
+#endif
 void ch_sleep_us(uint32_t microseconds);
 
 /* OS cryptographic random bytes and RFC 3174 / FIPS 180-4 SHA digests */
@@ -91,6 +103,10 @@ void ch_exit_process(int32_t code);
 const void *ch_memmem(const void *haystack, size_t haystackLen, const void *needle, size_t needleLen);
 const void *ch_memrmem(const void *haystack, size_t haystackLen, const void *needle, size_t needleLen);
 
+/* Writes `value` with `decimals` decimals (printf "%.*f") to buf, with a zero at the end. Returns the length, or 0 when the
+ * text does not fit. */
+int32_t ch_format_fixed(double value, int32_t decimals, char *buf, size_t cap);
+
 /* UTF-8 for TextEncoder and TextDecoder (UTF8.c) */
 /* 1 if the bytes are UTF-8 without errors. */
 int32_t ch_utf8_is_valid(const uint8_t *p, size_t n);
@@ -102,6 +118,8 @@ size_t ch_wtf8_encode_into(const uint8_t *src, size_t srcLen, uint8_t *dst, size
 
 /* Portable OS info & filesystem metadata (backing opt-in ChamoisNode) */
 size_t ch_hostname(char *buf, size_t cap);
+/* The version of the kernel, for example "27.3.0". Returns its length. */
+size_t ch_os_release(char *buf, size_t cap);
 uint32_t ch_cpu_count(void);
 int32_t ch_getpid(void);
 int32_t ch_is_little_endian(void);
@@ -127,6 +145,53 @@ int32_t ch_fs_chmod(const char *path, uint32_t mode, int32_t *outErrno);
 int32_t ch_fs_symlink(const char *target, const char *linkPath, int32_t isDir, int32_t *outErrno);
 size_t ch_fs_readlink(const char *path, char *buf, size_t cap, int32_t *outErrno);
 int32_t ch_fs_truncate(const char *path, int64_t length, int32_t *outErrno);
+
+/* Files and directories (Files.c). Each function returns 1, or 0 with the POSIX error number in *outErrno. */
+/* The bytes of a file, or NULL. The caller frees them with free(). */
+uint8_t *ch_fs_read_file(const char *path, size_t *outLength, int32_t *outErrno);
+enum {
+    CH_FS_WRITE_REPLACE = 0, /* the file has only the new bytes */
+    CH_FS_WRITE_APPEND = 1,  /* the new bytes are after the old bytes */
+    CH_FS_WRITE_NEW = 2,     /* EEXIST when the file exists */
+    CH_FS_WRITE_ATOMIC = 3,  /* a reader sees the old or the new bytes, never a part */
+};
+int32_t ch_fs_write_file(const char *path, const void *bytes, size_t length, int32_t how, uint32_t mode, int32_t *outErrno);
+int32_t ch_fs_mkdir(const char *path, uint32_t mode, int32_t *outErrno);
+int32_t ch_fs_rmdir(const char *path, int32_t *outErrno);
+int32_t ch_fs_unlink(const char *path, int32_t *outErrno);
+int32_t ch_fs_rename(const char *from, const char *to, int32_t *outErrno);
+int32_t ch_fs_copy_file(const char *from, const char *to, int32_t exclusive, int32_t *outErrno);
+/* mode: 4 (read), 2 (write), and 1 (execute) as in access(), or 0 for "exists". */
+int32_t ch_fs_access(const char *path, int32_t mode, int32_t *outErrno);
+int32_t ch_fs_read_dir(const char *path, void (*each)(void *context, const char *name), void *context, int32_t *outErrno);
+int32_t ch_fs_change_directory(const char *path, int32_t *outErrno);
+#if !defined(_WIN32)
+/* These write a path to buf and return its length, or 0 when it does not fit. */
+size_t ch_fs_current_directory(char *buf, size_t cap);
+size_t ch_fs_temporary_directory(char *buf, size_t cap);
+size_t ch_fs_home_directory(char *buf, size_t cap);
+#endif
+
+/* Child processes (ProcessSpawn.c). */
+enum {
+    CH_STDIO_INHERIT = 0, /* the stream of this process */
+    CH_STDIO_NULL = 1,
+    CH_STDIO_PIPE = 2,    /* a pipe, whose other end is in ChChildProcess */
+};
+typedef struct ChChildProcess {
+    int64_t handle; /* the process id, or the HANDLE on Windows */
+    int32_t pid;
+    int32_t stdinFd, stdoutFd, stderrFd; /* -1 without a pipe */
+} ChChildProcess;
+/* Starts the program at `path`. `arguments` (with the name of the program) and `environment` ("NAME=value", or NULL for the
+ * variables of this process) end with NULL. Returns 1, or 0 with the error number. */
+int32_t ch_process_spawn(const char *path, const char *const *arguments, const char *const *environment, const char *directory,
+                         const int32_t stdio[3], ChChildProcess *out, int32_t *outErrno);
+/* Waits for the end of a child. Call it one time for each child. */
+void ch_process_wait(ChChildProcess *process, int32_t *outCode, int32_t *outSignal);
+void ch_fd_close(int32_t fd);
+/* The environment variables of this process ("NAME=value"), which end with NULL. Not on Windows. */
+char **ch_environment(void);
 
 /* Portable TTY, standard FD I/O, RSS memory, and process signal helpers */
 int32_t ch_fd_isatty(int32_t fd);

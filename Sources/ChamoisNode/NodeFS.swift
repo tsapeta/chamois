@@ -1,7 +1,6 @@
 import CChamoisABI
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
-import Foundation
 
 /// Implements `node:fs` and `node:fs/promises`.
 enum NodeFS {
@@ -88,7 +87,7 @@ enum NodeFS {
         try NodeHelper.defineMethod(on: o(), name: "rmdir", length: 2, snapshotKey: "chamois.node.fs.promises.rmdir", vm: vm, promiseWrap(rmdirSyncFn))
         try NodeHelper.defineMethod(on: o(), name: "rename", length: 2, snapshotKey: "chamois.node.fs.promises.rename", vm: vm, promiseWrap(renameSyncFn))
         try NodeHelper.defineMethod(on: o(), name: "copyFile", length: 3, snapshotKey: "chamois.node.fs.promises.copyFile", vm: vm, promiseWrap(copyFileSyncFn))
-        try NodeHelper.defineMethod(on: o(), name: "realpath", length: 2, snapshotKey: "chamois.node.fs.promises.realpath", vm: vm, promiseWrap(realpathSyncFn))
+        try NodeHelper.defineMethod(on: o(), name: "realpath", length: 2, snapshotKey: "chamois.node.fs.promises.realpath", vm: vm, promiseWrap(realpathFn))
         try NodeHelper.defineMethod(on: o(), name: "chmod", length: 2, snapshotKey: "chamois.node.fs.promises.chmod", vm: vm, promiseWrap(chmodSyncFn))
         try NodeHelper.defineMethod(on: o(), name: "mkdtemp", length: 2, snapshotKey: "chamois.node.fs.promises.mkdtemp", vm: vm, promiseWrap(mkdtempSyncFn))
         try NodeHelper.defineMethod(on: o(), name: "access", length: 2, snapshotKey: "chamois.node.fs.promises.access", vm: vm, promiseWrap(accessSyncFn))
@@ -221,7 +220,7 @@ enum NodeFS {
         map["chamois.node.fs.promises.rmdir"] = promiseWrap(rmdirSyncFn)
         map["chamois.node.fs.promises.rename"] = promiseWrap(renameSyncFn)
         map["chamois.node.fs.promises.copyFile"] = promiseWrap(copyFileSyncFn)
-        map["chamois.node.fs.promises.realpath"] = promiseWrap(realpathSyncFn)
+        map["chamois.node.fs.promises.realpath"] = promiseWrap(realpathFn)
         map["chamois.node.fs.promises.chmod"] = promiseWrap(chmodSyncFn)
         map["chamois.node.fs.promises.mkdtemp"] = promiseWrap(mkdtempSyncFn)
         map["chamois.node.fs.promises.access"] = promiseWrap(accessSyncFn)
@@ -255,9 +254,8 @@ enum NodeFS {
             let mark = vm.pushTempRoot(val)
             defer { vm.popTempRoots(to: mark) }
             let hrefVal = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("href"))
-            if hrefVal.isString, let href = vm.readString(hrefVal), href.hasPrefix("file://"),
-               let url = URL(string: href) {
-                return url.path
+            if hrefVal.isString, let path = vm.readString(hrefVal).flatMap({ HostPath.path(ofFileURL: $0) }) {
+                return path
             }
         }
         try NodeHelper.throwNodeError(vm: vm, code: "ERR_INVALID_ARG_TYPE", message: "The \"path\" argument must be of type string, Buffer, or URL", ctorName: "TypeError")
@@ -270,59 +268,61 @@ enum NodeFS {
         return Int32(n)
     }
 
-    private static func posixCode(from errNo: Int32) -> (code: String, desc: String) {
-        switch errNo {
-        case 1: return ("EPERM", "operation not permitted")
-        case 2: return ("ENOENT", "no such file or directory")
-        case 3: return ("ESRCH", "no such process")
-        case 9: return ("EBADF", "bad file descriptor")
-        case 13: return ("EACCES", "permission denied")
-        case 17: return ("EEXIST", "file already exists")
-        case 20: return ("ENOTDIR", "not a directory")
-        case 21: return ("EISDIR", "illegal operation on a directory")
-        case 22: return ("EINVAL", "invalid argument")
-        case 39, 66: return ("ENOTEMPTY", "directory not empty") // 39 Linux/Win, 66 macOS
-        case 36, 63: return ("ENAMETOOLONG", "file name too long")
-        case 40, 62: return ("ELOOP", "too many levels of symbolic links")
-        default: return ("EIO", "i/o error (\(errNo))")
-        }
-    }
-
-    private static func throwFSError(vm: JSVM, errnoVal: Int32, syscall: String, path: String) throws -> Never {
-        let (code, desc) = posixCode(from: errnoVal)
+    /// Throws the error of Node.js for an error number. `dest` is the second path of the call.
+    private static func throwFSError(vm: JSVM, errnoVal: Int32, syscall: String, path: String?, dest: String? = nil) throws -> Never {
+        let (code, reason) = HostFileError.reason(errnoVal)
         try NodeHelper.throwNodeError(
             vm: vm,
             code: code,
-            message: "\(code): \(desc), \(syscall) '\(path)'",
+            message: "\(code): \(reason), \(syscall)" + (path.map { " '\($0)'" } ?? "") + (dest.map { " -> '\($0)'" } ?? ""),
             syscall: syscall,
             path: path,
+            dest: dest,
             errnoVal: errnoVal
         )
     }
 
-    private static func throwFoundationFSError(vm: JSVM, error: Error, syscall: String, path: String) throws -> Never {
-        let nsErr = error as NSError
-        if nsErr.domain == NSPOSIXErrorDomain {
-            try throwFSError(vm: vm, errnoVal: Int32(nsErr.code), syscall: syscall, path: path)
+    /// Runs a function of `HostFiles`, and throws its error as Node.js does.
+    private static func run<Result>(_ vm: JSVM, _ syscall: String, _ path: String, dest: String? = nil, _ body: () throws -> Result) throws -> Result {
+        do {
+            return try body()
+        } catch let error as HostFileError {
+            try throwFSError(vm: vm, errnoVal: error.errno, syscall: syscall, path: path, dest: dest)
         }
-        let code: String
-        switch nsErr.code {
-        case NSFileNoSuchFileError, NSFileReadNoSuchFileError:
-            code = "ENOENT"
-        case NSFileWriteFileExistsError:
-            code = "EEXIST"
-        case NSFileReadNoPermissionError, NSFileWriteNoPermissionError:
-            code = "EACCES"
-        default:
-            code = "EIO"
+    }
+
+    /// The permissions of a new file: a number, a string of octal digits, or the property `mode` of the options.
+    private static func readModeOption(_ optVal: JSValue, defaultVal: UInt32, vm: JSVM) throws -> UInt32 {
+        var value = optVal
+        if value.isObject { value = try vm.getPropertyThrowing(value, atomId: vm.internAtom("mode")) }
+        if value.isString { return vm.readString(value).flatMap { UInt32($0, radix: 8) } ?? defaultVal }
+        guard let number = value.asNumber, number >= 0, number <= Double(UInt32.max) else { return defaultVal }
+        return UInt32(number)
+    }
+
+    /// Writes a file with the options `flag` and `mode`.
+    private static func write(_ bytes: [UInt8], to path: String, options: Int, defaultFlag: String, vm: JSVM) throws {
+        var flag = defaultFlag
+        if vm.tempRoot(at: options).isObject {
+            let value = try vm.getPropertyThrowing(vm.tempRoot(at: options), atomId: vm.internAtom("flag"))
+            if !value.isUndefined, !value.isNull { flag = try vm.toJSString(value) }
         }
-        try NodeHelper.throwNodeError(
-            vm: vm,
-            code: code,
-            message: "\(code): \(nsErr.localizedDescription), \(syscall) '\(path)'",
-            syscall: syscall,
-            path: path
-        )
+        let permissions = try vm.tempRoot(at: options).isObject ? readModeOption(vm.tempRoot(at: options), defaultVal: 0o666, vm: vm) : 0o666
+        try run(vm, "open", path) {
+            switch flag {
+            case "w", "w+": try HostFiles.write(bytes, to: path, mode: .replace, permissions: permissions)
+            case "a", "a+", "as", "as+": try HostFiles.write(bytes, to: path, mode: .append, permissions: permissions)
+            case "wx", "xw", "wx+", "xw+", "ax", "xa", "ax+", "xa+":
+                try HostFiles.write(bytes, to: path, mode: .new, permissions: permissions)
+            case "r+", "rs+", "sr+":
+                var contents = try HostFiles.read(path)
+                contents.replaceSubrange(0..<min(bytes.count, contents.count), with: bytes)
+                try HostFiles.write(contents, to: path)
+            default:
+                try NodeHelper.throwNodeError(
+                    vm: vm, code: "ERR_INVALID_ARG_VALUE", message: "The argument 'flags' is invalid. Received '\(flag)'", ctorName: "TypeError")
+            }
+        }
     }
 
     private static func readEncodingOption(_ optVal: JSValue?, vm: JSVM) throws -> NodeEncoding? {
@@ -501,22 +501,14 @@ enum NodeFS {
             try throwFSError(vm: vm, errnoVal: errNo, syscall: "open", path: path)
         }
         if st.kind == 2 {
-            try throwFSError(vm: vm, errnoVal: 21, syscall: "read", path: path)
+            try throwFSError(vm: vm, errnoVal: 21, syscall: "read", path: nil)
         }
-        let data: Data
-        do {
-            data = try Data(contentsOf: URL(fileURLWithPath: path))
-        } catch {
-            try throwFoundationFSError(vm: vm, error: error, syscall: "open", path: path)
+        let contents = try run(vm, "open", path) { try HostFiles.Contents(path: path) }
+        return try withExtendedLifetime(contents) {
+            let bytes = contents.bytes.bindMemory(to: UInt8.self)
+            if let enc { return try vm.allocString(NodeHelper.decodeBytes(bytes, encoding: enc)) }
+            return try NodeBuffer.makeBuffer(copying: Array(bytes), vm: vm)
         }
-        if let enc {
-            let decoded: String = data.withUnsafeBytes { raw in
-                let ptr = raw.bindMemory(to: UInt8.self)
-                return NodeHelper.decodeBytes(ptr, encoding: enc)
-            }
-            return try vm.allocString(decoded)
-        }
-        return try NodeBuffer.makeBuffer(copying: Array(data), vm: vm)
     }
 
     private static func extractWriteBytes(dataVal: JSValue, optVal: JSValue?, vm: JSVM) throws -> [UInt8] {
@@ -546,11 +538,7 @@ enum NodeFS {
             return .undefined
         }
         let path = try resolveFSPath(firstVal, vm: vm)
-        do {
-            try Data(bytes).write(to: URL(fileURLWithPath: path))
-        } catch {
-            try throwFoundationFSError(vm: vm, error: error, syscall: "open", path: path)
-        }
+        try write(bytes, to: path, options: optIdx, defaultFlag: "w", vm: vm)
         return .undefined
     }
 
@@ -570,24 +558,7 @@ enum NodeFS {
             return .undefined
         }
         let path = try resolveFSPath(firstVal, vm: vm)
-        let url = URL(fileURLWithPath: path)
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: path) {
-            do {
-                try Data(bytes).write(to: url)
-            } catch {
-                try throwFoundationFSError(vm: vm, error: error, syscall: "open", path: path)
-            }
-            return .undefined
-        }
-        do {
-            let handle = try FileHandle(forWritingTo: url)
-            defer { try? handle.close() }
-            try handle.seekToEnd()
-            try handle.write(contentsOf: Data(bytes))
-        } catch {
-            try throwFoundationFSError(vm: vm, error: error, syscall: "open", path: path)
-        }
+        try write(bytes, to: path, options: optIdx, defaultFlag: "a", vm: vm)
         return .undefined
     }
 
@@ -621,18 +592,13 @@ enum NodeFS {
     private nonisolated(unsafe) static let readdirSyncFn: NativeFunction = { vm, _, args in
         let path = try resolveFSPath(args.first, vm: vm)
         let withFileTypes = try readBoolOption(args.count >= 2 ? args[1] : nil, key: "withFileTypes", defaultVal: false, vm: vm)
-        let entries: [String]
-        do {
-            entries = try FileManager.default.contentsOfDirectory(atPath: path).sorted()
-        } catch {
-            try throwFoundationFSError(vm: vm, error: error, syscall: "scandir", path: path)
-        }
+        let entries = try run(vm, "scandir", path) { try HostFiles.list(path) }
         let arr = try vm.allocSVArray(capacity: entries.count)
         let arrMark = vm.pushTempRoot(arr)
         defer { vm.popTempRoots(to: arrMark) }
         for name in entries {
             if withFileTypes {
-                let fullPath = URL(fileURLWithPath: path).appendingPathComponent(name).path
+                let fullPath = HostPath.join(path, name)
                 var st = ChFsStat()
                 var errNo: Int32 = 0
                 _ = ch_fs_stat(fullPath, 0, &st, &errNo)
@@ -654,22 +620,16 @@ enum NodeFS {
     }
 
     private nonisolated(unsafe) static let mkdirSyncFn: NativeFunction = { vm, _, args in
+        let options = vm.pushTempRoot(args.count >= 2 ? args[1] : .undefined)
+        defer { vm.popTempRoots(to: options) }
         let path = try resolveFSPath(args.first, vm: vm)
-        let recursive = try readBoolOption(args.count >= 2 ? args[1] : nil, key: "recursive", defaultVal: false, vm: vm)
-        let fm = FileManager.default
-        if !recursive {
-            var st = ChFsStat()
-            var errNo: Int32 = 0
-            if ch_fs_stat(path, 0, &st, &errNo) != 0 {
-                try throwFSError(vm: vm, errnoVal: 17, syscall: "mkdir", path: path)
-            }
-        }
-        do {
-            try fm.createDirectory(atPath: path, withIntermediateDirectories: recursive, attributes: nil)
-        } catch {
-            try throwFoundationFSError(vm: vm, error: error, syscall: "mkdir", path: path)
-        }
-        return recursive ? (try vm.allocString(path)) : .undefined
+        let recursive = try readBoolOption(vm.tempRoot(at: options), key: "recursive", defaultVal: false, vm: vm)
+        let permissions = try readModeOption(vm.tempRoot(at: options), defaultVal: 0o777, vm: vm)
+        let first = try run(vm, "mkdir", path) { try HostFiles.makeDirectory(path, parents: recursive, permissions: permissions) }
+        guard recursive, let first else { return .undefined }
+        // The result has the form of the argument.
+        let base = HostPath.isAbsolute(path) ? "" : HostPath.join(HostPath.currentDirectory, "")
+        return try vm.allocString(first.hasPrefix(base) ? String(first.dropFirst(base.count)) : first)
     }
 
     private nonisolated(unsafe) static let rmSyncFn: NativeFunction = { vm, _, args in
@@ -680,104 +640,72 @@ enum NodeFS {
         var errNo: Int32 = 0
         if ch_fs_stat(path, 0, &st, &errNo) == 0 {
             if force && errNo == 2 { return .undefined }
-            try throwFSError(vm: vm, errnoVal: errNo, syscall: "rm", path: path)
+            try throwFSError(vm: vm, errnoVal: errNo, syscall: "lstat", path: path)
         }
         if st.kind == 2 && !recursive {
-            try throwFSError(vm: vm, errnoVal: 21, syscall: "rm", path: path)
+            try NodeHelper.throwNodeError(
+                vm: vm, code: "ERR_FS_EISDIR", message: "Path is a directory: rm returned EISDIR (is a directory) \(path)", syscall: "rm", path: path, errnoVal: 21)
         }
         do {
-            try FileManager.default.removeItem(atPath: path)
+            try run(vm, "rm", path) { try HostFiles.remove(path) }
         } catch {
-            if !force {
-                try throwFoundationFSError(vm: vm, error: error, syscall: "rm", path: path)
-            }
+            if !force { throw error }
         }
         return .undefined
     }
 
     private nonisolated(unsafe) static let unlinkSyncFn: NativeFunction = { vm, _, args in
         let path = try resolveFSPath(args.first, vm: vm)
-        var st = ChFsStat()
         var errNo: Int32 = 0
-        if ch_fs_stat(path, 0, &st, &errNo) == 0 {
-            try throwFSError(vm: vm, errnoVal: errNo, syscall: "unlink", path: path)
-        }
-        if st.kind == 2 {
-            try throwFSError(vm: vm, errnoVal: 21, syscall: "unlink", path: path)
-        }
-        do {
-            try FileManager.default.removeItem(atPath: path)
-        } catch {
-            try throwFoundationFSError(vm: vm, error: error, syscall: "unlink", path: path)
-        }
+        if ch_fs_unlink(path, &errNo) == 0 { try throwFSError(vm: vm, errnoVal: errNo, syscall: "unlink", path: path) }
         return .undefined
     }
 
     private nonisolated(unsafe) static let rmdirSyncFn: NativeFunction = { vm, _, args in
         let path = try resolveFSPath(args.first, vm: vm)
         let recursive = try readBoolOption(args.count >= 2 ? args[1] : nil, key: "recursive", defaultVal: false, vm: vm)
-        var st = ChFsStat()
+        if recursive, HostFiles.status(path, followsLinks: false)?.kind == 2 {
+            try run(vm, "rmdir", path) { try HostFiles.remove(path) }
+            return .undefined
+        }
         var errNo: Int32 = 0
-        if ch_fs_stat(path, 0, &st, &errNo) == 0 {
-            try throwFSError(vm: vm, errnoVal: errNo, syscall: "rmdir", path: path)
-        }
-        if st.kind != 2 {
-            try throwFSError(vm: vm, errnoVal: 20, syscall: "rmdir", path: path)
-        }
-        if !recursive {
-            let contents = (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? []
-            if !contents.isEmpty {
-                try throwFSError(vm: vm, errnoVal: 39, syscall: "rmdir", path: path)
-            }
-        }
-        do {
-            try FileManager.default.removeItem(atPath: path)
-        } catch {
-            try throwFoundationFSError(vm: vm, error: error, syscall: "rmdir", path: path)
-        }
+        if ch_fs_rmdir(path, &errNo) == 0 { try throwFSError(vm: vm, errnoVal: errNo, syscall: "rmdir", path: path) }
         return .undefined
     }
 
     private nonisolated(unsafe) static let renameSyncFn: NativeFunction = { vm, _, args in
+        let destination = vm.pushTempRoot(args.count >= 2 ? args[1] : .undefined)
+        defer { vm.popTempRoots(to: destination) }
         let oldPath = try resolveFSPath(args.first, vm: vm)
-        let newPath = try resolveFSPath(args.count >= 2 ? args[1] : nil, vm: vm)
-        let fm = FileManager.default
-        var st = ChFsStat()
-        var errNo: Int32 = 0
-        if ch_fs_stat(oldPath, 0, &st, &errNo) == 0 {
-            try throwFSError(vm: vm, errnoVal: errNo, syscall: "rename", path: oldPath)
-        }
-        do {
-            if fm.fileExists(atPath: newPath) {
-                try fm.removeItem(atPath: newPath)
-            }
-            try fm.moveItem(atPath: oldPath, toPath: newPath)
-        } catch {
-            try throwFoundationFSError(vm: vm, error: error, syscall: "rename", path: oldPath)
-        }
+        let newPath = try resolveFSPath(vm.tempRoot(at: destination), vm: vm)
+        try run(vm, "rename", oldPath, dest: newPath) { try HostFiles.rename(oldPath, to: newPath) }
         return .undefined
     }
 
     private nonisolated(unsafe) static let copyFileSyncFn: NativeFunction = { vm, _, args in
+        let destination = vm.pushTempRoot(args.count >= 2 ? args[1] : .undefined)
+        let modeRoot = vm.pushTempRoot(args.count >= 3 ? args[2] : .undefined)
+        defer { vm.popTempRoots(to: destination) }
         let src = try resolveFSPath(args.first, vm: vm)
-        let dst = try resolveFSPath(args.count >= 2 ? args[1] : nil, vm: vm)
-        let mode = (args.count >= 3 && !args[2].isUndefined) ? Int(try vm.toNumberThrowing(args[2])) : 0
-        let fm = FileManager.default
-        if (mode & 1) != 0 && fm.fileExists(atPath: dst) {
-            try throwFSError(vm: vm, errnoVal: 17, syscall: "copyfile", path: dst)
-        }
-        do {
-            if fm.fileExists(atPath: dst) {
-                try fm.removeItem(atPath: dst)
-            }
-            try fm.copyItem(atPath: src, toPath: dst)
-        } catch {
-            try throwFoundationFSError(vm: vm, error: error, syscall: "copyfile", path: src)
-        }
+        let dst = try resolveFSPath(vm.tempRoot(at: destination), vm: vm)
+        let mode = vm.tempRoot(at: modeRoot).isUndefined ? 0 : Int(try vm.toNumberThrowing(vm.tempRoot(at: modeRoot)))
+        try run(vm, "copyfile", src, dest: dst) { try HostFiles.copyFile(src, to: dst, exclusive: mode & 1 != 0) }
         return .undefined
     }
 
-    private nonisolated(unsafe) static let realpathSyncFn: NativeFunction = { vm, _, args in
+    /// The function in JavaScript of Node.js calls `lstat` for each part of the path, so its error has the first missing part.
+    private nonisolated(unsafe) static let realpathSyncFn: NativeFunction = { vm, thisVal, args in
+        var part = HostPath.resolve(try resolveFSPath(args.first, vm: vm))
+        if !HostFiles.exists(part) {
+            while HostFiles.status(HostPath.directory(of: part), followsLinks: false) == nil, HostPath.directory(of: part) != part {
+                part = HostPath.directory(of: part)
+            }
+            if HostFiles.status(part, followsLinks: false) == nil { try throwFSError(vm: vm, errnoVal: 2, syscall: "lstat", path: part) }
+        }
+        return try realpathFn(vm, thisVal, args)
+    }
+
+    private nonisolated(unsafe) static let realpathFn: NativeFunction = { vm, _, args in
         let path = try resolveFSPath(args.first, vm: vm)
         var buf = [CChar](repeating: 0, count: 4096)
         var errNo: Int32 = 0
@@ -816,10 +744,9 @@ enum NodeFS {
         let alphabet: [Character] = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
         let suffix = String(rand.map { alphabet[Int($0) % alphabet.count] })
         let full = prefix + suffix
-        do {
-            try FileManager.default.createDirectory(atPath: full, withIntermediateDirectories: false, attributes: nil)
-        } catch {
-            try throwFoundationFSError(vm: vm, error: error, syscall: "mkdtemp", path: full)
+        var errNo: Int32 = 0
+        if ch_fs_mkdir(full, 0o700, &errNo) == 0 {
+            try throwFSError(vm: vm, errnoVal: errNo, syscall: "mkdtemp", path: prefix + "XXXXXX")
         }
         return try vm.allocString(full)
     }
@@ -827,20 +754,9 @@ enum NodeFS {
     private nonisolated(unsafe) static let accessSyncFn: NativeFunction = { vm, _, args in
         let path = try resolveFSPath(args.first, vm: vm)
         let mode = (args.count >= 2 && !args[1].isUndefined) ? Int(try vm.toNumberThrowing(args[1])) : 0
-        var st = ChFsStat()
         var errNo: Int32 = 0
-        if ch_fs_stat(path, 1, &st, &errNo) == 0 {
+        if ch_fs_access(path, Int32(truncatingIfNeeded: mode & 7), &errNo) == 0 {
             try throwFSError(vm: vm, errnoVal: errNo, syscall: "access", path: path)
-        }
-        let fm = FileManager.default
-        if (mode & 4) != 0 && !fm.isReadableFile(atPath: path) {
-            try throwFSError(vm: vm, errnoVal: 13, syscall: "access", path: path)
-        }
-        if (mode & 2) != 0 && !fm.isWritableFile(atPath: path) {
-            try throwFSError(vm: vm, errnoVal: 13, syscall: "access", path: path)
-        }
-        if (mode & 1) != 0 && !fm.isExecutableFile(atPath: path) {
-            try throwFSError(vm: vm, errnoVal: 13, syscall: "access", path: path)
         }
         return .undefined
     }
@@ -865,12 +781,7 @@ enum NodeFS {
                 try NodeHelper.throwNodeError(vm: vm, code: "ERR_INVALID_ARG_VALUE", message: "The argument 'type' must be one of 'dir', 'file', or 'junction'. Received '\(typeStr)'", ctorName: "TypeError")
             }
         } else {
-            let checkPath: String
-            if target.hasPrefix("/") || target.hasPrefix("\\") || (target.count >= 2 && target[target.index(after: target.startIndex)] == ":") {
-                checkPath = target
-            } else {
-                checkPath = URL(fileURLWithPath: linkPath).deletingLastPathComponent().appendingPathComponent(target).path
-            }
+            let checkPath = HostPath.resolve(target, in: HostPath.directory(of: linkPath))
             var st = ChFsStat()
             var errNo: Int32 = 0
             if ch_fs_stat(checkPath, 1, &st, &errNo) != 0 && st.kind == 2 {
@@ -879,7 +790,7 @@ enum NodeFS {
         }
         var errNo: Int32 = 0
         if ch_fs_symlink(target, linkPath, isDir, &errNo) == 0 {
-            try throwFSError(vm: vm, errnoVal: errNo, syscall: "symlink", path: linkPath)
+            try throwFSError(vm: vm, errnoVal: errNo, syscall: "symlink", path: target, dest: linkPath)
         }
         return .undefined
     }
@@ -977,7 +888,6 @@ enum NodeFS {
             try throwFSError(vm: vm, errnoVal: errNo, syscall: "lstat", path: src)
         }
 
-        let fm = FileManager.default
         var dstSt = ChFsStat()
         var dstErr: Int32 = 0
         let dstExists = ch_fs_stat(dest, 0, &dstSt, &dstErr) != 0
@@ -990,29 +900,13 @@ enum NodeFS {
                 if !force {
                     try NodeHelper.throwNodeError(vm: vm, code: "ERR_FS_CP_NON_DIR_TO_DIR", message: "Cannot overwrite non-directory \(dest) with directory \(src)", syscall: "cp", path: dest)
                 }
-                do {
-                    try fm.removeItem(atPath: dest)
-                } catch {
-                    try throwFoundationFSError(vm: vm, error: error, syscall: "cp", path: dest)
-                }
+                try run(vm, "cp", dest) { try HostFiles.remove(dest) }
             }
-            do {
-                try fm.createDirectory(atPath: dest, withIntermediateDirectories: true, attributes: nil)
-            } catch {
-                try throwFoundationFSError(vm: vm, error: error, syscall: "mkdir", path: dest)
-            }
-            let children: [String]
-            do {
-                children = try fm.contentsOfDirectory(atPath: src)
-            } catch {
-                try throwFoundationFSError(vm: vm, error: error, syscall: "scandir", path: src)
-            }
-            for child in children {
-                let childSrc = URL(fileURLWithPath: src).appendingPathComponent(child).path
-                let childDest = URL(fileURLWithPath: dest).appendingPathComponent(child).path
+            try run(vm, "mkdir", dest) { _ = try HostFiles.makeDirectory(dest, parents: true) }
+            for child in try run(vm, "scandir", src, { try HostFiles.list(src) }) {
                 try cpRecursive(
-                    src: childSrc,
-                    dest: childDest,
+                    src: HostPath.join(src, child),
+                    dest: HostPath.join(dest, child),
                     recursive: recursive,
                     force: force,
                     errorOnExist: errorOnExist,
@@ -1031,11 +925,7 @@ enum NodeFS {
                 }
                 return
             }
-            do {
-                try fm.removeItem(atPath: dest)
-            } catch {
-                try throwFoundationFSError(vm: vm, error: error, syscall: "cp", path: dest)
-            }
+            try run(vm, "cp", dest) { try HostFiles.remove(dest) }
         }
 
         if st.kind == 3 && !dereference {
@@ -1058,24 +948,11 @@ enum NodeFS {
             return
         }
 
-        let parentDir = URL(fileURLWithPath: dest).deletingLastPathComponent().path
-        if !fm.fileExists(atPath: parentDir) {
-            do {
-                try fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true, attributes: nil)
-            } catch {
-                try throwFoundationFSError(vm: vm, error: error, syscall: "mkdir", path: parentDir)
-            }
+        let parentDir = HostPath.directory(of: dest)
+        if !HostFiles.exists(parentDir) {
+            try run(vm, "mkdir", parentDir) { _ = try HostFiles.makeDirectory(parentDir, parents: true) }
         }
-        do {
-            if dereference {
-                let data = try Data(contentsOf: URL(fileURLWithPath: src))
-                try data.write(to: URL(fileURLWithPath: dest))
-            } else {
-                try fm.copyItem(atPath: src, toPath: dest)
-            }
-        } catch {
-            try throwFoundationFSError(vm: vm, error: error, syscall: "cp", path: src)
-        }
+        try run(vm, "cp", src, dest: dest) { try HostFiles.copyFile(src, to: dest) }
     }
 
     private nonisolated(unsafe) static let cpSyncFn: NativeFunction = { vm, _, args in

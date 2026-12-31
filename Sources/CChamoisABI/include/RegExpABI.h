@@ -202,6 +202,22 @@ int32_t ch_re_has_match(
     int32_t max_steps
 );
 
+#if defined(__APPLE__)
+/* The RegExp engine of ICU in the system library, for the patterns that ch_re_compile refuses (RegExpICU.c). A handle keeps
+ * the state of its last match, so only one thread at a time can use it. */
+typedef struct ChIcuRegex ChIcuRegex;
+/* NULL when ICU does not accept the pattern. */
+ChIcuRegex *ch_icu_re_open(const uint16_t *pattern, int32_t length, int32_t ignoreCase, int32_t multiline);
+void ch_icu_re_close(ChIcuRegex *re);
+/* The number of capture groups without group 0. */
+int32_t ch_icu_re_group_count(ChIcuRegex *re);
+/* Looks for the first match in text[start..<length], or only for a match at `start` when `anchored` is set. Writes the start
+ * and the end of the first `groups` groups (with group 0) to `spans` (-1 for a group without a match) and returns 1, or
+ * returns 0. */
+int32_t ch_icu_re_match(ChIcuRegex *re, const uint16_t *text, int32_t length, int32_t start, int32_t anchored,
+                        int32_t *spans, int32_t groups);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

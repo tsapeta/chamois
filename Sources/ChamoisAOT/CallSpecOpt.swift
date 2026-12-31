@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 /// Non-escaping object-literal argument call specialization for `ChamoisAOT`.
 ///

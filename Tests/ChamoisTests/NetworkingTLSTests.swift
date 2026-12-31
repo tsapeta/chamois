@@ -471,4 +471,57 @@ struct NetworkingTLSTests {
             #expect(out == expected)
         }
     }
+
+    @Test("many small TLS records in both directions keep their bytes, also when several records arrive together")
+    func testSmallRecordsKeepTheirBytes() throws {
+        @Sendable func byte(_ position: Int) -> UInt8 { UInt8(truncatingIfNeeded: position &* 31 &+ position >> 8) }
+        let recordCount = 20_000
+        let total = (0..<recordCount).reduce(0) { $0 + 1 + $1 % 23 }
+
+        @Sendable func send(on connection: ChamoisTLSConnection) throws {
+            var position = 0
+            for record in 0..<recordCount {
+                let length = 1 + record % 23
+                try connection.writeAll((position..<position + length).map(byte))
+                position += length
+            }
+        }
+        /// Returns the number of bytes before the first wrong byte or the end.
+        @Sendable func receive(on connection: ChamoisTLSConnection) throws -> Int {
+            var position = 0
+            while position < total {
+                let bytes = try connection.read()
+                if bytes.isEmpty { break }
+                for value in bytes {
+                    if value != byte(position) { return position }
+                    position += 1
+                }
+            }
+            return position
+        }
+
+        let server = try ChamoisTLSServer.listen(options: ChamoisTLSServerOptions(
+            host: "127.0.0.1", certPEM: Data(Self.testRSACert.utf8), keyPEM: Data(Self.testRSAKey.utf8)))
+        defer { server.close() }
+        // Both sides of the handshake need a thread.
+        let connections = ChamoisLock<[ChamoisTLSConnection]>(initialState: [])
+        DispatchQueue.concurrentPerform(iterations: 2) { index in
+            let connection = index == 0
+                ? try? server.acceptNext()?.get()
+                : try? ChamoisTLSConnection.connect(options: ChamoisTLSClientOptions(
+                    host: "127.0.0.1", port: UInt16(server.localAddress.port), rejectUnauthorized: false))
+            if let connection { connections.withLock { $0.append(connection) } }
+        }
+        let sides = connections.withLock { $0 }
+        defer { sides.forEach { $0.close() } }
+        try #require(sides.count == 2)
+
+        let results = ChamoisLock<[Int]>(initialState: [])
+        DispatchQueue.concurrentPerform(iterations: 4) { index in
+            let side = sides[index / 2]
+            let result = index % 2 == 0 ? (try? send(on: side)).map { total } : try? receive(on: side)
+            results.withLock { $0.append(result ?? -1) }
+        }
+        #expect(results.withLock { $0 } == [total, total, total, total])
+    }
 }

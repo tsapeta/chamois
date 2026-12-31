@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 // MARK: - SameValueZero hash index for Map and Set backings
 

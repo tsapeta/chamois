@@ -1,8 +1,7 @@
 import CChamoisABI
-import ChamoisCore
-import Foundation
+@_spi(ChamoisInternal) import ChamoisCore
 
-// MARK: - ECMA-402 Intl Built-in (backed by Apple Foundation / System ICU)
+// MARK: - ECMA-402 Intl Built-in (IntlHost.swift has the functions of the platform)
 
 enum JSIntlBacking {
     case locale(IntlLocaleData)
@@ -211,11 +210,11 @@ struct IntlDisplayNamesData {
 
 enum IntlTagEngine {
     static let systemDefaultLocale: String = {
-        var raw = Locale.current.identifier
+        var raw = IntlHost.currentLocaleIdentifier
         if let at = raw.firstIndex(of: "@") {
             raw = String(raw[..<at])
         }
-        raw = raw.replacingOccurrences(of: "_", with: "-")
+        raw = raw.replacingText("_", with: "-")
         if let parsed = try? parseAndCanonicalize(raw) {
             return parsed.canonicalString()
         }
@@ -223,10 +222,11 @@ enum IntlTagEngine {
     }()
 
     static let availableLocales: Set<String> = {
+        let identifiers = IntlHost.availableLocaleIdentifiers
         var set: Set<String> = []
-        set.reserveCapacity(Locale.availableIdentifiers.count + 16)
-        for rawId in Locale.availableIdentifiers {
-            let clean = rawId.replacingOccurrences(of: "_", with: "-")
+        set.reserveCapacity(identifiers.count + 16)
+        for rawId in identifiers {
+            let clean = rawId.replacingText("_", with: "-")
             if let parsed = try? parseAndCanonicalize(clean) {
                 set.insert(parsed.baseName)
                 set.insert(parsed.language)
@@ -237,9 +237,10 @@ enum IntlTagEngine {
     }()
 
     static let canonicalTimeZoneMap: [String: String] = {
+        let identifiers = IntlHost.timeZones
         var map: [String: String] = [:]
-        map.reserveCapacity(TimeZone.knownTimeZoneIdentifiers.count + 64)
-        for tz in TimeZone.knownTimeZoneIdentifiers {
+        map.reserveCapacity(identifiers.count + 64)
+        for tz in identifiers {
             map[tz.lowercased()] = tz
         }
         for off in 1...12 {
@@ -260,20 +261,14 @@ enum IntlTagEngine {
     }()
 
     static let supportedTimeZonesSorted: [String] = {
-        var set = Set(TimeZone.knownTimeZoneIdentifiers)
+        var set = Set(IntlHost.timeZones)
         set.insert("UTC")
         for off in 1...12 { set.insert("Etc/GMT+\(off)") }
         for off in 1...14 { set.insert("Etc/GMT-\(off)") }
         return set.sorted()
     }()
 
-    static let supportedCurrenciesSorted: [String] = {
-        #if canImport(Darwin)
-        Locale.Currency.isoCurrencies.map { $0.identifier.uppercased() }.sorted()
-        #else
-        Locale.isoCurrencyCodes.map { $0.uppercased() }.sorted()
-        #endif
-    }()
+    static let supportedCurrenciesSorted: [String] = IntlHost.currencies.map { $0.uppercased() }.sorted()
 
     static let supportedCalendarsSorted: [String] = [
         "buddhist", "chinese", "coptic", "dangi", "ethioaa", "ethiopic",
@@ -804,47 +799,7 @@ enum IntlTagEngine {
         let absSecs = abs(secs)
         let h = absSecs / 3600
         let m = (absSecs % 3600) / 60
-        return "\(sign)\(String(format: "%02d:%02d", h, m))"
-    }
-
-    static func foundationTimeZone(for identifier: String) -> TimeZone {
-        if identifier == "UTC" {
-            return TimeZone(secondsFromGMT: 0) ?? TimeZone.current
-        }
-        if let secs = parseOffsetTimeZoneSeconds(identifier) {
-            return TimeZone(secondsFromGMT: secs) ?? TimeZone.current
-        }
-        return TimeZone(identifier: identifier) ?? TimeZone.current
-    }
-
-    static func foundationLocale(for tag: String) -> Locale {
-        Locale(identifier: tag)
-    }
-
-    static func foundationCalendar(for id: String, locale: Locale, timeZone: TimeZone) -> Calendar {
-        let calId: Calendar.Identifier
-        switch id {
-        case "buddhist": calId = .buddhist
-        case "chinese": calId = .chinese
-        case "coptic": calId = .coptic
-        case "ethiopic": calId = .ethiopicAmeteMihret
-        case "ethioaa": calId = .ethiopicAmeteAlem
-        case "hebrew": calId = .hebrew
-        case "indian": calId = .indian
-        case "islamic": calId = .islamic
-        case "islamic-civil": calId = .islamicCivil
-        case "islamic-tbla": calId = .islamicTabular
-        case "islamic-umalqura": calId = .islamicUmmAlQura
-        case "iso8601": calId = .iso8601
-        case "japanese": calId = .japanese
-        case "persian": calId = .persian
-        case "roc": calId = .republicOfChina
-        default: calId = .gregorian
-        }
-        var cal = Calendar(identifier: calId)
-        cal.locale = locale
-        cal.timeZone = timeZone
-        return cal
+        return "\(sign)\(h < 10 ? "0" : "")\(h):\(m < 10 ? "0" : "")\(m)"
     }
 
     static func isWellFormedCurrencyCode(_ code: String) -> Bool {
@@ -853,7 +808,7 @@ enum IntlTagEngine {
 
     static func isWellFormedUnitIdentifier(_ unit: String) -> Bool {
         if sanctionedUnitSet.contains(unit) { return true }
-        let parts = unit.components(separatedBy: "-per-")
+        let parts = unit.splitText("-per-")
         if parts.count == 2 {
             return sanctionedUnitSet.contains(parts[0]) && sanctionedUnitSet.contains(parts[1])
         }
@@ -1006,7 +961,7 @@ enum IntlFormatterEngine {
                 let step = Double(increment) / factor
                 rounded = (rounded / step).rounded(.toNearestOrAwayFromZero) * step
             }
-            let pieces = String(format: "%.\(maxDigits)f", rounded).split(separator: ".", omittingEmptySubsequences: false)
+            let pieces = fixedText(rounded, decimals: maxDigits).split(separator: ".", omittingEmptySubsequences: false)
             integer = String(pieces[0])
             fraction = pieces.count > 1 ? String(pieces[1]) : ""
         }
@@ -1297,7 +1252,7 @@ enum IntlFormatterEngine {
         default: rounded = scaled.rounded(.toNearestOrAwayFromZero)
         }
         let result = rounded / scale
-        let fixed = String(format: "%.\(fracDigits)f", result)
+        let fixed = fixedText(result, decimals: fracDigits)
         let pieces = fixed.split(separator: ".", omittingEmptySubsequences: false)
         let intPart = String(pieces[0])
         var fracPart = pieces.count > 1 ? String(pieces[1]) : ""
@@ -1313,21 +1268,17 @@ enum IntlFormatterEngine {
     }
 
     /// `IntlCache.currencyDisplay` keeps the result.
-    static func resolveCurrencyDisplay(data: IntlNumberFormatData, loc: Locale) -> IntlCache.CurrencyDisplay {
+    static func resolveCurrencyDisplay(data: IntlNumberFormatData, locale: IntlLocale) -> IntlCache.CurrencyDisplay {
         let code = (data.currency ?? "USD").uppercased()
         let display = data.currencyDisplay ?? "symbol"
-        let nf = NumberFormatter()
-        nf.locale = loc
-        nf.numberStyle = .currency
-        nf.currencyCode = code
-        let sample = nf.string(from: NSNumber(value: 1)) ?? "\(code) 1"
-        let isPrefix = !(sample.first?.isNumber ?? false)
+        let sample = locale.currencySample(code)
+        let isPrefix = !((sample.text ?? "\(code) 1").first?.isNumber ?? false)
 
         switch display {
         case "code":
             return (code, isPrefix, true)
         case "name":
-            let localized = loc.localizedString(forCurrencyCode: code) ?? code
+            let localized = locale.name(.currency, code) ?? code
             return (localized, false, true)
         case "narrowSymbol":
             let narrow: [String: String] = [
@@ -1336,11 +1287,11 @@ enum IntlFormatterEngine {
                 "KRW": "₩", "PLN": "zł", "CHF": "CHF", "SEK": "kr", "NOK": "kr",
                 "BRL": "R$", "TRY": "₺", "RUB": "₽", "UAH": "₴", "ILS": "₪",
             ]
-            let sym = narrow[code] ?? nf.currencySymbol ?? code
+            let sym = narrow[code] ?? sample.symbol ?? code
             let needsSpace = sym.allSatisfy { $0.isLetter } || !isPrefix
             return (sym, isPrefix, needsSpace)
         default: // symbol
-            let sym = nf.currencySymbol ?? code
+            let sym = sample.symbol ?? code
             let needsSpace = (sym.count > 1 && sym.last?.isLetter == true) || !isPrefix
             return (sym, isPrefix, needsSpace)
         }
@@ -1363,7 +1314,7 @@ enum IntlFormatterEngine {
             "percent": "%", "hectare": "ha", "acre": "ac", "stone": "st", "fluid-ounce": "fl oz",
         ]
         if unit.contains("-per-") {
-            let parts = unit.components(separatedBy: "-per-")
+            let parts = unit.splitText("-per-")
             if parts.count == 2 {
                 let num = formatUnitLabel(unit: parts[0], display: display, pluralValue: pluralValue)
                 let rawDen = parts[1]
@@ -1379,7 +1330,7 @@ enum IntlFormatterEngine {
             }
         }
         if display == "long" {
-            let clean = unit.replacingOccurrences(of: "-", with: " ")
+            let clean = unit.replacingText("-", with: " ")
             return isSingular ? clean : (clean.hasSuffix("s") ? clean : clean + "s")
         }
         return shortMap[unit] ?? unit
@@ -1391,26 +1342,20 @@ enum IntlFormatterEngine {
         guard ms.isFinite, abs(ms) <= 8.64e15 else {
             throw VMError.jsException("RangeError: Invalid time value")
         }
-        let date = Date(timeIntervalSince1970: ms / 1000.0)
-        let raw = cache.dateFormatters(data).formatter.string(from: date)
+        let raw = cache.dateFormatter(data).string(secondsSince1970: ms / 1000.0)
         return IntlTagEngine.transliterateDigits(raw, numberingSystem: data.numberingSystem)
     }
 
-    /// `IntlCache.dateFormatters` keeps the result.
-    static func buildDateFormatter(_ data: IntlDateTimeFormatData) -> DateFormatter {
-        let loc = IntlTagEngine.foundationLocale(for: data.locale)
-        let tz = IntlTagEngine.foundationTimeZone(for: data.timeZone)
-        let cal = IntlTagEngine.foundationCalendar(for: data.calendar, locale: loc, timeZone: tz)
-        let df = DateFormatter()
-        df.locale = loc
-        df.timeZone = tz
-        df.calendar = cal
-
-        if data.dateStyle != nil || data.timeStyle != nil {
-            df.dateStyle = mapFoundationStyle(data.dateStyle)
-            df.timeStyle = mapFoundationStyle(data.timeStyle)
-            return df
+    /// `IntlCache.dateFormatter` keeps the result.
+    static func buildDateFormatter(_ data: IntlDateTimeFormatData, locale: IntlLocale) -> IntlDateFormatter {
+        func formatter(template: String?) -> IntlDateFormatter {
+            IntlDateFormatter(
+                locale: locale, calendar: data.calendar, timeZone: data.timeZone,
+                offset: data.timeZone == "UTC" ? 0 : IntlTagEngine.parseOffsetTimeZoneSeconds(data.timeZone),
+                template: template, dateStyle: dateStyle(data.dateStyle), timeStyle: dateStyle(data.timeStyle)
+            )
         }
+        if data.dateStyle != nil || data.timeStyle != nil { return formatter(template: nil) }
 
         // Build ICU template from requested components
         var template = ""
@@ -1478,11 +1423,10 @@ enum IntlFormatterEngine {
         if template.isEmpty {
             template = "yMd"
         }
-        df.setLocalizedDateFormatFromTemplate(template)
-        return df
+        return formatter(template: template)
     }
 
-    private static func mapFoundationStyle(_ style: String?) -> DateFormatter.Style {
+    private static func dateStyle(_ style: String?) -> IntlHost.DateStyle {
         switch style {
         case "full": return .full
         case "long": return .long
@@ -1496,9 +1440,8 @@ enum IntlFormatterEngine {
         guard ms.isFinite, abs(ms) <= 8.64e15 else {
             throw VMError.jsException("RangeError: Invalid time value")
         }
-        let date = Date(timeIntervalSince1970: ms / 1000.0)
-        let formatters = cache.dateFormatters(data)
-        let pattern = formatters.formatter.dateFormat ?? "y-MM-dd"
+        let formatter = cache.dateFormatter(data)
+        let pattern = formatter.pattern ?? "y-MM-dd"
 
         // Parse ICU dateFormat pattern into literal + field runs and format each field individually
         var parts: [(String, String)] = []
@@ -1543,7 +1486,7 @@ enum IntlFormatterEngine {
                 var j = i + 1
                 while j < chars.count && chars[j] == ch { j += 1 }
                 let run = String(chars[i..<j])
-                let val = IntlTagEngine.transliterateDigits(formatters.field(run).string(from: date), numberingSystem: data.numberingSystem)
+                let val = IntlTagEngine.transliterateDigits(formatter.field(run).string(secondsSince1970: ms / 1000.0), numberingSystem: data.numberingSystem)
                 parts.append((fieldType, val))
                 i = j
             } else {
@@ -1633,34 +1576,35 @@ enum IntlFormatterEngine {
         }
     }
 
+    /// White space and the characters of the general categories P*, which `ignorePunctuation` removes.
+    private static func isIgnoredPunctuation(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.isSpaceOrTab || scalar.endsLine { return true }
+        switch scalar.properties.generalCategory {
+        case .connectorPunctuation, .dashPunctuation, .openPunctuation, .closePunctuation,
+             .initialPunctuation, .finalPunctuation, .otherPunctuation: return true
+        default: return false
+        }
+    }
+
     static func compareStrings(_ data: IntlCollatorData, _ x: String, _ y: String, cache: IntlCache) -> Int {
         var a = x
         var b = y
         if data.ignorePunctuation {
-            let punct = CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines)
-            a = String(a.unicodeScalars.filter { !punct.contains($0) })
-            b = String(b.unicodeScalars.filter { !punct.contains($0) })
+            a = String(a.unicodeScalars.filter { !isIgnoredPunctuation($0) })
+            b = String(b.unicodeScalars.filter { !isIgnoredPunctuation($0) })
         }
 
-        let loc = cache.locale(data.locale)
-        var opts: String.CompareOptions = []
+        var options: IntlHost.CompareOptions = []
         switch data.sensitivity {
-        case "base":
-            opts.insert([.caseInsensitive, .diacriticInsensitive])
-        case "accent":
-            opts.insert(.caseInsensitive)
-        case "case":
-            opts.insert(.diacriticInsensitive)
-        default: // variant
-            break
+        case "base": options = [.ignoresCase, .ignoresDiacritics]
+        case "accent": options = .ignoresCase
+        case "case": options = .ignoresDiacritics
+        default: break // variant
         }
-        if data.numeric {
-            opts.insert(.numeric)
-        }
+        if data.numeric { options.insert(.numeric) }
 
-        let ord = a.compare(b, options: opts, range: nil, locale: loc)
-        if ord == .orderedAscending { return -1 }
-        if ord == .orderedDescending { return 1 }
+        let order = cache.locale(data.locale).compare(a, b, options)
+        if order != 0 { return order }
 
         // Apply caseFirst tie-break when sensitivity distinguishes case
         if (data.sensitivity == "case" || data.sensitivity == "variant") && data.caseFirst != "false" {
@@ -1720,7 +1664,7 @@ enum IntlFormatterEngine {
         let minFrac = data.minimumFractionDigits ?? 0
         let maxFrac = data.maximumFractionDigits ?? 3
         let rounded = roundValue(absVal, digits: maxFrac, mode: data.roundingMode)
-        let fixed = String(format: "%.\(maxFrac)f", rounded)
+        let fixed = fixedText(rounded, decimals: maxFrac)
         let pieces = fixed.split(separator: ".", omittingEmptySubsequences: false)
         let iVal = Int64(pieces[0]) ?? 0
         var fracStr = pieces.count > 1 ? String(pieces[1]) : ""
@@ -1793,57 +1737,37 @@ enum IntlFormatterEngine {
 
     static func computeSegments(_ data: IntlSegmenterData, input: String) -> [IntlSegmentEntry] {
         #if canImport(Darwin)
-        let ns = input as NSString
-        let totalLen = ns.length
-        if totalLen == 0 { return [] }
-
-        var entries: [IntlSegmentEntry] = []
+        let breaks = IntlTextBreaks(input)
+        if breaks.count == 0 { return [] }
+        let units = Array(input.utf16)
+        func entry(_ range: Range<Int>, isWordLike: Bool?) -> IntlSegmentEntry {
+            IntlSegmentEntry(
+                segment: String(decoding: units[range], as: UTF16.self), index: range.lowerBound, utf16Length: range.count, isWordLike: isWordLike
+            )
+        }
         switch data.granularity {
         case "grapheme":
-            ns.enumerateSubstrings(in: NSRange(location: 0, length: totalLen), options: .byComposedCharacterSequences) { sub, range, _, _ in
-                if let sub {
-                    entries.append(IntlSegmentEntry(segment: sub, index: range.location, utf16Length: range.length, isWordLike: nil))
-                }
-            }
+            return breaks.characters(in: 0..<breaks.count).map { entry($0, isWordLike: nil) }
         case "word":
-            // Collect word ranges via .byWords, then fill gaps (spaces/punctuation) as non-word-like segments
-            var wordRanges: [NSRange] = []
-            ns.enumerateSubstrings(in: NSRange(location: 0, length: totalLen), options: .byWords) { _, range, _, _ in
-                wordRanges.append(range)
-            }
-            var pos = 0
-            for wr in wordRanges {
-                if wr.location > pos {
-                    // Split intervening whitespace/punctuation into grapheme clusters
-                    let gapRange = NSRange(location: pos, length: wr.location - pos)
-                    ns.enumerateSubstrings(in: gapRange, options: .byComposedCharacterSequences) { sub, r, _, _ in
-                        if let sub {
-                            entries.append(IntlSegmentEntry(segment: sub, index: r.location, utf16Length: r.length, isWordLike: false))
-                        }
-                    }
+            // The words do not contain the spaces and punctuation between them. Each such character is a segment.
+            var entries: [IntlSegmentEntry] = []
+            var position = 0
+            for word in breaks.words {
+                if word.lowerBound > position {
+                    entries += breaks.characters(in: position..<word.lowerBound).map { entry($0, isWordLike: false) }
                 }
-                let word = ns.substring(with: wr)
-                entries.append(IntlSegmentEntry(segment: word, index: wr.location, utf16Length: wr.length, isWordLike: true))
-                pos = wr.location + wr.length
+                entries.append(entry(word, isWordLike: true))
+                position = word.upperBound
             }
-            if pos < totalLen {
-                let tailRange = NSRange(location: pos, length: totalLen - pos)
-                ns.enumerateSubstrings(in: tailRange, options: .byComposedCharacterSequences) { sub, r, _, _ in
-                    if let sub {
-                        entries.append(IntlSegmentEntry(segment: sub, index: r.location, utf16Length: r.length, isWordLike: false))
-                    }
-                }
+            if position < breaks.count {
+                entries += breaks.characters(in: position..<breaks.count).map { entry($0, isWordLike: false) }
             }
+            return entries
         case "sentence":
-            ns.enumerateSubstrings(in: NSRange(location: 0, length: totalLen), options: .bySentences) { sub, range, _, _ in
-                if let sub {
-                    entries.append(IntlSegmentEntry(segment: sub, index: range.location, utf16Length: range.length, isWordLike: nil))
-                }
-            }
+            return breaks.sentences.map { entry($0, isWordLike: nil) }
         default:
-            break
+            return []
         }
-        return entries
         #else
         if input.isEmpty { return [] }
         var entries: [IntlSegmentEntry] = []
@@ -2041,7 +1965,7 @@ enum IntlFormatterEngine {
                 ("0"..."9").contains(ch) ? Unicode.Scalar(zero + ch.value - 48) ?? ch : ch
             }))
         }
-        return text.replacingCharacters(in: number, with: digits)
+        return text[..<number.lowerBound] + digits + text[number.upperBound...]
     }
 
     /// The digits of an integral `value` with the groups of the locale.
@@ -2070,10 +1994,9 @@ enum IntlFormatterEngine {
 
     private static func relativeTimeText(_ data: IntlRelativeTimeFormatData, _ intVal: Int, isPast: Bool, canonUnit: String, cache: IntlCache) -> String {
         #if canImport(Darwin)
-        // Map to DateComponents for Foundation's RelativeDateTimeFormatter
-        var comps = DateComponents()
+        let hostUnit: IntlHost.RelativeUnit
         switch canonUnit {
-        case "year": comps.year = intVal
+        case "year": hostUnit = .year
         case "quarter":
             // RelativeDateTimeFormatter doesn't have a quarter field; format cleanly in locale
             let absInt = abs(intVal)
@@ -2085,15 +2008,14 @@ enum IntlFormatterEngine {
             }
             let numStr = relativeTimeNumber(data, Double(absInt), cache: cache)
             return isPast ? "\(numStr) \(qLabel) ago" : "in \(numStr) \(qLabel)"
-        case "month": comps.month = intVal
-        case "week": comps.weekOfMonth = intVal // The formatter ignores weekOfYear.
-        case "day": comps.day = intVal
-        case "hour": comps.hour = intVal
-        case "minute": comps.minute = intVal
-        case "second": comps.second = intVal
-        default: break
+        case "month": hostUnit = .month
+        case "week": hostUnit = .week
+        case "day": hostUnit = .day
+        case "hour": hostUnit = .hour
+        case "minute": hostUnit = .minute
+        default: hostUnit = .second
         }
-        let raw = cache.relativeFormatter(data).localizedString(from: comps)
+        let raw = cache.relativeFormatter(data).string(intVal, hostUnit)
         return IntlTagEngine.transliterateDigits(raw, numberingSystem: data.numberingSystem)
         #else
         let absInt = abs(intVal)
@@ -2135,61 +2057,36 @@ enum IntlFormatterEngine {
     // MARK: DisplayNames
 
     static func displayNameOf(_ data: IntlDisplayNamesData, code: String) throws -> String? {
-        let loc = IntlTagEngine.foundationLocale(for: data.locale)
+        let locale = IntlLocale(data.locale)
         let resolved: String?
         switch data.type {
         case "language":
             _ = try IntlTagEngine.parseAndCanonicalize(code)
-            let norm = code.replacingOccurrences(of: "-", with: "_")
-            resolved = loc.localizedString(forIdentifier: norm) ?? loc.localizedString(forLanguageCode: code)
+            resolved = locale.name(.locale, code.replacingText("-", with: "_")) ?? locale.name(.language, code)
         case "region":
             guard IntlTagEngine.isValidRegionSubtag(code) else {
                 throw VMError.jsException("RangeError: invalid region code '\(code)'")
             }
             let upper = code.uppercased()
-            resolved = loc.localizedString(forRegionCode: upper)
+            resolved = locale.name(.region, upper)
         case "script":
             guard IntlTagEngine.isValidScriptSubtag(code) else {
                 throw VMError.jsException("RangeError: invalid script code '\(code)'")
             }
             let title = IntlTagEngine.titleCase(code)
-            resolved = loc.localizedString(forScriptCode: title)
+            resolved = locale.name(.script, title)
         case "currency":
             guard IntlTagEngine.isWellFormedCurrencyCode(code) else {
                 throw VMError.jsException("RangeError: invalid currency code '\(code)'")
             }
             let upper = code.uppercased()
-            resolved = loc.localizedString(forCurrencyCode: upper)
+            resolved = locale.name(.currency, upper)
         case "calendar":
             guard IntlTagEngine.isValidUTypeSubtag(code.lowercased()) || code.contains("-") else {
                 throw VMError.jsException("RangeError: invalid calendar code '\(code)'")
             }
-            let calId: Calendar.Identifier?
-            switch code.lowercased() {
-            case "gregory", "gregorian": calId = .gregorian
-            case "buddhist": calId = .buddhist
-            case "chinese": calId = .chinese
-            case "coptic": calId = .coptic
-            case "dangi": calId = nil
-            case "ethiopic": calId = .ethiopicAmeteMihret
-            case "ethioaa": calId = .ethiopicAmeteAlem
-            case "hebrew": calId = .hebrew
-            case "indian": calId = .indian
-            case "islamic": calId = .islamic
-            case "islamic-civil": calId = .islamicCivil
-            case "islamic-tbla": calId = .islamicTabular
-            case "islamic-umalqura": calId = .islamicUmmAlQura
-            case "iso8601": calId = .iso8601
-            case "japanese": calId = .japanese
-            case "persian": calId = .persian
-            case "roc": calId = .republicOfChina
-            default: calId = nil
-            }
-            if code.lowercased() == "dangi" {
-                resolved = "Dangi Calendar"
-            } else {
-                resolved = calId.flatMap { loc.localizedString(for: $0) }
-            }
+            let calendar = code.lowercased()
+            resolved = calendar == "dangi" ? "Dangi Calendar" : locale.name(.calendar, calendar)
         case "dateTimeField":
             let validFields: [String: String] = [
                 "era": "era", "year": "year", "quarter": "quarter", "month": "month",
@@ -2667,7 +2564,7 @@ extension JSVM {
         }
         key.required = required
         key.defaults = defaults
-        key.timeZone = TimeZone.current.identifier
+        key.timeZone = IntlHost.currentTimeZone
         if let hit = intlCache.plainDateTimeFormats.find(key) { return hit }
         let data = try makeDateTimeFormatData(localesVal: localesVal, optionsVal: optionsVal, required: required, defaults: defaults)
         intlCache.plainDateTimeFormats.add(data, for: key)
@@ -2707,7 +2604,7 @@ extension JSVM {
         if let tz = rawTz {
             timeZone = try IntlTagEngine.canonicalizeTimeZone(tz)
         } else {
-            timeZone = (try? IntlTagEngine.canonicalizeTimeZone(TimeZone.current.identifier)) ?? "UTC"
+            timeZone = (try? IntlTagEngine.canonicalizeTimeZone(IntlHost.currentTimeZone)) ?? "UTC"
         }
 
         let weekday = try intlGetOptionString(optIdx, property: "weekday", values: ["narrow", "short", "long"])
@@ -2897,8 +2794,11 @@ extension JSVM {
     func intlToLocaleCase(_ str: String, localesVal: JSValue, upper: Bool) throws -> String {
         let requested = try intlCanonicalizeLocaleList(localesVal)
         let resolved = intlCache.resolveLocale(requested: requested, relevantKeys: [], optOverrides: [:])
-        let loc = intlCache.locale(resolved.locale)
-        return upper ? str.uppercased(with: loc) : str.lowercased(with: loc)
+        // Only these languages have rules of their own for the case of letters.
+        guard ["tr", "az", "lt", "el", "hy"].contains(resolved.locale.prefix { $0 != "-" }) else {
+            return upper ? str.uppercased() : Self.jsToLowerCase(str)
+        }
+        return intlCache.locale(resolved.locale).changingCase(str, upper: upper)
     }
 
     // MARK: Install `globalThis.Intl`
@@ -3178,8 +3078,7 @@ extension JSVM {
             if let hc = d.parsed.uKeywords["hc"], !hc.isEmpty {
                 return try vm.allocStringArray([hc])
             }
-            let sample = DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: IntlTagEngine.foundationLocale(for: d.tag)) ?? "H"
-            let hc = (sample.contains("h") || sample.contains("K")) ? "h12" : "h23"
+            let hc = vm.intlCache.usesTwelveHours(d.tag) ? "h12" : "h23"
             return try vm.allocStringArray([hc])
         }, name: "getHourCycles", length: 0), attrs: .builtinMethod)
 
@@ -3234,16 +3133,14 @@ extension JSVM {
 
         try defineBuiltin(tempRoot(at: protoIdx), name: "getWeekInfo", value: try registerNativeFunction({ vm, thisVal, _ in
             let d = try requireLocale(vm, thisVal)
-            let loc = IntlTagEngine.foundationLocale(for: d.tag)
-            var cal = Calendar(identifier: .gregorian)
-            cal.locale = loc
-            // Foundation: 1=Sun..7=Sat -> ECMA-402 ISO: 1=Mon..7=Sun
-            var firstDay = cal.firstWeekday == 1 ? 7 : (cal.firstWeekday - 1)
+            let week = vm.intlCache.locale(d.tag).week
+            // The platform: 1=Sun..7=Sat -> ECMA-402 ISO: 1=Mon..7=Sun
+            var firstDay = week.firstWeekday == 1 ? 7 : (week.firstWeekday - 1)
             if let fw = d.parsed.uKeywords["fw"] {
                 let fwNum: [String: Int] = ["mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6, "sun": 7]
                 if let n = fwNum[fw] { firstDay = n }
             }
-            let minDays = max(1, min(7, cal.minimumDaysInFirstWeek))
+            let minDays = max(1, min(7, week.minimumDays))
             let region = IntlTagEngine.maximize(d.parsed).region ?? "US"
             let weekendDays: [Int]
             switch region {
@@ -3451,7 +3348,7 @@ extension JSVM {
 
         func extractDateMs(_ vm: JSVM, _ arg: JSValue) throws -> Double {
             if arg.isUndefined {
-                return floor(Date().timeIntervalSince1970 * 1000.0)
+                return floor(ChamoisPlatform.millisecondsSince1970())
             }
             return try vm.toNumberThrowing(arg)
         }

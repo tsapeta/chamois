@@ -1,11 +1,7 @@
 import CChamoisABI
 import Dispatch
-import Foundation
-
-#if canImport(Network) && canImport(Security) && canImport(CommonCrypto)
+#if canImport(Darwin)
 import CommonCrypto
-import Network
-import Security
 #endif
 
 // MARK: - Cross-Platform TLS Types & Configuration
@@ -58,35 +54,37 @@ public struct ChamoisTLSClientOptions: Sendable {
     public var port: UInt16
     public var serverName: String?
     public var rejectUnauthorized: Bool
-    public var caPEM: Data?
-    public var certPEM: Data?
-    public var keyPEM: Data?
-    public var pfx: Data?
+    /// The files of the public properties `caPEM`, `certPEM`, `keyPEM`, and `pfx` (FoundationAPI.swift).
+    @_spi(ChamoisInternal) public var caBytes: [UInt8]?
+    @_spi(ChamoisInternal) public var certBytes: [UInt8]?
+    @_spi(ChamoisInternal) public var keyBytes: [UInt8]?
+    @_spi(ChamoisInternal) public var pfxBytes: [UInt8]?
     public var passphrase: String?
     public var alpnProtocols: [String]
     public var timeoutMs: Int32
 
+    @_spi(ChamoisInternal)
     public init(
         host: String,
         port: UInt16,
-        serverName: String? = nil,
-        rejectUnauthorized: Bool = true,
-        caPEM: Data? = nil,
-        certPEM: Data? = nil,
-        keyPEM: Data? = nil,
-        pfx: Data? = nil,
-        passphrase: String? = nil,
-        alpnProtocols: [String] = [],
-        timeoutMs: Int32 = 0
+        serverName: String?,
+        rejectUnauthorized: Bool,
+        caBytes: [UInt8]?,
+        certBytes: [UInt8]?,
+        keyBytes: [UInt8]?,
+        pfxBytes: [UInt8]?,
+        passphrase: String?,
+        alpnProtocols: [String],
+        timeoutMs: Int32
     ) {
         self.host = host
         self.port = port
         self.serverName = serverName
         self.rejectUnauthorized = rejectUnauthorized
-        self.caPEM = caPEM
-        self.certPEM = certPEM
-        self.keyPEM = keyPEM
-        self.pfx = pfx
+        self.caBytes = caBytes
+        self.certBytes = certBytes
+        self.keyBytes = keyBytes
+        self.pfxBytes = pfxBytes
         self.passphrase = passphrase
         self.alpnProtocols = alpnProtocols
         self.timeoutMs = timeoutMs
@@ -97,43 +95,45 @@ public struct ChamoisTLSServerOptions: Sendable {
     public var host: String?
     public var port: UInt16
     public var backlog: Int32
-    public var certPEM: Data?
-    public var keyPEM: Data?
-    public var pfx: Data?
+    /// The files of the public properties `certPEM`, `keyPEM`, `pfx`, and `caPEM` (FoundationAPI.swift).
+    @_spi(ChamoisInternal) public var certBytes: [UInt8]?
+    @_spi(ChamoisInternal) public var keyBytes: [UInt8]?
+    @_spi(ChamoisInternal) public var pfxBytes: [UInt8]?
+    @_spi(ChamoisInternal) public var caBytes: [UInt8]?
     public var passphrase: String?
-    public var caPEM: Data?
     public var requestCert: Bool
     public var rejectUnauthorized: Bool
     public var alpnProtocols: [String]
 
+    @_spi(ChamoisInternal)
     public init(
-        host: String? = nil,
-        port: UInt16 = 0,
-        backlog: Int32 = 511,
-        certPEM: Data? = nil,
-        keyPEM: Data? = nil,
-        pfx: Data? = nil,
-        passphrase: String? = nil,
-        caPEM: Data? = nil,
-        requestCert: Bool = false,
-        rejectUnauthorized: Bool = true,
-        alpnProtocols: [String] = []
+        host: String?,
+        port: UInt16,
+        backlog: Int32,
+        certBytes: [UInt8]?,
+        keyBytes: [UInt8]?,
+        pfxBytes: [UInt8]?,
+        passphrase: String?,
+        caBytes: [UInt8]?,
+        requestCert: Bool,
+        rejectUnauthorized: Bool,
+        alpnProtocols: [String]
     ) {
         self.host = host
         self.port = port
         self.backlog = backlog
-        self.certPEM = certPEM
-        self.keyPEM = keyPEM
-        self.pfx = pfx
+        self.certBytes = certBytes
+        self.keyBytes = keyBytes
+        self.pfxBytes = pfxBytes
         self.passphrase = passphrase
-        self.caPEM = caPEM
+        self.caBytes = caBytes
         self.requestCert = requestCert
         self.rejectUnauthorized = rejectUnauthorized
         self.alpnProtocols = alpnProtocols
     }
 }
 
-public struct ChamoisTLSError: Error, LocalizedError, Sendable {
+public struct ChamoisTLSError: Error, CustomStringConvertible, Sendable {
     public let code: String
     public let message: String
 
@@ -142,7 +142,7 @@ public struct ChamoisTLSError: Error, LocalizedError, Sendable {
         self.message = message
     }
 
-    public var errorDescription: String? { message }
+    public var description: String { message }
 }
 
 // MARK: - Shared Helpers
@@ -168,9 +168,24 @@ private func isIPLiteral(_ host: String) -> Bool {
     return true
 }
 
-#if canImport(Network) && canImport(Security) && canImport(CommonCrypto)
+private func cStringFromTuple<T>(_ tuple: T) -> String {
+    var copy = tuple
+    return withUnsafeBytes(of: &copy) { raw in
+        guard let base = raw.baseAddress else { return "" }
+        let cPtr = base.assumingMemoryBound(to: CChar.self)
+        return String(cString: cPtr)
+    }
+}
 
-// MARK: - Apple Backend (Network.framework + Security.framework, zero Keychain access)
+private func cAddrToTLSAddr(_ info: ChTcpAddrInfo) -> ChamoisTLSAddress {
+    let addr = cStringFromTuple(info.address)
+    let fam = info.family == 6 ? "IPv6" : "IPv4"
+    return ChamoisTLSAddress(address: addr, port: Int(info.port), family: fam)
+}
+
+#if canImport(Darwin)
+
+// MARK: - Apple Backend (Network.framework + Security.framework through AppleTLS.m, zero Keychain access)
 
 private enum AppleDER {
     static func lengthBytes(_ n: Int) -> [UInt8] {
@@ -216,35 +231,27 @@ private enum AppleDER {
     static func null() -> [UInt8] { [0x05, 0x00] }
     static func explicit0(_ inner: [UInt8]) -> [UInt8] { tlv(0xA0, inner) }
 
-    static func extractPEMBlocks(_ pem: Data, label: String) -> [Data] {
-        guard let text = String(data: pem, encoding: .utf8) ?? String(data: pem, encoding: .ascii) else { return [] }
-        let begin = "-----BEGIN \(label)-----"
-        let end = "-----END \(label)-----"
-        var results: [Data] = []
-        var searchStart = text.startIndex
-        while let bRange = text.range(of: begin, range: searchStart..<text.endIndex),
-              let eRange = text.range(of: end, range: bRange.upperBound..<text.endIndex) {
-            let body = text[bRange.upperBound..<eRange.lowerBound]
-                .filter { !$0.isWhitespace }
-            if let der = Data(base64Encoded: body), !der.isEmpty {
-                results.append(der)
-            }
-            searchStart = eRange.upperBound
+    static func extractPEMBlocks(_ pem: [UInt8], label: String) -> [[UInt8]] {
+        var results: [[UInt8]] = []
+        for part in String(decoding: pem, as: UTF8.self).splitText("-----BEGIN \(label)-----").dropFirst() {
+            let parts = part.splitText("-----END \(label)-----")
+            guard parts.count > 1 else { break }
+            if let der = Base64.decode(parts[0].utf8.filter { $0 > 0x20 }), !der.isEmpty { results.append(der) }
         }
         return results
     }
 
-    static func wrapKeyToPKCS8(keyPEM: Data) throws -> [UInt8] {
+    static func wrapKeyToPKCS8(keyPEM: [UInt8]) throws -> [UInt8] {
         if let der = extractPEMBlocks(keyPEM, label: "PRIVATE KEY").first {
-            return Array(der)
+            return der
         }
         if let rsaDer = extractPEMBlocks(keyPEM, label: "RSA PRIVATE KEY").first {
             // rsaEncryption OID 1.2.840.113549.1.1.1
             let algId = sequence([oid([0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]), null()])
-            return sequence([integer(0), algId, octetString(Array(rsaDer))])
+            return sequence([integer(0), algId, octetString(rsaDer)])
         }
         if let ecDer = extractPEMBlocks(keyPEM, label: "EC PRIVATE KEY").first {
-            let raw = Array(ecDer)
+            let raw = ecDer
             // Detect P-384 (1.3.132.0.34) or P-521 (1.3.132.0.35), default prime256v1 (1.2.840.10045.3.1.7)
             let p384Needle: [UInt8] = [0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22]
             let p521Needle: [UInt8] = [0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x23]
@@ -277,7 +284,7 @@ private enum AppleDER {
 
     /// Builds an in-memory RFC 7292 PKCS#12 container (PBES2 + PBKDF2-HMAC-SHA256 + AES-256-CBC + SHA-256 MAC)
     /// so `SecPKCS12Import` with `kSecImportToMemoryOnly: true` creates a `SecIdentity` with zero Keychain access.
-    static func buildInMemoryPKCS12(certDERs: [Data], pkcs8KeyDER: [UInt8], password: String) throws -> Data {
+    static func buildInMemoryPKCS12(certDERs: [[UInt8]], pkcs8KeyDER: [UInt8], password: String) throws -> [UInt8] {
         guard let leafDer = certDERs.first else {
             throw ChamoisTLSError(code: "ERR_TLS_INVALID_CERT", message: "Missing certificate DER")
         }
@@ -376,7 +383,7 @@ private enum AppleDER {
         for (i, cDer) in certDERs.enumerated() {
             let certBagVal = sequence([
                 oid([0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x16, 0x01]), // x509Certificate
-                explicit0(octetString(Array(cDer)))
+                explicit0(octetString(cDer))
             ])
             var parts: [[UInt8]] = [
                 oid([0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x0C, 0x0A, 0x01, 0x03]),
@@ -420,7 +427,7 @@ private enum AppleDER {
             sequence([dataOid, explicit0(octetString(authSafeBytes))]),
             macData
         ])
-        return Data(pfx)
+        return pfx
     }
 
     private static func pkcs12DeriveMacKeySHA256(password: String, salt: [UInt8], iterations: Int) -> [UInt8] {
@@ -460,690 +467,440 @@ private enum AppleDER {
         return hash
     }
 
-    static func importSecIdentity(certPEM: Data?, keyPEM: Data?, pfx: Data?, passphrase: String?) throws -> (sec_identity_t, [SecCertificate]) {
-        let p12Data: Data
-        let pass: String
-        var extraCerts: [SecCertificate] = []
+    /// An identity for Network.framework from PEM files or from a PKCS #12 file. `ch_apple_release` frees it.
+    static func importIdentity(cert: [UInt8]?, key: [UInt8]?, pfx: [UInt8]?, passphrase: String?) throws -> UnsafeMutableRawPointer {
+        let p12: [UInt8]
+        let password: String
+        var otherCertificates: [[UInt8]] = []
 
         if let pfx {
-            p12Data = pfx
-            pass = passphrase ?? ""
+            p12 = pfx
+            password = passphrase ?? ""
         } else {
-            guard let certPEM, let keyPEM else {
+            guard let cert, let key else {
                 throw ChamoisTLSError(code: "ERR_TLS_INVALID_CERT", message: "TLS server requires cert and key (or pfx)")
             }
-            let certDERs = extractPEMBlocks(certPEM, label: "CERTIFICATE")
+            let certDERs = extractPEMBlocks(cert, label: "CERTIFICATE")
             guard !certDERs.isEmpty else {
                 throw ChamoisTLSError(code: "ERR_TLS_INVALID_CERT", message: "No CERTIFICATE PEM block found")
             }
-            if certDERs.count > 1 {
-                for der in certDERs.dropFirst() {
-                    if let c = SecCertificateCreateWithData(nil, der as CFData) {
-                        extraCerts.append(c)
-                    }
-                }
-            }
-            let pkcs8 = try wrapKeyToPKCS8(keyPEM: keyPEM)
-            pass = "chamois"
-            p12Data = try buildInMemoryPKCS12(certDERs: certDERs, pkcs8KeyDER: pkcs8, password: pass)
+            otherCertificates = Array(certDERs.dropFirst())
+            password = "chamois"
+            p12 = try buildInMemoryPKCS12(certDERs: certDERs, pkcs8KeyDER: try wrapKeyToPKCS8(keyPEM: key), password: password)
         }
 
-        var itemsRef: CFArray?
-        var importOpts: [String: Any] = [
-            kSecImportExportPassphrase as String: pass,
-        ]
-        if #available(macOS 15.0, iOS 18.0, *) {
-            importOpts[kSecImportToMemoryOnly as String] = true
+        var status: Int32 = 0
+        let identity = p12.withUnsafeBufferPointer { p12 in
+            withChBytes(otherCertificates) { certificates in
+                ch_nw_identity_import(ChBytes(bytes: p12.baseAddress, length: p12.count), password, certificates.baseAddress, certificates.count, &status)
+            }
         }
-        let status = SecPKCS12Import(p12Data as CFData, importOpts as CFDictionary, &itemsRef)
-        guard status == errSecSuccess,
-              let items = itemsRef as? [[String: Any]],
-              let first = items.first,
-              let identityVal = first[kSecImportItemIdentity as String]
-        else {
+        guard let identity else {
             throw ChamoisTLSError(code: "ERR_TLS_CERT_IMPORT", message: "SecPKCS12Import failed (OSStatus \(status))")
         }
-        let secIdentityRef = identityVal as! SecIdentity
-        let secId: sec_identity_t?
-        if extraCerts.isEmpty {
-            secId = sec_identity_create(secIdentityRef)
+        return identity
+    }
+
+    /// Runs `body` with C views of the arrays.
+    static func withChBytes<Result>(_ arrays: [[UInt8]], _ body: (UnsafeBufferPointer<ChBytes>) -> Result) -> Result {
+        let all = arrays.flatMap { $0 }
+        return all.withUnsafeBufferPointer { all in
+            var start = 0
+            let views = arrays.map { array in
+                defer { start += array.count }
+                return ChBytes(bytes: all.baseAddress.map { $0 + start }, length: array.count)
+            }
+            return views.withUnsafeBufferPointer(body)
+        }
+    }
+
+    /// Runs `body` with C options for a connection or a listener.
+    static func withOptions<Result>(
+        host: String?, port: UInt16, serverName: String?, alpn: [String], identity: UnsafeMutableRawPointer?, ca: [UInt8]?,
+        requiresPeerCertificate: Bool, rejectsUnauthorized: Bool, _ body: (UnsafePointer<ChNwTlsOptions>) -> Result
+    ) -> Result {
+        let authorities = ca.map { extractPEMBlocks($0, label: "CERTIFICATE") } ?? []
+        // All texts with their zeros in one array.
+        let texts = ([host ?? "", serverName ?? ""] + alpn.filter { !$0.isEmpty }).map { Array($0.utf8CString) }
+        let characters = texts.flatMap { $0 }
+        return characters.withUnsafeBufferPointer { characters in
+            var start = 0
+            let pointers: [UnsafePointer<CChar>?] = texts.map { text in
+                defer { start += text.count }
+                return characters.baseAddress! + start
+            }
+            let protocols = Array(pointers.dropFirst(2)) + [nil]
+            return protocols.withUnsafeBufferPointer { protocols in
+                withChBytes(authorities) { authorities in
+                    var options = ChNwTlsOptions(
+                        host: host == nil ? nil : pointers[0], port: port, serverName: serverName == nil ? nil : pointers[1],
+                        alpn: protocols.baseAddress, identity: identity,
+                        caCertificates: authorities.baseAddress, caCertificateCount: authorities.count,
+                        requiresPeerCertificate: requiresPeerCertificate ? 1 : 0, rejectsUnauthorized: rejectsUnauthorized ? 1 : 0)
+                    return body(&options)
+                }
+            }
+        }
+    }
+}
+
+/// An error of Network.framework.
+private struct NetworkError {
+    let domain: Int32
+    let code: Int32
+    let message: String
+
+    /// Returns nil without an error.
+    init?(_ error: ChNwError) {
+        guard error.domain != Int32(CH_NW_ERROR_NONE) else { return nil }
+        domain = error.domain
+        code = error.code
+        message = error.message.map { String(cString: $0) } ?? ""
+    }
+
+    var isDNS: Bool { domain == Int32(CH_NW_ERROR_DNS) }
+    var isTLS: Bool { domain == Int32(CH_NW_ERROR_TLS) }
+    /// The error number, or nil for errors of other kinds.
+    var errno: Int32? { domain == Int32(CH_NW_ERROR_POSIX) ? code : nil }
+
+    func tlsError(defaultCode: String) -> ChamoisTLSError {
+        if isDNS { return ChamoisTLSError(code: "ENOTFOUND", message: message) }
+        if isTLS { return ChamoisTLSError(code: "ERR_TLS_HANDSHAKE", message: "TLS error (\(code)): \(message)") }
+        switch errno {
+        case ECONNREFUSED: return ChamoisTLSError(code: "ECONNREFUSED", message: "connect ECONNREFUSED")
+        case ECONNRESET: return ChamoisTLSError(code: "ECONNRESET", message: "ECONNRESET")
+        case ETIMEDOUT: return ChamoisTLSError(code: "ETIMEDOUT", message: "ETIMEDOUT")
+        case EADDRINUSE: return ChamoisTLSError(code: "EADDRINUSE", message: "EADDRINUSE")
+        case EPIPE: return ChamoisTLSError(code: "EPIPE", message: "EPIPE")
+        default: return ChamoisTLSError(code: defaultCode, message: message)
+        }
+    }
+}
+
+/// An object of AppleTLS.m, which this object frees.
+private final class NetworkObject: @unchecked Sendable {
+    let handle: UnsafeMutableRawPointer
+    init(_ handle: UnsafeMutableRawPointer) { self.handle = handle }
+    deinit { ch_apple_release(handle) }
+}
+
+/// The result of a step that ends one time, for the thread that waits for it.
+private final class NetworkResult<Value: Sendable>: Sendable {
+    private let result = ChamoisLock<Value?>(initialState: nil)
+    private let semaphore = DispatchSemaphore(value: 0)
+
+    /// Returns false when there was a result before.
+    @discardableResult
+    func set(_ value: Value) -> Bool {
+        let isFirst = result.withLock { result in
+            guard result == nil else { return false }
+            result = value
+            return true
+        }
+        if isFirst { semaphore.signal() }
+        return isFirst
+    }
+
+    /// Returns nil when the time is over. 0 is without a limit.
+    func wait(milliseconds: Int32 = 0) -> Value? {
+        if milliseconds > 0 {
+            if semaphore.wait(timeout: .now() + .milliseconds(Int(milliseconds))) == .timedOut { return nil }
         } else {
-            secId = sec_identity_create_with_certificates(secIdentityRef, extraCerts as CFArray)
+            semaphore.wait()
         }
-        guard let finalId = secId else {
-            throw ChamoisTLSError(code: "ERR_TLS_CERT_IMPORT", message: "Failed to create sec_identity_t")
-        }
-        return (finalId, extraCerts)
+        return result.withLock { $0 }
     }
-
-    static func parseCACertificates(_ caPEM: Data?) -> [SecCertificate] {
-        guard let caPEM else { return [] }
-        return extractPEMBlocks(caPEM, label: "CERTIFICATE").compactMap {
-            SecCertificateCreateWithData(nil, $0 as CFData)
-        }
-    }
-}
-
-private func nwEndpointToAddress(_ endpoint: NWEndpoint?) -> ChamoisTLSAddress {
-    guard let endpoint else { return ChamoisTLSAddress(address: "", port: 0, family: "IPv4") }
-    if case .hostPort(let host, let port) = endpoint {
-        let portInt = Int(port.rawValue)
-        switch host {
-        case .ipv4(let addr):
-            return ChamoisTLSAddress(address: "\(addr)", port: portInt, family: "IPv4")
-        case .ipv6(let addr):
-            var s = "\(addr)"
-            if let pct = s.firstIndex(of: "%") { s = String(s[..<pct]) }
-            return ChamoisTLSAddress(address: s, port: portInt, family: "IPv6")
-        case .name(let name, _):
-            return ChamoisTLSAddress(address: name, port: portInt, family: name.contains(":") ? "IPv6" : "IPv4")
-        @unknown default:
-            return ChamoisTLSAddress(address: "", port: portInt, family: "IPv4")
-        }
-    }
-    return ChamoisTLSAddress(address: "", port: 0, family: "IPv4")
-}
-
-private func extractTLSProtocolInfo(
-    from conn: NWConnection,
-    verifyState: (authorized: Bool, authError: String?, peerSubject: String?, peerIssuer: String?),
-    fallbackPeer: ChamoisTLSAddress
-) -> ChamoisTLSConnectionInfo {
-    var protoStr = "TLSv1.2"
-    var alpnStr: String? = nil
-    if let tlsMeta = conn.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata {
-        let secMeta = tlsMeta.securityProtocolMetadata
-        switch sec_protocol_metadata_get_negotiated_tls_protocol_version(secMeta) {
-        case .TLSv13: protoStr = "TLSv1.3"
-        case .TLSv12: protoStr = "TLSv1.2"
-        case .TLSv11: protoStr = "TLSv1.1"
-        case .TLSv10: protoStr = "TLSv1"
-        default: protoStr = "TLSv1.2"
-        }
-        if let cStr = sec_protocol_metadata_get_negotiated_protocol(secMeta) {
-            let s = String(cString: cStr)
-            if !s.isEmpty { alpnStr = s }
-        }
-    }
-    let localAddr = nwEndpointToAddress(conn.currentPath?.localEndpoint)
-    var peerAddr = nwEndpointToAddress(conn.currentPath?.remoteEndpoint)
-    if peerAddr.address.isEmpty { peerAddr = fallbackPeer }
-    return ChamoisTLSConnectionInfo(
-        protocolVersion: protoStr,
-        alpnProtocol: alpnStr,
-        authorized: verifyState.authorized,
-        authorizationError: verifyState.authError,
-        peerSubject: verifyState.peerSubject,
-        peerIssuer: verifyState.peerIssuer,
-        localAddress: localAddr,
-        peerAddress: peerAddr
-    )
 }
 
 public final class ChamoisTLSConnection: @unchecked Sendable {
-    private let conn: NWConnection
-    private let queue: DispatchQueue
-    private let cond = NSCondition()
-    private var rxBuf: [UInt8] = []
-    private var rxHead: Int = 0
-    private var rxEOF: Bool = false
-    private var rxError: String? = nil
-    private var closed: Bool = false
-    private var readLoopStarted: Bool = false
+    /// What the check of the certificate of the other side found.
+    private struct Verification: Sendable {
+        var authorized = false
+        var error: String?
+        var subject: String?
+        var issuer: String?
+    }
+
+    private let connection: NetworkObject
+    private let condition = HostCondition()
+    private var received: [UInt8] = []
+    private var receivedStart = 0
+    private var isAtEnd = false
+    private var receiveError: String?
+    private var closed = false
     public private(set) var info: ChamoisTLSConnectionInfo
 
-    fileprivate init(conn: NWConnection, queue: DispatchQueue, info: ChamoisTLSConnectionInfo) {
-        self.conn = conn
-        self.queue = queue
+    private init(connection: NetworkObject, info: ChamoisTLSConnectionInfo) {
+        self.connection = connection
         self.info = info
-        startReceiving()
+        receive()
     }
 
     public static func connect(options: ChamoisTLSClientOptions) throws -> ChamoisTLSConnection {
-        let queue = DispatchQueue(label: "chamois.tls.client.\(UUID().uuidString)")
-        let tcpOpts = NWProtocolTCP.Options()
-        tcpOpts.noDelay = true
-        let tlsOpts = NWProtocolTLS.Options()
-        let secOpts = tlsOpts.securityProtocolOptions
-
-        let sni = options.serverName ?? options.host
-        if !sni.isEmpty && !isIPLiteral(sni) {
-            sni.withCString { sec_protocol_options_set_tls_server_name(secOpts, $0) }
+        guard options.port > 0 else { throw ChamoisTLSError(code: "EINVAL", message: "Invalid port \(options.port)") }
+        var identity: NetworkObject?
+        if options.pfxBytes != nil || (options.certBytes != nil && options.keyBytes != nil) {
+            identity = NetworkObject(try AppleDER.importIdentity(
+                cert: options.certBytes, key: options.keyBytes, pfx: options.pfxBytes, passphrase: options.passphrase))
         }
-        for alpn in options.alpnProtocols where !alpn.isEmpty {
-            alpn.withCString { sec_protocol_options_add_tls_application_protocol(secOpts, $0) }
-        }
-        if options.pfx != nil || (options.certPEM != nil && options.keyPEM != nil) {
-            let (secId, _) = try AppleDER.importSecIdentity(
-                certPEM: options.certPEM,
-                keyPEM: options.keyPEM,
-                pfx: options.pfx,
-                passphrase: options.passphrase
-            )
-            sec_protocol_options_set_local_identity(secOpts, secId)
-        }
+        let name = options.serverName ?? options.host
+        let rejectsUnauthorized = options.rejectUnauthorized
+        let verification = ChamoisLock(initialState: Verification())
+        let connection = NetworkObject(AppleDER.withOptions(
+            host: options.host, port: options.port, serverName: name.isEmpty || isIPLiteral(name) ? nil : name,
+            alpn: options.alpnProtocols, identity: identity?.handle, ca: options.caBytes,
+            requiresPeerCertificate: false, rejectsUnauthorized: rejectsUnauthorized
+        ) { options in
+            ch_nw_connection_create(options, "chamois.tls.verify") { authorized, error, subject, issuer in
+                let result = Verification(
+                    authorized: authorized != 0, error: error.map { String(cString: $0) },
+                    subject: subject.map { String(cString: $0) }, issuer: issuer.map { String(cString: $0) })
+                verification.withLock { $0 = result }
+            }
+        })
 
-        let caCerts = AppleDER.parseCACertificates(options.caPEM)
-        let rejectUnauthorized = options.rejectUnauthorized
-        let verifyBox = ChamoisLock<(authorized: Bool, authError: String?, peerSubject: String?, peerIssuer: String?)>(
-            initialState: (false, nil, nil, nil)
-        )
-
-        sec_protocol_options_set_verify_block(secOpts, { _, secTrust, complete in
-            let trust = sec_trust_copy_ref(secTrust).takeRetainedValue()
-            var subj: String? = nil
-            var iss: String? = nil
-            if let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], let leaf = chain.first {
-                subj = SecCertificateCopySubjectSummary(leaf) as String?
-                if chain.count > 1 {
-                    iss = SecCertificateCopySubjectSummary(chain[1]) as String?
+        // nil is a complete handshake.
+        let handshake = NetworkResult<ChamoisTLSError?>()
+        ch_nw_connection_start(connection.handle, "chamois.tls.client") { state, error in
+            let error = NetworkError(error)
+            switch Int(state) {
+            case CH_NW_STATE_READY: handshake.set(nil)
+            case CH_NW_STATE_FAILED:
+                if rejectsUnauthorized, let reason = verification.withLock({ $0.error }) {
+                    handshake.set(ChamoisTLSError(code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE", message: reason))
                 } else {
-                    iss = subj
+                    handshake.set(error?.tlsError(defaultCode: "ECONNREFUSED") ?? ChamoisTLSError(code: "ECONNREFUSED", message: "connect ECONNREFUSED"))
                 }
-            }
-            if !caCerts.isEmpty {
-                SecTrustSetAnchorCertificates(trust, caCerts as CFArray)
-                SecTrustSetAnchorCertificatesOnly(trust, true)
-            }
-            var cfErr: CFError?
-            let ok = SecTrustEvaluateWithError(trust, &cfErr)
-            let errStr: String? = ok ? nil : (cfErr?.localizedDescription ?? "CERT_UNTRUSTED")
-            verifyBox.withLock { s in
-                s.authorized = ok
-                s.authError = errStr
-                s.peerSubject = subj
-                s.peerIssuer = iss
-            }
-            complete(rejectUnauthorized ? ok : true)
-        }, queue)
-
-        let params = NWParameters(tls: tlsOpts, tcp: tcpOpts)
-        guard let nwPort = NWEndpoint.Port(rawValue: options.port) else {
-            throw ChamoisTLSError(code: "EINVAL", message: "Invalid port \(options.port)")
-        }
-        let conn = NWConnection(host: NWEndpoint.Host(options.host), port: nwPort, using: params)
-        let sem = DispatchSemaphore(value: 0)
-        let handshakeRes = ChamoisLock<(done: Bool, error: ChamoisTLSError?)>(initialState: (false, nil))
-
-        conn.stateUpdateHandler = { state in
-            switch state {
-            case .ready:
-                let first = handshakeRes.withLock { s -> Bool in
-                    guard !s.done else { return false }
-                    s.done = true
-                    return true
+            case CH_NW_STATE_WAITING:
+                // Network.framework waits for a different network. The runtime reports the first error.
+                guard let error else { return }
+                if error.isDNS || [ECONNREFUSED, EHOSTUNREACH, ENETUNREACH].contains(error.errno) {
+                    handshake.set(error.tlsError(defaultCode: "ECONNREFUSED"))
+                } else if error.isTLS {
+                    handshake.set(ChamoisTLSError(code: "ERR_TLS_HANDSHAKE", message: verification.withLock { $0.error } ?? error.message))
                 }
-                if first { sem.signal() }
-            case .failed(let err):
-                let first = handshakeRes.withLock { s -> Bool in
-                    guard !s.done else { return false }
-                    s.done = true
-                    let vErr = verifyBox.withLock { $0.authError }
-                    if let vErr, rejectUnauthorized {
-                        s.error = ChamoisTLSError(code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE", message: vErr)
-                    } else {
-                        s.error = Self.mapNWError(err, defaultCode: "ECONNREFUSED")
-                    }
-                    return true
-                }
-                if first { sem.signal() }
-            case .waiting(let err):
-                // Fail fast on immediate POSIX refusal / DNS failure during connect rather than hanging forever.
-                if case .posix(let pErr) = err, (pErr == .ECONNREFUSED || pErr == .EHOSTUNREACH || pErr == .ENETUNREACH) {
-                    let first = handshakeRes.withLock { s -> Bool in
-                        guard !s.done else { return false }
-                        s.done = true
-                        s.error = Self.mapNWError(err, defaultCode: "ECONNREFUSED")
-                        return true
-                    }
-                    if first {
-                        conn.cancel()
-                        sem.signal()
-                    }
-                } else if case .dns(_) = err {
-                    let first = handshakeRes.withLock { s -> Bool in
-                        guard !s.done else { return false }
-                        s.done = true
-                        s.error = ChamoisTLSError(code: "ENOTFOUND", message: err.localizedDescription)
-                        return true
-                    }
-                    if first {
-                        conn.cancel()
-                        sem.signal()
-                    }
-                } else if case .tls(_) = err {
-                    let first = handshakeRes.withLock { s -> Bool in
-                        guard !s.done else { return false }
-                        s.done = true
-                        let vErr = verifyBox.withLock { $0.authError }
-                        s.error = ChamoisTLSError(code: "ERR_TLS_HANDSHAKE", message: vErr ?? err.localizedDescription)
-                        return true
-                    }
-                    if first {
-                        conn.cancel()
-                        sem.signal()
-                    }
-                }
-            case .cancelled:
-                let first = handshakeRes.withLock { s -> Bool in
-                    guard !s.done else { return false }
-                    s.done = true
-                    s.error = ChamoisTLSError(code: "ECONNRESET", message: "TLS connection cancelled")
-                    return true
-                }
-                if first { sem.signal() }
-            default:
-                break
+            case CH_NW_STATE_CANCELLED: handshake.set(ChamoisTLSError(code: "ECONNRESET", message: "TLS connection cancelled"))
+            default: break
             }
         }
-        conn.start(queue: queue)
-
-        let waitResult: DispatchTimeoutResult
-        if options.timeoutMs > 0 {
-            waitResult = sem.wait(timeout: .now() + .milliseconds(Int(options.timeoutMs)))
-        } else {
-            sem.wait()
-            waitResult = .success
-        }
-        if waitResult == .timedOut {
-            conn.cancel()
+        guard let result = handshake.wait(milliseconds: options.timeoutMs) else {
+            ch_nw_connection_cancel(connection.handle)
             throw ChamoisTLSError(code: "ETIMEDOUT", message: "TLS connect timed out")
         }
-        if let err = handshakeRes.withLock({ $0.error }) {
-            conn.cancel()
-            throw err
+        if let error = result {
+            ch_nw_connection_cancel(connection.handle)
+            throw error
         }
-
-        let vSnap = verifyBox.withLock { $0 }
-        let fallbackPeer = ChamoisTLSAddress(
-            address: options.host,
-            port: Int(options.port),
-            family: options.host.contains(":") ? "IPv6" : "IPv4"
-        )
-        let info = extractTLSProtocolInfo(from: conn, verifyState: vSnap, fallbackPeer: fallbackPeer)
-        return ChamoisTLSConnection(conn: conn, queue: queue, info: info)
+        let peer = ChamoisTLSAddress(address: options.host, port: Int(options.port), family: options.host.contains(":") ? "IPv6" : "IPv4")
+        return ChamoisTLSConnection(connection: connection, info: information(of: connection, verification.withLock { $0 }, peer: peer))
     }
 
-    fileprivate static func mapNWError(_ err: NWError, defaultCode: String) -> ChamoisTLSError {
-        switch err {
-        case .posix(let code):
-            switch code {
-            case .ECONNREFUSED: return ChamoisTLSError(code: "ECONNREFUSED", message: "connect ECONNREFUSED")
-            case .ECONNRESET: return ChamoisTLSError(code: "ECONNRESET", message: "ECONNRESET")
-            case .ETIMEDOUT: return ChamoisTLSError(code: "ETIMEDOUT", message: "ETIMEDOUT")
-            case .EADDRINUSE: return ChamoisTLSError(code: "EADDRINUSE", message: "EADDRINUSE")
-            case .EPIPE: return ChamoisTLSError(code: "EPIPE", message: "EPIPE")
-            default: return ChamoisTLSError(code: defaultCode, message: err.localizedDescription)
+    /// The connection of a client that a server accepted, after its handshake.
+    fileprivate static func accept(_ connection: NetworkObject) -> Result<ChamoisTLSConnection, ChamoisTLSError> {
+        let handshake = NetworkResult<ChamoisTLSError?>()
+        ch_nw_connection_start(connection.handle, "chamois.tls.accepted") { state, error in
+            switch Int(state) {
+            case CH_NW_STATE_READY: handshake.set(nil)
+            case CH_NW_STATE_FAILED:
+                handshake.set(NetworkError(error)?.tlsError(defaultCode: "ERR_TLS_HANDSHAKE") ?? ChamoisTLSError(code: "ERR_TLS_HANDSHAKE", message: "TLS server handshake failed"))
+            case CH_NW_STATE_CANCELLED: handshake.set(ChamoisTLSError(code: "ECONNRESET", message: "TLS server handshake cancelled"))
+            default: break
             }
-        case .dns(_):
-            return ChamoisTLSError(code: "ENOTFOUND", message: err.localizedDescription)
-        case .tls(let osStatus):
-            return ChamoisTLSError(code: "ERR_TLS_HANDSHAKE", message: "TLS error (\(osStatus)): \(err.localizedDescription)")
-        default:
-            return ChamoisTLSError(code: defaultCode, message: err.localizedDescription)
         }
+        let result = handshake.wait(milliseconds: 30_000)
+        if let error = result ?? ChamoisTLSError(code: "ETIMEDOUT", message: "TLS server handshake timed out") {
+            ch_nw_connection_cancel(connection.handle)
+            return .failure(error)
+        }
+        let peer = ChamoisTLSAddress(address: "127.0.0.1", port: 0, family: "IPv4")
+        return .success(ChamoisTLSConnection(connection: connection, info: information(of: connection, Verification(authorized: true), peer: peer)))
     }
 
-    private func startReceiving() {
-        cond.lock()
-        guard !readLoopStarted else { cond.unlock(); return }
-        readLoopStarted = true
-        cond.unlock()
-        scheduleReceive()
+    private static func information(of connection: NetworkObject, _ verification: Verification, peer: ChamoisTLSAddress) -> ChamoisTLSConnectionInfo {
+        var info = ChTlsConnInfo()
+        var local = ChTcpAddrInfo()
+        var remote = ChTcpAddrInfo()
+        ch_nw_connection_info(connection.handle, &info, &local, &remote)
+        let alpn = cStringFromTuple(info.alpn)
+        let remoteAddress = cAddrToTLSAddr(remote)
+        return ChamoisTLSConnectionInfo(
+            protocolVersion: cStringFromTuple(info.protocol),
+            alpnProtocol: alpn.isEmpty ? nil : alpn,
+            authorized: verification.authorized,
+            authorizationError: verification.error,
+            peerSubject: verification.subject,
+            peerIssuer: verification.issuer,
+            localAddress: cAddrToTLSAddr(local),
+            peerAddress: remoteAddress.address.isEmpty ? peer : remoteAddress)
     }
 
-    private func scheduleReceive() {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+    private func receive() {
+        ch_nw_connection_receive(connection.handle, 65536) { [weak self] bytes, length, isLast, error in
             guard let self else { return }
-            var shouldContinue = false
-            self.cond.lock()
-            if let data, !data.isEmpty {
-                self.rxBuf.append(contentsOf: data)
-            }
-            if isComplete {
-                self.rxEOF = true
-            } else if let error {
-                if !self.closed {
-                    self.rxError = error.localizedDescription
+            let continues = condition.withLock {
+                received.append(contentsOf: UnsafeBufferPointer(start: bytes, count: length))
+                if isLast != 0 {
+                    isAtEnd = true
+                } else if let error = NetworkError(error) {
+                    if !closed { receiveError = error.message }
+                    isAtEnd = true
                 }
-                self.rxEOF = true
-            } else if !self.closed {
-                shouldContinue = true
+                condition.broadcast()
+                return !isAtEnd && !closed
             }
-            self.cond.broadcast()
-            self.cond.unlock()
-            if shouldContinue {
-                self.scheduleReceive()
-            }
+            if continues { receive() }
         }
     }
 
     /// Returns 1 if readable (or EOF), 0 on timeout, -1 on error/closed.
     public func waitReadable(timeoutMs: Int32) -> Int32 {
-        cond.lock()
-        defer { cond.unlock() }
-        if rxHead < rxBuf.count || rxEOF { return 1 }
-        if closed { return -1 }
-        if timeoutMs <= 0 { return 0 }
-        let deadline = Date(timeIntervalSinceNow: Double(timeoutMs) / 1000.0)
-        _ = cond.wait(until: deadline)
-        if rxHead < rxBuf.count || rxEOF { return 1 }
-        if closed { return -1 }
-        return 0
+        condition.withLock {
+            func state() -> Int32 { receivedStart < received.count || isAtEnd ? 1 : closed ? -1 : 0 }
+            if state() == 0, timeoutMs > 0 { _ = condition.wait(nanoseconds: UInt64(timeoutMs) * 1_000_000) }
+            return state()
+        }
     }
 
     /// Reads up to `maxBytes`. Returns empty array on clean EOF, throws on error.
     public func read(maxBytes: Int = 65536) throws -> [UInt8] {
-        cond.lock()
-        while rxHead >= rxBuf.count && !rxEOF && !closed && rxError == nil {
-            cond.wait()
-        }
-        if rxHead < rxBuf.count {
-            let avail = rxBuf.count - rxHead
-            let take = min(avail, maxBytes)
-            let slice = Array(rxBuf[rxHead..<(rxHead + take)])
-            rxHead += take
-            if rxHead == rxBuf.count {
-                rxBuf.removeAll(keepingCapacity: true)
-                rxHead = 0
-            } else if rxHead > 65536 {
-                rxBuf.removeFirst(rxHead)
-                rxHead = 0
+        try condition.withLock {
+            while receivedStart >= received.count && !isAtEnd && !closed { condition.wait() }
+            if receivedStart < received.count {
+                let end = min(received.count, receivedStart + maxBytes)
+                let bytes = Array(received[receivedStart..<end])
+                receivedStart = end
+                if end == received.count {
+                    received.removeAll(keepingCapacity: true)
+                    receivedStart = 0
+                } else if end > 65536 {
+                    received.removeFirst(end)
+                    receivedStart = 0
+                }
+                return bytes
             }
-            cond.unlock()
-            return slice
+            if let receiveError, !closed { throw ChamoisTLSError(code: "ECONNRESET", message: receiveError) }
+            return []
         }
-        let err = rxError
-        let wasClosed = closed
-        cond.unlock()
-        if let err, !wasClosed {
-            throw ChamoisTLSError(code: "ECONNRESET", message: err)
-        }
-        return []
     }
 
     public func writeAll(_ bytes: [UInt8]) throws {
         if bytes.isEmpty { return }
-        cond.lock()
-        let isClosed = closed
-        cond.unlock()
-        if isClosed {
-            throw ChamoisTLSError(code: "EPIPE", message: "write EPIPE")
+        if condition.withLock({ closed }) { throw ChamoisTLSError(code: "EPIPE", message: "write EPIPE") }
+        let sent = NetworkResult<ChamoisTLSError?>()
+        bytes.withUnsafeBufferPointer { bytes in
+            ch_nw_connection_send(connection.handle, bytes.baseAddress, bytes.count, 0) { sent.set(NetworkError($0)?.tlsError(defaultCode: "EPIPE")) }
         }
-        let sem = DispatchSemaphore(value: 0)
-        let errBox = ChamoisLock<NWError?>(initialState: nil)
-        conn.send(content: Data(bytes), completion: .contentProcessed { err in
-            if let err { errBox.withLock { $0 = err } }
-            sem.signal()
-        })
-        sem.wait()
-        if let err = errBox.withLock({ $0 }) {
-            throw Self.mapNWError(err, defaultCode: "EPIPE")
-        }
+        if let error = sent.wait() ?? nil { throw error }
     }
 
     public func shutdownWrite() {
-        let sem = DispatchSemaphore(value: 0)
-        conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
-            sem.signal()
-        })
-        _ = sem.wait(timeout: .now() + .milliseconds(500))
+        let sent = NetworkResult<Bool>()
+        ch_nw_connection_send(connection.handle, nil, 0, 1) { _ in sent.set(true) }
+        _ = sent.wait(milliseconds: 500)
     }
 
-    public func setNoDelay(_ enable: Bool) {
-        _ = enable // Configured via NWProtocolTCP.Options.noDelay = true at creation
-    }
+    /// The connections of Network.framework always have this option.
+    public func setNoDelay(_ enable: Bool) {}
 
-    public func setKeepAlive(_ enable: Bool) {
-        _ = enable
-    }
+    public func setKeepAlive(_ enable: Bool) {}
 
     public func close() {
-        cond.lock()
-        let already = closed
-        closed = true
-        cond.broadcast()
-        cond.unlock()
-        if !already {
-            conn.cancel()
+        let isFirst = condition.withLock {
+            defer { closed = true }
+            condition.broadcast()
+            return !closed
         }
+        if isFirst { ch_nw_connection_cancel(connection.handle) }
     }
 }
 
 public final class ChamoisTLSServer: @unchecked Sendable {
-    private let listener: NWListener
-    private let queue: DispatchQueue
-    private let cond = NSCondition()
-    private var pendingConns: [NWConnection] = []
-    private var closed: Bool = false
+    /// The connections that wait for `acceptNext`.
+    private final class Queue: @unchecked Sendable {
+        let condition = HostCondition()
+        var connections: [NetworkObject] = []
+        var closed = false
+    }
+
+    private let listener: NetworkObject
+    private let queue: Queue
     public let localAddress: ChamoisTLSAddress
 
-    private init(listener: NWListener, queue: DispatchQueue, localAddress: ChamoisTLSAddress) {
+    private init(listener: NetworkObject, queue: Queue, localAddress: ChamoisTLSAddress) {
         self.listener = listener
         self.queue = queue
         self.localAddress = localAddress
     }
 
     public static func listen(options: ChamoisTLSServerOptions) throws -> ChamoisTLSServer {
-        let (secId, _) = try AppleDER.importSecIdentity(
-            certPEM: options.certPEM,
-            keyPEM: options.keyPEM,
-            pfx: options.pfx,
-            passphrase: options.passphrase
-        )
-        let queue = DispatchQueue(label: "chamois.tls.server.\(UUID().uuidString)")
-        let tcpOpts = NWProtocolTCP.Options()
-        tcpOpts.noDelay = true
-        let tlsOpts = NWProtocolTLS.Options()
-        let secOpts = tlsOpts.securityProtocolOptions
-        sec_protocol_options_set_local_identity(secOpts, secId)
-        for alpn in options.alpnProtocols where !alpn.isEmpty {
-            alpn.withCString { sec_protocol_options_add_tls_application_protocol(secOpts, $0) }
-        }
-        if options.requestCert {
-            sec_protocol_options_set_peer_authentication_required(secOpts, options.rejectUnauthorized)
-        }
+        let identity = NetworkObject(try AppleDER.importIdentity(
+            cert: options.certBytes, key: options.keyBytes, pfx: options.pfxBytes, passphrase: options.passphrase))
+        let host = options.host ?? "0.0.0.0"
+        let isAnyHost = host.isEmpty || host == "0.0.0.0" || host == "::"
+        let created = AppleDER.withOptions(
+            host: isAnyHost ? nil : host, port: options.port, serverName: nil, alpn: options.alpnProtocols, identity: identity.handle, ca: nil,
+            requiresPeerCertificate: options.requestCert, rejectsUnauthorized: options.rejectUnauthorized
+        ) { ch_nw_listener_create($0) }
+        guard let created else { throw ChamoisTLSError(code: "EINVAL", message: "Invalid address \(host):\(options.port)") }
+        let listener = NetworkObject(created)
 
-        let params = NWParameters(tls: tlsOpts, tcp: tcpOpts)
-        params.allowLocalEndpointReuse = true
-        let bindHost = options.host ?? "0.0.0.0"
-        let nwPort: NWEndpoint.Port = options.port == 0 ? .any : (NWEndpoint.Port(rawValue: options.port) ?? .any)
-        if let h = options.host, !h.isEmpty, h != "0.0.0.0", h != "::" {
-            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(h), port: nwPort)
-        }
-
-        let listener: NWListener
-        if params.requiredLocalEndpoint != nil {
-            listener = try NWListener(using: params)
-        } else if options.port > 0, let p = NWEndpoint.Port(rawValue: options.port) {
-            listener = try NWListener(using: params, on: p)
-        } else {
-            listener = try NWListener(using: params)
-        }
-
-        let sem = DispatchSemaphore(value: 0)
-        let readyState = ChamoisLock<(done: Bool, port: UInt16, error: ChamoisTLSError?)>(initialState: (false, 0, nil))
-
-        listener.stateUpdateHandler = { state in
-            switch state {
-            case .ready:
-                let p = listener.port?.rawValue ?? options.port
-                let first = readyState.withLock { s -> Bool in
-                    guard !s.done else { return false }
-                    s.done = true
-                    s.port = p
-                    return true
-                }
-                if first { sem.signal() }
-            case .failed(let err):
-                let first = readyState.withLock { s -> Bool in
-                    guard !s.done else { return false }
-                    s.done = true
-                    s.error = ChamoisTLSConnection.mapNWError(err, defaultCode: "EADDRINUSE")
-                    return true
-                }
-                if first { sem.signal() }
-            case .cancelled:
-                let first = readyState.withLock { s -> Bool in
-                    guard !s.done else { return false }
-                    s.done = true
-                    s.error = ChamoisTLSError(code: "ECANCELED", message: "Listener cancelled")
-                    return true
-                }
-                if first { sem.signal() }
-            default:
-                break
+        let queue = Queue()
+        let port = options.port
+        let ready = NetworkResult<Result<UInt16, ChamoisTLSError>>()
+        ch_nw_listener_start(listener.handle, "chamois.tls.server", { state, boundPort, error in
+            switch Int(state) {
+            case CH_NW_STATE_READY: ready.set(.success(boundPort == 0 ? port : boundPort))
+            case CH_NW_STATE_FAILED:
+                ready.set(.failure(NetworkError(error)?.tlsError(defaultCode: "EADDRINUSE") ?? ChamoisTLSError(code: "EADDRINUSE", message: "EADDRINUSE")))
+            case CH_NW_STATE_CANCELLED: ready.set(.failure(ChamoisTLSError(code: "ECANCELED", message: "Listener cancelled")))
+            default: break
             }
-        }
-
-        let family = bindHost.contains(":") ? "IPv6" : "IPv4"
-        let serverBox = ChamoisLock<ChamoisTLSServer?>(initialState: nil)
-        let earlyConns = ChamoisLock<[NWConnection]>(initialState: [])
-
-        listener.newConnectionHandler = { conn in
-            if let srv = serverBox.withLock({ $0 }) {
-                srv.enqueueAccepted(conn)
-            } else {
-                earlyConns.withLock { $0.append(conn) }
+        }, { connection in
+            let connection = NetworkObject(connection!)
+            let isClosed = queue.condition.withLock {
+                if !queue.closed { queue.connections.append(connection) }
+                queue.condition.signal()
+                return queue.closed
             }
+            if isClosed { ch_nw_connection_cancel(connection.handle) }
+        })
+        switch ready.wait()! {
+        case .success(let port):
+            let address = ChamoisTLSAddress(address: host, port: Int(port), family: host.contains(":") ? "IPv6" : "IPv4")
+            return ChamoisTLSServer(listener: listener, queue: queue, localAddress: address)
+        case .failure(let error):
+            ch_nw_listener_cancel(listener.handle)
+            throw error
         }
-
-        listener.start(queue: queue)
-        sem.wait()
-
-        let snap = readyState.withLock { $0 }
-        if let err = snap.error {
-            listener.cancel()
-            throw err
-        }
-
-        let localAddr = ChamoisTLSAddress(address: bindHost, port: Int(snap.port), family: family)
-        let server = ChamoisTLSServer(listener: listener, queue: queue, localAddress: localAddr)
-        serverBox.withLock { $0 = server }
-        let queued = earlyConns.withLock { list -> [NWConnection] in
-            let c = list
-            list.removeAll()
-            return c
-        }
-        for c in queued {
-            server.enqueueAccepted(c)
-        }
-        return server
-    }
-
-    private func enqueueAccepted(_ conn: NWConnection) {
-        cond.lock()
-        if closed {
-            cond.unlock()
-            conn.cancel()
-            return
-        }
-        pendingConns.append(conn)
-        cond.signal()
-        cond.unlock()
     }
 
     /// Blocks until a new client connects (completing its TLS handshake) or the server is closed.
     /// Returns `nil` when closed.
     public func acceptNext() -> Result<ChamoisTLSConnection, ChamoisTLSError>? {
-        while true {
-            cond.lock()
-            while pendingConns.isEmpty && !closed {
-                cond.wait()
-            }
-            if closed && pendingConns.isEmpty {
-                cond.unlock()
-                return nil
-            }
-            let rawConn = pendingConns.removeFirst()
-            cond.unlock()
-
-            let connQueue = DispatchQueue(label: "chamois.tls.accepted.\(UUID().uuidString)")
-            let sem = DispatchSemaphore(value: 0)
-            let hs = ChamoisLock<(done: Bool, error: ChamoisTLSError?)>(initialState: (false, nil))
-            rawConn.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    let first = hs.withLock { s -> Bool in
-                        guard !s.done else { return false }
-                        s.done = true
-                        return true
-                    }
-                    if first { sem.signal() }
-                case .failed(let err):
-                    let first = hs.withLock { s -> Bool in
-                        guard !s.done else { return false }
-                        s.done = true
-                        s.error = ChamoisTLSConnection.mapNWError(err, defaultCode: "ERR_TLS_HANDSHAKE")
-                        return true
-                    }
-                    if first { sem.signal() }
-                case .cancelled:
-                    let first = hs.withLock { s -> Bool in
-                        guard !s.done else { return false }
-                        s.done = true
-                        s.error = ChamoisTLSError(code: "ECONNRESET", message: "TLS server handshake cancelled")
-                        return true
-                    }
-                    if first { sem.signal() }
-                default:
-                    break
-                }
-            }
-            rawConn.start(queue: connQueue)
-            _ = sem.wait(timeout: .now() + .seconds(30))
-
-            if let err = hs.withLock({ $0.error }) {
-                rawConn.cancel()
-                return .failure(err)
-            }
-            if !hs.withLock({ $0.done }) {
-                rawConn.cancel()
-                return .failure(ChamoisTLSError(code: "ETIMEDOUT", message: "TLS server handshake timed out"))
-            }
-
-            let info = extractTLSProtocolInfo(
-                from: rawConn,
-                verifyState: (true, nil, nil, nil),
-                fallbackPeer: ChamoisTLSAddress(address: "127.0.0.1", port: 0, family: "IPv4")
-            )
-            return .success(ChamoisTLSConnection(conn: rawConn, queue: connQueue, info: info))
+        let connection: NetworkObject? = queue.condition.withLock {
+            while queue.connections.isEmpty && !queue.closed { queue.condition.wait() }
+            return queue.connections.isEmpty ? nil : queue.connections.removeFirst()
         }
+        return connection.map { ChamoisTLSConnection.accept($0) }
     }
 
     public func close() {
-        cond.lock()
-        let already = closed
-        closed = true
-        let pending = pendingConns
-        pendingConns.removeAll()
-        cond.broadcast()
-        cond.unlock()
-        for c in pending { c.cancel() }
-        if !already {
-            listener.cancel()
+        let (isFirst, waiting) = queue.condition.withLock {
+            defer {
+                queue.closed = true
+                queue.connections.removeAll()
+                queue.condition.broadcast()
+            }
+            return (!queue.closed, queue.connections)
         }
+        for connection in waiting { ch_nw_connection_cancel(connection.handle) }
+        if isFirst { ch_nw_listener_cancel(listener.handle) }
     }
 }
 
 #else
 
 // MARK: - Linux (OpenSSL dlopen) & Windows (Schannel) Backend via CChamoisABI/TLS.c
-
-private func cStringFromTuple<T>(_ tuple: T) -> String {
-    var copy = tuple
-    return withUnsafeBytes(of: &copy) { raw in
-        guard let base = raw.baseAddress else { return "" }
-        let cPtr = base.assumingMemoryBound(to: CChar.self)
-        return String(cString: cPtr)
-    }
-}
-
-private func cAddrToTLSAddr(_ info: ChTcpAddrInfo) -> ChamoisTLSAddress {
-    let addr = cStringFromTuple(info.address)
-    let fam = info.family == 6 ? "IPv6" : "IPv4"
-    return ChamoisTLSAddress(address: addr, port: Int(info.port), family: fam)
-}
 
 private func cTlsInfoToSwift(
     _ info: ChTlsConnInfo,
@@ -1239,9 +996,9 @@ public final class ChamoisTLSConnection: @unchecked Sendable {
         var cInfo = ChTlsConnInfo()
         var tlsErr = [CChar](repeating: 0, count: 256)
 
-        let connPtr: OpaquePointer? = withOptionalBytes(options.caPEM) { caPtr, caLen in
-            withOptionalBytes(options.certPEM) { certPtr, certLen in
-                withOptionalBytes(options.keyPEM) { keyPtr, keyLen in
+        let connPtr: OpaquePointer? = withOptionalBytes(options.caBytes) { caPtr, caLen in
+            withOptionalBytes(options.certBytes) { certPtr, certLen in
+                withOptionalBytes(options.keyBytes) { keyPtr, keyLen in
                     alpnWire.withUnsafeBufferPointer { aBuf in
                         tlsErr.withUnsafeMutableBufferPointer { eBuf in
                             sni.withCString { sniCStr in
@@ -1364,9 +1121,9 @@ public final class ChamoisTLSServer: @unchecked Sendable {
     public static func listen(options: ChamoisTLSServerOptions) throws -> ChamoisTLSServer {
         let alpnWire = encodeALPNWire(options.alpnProtocols)
         var tlsErr = [CChar](repeating: 0, count: 256)
-        let ctxPtr: OpaquePointer? = withOptionalBytes(options.certPEM) { certPtr, certLen in
-            withOptionalBytes(options.keyPEM) { keyPtr, keyLen in
-                withOptionalBytes(options.caPEM) { caPtr, caLen in
+        let ctxPtr: OpaquePointer? = withOptionalBytes(options.certBytes) { certPtr, certLen in
+            withOptionalBytes(options.keyBytes) { keyPtr, keyLen in
+                withOptionalBytes(options.caBytes) { caPtr, caLen in
                     alpnWire.withUnsafeBufferPointer { aBuf in
                         tlsErr.withUnsafeMutableBufferPointer { eBuf in
                             ch_tls_server_ctx_create(
@@ -1478,7 +1235,7 @@ public final class ChamoisTLSServer: @unchecked Sendable {
     }
 }
 
-private func withOptionalBytes<R>(_ data: Data?, _ body: (UnsafePointer<UInt8>?, Int) -> R) -> R {
+private func withOptionalBytes<R>(_ data: [UInt8]?, _ body: (UnsafePointer<UInt8>?, Int) -> R) -> R {
     guard let data, !data.isEmpty else { return body(nil, 0) }
     return data.withUnsafeBytes { raw in
         body(raw.bindMemory(to: UInt8.self).baseAddress, data.count)

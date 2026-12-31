@@ -1,5 +1,5 @@
 import Chamois
-import Foundation
+@_spi(ChamoisInternal) import ChamoisCore
 
 /// Installs private (non-global) inspection and safe Tab-completion helpers on a REPL `JSVM`.
 final class REPLInspector {
@@ -587,7 +587,7 @@ final class REPLInspector {
         let full = format(value, useColor: false)
         let flattened = full
             .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .map { $0.trimmedSpaces() }
             .joined(separator: " ")
         let limit = max(16, maxWidth)
         let clipped: String
@@ -724,12 +724,10 @@ final class REPLInspector {
     }
 
     private func completeFilePaths(prefix: String) -> [REPLCompletionItem] {
-        let fm = FileManager.default
         let expanded: String
         let tildePrefix: String
         if prefix.hasPrefix("~/") {
-            let env = ProcessInfo.processInfo.environment
-            let home = env["HOME"] ?? env["USERPROFILE"] ?? fm.homeDirectoryForCurrentUser.path
+            let home = HostEnvironment["HOME"] ?? HostEnvironment["USERPROFILE"] ?? HostFiles.homeDirectory
             expanded = home + String(prefix.dropFirst())
             tildePrefix = "~/"
         } else {
@@ -753,19 +751,17 @@ final class REPLInspector {
             basePrefix = expanded
             displayDir = ""
         }
-        guard let entries = try? fm.contentsOfDirectory(atPath: dirPath) else { return [] }
+        guard let entries = try? HostFiles.list(dirPath) else { return [] }
         var out: [REPLCompletionItem] = []
-        for entry in entries.sorted() {
+        for entry in entries {
             if entry.hasPrefix(".") && !basePrefix.hasPrefix(".") { continue }
             guard entry.hasPrefix(basePrefix) else { continue }
             let fullPath = (dirPath == ".") ? entry : (dirPath + entry)
-            var isDir: ObjCBool = false
-            let exists = fm.fileExists(atPath: fullPath, isDirectory: &isDir)
-            let suffix = (exists && isDir.boolValue) ? "/" : ""
+            let isDirectory = HostFiles.isDirectory(fullPath)
             out.append(REPLCompletionItem(
-                text: displayDir + entry + suffix,
+                text: displayDir + entry + (isDirectory ? "/" : ""),
                 kind: .file,
-                detail: (exists && isDir.boolValue) ? "dir" : "file"
+                detail: isDirectory ? "dir" : "file"
             ))
             if out.count >= 40 { break }
         }

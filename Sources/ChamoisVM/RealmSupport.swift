@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 /// Identifies a standard ECMAScript intrinsic prototype for cross-realm
 /// `GetPrototypeFromConstructor` (ES 10.1.14) fallback lookups.

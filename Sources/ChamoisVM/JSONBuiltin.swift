@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 extension JSVM {
     private static func recoverJsonVM(_ state: UnsafeMutablePointer<ChVmState>?) -> JSVM {

@@ -1,4 +1,3 @@
-import Foundation
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -8,6 +7,7 @@ import Musl
 #elseif canImport(Android)
 import Android
 #endif
+@_spi(ChamoisInternal) import ChamoisCore
 
 enum REPLReadResult {
     case line(String)
@@ -118,9 +118,8 @@ final class REPLEditor {
 
     var useColor: Bool {
         guard isInteractive else { return false }
-        let env = ProcessInfo.processInfo.environment
-        if env["NO_COLOR"] != nil { return false }
-        if env["TERM"] == "dumb" { return false }
+        if HostEnvironment["NO_COLOR"] != nil { return false }
+        if HostEnvironment["TERM"] == "dumb" { return false }
         return true
     }
 
@@ -128,16 +127,16 @@ final class REPLEditor {
         if let historyPath {
             self.historyPath = historyPath
         } else {
-            let envHome = ProcessInfo.processInfo.environment["HOME"] ?? ProcessInfo.processInfo.environment["USERPROFILE"]
-            let home = (envHome?.isEmpty == false) ? envHome! : FileManager.default.homeDirectoryForCurrentUser.path
-            self.historyPath = URL(fileURLWithPath: home).appendingPathComponent(".chamois_history").path
+            let envHome = HostEnvironment["HOME"] ?? HostEnvironment["USERPROFILE"]
+            let home = (envHome?.isEmpty == false) ? envHome! : HostFiles.homeDirectory
+            self.historyPath = HostPath.join(home, ".chamois_history")
         }
         self.maxHistoryEntries = maxHistoryEntries
         loadHistory()
     }
 
     func addHistory(_ entry: String) {
-        let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = entry.trimmedSpacesAndLines()
         guard !trimmed.isEmpty else { return }
         if history.last == entry { return }
         history.append(entry)
@@ -149,20 +148,20 @@ final class REPLEditor {
     func saveHistory() {
         guard isInteractive else { return }
         let encoded = history.map {
-            $0.replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\n", with: "\\n")
+            $0.replacingText("\\", with: "\\\\")
+                .replacingText("\n", with: "\\n")
         }
         let content = encoded.joined(separator: "\n") + (encoded.isEmpty ? "" : "\n")
         #if os(Windows)
-        try? content.write(toFile: historyPath, atomically: false, encoding: .utf8)
+        try? HostFiles.write(content, to: historyPath)
         #else
-        try? content.write(toFile: historyPath, atomically: true, encoding: .utf8)
+        try? HostFiles.write(content, to: historyPath, mode: .atomic)
         #endif
     }
 
     private func loadHistory() {
         guard isInteractive,
-              let content = try? String(contentsOfFile: historyPath, encoding: .utf8) else {
+              let content = try? HostFiles.readText(historyPath) else {
             return
         }
         for rawLine in content.split(separator: "\n", omittingEmptySubsequences: true) {
@@ -534,8 +533,8 @@ final class REPLEditor {
                         for mIdx in windowStart..<windowEnd {
                             let hIdx = searchMatches[mIdx]
                             let singleLine = history[hIdx]
-                                .replacingOccurrences(of: "\n", with: " ; ")
-                                .trimmingCharacters(in: .whitespaces)
+                                .replacingText("\n", with: " ; ")
+                                .trimmedSpaces()
                             let selected = (mIdx == searchMatchPos)
                             let marker = selected ? (useColor ? "\u{1B}[1;33m  > \u{1B}[0m" : "  > ") : "    "
                             let rendered = formatSearchMatch(singleLine, query: qStr, selected: selected)
@@ -551,8 +550,8 @@ final class REPLEditor {
                     for idx in windowStart..<windowEnd {
                         let item = popupItems[idx]
                         let selected = (idx == popupIndex)
-                        let badgeRaw = "[\(item.kind.rawValue)]".padding(toLength: 6, withPad: " ", startingAt: 0)
-                        let paddedName = item.text.padding(toLength: nameColW, withPad: " ", startingAt: 0)
+                        let badgeRaw = "[\(item.kind.rawValue)]".padded(to: 6)
+                        let paddedName = item.text.padded(to: nameColW)
                         let detail = item.detail ?? ""
                         let lineStr: String
                         if useColor {
@@ -693,7 +692,7 @@ final class REPLEditor {
                 if seq.count > 16 { break }
             }
             guard let final = seq.last else { return }
-            let params = String(bytes: seq.dropLast(), encoding: .ascii) ?? ""
+            let params = String(decoding: seq.dropLast(), as: UTF8.self)
 
             switch final {
             case 0x41: // Up
@@ -794,8 +793,8 @@ final class REPLEditor {
                 case "200": // Bracketed paste start
                     let pasted = readBracketedPaste()
                     var normalized = pasted
-                        .replacingOccurrences(of: "\r\n", with: "\n")
-                        .replacingOccurrences(of: "\r", with: "\n")
+                        .replacingText("\r\n", with: "\n")
+                        .replacingText("\r", with: "\n")
                     if normalized.hasSuffix("\n") {
                         normalized.removeLast()
                     }
@@ -935,7 +934,7 @@ final class REPLEditor {
                     continue
                 }
                 let text = String(buffer)
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmed = text.trimmedSpacesAndLines()
                 if trimmed.isEmpty || callbacks.isCommand(text) || callbacks.isComplete(text) {
                     render(finalizing: true)
                     return .line(text)
@@ -1209,7 +1208,7 @@ final class REPLEditor {
     private func formatSearchMatch(_ text: String, query: String, selected: Bool) -> String {
         guard useColor else { return text }
         guard !query.isEmpty,
-              let range = text.range(of: query, options: .caseInsensitive) else {
+              let range = text.firstRangeIgnoringCase(of: query) else {
             return selected ? "\u{1B}[1m\(text)\u{1B}[0m" : "\u{1B}[90m\(text)\u{1B}[0m"
         }
         let before = String(text[..<range.lowerBound])
@@ -1409,26 +1408,6 @@ final class REPLEditor {
     }
 
     private func writeOut(_ s: String) {
-        let data = Data(s.utf8)
-        #if os(Windows)
-        FileHandle.standardOutput.write(data)
-        #else
-        data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            var remaining = raw.count
-            var offset = 0
-            while remaining > 0 {
-                let n = write(STDOUT_FILENO, base.advanced(by: offset), remaining)
-                if n > 0 {
-                    offset += n
-                    remaining -= n
-                } else if n < 0 && errno == EINTR {
-                    continue
-                } else {
-                    break
-                }
-            }
-        }
-        #endif
+        HostOutput.write(s, toDescriptor: 1)
     }
 }

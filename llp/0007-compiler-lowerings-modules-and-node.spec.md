@@ -200,7 +200,7 @@ Plain `.js` and `.ts` files pre-tokenize eagerly via `Lexer.tokenize()` with zer
 
 `ModuleResolver` (`Sources/ChamoisCompile/ModuleResolver.swift`) resolves relative paths, `file://` URLs, TS/JSX extension rewrites (`.js` -> `.ts`/`.tsx`, `.jsx` -> `.tsx`, `.mjs` -> `.mts`, `.cjs` -> `.cts`), `#` subpath `"imports"`, package self-references, and ancestor `node_modules` (plus `NODE_PATH`):
 - `package.json` `"exports"` and `"imports"` MUST be parsed with the order-preserving `OrderedJSON` parser (never Foundation `JSONSerialization`) because Node.js conditional resolution depends on JSON key declaration order; unordered dictionaries can let `"default"` beat `"import"` or `"require"`.
-- Resolved paths are canonicalized via `resolvingSymlinksInPath()` so symlinked packages (`pnpm`, npm workspaces) resolve their own transitive dependencies beside their real location and share a single module instance in `JSModuleLoader`.
+- Resolved paths are real paths (`HostPath.realPath`), so symlinked packages (`pnpm`, npm workspaces) resolve their own transitive dependencies beside their real location and share a single module instance in `JSModuleLoader`.
 - `JSModuleLoader` (and convenience `JSVM.evaluateModule` / `LockedJSVM.evaluateModuleAsync`) is part of the public `Chamois` library API (with `CLIModuleLoader` in `ChamoisCLI` as a thin wrapper for CLI flags and embedded standalone bundles), supporting ESM, CommonJS, JSON, virtual in-memory modules, lazy host built-in modules (`registerBuiltinModule`), dynamic `import()`, top-level `await`, and optional C11 AOT per module.
 - `ModuleResolver.containsESModuleSyntax` performs a fast lexical top-level scan (skipping strings, templates, comments, and regexes) so minified single-line ESM bundles (such as Preact's `.module.js` without `"type": "module"`) are recognized as ESM rather than CommonJS.
 - CommonJS modules execute inside `(function(exports, require, module, __filename, __dirname) { ... })` with circular `require()` support (`module` rooted before body execution) and expose `default` plus live named getters for own enumerable `module.exports` keys to ESM importers.
@@ -227,6 +227,16 @@ Node.js standard library modules (`node:assert`, `node:assert/strict`, `node:asy
 7. **Compression:** The state of the C code (`ChDeflateStream`, `ChInflateStream` in `Zlib.c`) is a block of memory without pointers in an `ArrayBuffer` that script code cannot see. So a copy of the VM has a copy of the stream. The C code checks the lengths in the block at each call, because the block can come from a file.
 8. **Copies:** `structuredClone` and messages copy `Blob`, `File`, and `DOMException` (`StructuredWire.swift`). All other Web objects give a `DataCloneError`.
 9. **Differences to Node.js:** Chamois follows the DOM standard in these cases. A type of a `Blob` has lowercase letters. The events of `WebSocket` have `isTrusted: true`. `structuredClone` of an event or a signal throws (Node.js gives `{}`). The signals of requests get their events in the order in which the requests were made. Not available: `ReadableStreamBYOBReader`, byte streams, `CryptoKey`, the format `brotli`, and the class `QuotaExceededError` (it is a `DOMException` with this name).
+
+## URLs
+
+`WebURL` (`WebURL.swift`) is the parser of the URL standard, with its setters. `URL`, `fetch`, `Request`, `WebSocket`, and `node:url` use it. Do not use `URLComponents` or a different parser for RFC 3986 in its place: the standard accepts and repairs more texts (backslashes, spaces, tabs, `http:a`), and it has its own rules for `file:` URLs, IPv4 and IPv6 addresses, default ports, and the escapes of each part.
+
+1. **The parser is the state machine of the standard**, over the code points of the input. A setter runs the same machine from one state. Do not make a shorter version for one setter: the setters have different rules for the characters that end their part.
+2. **Domain names** need UTS #46 (`ch_icu_domain_to_ascii` in `Domain.c` with the ICU of the system on Apple platforms). A name that has only ASCII characters and no `xn--` label does not need ICU. Linux and Windows use Foundation for this step. Foundation refuses some names that the standard accepts: a character outside ASCII together with one such as `"` or `{`, an empty label, or a hyphen at the end.
+3. **Errors** have the code, the message, and the properties of Node.js: `ERR_INVALID_URL`, `Invalid URL`, `input`, and `base`.
+
+`WebURLTests` compares fixed and random inputs, bases, and setters with the output of Node.js.
 
 ## Message Ports
 

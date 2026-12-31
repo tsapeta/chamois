@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 /// General speculative loop-versioning, LICM, and scalar-promotion pass for innermost
 /// allocating or global-accessing loops (`for (let i = 0; i < N; i++) { ... }`).

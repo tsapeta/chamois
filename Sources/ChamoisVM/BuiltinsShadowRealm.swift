@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 extension JSVM {
     func installShadowRealmBuiltin() throws {

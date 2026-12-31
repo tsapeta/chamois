@@ -1,5 +1,4 @@
-import ChamoisCore
-import Foundation
+@_spi(ChamoisInternal) import ChamoisCore
 
 /// Controls how JSX/TSX syntax is lowered into JavaScript calls.
 public struct JSXOptions: Equatable, Sendable {
@@ -52,9 +51,9 @@ public struct JSXOptions: Equatable, Sendable {
         }
 
         func applyPragmaLine(_ rawLine: String) {
-            var line = rawLine.trimmingCharacters(in: .whitespaces)
+            var line = rawLine.trimmedSpaces()
             while line.hasPrefix("*") {
-                line = String(line.dropFirst()).trimmingCharacters(in: .whitespaces)
+                line = String(line.dropFirst()).trimmedSpaces()
             }
             // Scan for every `@jsx*` directive on this line (supports `/* @jsx h */` or multi-pragma comments)
             let tokens = line.split(whereSeparator: { $0 == " " || $0 == "\t" })

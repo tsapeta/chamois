@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 /// Module-wide planned object layout analysis and per-function multi-field shape-view planner.
 ///

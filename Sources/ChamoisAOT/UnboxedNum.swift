@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 /// Guarded direct call target resolved inside an `UnboxedNumSpec`.
 enum UnboxedNumCallTarget: Equatable {

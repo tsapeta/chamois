@@ -1,13 +1,6 @@
 import CChamoisABI
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
-import Foundation
-#if canImport(FoundationNetworking)
-import FoundationNetworking
-#endif
-#if canImport(Security)
-import Security
-#endif
 
 /// Configuration for opt-in Web / WinterCG host globals installed via `JSVM.installWebGlobals(options:)`.
 public struct WebGlobalsOptions: @unchecked Sendable {
@@ -18,17 +11,12 @@ public struct WebGlobalsOptions: @unchecked Sendable {
     /// Set to `false` for sandboxed VMs that should not have network access.
     public var enableFetch: Bool
 
-    /// Optional custom `URLSession` used by `fetch`. Defaults to `URLSession.shared`.
-    public var urlSession: URLSession?
+    /// The `URLSession` of the host for `fetch` (`urlSession` in FoundationAPI.swift).
+    var session: AnyObject?
 
-    public init(
-        installTimers: Bool = true,
-        enableFetch: Bool = true,
-        urlSession: URLSession? = nil
-    ) {
+    public init(installTimers: Bool = true, enableFetch: Bool = true) {
         self.installTimers = installTimers
         self.enableFetch = enableFetch
-        self.urlSession = urlSession
     }
 
     public static let `default` = WebGlobalsOptions()
@@ -57,8 +45,7 @@ final class JSURLSearchParamsBox {
     }
 
     static func parseQuery(_ raw: String) -> [(String, String)] {
-        var s = raw
-        if s.hasPrefix("?") { s.removeFirst() }
+        let s = raw.first == "?" ? raw.dropFirst() : raw[...]
         guard !s.isEmpty else { return [] }
         var result: [(String, String)] = []
         for part in s.split(separator: "&", omittingEmptySubsequences: true) {
@@ -128,134 +115,15 @@ final class JSURLSearchParamsBox {
 }
 
 final class JSURLBox {
-    var components: URLComponents
+    var url: WebURL
     var searchParamsBox: JSURLSearchParamsBox?
 
-    init?(input: String, base: String?) {
-        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedURL: URL?
-        if let base {
-            let baseTrimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let baseURL = URL(string: baseTrimmed), baseURL.scheme != nil else {
-                return nil
-            }
-            resolvedURL = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL
-        } else {
-            resolvedURL = URL(string: trimmed)
-        }
-        guard let url = resolvedURL,
-              let comps = URLComponents(url: url, resolvingAgainstBaseURL: true),
-              let scheme = comps.scheme, !scheme.isEmpty
-        else {
-            return nil
-        }
-        var normalized = comps
-        normalized.scheme = scheme.lowercased()
-        if let h = normalized.host {
-            normalized.host = h.lowercased()
-        }
-        let defaultPort = Self.defaultPort(for: normalized.scheme ?? "")
-        if let p = normalized.port, let dp = defaultPort, p == dp {
-            normalized.port = nil
-        }
-        if Self.isSpecialScheme(normalized.scheme ?? "") {
-            if normalized.host == nil { return nil }
-            if normalized.path.isEmpty {
-                normalized.path = "/"
-            }
-        }
-        self.components = normalized
-    }
+    init(_ url: WebURL) { self.url = url }
 
-    static func isSpecialScheme(_ scheme: String) -> Bool {
-        switch scheme {
-        case "http", "https", "ws", "wss", "ftp", "file": return true
-        default: return false
-        }
-    }
+    func syncQueryFromParams(_ params: JSURLSearchParamsBox) { url.setQuery(serialized: params.serialized()) }
 
-    static func defaultPort(for scheme: String) -> Int? {
-        switch scheme {
-        case "http", "ws": return 80
-        case "https", "wss": return 443
-        case "ftp": return 21
-        default: return nil
-        }
-    }
-
-    var protocolString: String {
-        "\(components.scheme ?? ""):"
-    }
-
-    var hostname: String {
-        components.host ?? ""
-    }
-
-    var portString: String {
-        if let p = components.port {
-            if let dp = Self.defaultPort(for: components.scheme ?? ""), p == dp {
-                return ""
-            }
-            return String(p)
-        }
-        return ""
-    }
-
-    var host: String {
-        let h = hostname
-        let p = portString
-        return p.isEmpty ? h : "\(h):\(p)"
-    }
-
-    var origin: String {
-        let scheme = components.scheme ?? ""
-        switch scheme {
-        case "http", "https", "ws", "wss", "ftp":
-            return "\(scheme)://\(host)"
-        default:
-            return "null"
-        }
-    }
-
-    var pathname: String {
-        let p = components.percentEncodedPath
-        if p.isEmpty && Self.isSpecialScheme(components.scheme ?? "") {
-            return "/"
-        }
-        return p
-    }
-
-    var search: String {
-        if let q = components.percentEncodedQuery, !q.isEmpty {
-            return "?\(q)"
-        }
-        return ""
-    }
-
-    var hash: String {
-        if let f = components.percentEncodedFragment, !f.isEmpty {
-            return "#\(f)"
-        }
-        return ""
-    }
-
-    var href: String {
-        components.url?.absoluteString ?? ""
-    }
-
-    func syncQueryFromParams(_ params: JSURLSearchParamsBox) {
-        let ser = params.serialized()
-        components.percentEncodedQuery = ser.isEmpty ? nil : ser
-    }
-
-    func setSearch(_ raw: String) {
-        var s = raw
-        if s.hasPrefix("?") { s.removeFirst() }
-        components.percentEncodedQuery = s.isEmpty ? nil : s
-        if let sp = searchParamsBox {
-            sp.pairs = JSURLSearchParamsBox.parseQuery(s)
-        }
-    }
+    /// Gives the query of the URL to its `URLSearchParams`, after a change of the URL.
+    func updateSearchParams() { searchParamsBox?.pairs = JSURLSearchParamsBox.parseQuery(url.query ?? "") }
 }
 
 // MARK: - Opt-in Web Globals Installation
@@ -285,7 +153,7 @@ public extension JSVM {
             },
             encodeHostBox: { obj, lookupURLId in
                 if let u = obj as? JSURLBox {
-                    return .url(href: u.href)
+                    return .url(href: u.url.href)
                 }
                 if let sp = obj as? JSURLSearchParamsBox {
                     let ownerId = sp.ownerURL.flatMap { lookupURLId($0) } ?? UInt32.max
@@ -299,10 +167,8 @@ public extension JSVM {
             decodeHostBox: { payload in
                 switch payload {
                 case .url(let href):
-                    guard let urlBox = JSURLBox(input: href, base: nil) else {
-                        throw SnapshotError.corruptHeader("invalid serialized URL '\(href)'")
-                    }
-                    return urlBox
+                    guard let url = WebURL(href) else { throw SnapshotError.corruptHeader("invalid serialized URL '\(href)'") }
+                    return JSURLBox(url)
                 case .urlSearchParams(let pairs, _):
                     return JSURLSearchParamsBox(pairs: pairs, ownerURL: nil)
                 case .headers(let entries):
@@ -341,7 +207,7 @@ public extension JSVM {
             try installPerformanceClass()
             try installURLGlobals()
             if options.enableFetch {
-                try installFetchGlobals(session: options.urlSession)
+                try installFetchGlobals(session: options.session)
                 try installWebSocketGlobal()
             }
             for id in webStartId..<nativeFunctions.count {
@@ -887,16 +753,9 @@ private extension JSVM {
 private extension JSVM {
     func fillSecureRandomBytes(_ ptr: UnsafeMutableRawPointer, count: Int) throws {
         guard count > 0 else { return }
-        #if canImport(Security)
-        let status = SecRandomCopyBytes(kSecRandomDefault, count, ptr)
-        if status != errSecSuccess {
-            throw VMError.jsException("OperationError: Failed to generate secure random bytes")
-        }
-        #else
         if ch_random_bytes(ptr, count) == 0 {
             throw VMError.jsException("OperationError: Failed to generate secure random bytes")
         }
-        #endif
     }
 
     func installCryptoGlobal() throws {
@@ -1235,16 +1094,18 @@ private extension JSVM {
 
         func addURLProp(
             _ name: String,
-            get: @escaping (JSVM, JSURLBox) throws -> JSValue,
-            set: ((JSVM, JSURLBox, String) throws -> Void)? = nil
+            get: @escaping (JSURLBox) -> String,
+            set: ((inout WebURL, String) -> Void)? = nil
         ) throws {
             let setterFn: NativeFunction? = set.map { setter in
                 { vm, thisVal, args in
                     guard let box = vm.unwrapHostObject(thisVal, as: JSURLBox.self) else {
                         throw VMError.jsException("TypeError: URL.prototype.\(name) setter called on incompatible receiver")
                     }
-                    let s = try vm.toJSString(args.first ?? .undefined)
-                    try setter(vm, box, s)
+                    let text = try vm.toUSVString(args.first ?? .undefined)
+                    let query = box.url.query
+                    setter(&box.url, text)
+                    if box.url.query != query { box.updateSearchParams() }
                     return .undefined
                 }
             }
@@ -1252,128 +1113,112 @@ private extension JSVM {
                 guard let box = vm.unwrapHostObject(thisVal, as: JSURLBox.self) else {
                     throw VMError.jsException("TypeError: URL.prototype.\(name) getter called on incompatible receiver")
                 }
-                return try get(vm, box)
+                return try vm.allocString(get(box))
             }, setter: setterFn)
         }
 
-        try addURLProp("href", get: { vm, box in try vm.allocString(box.href) }, set: { _, box, s in
-            guard let updated = JSURLBox(input: s, base: nil) else {
-                throw VMError.jsException("TypeError: Invalid URL: \(s)")
+        try defineAccessor(on: getOldIntrinsicRoot(urlProtoRoot).asPtr!, name: "href", getter: { vm, thisVal, _ in
+            guard let box = vm.unwrapHostObject(thisVal, as: JSURLBox.self) else {
+                throw VMError.jsException("TypeError: URL.prototype.href getter called on incompatible receiver")
             }
-            box.components = updated.components
-            if let sp = box.searchParamsBox {
-                sp.pairs = JSURLSearchParamsBox.parseQuery(box.search)
+            return try vm.allocString(box.url.href)
+        }, setter: { vm, thisVal, args in
+            guard let box = vm.unwrapHostObject(thisVal, as: JSURLBox.self) else {
+                throw VMError.jsException("TypeError: URL.prototype.href setter called on incompatible receiver")
             }
+            box.url = try vm.parseURL(vm.toUSVString(args.first ?? .undefined), base: nil)
+            box.updateSearchParams()
+            return .undefined
         })
-        try addURLProp("origin", get: { vm, box in try vm.allocString(box.origin) })
-        try addURLProp("protocol", get: { vm, box in try vm.allocString(box.protocolString) }, set: { _, box, s in
-            let cleaned = s.hasSuffix(":") ? String(s.dropLast()) : s
-            if !cleaned.isEmpty { box.components.scheme = cleaned.lowercased() }
-        })
-        try addURLProp("username", get: { vm, box in try vm.allocString(box.components.user ?? "") }, set: { _, box, s in
-            box.components.user = s.isEmpty ? nil : s
-        })
-        try addURLProp("password", get: { vm, box in try vm.allocString(box.components.password ?? "") }, set: { _, box, s in
-            box.components.password = s.isEmpty ? nil : s
-        })
-        try addURLProp("host", get: { vm, box in try vm.allocString(box.host) }, set: { _, box, s in
-            if let colon = s.lastIndex(of: ":"), let portNum = Int(s[s.index(after: colon)...]) {
-                box.components.host = String(s[..<colon]).lowercased()
-                box.components.port = portNum
-            } else {
-                box.components.host = s.lowercased()
-                box.components.port = nil
+        func withPrefix(_ prefix: String, _ part: String?) -> String { part.map { $0.isEmpty ? "" : prefix + $0 } ?? "" }
+        try addURLProp("origin", get: { $0.url.origin })
+        try addURLProp("protocol", get: { $0.url.scheme + ":" }, set: { $0.setProtocol($1) })
+        try addURLProp("username", get: { $0.url.username }, set: { $0.setUsername($1) })
+        try addURLProp("password", get: { $0.url.password }, set: { $0.setPassword($1) })
+        try addURLProp("host", get: { $0.url.hostAndPort }, set: { $0.setHost($1) })
+        try addURLProp("hostname", get: { $0.url.host ?? "" }, set: { $0.setHostname($1) })
+        try addURLProp("port", get: { $0.url.port.map { "\($0)" } ?? "" }, set: { $0.setPort($1) })
+        try addURLProp("pathname", get: { $0.url.pathname }, set: { $0.setPathname($1) })
+        try addURLProp("search", get: { withPrefix("?", $0.url.query) }, set: { $0.setSearch($1) })
+        try addURLProp("hash", get: { withPrefix("#", $0.url.fragment) }, set: { $0.setHash($1) })
+        try defineAccessor(on: getOldIntrinsicRoot(urlProtoRoot).asPtr!, name: "searchParams", getter: { vm, thisVal, _ in
+            guard let box = vm.unwrapHostObject(thisVal, as: JSURLBox.self) else {
+                throw VMError.jsException("TypeError: URL.prototype.searchParams getter called on incompatible receiver")
             }
-        })
-        try addURLProp("hostname", get: { vm, box in try vm.allocString(box.hostname) }, set: { _, box, s in
-            box.components.host = s.lowercased()
-        })
-        try addURLProp("port", get: { vm, box in try vm.allocString(box.portString) }, set: { _, box, s in
-            if s.isEmpty {
-                box.components.port = nil
-            } else if let p = Int(s), p >= 0 && p <= 65535 {
-                let dp = JSURLBox.defaultPort(for: box.components.scheme ?? "")
-                box.components.port = (p == dp) ? nil : p
-            }
-        })
-        try addURLProp("pathname", get: { vm, box in try vm.allocString(box.pathname) }, set: { _, box, s in
-            let normalized = s.hasPrefix("/") ? s : "/\(s)"
-            box.components.percentEncodedPath = normalized
-        })
-        try addURLProp("search", get: { vm, box in try vm.allocString(box.search) }, set: { _, box, s in
-            box.setSearch(s)
-        })
-        try addURLProp("hash", get: { vm, box in try vm.allocString(box.hash) }, set: { _, box, s in
-            var f = s
-            if f.hasPrefix("#") { f.removeFirst() }
-            box.components.percentEncodedFragment = f.isEmpty ? nil : f
-        })
-        try addURLProp("searchParams", get: { vm, box in
-            let spBox: JSURLSearchParamsBox
-            if let existing = box.searchParamsBox {
-                spBox = existing
-            } else {
-                spBox = JSURLSearchParamsBox(pairs: JSURLSearchParamsBox.parseQuery(box.search), ownerURL: box)
-                box.searchParamsBox = spBox
-            }
-            let proto = vm.getOldIntrinsicRoot(spProtoRoot).asPtr!
-            return try vm.allocHostObject(spBox, shapeId: spShapeId, proto: proto)
-        })
+            let params = box.searchParamsBox ?? JSURLSearchParamsBox(pairs: JSURLSearchParamsBox.parseQuery(box.url.query ?? ""), ownerURL: box)
+            box.searchParamsBox = params
+            return try vm.allocHostObject(params, shapeId: spShapeId, proto: vm.getOldIntrinsicRoot(spProtoRoot).asPtr!)
+        }, setter: nil)
 
         let urlToStringFn = try registerNativeFunction({ vm, thisVal, _ in
             guard let box = vm.unwrapHostObject(thisVal, as: JSURLBox.self) else {
                 throw VMError.jsException("TypeError: URL.prototype.toString called on incompatible receiver")
             }
-            return try vm.allocString(box.href)
+            return try vm.allocString(box.url.href)
         }, name: "toString", length: 0)
         try defineBuiltin(getOldIntrinsicRoot(urlProtoRoot), name: "toString", value: urlToStringFn, attrs: .builtinMethod)
         try defineBuiltin(getOldIntrinsicRoot(urlProtoRoot), name: "toJSON", value: urlToStringFn, attrs: .builtinMethod)
 
-        let urlCtor = try registerNativeFunction({ vm, _, args in
-            guard let first = args.first else {
-                throw VMError.jsException("TypeError: URL constructor requires at least 1 argument")
-            }
+        /// The URL text and the base of a call.
+        func strings(_ vm: JSVM, _ args: UnsafeBufferPointer<JSValue>) throws -> (input: String, base: String?) {
             let hasBase = args.count > 1 && !args[1].isUndefined
-            let mark = hasBase ? vm.pushTempRoot(args[1]) : vm.tempRootCount
-            defer { vm.popTempRoots(to: mark) }
-            let inputStr = try vm.toJSString(first)
-            let baseStr: String? = hasBase ? try vm.toJSString(vm.tempRoot(at: mark)) : nil
-            guard let box = JSURLBox(input: inputStr, base: baseStr) else {
-                throw VMError.jsException("TypeError: Invalid URL: \(inputStr)")
-            }
-            let proto = vm.getOldIntrinsicRoot(urlProtoRoot).asPtr!
-            return try vm.allocHostObject(box, shapeId: urlShapeId, proto: proto)
+            let base = vm.pushTempRoot(hasBase ? args[1] : .undefined)
+            defer { vm.popTempRoots(to: base) }
+            let input = try vm.toUSVString(args[0])
+            return (input, hasBase ? try vm.toUSVString(vm.tempRoot(at: base)) : nil)
+        }
+        let urlCtor = try registerNativeFunction({ vm, _, args in
+            if args.isEmpty { throw try vm.webError("TypeError", code: "ERR_MISSING_ARGS", "The \"url\" argument must be specified") }
+            let (input, base) = try strings(vm, args)
+            let url = try vm.parseURL(input, base: base)
+            return try vm.allocHostObject(JSURLBox(url), shapeId: urlShapeId, proto: vm.getOldIntrinsicRoot(urlProtoRoot).asPtr!)
         }, name: "URL", length: 1, isConstructor: true, prototype: getOldIntrinsicRoot(urlProtoRoot).asPtr!)
         let urlCtorPin = pinRoot(urlCtor)
         defer { unpinRoot(urlCtorPin) }
 
         let canParseFn = try registerNativeFunction({ vm, _, args in
-            guard let first = args.first else { return .bool(false) }
-            let hasBase = args.count > 1 && !args[1].isUndefined
-            let mark = hasBase ? vm.pushTempRoot(args[1]) : vm.tempRootCount
-            defer { vm.popTempRoots(to: mark) }
-            let inputStr = try vm.toJSString(first)
-            let baseStr: String? = hasBase ? try vm.toJSString(vm.tempRoot(at: mark)) : nil
-            return .bool(JSURLBox(input: inputStr, base: baseStr) != nil)
+            if args.isEmpty { throw try vm.webError("TypeError", code: "ERR_MISSING_ARGS", "The \"url\" argument must be specified") }
+            let (input, base) = try strings(vm, args)
+            return .bool(WebURL.parse(input, base: base) != nil)
         }, name: "canParse", length: 1)
         try defineBuiltin(getRoot(urlCtorPin), name: "canParse", value: canParseFn, attrs: .builtinMethod)
 
         let parseFn = try registerNativeFunction({ vm, _, args in
-            guard let first = args.first else { return .null }
-            let hasBase = args.count > 1 && !args[1].isUndefined
-            let mark = hasBase ? vm.pushTempRoot(args[1]) : vm.tempRootCount
-            defer { vm.popTempRoots(to: mark) }
-            let inputStr = try vm.toJSString(first)
-            let baseStr: String? = hasBase ? try vm.toJSString(vm.tempRoot(at: mark)) : nil
-            guard let box = JSURLBox(input: inputStr, base: baseStr) else { return .null }
-            let proto = vm.getOldIntrinsicRoot(urlProtoRoot).asPtr!
-            return try vm.allocHostObject(box, shapeId: urlShapeId, proto: proto)
+            if args.isEmpty { throw try vm.webError("TypeError", code: "ERR_MISSING_ARGS", "The \"url\" argument must be specified") }
+            let (input, base) = try strings(vm, args)
+            guard let url = WebURL.parse(input, base: base) else { return .null }
+            return try vm.allocHostObject(JSURLBox(url), shapeId: urlShapeId, proto: vm.getOldIntrinsicRoot(urlProtoRoot).asPtr!)
         }, name: "parse", length: 1)
         try defineBuiltin(getRoot(urlCtorPin), name: "parse", value: parseFn, attrs: .builtinMethod)
 
         try defineBuiltin(getOldIntrinsicRoot(urlProtoRoot), name: "constructor", value: getRoot(urlCtorPin), attrs: .builtinMethod)
         try defineWebTag("URL", on: getOldIntrinsicRoot(urlProtoRoot))
         try defineBuiltin(.object(globalObject), name: "URL", value: getRoot(urlCtorPin), attrs: .builtinMethod)
+    }
+}
+
+extension WebURL {
+    static func parse(_ input: String, base: String?) -> WebURL? {
+        guard let base else { return WebURL(input) }
+        return WebURL(base).flatMap { WebURL(input, base: $0) }
+    }
+}
+
+extension JSVM {
+    /// ToString(value) with U+FFFD in place of each lone surrogate (`USVString` of Web IDL).
+    func toUSVString(_ value: JSValue) throws -> String { readString(try toWellFormedStringValue(value)) ?? "" }
+
+    /// Throws the error of Node.js for text that is not a URL.
+    func parseURL(_ input: String, base: String?) throws -> WebURL {
+        if let url = WebURL.parse(input, base: base) { return url }
+        let error = pushTempRoot(try makeError(name: "TypeError", message: "Invalid URL"))
+        defer { popTempRoots(to: error) }
+        for (name, text) in [("code", "ERR_INVALID_URL"), ("input", input), ("base", base)] {
+            guard let text else { continue }
+            let value = try allocString(text)
+            try defineOwnProperty(tempRoot(at: error), atomId: internAtom(name), value: value, attrs: .defaultData)
+        }
+        throw throwJSValue(tempRoot(at: error))
     }
 }
 

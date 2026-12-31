@@ -1,8 +1,7 @@
 import CChamoisABI
 import ChamoisCompile
-import ChamoisCore
-import ChamoisVM
-import Foundation
+@_spi(ChamoisInternal) import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisVM
 
 // MARK: - Chrome DevTools Protocol (CDP) session
 
@@ -44,7 +43,7 @@ public final class CDPSession: @unchecked Sendable {
         /// The script URL of the breakpoint. Not used when `urlRegex` is set.
         let url: String
         /// The breakpoint applies to each script whose URL matches this pattern.
-        let urlRegex: NSRegularExpression?
+        let urlRegex: (pattern: String, expression: ICURegExp)?
         let lineNumber: Int
         var locations: [BreakpointLocation]
     }
@@ -61,12 +60,16 @@ public final class CDPSession: @unchecked Sendable {
         (UInt64(UInt32(truncatingIfNeeded: fnId)) << 32) | UInt64(UInt32(truncatingIfNeeded: pc))
     }
 
-    /// An integer JSON value. `JSONSerialization` gives `Int`, `Double`, or `NSNumber`.
+    /// An integer JSON value.
     private static func intValue(_ any: Any?) -> Int? {
         if let i = any as? Int { return i }
         if let d = any as? Double, d == d.rounded(), abs(d) < 9.0e15 { return Int(d) }
-        if let n = any as? NSNumber { return n.intValue }
         return nil
+    }
+
+    /// The pattern of `urlRegex`, or nil when it is not valid.
+    private static func makeURLRegex(_ pattern: String) -> (pattern: String, expression: ICURegExp)? {
+        (try? JSRegExpCompiler.compile(pattern: pattern, flags: "").resolvedICURegex()).map { (pattern, $0) }
     }
 
     public let targetId: String
@@ -75,7 +78,9 @@ public final class CDPSession: @unchecked Sendable {
     public let breakOnStart: Bool
 
     /// Sends one CDP message (UTF-8 JSON) to one client. Set it before the first client connects.
-    public var sendMessage: ((_ clientId: Int64, _ json: Data) -> Void)?
+    /// `sendMessage` (FoundationAPI.swift) has the same function with a `Data` value.
+    @_spi(ChamoisInternal)
+    public var sendBytes: ((_ clientId: Int64, _ json: [UInt8]) -> Void)?
     /// Called on the thread of `receive` after a command was queued.
     public var onCommandQueued: (() -> Void)?
     /// Receives the text that the session writes for the user (for example to stderr).
@@ -92,7 +97,7 @@ public final class CDPSession: @unchecked Sendable {
     public var executionContextName: String?
     public var executionContextOrigin: String?
 
-    private let cond = NSCondition()
+    private let cond = HostCondition()
     private var stopped = false
     private var clients: [Int64] = []
     private var pendingCommands: [QueuedCommand] = []
@@ -136,7 +141,7 @@ public final class CDPSession: @unchecked Sendable {
     /// True while a host command runs (see `QueuedCommand.silent`).
     private var suppressResponse = false
     /// The breakpoints as JSON, for `exportedState`. Guarded by `cond`.
-    private var exportedStateData = Data("{}".utf8)
+    private var exportedStateBytes = Array("{}".utf8)
     /// Console messages that came before a client enabled the `Runtime` domain (as text).
     private var bufferedConsoleMessages: [[String: Any]] = []
     private static let maxBufferedConsoleMessages = 100
@@ -145,7 +150,7 @@ public final class CDPSession: @unchecked Sendable {
     private static let maxConsoleObjects = 2000
 
     public init(title: String, scriptURL: String, breakOnStart: Bool = false) {
-        self.targetId = UUID().uuidString.lowercased()
+        self.targetId = randomUUIDText()
         self.title = title
         self.scriptURL = scriptURL
         self.breakOnStart = breakOnStart
@@ -182,9 +187,10 @@ public final class CDPSession: @unchecked Sendable {
     }
 
     /// Queues one CDP message from a client. Returns false when the text is not a CDP request.
+    @_spi(ChamoisInternal)
     @discardableResult
-    public func receive(_ json: Data, from clientId: Int64) -> Bool {
-        guard let obj = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
+    public func receive(bytes json: [UInt8], from clientId: Int64) -> Bool {
+        guard let obj = try? JSONTree.parse(json) as? [String: Any],
               let id = Self.intValue(obj["id"]),
               let method = obj["method"] as? String else {
             return false
@@ -210,7 +216,7 @@ public final class CDPSession: @unchecked Sendable {
 
     @discardableResult
     public func receive(_ json: String, from clientId: Int64) -> Bool {
-        receive(Data(json.utf8), from: clientId)
+        receive(bytes: Array(json.utf8), from: clientId)
     }
 
     /// Queues a command of the host for a client. It runs like a command of the client, but the
@@ -239,16 +245,14 @@ public final class CDPSession: @unchecked Sendable {
 
     /// The state that a host can give to the session of the next VM (`importState`), so that the
     /// breakpoints of the clients stay after a reload. UTF-8 JSON.
-    public var exportedState: Data {
-        cond.lock()
-        defer { cond.unlock() }
-        return exportedStateData
-    }
+    @_spi(ChamoisInternal)
+    public var exportedStateJSON: [UInt8] { cond.withLock { exportedStateBytes } }
 
     /// Queues the state of an earlier session (`exportedState`). The breakpoints keep their ids
     /// and get their locations when the scripts are loaded.
-    public func importState(_ state: Data, for clientId: Int64) {
-        guard let obj = try? JSONSerialization.jsonObject(with: state) as? [String: Any] else { return }
+    @_spi(ChamoisInternal)
+    public func importState(json: [UInt8], for clientId: Int64) {
+        guard let obj = try? JSONTree.parse(json) as? [String: Any] else { return }
         queueHostCommand(Self.importStateMethod, params: obj, for: clientId)
     }
 
@@ -422,7 +426,7 @@ public final class CDPSession: @unchecked Sendable {
     /// text (at most 100) and sent when a client enables it.
     public func addConsoleMessage(type: String, args: [JSValue], timestampMs: Double? = nil) {
         guard let vm = attachedVM else { return }
-        let timestamp = timestampMs ?? Date().timeIntervalSince1970 * 1000.0
+        let timestamp = timestampMs ?? ChamoisPlatform.millisecondsSince1970()
         guard runtimeEnabled else {
             if bufferedConsoleMessages.count >= Self.maxBufferedConsoleMessages {
                 bufferedConsoleMessages.removeFirst()
@@ -717,10 +721,8 @@ public final class CDPSession: @unchecked Sendable {
     private func makeBreakpointRecord(params: [String: Any], vm: JSVM) -> BreakpointRecord {
         let line = Self.intValue(params["lineNumber"]) ?? 0
         var url = params["url"] as? String ?? ""
-        var regex: NSRegularExpression?
-        if url.isEmpty, let pattern = params["urlRegex"] as? String, !pattern.isEmpty {
-            regex = try? NSRegularExpression(pattern: pattern)
-        }
+        let pattern = params["urlRegex"] as? String ?? ""
+        let regex = url.isEmpty && !pattern.isEmpty ? Self.makeURLRegex(pattern) : nil
         if url.isEmpty && regex == nil { url = scriptURL }
         let bpId = "bp:\(nextBreakpointNum):\(regex?.pattern ?? url):\(line)"
         nextBreakpointNum += 1
@@ -738,8 +740,7 @@ public final class CDPSession: @unchecked Sendable {
         var out: [BreakpointLocation] = []
         var seenURLs = Set<String>()
         for (_, info) in scriptSources.sorted(by: { $0.key < $1.key }) where seenURLs.insert(info.url).inserted {
-            let range = NSRange(info.url.startIndex..<info.url.endIndex, in: info.url)
-            guard regex.firstMatch(in: info.url, range: range) != nil else { continue }
+            guard regex.expression.firstMatch(in: ICUText(Array(info.url.utf16)), from: 0, sticky: false) != nil else { continue }
             for loc in vm.resolveBreakpointLocations(url: info.url, lineNumber: record.lineNumber) where !out.contains(loc) {
                 out.append(loc)
             }
@@ -780,7 +781,7 @@ public final class CDPSession: @unchecked Sendable {
         }
     }
 
-    /// Writes the breakpoints to `exportedStateData`, which other threads can read.
+    /// Writes the breakpoints to `exportedStateBytes`, which other threads can read.
     private func updateExportedState() {
         let list: [[String: Any]] = breakpoints.values.sorted(by: { $0.id < $1.id }).map { bp in
             var entry: [String: Any] = ["id": bp.id, "url": bp.url, "lineNumber": bp.lineNumber]
@@ -791,10 +792,8 @@ public final class CDPSession: @unchecked Sendable {
         if pauseOnExceptions != .none {
             obj["pauseOnExceptions"] = Self.exceptionPauseStateString(pauseOnExceptions)
         }
-        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
-        cond.lock()
-        exportedStateData = data
-        cond.unlock()
+        let json = JSONTree.bytes(obj)
+        cond.withLock { exportedStateBytes = json }
     }
 
     // MARK: CDP Command Dispatcher (strictly on VM thread)
@@ -855,7 +854,7 @@ public final class CDPSession: @unchecked Sendable {
             for entry in cmd.params["breakpoints"] as? [[String: Any]] ?? [] {
                 guard let bpId = entry["id"] as? String, breakpoints[bpId] == nil else { continue }
                 let line = Self.intValue(entry["lineNumber"]) ?? 0
-                let regex = (entry["urlRegex"] as? String).flatMap { try? NSRegularExpression(pattern: $0) }
+                let regex = (entry["urlRegex"] as? String).flatMap { Self.makeURLRegex($0) }
                 var record = BreakpointRecord(
                     id: bpId, url: entry["url"] as? String ?? "", urlRegex: regex, lineNumber: line, locations: [])
                 record.locations = resolveLocations(of: record, vm: vm)
@@ -1073,12 +1072,7 @@ public final class CDPSession: @unchecked Sendable {
 
         case "Profiler.stop":
             let report = vm.stopCPUProfile()
-            if let data = try? report.profile.toJSONData(),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                result = ["profile": obj]
-            } else {
-                result = ["profile": [:]]
-            }
+            result = ["profile": (try? JSONTree.parse(report.profile.jsonBytes())) ?? [String: Any]()]
 
         case "HeapProfiler.enable", "HeapProfiler.disable":
             result = [:]
@@ -1248,7 +1242,7 @@ public final class CDPSession: @unchecked Sendable {
             return ["type": "undefined"]
         }
         if val.isNull {
-            return ["type": "object", "subtype": "null", "value": NSNull()]
+            return ["type": "object", "subtype": "null", "value": JSONTree.Null()]
         }
         if let b = val.asBool {
             return ["type": "boolean", "value": b]
@@ -1390,7 +1384,7 @@ public final class CDPSession: @unchecked Sendable {
             "endLine": max(0, lines.count - 1),
             "endColumn": lines.last?.count ?? 0,
             "executionContextId": executionContextId,
-            "hash": String(format: "%08x", Self.scriptHash(source)),
+            "hash": hexText(Self.scriptHash(source), digits: 8),
             "length": source.utf16.count,
         ]
         if let clientId {
@@ -1507,15 +1501,35 @@ public final class CDPSession: @unchecked Sendable {
         }
     }
 
+    /// The text without the sequences `ESC [ numbers m`.
+    private static func withoutColors(_ text: String) -> String {
+        guard text.utf8.contains(0x1B) else { return text }
+        let bytes = Array(text.utf8)
+        var result: [UInt8] = []
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x1B, i + 1 < bytes.count, bytes[i + 1] == UInt8(ascii: "[") {
+                let end = bytes[(i + 2)...].firstIndex { !(0x30...0x39).contains($0) && $0 != UInt8(ascii: ";") }
+                if let end, bytes[end] == UInt8(ascii: "m") {
+                    i = end + 1
+                    continue
+                }
+            }
+            result.append(bytes[i])
+            i += 1
+        }
+        return String(decoding: result, as: UTF8.self)
+    }
+
     private func emitConsoleEvent(type: String, text: String) {
         guard runtimeEnabled else { return }
         // The CLI writes values with colors when it runs in a terminal.
-        let plainText = text.contains("\u{1B}[") ? text.replacingOccurrences(of: "\u{1B}\\[[0-9;]*m", with: "", options: .regularExpression) : text
+        let plainText = Self.withoutColors(text)
         broadcastEvent(method: "Runtime.consoleAPICalled", params: [
             "type": type,
             "args": [["type": "string", "value": plainText]],
             "executionContextId": executionContextId,
-            "timestamp": Date().timeIntervalSince1970 * 1000.0,
+            "timestamp": ChamoisPlatform.millisecondsSince1970(),
         ])
     }
 
@@ -1524,15 +1538,13 @@ public final class CDPSession: @unchecked Sendable {
     private func sendResponse(id: Int, result: [String: Any], to clientId: Int64) {
         if suppressResponse { return }
         let obj: [String: Any] = ["id": id, "result": result]
-        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
-        sendMessage?(clientId, data)
+        sendBytes?(clientId, JSONTree.bytes(obj))
     }
 
     private func sendError(id: Int, code: Int, message: String, to clientId: Int64) {
         if suppressResponse { return }
         let obj: [String: Any] = ["id": id, "error": ["code": code, "message": message]]
-        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
-        sendMessage?(clientId, data)
+        sendBytes?(clientId, JSONTree.bytes(obj))
     }
 
     /// Methods that change a setting which this session does not have. They get an empty result.
@@ -1550,8 +1562,7 @@ public final class CDPSession: @unchecked Sendable {
 
     private func sendEvent(method: String, params: [String: Any], to clientId: Int64) {
         let obj: [String: Any] = ["method": method, "params": params]
-        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
-        sendMessage?(clientId, data)
+        sendBytes?(clientId, JSONTree.bytes(obj))
     }
 
     private func broadcastEvent(method: String, params: [String: Any]) {
@@ -1560,9 +1571,9 @@ public final class CDPSession: @unchecked Sendable {
         cond.unlock()
         guard !ids.isEmpty else { return }
         let obj: [String: Any] = ["method": method, "params": params]
-        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
+        let json = JSONTree.bytes(obj)
         for id in ids {
-            sendMessage?(id, data)
+            sendBytes?(id, json)
         }
     }
 }

@@ -1,4 +1,3 @@
-import Foundation
 
 /// Functions in blocks of sloppy code (ECMAScript Annex B, `Block-Level Function Declarations Web
 /// Legacy Compatibility Semantics`).

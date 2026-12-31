@@ -1,8 +1,7 @@
 import CChamoisABI
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
 import Dispatch
-import Foundation
 
 // MARK: - RFC 6455 WebSocket Transport (ws:// via ch_tcp_* and wss:// via ChamoisTLSConnection)
 
@@ -95,7 +94,7 @@ private final class JSWebSocketBox: @unchecked Sendable {
     init(url: String, loop: JSEventLoop, wsObjRoot: HostRoot) {
         self.url = url
         self.loop = loop
-        self.writeQueue = DispatchQueue(label: "chamois.ws.write.\(UUID().uuidString)")
+        self.writeQueue = DispatchQueue(label: "chamois.ws.write")
         var st = State()
         st.wsObjRoot = wsObjRoot
         self.state = ChamoisLock(initialState: st)
@@ -140,7 +139,7 @@ private enum WSProtocol {
     static let magicGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
     static func base64Encode(_ bytes: [UInt8]) -> String {
-        Data(bytes).base64EncodedString()
+        Base64.encode(bytes)
     }
 
     static func computeAcceptKey(for secKey: String) -> String {
@@ -377,24 +376,24 @@ extension JSVM {
         let pIdx = pushTempRoot(call.argument(1))
 
         let rawURLStr = try vm.toJSString(vm.tempRoot(at: uIdx))
-        guard let urlBox = JSURLBox(input: rawURLStr, base: nil),
-              let scheme = urlBox.components.scheme,
-              (scheme == "ws" || scheme == "wss"),
-              let host = urlBox.components.host, !host.isEmpty
-        else {
+        var parsedURL = WebURL(rawURLStr)
+        if parsedURL?.scheme == "http" { parsedURL?.setProtocol("ws") }
+        if parsedURL?.scheme == "https" { parsedURL?.setProtocol("wss") }
+        guard let url = parsedURL, url.scheme == "ws" || url.scheme == "wss", let hostText = url.host else {
             throw vm.throwJSValue(try vm.makeDOMException(name: "SyntaxError", message: "Invalid WebSocket URL: \(rawURLStr)"))
         }
-        let isTLS = (scheme == "wss")
-        let port = UInt16(clamping: urlBox.components.port ?? (isTLS ? 443 : 80))
-        let reqPath = (urlBox.pathname.isEmpty ? "/" : urlBox.pathname) + urlBox.search
-        let hostHeader = urlBox.host
-        let normalizedURL = urlBox.href
-        let wsOrigin = urlBox.origin
+        let host = hostText.first == "[" ? String(hostText.dropFirst().dropLast()) : hostText // an IPv6 address
+        let isTLS = url.scheme == "wss"
+        let port = url.port ?? (isTLS ? 443 : 80)
+        let reqPath = url.pathname + (url.query.map { "?" + $0 } ?? "")
+        let hostHeader = url.hostAndPort
+        let normalizedURL = url.href
+        let wsOrigin = url.origin
 
         var requestedProtocols: [String] = []
         var extraHeaders: [(String, String)] = []
         var rejectUnauthorized = true
-        var caPEM: Data? = nil
+        var caPEM: [UInt8]? = nil
 
         let secondArg = vm.tempRoot(at: pIdx)
         if secondArg.isString {
@@ -430,11 +429,9 @@ extension JSVM {
                 }
                 let caProp = try vm.getPropertyThrowing(vm.tempRoot(at: pIdx), atomId: vm.internAtom("ca"))
                 if caProp.isString {
-                    caPEM = Data((try vm.toJSString(caProp)).utf8)
+                    caPEM = Array((try vm.toJSString(caProp)).utf8)
                 } else if caProp.isObject {
-                    if let bytes = try? vm.extractBufferSourceBytes(caProp) {
-                        caPEM = Data(bytes)
-                    }
+                    caPEM = try? vm.extractBufferSourceBytes(caProp)
                 }
                 let hdrProp = try vm.getPropertyThrowing(vm.tempRoot(at: pIdx), atomId: vm.internAtom("headers"))
                 if hdrProp.isObject {
@@ -459,7 +456,7 @@ extension JSVM {
         let rejectUnauthCopy = rejectUnauthorized
         let caCopy = caPEM
 
-        let worker = Thread {
+        HostThread.start(name: "chamois.ws.client") {
             // 1. Connect TCP or TLS
             let transport: WSTransport
             do {
@@ -469,7 +466,11 @@ extension JSVM {
                         port: port,
                         serverName: host,
                         rejectUnauthorized: rejectUnauthCopy,
-                        caPEM: caCopy,
+                        caBytes: caCopy,
+                        certBytes: nil,
+                        keyBytes: nil,
+                        pfxBytes: nil,
+                        passphrase: nil,
                         alpnProtocols: ["http/1.1"],
                         timeoutMs: 15000
                     ))
@@ -491,7 +492,7 @@ extension JSVM {
                     transport = .plain(fd)
                 }
             } catch {
-                finishWSConnection(box, code: 1006, reason: "", wasClean: false, errorMessage: "WebSocket connect failed: \(error.localizedDescription)")
+                finishWSConnection(box, code: 1006, reason: "", wasClean: false, errorMessage: "WebSocket connect failed: \(errorText(error))")
                 return
             }
 
@@ -531,7 +532,7 @@ extension JSVM {
             do {
                 try transport.writeAll(Array(handshakeStr.utf8))
             } catch {
-                finishWSConnection(box, code: 1006, reason: "", wasClean: false, errorMessage: "WebSocket handshake write failed: \(error.localizedDescription)")
+                finishWSConnection(box, code: 1006, reason: "", wasClean: false, errorMessage: "WebSocket handshake write failed: \(errorText(error))")
                 return
             }
 
@@ -552,7 +553,7 @@ extension JSVM {
                     }
                     headerEnd = WSProtocol.findHeaderEnd(rxBuf)
                 } catch {
-                    finishWSConnection(box, code: 1006, reason: "", wasClean: false, errorMessage: "WebSocket handshake read failed: \(error.localizedDescription)")
+                    finishWSConnection(box, code: 1006, reason: "", wasClean: false, errorMessage: "WebSocket handshake read failed: \(errorText(error))")
                     return
                 }
             }
@@ -561,7 +562,7 @@ extension JSVM {
             let headerText = String(decoding: rxBuf[0..<hdrEndIdx], as: UTF8.self)
             rxBuf.removeFirst(hdrEndIdx + 4)
 
-            let lines = headerText.components(separatedBy: "\r\n")
+            let lines = headerText.splitText("\r\n")
             guard let statusLine = lines.first, statusLine.contains(" 101") else {
                 finishWSConnection(box, code: 1006, reason: "", wasClean: false, errorMessage: "WebSocket handshake failed: \(lines.first ?? "invalid response")")
                 return
@@ -569,8 +570,8 @@ extension JSVM {
             var respHeaders: [String: String] = [:]
             for line in lines.dropFirst() {
                 if let colon = line.firstIndex(of: ":") {
-                    let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                    let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    let k = line[..<colon].trimmedSpaces().lowercased()
+                    let v = line[line.index(after: colon)...].trimmedSpaces()
                     respHeaders[k] = v
                 }
             }
@@ -732,7 +733,5 @@ extension JSVM {
             box.writeQueue.sync {}
             finishWSConnection(box, code: closeCode, reason: closeReason, wasClean: cleanClose)
         }
-        worker.name = "chamois.ws.client"
-        worker.start()
     }
 }

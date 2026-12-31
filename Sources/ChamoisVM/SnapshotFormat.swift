@@ -1,7 +1,6 @@
 // @ref LLP 0006#disk-snapshots-chsnap-v1 -- Relocatable .chsnap v1 disk snapshots backed by 32-bit cage offsets, CoW mmap, and SnapshotHostBinder
 import CChamoisABI
 @_spi(ChamoisInternal) import ChamoisCore
-import Foundation
 
 // MARK: - Public Snapshot Types & Options
 
@@ -27,7 +26,7 @@ public enum SnapshotError: Error, CustomStringConvertible {
         case .corruptHeader(let msg): return "Corrupt .chsnap header: \(msg)"
         case .unsupportedVersion(let v): return "Unsupported .chsnap format version: \(v)"
         case .abiMismatch(let expected, let found):
-            return String(format: "Snapshot ABI mismatch (expected 0x%016llx, found 0x%016llx)", expected, found)
+            return "Snapshot ABI mismatch (expected 0x\(hexText(expected, digits: 16)), found 0x\(hexText(found, digits: 16)))"
         case .checksumMismatch: return "Snapshot SHA-256 checksum mismatch"
         case .truncated: return "Snapshot file is truncated or corrupt"
         case .activeExecution(let msg): return "Cannot snapshot VM during active execution: \(msg)"
@@ -40,7 +39,7 @@ public enum SnapshotError: Error, CustomStringConvertible {
         case .unrelocatableExternalString(let off):
             return "Cannot serialize CH_CELL_STRING_EXT at cage offset \(off) not backed by a mapped .chbc module"
         case .missingMappedModule(let hash, let url):
-            return String(format: "Missing mapped .chbc module '%@' (contentHash 0x%016llx)", url, hash)
+            return "Missing mapped .chbc module '\(url)' (contentHash 0x\(hexText(hash, digits: 16)))"
         case .missingHostBinding(let key):
             return "Snapshot requires host native binding for key '\(key)'"
         case .incompatibleLayout(let msg): return "Incompatible snapshot cage layout: \(msg)"
@@ -297,7 +296,7 @@ private enum SnapFormat {
 }
 
 private struct SnapWriter {
-    var data = Data()
+    var data: [UInt8] = []
 
     mutating func writeU8(_ v: UInt8) { data.append(v) }
     mutating func writeBool(_ v: Bool) { data.append(v ? 1 : 0) }
@@ -351,9 +350,9 @@ private struct SnapWriter {
         }
     }
 
-    mutating func writeBytes(_ bytes: Data) {
+    mutating func writeBytes(_ bytes: [UInt8]) {
         writeU32(UInt32(bytes.count))
-        if !bytes.isEmpty { data.append(bytes) }
+        data.append(contentsOf: bytes)
     }
 
     mutating func writeU32Array(_ arr: [UInt32]) {
@@ -455,11 +454,10 @@ private struct SnapReader {
         }
     }
 
-    mutating func readBytes() throws -> Data {
+    mutating func readBytes() throws -> [UInt8] {
         let len = Int(try readU32())
         guard len >= 0, offset + len <= buf.count else { throw SnapshotError.truncated }
-        if len == 0 { return Data() }
-        let d = Data(bytes: buf.baseAddress!.advanced(by: offset), count: len)
+        let d = [UInt8](buf[offset..<(offset + len)])
         offset += len
         return d
     }
@@ -992,33 +990,31 @@ public extension JSVM {
         BuiltinNativeTable.shared.abiFingerprint
     }
 
-    /// Parses the 128-byte `.chsnap` v1 header from `url` without loading the heap.
-    static func inspectSnapshot(at url: URL) throws -> SnapshotHeaderInfo {
-        let data: Data
-        do {
-            data = try Data(contentsOf: url, options: .mappedIfSafe)
-        } catch {
-            throw SnapshotError.ioError(error.localizedDescription)
-        }
-        return try data.withUnsafeBytes { try parseSnapshotHeader($0) }
+    /// Parses the 128-byte `.chsnap` v1 header of the file without loading the heap.
+    @_spi(ChamoisInternal)
+    static func inspectSnapshot(atPath path: String) throws -> SnapshotHeaderInfo {
+        let file = try MappedFile(path)
+        return try withExtendedLifetime(file) { try parseSnapshotHeader(file.bytes) }
     }
 
-    /// Compacts the heap via major GC and writes a relocatable `.chsnap` v1 image to `url`.
-    func saveSnapshot(to url: URL, options: SnapshotSaveOptions = .init()) throws {
-        let data = try serializeSnapshot(options: options)
+    /// Compacts the heap via major GC and writes a relocatable `.chsnap` v1 image to the file.
+    @_spi(ChamoisInternal)
+    func saveSnapshot(toPath path: String, options: SnapshotSaveOptions = .init()) throws {
+        let bytes = try snapshotBytes(options: options)
         do {
             #if os(Windows)
-            try data.write(to: url, options: [])
+            try HostFiles.write(bytes, to: path)
             #else
-            try data.write(to: url, options: .atomic)
+            try HostFiles.write(bytes, to: path, mode: .atomic)
             #endif
         } catch {
-            throw SnapshotError.ioError(error.localizedDescription)
+            throw SnapshotError.ioError("\(error)")
         }
     }
 
     /// Compacts the heap via major GC and returns a relocatable `.chsnap` v1 binary image in memory.
-    func serializeSnapshot(options: SnapshotSaveOptions = .init()) throws -> Data {
+    @_spi(ChamoisInternal)
+    func snapshotBytes(options: SnapshotSaveOptions = .init()) throws -> [UInt8] {
         let token = VMLockToken(vm: self)
         defer { token.keepAlive() }
         syncFromC()
@@ -1140,7 +1136,7 @@ public extension JSVM {
         let secStringRelocsData = encodeStringRelocsSection(audit.stringRelocs)
         let secIntlData = encodeIntlSection()
 
-        var sections: [(tag: UInt32, data: Data)] = [
+        var sections: [(tag: UInt32, data: [UInt8])] = [
             (SnapFormat.secModules, secModulesData),
             (SnapFormat.secAtoms, secAtomsData),
             (SnapFormat.secShapes, secShapesData),
@@ -1182,9 +1178,10 @@ public extension JSVM {
         if loadedModules.contains(where: { !$0.isMappedZeroCopy || options.embedMappedBytecode }) { flags |= 2 }
         if _eventLoop != nil { flags |= 4 }
 
-        var out = Data(count: totalFileSize)
-        out.withUnsafeMutableBytes { raw in
-            guard let base = raw.baseAddress else { return }
+        return [UInt8](unsafeUninitializedCapacity: totalFileSize) { buffer, count in
+            count = totalFileSize
+            let base = UnsafeMutableRawPointer(buffer.baseAddress!)
+            memset(base, 0, totalFileSize)
             let u8 = base.assumingMemoryBound(to: UInt8.self)
             @inline(__always) func putU32(_ off: Int, _ v: UInt32) {
                 var le = v.littleEndian
@@ -1245,33 +1242,19 @@ public extension JSVM {
                 _ = memcpy(base.advanced(by: SnapFormat.sha256Offset), dBuf.baseAddress!, 32)
             }
         }
-        return out
     }
 
     /// Restores a brand-new `JSVM` from a `.chsnap` v1 file using OS Copy-on-Write `mmap(MAP_PRIVATE)`
     /// directly into the heap cage's old-gen semi-space (with portable read fallback on Windows or
     /// mismatched page sizes).
-    convenience init(snapshotURL: URL, options: SnapshotLoadOptions = .init()) throws {
-        let path = snapshotURL.path
-        var size: Int = 0
-        var errBuf = [CChar](repeating: 0, count: 512)
-        let mapped = errBuf.withUnsafeMutableBufferPointer { errPtr in
-            ch_mmap_file_ro(path, &size, errPtr.baseAddress, errPtr.count)
-        }
-        guard let mapped else {
-            let msg = errBuf.withUnsafeBufferPointer { ptr -> String in
-                ptr.baseAddress.map { String(cString: $0) } ?? "mmap failed"
-            }
-            throw SnapshotError.ioError(msg)
-        }
-        defer { ch_munmap_file(mapped, size) }
-        let rawBuf = UnsafeRawBufferPointer(start: mapped, count: size)
-        try self.init(snapshotBytes: rawBuf, backingFilePath: path, options: options)
+    @_spi(ChamoisInternal)
+    convenience init(snapshotPath path: String, options: SnapshotLoadOptions = .init()) throws {
+        try self.init(mappedSnapshot: MappedFile(path), options: options)
     }
 
-    /// Restores a brand-new `JSVM` from an in-memory `.chsnap` v1 `Data` buffer.
-    convenience init(snapshotData: Data, options: SnapshotLoadOptions = .init()) throws {
-        try self.init(snapshotDataCopy: snapshotData, options: options)
+    private convenience init(mappedSnapshot file: MappedFile, options: SnapshotLoadOptions) throws {
+        defer { withExtendedLifetime(file) {} }
+        try self.init(snapshotBytes: file.bytes, backingFilePath: file.path, options: options)
     }
 
     /// Restores a brand-new `JSVM` directly from a raw `.chsnap` v1 byte buffer (such as an embedded
@@ -1315,23 +1298,41 @@ public extension JSVM {
     }
 }
 
-private extension JSVM {
-    convenience init(snapshotDataCopy data: Data, options: SnapshotLoadOptions) throws {
+/// A file that the system maps to memory for reads.
+private final class MappedFile {
+    let path: String
+    let bytes: UnsafeRawBufferPointer
+
+    init(_ path: String) throws {
+        self.path = path
+        var size = 0
+        var message = [CChar](repeating: 0, count: 512)
+        guard let start = ch_mmap_file_ro(path, &size, &message, message.count) else {
+            throw SnapshotError.ioError(String(decoding: message.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self))
+        }
+        bytes = UnsafeRawBufferPointer(start: start, count: size)
+    }
+
+    deinit { ch_munmap_file(UnsafeMutableRawPointer(mutating: bytes.baseAddress), bytes.count) }
+}
+
+extension JSVM {
+    /// Restores a brand-new `JSVM` from a `.chsnap` v1 image at any address.
+    @_spi(ChamoisInternal)
+    public convenience init(unalignedSnapshotBytes data: [UInt8], options: SnapshotLoadOptions) throws {
         let count = data.count
         let aligned = UnsafeMutableRawPointer.allocate(byteCount: max(count, 1), alignment: 16)
         defer { aligned.deallocate() }
-        if count > 0 {
-            data.withUnsafeBytes { src in
-                _ = memcpy(aligned, src.baseAddress!, count)
-            }
-        }
+        if count > 0 { memcpy(aligned, data, count) }
         try self.init(
             snapshotBytes: UnsafeRawBufferPointer(start: aligned, count: count),
             backingFilePath: nil,
             options: options
         )
     }
+}
 
+private extension JSVM {
     static func loadFromRawBytes(
         _ raw: UnsafeRawBufferPointer,
         backingFilePath: String?,
@@ -1432,7 +1433,7 @@ private extension JSVM {
             // Hash file with header[96..<128] treated as zero without copying the whole file:
             // compute SHA-256 on a copy of the 128-byte header (zeroed digest) + remainder,
             // or since ch_sha256 is single-shot, copy only when verifying.
-            var copy = Data(bytes: buf.baseAddress!, count: buf.count)
+            var copy = [UInt8](buf)
             var computed = [UInt8](repeating: 0, count: 32)
             copy.withUnsafeMutableBytes { raw in
                 let p = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
@@ -1484,7 +1485,7 @@ private extension JSVM {
     /// The source positions and code addresses of the in-memory modules, or nil when no module
     /// has them. A mapped module has them in its `.chbc` image. Without this section,
     /// `Error.stack` of a restored VM gives function names without lines.
-    func encodeDebugInfoSection() -> Data? {
+    func encodeDebugInfoSection() -> [UInt8]? {
         var w = SnapWriter()
         var count: UInt32 = 0
         for (modIdx, mod) in loadedModules.enumerated() {
@@ -1496,17 +1497,17 @@ private extension JSVM {
             w.writeU32Array(mod.codeWordOffsets)
             w.writeU32(UInt32(meta.functions.count))
             for fn in meta.functions {
-                w.writeBytes(Data(fn.positions))
+                w.writeBytes(fn.positions)
             }
         }
         guard count > 0 else { return nil }
         var out = SnapWriter()
         out.writeU32(count)
-        out.data.append(w.data)
+        out.data.append(contentsOf: w.data)
         return out.data
     }
 
-    func encodeModulesSection(options: SnapshotSaveOptions) throws -> Data {
+    func encodeModulesSection(options: SnapshotSaveOptions) throws -> [UInt8] {
         var w = SnapWriter()
         let prepStub = chamois_interp_prep_stub_ptr()
         let emptyCode = chamois_interp_empty_code_ptr()
@@ -1531,7 +1532,7 @@ private extension JSVM {
                 if options.embedMappedBytecode {
                     w.writeBool(true)
                     let raw = img.rawBytes
-                    let d = raw.count > 0 ? Data(bytes: raw.baseAddress!, count: raw.count) : Data()
+                    let d = [UInt8](raw)
                     w.writeBytes(d)
                 } else {
                     w.writeBool(false)
@@ -1722,7 +1723,7 @@ private extension JSVM {
         return w.data
     }
 
-    func encodeVMStateSection() -> Data {
+    func encodeVMStateSection() -> [UInt8] {
         var w = SnapWriter()
         encodeRealm(captureActiveRealmState(), to: &w)
         w.writeU32(UInt32(realms.count))
@@ -1890,7 +1891,7 @@ private extension JSVM {
         return w.data
     }
 
-    func encodeCollectionsSection() -> Data {
+    func encodeCollectionsSection() -> [UInt8] {
         var w = SnapWriter()
         w.writeU32(nextWeakBackingId)
 
@@ -2002,7 +2003,7 @@ private extension JSVM {
             entries: [HeapSnapshotImage.ExternalBufferEntry]
         ),
         arrayBufferOffsets: [UInt32]
-    ) -> Data {
+    ) -> [UInt8] {
         var w = SnapWriter()
         w.writeU32(exported.nextExternalId)
         w.writeI64(Int64(exported.externalBytes))
@@ -2015,12 +2016,12 @@ private extension JSVM {
             w.writeI64(Int64(entry.byteLength))
             w.writeOptionalInt(entry.maxByteLength)
             w.writeBool(entry.isShared)
-            w.writeBytes(entry.bytes ?? Data())
+            w.writeBytes(entry.bytes ?? [])
         }
         return w.data
     }
 
-    func encodeStringRelocsSection(_ relocs: [SnapshotCageAudit.StringReloc]) -> Data {
+    func encodeStringRelocsSection(_ relocs: [SnapshotCageAudit.StringReloc]) -> [UInt8] {
         var w = SnapWriter()
         w.writeU32(UInt32(relocs.count))
         for r in relocs {
@@ -2034,7 +2035,7 @@ private extension JSVM {
     func encodeHostStubsSection(
         liveNativeIds: Set<UInt32>,
         liveHostCells: [(offset: UInt32, hostId: UInt32)]
-    ) throws -> Data {
+    ) throws -> [UInt8] {
         var w = SnapWriter()
         w.writeU32(UInt32(builtinNativeCount))
         w.writeU32(UInt32(nativeFunctions.count))
@@ -2146,7 +2147,7 @@ private extension JSVM {
         return w.data
     }
 
-    func encodeIntlSection() -> Data {
+    func encodeIntlSection() -> [UInt8] {
         var w = SnapWriter()
         w.writeU32(nextIntlBackingId)
         w.writeU32(UInt32(intlBackings.count))

@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 /// A value that a specialized loop reads one time, before its first step.
 ///

@@ -15,7 +15,15 @@ let rnJsiPath = ProcessInfo.processInfo.environment["CHAMOIS_RN_JSI_PATH"]
 // standard safe flags with zero `unsafeFlags`.
 // @ref LLP 0000#release-only-unchecked-exclusivity -- Release skips dynamic exclusivity checks under CHAMOIS_FAST_BUILD=1; Debug/tests and semver consumers stay unsafeFlags-free
 let runtimeSwiftSettings: [SwiftSetting] = enableFastBuild
-    ? [.unsafeFlags(["-enforce-exclusivity=unchecked"], .when(configuration: .release))]
+    ? [
+        .unsafeFlags(["-enforce-exclusivity=unchecked"], .when(configuration: .release)),
+        // @ref LLP 0006#program-start -- Programs of these builds start without Foundation, so the public API with its types is not there
+        .define("CHAMOIS_NO_FOUNDATION_API", .when(platforms: [.macOS], configuration: .release)),
+        // The linker can remove public Swift symbols that the program does not use.
+        .unsafeFlags(
+            ["-Xfrontend", "-internalize-at-link", "-Xfrontend", "-disable-force-load-symbols"],
+            .when(platforms: [.macOS], configuration: .release)),
+    ]
     : []
 
 let cAbiSettings: [CSetting] = [
@@ -28,7 +36,17 @@ let cAbiSettings: [CSetting] = [
 ] : [])
 
 let cliLinkerSettings: [LinkerSetting] = enableFastBuild
-    ? [.unsafeFlags(["-Xlinker", "-headerpad", "-Xlinker", "0x400"], .when(platforms: [.macOS]))]
+    ? [
+        .unsafeFlags(["-Xlinker", "-headerpad", "-Xlinker", "0x400"], .when(platforms: [.macOS])),
+        // The program links only these libraries. Without `-ignore_auto_link`, each imported module adds its libraries, and
+        // one library that needs CoreFoundation makes the start 1 ms longer. A use of Foundation is an error of the linker.
+        // The compiler driver links Foundation together with the Objective-C runtime.
+        .unsafeFlags(
+            ["-no-link-objc-runtime"] + ["-dead_strip", "-dead_strip_dylibs", "-ignore_auto_link"].flatMap { ["-Xlinker", $0] }
+                + ["swiftCore", "swift_Concurrency", "swift_StringProcessing", "swiftSynchronization", "swiftDispatch", "swiftDarwin",
+                   "swiftObjectiveC", "objc"].map { "-l\($0)" },
+            .when(platforms: [.macOS], configuration: .release)),
+    ]
     : []
 
 var products: [Product] = [
@@ -52,6 +70,10 @@ var targets: [Target] = [
         cSettings: cAbiSettings,
         linkerSettings: [
             .linkedLibrary("m", .when(platforms: [.linux, .android])),
+            // RegExpICU.c and Domain.c.
+            .linkedLibrary("icucore", .when(platforms: [.macOS, .macCatalyst, .iOS, .tvOS, .watchOS, .visionOS])),
+            // Brotli.c.
+            .linkedLibrary("compression", .when(platforms: [.macOS, .macCatalyst, .iOS, .tvOS, .watchOS, .visionOS])),
             .linkedLibrary("ws2_32", .when(platforms: [.windows])),
             .linkedLibrary("bcrypt", .when(platforms: [.windows])),
             .linkedLibrary("secur32", .when(platforms: [.windows])),
@@ -91,7 +113,8 @@ var targets: [Target] = [
     ),
     .target(
         name: "Chamois",
-        dependencies: ["ChamoisCore", "ChamoisVM", "ChamoisWeb", "ChamoisSeam", "ChamoisCompile", "ChamoisAOT"]
+        dependencies: ["ChamoisCore", "ChamoisVM", "ChamoisWeb", "ChamoisSeam", "ChamoisCompile", "ChamoisAOT"],
+        swiftSettings: runtimeSwiftSettings
     ),
     .target(
         name: "ChamoisNode",
@@ -105,7 +128,7 @@ var targets: [Target] = [
     ),
     .executableTarget(
         name: "ChamoisCLI",
-        dependencies: ["CChamoisABI", "Chamois", "ChamoisNode", "ChamoisInspector"],
+        dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM", "ChamoisAOT", "Chamois", "ChamoisNode", "ChamoisInspector"],
         swiftSettings: runtimeSwiftSettings,
         linkerSettings: cliLinkerSettings
     ),
@@ -115,7 +138,7 @@ var targets: [Target] = [
     ),
     .executableTarget(
         name: "ChamoisTest262",
-        dependencies: ["CChamoisABI", "Chamois"]
+        dependencies: ["CChamoisABI", "ChamoisVM", "Chamois"]
     ),
     .executableTarget(
         name: "ChamoisCompilerCLI",

@@ -1,6 +1,5 @@
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
-import Foundation
 
 /// Implements `node:stream`, `node:stream/promises`, and `node:stream/consumers`.
 /// Pure in-memory (enabled in `NodeBuiltinsOptions.sandboxed`) and 100% snapshot-safe.

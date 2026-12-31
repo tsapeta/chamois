@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 /// Symbolic index expression relative to a counted loop induction variable `_i`.
 enum TAIndexExpr: Equatable {

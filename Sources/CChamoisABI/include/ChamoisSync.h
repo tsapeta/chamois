@@ -22,6 +22,17 @@ void ch_reentrant_lock_destroy(ChReentrantLock *l);
 void ch_reentrant_lock(ChReentrantLock *l);
 void ch_reentrant_unlock(ChReentrantLock *l);
 
+/* A lock with a condition: a thread that holds it can wait until a different thread calls ch_condition_broadcast. */
+typedef struct ChCondition ChCondition;
+ChCondition *ch_condition_create(void);
+void ch_condition_destroy(ChCondition *c);
+void ch_condition_lock(ChCondition *c);
+void ch_condition_unlock(ChCondition *c);
+/* Waits without the lock. Returns 0 when `timeoutNs` is over. UINT64_MAX waits without a limit. It can return 1 too early. */
+int ch_condition_wait(ChCondition *c, uint64_t timeoutNs);
+void ch_condition_signal(ChCondition *c);
+void ch_condition_broadcast(ChCondition *c);
+
 /* Seq-cst atomic primitives backing ECMAScript Atomics */
 uint8_t  ch_atomic_load_u8(const void *p);
 uint16_t ch_atomic_load_u16(const void *p);

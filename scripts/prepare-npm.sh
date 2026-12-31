@@ -115,6 +115,8 @@ if [[ ! -f "$BINARY_PATH" ]]; then
   exit 1
 fi
 
+"$ROOT/scripts/check-start.sh" "$BINARY_PATH"
+
 echo "==> Staging binary and C ABI headers into npm/chamois-darwin-arm64..."
 mkdir -p "$NPM_ARM64/bin" "$NPM_ARM64/include"
 cp "$BINARY_PATH" "$NPM_ARM64/bin/chamois"

@@ -1,6 +1,5 @@
 import CChamoisABI
-import ChamoisCore
-import Foundation
+@_spi(ChamoisInternal) import ChamoisCore
 
 extension JSVM {
     static let symMatch = "\(JSVM.symPrefix)match"
@@ -38,18 +37,6 @@ extension JSVM {
     public func toJSStringUTF16(_ val: JSValue) throws -> [UInt16] {
         let sv = try toJSStringValue(val)
         return readStringUTF16(sv)
-    }
-
-    /// The UTF-16 units of a string that is not ASCII, and the string for `NSRegularExpression`.
-    /// On Linux and Windows, `string` has U+FFFD for each lone surrogate, so take the text of a match
-    /// from `units`. The positions are the same in both.
-    func readStringForICU(_ val: JSValue) -> (units: [UInt16], string: String) {
-        let units = readStringUTF16(val)
-        let string = units.withUnsafeBufferPointer { buf -> String in
-            guard let base = buf.baseAddress, !buf.isEmpty else { return "" }
-            return NSString(characters: base, length: buf.count) as String
-        }
-        return (units, string)
     }
 
     func allocStringFromUTF16Slice(_ units: [UInt16], start: Int, end: Int) throws -> JSValue {
@@ -246,7 +233,7 @@ extension JSVM {
         return .string(cellPtr)
     }
 
-    func allocStringFromUTF16(_ units: [UInt16], range: NSRange) throws -> JSValue {
+    func allocStringFromUTF16(_ units: [UInt16], range: RegExpSpan) throws -> JSValue {
         try allocStringFromUTF16Slice(units, start: range.location, end: range.location + range.length)
     }
 
@@ -1060,7 +1047,7 @@ extension JSVM {
         let strCur = tempRoot(at: strIdx)
         let strIsAscii = isAsciiString(strCur)
 
-        // Native C ASCII RegExp fast path (zero Swift String / NSString / ICU overhead)
+        // Native C ASCII RegExp fast path (no Swift String and no ICU)
         if strIsAscii, !hasIndices, compiled.namedGroups.isEmpty,
            let nativeRe = compiled.resolvedNativeRegex(),
            let sBuf = readStringBytesLocked(strCur) {
@@ -1263,17 +1250,9 @@ extension JSVM {
             // rc == -1: bailout -> fall through to ICU
         }
 
-        let asciiStr: String
-        let strUnits: [UInt16]
-        let strLen: Int
-        if strIsAscii {
-            asciiStr = readString(tempRoot(at: strIdx)) ?? ""
-            strUnits = []
-            strLen = asciiStr.utf8.count
-        } else {
-            (strUnits, asciiStr) = readStringForICU(tempRoot(at: strIdx))
-            strLen = strUnits.count
-        }
+        let text = ICUText(readStringUTF16(tempRoot(at: strIdx)))
+        let strUnits = text.units
+        let strLen = text.count
 
         var startIdx = 0
         if isGlobal || isSticky {
@@ -1284,18 +1263,13 @@ extension JSVM {
             startIdx = Int(liNum)
         }
 
-        let matchOpts: NSRegularExpression.MatchingOptions = isSticky
-            ? [.withTransparentBounds, .withoutAnchoringBounds, .anchored]
-            : [.withTransparentBounds, .withoutAnchoringBounds]
-        let regex: NSRegularExpression
+        let regex: ICURegExp
         do {
             regex = try compiled.resolvedICURegex()
         } catch {
             throw VMError.jsException("SyntaxError: \(error)")
         }
-        let searchRange = NSRange(location: startIdx, length: strLen - startIdx)
-        let foundMatch = regex.firstMatch(in: asciiStr, options: matchOpts, range: searchRange)
-        guard let match = foundMatch, (!isSticky || match.range.location == startIdx) else {
+        guard let match = regex.firstMatch(in: text, from: startIdx, sticky: isSticky) else {
             if isGlobal || isSticky {
                 try setProperty(tempRoot(at: mark), atomId: lastIndexAtom, value: .number(0), strict: true)
             }
@@ -1312,7 +1286,7 @@ extension JSVM {
         let arrIdx = pushTempRoot(arr)
         for i in 0..<numRanges {
             let r = match.range(at: i)
-            if r.location == NSNotFound {
+            if r.isMissing {
                 try arrayPush(arrayVal: tempRoot(at: arrIdx), element: .undefined)
             } else {
                 let s = strIsAscii
@@ -1333,7 +1307,7 @@ extension JSVM {
                 var capturedVal: JSValue = .undefined
                 for capIdx in ng.captureIndices where capIdx < numRanges {
                     let r = match.range(at: capIdx)
-                    if r.location != NSNotFound {
+                    if !r.isMissing {
                         capturedVal = strIsAscii
                             ? try allocAsciiSubstring(rootIdx: strIdx, start: r.location, len: r.length)
                             : try allocStringFromUTF16(strUnits, range: r)
@@ -1350,7 +1324,7 @@ extension JSVM {
             let indIdx = pushTempRoot(indicesArr)
             for i in 0..<numRanges {
                 let r = match.range(at: i)
-                if r.location == NSNotFound {
+                if r.isMissing {
                     try arrayPush(arrayVal: tempRoot(at: indIdx), element: .undefined)
                 } else {
                     let pair = try allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_DOUBLE))
@@ -1370,7 +1344,7 @@ extension JSVM {
                     var pairVal: JSValue = .undefined
                     for capIdx in ng.captureIndices where capIdx < numRanges {
                         let r = match.range(at: capIdx)
-                        if r.location != NSNotFound {
+                        if !r.isMissing {
                             let pair = try allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_DOUBLE))
                             let pIdx = pushTempRoot(pair)
                             try arrayPush(arrayVal: tempRoot(at: pIdx), element: .number(Double(r.location)))
@@ -1740,16 +1714,8 @@ extension JSVM {
                             return .bool(true)
                         }
                     }
-                    let targetStr: String
-                    let strLen: Int
-                    if strIsAscii {
-                        targetStr = vm.readString(curStr) ?? ""
-                        strLen = targetStr.utf8.count
-                    } else {
-                        let (units, string) = vm.readStringForICU(curStr)
-                        targetStr = string
-                        strLen = units.count
-                    }
+                    let text = ICUText(vm.readStringUTF16(curStr))
+                    let strLen = text.count
                     var startIdx = 0
                     if isGlobal || isSticky {
                         if liNum > Double(strLen) {
@@ -1758,17 +1724,13 @@ extension JSVM {
                         }
                         startIdx = Int(liNum)
                     }
-                    let matchOpts: NSRegularExpression.MatchingOptions = isSticky
-                        ? [.withTransparentBounds, .withoutAnchoringBounds, .anchored]
-                        : [.withTransparentBounds, .withoutAnchoringBounds]
-                    let regex: NSRegularExpression
+                    let regex: ICURegExp
                     do {
                         regex = try compiled.resolvedICURegex()
                     } catch {
                         throw VMError.jsException("SyntaxError: \(error)")
                     }
-                    let found = regex.firstMatch(in: targetStr, options: matchOpts, range: NSRange(location: startIdx, length: strLen - startIdx))
-                    guard let match = found, (!isSticky || match.range.location == startIdx) else {
+                    guard let match = regex.firstMatch(in: text, from: startIdx, sticky: isSticky) else {
                         if isGlobal || isSticky {
                             try vm.writePristineRegExpLastIndex(vm.tempRoot(at: mark).asPtr!, 0)
                         }
@@ -1890,35 +1852,23 @@ extension JSVM {
                             return vm.tempRoot(at: arrIdx)
                         }
                     }
-                    let regex: NSRegularExpression
+                    let regex: ICURegExp
                     do {
                         regex = try compiled.resolvedICURegex()
                     } catch {
                         throw VMError.jsException("SyntaxError: \(error)")
                     }
-                    let targetStr: String
-                    let strUnits: [UInt16]
-                    let sLen: Int
-                    if strIsAscii {
-                        targetStr = vm.readString(curStr) ?? ""
-                        strUnits = []
-                        sLen = targetStr.utf8.count
-                    } else {
-                        (strUnits, targetStr) = vm.readStringForICU(curStr)
-                        sLen = strUnits.count
-                    }
-                    let matchOpts: NSRegularExpression.MatchingOptions = isSticky
-                        ? [.withTransparentBounds, .withoutAnchoringBounds, .anchored]
-                        : [.withTransparentBounds, .withoutAnchoringBounds]
-                    var ranges: [NSRange] = []
+                    let text = ICUText(vm.readStringUTF16(curStr))
+                    let strUnits = text.units
+                    let sLen = text.count
+                    var ranges: [RegExpSpan] = []
                     var searchPos = 0
                     while searchPos <= sLen {
                         if vm.statePtr.pointee.hasFuelLimit != 0 {
                             vm.statePtr.pointee.fuelBudgetLeft -= 1
                             if vm.statePtr.pointee.fuelBudgetLeft <= 0 { throw VMError.outOfFuel }
                         }
-                        guard let match = regex.firstMatch(in: targetStr, options: matchOpts, range: NSRange(location: searchPos, length: sLen - searchPos)),
-                              (!isSticky || match.range.location == searchPos) else {
+                        guard let match = regex.firstMatch(in: text, from: searchPos, sticky: isSticky) else {
                             break
                         }
                         let r = match.range
@@ -2185,7 +2135,7 @@ extension JSVM {
                        let result = try vm.replaceRegExpMatches(strIdx: strIdx, rxIdx: mark, replacementIdx: repValIdx) {
                         return result
                     }
-                    let regex: NSRegularExpression
+                    let regex: ICURegExp
                     do {
                         regex = try compiled.resolvedICURegex()
                     } catch {
@@ -2196,21 +2146,10 @@ extension JSVM {
                     }
                     let curStr = vm.tempRoot(at: strIdx)
                     let strIsAscii = vm.isAsciiString(curStr)
-                    let targetStr: String
-                    let strUnits: [UInt16]
-                    let sLen: Int
-                    if strIsAscii {
-                        targetStr = vm.readString(curStr) ?? ""
-                        strUnits = []
-                        sLen = targetStr.utf8.count
-                    } else {
-                        (strUnits, targetStr) = vm.readStringForICU(curStr)
-                        sLen = strUnits.count
-                    }
-                    let matchOpts: NSRegularExpression.MatchingOptions = isSticky
-                        ? [.withTransparentBounds, .withoutAnchoringBounds, .anchored]
-                        : [.withTransparentBounds, .withoutAnchoringBounds]
-                    var matches: [NSTextCheckingResult] = []
+                    let text = ICUText(vm.readStringUTF16(curStr))
+                    let strUnits = text.units
+                    let sLen = text.count
+                    var matches: [ICUMatch] = []
                     if isGlobal {
                         var searchPos = 0
                         while searchPos <= sLen {
@@ -2218,8 +2157,7 @@ extension JSVM {
                                 vm.statePtr.pointee.fuelBudgetLeft -= 1
                                 if vm.statePtr.pointee.fuelBudgetLeft <= 0 { throw VMError.outOfFuel }
                             }
-                            guard let match = regex.firstMatch(in: targetStr, options: matchOpts, range: NSRange(location: searchPos, length: sLen - searchPos)),
-                                  (!isSticky || match.range.location == searchPos) else {
+                            guard let match = regex.firstMatch(in: text, from: searchPos, sticky: isSticky) else {
                                 break
                             }
                             matches.append(match)
@@ -2252,8 +2190,7 @@ extension JSVM {
                             }
                         }
                         if !outOfBounds {
-                            if let match = regex.firstMatch(in: targetStr, options: matchOpts, range: NSRange(location: startIdx, length: sLen - startIdx)),
-                               (!isSticky || match.range.location == startIdx) {
+                            if let match = regex.firstMatch(in: text, from: startIdx, sticky: isSticky) {
                                 matches.append(match)
                                 if isSticky {
                                     try vm.writePristineRegExpLastIndex(vm.tempRoot(at: mark).asPtr!, match.range.location + match.range.length)
@@ -2331,8 +2268,8 @@ extension JSVM {
                                 return .string(outPtr)
                             }
                         }
-                        // General string replacement (with `$` or non-ASCII) directly from NSTextCheckingResult ranges.
-                        let sUnits = strIsAscii ? vm.readStringUTF16(vm.tempRoot(at: strIdx)) : strUnits
+                        // General string replacement (with `$` or non-ASCII) directly from the places of the matches.
+                        let sUnits = strUnits
                         let repUnits = vm.readStringUTF16(repVal)
                         var acc: [UInt16] = []
                         acc.reserveCapacity(sUnits.count + 16)
@@ -2347,7 +2284,7 @@ extension JSVM {
                                 capUnits.reserveCapacity(nCaps)
                                 for k in 1...nCaps {
                                     let cr = m.range(at: k)
-                                    if cr.location == NSNotFound {
+                                    if cr.isMissing {
                                         capUnits.append(nil)
                                     } else {
                                         capUnits.append(Array(sUnits[cr.location..<(cr.location + cr.length)]))
@@ -2374,7 +2311,7 @@ extension JSVM {
                         return try vm.allocStringFromUTF16Slice(acc, start: 0, end: acc.count)
                     } else {
                         // Functional replacement on pristine RegExp: all matches already collected above.
-                        let sUnits = strIsAscii ? vm.readStringUTF16(vm.tempRoot(at: strIdx)) : strUnits
+                        let sUnits = strUnits
                         var acc: [UInt16] = []
                         acc.reserveCapacity(sUnits.count + 16)
                         var nextPos = 0
@@ -2392,7 +2329,7 @@ extension JSVM {
                                 capRoots.reserveCapacity(nCaps)
                                 for k in 1...nCaps {
                                     let cr = m.range(at: k)
-                                    if cr.location == NSNotFound {
+                                    if cr.isMissing {
                                         capRoots.append(vm.pushTempRoot(.undefined))
                                     } else {
                                         let cv = strIsAscii
@@ -2935,7 +2872,7 @@ extension JSVM {
                     i += 1
                 }
                 if isFirst && ((cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A)) {
-                    out.append(String(format: "\\x%02x", cp))
+                    out.append("\\x" + hexText(cp, digits: 2))
                     continue
                 }
                 switch cp {
@@ -2950,22 +2887,22 @@ extension JSVM {
                 case 0x0D: out.append("\\r")
                 case 0x2C, 0x2D, 0x3D, 0x3C, 0x3E, 0x23, 0x26, 0x21, 0x25, 0x3A, 0x3B, 0x40, 0x7E, 0x27, 0x60, 0x22, 0x20:
                     // Other punctuators + ASCII space
-                    out.append(String(format: "\\x%02x", cp))
+                    out.append("\\x" + hexText(cp, digits: 2))
                 case 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF:
                     // WhiteSpace / LineTerminator
                     if cp <= 0xFF {
-                        out.append(String(format: "\\x%02x", cp))
+                        out.append("\\x" + hexText(cp, digits: 2))
                     } else {
-                        out.append(String(format: "\\u%04x", cp))
+                        out.append("\\u" + hexText(cp, digits: 4))
                     }
                 case 0xD800...0xDFFF:
                     // Lone surrogate
-                    out.append(String(format: "\\u%04x", cp))
+                    out.append("\\u" + hexText(cp, digits: 4))
                 default:
                     if let sc = Unicode.Scalar(cp) {
                         out.unicodeScalars.append(sc)
                     } else {
-                        out.append(String(format: "\\u%04x", cp))
+                        out.append("\\u" + hexText(cp, digits: 4))
                     }
                 }
             }

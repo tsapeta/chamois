@@ -1,8 +1,7 @@
 import CChamoisABI
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
 import Dispatch
-import Foundation
 
 /// Implements `node:tls` (`TLSSocket`, `Server`, `createServer`, `connect`, `createSecureContext`,
 /// `DEFAULT_MIN_VERSION`, `DEFAULT_MAX_VERSION`, `rootCertificates`) backed by `ChamoisCore/ChamoisTLS.swift`
@@ -95,28 +94,28 @@ enum NodeTLS {
 
     // MARK: - PEM / Option Extraction Helpers
 
-    private static func extractPEMData(_ val: JSValue, vm: JSVM) throws -> Data? {
+    private static func extractPEMData(_ val: JSValue, vm: JSVM) throws -> [UInt8]? {
         if val.isUndefined || val.isNull { return nil }
         let vIdx = vm.pushTempRoot(val)
         defer { vm.popTempRoots(to: vIdx) }
         let v = vm.tempRoot(at: vIdx)
         if v.isString {
             let s = try vm.toJSString(v)
-            return s.isEmpty ? nil : Data(s.utf8)
+            return s.isEmpty ? nil : Array(s.utf8)
         }
         if let bytes = try NodeHelper.extractBytes(from: v, vm: vm) {
-            return bytes.isEmpty ? nil : Data(bytes)
+            return bytes.isEmpty ? nil : bytes
         }
         if v.isObject, let ptr = v.asPtr, !ptr.isNull {
             vm.syncFromC()
             if UInt32(vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).kind) == CH_CELL_ARRAY {
                 let len = Int((try vm.getPropertyThrowing(vm.tempRoot(at: vIdx), atomId: vm.internAtom("length"))).asNumber ?? 0)
-                var combined = Data()
+                var combined: [UInt8] = []
                 for i in 0..<len {
                     let elem = try vm.getPropertyThrowing(vm.tempRoot(at: vIdx), atomId: vm.internAtom(String(i)))
                     if let part = try extractPEMData(elem, vm: vm) {
                         if !combined.isEmpty { combined.append(0x0A) }
-                        combined.append(part)
+                        combined.append(contentsOf: part)
                     }
                 }
                 return combined.isEmpty ? nil : combined
@@ -343,21 +342,23 @@ enum NodeTLS {
         let port = UInt16(clamping: max(0, Int(vm.tempRoot(at: portIdx).asNumber ?? 0)))
         let backlog = Int32(vm.tempRoot(at: backIdx).asNumber ?? 511)
 
-        var tlsOpts = ChamoisTLSServerOptions(host: hostStr, port: port, backlog: backlog)
+        var tlsOpts = ChamoisTLSServerOptions(
+            host: hostStr, port: port, backlog: backlog, certBytes: nil, keyBytes: nil, pfxBytes: nil, passphrase: nil, caBytes: nil,
+            requestCert: false, rejectUnauthorized: true, alpnProtocols: [])
         let oVal = vm.tempRoot(at: optsIdx)
         if oVal.isObject {
             let scVal = try vm.getPropertyThrowing(oVal, atomId: vm.internAtom("secureContext"))
             let srcIdx: Int = scVal.isObject ? vm.pushTempRoot(scVal) : optsIdx
             let certVal = try vm.getPropertyThrowing(vm.tempRoot(at: srcIdx), atomId: vm.internAtom("cert"))
-            tlsOpts.certPEM = try extractPEMData(certVal, vm: vm)
+            tlsOpts.certBytes = try extractPEMData(certVal, vm: vm)
             let keyVal = try vm.getPropertyThrowing(vm.tempRoot(at: srcIdx), atomId: vm.internAtom("key"))
-            tlsOpts.keyPEM = try extractPEMData(keyVal, vm: vm)
+            tlsOpts.keyBytes = try extractPEMData(keyVal, vm: vm)
             let pfxVal = try vm.getPropertyThrowing(vm.tempRoot(at: srcIdx), atomId: vm.internAtom("pfx"))
-            tlsOpts.pfx = try extractPEMData(pfxVal, vm: vm)
+            tlsOpts.pfxBytes = try extractPEMData(pfxVal, vm: vm)
             let passVal = try vm.getPropertyThrowing(vm.tempRoot(at: srcIdx), atomId: vm.internAtom("passphrase"))
             if passVal.isString { tlsOpts.passphrase = try vm.toJSString(passVal) }
             let caVal = try vm.getPropertyThrowing(vm.tempRoot(at: srcIdx), atomId: vm.internAtom("ca"))
-            tlsOpts.caPEM = try extractPEMData(caVal, vm: vm)
+            tlsOpts.caBytes = try extractPEMData(caVal, vm: vm)
             let rcVal = try vm.getPropertyThrowing(vm.tempRoot(at: optsIdx), atomId: vm.internAtom("requestCert"))
             if !rcVal.isUndefined { tlsOpts.requestCert = vm.isTruthy(rcVal) }
             let ruVal = try vm.getPropertyThrowing(vm.tempRoot(at: optsIdx), atomId: vm.internAtom("rejectUnauthorized"))
@@ -395,7 +396,7 @@ enum NodeTLS {
             return b
         }
 
-        let thread = Thread {
+        HostThread.start(name: "chamois.tls.server.\(box.id)") {
             while true {
                 let srv = box.state.withLock { $0.closed ? nil : $0.server }
                 guard let srv else { break }
@@ -484,8 +485,6 @@ enum NodeTLS {
                 registry.withLock { _ = $0.servers.removeValue(forKey: box.id) }
             }
         }
-        thread.name = "chamois.tls.server.\(box.id)"
-        thread.start()
 
         let loc = tlsServer.localAddress
         try NodeHelper.setProp(on: vm.tempRoot(at: rIdx), name: "ok", value: .bool(true), vm: vm)
@@ -561,10 +560,10 @@ enum NodeTLS {
             port: port,
             serverName: sniStr ?? hostStr,
             rejectUnauthorized: rejectUnauthorized,
-            caPEM: caPEM,
-            certPEM: certPEM,
-            keyPEM: keyPEM,
-            pfx: pfx,
+            caBytes: caPEM,
+            certBytes: certPEM,
+            keyBytes: keyPEM,
+            pfxBytes: pfx,
             passphrase: passphrase,
             alpnProtocols: alpnProtocols,
             timeoutMs: timeoutMs
@@ -581,7 +580,7 @@ enum NodeTLS {
             return b
         }
 
-        let thread = Thread {
+        HostThread.start(name: "chamois.tls.client.\(box.id)") {
             let conn: ChamoisTLSConnection
             do {
                 conn = try ChamoisTLSConnection.connect(options: clientOpts)
@@ -650,8 +649,6 @@ enum NodeTLS {
             }
             runSocketReadLoop(box)
         }
-        thread.name = "chamois.tls.client.\(box.id)"
-        thread.start()
 
         return .number(Double(box.id))
     }
@@ -676,9 +673,7 @@ enum NodeTLS {
             return .undefined
         }
 
-        let thread = Thread { runSocketReadLoop(box) }
-        thread.name = "chamois.tls.accepted.\(box.id)"
-        thread.start()
+        HostThread.start(name: "chamois.tls.accepted.\(box.id)") { runSocketReadLoop(box) }
         return .undefined
     }
 

@@ -1,8 +1,7 @@
 import CChamoisABI
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
 @_spi(ChamoisInternal) import ChamoisWeb
-import Foundation
 
 // MARK: - Public Worker Configuration & Fork Template
 
@@ -890,13 +889,13 @@ public enum JSWorkers {
             guard options.allowEval else {
                 throw VMError.jsException("Error: Worker eval scripts are disabled")
             }
-            let base = options.baseDirectory ?? FileManager.default.currentDirectoryPath
-            let vp = URL(fileURLWithPath: base).appendingPathComponent("[worker eval]").path
+            let base = options.baseDirectory ?? HostPath.currentDirectory
+            let vp = HostPath.resolve("[worker eval]", in: base)
             let autoModule = spec.isModule || (spec.mode == .node && ModuleResolver.containsESModuleSyntax(spec.specifier))
             return (spec.specifier, vp, autoModule, false)
         }
 
-        let raw = spec.specifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = spec.specifier.trimmedSpacesAndLines()
         if raw.lowercased().hasPrefix("data:") {
             guard options.allowEval else {
                 throw VMError.jsException("Error: data: URL workers are disabled")
@@ -908,15 +907,15 @@ public enum JSWorkers {
             let payload = String(raw[raw.index(after: comma)...])
             let decoded: String
             if meta.contains(";base64") {
-                guard let data = Data(base64Encoded: payload) else {
+                guard let data = Base64.decode(payload.utf8) else {
                     throw VMError.jsException("SyntaxError: Invalid base64 payload in data: URL")
                 }
                 decoded = String(decoding: data, as: UTF8.self)
             } else {
-                decoded = payload.removingPercentEncoding ?? payload
+                decoded = HostPath.percentDecoded(payload) ?? payload
             }
-            let base = options.baseDirectory ?? FileManager.default.currentDirectoryPath
-            let vp = URL(fileURLWithPath: base).appendingPathComponent("[worker data].mjs").path
+            let base = options.baseDirectory ?? HostPath.currentDirectory
+            let vp = HostPath.resolve("[worker data].mjs", in: base)
             return (decoded, vp, spec.isModule, true)
         }
 
@@ -925,23 +924,23 @@ public enum JSWorkers {
         }
 
         let resolvedPath: String
-        if raw.lowercased().hasPrefix("file://"), let u = URL(string: raw) {
-            resolvedPath = u.path
+        if raw.lowercased().hasPrefix("file://"), let path = HostPath.path(ofFileURL: raw) {
+            resolvedPath = path
         } else if raw.hasPrefix("/") || raw.hasPrefix("\\") || (raw.count >= 2 && raw[raw.index(after: raw.startIndex)] == ":") {
             resolvedPath = raw
         } else {
-            let base = options.baseDirectory ?? FileManager.default.currentDirectoryPath
-            resolvedPath = URL(fileURLWithPath: base).appendingPathComponent(raw).standardizedFileURL.path
+            let base = options.baseDirectory ?? HostPath.currentDirectory
+            resolvedPath = HostPath.resolve(raw, in: base)
         }
 
         let content: String
         do {
-            content = try String(contentsOfFile: resolvedPath, encoding: .utf8)
+            content = try HostFiles.readText(resolvedPath)
         } catch {
-            throw VMError.jsException("Error: Cannot load worker script '\(resolvedPath)': \(error.localizedDescription)")
+            throw VMError.jsException("Error: Cannot load worker script '\(resolvedPath)': \(errorText(error))")
         }
 
-        let ext = URL(fileURLWithPath: resolvedPath).pathExtension.lowercased()
+        let ext = HostPath.fileExtension(of: resolvedPath).lowercased()
         let autoModule = spec.isModule || ext == "mjs" || ext == "mts" || ModuleResolver.containsESModuleSyntax(content)
         return (content, resolvedPath, autoModule, false)
     }
@@ -990,7 +989,12 @@ public enum JSWorkers {
         // Pre-warm or check fork availability: boot happens on the worker thread so spawning never blocks parent!
         let willUseFork = (spec.allowForkOverride ?? options.useTemplateFork) && spec.maxOldGenMb == nil && spec.maxYoungGenMb == nil
 
-        let thread = Thread {
+        #if canImport(Darwin)
+        let stackBytes = 8 * 1024 * 1024 // The default for a secondary thread is 512 KiB.
+        #else
+        let stackBytes = 0
+        #endif
+        HostThread.start(name: "chamois.worker." + (spec.name.isEmpty ? "\(handle.threadId)" : spec.name), stackBytes: stackBytes) {
             Self.runWorkerThread(
                 handle: handle,
                 spec: spec,
@@ -999,12 +1003,6 @@ public enum JSWorkers {
                 envDataSnap: envDataSnap
             )
         }
-        thread.name = spec.name.isEmpty ? "chamois.worker.\(handle.threadId)" : "chamois.worker.\(spec.name)"
-        #if canImport(Darwin)
-        // Give worker threads a generous stack (8 MiB) on Darwin (default secondary pthread stack is 512 KiB).
-        thread.stackSize = 8 * 1024 * 1024
-        #endif
-        thread.start()
 
         return SpawnResult(
             workerId: handle.id,
@@ -1236,7 +1234,7 @@ public enum JSWorkers {
             // Update worker baseDirectory for nested relative workers/importScripts.
             if !resolved.isDataURL && !spec.isEval {
                 var childOpts = options
-                childOpts.baseDirectory = URL(fileURLWithPath: resolved.virtualPath).deletingLastPathComponent().path
+                childOpts.baseDirectory = HostPath.directory(of: resolved.virtualPath)
                 setWorkerOptions(childOpts, for: vm)
             }
 
@@ -1311,9 +1309,9 @@ public enum JSWorkers {
     private static func extractErrorInfo(_ error: Error, vm: JSVM?) -> (String, String, String) {
         if case VMError.jsException(let msg) = error {
             if let colon = msg.firstIndex(of: ":") {
-                let prefix = String(msg[..<colon]).trimmingCharacters(in: .whitespaces)
+                let prefix = String(msg[..<colon]).trimmedSpaces()
                 if prefix.hasSuffix("Error") {
-                    let body = String(msg[msg.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                    let body = String(msg[msg.index(after: colon)...]).trimmedSpaces()
                     return (prefix, body, msg)
                 }
             }

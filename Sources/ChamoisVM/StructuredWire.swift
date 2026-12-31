@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 // MARK: - Cross-VM Structured Clone Wire Format
 

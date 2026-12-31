@@ -1,8 +1,7 @@
 import CChamoisABI
 import Chamois
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
-import Foundation
 
 /// Implements `node:worker_threads` (`Worker`, `isMainThread`, `threadId`, `workerData`,
 /// `parentPort`, `MessageChannel`, `MessagePort`, `BroadcastChannel`, `receiveMessageOnPort`,

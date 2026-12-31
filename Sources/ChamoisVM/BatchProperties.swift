@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 /// A single property descriptor for batched installation via `JSVM.createObject(prototype:properties:)`
 /// or `JSVM.defineProperties(on:properties:)`.

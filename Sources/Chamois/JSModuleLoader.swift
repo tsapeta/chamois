@@ -1,8 +1,7 @@
 import ChamoisAOT
 import ChamoisCompile
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
-import Foundation
 
 /// Precompiled module payload supplied by an embedded bundle or custom host cache.
 public enum JSPrecompiledModule {
@@ -265,9 +264,7 @@ public final class JSModuleLoader {
         }
         // Relative virtual module match (when referrer is a registered virtual path)
         if !referrer.isEmpty && (specifier.hasPrefix("./") || specifier.hasPrefix("../")) {
-            let baseDir = URL(fileURLWithPath: referrer).deletingLastPathComponent().path
-            let joined = URL(fileURLWithPath: specifier, relativeTo: URL(fileURLWithPath: baseDir, isDirectory: true))
-                .standardizedFileURL.path
+            let joined = HostPath.resolve(specifier, in: HostPath.directory(of: referrer))
             if let virt = virtualModules[joined] {
                 return ResolvedModule(path: virt.path, format: virt.format, language: virt.language)
             }
@@ -299,12 +296,11 @@ public final class JSModuleLoader {
         }
         let baseDir: String
         if referrer.isEmpty {
-            baseDir = options.isVirtualBundle ? "/" : FileManager.default.currentDirectoryPath
+            baseDir = options.isVirtualBundle ? "/" : HostPath.currentDirectory
         } else {
-            baseDir = URL(fileURLWithPath: referrer).deletingLastPathComponent().path
+            baseDir = HostPath.directory(of: referrer)
         }
-        return URL(fileURLWithPath: specifier, relativeTo: URL(fileURLWithPath: baseDir, isDirectory: true))
-            .standardizedFileURL.path
+        return HostPath.resolve(specifier, in: baseDir)
     }
 
     /// Load, link, and evaluate a module at `path` on `vm`.
@@ -322,7 +318,7 @@ public final class JSModuleLoader {
         } else if options.isVirtualBundle || virtualModules[path] != nil {
             resolvedPath = path
         } else {
-            resolvedPath = URL(fileURLWithPath: path).standardizedFileURL.path
+            resolvedPath = HostPath.resolve(path)
         }
         // Module code can call `eval` and `Function`, as code from `JSVM.evaluate` can.
         vm.attachDynamicCodeCompilerIfNeeded()
@@ -540,10 +536,7 @@ public final class JSModuleLoader {
         }
 
         // 3. Filesystem module (canonicalize symlinks so pnpm/workspace links share one module instance)
-        let url = URL(fileURLWithPath: path).standardizedFileURL
-        let canonicalPath = FileManager.default.fileExists(atPath: url.path)
-            ? url.resolvingSymlinksInPath().path
-            : url.path
+        let canonicalPath = HostPath.realPath(path) ?? HostPath.resolve(path)
 
         if let fmt = formatOverride {
             let key = "\(fmt.rawValue):\(canonicalPath)"
@@ -558,7 +551,7 @@ public final class JSModuleLoader {
 
         let src: String
         do {
-            src = try String(contentsOfFile: canonicalPath, encoding: .utf8)
+            src = try HostFiles.readText(canonicalPath)
         } catch {
             throw VMError.jsException("SyntaxError: Cannot find module '\(canonicalPath)'")
         }
@@ -679,7 +672,7 @@ public final class JSModuleLoader {
         let requirePin = vm.pinRoot(requireFn)
         defer { vm.unpinRoot(requirePin) }
 
-        let dirPath = URL(fileURLWithPath: st.path).deletingLastPathComponent().path
+        let dirPath = HostPath.directory(of: st.path)
         let dirnameVal = try vm.allocString(dirPath)
         let dirnamePin = vm.pinRoot(dirnameVal)
         defer { vm.unpinRoot(dirnamePin) }

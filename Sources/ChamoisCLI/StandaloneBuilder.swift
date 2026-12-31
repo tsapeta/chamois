@@ -1,7 +1,9 @@
 import CChamoisABI
 import Chamois
+@_spi(ChamoisInternal) import ChamoisAOT
+@_spi(ChamoisInternal) import ChamoisCore
 import ChamoisNode
-import Foundation
+@_spi(ChamoisInternal) import ChamoisVM
 #if canImport(MachO)
 import MachO
 #endif
@@ -9,7 +11,7 @@ import MachO
 // @ref LLP 0006#cross-platform-standalone-bundling -- Mach-O __CHAMOIS,__bundle on macOS; 16-byte CHMBTAIL overlay on Linux/Windows; external ChamoisNode built-ins
 // MARK: - Embedded Bundle Format ("CHBD" v1)
 
-struct BundledESMMeta: Codable, Sendable {
+struct BundledESMMeta: Sendable {
     let imports: [ESModuleImport]
     let localExports: [ESModuleLocalExport]
     let reexports: [ESModuleReexport]
@@ -17,7 +19,7 @@ struct BundledESMMeta: Codable, Sendable {
     let hasTopLevelAwait: Bool
 }
 
-struct BundledModuleEntry: Codable, Sendable {
+struct BundledModuleEntry: Sendable {
     let virtualPath: String
     /// "script", "esm", "cjs", or "json"
     let kind: String
@@ -52,10 +54,127 @@ struct BundledModuleEntry: Codable, Sendable {
     }
 }
 
-struct BundleManifest: Codable, Sendable {
+struct BundleManifest: Sendable {
     let entryPath: String
     let isESModule: Bool
     let modules: [BundledModuleEntry]
+}
+
+// MARK: JSON form of the manifest
+
+/// An object of the manifest. The keys are the names of the Swift properties, and a key without a value is not there.
+private struct ManifestObject {
+    let values: [String: Any]
+
+    init(_ value: Any?) throws {
+        guard let values = value as? [String: Any] else { throw StandaloneBuildError.corruptBundle("the manifest is not valid") }
+        self.values = values
+    }
+
+    func value<Value>(_ key: String, as type: Value.Type = Value.self) throws -> Value {
+        guard let value = values[key] as? Value else { throw StandaloneBuildError.corruptBundle("the manifest has no valid '\(key)'") }
+        return value
+    }
+
+    func text(_ key: String) -> String? { values[key] as? String }
+
+    func texts(_ key: String) -> [String: String]? {
+        (values[key] as? [String: Any])?.compactMapValues { $0 as? String }
+    }
+
+    func list<Item>(_ key: String, _ item: (ManifestObject) throws -> Item) throws -> [Item] {
+        try value(key, as: [Any].self).map { try item(ManifestObject($0)) }
+    }
+
+    static func tree(_ values: [String: Any?]) -> [String: Any] { values.compactMapValues { $0 } }
+}
+
+extension BundledESMMeta {
+    fileprivate init(_ object: ManifestObject) throws {
+        self.init(
+            imports: try object.list("imports") {
+                ESModuleImport(
+                    specifier: try $0.value("specifier"), phase: try $0.value("phase"), attributes: $0.texts("attributes") ?? [:],
+                    bindings: try $0.list("bindings") {
+                        ESModuleImportBinding(localName: try $0.value("localName"), importedName: $0.text("importedName"))
+                    })
+            },
+            localExports: try object.list("localExports") {
+                ESModuleLocalExport(exportedName: try $0.value("exportedName"), localName: try $0.value("localName"))
+            },
+            reexports: try object.list("reexports") {
+                ESModuleReexport(
+                    specifier: try $0.value("specifier"), exportedName: $0.text("exportedName"), importedName: $0.text("importedName"),
+                    attributes: $0.texts("attributes") ?? [:], isSourcePhase: try $0.value("isSourcePhase"))
+            },
+            requestedModules: try object.list("requestedModules") {
+                ESModuleRequest(specifier: try $0.value("specifier"), phase: try $0.value("phase"), attributes: $0.texts("attributes") ?? [:])
+            },
+            hasTopLevelAwait: try object.value("hasTopLevelAwait"))
+    }
+
+    fileprivate var tree: [String: Any] {
+        [
+            "imports": imports.map { item -> [String: Any] in
+                [
+                    "specifier": item.specifier, "phase": item.phase, "attributes": item.attributes,
+                    "bindings": item.bindings.map { ManifestObject.tree(["localName": $0.localName, "importedName": $0.importedName]) },
+                ]
+            },
+            "localExports": localExports.map { ["exportedName": $0.exportedName, "localName": $0.localName] },
+            "reexports": reexports.map {
+                ManifestObject.tree([
+                    "specifier": $0.specifier, "exportedName": $0.exportedName, "importedName": $0.importedName,
+                    "attributes": $0.attributes, "isSourcePhase": $0.isSourcePhase,
+                ])
+            },
+            "requestedModules": requestedModules.map { item -> [String: Any] in
+                ["specifier": item.specifier, "phase": item.phase, "attributes": item.attributes]
+            },
+            "hasTopLevelAwait": hasTopLevelAwait,
+        ]
+    }
+}
+
+extension BundleManifest {
+    init(json: [UInt8]) throws {
+        let object = try ManifestObject(try JSONTree.parse(json))
+        self.init(
+            entryPath: try object.value("entryPath"),
+            isESModule: try object.value("isESModule"),
+            modules: try object.list("modules") { module in
+                BundledModuleEntry(
+                    virtualPath: try module.value("virtualPath"),
+                    kind: try module.value("kind"),
+                    payloadOffset: try module.value("payloadOffset"),
+                    payloadLength: try module.value("payloadLength"),
+                    aotDylibOffset: try module.value("aotDylibOffset"),
+                    aotDylibLength: try module.value("aotDylibLength"),
+                    aotSymbolPrefix: module.text("aotSymbolPrefix"),
+                    esmMeta: try module.values["esmMeta"].map { try BundledESMMeta(ManifestObject($0)) },
+                    resolvedSpecifiers: module.texts("resolvedSpecifiers"))
+            })
+    }
+
+    var json: [UInt8] {
+        JSONTree.bytes([
+            "entryPath": entryPath,
+            "isESModule": isESModule,
+            "modules": modules.map { module in
+                ManifestObject.tree([
+                    "virtualPath": module.virtualPath,
+                    "kind": module.kind,
+                    "payloadOffset": module.payloadOffset,
+                    "payloadLength": module.payloadLength,
+                    "aotDylibOffset": module.aotDylibOffset,
+                    "aotDylibLength": module.aotDylibLength,
+                    "aotSymbolPrefix": module.aotSymbolPrefix,
+                    "esmMeta": module.esmMeta?.tree,
+                    "resolvedSpecifiers": module.resolvedSpecifiers,
+                ])
+            },
+        ] as [String: Any])
+    }
 }
 
 struct LoadedEmbeddedBundle {
@@ -77,9 +196,9 @@ struct LoadedEmbeddedBundle {
         return basePtr.advanced(by: offset)
     }
 
-    func copyData(offset: Int, length: Int) -> Data? {
+    func copyBytes(offset: Int, length: Int) -> [UInt8]? {
         guard let ptr = bytesPointer(offset: offset, length: length) else { return nil }
-        return Data(bytes: ptr, count: length)
+        return Array(UnsafeBufferPointer(start: ptr, count: length))
     }
 
     func loadAOTLibrary(for entry: BundledModuleEntry) throws -> CompiledAOTLibrary? {
@@ -88,36 +207,23 @@ struct LoadedEmbeddedBundle {
             throw StandaloneBuildError.corruptBundle("AOT dylib slice out of bounds")
         }
         let hash = Self.fnv1a64(ptr, count: entry.aotDylibLength)
-        let cacheDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("chamois-aot-cache", isDirectory: true)
-        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let cacheDir = HostPath.join(HostFiles.temporaryDirectory, "chamois-aot-cache")
+        try HostFiles.makeDirectory(cacheDir, parents: true)
 
-        let ext = ClangAOTDriver.sharedLibraryExtension
-        let fileName = String(format: "ch_%016llx_%d.\(ext)", hash, entry.aotDylibLength)
-        let dylibURL = cacheDir.appendingPathComponent(fileName)
-
-        let fm = FileManager.default
-        let existingSize = (try? fm.attributesOfItem(atPath: dylibURL.path)[.size] as? NSNumber)?.intValue
-        if existingSize != entry.aotDylibLength {
-            let tmpURL = cacheDir.appendingPathComponent(".\(fileName).\(UUID().uuidString).tmp")
-            let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: entry.aotDylibLength, deallocator: .none)
-            try data.write(to: tmpURL)
-            // Swap atomically (or remove-and-move on Windows) so concurrent launches never see a partial library.
+        let fileName = "ch_\(hexText(hash, digits: 16))_\(entry.aotDylibLength).\(ClangAOTDriver.sharedLibraryExtension)"
+        let dylibPath = HostPath.join(cacheDir, fileName)
+        if HostFiles.size(dylibPath) != entry.aotDylibLength {
+            let newPath = HostPath.join(cacheDir, ".\(fileName).\(randomUUIDText()).tmp")
+            try HostFiles.write(UnsafeRawBufferPointer(start: ptr, count: entry.aotDylibLength), to: newPath)
+            // The rename is atomic, so that programs which start at the same time never see a part of the library.
             do {
-                if fm.fileExists(atPath: dylibURL.path) {
-                    try? fm.removeItem(at: dylibURL)
-                }
-                try fm.moveItem(at: tmpURL, to: dylibURL)
+                try HostFiles.rename(newPath, to: dylibPath)
             } catch {
-                try? fm.removeItem(at: tmpURL)
+                try? HostFiles.remove(newPath)
             }
         }
 
-        return try ClangAOTDriver.loadDylib(
-            at: dylibURL,
-            symbolPrefix: prefix,
-            deleteParentOnDeinit: false
-        )
+        return try ClangAOTDriver.loadDylib(atPath: dylibPath, symbolPrefix: prefix, deleteParentOnDeinit: false)
     }
 
     private static func fnv1a64(_ ptr: UnsafePointer<UInt8>, count: Int) -> UInt64 {
@@ -300,12 +406,7 @@ enum EmbeddedBundleReader {
             throw StandaloneBuildError.corruptBundle("manifest out of bounds")
         }
 
-        let manifestData = Data(
-            bytesNoCopy: UnsafeMutableRawPointer(mutating: basePtr.advanced(by: manifestOffset)),
-            count: manifestLength,
-            deallocator: .none
-        )
-        let manifest = try JSONDecoder().decode(BundleManifest.self, from: manifestData)
+        let manifest = try BundleManifest(json: Array(UnsafeBufferPointer(start: basePtr + manifestOffset, count: manifestLength)))
         var byPath: [String: BundledModuleEntry] = [:]
         for mod in manifest.modules {
             byPath[mod.virtualPath] = mod
@@ -334,18 +435,15 @@ enum MachOBundleInjector {
 
     static func resolveCurrentExecutablePath() throws -> String {
         if let raw = ChamoisPlatform.currentExecutablePath(), !raw.isEmpty {
-            return URL(fileURLWithPath: raw).resolvingSymlinksInPath().path
-        }
-        if let url = Bundle.main.executableURL {
-            return url.resolvingSymlinksInPath().path
+            return HostPath.realPath(raw) ?? raw
         }
         throw StandaloneBuildError.stubNotFound("unable to determine current executable path")
     }
 
-    static func inject(stubPath: String, payload: Data, outputPath: String) throws {
+    static func inject(stubPath: String, payload: [UInt8], outputPath: String) throws {
         #if !canImport(MachO)
         // ELF (Linux) and PE (Windows): append an 8-byte-aligned overlay payload + 16-byte trailer.
-        var stubData = try Data(contentsOf: URL(fileURLWithPath: stubPath))
+        var stubData = try HostFiles.read(stubPath)
         // Strip any pre-existing CHMBTAIL overlay if re-bundling from an already-bundled binary.
         if stubData.count >= EmbeddedBundleReader.trailerSize {
             let magicStart = stubData.count - 8
@@ -374,50 +472,32 @@ enum MachOBundleInjector {
         if pad > 0 {
             stubData.append(contentsOf: [UInt8](repeating: 0, count: pad))
         }
-        stubData.append(payload)
+        stubData.append(contentsOf: payload)
         var leLen = UInt64(payload.count).littleEndian
         withUnsafeBytes(of: &leLen) { stubData.append(contentsOf: $0) }
         stubData.append(contentsOf: EmbeddedBundleReader.trailerMagic)
 
-        let outURL = URL(fileURLWithPath: outputPath)
-        try FileManager.default.createDirectory(
-            at: outURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
+        try HostFiles.makeDirectory(HostPath.directory(of: outputPath), parents: true)
         #if os(Windows)
-        try stubData.write(to: outURL, options: [])
+        try HostFiles.write(stubData, to: outputPath)
         #else
-        try stubData.write(to: outURL, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: outputPath)
+        try HostFiles.write(stubData, to: outputPath, mode: .atomic)
+        ch_fs_chmod(outputPath, 0o755, nil)
         #endif
         #else
-        let fm = FileManager.default
-        let tmpDir = fm.temporaryDirectory.appendingPathComponent("chamois-build-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: tmpDir) }
+        let tmpDir = try HostFiles.makeTemporaryDirectory(prefix: "chamois-build-")
+        defer { try? HostFiles.remove(tmpDir) }
 
-        let strippedStubURL = tmpDir.appendingPathComponent("stub")
-        try fm.copyItem(atPath: stubPath, toPath: strippedStubURL.path)
+        let strippedStubPath = HostPath.join(tmpDir, "stub")
+        try HostFiles.copyFile(stubPath, to: strippedStubPath)
 
         // Strip any existing LC_CODE_SIGNATURE cleanly using Apple's codesign.
-        let removeSig = Process()
-        removeSig.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        removeSig.arguments = ["--remove-signature", strippedStubURL.path]
-        removeSig.standardOutput = Pipe()
-        removeSig.standardError = Pipe()
-        try removeSig.run()
-        removeSig.waitUntilExit()
+        _ = try HostProcess.run("/usr/bin/codesign", ["--remove-signature", strippedStubPath])
 
         // Strip local debug symbols so standalone binaries stay ~5 MiB even when built from an unstripped chamois.
-        let stripProc = Process()
-        stripProc.executableURL = URL(fileURLWithPath: "/usr/bin/strip")
-        stripProc.arguments = ["-x", strippedStubURL.path]
-        stripProc.standardOutput = Pipe()
-        stripProc.standardError = Pipe()
-        try? stripProc.run()
-        stripProc.waitUntilExit()
+        _ = try? HostProcess.run("/usr/bin/strip", ["-x", strippedStubPath])
 
-        var bytes = [UInt8](try Data(contentsOf: strippedStubURL))
+        var bytes = try HostFiles.read(strippedStubPath)
         let hdrSize = MemoryLayout<mach_header_64>.size // 32
         guard bytes.count >= hdrSize else {
             throw StandaloneBuildError.invalidMachO("stub binary is smaller than mach_header_64")
@@ -454,7 +534,7 @@ enum MachOBundleInjector {
         let magic = readU32(0)
         guard magic == MH_MAGIC_64 else {
             throw StandaloneBuildError.invalidMachO(
-                String(format: "expected 64-bit Mach-O (0x%x), got 0x%x", MH_MAGIC_64, magic)
+                "expected 64-bit Mach-O (0x\(String(MH_MAGIC_64, radix: 16))), got 0x\(String(magic, radix: 16))"
             )
         }
 
@@ -515,7 +595,7 @@ enum MachOBundleInjector {
         }
 
         let availablePad = minSectionFileOff - cmdsEnd
-        let outTmpURL = tmpDir.appendingPathComponent("out")
+        let newPath = HostPath.join(tmpDir, "out")
 
         if availablePad >= segCmdSize {
             let payloadLen = UInt64(max(payload.count, 1))
@@ -629,15 +709,16 @@ enum MachOBundleInjector {
 
             // Assemble output binary: prefix + padded payload + shifted __LINKEDIT.
             let splitAt = Int(linkeditFileOff)
-            var outData = Data(capacity: bytes.count + Int(segSize))
+            var outData: [UInt8] = []
+            outData.reserveCapacity(bytes.count + Int(segSize))
             outData.append(contentsOf: bytes[0..<splitAt])
-            outData.append(payload)
+            outData.append(contentsOf: payload)
             let padCount = Int(segSize) - payload.count
             if padCount > 0 {
-                outData.append(Data(count: padCount))
+                outData.append(contentsOf: repeatElement(0, count: padCount))
             }
             outData.append(contentsOf: bytes[splitAt...])
-            try outData.write(to: outTmpURL)
+            try HostFiles.write(outData, to: newPath)
         } else {
             // No -headerpad room for a new LC_SEGMENT_64: append an 8-byte-aligned CHMBTAIL
             // payload inside __LINKEDIT right before codesign appends LC_CODE_SIGNATURE.
@@ -650,47 +731,38 @@ enum MachOBundleInjector {
             writeU64(linkeditOff + 32, newLinkeditVmSize)   // vmsize
             writeU64(linkeditOff + 48, newLinkeditFileSize) // filesize
 
-            var outData = Data(capacity: newFileLen)
+            var outData: [UInt8] = []
+            outData.reserveCapacity(newFileLen)
             outData.append(contentsOf: bytes)
             if prePad > 0 {
-                outData.append(Data(count: prePad))
+                outData.append(contentsOf: repeatElement(0, count: prePad))
             }
-            outData.append(payload)
+            outData.append(contentsOf: payload)
             var leLen = UInt64(payload.count).littleEndian
             withUnsafeBytes(of: &leLen) { outData.append(contentsOf: $0) }
             outData.append(contentsOf: EmbeddedBundleReader.trailerMagic)
             if postPad > 0 {
-                outData.append(Data(count: postPad))
+                outData.append(contentsOf: repeatElement(0, count: postPad))
             }
-            try outData.write(to: outTmpURL)
+            try HostFiles.write(outData, to: newPath)
         }
 
-        chmod(outTmpURL.path, 0o755)
+        ch_fs_chmod(newPath, 0o755, nil)
 
         // Ad-hoc sign the resulting Mach-O binary so Apple Silicon macOS runs it cleanly.
-        let sign = Process()
-        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        sign.arguments = ["--force", "--sign", "-", outTmpURL.path]
-        let signErr = Pipe()
-        sign.standardError = signErr
-        sign.standardOutput = Pipe()
-        try sign.run()
-        sign.waitUntilExit()
-        if sign.terminationStatus != 0 {
-            let msg = String(decoding: signErr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            throw StandaloneBuildError.codesignFailed(msg)
-        }
+        let signing = try HostProcess.run("/usr/bin/codesign", ["--force", "--sign", "-", newPath])
+        guard signing.end == .code(0) else { throw StandaloneBuildError.codesignFailed(signing.errors) }
 
-        let outURL = URL(fileURLWithPath: outputPath)
-        let parentDir = outURL.deletingLastPathComponent()
-        if !fm.fileExists(atPath: parentDir.path) {
-            try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        // A new file, because macOS keeps the signature of a file that it ran before.
+        try HostFiles.makeDirectory(HostPath.directory(of: outputPath), parents: true)
+        if HostFiles.exists(outputPath) { try HostFiles.remove(outputPath) }
+        do {
+            try HostFiles.rename(newPath, to: outputPath)
+        } catch {
+            // The temporary directory can be on a different volume.
+            try HostFiles.copyFile(newPath, to: outputPath)
         }
-        if fm.fileExists(atPath: outURL.path) {
-            try fm.removeItem(at: outURL)
-        }
-        try fm.moveItem(at: outTmpURL, to: outURL)
-        chmod(outURL.path, 0o755)
+        ch_fs_chmod(outputPath, 0o755, nil)
         #endif
     }
 }
@@ -698,58 +770,40 @@ enum MachOBundleInjector {
 // MARK: - Standalone Bundle Builder (`chamois build`)
 
 enum StandaloneBuilder {
+    /// The strings in the second group of all matches of a pattern.
+    private static func specifiers(in source: String, _ pattern: String) -> [String] {
+        guard let regex = try? JSRegExpCompiler.compile(pattern: pattern, flags: "").resolvedICURegex() else { return [] }
+        let text = ICUText(Array(source.utf16))
+        var found: [String] = []
+        var position = 0
+        while let match = regex.firstMatch(in: text, from: position, sticky: false) {
+            let span = match.range(at: 2)
+            found.append(String(decoding: text.units[span.location..<(span.location + span.length)], as: UTF16.self))
+            position = match.range.location + match.range.length
+        }
+        return found
+    }
+
     private static func extractRequireSpecifiers(from source: String) -> [String] {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"(?<![.\w$])require\s*\(\s*(['"])([^'"\n\r]+)\1\s*\)"#,
-            options: []
-        ) else {
-            return []
-        }
-        let ns = source as NSString
-        let matches = regex.matches(in: source, range: NSRange(location: 0, length: ns.length))
-        var out: [String] = []
-        out.reserveCapacity(matches.count)
-        for m in matches where m.numberOfRanges >= 3 {
-            let r = m.range(at: 2)
-            if r.location != NSNotFound {
-                out.append(ns.substring(with: r))
-            }
-        }
-        return out
+        specifiers(in: source, #"(?<![.\w$])require\s*\(\s*(['"])([^'"\n\r]+)\1\s*\)"#)
     }
 
     private static func extractDynamicImportSpecifiers(from source: String) -> [String] {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"(?<![.\w$])import\s*\(\s*(['"])([^'"\n\r]+)\1"#,
-            options: []
-        ) else {
-            return []
-        }
-        let ns = source as NSString
-        let matches = regex.matches(in: source, range: NSRange(location: 0, length: ns.length))
-        var out: [String] = []
-        out.reserveCapacity(matches.count)
-        for m in matches where m.numberOfRanges >= 3 {
-            let r = m.range(at: 2)
-            if r.location != NSNotFound {
-                out.append(ns.substring(with: r))
-            }
-        }
-        return out
+        specifiers(in: source, #"(?<![.\w$])import\s*\(\s*(['"])([^'"\n\r]+)\1"#)
     }
 
-    private static func appendAligned(_ data: inout Data, bytes: Data) -> (offset: Int, length: Int) {
+    private static func appendAligned(_ data: inout [UInt8], bytes: [UInt8]) -> (offset: Int, length: Int) {
         let rem = data.count & 7
         if rem != 0 {
-            data.append(Data(count: 8 - rem))
+            data.append(contentsOf: repeatElement(0, count: 8 - rem))
         }
         let offset = data.count
-        data.append(bytes)
+        data.append(contentsOf: bytes)
         return (offset, bytes.count)
     }
 
     private static func writeHeader(
-        into data: inout Data,
+        into data: inout [UInt8],
         flags: UInt32,
         manifestOffset: UInt32,
         manifestLength: UInt32,
@@ -783,14 +837,14 @@ enum StandaloneBuilder {
         options: CLIOptions,
         stubPath: String? = nil
     ) throws -> (outputBytes: Int, moduleCount: Int, isESModule: Bool, hasAOT: Bool, isSnapshot: Bool, heapBytes: Int) {
-        let absEntry = URL(fileURLWithPath: entryPath).standardizedFileURL.path
+        let absEntry = HostPath.resolve(entryPath)
 
         if options.buildSnapshot {
             var snapOpts = options
             snapOpts.isStandalone = true
             snapOpts.scriptArgs = []
             let (vm, wasESM) = try buildWarmedSnapshotVM(inputPath: absEntry, options: snapOpts, routeConsoleToStderr: true)
-            let snapData = try vm.serializeSnapshot(options: SnapshotSaveOptions(
+            let snapData = try vm.snapshotBytes(options: SnapshotSaveOptions(
                 drainMicrotasks: true,
                 inlineExternalStringsUpToBytes: options.noInlineExtStrings ? 0 : 4096,
                 embedInMemoryBytecode: true,
@@ -798,9 +852,9 @@ enum StandaloneBuilder {
             ))
             let heapBytes = vm.heap.oldUsedBytes
 
-            var payload = Data(count: EmbeddedBundleReader.headerSize)
+            var payload = [UInt8](repeating: 0, count: EmbeddedBundleReader.headerSize)
             let snapSlice = appendAligned(&payload, bytes: snapData)
-            let entryVirtualPath = "/" + URL(fileURLWithPath: absEntry).lastPathComponent
+            let entryVirtualPath = "/" + HostPath.lastComponent(of: absEntry)
             let entry = BundledModuleEntry(
                 virtualPath: entryVirtualPath,
                 kind: "snapshot",
@@ -816,8 +870,7 @@ enum StandaloneBuilder {
                 isESModule: wasESM,
                 modules: [entry]
             )
-            let manifestData = try JSONEncoder().encode(manifest)
-            let manifestSlice = appendAligned(&payload, bytes: manifestData)
+            let manifestSlice = appendAligned(&payload, bytes: manifest.json)
 
             var flags: UInt32 = 4 // isSnapshot
             if wasESM { flags |= 1 }
@@ -831,15 +884,15 @@ enum StandaloneBuilder {
 
             let resolvedStub = try stubPath ?? MachOBundleInjector.resolveCurrentExecutablePath()
             try MachOBundleInjector.inject(stubPath: resolvedStub, payload: payload, outputPath: outputPath)
-            let outSize = (try? FileManager.default.attributesOfItem(atPath: outputPath)[.size] as? NSNumber)?.intValue ?? 0
+            let outSize = HostFiles.size(outputPath)
             return (outSize, 1, wasESM, false, true, heapBytes)
         }
 
-        let rawData: Data
+        let rawData: [UInt8]
         do {
-            rawData = try Data(contentsOf: URL(fileURLWithPath: absEntry))
+            rawData = try HostFiles.read(absEntry)
         } catch {
-            throw StandaloneBuildError.corruptBundle("cannot read '\(entryPath)': \(error.localizedDescription)")
+            throw StandaloneBuildError.corruptBundle("cannot read '\(entryPath)': \(reasonText(error))")
         }
 
         let isBytecodeInput = rawData.withUnsafeBytes { BytecodeModule.isSerialized($0) }
@@ -849,7 +902,7 @@ enum StandaloneBuilder {
             isESModule = false
             entryFormat = .esm
         } else {
-            guard let source = String(data: rawData, encoding: .utf8) else {
+            guard let source = HostFiles.text(of: rawData) else {
                 throw StandaloneBuildError.corruptBundle("'\(entryPath)' is not valid UTF-8")
             }
             let entryLang = parseLanguage(path: absEntry, override: options.languageOverride)
@@ -865,31 +918,29 @@ enum StandaloneBuilder {
             }
         }
 
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("chamois-aot-stage-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let tmpDir = try HostFiles.makeTemporaryDirectory(prefix: "chamois-aot-stage-")
+        defer { try? HostFiles.remove(tmpDir) }
 
-        var payload = Data(count: EmbeddedBundleReader.headerSize)
+        var payload = [UInt8](repeating: 0, count: EmbeddedBundleReader.headerSize)
         var entries: [BundledModuleEntry] = []
         let entryVirtualPath: String
 
         if !isESModule {
             let bytecode: BytecodeModule
-            let chbcData: Data
+            let chbcData: [UInt8]
             if isBytecodeInput {
                 chbcData = rawData
                 bytecode = try rawData.withUnsafeBytes { try BytecodeModule(serialized: $0) }
             } else {
-                let source = String(decoding: rawData, as: UTF8.self)
+                let source = HostFiles.text(of: rawData) ?? ""
                 let lang = parseLanguage(path: absEntry, override: options.languageOverride)
                 bytecode = try JSCompiler.compile(
                     source,
-                    moduleName: options.moduleName ?? URL(fileURLWithPath: absEntry).lastPathComponent,
+                    moduleName: options.moduleName ?? HostPath.lastComponent(of: absEntry),
                     language: lang,
                     jsx: options.jsxOptions
                 )
-                chbcData = Data(bytecode.serialized())
+                chbcData = bytecode.serialized()
             }
 
             let bcSlice = appendAligned(&payload, bytes: chbcData)
@@ -905,19 +956,19 @@ enum StandaloneBuilder {
                     linked: true
                 )
                 if emitOpts.compileMask == nil || emitOpts.compileMask!.contains(true) {
-                    let dylibURL = tmpDir.appendingPathComponent("mod_0.\(ClangAOTDriver.sharedLibraryExtension)")
+                    let dylibPath = HostPath.join(tmpDir, "mod_0.\(ClangAOTDriver.sharedLibraryExtension)")
                     try ClangAOTDriver.compileDylib(
                         bytecode,
-                        outputDylibURL: dylibURL,
+                        outputPath: dylibPath,
                         options: emitOpts
                     )
-                    let dylibBytes = try Data(contentsOf: dylibURL)
+                    let dylibBytes = try HostFiles.read(dylibPath)
                     aotSlice = appendAligned(&payload, bytes: dylibBytes)
                     aotPrefix = prefix
                 }
             }
 
-            entryVirtualPath = "/" + URL(fileURLWithPath: absEntry).lastPathComponent
+            entryVirtualPath = "/" + HostPath.lastComponent(of: absEntry)
             entries.append(BundledModuleEntry(
                 virtualPath: entryVirtualPath,
                 kind: "script",
@@ -943,8 +994,7 @@ enum StandaloneBuilder {
             var discoveredByKey: [String: Discovered] = [:]
 
             func canonicalPath(_ p: String) -> String {
-                let u = URL(fileURLWithPath: p).standardizedFileURL
-                return FileManager.default.fileExists(atPath: u.path) ? u.resolvingSymlinksInPath().path : u.path
+                HostPath.realPath(p) ?? HostPath.resolve(p)
             }
 
             let canonicalEntry = canonicalPath(absEntry)
@@ -955,9 +1005,9 @@ enum StandaloneBuilder {
                 if discoveredByKey[key] != nil { return }
                 let src: String
                 do {
-                    src = try String(contentsOfFile: path, encoding: .utf8)
+                    src = try HostFiles.readText(path)
                 } catch {
-                    throw StandaloneBuildError.corruptBundle("cannot read imported module '\(path)': \(error.localizedDescription)")
+                    throw StandaloneBuildError.corruptBundle("cannot read imported module '\(path)': \(reasonText(error))")
                 }
                 if format == .json {
                     discoveredByKey[key] = Discovered(absPath: path, format: .json, source: src, compiled: nil, resolvedAbsSpecs: [:])
@@ -972,7 +1022,7 @@ enum StandaloneBuilder {
                     for reqSpec in reqSpecs {
                         if NodeBuiltins.canonicalModuleName(for: reqSpec) != nil { continue }
                         if let dep = try? resolver.resolve(specifier: reqSpec, from: path, isRequire: true) {
-                            resolvedSpecs[reqSpec] = dep.path
+                            resolvedSpecs[reqSpec] = canonicalPath(dep.path)
                             try visit(path: dep.path, format: dep.format)
                         }
                     }
@@ -995,7 +1045,7 @@ enum StandaloneBuilder {
                         throw StandaloneBuildError.corruptBundle("\(error)")
                     }
                     let depFormat: ModuleFormat = req.attributes["type"] == "json" ? .json : dep.format
-                    resolvedSpecs[req.specifier] = dep.path
+                    resolvedSpecs[req.specifier] = canonicalPath(dep.path)
                     try visit(path: dep.path, format: depFormat)
                 }
 
@@ -1003,7 +1053,7 @@ enum StandaloneBuilder {
                 for dynSpec in Self.extractDynamicImportSpecifiers(from: src) {
                     if NodeBuiltins.canonicalModuleName(for: dynSpec) != nil { continue }
                     if let dep = try? resolver.resolve(specifier: dynSpec, from: path, isRequire: false) {
-                        resolvedSpecs[dynSpec] = dep.path
+                        resolvedSpecs[dynSpec] = canonicalPath(dep.path)
                         try visit(path: dep.path, format: dep.format)
                     }
                 }
@@ -1013,20 +1063,15 @@ enum StandaloneBuilder {
             try visit(path: canonicalEntry, format: entryFormat)
 
             // Compute common directory prefix so embedded paths are clean virtual paths (no host home dirs).
-            let allDirs = discoveredOrder.compactMap { discoveredByKey[$0]?.absPath }.map {
-                URL(fileURLWithPath: $0).deletingLastPathComponent().pathComponents
+            let allDirs = discoveredOrder.compactMap { discoveredByKey[$0]?.absPath }.map { path -> [Substring] in
+                let directory = HostPath.directory(of: path)
+                return directory == "/" ? [""] : directory.split(separator: "/", omittingEmptySubsequences: false)
             }
-            var commonComponents = allDirs.first ?? ["/"]
-            for comps in allDirs.dropFirst() {
-                var shared = 0
-                while shared < commonComponents.count && shared < comps.count && commonComponents[shared] == comps[shared] {
-                    shared += 1
-                }
-                commonComponents = Array(commonComponents.prefix(shared))
+            var common = allDirs.first ?? []
+            for directory in allDirs.dropFirst() {
+                common = Array(zip(common, directory).prefix { $0 == $1 }.map(\.0))
             }
-            if commonComponents.isEmpty { commonComponents = ["/"] }
-            let rootURL = NSURL.fileURL(withPathComponents: commonComponents) ?? URL(fileURLWithPath: "/")
-            let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
+            let rootPrefix = common.joined(separator: "/") + "/"
 
             func virtualPath(for absPath: String) -> String {
                 if absPath.hasPrefix(rootPrefix) {
@@ -1068,7 +1113,7 @@ enum StandaloneBuilder {
                     : mod.resolvedAbsSpecs.mapValues { virtualPath(for: $0) }
 
                 if mod.format == .json {
-                    let jsonSlice = appendAligned(&payload, bytes: Data(mod.source.utf8))
+                    let jsonSlice = appendAligned(&payload, bytes: Array(mod.source.utf8))
                     entries.append(BundledModuleEntry(
                         virtualPath: vPath,
                         kind: "json",
@@ -1088,7 +1133,7 @@ enum StandaloneBuilder {
                         language: lang,
                         jsx: options.jsxOptions
                     )
-                    let chbcData = Data(cjsBC.serialized())
+                    let chbcData = cjsBC.serialized()
                     let bcSlice = appendAligned(&payload, bytes: chbcData)
 
                     var aotSlice = (offset: 0, length: 0)
@@ -1103,13 +1148,13 @@ enum StandaloneBuilder {
                         )
                         if emitOpts.compileMask == nil || emitOpts.compileMask!.contains(true) {
                             aotIdx += 1
-                            let dylibURL = tmpDir.appendingPathComponent("mod_\(aotIdx).\(ClangAOTDriver.sharedLibraryExtension)")
+                            let dylibPath = HostPath.join(tmpDir, "mod_\(aotIdx).\(ClangAOTDriver.sharedLibraryExtension)")
                             try ClangAOTDriver.compileDylib(
                                 cjsBC,
-                                outputDylibURL: dylibURL,
+                                outputPath: dylibPath,
                                 options: emitOpts
                             )
-                            let dylibBytes = try Data(contentsOf: dylibURL)
+                            let dylibBytes = try HostFiles.read(dylibPath)
                             aotSlice = appendAligned(&payload, bytes: dylibBytes)
                             aotPrefix = prefix
                         }
@@ -1138,7 +1183,7 @@ enum StandaloneBuilder {
                         language: lang,
                         jsx: options.jsxOptions
                     )
-                    let chbcData = Data(cleanCompiled.bytecode.serialized())
+                    let chbcData = cleanCompiled.bytecode.serialized()
                     let bcSlice = appendAligned(&payload, bytes: chbcData)
 
                     var aotSlice = (offset: 0, length: 0)
@@ -1153,13 +1198,13 @@ enum StandaloneBuilder {
                         )
                         if emitOpts.compileMask == nil || emitOpts.compileMask!.contains(true) {
                             aotIdx += 1
-                            let dylibURL = tmpDir.appendingPathComponent("mod_\(aotIdx).\(ClangAOTDriver.sharedLibraryExtension)")
+                            let dylibPath = HostPath.join(tmpDir, "mod_\(aotIdx).\(ClangAOTDriver.sharedLibraryExtension)")
                             try ClangAOTDriver.compileDylib(
                                 cleanCompiled.bytecode,
-                                outputDylibURL: dylibURL,
+                                outputPath: dylibPath,
                                 options: emitOpts
                             )
-                            let dylibBytes = try Data(contentsOf: dylibURL)
+                            let dylibBytes = try HostFiles.read(dylibPath)
                             aotSlice = appendAligned(&payload, bytes: dylibBytes)
                             aotPrefix = prefix
                         }
@@ -1192,8 +1237,7 @@ enum StandaloneBuilder {
             isESModule: isESModule,
             modules: entries
         )
-        let manifestData = try JSONEncoder().encode(manifest)
-        let manifestSlice = appendAligned(&payload, bytes: manifestData)
+        let manifestSlice = appendAligned(&payload, bytes: manifest.json)
 
         var flags: UInt32 = 0
         if isESModule { flags |= 1 }
@@ -1210,7 +1254,7 @@ enum StandaloneBuilder {
         let resolvedStub = try stubPath ?? MachOBundleInjector.resolveCurrentExecutablePath()
         try MachOBundleInjector.inject(stubPath: resolvedStub, payload: payload, outputPath: outputPath)
 
-        let outSize = (try? FileManager.default.attributesOfItem(atPath: outputPath)[.size] as? NSNumber)?.intValue ?? 0
+        let outSize = HostFiles.size(outputPath)
         return (outSize, entries.count, isESModule, options.aot, false, 0)
     }
 }

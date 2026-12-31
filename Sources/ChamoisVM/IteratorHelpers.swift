@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 // MARK: - %ArrayIteratorPrototype% & ES2025/ES2026 Iterator Helpers
 

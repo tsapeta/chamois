@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 public struct AOTEmitOptions: Sendable {
     public var symbolPrefix: String

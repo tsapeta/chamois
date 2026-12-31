@@ -1,5 +1,4 @@
 import ChamoisCore
-import Foundation
 
 public enum BinaryOp: Equatable, Sendable {
     case add, sub, mul, div, mod, exp

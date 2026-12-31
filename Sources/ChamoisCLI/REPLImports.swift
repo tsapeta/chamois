@@ -1,4 +1,4 @@
-import Foundation
+@_spi(ChamoisInternal) import ChamoisCore
 
 /// Rewrites top-level ES module `import` declarations in REPL input into `await import(...)`
 /// statements that bind imported values onto `globalThis`, so static `import` works smoothly
@@ -60,7 +60,7 @@ enum REPLImports {
         }
 
         guard hadImports else { return nil }
-        let trailing = scanner.remaining().trimmingCharacters(in: .whitespacesAndNewlines)
+        let trailing = scanner.remaining().trimmedSpacesAndLines()
         return RewriteResult(importStatements: statements, trailingCode: trailing, hadImports: true)
     }
 

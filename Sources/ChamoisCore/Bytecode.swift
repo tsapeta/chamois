@@ -1,5 +1,4 @@
 import CChamoisABI
-import Foundation
 
 /// Static type hint captured from TypeScript annotations for AOT specialization.
 /// Every AOT fast path guards these hints at runtime so untyped JS callers remain 100% sound.

@@ -1,7 +1,6 @@
 import Chamois
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
-import Foundation
 
 // MARK: - node:async_hooks
 

@@ -1,7 +1,6 @@
 import CChamoisABI
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 import Dispatch
-import Foundation
 
 /// Physical shared-memory wait key `(baseAddr, byteOffset)` shared across all `JSVM` runtimes.
 struct AtomicWaitLocation: Hashable, Sendable {
@@ -11,7 +10,7 @@ struct AtomicWaitLocation: Hashable, Sendable {
 
 final class GlobalAtomicWaiter: @unchecked Sendable {
     enum Kind {
-        case sync(cond: NSCondition, vmId: UInt32)
+        case sync(cond: HostCondition, vmId: UInt32)
         case async(vmId: UInt32, waiterId: UInt64)
     }
 
@@ -33,7 +32,7 @@ final class GlobalAtomicWaiter: @unchecked Sendable {
 final class GlobalAtomicWaiterRegistry: @unchecked Sendable {
     static let shared = GlobalAtomicWaiterRegistry()
 
-    private let lock = NSLock()
+    private let lock = HostCondition()
     private var nextWaiterId: UInt64 = 1
     private var queues: [AtomicWaitLocation: [GlobalAtomicWaiter]] = [:]
     private var syncByVM: [UInt32: [GlobalAtomicWaiter]] = [:]
@@ -97,7 +96,7 @@ final class GlobalAtomicWaiterRegistry: @unchecked Sendable {
         }
 
         let dl = Self.deadlineNs(for: timeoutMs)
-        let cond = NSCondition()
+        let cond = HostCondition()
         let waiter = GlobalAtomicWaiter(loc: loc, kind: .sync(cond: cond, vmId: vmId), deadlineNs: dl)
         queues[loc, default: []].append(waiter)
         syncByVM[vmId, default: []].append(waiter)
@@ -111,8 +110,7 @@ final class GlobalAtomicWaiterRegistry: @unchecked Sendable {
             if let dl {
                 let now = ChamoisPlatform.monotonicNanoseconds()
                 if now >= dl { break }
-                let remSec = Double(dl - now) / 1_000_000_000.0
-                _ = cond.wait(until: Date(timeIntervalSinceNow: remSec))
+                _ = cond.wait(nanoseconds: dl - now)
             } else {
                 cond.wait()
             }

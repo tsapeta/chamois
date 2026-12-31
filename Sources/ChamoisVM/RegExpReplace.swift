@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 extension JSVM {
     /// `str.replace(regexp, replacement)`, where the temp roots hold the string, a RegExp for which

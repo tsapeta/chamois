@@ -1,6 +1,5 @@
 import CChamoisABI
-import ChamoisCore
-import Foundation
+@_spi(ChamoisInternal) import ChamoisCore
 
 // MARK: - ES2025 Built-ins & Runtime Helpers
 // (`with` env, Explicit Resource Management, SuppressedError, DisposableStack, AsyncDisposableStack,
@@ -2389,26 +2388,22 @@ extension JSVM {
                 return ((u[0] >= 65 && u[0] <= 90) || (u[0] >= 97 && u[0] <= 122))
                     && u[1] == 58 && (u[2] == 47 || u[2] == 92)
             }()
+            func define(_ name: String, _ text: String) throws {
+                let value = try vm.allocString(text)
+                try vm.defineOwnProperty(vm.tempRoot(at: metaIdx), atomId: vm.internAtom(name), value: value, attrs: .defaultData)
+            }
             if modName.hasPrefix("/") || isWinAbs {
-                let fileURL = URL(fileURLWithPath: modName)
-                let urlVal = try vm.allocString(fileURL.absoluteString)
-                try vm.defineOwnProperty(vm.tempRoot(at: metaIdx), atomId: vm.internAtom("url"), value: urlVal, attrs: .defaultData)
-                let fnVal = try vm.allocString(fileURL.path)
-                try vm.defineOwnProperty(vm.tempRoot(at: metaIdx), atomId: vm.internAtom("filename"), value: fnVal, attrs: .defaultData)
-                let dnVal = try vm.allocString(fileURL.deletingLastPathComponent().path)
-                try vm.defineOwnProperty(vm.tempRoot(at: metaIdx), atomId: vm.internAtom("dirname"), value: dnVal, attrs: .defaultData)
+                try define("url", HostPath.fileURL(ofPath: modName))
+                try define("filename", modName)
+                try define("dirname", HostPath.directory(of: modName))
             } else if modName.hasPrefix("file://") {
-                let urlVal = try vm.allocString(modName)
-                try vm.defineOwnProperty(vm.tempRoot(at: metaIdx), atomId: vm.internAtom("url"), value: urlVal, attrs: .defaultData)
-                if let fileURL = URL(string: modName) {
-                    let fnVal = try vm.allocString(fileURL.path)
-                    try vm.defineOwnProperty(vm.tempRoot(at: metaIdx), atomId: vm.internAtom("filename"), value: fnVal, attrs: .defaultData)
-                    let dnVal = try vm.allocString(fileURL.deletingLastPathComponent().path)
-                    try vm.defineOwnProperty(vm.tempRoot(at: metaIdx), atomId: vm.internAtom("dirname"), value: dnVal, attrs: .defaultData)
+                try define("url", modName)
+                if let path = HostPath.path(ofFileURL: modName) {
+                    try define("filename", path)
+                    try define("dirname", HostPath.directory(of: path))
                 }
             } else if modName.contains("://") {
-                let urlVal = try vm.allocString(modName)
-                try vm.defineOwnProperty(vm.tempRoot(at: metaIdx), atomId: vm.internAtom("url"), value: urlVal, attrs: .defaultData)
+                try define("url", modName)
             }
 
             let finalMeta = vm.tempRoot(at: metaIdx)

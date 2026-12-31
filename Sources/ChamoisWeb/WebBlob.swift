@@ -1,6 +1,5 @@
 import CChamoisABI
-import ChamoisCore
-import Foundation
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
 
 // `Blob`, `File`, `FormData`, and the format `multipart/form-data`.
@@ -103,11 +102,11 @@ extension JSVM {
     }
 
     /// The bytes and the type of a `Blob`, or nil for other values.
-    func blobContents(_ value: JSValue) -> (bytes: Data, type: String)? {
+    func blobContents(_ value: JSValue) -> (bytes: [UInt8], type: String)? {
         guard let value = webState(value, .blob) else { return nil }
         let atoms = BlobAtoms(self), state = pushTempRoot(value)
         defer { popTempRoots(to: state) }
-        return (Data(blobBytes(state, atoms)), readString(webField(state, atoms.type)) ?? "")
+        return (Array(blobBytes(state, atoms)), readString(webField(state, atoms.type)) ?? "")
     }
 
     /// The type of a blob: ASCII letters in lower case, or an empty string when it has other characters than U+0020 to U+007E.
@@ -277,7 +276,7 @@ extension JSVM {
             try call.requireArguments("fileBits", "fileName")
             try vm.initializeBlob(call, atoms, options: 2)
             try vm.setWebField(call.state, atoms.name, try vm.toWellFormedStringValue(call.argument(1)))
-            var lastModified = Date().timeIntervalSince1970 * 1_000
+            var lastModified = ChamoisPlatform.millisecondsSince1970()
             if call.count > 2 {
                 let value = try vm.dictionaryMember(call.root(2), "lastModified")
                 if !value.isUndefined { lastModified = vm.isBigIntValue(value) ? Double(try vm.toJSString(value)) ?? 0 : try vm.toNumberThrowing(value) }
@@ -296,7 +295,7 @@ extension JSVM {
         return try makeWebObject(file, fields: 6) { _, state in
             for field in [atoms.buffer, atoms.offset, atoms.size, atoms.type] { try setWebField(state, field, webField(source, field)) }
             try setWebField(state, atoms.name, tempRoot(at: name))
-            let now = (Date().timeIntervalSince1970 * 1_000).rounded(.down)
+            let now = ChamoisPlatform.millisecondsSince1970().rounded(.down)
             try setWebField(state, atoms.lastModified, tempRoot(at: time).isNumber ? tempRoot(at: time) : .number(now))
         }
     }
@@ -436,7 +435,7 @@ extension JSVM {
             let name = readString(getIndexedElement(tempRoot(at: entries), index: i)) ?? ""
             let value = getIndexedElement(tempRoot(at: entries), index: i + 1)
             guard let fileState = webState(value, .file), let contents = blobContents(value) else {
-                return FormDataEntry(name: name, value: Data((readString(value) ?? "").utf8), file: nil)
+                return FormDataEntry(name: name, value: Array((readString(value) ?? "").utf8), file: nil)
             }
             let fileName = readString(getProperty(fileState, atomId: atoms.name)) ?? ""
             return FormDataEntry(name: name, value: contents.bytes, file: (fileName, contents.type))
@@ -601,36 +600,34 @@ extension JSVM {
 
 struct FormDataEntry {
     var name: String
-    var value: Data
+    var value: [UInt8]
     /// Nil for a string.
     var file: (name: String, type: String)?
 }
 
 /// The format of a form in the body of a request or a response (RFC 7578).
 enum MultipartFormData {
-    private static let lineEnd = Data("\r\n".utf8)
-
     static func makeBoundary() -> String {
         var number = UInt64.random(in: 0..<100_000_000_000).description
         while number.count < 11 { number = "0" + number }
         return "----formdata-chamois-0\(number)"
     }
 
-    static func encode(_ entries: [FormDataEntry], boundary: String) -> Data {
-        var body = Data()
+    static func encode(_ entries: [FormDataEntry], boundary: String) -> [UInt8] {
+        var body: [UInt8] = []
         for entry in entries {
-            body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(escaped(withCRLF(entry.name)))\"".utf8))
+            body += "--\(boundary)\r\nContent-Disposition: form-data; name=\"\(escaped(withCRLF(entry.name)))\"".utf8
             if let file = entry.file {
-                body.append(Data("; filename=\"\(escaped(file.name))\"\r\nContent-Type: \(file.type.isEmpty ? "application/octet-stream" : file.type)".utf8))
-                body.append(Data("\r\n\r\n".utf8))
-                body.append(entry.value)
+                body += "; filename=\"\(escaped(file.name))\"\r\nContent-Type: \(file.type.isEmpty ? "application/octet-stream" : file.type)".utf8
+                body += "\r\n\r\n".utf8
+                body += entry.value
             } else {
-                body.append(Data("\r\n\r\n".utf8))
-                body.append(Data(withCRLF(String(decoding: entry.value, as: UTF8.self)).utf8))
+                body += "\r\n\r\n".utf8
+                body += withCRLF(String(decoding: entry.value, as: UTF8.self)).utf8
             }
-            body.append(lineEnd)
+            body += "\r\n".utf8
         }
-        body.append(Data("--\(boundary)--\r\n".utf8))
+        body += "--\(boundary)--\r\n".utf8
         return body
     }
 
@@ -664,16 +661,16 @@ enum MultipartFormData {
     static func boundary(ofContentType type: String) -> String? {
         for parameter in type.split(separator: ";").dropFirst() {
             guard let equals = parameter.firstIndex(of: "=") else { continue }
-            guard parameter[..<equals].trimmingCharacters(in: .whitespaces).lowercased() == "boundary" else { continue }
-            let value = parameter[parameter.index(after: equals)...].trimmingCharacters(in: .whitespaces)
+            guard parameter[..<equals].trimmedSpaces().lowercased() == "boundary" else { continue }
+            let value = parameter[parameter.index(after: equals)...].trimmedSpaces()
             return value.count >= 2 && value.hasPrefix("\"") && value.hasSuffix("\"") ? String(value.dropFirst().dropLast()) : value
         }
         return nil
     }
 
     /// The entries of a body, or nil when the format is wrong.
-    static func decode(_ body: Data, boundary: String) -> [FormDataEntry]? {
-        let bytes = [UInt8](body), delimiter = Array("--\(boundary)".utf8)
+    static func decode(_ bytes: [UInt8], boundary: String) -> [FormDataEntry]? {
+        let delimiter = Array("--\(boundary)".utf8)
         var position = 0, entries: [FormDataEntry] = []
         func has(_ text: [UInt8], at index: Int) -> Bool {
             index + text.count <= bytes.count && bytes[index..<(index + text.count)].elementsEqual(text)
@@ -692,8 +689,8 @@ enum MultipartFormData {
                 let line = String(decoding: bytes[position..<end], as: UTF8.self)
                 position = end + 2
                 guard let colon = line.firstIndex(of: ":") else { return nil }
-                let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                switch line[..<colon].trimmingCharacters(in: .whitespaces).lowercased() {
+                let value = line[line.index(after: colon)...].trimmedSpaces()
+                switch line[..<colon].trimmedSpaces().lowercased() {
                 case "content-disposition":
                     guard value.lowercased().hasPrefix("form-data") else { return nil }
                     name = parameter("name", of: value)
@@ -704,7 +701,7 @@ enum MultipartFormData {
             }
             position += 2
             guard let name, let end = find([0x0D, 0x0A] + delimiter, in: bytes, from: position) else { return nil }
-            let value = Data(bytes[position..<end])
+            let value = Array(bytes[position..<end])
             entries.append(FormDataEntry(name: name, value: value, file: fileName.map { ($0, type ?? "text/plain") }))
             position = end + 2
         }
@@ -730,7 +727,7 @@ enum MultipartFormData {
             if start > 0, bytes[start - 1] != 0x20, bytes[start - 1] != 0x3B { continue }
             guard let end = bytes[i...].firstIndex(of: 0x22) else { return nil }
             return String(decoding: bytes[i..<end], as: UTF8.self)
-                .replacingOccurrences(of: "%0D", with: "\r").replacingOccurrences(of: "%0A", with: "\n").replacingOccurrences(of: "%22", with: "\"")
+                .replacingText("%0D", with: "\r").replacingText("%0A", with: "\n").replacingText("%22", with: "\"")
         }
         return nil
     }

@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 /// Source of a loop-invariant array or scalar hoisted into the preheader of a versioned object-array loop.
 enum ObjLoopSource: Hashable {

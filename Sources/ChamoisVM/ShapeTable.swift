@@ -1,5 +1,4 @@
 import CChamoisABI
-import Foundation
 
 private extension ChAtomMeta {
     @inline(__always) var len: Int { Int(lenAndFlags & 0x7FFF_FFFF) }
@@ -218,13 +217,13 @@ public final class AtomTable {
         return try body(UnsafeBufferPointer(start: byteBase.advanced(by: Int(m.off)), count: len))
     }
     struct Snapshot {
-        fileprivate let bytes: Data
+        fileprivate let bytes: [UInt8]
         fileprivate let byteCount: Int
         fileprivate let metas: [Meta]
         fileprivate let buckets: [UInt32]
 
-        func encodeToData() -> Data {
-            var out = Data()
+        func encodeToData() -> [UInt8] {
+            var out: [UInt8] = []
             out.reserveCapacity(16 + byteCount + metas.count * 12 + buckets.count * 4)
             func putU32(_ v: UInt32) {
                 var le = v.littleEndian
@@ -234,7 +233,7 @@ public final class AtomTable {
             putU32(UInt32(metas.count))
             putU32(UInt32(buckets.count))
             if byteCount > 0 {
-                out.append(bytes.prefix(byteCount))
+                out.append(contentsOf: bytes.prefix(byteCount))
             }
             // The file has its own hash (FNV-1a) and buckets for it. `decode` does not use them: it
             // makes the hashes and the buckets of the table.
@@ -278,8 +277,8 @@ public final class AtomTable {
             let needed = bCount + mCount * 12 + bkCount * 4
             guard off + needed <= data.count else { return nil }
             let rawBytes = bCount > 0
-                ? Data(bytes: data.baseAddress!.advanced(by: off), count: bCount)
-                : Data()
+                ? [UInt8](data[off..<(off + bCount)])
+                : []
             off += bCount
             var metas: [Meta] = []
             metas.reserveCapacity(mCount)
@@ -306,7 +305,7 @@ public final class AtomTable {
     func captureSnapshot() -> Snapshot {
         let s = store.pointee
         return Snapshot(
-            bytes: Data(bytes: s.bytes, count: s.byteCount),
+            bytes: Array(UnsafeBufferPointer(start: s.bytes, count: s.byteCount)),
             byteCount: s.byteCount,
             metas: Array(UnsafeBufferPointer(start: s.metas, count: Int(s.count))),
             buckets: Array(UnsafeBufferPointer(start: s.buckets, count: Int(s.bucketCap)))
@@ -1465,8 +1464,8 @@ public final class ShapeTable {
         let watchedAtom: UInt32
         let symPrimAtom: UInt32
 
-        func encodeToData() -> Data {
-            var out = Data()
+        func encodeToData() -> [UInt8] {
+            var out: [UInt8] = []
             func putU8(_ v: UInt8) { out.append(v) }
             func putU16(_ v: UInt16) {
                 var le = v.littleEndian

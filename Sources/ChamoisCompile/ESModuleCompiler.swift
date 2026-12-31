@@ -1,5 +1,4 @@
 @_spi(ChamoisInternal) import ChamoisCore
-import Foundation
 
 public struct ESModuleImportBinding: Sendable, Codable {
     public let localName: String

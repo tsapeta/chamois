@@ -1,4 +1,3 @@
-import Foundation
 
 /// Fallback for functions that need more registers than the 8-bit register operands allow.
 ///

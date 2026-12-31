@@ -1,5 +1,6 @@
 import CChamoisABI
 import Chamois
+@_spi(ChamoisInternal) import ChamoisVM
 import Dispatch
 import Foundation
 #if canImport(Darwin)
@@ -66,7 +67,7 @@ enum TestVMSource: String {
             })();
             """, moduleName: "<warmup>")
         _ = try vm.run(vm.loadModule(warmup))
-        return try vm.serializeSnapshot()
+        return try vm.snapshotBytes()
     }
 
     private static func newVM() -> JSVM {
@@ -82,7 +83,7 @@ enum TestVMSource: String {
         case .fork:
             return try sharedCheckpoint.get().fork()
         case .snapshot:
-            let vm = try JSVM(snapshotData: sharedSnapshot.get(), options: .init(verifyChecksum: false))
+            let vm = try JSVM(unalignedSnapshotBytes: sharedSnapshot.get(), options: .init(verifyChecksum: false))
             vm.dynamicCodeCompiler = .javaScript
             return vm
         }

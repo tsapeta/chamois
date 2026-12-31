@@ -1,6 +1,11 @@
 import CChamoisABI
+@_spi(ChamoisInternal) import ChamoisCore
 import ChamoisVM
-import Foundation
+
+/// The error of `CDPInspectorServer.start`.
+struct InspectorServerError: Error, CustomStringConvertible {
+    let description: String
+}
 
 // MARK: - TCP / WebSocket transport for a CDP session (`chamois --inspect`)
 
@@ -19,13 +24,12 @@ public final class CDPInspectorServer: @unchecked Sendable {
     public let productVersion: String
 
     private var listenFd: Int64 = -1
-    private var serverThread: Thread?
-    private let lock = NSLock()
+    private let lock = HostCondition()
     private var stopped = false
     private var clientFds: [Int64] = []
     /// One lock for each client socket: a WebSocket frame must go out in one piece, and frames
     /// come from the VM thread and from the thread that reads the socket.
-    private var sendLocks: [Int64: NSLock] = [:]
+    private var sendLocks: [Int64: HostCondition] = [:]
 
     public init(
         host: String = "127.0.0.1",
@@ -39,12 +43,10 @@ public final class CDPInspectorServer: @unchecked Sendable {
         self.boundPort = port
         self.productVersion = productVersion
         self.session = CDPSession(title: title, scriptURL: scriptURL, breakOnStart: breakOnStart)
-        self.session.sendMessage = { [weak self] clientId, json in
+        self.session.sendBytes = { [weak self] clientId, json in
             self?.sendWebSocketFrame(fd: clientId, opcode: 0x1, payload: json)
         }
-        self.session.log = { text in
-            FileHandle.standardError.write(Data(text.utf8))
-        }
+        self.session.log = { HostOutput.writeToStandardError($0) }
     }
 
     deinit {
@@ -90,18 +92,13 @@ public final class CDPInspectorServer: @unchecked Sendable {
             let msg = errBuf.withUnsafeBufferPointer { ptr -> String in
                 ptr.baseAddress.map { String(cString: $0) } ?? "socket error"
             }
-            throw NSError(domain: "ChamoisCDP", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "Failed to bind inspector on \(host):\(boundPort): \(msg)"
-            ])
+            throw InspectorServerError(description: "Failed to bind inspector on \(host):\(boundPort): \(msg)")
         }
         self.boundPort = actualPort
         self.listenFd = fd
-        let t = Thread { [weak self] in
+        HostThread.start(name: "chamois.cdp.inspector") { [weak self] in
             self?.acceptLoop()
         }
-        t.name = "chamois.cdp.inspector"
-        t.start()
-        self.serverThread = t
 
         session.log?("Debugger listening on \(webSocketURL)\n")
         session.log?("Open chrome://inspect or connect DevTools to http://\(host):\(boundPort)/json\n")
@@ -148,11 +145,9 @@ public final class CDPInspectorServer: @unchecked Sendable {
                 continue
             }
 
-            let clientThread = Thread { [weak self] in
+            HostThread.start(name: "chamois.cdp.client") { [weak self] in
                 self?.handleClient(fd: cfd)
             }
-            clientThread.name = "chamois.cdp.client"
-            clientThread.start()
         }
     }
 
@@ -174,26 +169,24 @@ public final class CDPInspectorServer: @unchecked Sendable {
         }
 
         // Read HTTP request header up to \r\n\r\n
-        var headerData = Data()
+        var headerData: [UInt8] = []
         var chunk = [UInt8](repeating: 0, count: 4096)
-        let delim = Data([13, 10, 13, 10])
-        var leftover = Data()
+        var leftover: [UInt8] = []
 
         while headerData.count < 32_768 {
             let n = chunk.withUnsafeMutableBytes { raw in
                 ch_sock_recv(fd, raw.baseAddress, raw.count)
             }
             if n <= 0 { return }
-            headerData.append(chunk, count: Int(n))
-            if let range = headerData.range(of: delim) {
-                leftover = headerData.subdata(in: range.upperBound..<headerData.count)
-                headerData = headerData.subdata(in: 0..<range.lowerBound)
+            headerData.append(contentsOf: chunk[..<Int(n)])
+            if let end = (0..<max(0, headerData.count - 3)).first(where: { headerData[$0..<($0 + 4)].elementsEqual([13, 10, 13, 10]) }) {
+                leftover = Array(headerData[(end + 4)...])
+                headerData.removeSubrange(end...)
                 break
             }
         }
 
-        guard let headerText = String(data: headerData, encoding: .utf8) else { return }
-        let lines = headerText.components(separatedBy: "\r\n")
+        let lines = String(decoding: headerData, as: UTF8.self).splitText("\r\n")
         guard let reqLine = lines.first else { return }
         let parts = reqLine.split(separator: " ")
         guard parts.count >= 2 else { return }
@@ -202,8 +195,8 @@ public final class CDPInspectorServer: @unchecked Sendable {
         var headers: [String: String] = [:]
         for line in lines.dropFirst() {
             if let colon = line.firstIndex(of: ":") {
-                let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                let k = line[..<colon].trimmedSpaces().lowercased()
+                let v = line[line.index(after: colon)...].trimmedSpaces()
                 headers[k] = v
             }
         }
@@ -217,13 +210,13 @@ public final class CDPInspectorServer: @unchecked Sendable {
                 "Upgrade: websocket\r\n" +
                 "Connection: Upgrade\r\n" +
                 "Sec-WebSocket-Accept: \(acceptKey)\r\n\r\n"
-            sendAll(fd: fd, data: Data(resp.utf8))
+            sendAll(fd: fd, data: Array(resp.utf8))
 
             lock.lock()
             let accepted = !stopped
             if accepted {
                 clientFds.append(fd)
-                sendLocks[fd] = NSLock()
+                sendLocks[fd] = HostCondition()
             }
             lock.unlock()
             guard accepted else { return }
@@ -235,14 +228,14 @@ public final class CDPInspectorServer: @unchecked Sendable {
         }
 
         // Serve standard CDP HTTP discovery endpoints
-        let jsonBody: Data
+        let jsonBody: [UInt8]
         if path == "/json/version" {
             let obj: [String: Any] = [
                 "Browser": "Chamois/\(productVersion)",
                 "Protocol-Version": "1.3",
                 "V8-Version": "chamois-\(productVersion)",
             ]
-            jsonBody = (try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted])) ?? Data("{}".utf8)
+            jsonBody = JSONTree.bytes(obj, isPretty: true)
         } else if path == "/json" || path == "/json/list" {
             let list: [[String: Any]] = [[
                 "description": "Chamois JS/TS Engine",
@@ -253,10 +246,10 @@ public final class CDPInspectorServer: @unchecked Sendable {
                 "url": scriptURL,
                 "webSocketDebuggerUrl": webSocketURL,
             ]]
-            jsonBody = (try? JSONSerialization.data(withJSONObject: list, options: [.prettyPrinted])) ?? Data("[]".utf8)
+            jsonBody = JSONTree.bytes(list, isPretty: true)
         } else {
             let notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            sendAll(fd: fd, data: Data(notFound.utf8))
+            sendAll(fd: fd, data: Array(notFound.utf8))
             return
         }
 
@@ -266,9 +259,7 @@ public final class CDPInspectorServer: @unchecked Sendable {
             "Cache-Control: no-cache\r\n" +
             "Content-Length: \(jsonBody.count)\r\n" +
             "Connection: close\r\n\r\n"
-        var full = Data(httpResp.utf8)
-        full.append(jsonBody)
-        sendAll(fd: fd, data: full)
+        sendAll(fd: fd, data: Array(httpResp.utf8) + jsonBody)
     }
 
     private func computeWebSocketAccept(_ key: String) -> String {
@@ -279,14 +270,14 @@ public final class CDPInspectorServer: @unchecked Sendable {
                 ch_sha1(src.baseAddress, src.count, dst.baseAddress)
             }
         }
-        return Data(digest).base64EncodedString()
+        return Base64.encode(digest)
     }
 
-    private func readWebSocketLoop(fd: Int64, initialBuffer: Data) {
+    private func readWebSocketLoop(fd: Int64, initialBuffer: [UInt8]) {
         var buf = initialBuffer
         var tmp = [UInt8](repeating: 0, count: 4096)
         // A message can come in several frames (opcode 0 continues the first one).
-        var fragments = Data()
+        var fragments: [UInt8] = []
         var fragmentOpcode: UInt8 = 0
 
         func ensureBytes(_ count: Int) -> Bool {
@@ -295,15 +286,15 @@ public final class CDPInspectorServer: @unchecked Sendable {
                     ch_sock_recv(fd, raw.baseAddress, raw.count)
                 }
                 if n <= 0 { return false }
-                buf.append(tmp, count: Int(n))
+                buf.append(contentsOf: tmp[..<Int(n)])
             }
             return true
         }
 
         while true {
             if !ensureBytes(2) { break }
-            let b0 = buf[buf.startIndex]
-            let b1 = buf[buf.startIndex + 1]
+            let b0 = buf[0]
+            let b1 = buf[1]
             let fin = (b0 & 0x80) != 0
             let opcode = b0 & 0x0F
             let masked = (b1 & 0x80) != 0
@@ -312,13 +303,13 @@ public final class CDPInspectorServer: @unchecked Sendable {
 
             if payloadLen == 126 {
                 if !ensureBytes(4) { break }
-                payloadLen = (UInt64(buf[buf.startIndex + 2]) << 8) | UInt64(buf[buf.startIndex + 3])
+                payloadLen = (UInt64(buf[2]) << 8) | UInt64(buf[3])
                 headerLen = 4
             } else if payloadLen == 127 {
                 if !ensureBytes(10) { break }
                 payloadLen = 0
                 for i in 0..<8 {
-                    payloadLen = (payloadLen << 8) | UInt64(buf[buf.startIndex + 2 + i])
+                    payloadLen = (payloadLen << 8) | UInt64(buf[2 + i])
                 }
                 headerLen = 10
             }
@@ -328,21 +319,20 @@ public final class CDPInspectorServer: @unchecked Sendable {
             let frameLen = headerLen + maskLen + Int(payloadLen)
             if !ensureBytes(frameLen) { break }
 
-            let base = buf.startIndex
-            var payload = [UInt8](buf.subdata(in: (base + headerLen + maskLen)..<(base + frameLen)))
+            var payload = Array(buf[(headerLen + maskLen)..<frameLen])
             if masked {
-                let mask = [buf[base + headerLen], buf[base + headerLen + 1], buf[base + headerLen + 2], buf[base + headerLen + 3]]
+                let mask = Array(buf[headerLen..<(headerLen + 4)])
                 for i in 0..<payload.count {
                     payload[i] ^= mask[i & 3]
                 }
             }
-            buf = buf.subdata(in: (base + frameLen)..<buf.endIndex)
+            buf.removeFirst(frameLen)
 
             if opcode == 0x8 { // Close
-                sendWebSocketFrame(fd: fd, opcode: 0x8, payload: Data())
+                sendWebSocketFrame(fd: fd, opcode: 0x8, payload: [])
                 break
             } else if opcode == 0x9 { // Ping -> Pong
-                sendWebSocketFrame(fd: fd, opcode: 0xA, payload: Data(payload))
+                sendWebSocketFrame(fd: fd, opcode: 0xA, payload: payload)
                 continue
             } else if opcode == 0x1 || opcode == 0x2 || opcode == 0x0 {
                 if opcode != 0x0 {
@@ -353,7 +343,7 @@ public final class CDPInspectorServer: @unchecked Sendable {
                 fragments.append(contentsOf: payload)
                 if fin {
                     if fragmentOpcode == 0x1 {
-                        session.receive(fragments, from: fd)
+                        session.receive(bytes: fragments, from: fd)
                     }
                     fragments.removeAll(keepingCapacity: true)
                     fragmentOpcode = 0
@@ -362,8 +352,8 @@ public final class CDPInspectorServer: @unchecked Sendable {
         }
     }
 
-    private func sendWebSocketFrame(fd: Int64, opcode: UInt8, payload: Data) {
-        var header = Data()
+    private func sendWebSocketFrame(fd: Int64, opcode: UInt8, payload: [UInt8]) {
+        var header: [UInt8] = []
         header.append(0x80 | (opcode & 0x0F))
         let len = payload.count
         if len < 126 {
@@ -379,8 +369,7 @@ public final class CDPInspectorServer: @unchecked Sendable {
                 header.append(UInt8((u64 >> shift) & 0xFF))
             }
         }
-        var frame = header
-        frame.append(payload)
+        let frame = header + payload
 
         lock.lock()
         let sendLock = sendLocks[fd]
@@ -391,7 +380,7 @@ public final class CDPInspectorServer: @unchecked Sendable {
         sendLock.unlock()
     }
 
-    private func sendAll(fd: Int64, data: Data) {
+    private func sendAll(fd: Int64, data: [UInt8]) {
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             var sent = 0

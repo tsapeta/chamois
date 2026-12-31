@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 /// Decoded bytecode instruction used by `LoopOpt` and `FastLeaf` AOT passes.
 struct DecodedInst {

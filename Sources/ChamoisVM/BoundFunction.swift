@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 // MARK: - Bound functions (Function.prototype.bind)
 

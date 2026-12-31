@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 /// Immutable, reusable in-memory snapshot of a quiescent `JSVM`.
 ///

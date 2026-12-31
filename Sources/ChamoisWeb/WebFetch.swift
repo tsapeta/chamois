@@ -1,10 +1,6 @@
 import CChamoisABI
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
-import Foundation
-#if canImport(FoundationNetworking)
-import FoundationNetworking
-#endif
 
 // `Headers`, `Request`, `Response`, and `fetch`.
 
@@ -23,7 +19,7 @@ final class JSHeadersBox {
         }
     }
 
-    private static func normalized(_ value: String) -> String { value.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private static func normalized(_ value: String) -> String { value.trimmedSpacesAndLines() }
 
     func append(_ name: String, _ value: String) {
         let lower = name.lowercased()
@@ -82,7 +78,7 @@ final class JSHeadersBox {
 private protocol EntityBox: AnyObject {
     static var className: String { get }
     var headers: JSHeadersBox { get }
-    var bodyBytes: Data { get }
+    var bodyBytes: [UInt8] { get }
     var hasBody: Bool { get }
     var bodyUsed: Bool { get set }
     func clone() -> Self
@@ -96,12 +92,12 @@ private final class JSResponseBox: EntityBox {
     let redirected: Bool
     let type: String
     let headers: JSHeadersBox
-    let bodyBytes: Data
+    let bodyBytes: [UInt8]
     let hasBody: Bool
     var bodyUsed: Bool = false
 
     init(
-        body: Data = Data(),
+        body: [UInt8] = [],
         hasBody: Bool = true,
         status: Int = 200,
         statusText: String = "",
@@ -121,15 +117,20 @@ private final class JSResponseBox: EntityBox {
     }
 
     /// The response of the network, without its body.
-    init(_ response: URLResponse?, body: Data, requestURL: String) {
-        let http = response as? HTTPURLResponse
-        status = http?.statusCode ?? 200
-        statusText = http.map { HTTPURLResponse.localizedString(forStatusCode: $0.statusCode) } ?? "OK"
-        url = response?.url?.absoluteString ?? requestURL
-        redirected = url != requestURL
+    init(_ head: HTTPResponseHead, requestURL: String) {
+        status = head.status == 0 ? 200 : head.status
+        statusText = HTTPResponseHead.reason(status)
+        let source = head.url.flatMap { WebURL($0) } ?? WebURL(requestURL)
+        url = source?.href ?? requestURL
+        func withoutHash(_ url: WebURL?) -> WebURL? {
+            var url = url
+            url?.setHash("")
+            return url
+        }
+        redirected = withoutHash(source) != withoutHash(WebURL(requestURL))
         type = "basic"
-        headers = JSHeadersBox(entries: http?.allHeaderFields.map { ("\($0.key)", "\($0.value)") } ?? [])
-        bodyBytes = body
+        headers = JSHeadersBox(entries: head.headers)
+        bodyBytes = []
         hasBody = ![204, 205, 304].contains(status)
     }
 
@@ -147,11 +148,11 @@ private final class JSRequestBox: EntityBox {
     let url: String
     let method: String
     let headers: JSHeadersBox
-    let body: Data?
+    let body: [UInt8]?
     let hasBody: Bool
     var bodyUsed: Bool = false
 
-    init(url: String, method: String, headers: JSHeadersBox, body: Data?, hasBody: Bool) {
+    init(url: String, method: String, headers: JSHeadersBox, body: [UInt8]?, hasBody: Bool) {
         self.url = url
         self.method = method
         self.headers = headers
@@ -159,7 +160,7 @@ private final class JSRequestBox: EntityBox {
         self.hasBody = hasBody
     }
 
-    var bodyBytes: Data { body ?? Data() }
+    var bodyBytes: [UInt8] { body ?? [] }
 
     func clone() -> JSRequestBox { JSRequestBox(url: url, method: method, headers: headers.clone(), body: body, hasBody: hasBody) }
 }
@@ -182,6 +183,7 @@ private final class PendingTable<Value>: Sendable {
         }
     }
 
+    func find(_ id: Int) -> Value? { lock.withLock { $0.values[id] } }
     func take(_ id: Int) -> Value? { lock.withLock { $0.values.removeValue(forKey: id) } }
 }
 
@@ -199,8 +201,7 @@ private final class FetchOperation: @unchecked Sendable {
     private var lateReason: HostRoot?
     private var hasResponse = false
     private(set) var isAborted = false
-    var task: URLSessionTask?
-    var entry: StreamingFetchEntry?
+    var response: FetchResponse?
 
     init(vm: JSVM, handle: JSAsyncPromiseHandle) {
         self.handle = handle
@@ -244,230 +245,163 @@ private final class FetchOperation: @unchecked Sendable {
         isAborted = true
         try finish(on: vm)
         if try !handle.reject(on: vm, with: vm.tempRoot(at: reason)), !hasResponse { lateReason = vm.pinRoot(vm.tempRoot(at: reason)) }
-        try entry?.abort(on: vm, reasonAt: reason)
-        task?.cancel()
+        try response?.abort(on: vm, reasonAt: reason)
     }
 }
 
-private final class StreamingFetchEntry: @unchecked Sendable {
-    let lock = ChamoisLock<State>(initialState: State())
-    let eventLoop: JSEventLoop
-    let origURLStr: String
-    let operation: FetchOperation
-    let respProtoRoot: Int
-    let respShapeId: UInt32
-    let task: URLSessionDataTask
+/// The response of one call of `fetch`. The functions with a VM run on its thread, and the others on a thread of the platform.
+private final class FetchResponse: @unchecked Sendable {
+    /// The responses that the network still sends. The stream of a body cancels its response with the number.
+    static let active = PendingTable<FetchResponse>()
 
-    struct State {
-        var headersReceived: Bool = false
-        var rootsReady: Bool = false
-        var rootsUnpinned: Bool = false
-        var completed: Bool = false
-        var completionErrorMessage: String? = nil
-        var cancelledByJS: Bool = false
-        var pendingChunks: [Data] = []
-        var enqueueRoot: HostRoot? = nil
-        var closeRoot: HostRoot? = nil
-        var errorRoot: HostRoot? = nil
+    private struct State {
+        var task: HTTPTask?
+        var hasHead = false
+        var isEnded = false
+        var isCancelled = false
+        var error: String?
+        /// The parts that came before the stream.
+        var parts: [[UInt8]] = []
+        /// The functions of the stream, from its start to its end.
+        var stream: (enqueue: HostRoot, close: HostRoot, error: HostRoot)?
     }
 
-    init(
-        eventLoop: JSEventLoop, origURLStr: String, operation: FetchOperation, respProtoRoot: Int, respShapeId: UInt32, task: URLSessionDataTask
-    ) {
+    private let state = ChamoisLock<State>(initialState: State())
+    private let eventLoop: JSEventLoop
+    private let url: String
+    private let operation: FetchOperation
+    private let prototypeRoot: Int
+    private let shapeId: UInt32
+    private var id = 0
+
+    init(eventLoop: JSEventLoop, url: String, operation: FetchOperation, prototypeRoot: Int, shapeId: UInt32) {
         self.eventLoop = eventLoop
-        self.origURLStr = origURLStr
+        self.url = url
         self.operation = operation
-        self.respProtoRoot = respProtoRoot
-        self.respShapeId = respShapeId
-        self.task = task
+        self.prototypeRoot = prototypeRoot
+        self.shapeId = shapeId
     }
 
-    func unpinRootsOnVMThread(_ vm: JSVM) {
-        let roots: (HostRoot?, HostRoot?, HostRoot?) = lock.withLock { s in
-            guard s.rootsReady && !s.rootsUnpinned else { return (nil, nil, nil) }
-            s.rootsUnpinned = true
-            let r = (s.enqueueRoot, s.closeRoot, s.errorRoot)
-            s.enqueueRoot = nil
-            s.closeRoot = nil
-            s.errorRoot = nil
-            return r
+    /// Returns false when the platform does not know the URL.
+    func start(_ request: HTTPRequest, session: AnyObject?) -> Bool {
+        id = Self.active.insert(self)
+        eventLoop.beginAsyncOp()
+        let task = HTTPTask.start(
+            request, session: session, onResponse: { self.receive($0) }, onData: { self.receive($0) }, onEnd: { self.end(error: $0) })
+        guard let task else {
+            _ = Self.active.take(id)
+            eventLoop.endAsyncOp()
+            return false
         }
-        if let r = roots.0 { vm.unpinRoot(r) }
-        if let r = roots.1 { vm.unpinRoot(r) }
-        if let r = roots.2 { vm.unpinRoot(r) }
+        // The request can be at its end here.
+        state.withLock { if !$0.isEnded { $0.task = task } }
+        return true
+    }
+
+    func cancel() {
+        let task = state.withLock { state in
+            state.isCancelled = true
+            state.parts.removeAll()
+            return state.task
+        }
+        task?.cancel()
     }
 
     /// Gives the reason of an abort to the stream of the response, when there is one. The stream gets no more data.
     func abort(on vm: JSVM, reasonAt reason: Int) throws {
-        let errorRoot: HostRoot? = lock.withLock { s in
-            s.cancelledByJS = true
-            s.pendingChunks.removeAll()
-            return s.rootsReady && !s.rootsUnpinned ? s.errorRoot : nil
-        }
-        if let errorRoot { _ = try vm.call(vm.getRoot(errorRoot), args: [vm.tempRoot(at: reason)]) }
-    }
-}
-
-private final class StreamingFetchDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    static let sharedDelegate = StreamingFetchDelegate()
-    static let sharedSession: URLSession = {
-        let cfg = URLSessionConfiguration.default
-        return URLSession(configuration: cfg, delegate: sharedDelegate, delegateQueue: nil)
-    }()
-
-    private let entries = ChamoisLock<[Int: StreamingFetchEntry]>(initialState: [:])
-
-    func register(_ entry: StreamingFetchEntry) {
-        entries.withLock { $0[entry.task.taskIdentifier] = entry }
+        cancel()
+        if let error = state.withLock({ $0.stream?.error }) { _ = try vm.call(vm.getRoot(error), args: [vm.tempRoot(at: reason)]) }
     }
 
-    func cancel(taskId: Int) {
-        if let entry = entries.withLock({ $0[taskId] }) {
-            entry.lock.withLock { $0.cancelledByJS = true }
-            entry.task.cancel()
+    private func receive(_ head: HTTPResponseHead) {
+        state.withLock { $0.hasHead = true }
+        operation.handle.resolve { vm in
+            try self.operation.willRespond(on: vm)
+            let box = JSResponseBox(head, requestURL: self.url)
+            let proto = vm.getOldIntrinsicRoot(self.prototypeRoot).asPtr!
+            let response = vm.pushTempRoot(try vm.allocHostObject(box, shapeId: self.shapeId, proto: proto))
+            defer { vm.popTempRoots(to: response) }
+            if box.hasBody { try self.makeStream(vm, response) }
+            return vm.tempRoot(at: response)
         }
     }
 
-    func urlSession(
-        _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-    ) {
-        guard let entry = entries.withLock({ $0[dataTask.taskIdentifier] }) else {
-            completionHandler(.cancel)
-            return
+    private func makeStream(_ vm: JSVM, _ response: Int) throws {
+        // The first read of this global defines the classes of the streams.
+        let createPush = vm.getGlobal("__ch_stream_create_push_task")
+        let cancel = vm.getGlobal("__ch_fetch_cancel_task")
+        let push = vm.pushTempRoot(try vm.call(createPush, thisVal: .undefined, args: [cancel, .number(Double(id))]))
+        func member(_ name: String) throws -> JSValue { try vm.getPropertyThrowing(vm.tempRoot(at: push), atomId: vm.internAtom(name)) }
+        let stream = vm.pushTempRoot(try member("stream"))
+        let functions = (enqueue: vm.pinRoot(try member("enqueue")), close: vm.pinRoot(try member("close")), error: vm.pinRoot(try member("error")))
+        try vm.attachBodyStream(for: vm.tempRoot(at: response), stream: vm.tempRoot(at: stream))
+        let (parts, isEnded) = state.withLock { state in
+            state.stream = functions
+            defer { state.parts = [] }
+            return (state.parts, state.isEnded)
         }
-        entry.lock.withLock { $0.headersReceived = true }
-        entry.operation.handle.resolve { vm in
-            try entry.operation.willRespond(on: vm)
-            let box = JSResponseBox(response, body: Data(), requestURL: entry.origURLStr)
-            let proto = vm.getOldIntrinsicRoot(entry.respProtoRoot).asPtr!
-            let respVal = try vm.allocHostObject(box, shapeId: entry.respShapeId, proto: proto)
-            let respIdx = vm.pushTempRoot(respVal)
-            defer { vm.popTempRoots(to: respIdx) }
-
-            if box.hasBody {
-                let taskId = dataTask.taskIdentifier
-                // The first read of this global defines the classes of the streams.
-                let createPush = vm.getGlobal("__ch_stream_create_push_task")
-                let cancelFn = vm.getGlobal("__ch_fetch_cancel_task")
-                let pushObj = try vm.call(createPush, thisVal: .undefined, args: [cancelFn, .number(Double(taskId))])
-                let pushIdx = vm.pushTempRoot(pushObj)
-                let streamVal = try vm.getPropertyThrowing(vm.tempRoot(at: pushIdx), atomId: vm.internAtom("stream"))
-                let streamIdx = vm.pushTempRoot(streamVal)
-                let enqVal = try vm.getPropertyThrowing(vm.tempRoot(at: pushIdx), atomId: vm.internAtom("enqueue"))
-                let enqRoot = vm.pinRoot(enqVal)
-                let clsVal = try vm.getPropertyThrowing(vm.tempRoot(at: pushIdx), atomId: vm.internAtom("close"))
-                let clsRoot = vm.pinRoot(clsVal)
-                let errVal = try vm.getPropertyThrowing(vm.tempRoot(at: pushIdx), atomId: vm.internAtom("error"))
-                let errRoot = vm.pinRoot(errVal)
-
-                try vm.attachBodyStream(for: vm.tempRoot(at: respIdx), stream: vm.tempRoot(at: streamIdx))
-
-                let (buffered, alreadyDone, errMsg): ([Data], Bool, String?) = entry.lock.withLock { s in
-                    s.enqueueRoot = enqRoot
-                    s.closeRoot = clsRoot
-                    s.errorRoot = errRoot
-                    s.rootsReady = true
-                    let chunks = s.pendingChunks
-                    s.pendingChunks.removeAll(keepingCapacity: false)
-                    return (chunks, s.completed, s.completionErrorMessage)
-                }
-
-                for chunk in buffered {
-                    if !chunk.isEmpty {
-                        let u8 = try chunk.withUnsafeBytes { rawBuf in
-                            try vm.allocTypedArray(copying: rawBuf.bindMemory(to: UInt8.self)).typedArray
-                        }
-                        let u8Idx = vm.pushTempRoot(u8)
-                        _ = try vm.call(vm.getRoot(enqRoot), thisVal: .undefined, args: [vm.tempRoot(at: u8Idx)])
-                        vm.popTempRoots(to: u8Idx)
-                    }
-                }
-                if alreadyDone {
-                    if let msg = errMsg {
-                        let jsErr = try vm.makeError(name: "TypeError", message: msg)
-                        let eIdx = vm.pushTempRoot(jsErr)
-                        _ = try vm.call(vm.getRoot(errRoot), thisVal: .undefined, args: [vm.tempRoot(at: eIdx)])
-                        vm.popTempRoots(to: eIdx)
-                    } else {
-                        _ = try vm.call(vm.getRoot(clsRoot), thisVal: .undefined, args: [])
-                    }
-                    entry.unpinRootsOnVMThread(vm)
-                }
-            }
-            return vm.tempRoot(at: respIdx)
-        }
-
-        completionHandler(.allow)
+        for part in parts { try enqueue(part, on: vm) }
+        if isEnded { try closeStream(on: vm) }
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard !data.isEmpty, let entry = entries.withLock({ $0[dataTask.taskIdentifier] }) else { return }
-        let shouldPost: Bool = entry.lock.withLock { s in
-            if s.cancelledByJS || s.rootsUnpinned { return false }
-            if s.rootsReady {
-                return true
-            }
-            s.pendingChunks.append(data)
+    private func enqueue(_ part: [UInt8], on vm: JSVM) throws {
+        guard let enqueue = state.withLock({ $0.isCancelled ? nil : $0.stream?.enqueue }) else { return }
+        let bytes = vm.pushTempRoot(try part.withUnsafeBufferPointer { try vm.allocTypedArray(copying: $0).typedArray })
+        defer { vm.popTempRoots(to: bytes) }
+        _ = try vm.call(vm.getRoot(enqueue), thisVal: .undefined, args: [vm.tempRoot(at: bytes)])
+    }
+
+    private func receive(_ part: [UInt8]) {
+        let isStreamOpen = state.withLock { state in
+            if state.isCancelled { return false }
+            if state.stream != nil { return true }
+            state.parts.append(part)
             return false
         }
-        guard shouldPost else { return }
-        entry.eventLoop.post { vm in
-            let enqRoot: HostRoot? = entry.lock.withLock { s in
-                (s.rootsReady && !s.rootsUnpinned && !s.cancelledByJS) ? s.enqueueRoot : nil
-            }
-            guard let enqRoot else { return }
-            let u8 = try data.withUnsafeBytes { rawBuf in
-                try vm.allocTypedArray(copying: rawBuf.bindMemory(to: UInt8.self)).typedArray
-            }
-            let u8Idx = vm.pushTempRoot(u8)
-            defer { vm.popTempRoots(to: u8Idx) }
-            _ = try vm.call(vm.getRoot(enqRoot), thisVal: .undefined, args: [vm.tempRoot(at: u8Idx)])
+        if isStreamOpen { eventLoop.post { try self.enqueue(part, on: $0) } }
+    }
+
+    private func closeStream(on vm: JSVM) throws {
+        let (stream, error, isCancelled) = state.withLock { state in
+            defer { state.stream = nil }
+            return (state.stream, state.error, state.isCancelled)
+        }
+        guard let stream else { return }
+        defer { unpin(stream, on: vm) }
+        if isCancelled { return }
+        if let error {
+            let value = vm.pushTempRoot(try vm.makeError(name: "TypeError", message: error))
+            defer { vm.popTempRoots(to: value) }
+            _ = try vm.call(vm.getRoot(stream.error), thisVal: .undefined, args: [vm.tempRoot(at: value)])
+        } else {
+            _ = try vm.call(vm.getRoot(stream.close), thisVal: .undefined, args: [])
         }
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let entry = entries.withLock({ $0.removeValue(forKey: task.taskIdentifier) }) else { return }
-        let headersReceived: Bool = entry.lock.withLock { s in
-            s.completed = true
-            if let error, !s.cancelledByJS {
-                s.completionErrorMessage = "fetch failed: \(error.localizedDescription)"
-            }
-            return s.headersReceived
+    private func unpin(_ stream: (enqueue: HostRoot, close: HostRoot, error: HostRoot), on vm: JSVM) {
+        vm.unpinRoot(stream.enqueue)
+        vm.unpinRoot(stream.close)
+        vm.unpinRoot(stream.error)
+    }
+
+    private func end(error: String?) {
+        _ = Self.active.take(id)
+        let message = error.map { "fetch failed: \($0)" }
+        let hasHead = state.withLock { state in
+            state.isEnded = true
+            state.task = nil
+            if !state.isCancelled { state.error = message }
+            return state.hasHead
         }
-        if !headersReceived {
-            let msg = error.map { "fetch failed: \($0.localizedDescription)" } ?? "fetch failed"
-            entry.operation.handle.reject { vm in
-                try vm.makeError(name: "TypeError", message: msg)
-            }
-            entry.eventLoop.postCompletion(work: { vm in try entry.operation.finish(on: vm) }, cleanup: nil)
-            return
-        }
-        entry.eventLoop.postCompletion(
+        if !hasHead { operation.handle.reject { try $0.makeError(name: "TypeError", message: message ?? "fetch failed") } }
+        eventLoop.postCompletion(
             work: { vm in
-                try entry.operation.finish(on: vm)
-                let (clsRoot, errRoot, errMsg, cancelled): (HostRoot?, HostRoot?, String?, Bool) = entry.lock.withLock { s in
-                    guard s.rootsReady && !s.rootsUnpinned else { return (nil, nil, nil, s.cancelledByJS) }
-                    return (s.closeRoot, s.errorRoot, s.completionErrorMessage, s.cancelledByJS)
-                }
-                if !cancelled {
-                    if let msg = errMsg, let errRoot {
-                        let jsErr = try vm.makeError(name: "TypeError", message: msg)
-                        let eIdx = vm.pushTempRoot(jsErr)
-                        _ = try vm.call(vm.getRoot(errRoot), thisVal: .undefined, args: [vm.tempRoot(at: eIdx)])
-                        vm.popTempRoots(to: eIdx)
-                    } else if let clsRoot {
-                        _ = try vm.call(vm.getRoot(clsRoot), thisVal: .undefined, args: [])
-                    }
-                }
-                entry.unpinRootsOnVMThread(vm)
+                try self.operation.finish(on: vm)
+                try self.closeStream(on: vm)
             },
             cleanup: { vm in
-                entry.unpinRootsOnVMThread(vm)
-            }
-        )
+                if let stream = self.state.withLock({ state in defer { state.stream = nil }; return state.stream }) { self.unpin(stream, on: vm) }
+            })
     }
 }
 
@@ -521,20 +455,20 @@ extension JSVM {
     }
 
     /// The bytes and the default content type of a value for a body. A stream is not a value for this function.
-    fileprivate func extractBodyData(_ val: JSValue) throws -> (data: Data, defaultContentType: String?) {
+    fileprivate func extractBodyData(_ val: JSValue) throws -> (data: [UInt8], defaultContentType: String?) {
         if let blob = blobContents(val) { return (blob.bytes, blob.type.isEmpty ? nil : blob.type) }
         if let entries = formDataEntries(val) {
             let boundary = MultipartFormData.makeBoundary()
             return (MultipartFormData.encode(entries, boundary: boundary), "multipart/form-data; boundary=\(boundary)")
         }
         if let sp = unwrapHostObject(val, as: JSURLSearchParamsBox.self) {
-            return (Data(sp.serialized().utf8), "application/x-www-form-urlencoded;charset=UTF-8")
+            return (Array(sp.serialized().utf8), "application/x-www-form-urlencoded;charset=UTF-8")
         }
-        if isBufferSource(val) { return (Data(try extractBufferSourceBytes(val)), nil) }
-        return (Data((try toJSString(val)).utf8), "text/plain;charset=UTF-8")
+        if isBufferSource(val) { return (try extractBufferSourceBytes(val), nil) }
+        return (Array((try toJSString(val)).utf8), "text/plain;charset=UTF-8")
     }
 
-    fileprivate func bodyValue(_ result: BodyResult, _ data: Data, contentType: String) throws -> JSValue {
+    fileprivate func bodyValue(_ result: BodyResult, _ data: [UInt8], contentType: String) throws -> JSValue {
         switch result {
         case .text: return try allocStringDecodingUTF8(data)
         case .json:
@@ -542,11 +476,11 @@ extension JSVM {
             defer { popTempRoots(to: text) }
             let json = getGlobal("JSON")
             return try call(getProperty(json, atomId: internAtom("parse")), thisVal: json, args: [tempRoot(at: text)])
-        case .arrayBuffer: return try data.withUnsafeBytes { try allocArrayBuffer(copying: $0.bindMemory(to: UInt8.self)) }
-        case .bytes: return try data.withUnsafeBytes { try allocTypedArray(copying: $0.bindMemory(to: UInt8.self)).typedArray }
-        case .blob: return try data.withUnsafeBytes { try makeBlob($0.bindMemory(to: UInt8.self), type: contentType) }
+        case .arrayBuffer: return try data.withUnsafeBufferPointer { try allocArrayBuffer(copying: $0) }
+        case .bytes: return try data.withUnsafeBufferPointer { try allocTypedArray(copying: $0).typedArray }
+        case .blob: return try data.withUnsafeBufferPointer { try makeBlob($0, type: contentType) }
         case .formData:
-            switch contentType.prefix(while: { $0 != ";" }).trimmingCharacters(in: .whitespaces).lowercased() {
+            switch contentType.prefix(while: { $0 != ";" }).trimmedSpaces().lowercased() {
             case "multipart/form-data":
                 guard let boundary = MultipartFormData.boundary(ofContentType: contentType),
                       let entries = MultipartFormData.decode(data, boundary: boundary) else {
@@ -555,7 +489,7 @@ extension JSVM {
                 return try makeFormData(entries)
             case "application/x-www-form-urlencoded":
                 return try makeFormData(JSURLSearchParamsBox.parseQuery(String(decoding: data, as: UTF8.self)).map {
-                    FormDataEntry(name: $0.0, value: Data($0.1.utf8), file: nil)
+                    FormDataEntry(name: $0.0, value: Array($0.1.utf8), file: nil)
                 })
             default:
                 throw VMError.jsException(
@@ -565,9 +499,8 @@ extension JSVM {
     }
 
     /// The text of UTF-8 bytes without a byte order mark.
-    func allocStringDecodingUTF8(_ data: Data) throws -> JSValue {
-        let bytes = data.starts(with: [0xEF, 0xBB, 0xBF]) ? data.dropFirst(3) : data
-        return try allocStringFromUTF8([UInt8](bytes))
+    func allocStringDecodingUTF8(_ data: [UInt8]) throws -> JSValue {
+        try allocStringFromUTF8(data.starts(with: [0xEF, 0xBB, 0xBF]) ? Array(data.dropFirst(3)) : data)
     }
 
     func attachBodyStream(for owner: JSValue, stream: JSValue) throws {
@@ -609,10 +542,8 @@ extension JSVM {
         return isTruthy(try call(fn, thisVal: .undefined, args: [tempRoot(at: sIdx)]))
     }
 
-    func makeStreamFromData(_ data: Data) throws -> JSValue {
-        let u8 = try data.withUnsafeBytes { rawBuf in
-            try allocTypedArray(copying: rawBuf.bindMemory(to: UInt8.self)).typedArray
-        }
+    func makeStreamFromData(_ data: [UInt8]) throws -> JSValue {
+        let u8 = try data.withUnsafeBufferPointer { try allocTypedArray(copying: $0).typedArray }
         let u8Idx = pushTempRoot(u8)
         defer { popTempRoots(to: u8Idx) }
         let fn = getGlobal("__ch_stream_from_bytes")
@@ -748,7 +679,7 @@ extension JSVM {
 
         // The last step for a body from a stream: a result, the content type, and the bytes.
         let convert = pinOldIntrinsicRoot(try registerNativeFunction({ vm, _, arguments in
-            let bytes = Data(try vm.extractBufferSourceBytes(arguments[2]))
+            let bytes = try vm.extractBufferSourceBytes(arguments[2])
             return try vm.bodyValue(BodyResult(rawValue: Int(arguments[0].asNumber!))!, bytes, contentType: vm.readString(arguments[1]) ?? "")
         }, name: "", length: 3))
         for result in BodyResult.allCases {
@@ -771,7 +702,7 @@ extension JSVM {
                         let then = try vm.getPropertyThrowing(vm.tempRoot(at: bytes), atomId: vm.internAtom("then"))
                         return try vm.call(then, thisVal: vm.tempRoot(at: bytes), args: [vm.tempRoot(at: stepRoot)])
                     }
-                    let value = try vm.bodyValue(result, box.hasBody ? box.bodyBytes : Data(), contentType: type)
+                    let value = try vm.bodyValue(result, box.hasBody ? box.bodyBytes : [], contentType: type)
                     try vm.settleIntrinsicPromise(vm.tempRoot(at: promise), fulfilled: true, value: value)
                 } catch VMError.jsException(let message) {
                     let error = try vm.takePendingExceptionValue() ?? vm.makeErrorFromExceptionMessage(message)
@@ -830,7 +761,7 @@ extension JSVM {
             defer { vm.popTempRoots(to: body) }
             let isStream = try vm.isReadableStreamValue(vm.tempRoot(at: body))
             let hasBody = !vm.tempRoot(at: body).isUndefined && !vm.tempRoot(at: body).isNull
-            let (data, type) = isStream || !hasBody ? (Data(), nil) : try vm.extractBodyData(vm.tempRoot(at: body))
+            let (data, type) = isStream || !hasBody ? ([], nil) : try vm.extractBodyData(vm.tempRoot(at: body))
             let (status, statusText, headers) = try vm.responseOptions(options)
             if let type, !headers.has("content-type") { headers.set("content-type", type) }
             let box = JSResponseBox(body: data, hasBody: hasBody, status: status, statusText: statusText, headers: headers)
@@ -851,7 +782,7 @@ extension JSVM {
             let json = vm.getGlobal("JSON")
             let text = try vm.call(vm.getProperty(json, atomId: vm.internAtom("stringify")), thisVal: json, args: [vm.tempRoot(at: data)])
             guard text.isString else { throw VMError.jsException("TypeError: Value is not JSON serializable") }
-            let bytes = Data((try vm.toJSString(text)).utf8)
+            let bytes = Array((try vm.toJSString(text)).utf8)
             let (status, statusText, headers) = try vm.responseOptions(options)
             if !headers.has("content-type") { headers.set("content-type", "application/json") }
             return try response.make(vm, JSResponseBox(body: bytes, status: status, statusText: statusText, headers: headers))
@@ -880,13 +811,13 @@ extension JSVM {
         let mark = tempRootCount
         defer { popTempRoots(to: mark) }
         let stream = pushTempRoot(.undefined), signal = pushTempRoot(.undefined)
-        var url = "", method = "GET", headers = JSHeadersBox(), body: Data?, hasBody = false
+        var url = "", method = "GET", headers = JSHeadersBox(), body: [UInt8]?, hasBody = false
         if let request = unwrapHostObject(tempRoot(at: input), as: JSRequestBox.self) {
             (url, method, headers, body, hasBody) = (request.url, request.method, request.headers.clone(), request.body, request.hasBody)
             setTempRoot(at: stream, to: try getBodyStream(for: tempRoot(at: input)) ?? .undefined)
             setTempRoot(at: signal, to: internalProperty(tempRoot(at: input), atom: internAtom(JSVM.requestSignalName)) ?? .undefined)
         } else if let object = unwrapHostObject(tempRoot(at: input), as: JSURLBox.self) {
-            url = object.href
+            url = object.url.href
         } else {
             url = try toJSString(tempRoot(at: input))
         }
@@ -954,57 +885,16 @@ extension JSVM {
 
     /// Starts the task of `fetch`. The body of the request is complete.
     private func startFetch(
-        _ request: JSRequestBox, body: Data?, _ operation: FetchOperation, _ response: HostClass<JSResponseBox>
+        _ request: JSRequestBox, body: [UInt8]?, _ operation: FetchOperation, _ response: HostClass<JSResponseBox>
     ) throws {
-        guard let nsURL = URL(string: request.url), nsURL.scheme != nil else {
-            throw VMError.jsException("TypeError: Failed to parse URL from \(request.url)")
-        }
-        var urlReq = URLRequest(url: nsURL)
-        urlReq.httpMethod = request.method
-        for (k, v) in request.headers.entries {
-            urlReq.setValue(v, forHTTPHeaderField: k)
-        }
-        urlReq.httpBody = body
-        let origURLStr = nsURL.absoluteString
-        // On Apple platforms, use StreamingFetchDelegate (URLSessionDataDelegate) for live
-        // incremental body streaming. On swift-corelibs-foundation (FoundationNetworking),
-        // URLSessionDataDelegate's response completionHandler pauses/resumes libcurl's
-        // multi-handle and can deadlock on chunked/keep-alive reuse, so use URLSession.shared's
-        // completion-handler dataTask and expose Response.body as a ReadableStream over the data.
-        #if canImport(FoundationNetworking)
-        let completionSession: URLSession? = webFetchSession as? URLSession ?? URLSession.shared
-        #else
-        let completionSession = webFetchSession as? URLSession
-        #endif
-        if let completionSession {
-            let task = completionSession.dataTask(with: urlReq) { data, urlResponse, error in
-                if let error {
-                    operation.handle.reject { vm in
-                        try operation.finish(on: vm)
-                        return try vm.makeError(name: "TypeError", message: "fetch failed: \(error.localizedDescription)")
-                    }
-                    return
-                }
-                operation.handle.resolve { vm in
-                    try operation.finish(on: vm)
-                    try operation.willRespond(on: vm)
-                    return try response.make(vm, JSResponseBox(urlResponse, body: data ?? Data(), requestURL: origURLStr))
-                }
-            }
-            operation.task = task
-            task.resume()
-        } else {
-            // The loop of the VM that calls `fetch`: a forked VM uses this function too.
-            let eventLoop = ensureEventLoop()
-            eventLoop.beginAsyncOp()
-            let entry = StreamingFetchEntry(
-                eventLoop: eventLoop, origURLStr: origURLStr, operation: operation, respProtoRoot: response.prototypeRoot,
-                respShapeId: response.shapeId, task: StreamingFetchDelegate.sharedSession.dataTask(with: urlReq))
-            StreamingFetchDelegate.sharedDelegate.register(entry)
-            operation.entry = entry
-            operation.task = entry.task
-            entry.task.resume()
-        }
+        // The loop of the VM that calls `fetch`: a forked VM uses this function too.
+        let eventLoop = ensureEventLoop()
+        guard let url = WebURL(request.url)?.href else { throw VMError.jsException("TypeError: Failed to parse URL from \(request.url)") }
+        let entry = FetchResponse(
+            eventLoop: eventLoop, url: url, operation: operation, prototypeRoot: response.prototypeRoot, shapeId: response.shapeId)
+        operation.response = entry
+        let message = HTTPRequest(url: url, method: request.method, headers: request.headers.entries, body: body)
+        guard entry.start(message, session: webFetchSession) else { throw VMError.jsException("TypeError: Failed to parse URL from \(request.url)") }
     }
 
     private func defineFetchFunction(_ response: HostClass<JSResponseBox>) throws {
@@ -1021,7 +911,7 @@ extension JSVM {
         let uploadDone = try helper { vm, id, bytes in
             guard let (operation, request) = FetchOperation.uploads.take(id), !operation.isAborted else { return }
             do {
-                try vm.startFetch(request, body: Data(try vm.extractBufferSourceBytes(vm.tempRoot(at: bytes))), operation, response)
+                try vm.startFetch(request, body: try vm.extractBufferSourceBytes(vm.tempRoot(at: bytes)), operation, response)
             } catch {
                 operation.handle.reject(error: error)
                 try operation.finish(on: vm)
@@ -1071,7 +961,7 @@ extension JSVM {
         try defineBuiltin(.object(globalObject), name: "fetch", value: fetch, attrs: .builtinMethod)
     }
 
-    func installFetchGlobals(session: URLSession?) throws {
+    func installFetchGlobals(session: AnyObject?) throws {
         if let session { webFetchSession = session }
         try defineLazyGlobals(["fetch", "Headers", "Request", "Response", "__ch_fetch_cancel_task"], key: "chamois.lazy.web.fetch") {
             try $0.defineFetchClasses()
@@ -1082,7 +972,7 @@ extension JSVM {
         // Internal streaming fetch cancel trampoline (registered once per VM; snapshot-safe).
         let cancelTaskFn = try registerNativeFunction({ _, _, args in
             if let first = args.first, let id = first.asNumber {
-                StreamingFetchDelegate.sharedDelegate.cancel(taskId: Int(id))
+                FetchResponse.active.find(Int(id))?.cancel()
             }
             return .undefined
         }, name: "__ch_fetch_cancel_task", length: 1)

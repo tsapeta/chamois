@@ -1,7 +1,7 @@
 import CChamoisABI
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
-import Foundation
+@_spi(ChamoisInternal) import ChamoisWeb
 
 // MARK: - node:url
 
@@ -48,21 +48,37 @@ enum NodeURL {
         } else {
             try NodeHelper.throwNodeError(vm: vm, code: "ERR_INVALID_ARG_TYPE", message: "The \"path\" argument must be of type string or an instance of URL", ctorName: "TypeError")
         }
-        guard href.lowercased().hasPrefix("file://") else {
+        guard let url = WebURL(href) else {
+            try NodeHelper.throwNodeError(vm: vm, code: "ERR_INVALID_URL", message: "Invalid URL", ctorName: "TypeError")
+        }
+        guard url.scheme == "file" else {
             try NodeHelper.throwNodeError(vm: vm, code: "ERR_INVALID_URL_SCHEME", message: "The URL must be of scheme file", ctorName: "TypeError")
         }
-        guard let url = URL(string: href) else {
-            try NodeHelper.throwNodeError(vm: vm, code: "ERR_INVALID_URL", message: "Invalid URL: \(href)", ctorName: "TypeError")
+        #if os(Windows)
+        guard let path = HostPath.path(ofFileURL: url.href) else {
+            try NodeHelper.throwNodeError(vm: vm, code: "ERR_INVALID_FILE_URL_PATH", message: "File URL path must be absolute", ctorName: "TypeError")
         }
-        return try vm.allocString(url.path)
+        return try vm.allocString(path)
+        #else
+        guard url.host == nil || url.host == "" else {
+            try NodeHelper.throwNodeError(
+                vm: vm, code: "ERR_INVALID_FILE_URL_HOST", message: "File URL host must be \"localhost\" or empty on \(NodeOS.nodePlatform)", ctorName: "TypeError")
+        }
+        guard !url.pathname.lowercased().contains("%2f") else {
+            try NodeHelper.throwNodeError(
+                vm: vm, code: "ERR_INVALID_FILE_URL_PATH", message: "File URL path must not include encoded / characters", ctorName: "TypeError")
+        }
+        return try vm.allocString(String(decoding: WebURL.percentDecoded(url.pathname.utf8), as: UTF8.self))
+        #endif
     }
 
     private nonisolated(unsafe) static let pathToFileURLFn: NativeFunction = { vm, _, args in
         guard let first = args.first, first.isString, let rawPath = vm.readString(first) else {
             try NodeHelper.throwNodeError(vm: vm, code: "ERR_INVALID_ARG_TYPE", message: "The \"path\" argument must be of type string", ctorName: "TypeError")
         }
-        let fileURL = URL(fileURLWithPath: rawPath).standardizedFileURL
-        let hrefStr = fileURL.absoluteString
+        var path = HostPath.resolve(rawPath)
+        if rawPath.hasSuffix("/"), !path.hasSuffix("/") { path += "/" }
+        let hrefStr = HostPath.fileURL(ofPath: path)
         var urlCtor = vm.getGlobal("URL")
         if !urlCtor.isObject && !vm.isCallable(urlCtor) {
             _ = try vm.installWebGlobals(options: .sandboxed)
@@ -865,22 +881,18 @@ enum NodeOS {
         #endif
     }
     private nonisolated(unsafe) static let osReleaseFn: NativeFunction = { vm, _, _ in
-        let v = ProcessInfo.processInfo.operatingSystemVersion
-        return try vm.allocString("\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)")
+        var text = [CChar](repeating: 0, count: 256)
+        let count = ch_os_release(&text, text.count)
+        return try vm.allocString(String(decoding: text[..<count].map { UInt8(bitPattern: $0) }, as: UTF8.self))
     }
     private nonisolated(unsafe) static let osTmpdirFn: NativeFunction = { vm, _, _ in
-        var path = NSTemporaryDirectory()
-        while path.count > 1 && (path.hasSuffix("/") || path.hasSuffix("\\")) {
-            path.removeLast()
-        }
-        return try vm.allocString(path)
+        try vm.allocString(HostFiles.temporaryDirectory)
     }
     private nonisolated(unsafe) static let osHomedirFn: NativeFunction = { vm, _, _ in
-        let env = ProcessInfo.processInfo.environment
         #if os(Windows)
-        let home = env["USERPROFILE"] ?? ((env["HOMEDRIVE"] ?? "") + (env["HOMEPATH"] ?? ""))
+        let home = HostEnvironment["USERPROFILE"] ?? ((HostEnvironment["HOMEDRIVE"] ?? "") + (HostEnvironment["HOMEPATH"] ?? ""))
         #else
-        let home = env["HOME"] ?? NSHomeDirectory()
+        let home = HostEnvironment["HOME"] ?? HostFiles.homeDirectory
         #endif
         return try vm.allocString(home)
     }
@@ -999,7 +1011,7 @@ enum NodeProcess {
         let keepsLazyEnv = pending.isObject && vm.hasPropertyIn(p(), key: "env")
         let curEnv = keepsLazyEnv ? p() : try vm.getPropertyThrowing(p(), atomId: vm.internAtom("env"))
         if options.env != nil || !curEnv.isObject {
-            let envSource = options.env ?? ProcessInfo.processInfo.environment
+            let envSource = options.env ?? HostEnvironment.all
             let envObj = JSValue.object(try vm.allocObjectCell(inlineCap: 8))
             let eIdx = vm.pushTempRoot(envObj)
             for (k, v) in envSource {
@@ -1347,7 +1359,7 @@ enum NodeProcess {
         }
 
         if let fc = readEnvStr("FORCE_COLOR") {
-            let trimmed = fc.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let trimmed = fc.trimmedSpacesAndLines().lowercased()
             if trimmed == "0" || trimmed == "false" { return false }
             return true
         }
@@ -1509,7 +1521,7 @@ enum NodeProcess {
         loop.beginAsyncOp()
         let stdinPin = vm.pinRoot(vm.tempRoot(at: mark))
 
-        let readerThread = Thread {
+        HostThread.start(name: "chamois.node.stdin") {
             var buf = [UInt8](repeating: 0, count: 16384)
             while true {
                 var errNo: Int32 = 0
@@ -1577,8 +1589,6 @@ enum NodeProcess {
                 }
             }
         }
-        readerThread.name = "chamois.node.stdin"
-        readerThread.start()
         return vm.tempRoot(at: mark)
     }
 
@@ -1610,15 +1620,20 @@ enum NodeProcess {
     }
 
     private nonisolated(unsafe) static let processCwdFn: NativeFunction = { vm, _, _ in
-        try vm.allocString(FileManager.default.currentDirectoryPath)
+        try vm.allocString(HostPath.currentDirectory)
     }
 
     private nonisolated(unsafe) static let processChdirFn: NativeFunction = { vm, _, args in
         guard let first = args.first, first.isString, let dir = vm.readString(first) else {
             try NodeHelper.throwNodeError(vm: vm, code: "ERR_INVALID_ARG_TYPE", message: "The \"directory\" argument must be of type string", ctorName: "TypeError")
         }
-        guard FileManager.default.changeCurrentDirectoryPath(dir) else {
-            try NodeHelper.throwNodeError(vm: vm, code: "ENOENT", message: "ENOENT: no such file or directory, chdir '\(dir)'", syscall: "chdir", path: dir, errnoVal: 2)
+        var errNo: Int32 = 0
+        if ch_fs_change_directory(dir, &errNo) == 0 {
+            let (code, reason) = HostFileError.reason(errNo)
+            let current = HostPath.currentDirectory
+            try NodeHelper.throwNodeError(
+                vm: vm, code: code, message: "\(code): \(reason), chdir '\(current)' -> '\(dir)'", syscall: "chdir", path: current, dest: dir,
+                errnoVal: errNo)
         }
         return .undefined
     }

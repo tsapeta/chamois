@@ -4,7 +4,7 @@
  * Pure C11 public header (zero platform TLS headers leaked into Swift).
  * Backed by runtime-loaded OpenSSL (dlopen libssl/libcrypto) on Linux and
  * native Win32 Schannel + CNG on Windows. Apple platforms (macOS 14+ / iOS 17+)
- * use Network.framework + Security.framework directly in ChamoisCore/ChamoisTLS.swift.
+ * use Network.framework + Security.framework through AppleTLS.m.
  */
 
 #ifndef CHAMOIS_TLS_H

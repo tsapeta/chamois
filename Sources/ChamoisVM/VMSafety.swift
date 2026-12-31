@@ -1,6 +1,8 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
+#if !CHAMOIS_NO_FOUNDATION_API
+import struct Foundation.Data
+#endif
 
 /// Opt-in concurrency enforcement mode for a `JSVM` instance.
 ///
@@ -182,6 +184,13 @@ public struct LockedJSVM: @unchecked Sendable {
 
 // MARK: - Portable Cross-Runtime Value Representation
 
+/// The bytes of a buffer in a `JSTransferValue`: `Data` for programs that use Foundation (LLP 0006#program-start).
+#if CHAMOIS_NO_FOUNDATION_API
+public typealias JSTransferBytes = [UInt8]
+#else
+public typealias JSTransferBytes = Data
+#endif
+
 /// Safe, `Sendable`, realm-independent value snapshot for passing structured JS data across threads
 /// or between distinct `JSVM` runtimes without risking raw 32-bit cage offset aliasing.
 public enum JSTransferValue: Sendable, Equatable {
@@ -202,8 +211,8 @@ public enum JSTransferValue: Sendable, Equatable {
     case string(String)
     case array([JSTransferValue])
     case object([Entry])
-    case arrayBuffer(Data)
-    case uint8Array(Data)
+    case arrayBuffer(JSTransferBytes)
+    case uint8Array(JSTransferBytes)
     case int32Array([Int32])
     case float64Array([Double])
 }
@@ -465,9 +474,9 @@ public extension JSVM {
                 throw VMError.foreignValue("Detached ArrayBuffer cannot be transferred")
             }
             let byteLen = Int(ab.header.extra)
-            if byteLen == 0 { return .arrayBuffer(Data()) }
-            guard let dataPtr = ab.data else { return .arrayBuffer(Data()) }
-            return .arrayBuffer(Data(bytes: dataPtr, count: byteLen))
+            if byteLen == 0 { return .arrayBuffer(JSTransferBytes()) }
+            guard let dataPtr = ab.data else { return .arrayBuffer(JSTransferBytes()) }
+            return .arrayBuffer(JSTransferBytes(UnsafeRawBufferPointer(start: dataPtr, count: byteLen)))
 
         case CH_CELL_TYPED_ARRAY:
             let ta = raw.load(as: ChTypedArrayCell.self)
@@ -482,9 +491,9 @@ public extension JSVM {
             let byteOff = Int(ta.byteOffset)
             switch UInt32(ta.header.aux) {
             case CH_TA_UINT8:
-                if count == 0 { return .uint8Array(Data()) }
-                guard let dataPtr = ab.data else { return .uint8Array(Data()) }
-                return .uint8Array(Data(bytes: dataPtr.advanced(by: byteOff), count: count))
+                if count == 0 { return .uint8Array(JSTransferBytes()) }
+                guard let dataPtr = ab.data else { return .uint8Array(JSTransferBytes()) }
+                return .uint8Array(JSTransferBytes(UnsafeRawBufferPointer(start: dataPtr.advanced(by: byteOff), count: count)))
             case CH_TA_INT32:
                 if count == 0 { return .int32Array([]) }
                 guard let dataPtr = ab.data else { return .int32Array([]) }

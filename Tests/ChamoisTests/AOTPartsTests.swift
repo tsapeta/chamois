@@ -158,7 +158,7 @@ struct AOTPartsTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let object = directory.appendingPathComponent("parts.o")
-        try ClangAOTDriver.emitStaticObject(bytecode, outputObjectURL: object, options: AOTEmitOptions(symbolPrefix: "parts_static"), partSize: Self.partSize)
+        try ClangAOTDriver.emitStaticObject(bytecode, outputObjectPath: object.path, options: AOTEmitOptions(symbolPrefix: "parts_static"), partSize: Self.partSize)
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted() == ["parts.c", "parts.h", "parts.o"])
         #if !os(Windows)
         func tool(_ arguments: [String]) throws -> String {

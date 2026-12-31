@@ -3,6 +3,7 @@
 #endif
 
 #include "ChamoisPlatform.h"
+#include "WindowsText.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +36,7 @@
 #  include <sys/socket.h>
 #  include <sys/stat.h>
 #  include <time.h>
+#  include <sys/utsname.h>
 #  include <unistd.h>
 #  if defined(__APPLE__)
 #    include <TargetConditionals.h>
@@ -74,19 +76,6 @@ static void ch_write_win_err(char *buf, size_t cap, const char *prefix, DWORD er
     } else {
         snprintf(buf, cap, "%s (code %lu)", prefix, (unsigned long)err);
     }
-}
-
-static wchar_t *ch_utf8_to_wide(const char *s) {
-    if (!s) return NULL;
-    int needed = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
-    if (needed <= 0) return NULL;
-    wchar_t *w = (wchar_t *)malloc((size_t)needed * sizeof(wchar_t));
-    if (!w) return NULL;
-    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, needed) <= 0) {
-        free(w);
-        return NULL;
-    }
-    return w;
 }
 #endif
 
@@ -506,6 +495,52 @@ int ch_run_on_large_stack(size_t stackBytes, void (*fn)(void *), void *ctx) {
 #endif
 }
 
+typedef struct {
+    void (*fn)(void *);
+    void *ctx;
+    char name[64];
+} ChThreadStart;
+
+#if defined(_WIN32)
+static DWORD WINAPI ch_win_thread_main(LPVOID raw) {
+#else
+static void *ch_posix_thread_main(void *raw) {
+#endif
+    ChThreadStart start = *(ChThreadStart *)raw;
+    free(raw);
+#if defined(__APPLE__)
+    if (start.name[0]) pthread_setname_np(start.name);
+#elif defined(__linux__)
+    /* Linux refuses names with more than 15 bytes. */
+    if (start.name[0]) { start.name[15] = '\0'; pthread_setname_np(pthread_self(), start.name); }
+#endif
+    start.fn(start.ctx);
+    return 0;
+}
+
+int ch_thread_start(size_t stackBytes, const char *name, void (*fn)(void *), void *ctx) {
+    ChThreadStart *start = (ChThreadStart *)calloc(1, sizeof(ChThreadStart));
+    if (!start) return 0;
+    start->fn = fn;
+    start->ctx = ctx;
+    if (name) snprintf(start->name, sizeof(start->name), "%s", name);
+#if defined(_WIN32)
+    HANDLE thread = CreateThread(NULL, stackBytes, ch_win_thread_main, start, stackBytes ? STACK_SIZE_PARAM_IS_A_RESERVATION : 0, NULL);
+    if (thread) { CloseHandle(thread); return 1; }
+#else
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    if (stackBytes) pthread_attr_setstacksize(&attributes, stackBytes);
+    pthread_t thread;
+    const int error = pthread_create(&thread, &attributes, ch_posix_thread_main, start);
+    pthread_attr_destroy(&attributes);
+    if (error == 0) return 1;
+#endif
+    free(start);
+    return 0;
+}
+
 /* -------------------------------------------------------------------------
  * Monotonic Clock & Sleep
  * ------------------------------------------------------------------------- */
@@ -551,6 +586,44 @@ int64_t ch_epoch_ms(void) {
     return 0;
 #endif
 }
+
+double ch_epoch_seconds(void) {
+#if defined(_WIN32)
+    FILETIME time;
+    GetSystemTimePreciseAsFileTime(&time);
+    const uint64_t ticks = ((uint64_t)time.dwHighDateTime << 32) | (uint64_t)time.dwLowDateTime;
+    return ((double)ticks - 116444736000000000.0) / 1e7;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+#endif
+}
+
+#if !defined(_WIN32)
+int32_t ch_local_time_offset(int64_t secondsSince1970) {
+    // Scripts read many parts of one date. `localtime_r` takes about 100 ns, so this function keeps the last result for a
+    // short time, because the time zone of the computer can change. Since 1974, the offsets of all time zones change only at
+    // the start of a minute.
+    static _Thread_local struct { int64_t key; uint64_t end; int32_t offset; } last = { INT64_MIN, 0, 0 };
+    const int64_t key = secondsSince1970 >= 126230400 ? secondsSince1970 / 60 : -1 - (126230400 - secondsSince1970);
+#if defined(__APPLE__)
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW_APPROX);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const uint64_t now = (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+#endif
+    if (last.key == key && now < last.end) return last.offset;
+    const time_t time = (time_t)secondsSince1970;
+    struct tm local;
+    if (!localtime_r(&time, &local)) return 0;
+    last.key = key;
+    last.end = now + 100000000u;
+    last.offset = (int32_t)local.tm_gmtoff;
+    return last.offset;
+}
+#endif
 
 void ch_sleep_us(uint32_t microseconds) {
     if (microseconds == 0) return;
@@ -1013,6 +1086,11 @@ void ch_exit_process(int32_t code) {
     exit((int)code);
 }
 
+int32_t ch_format_fixed(double value, int32_t decimals, char *buf, size_t cap) {
+    const int length = snprintf(buf, cap, "%.*f", (int)decimals, value);
+    return length > 0 && (size_t)length < cap ? (int32_t)length : 0;
+}
+
 const void *ch_memmem(const void *haystack, size_t haystackLen, const void *needle, size_t needleLen) {
     if (needleLen == 0) return haystack;
     if (!haystack || !needle || needleLen > haystackLen) return NULL;
@@ -1081,6 +1159,27 @@ size_t ch_hostname(char *buf, size_t cap) {
 #endif
 }
 
+size_t ch_os_release(char *buf, size_t cap) {
+    if (!buf || cap == 0) return 0;
+    buf[0] = '\0';
+#if defined(_WIN32)
+    /* GetVersionEx gives an old version to programs without a manifest. */
+    typedef LONG(WINAPI * ChGetVersion)(OSVERSIONINFOW *);
+    OSVERSIONINFOW version;
+    memset(&version, 0, sizeof(version));
+    version.dwOSVersionInfoSize = sizeof(version);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    ChGetVersion getVersion = ntdll ? (ChGetVersion)(void *)GetProcAddress(ntdll, "RtlGetVersion") : NULL;
+    if (!getVersion || getVersion(&version) != 0) return 0;
+    const int n = snprintf(buf, cap, "%lu.%lu.%lu", version.dwMajorVersion, version.dwMinorVersion, version.dwBuildNumber);
+#else
+    struct utsname name;
+    if (uname(&name) != 0) return 0;
+    const int n = snprintf(buf, cap, "%s", name.release);
+#endif
+    return n > 0 && (size_t)n < cap ? (size_t)n : 0;
+}
+
 uint32_t ch_cpu_count(void) {
 #if defined(_WIN32)
     SYSTEM_INFO si;
@@ -1114,29 +1213,6 @@ static double ch_win_filetime_to_ms(FILETIME ft) {
     const uint64_t epochDiff = 116444736000000000ULL;
     if (ticks < epochDiff) return 0.0;
     return (double)(ticks - epochDiff) / 10000.0;
-}
-
-static int32_t ch_win_err_to_posix(DWORD err) {
-    switch (err) {
-    case ERROR_FILE_NOT_FOUND:
-    case ERROR_PATH_NOT_FOUND:
-    case ERROR_INVALID_NAME:
-        return 2; /* ENOENT */
-    case ERROR_ACCESS_DENIED:
-    case ERROR_SHARING_VIOLATION:
-        return 13; /* EACCES */
-    case ERROR_PRIVILEGE_NOT_HELD:
-        return 1; /* EPERM */
-    case ERROR_ALREADY_EXISTS:
-    case ERROR_FILE_EXISTS:
-        return 17; /* EEXIST */
-    case ERROR_DIRECTORY:
-        return 20; /* ENOTDIR */
-    case ERROR_DIR_NOT_EMPTY:
-        return 39; /* ENOTEMPTY */
-    default:
-        return 22; /* EINVAL */
-    }
 }
 #endif
 

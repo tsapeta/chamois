@@ -1,8 +1,8 @@
 /*
  * Chamois Cross-Platform TLS Implementation (TLS.c)
  *
- * - Apple (macOS 14+ / iOS 17+): stubbed out here because ChamoisCore/ChamoisTLS.swift
- *   uses Apple's native Network.framework + Security.framework directly.
+ * - Apple (macOS 14+ / iOS 17+): stubbed out here because AppleTLS.m uses Apple's native
+ *   Network.framework + Security.framework (LLP 0006#program-start).
  * - Linux / non-Apple POSIX: runtime-loaded OpenSSL (dlopen libssl.so.3 / libssl.so.1.1
  *   + libcrypto) with zero compile-time OpenSSL dependency and zero glibc version bump.
  * - Windows (x64 / arm64): native Win32 Schannel + CNG (secur32, crypt32, ncrypt),
@@ -33,7 +33,7 @@ static void ch_tls_copy_str(char *dst, size_t cap, const char *src) {
 
 #if defined(__APPLE__)
 
-/* Apple platforms use Network.framework + Security.framework in ChamoisTLS.swift. */
+/* Apple platforms use Network.framework + Security.framework (AppleTLS.m). */
 
 ChTlsConn *ch_tls_client_handshake(
     int64_t fd, const char *serverName, int32_t rejectUnauthorized,

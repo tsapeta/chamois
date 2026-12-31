@@ -1,10 +1,6 @@
 import CChamoisABI
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
-import Foundation
-#if canImport(Compression)
-import Compression
-#endif
 
 /// Implements `node:zlib` (`gzip`/`gunzip`, `deflate`/`inflate`, `deflateRaw`/`inflateRaw`,
 /// `unzip`, `brotliCompress`/`brotliDecompress`, `crc32`, and `constants`).
@@ -258,68 +254,34 @@ enum NodeZlib {
         return try wrapOutput(bytes: resultBytes, info: opts.info, vm: vm)
     }
 
-    // MARK: - Brotli (Apple Compression framework on macOS/iOS, optional runtime libbrotli on Linux)
+    // MARK: - Brotli (the compression library of the system on Apple platforms)
 
-    #if canImport(Compression)
-    private static func runAppleBrotli(encode: Bool, input: [UInt8], maxOutputLength: Int, vm: JSVM) throws -> [UInt8] {
-        var stream = compression_stream(
-            dst_ptr: UnsafeMutablePointer<UInt8>(bitPattern: 1)!,
-            dst_size: 0,
-            src_ptr: UnsafePointer<UInt8>(bitPattern: 1)!,
-            src_size: 0,
-            state: nil
-        )
-        let op: compression_stream_operation = encode ? COMPRESSION_STREAM_ENCODE : COMPRESSION_STREAM_DECODE
-        let initSt = compression_stream_init(&stream, op, COMPRESSION_BROTLI)
-        guard initSt == COMPRESSION_STATUS_OK else {
+    private static func runBrotli(encode: Bool, _ args: UnsafeBufferPointer<JSValue>, vm: JSVM) throws -> JSValue {
+        #if canImport(Darwin)
+        let mark = vm.pushTempRoot(args.first ?? .undefined)
+        let optIdx = vm.pushTempRoot(args.count >= 2 ? args[1] : .undefined)
+        defer { vm.popTempRoots(to: mark) }
+        let input = try extractInputBytes(args.isEmpty ? nil : vm.tempRoot(at: mark), vm: vm)
+        let opts = try parseOptions(vm.tempRoot(at: optIdx), vm: vm)
+
+        var bytes: UnsafeMutablePointer<UInt8>?
+        var length = 0
+        let status = ch_apple_brotli(encode ? 1 : 0, input, input.count, opts.maxOutputLength, &bytes, &length)
+        defer { ch_zlib_free(bytes) }
+        switch ChZlibStatus(rawValue: status) {
+        case CH_ZLIB_OK:
+            return try wrapOutput(bytes: Array(UnsafeBufferPointer(start: bytes, count: length)), info: opts.info, vm: vm)
+        case CH_ZLIB_ERR_LIMIT:
+            try NodeHelper.throwNodeError(vm: vm, code: "ERR_BUFFER_TOO_LARGE", message: "Cannot create a Buffer larger than maxOutputLength", ctorName: "RangeError")
+        case CH_ZLIB_ERR_MEM:
             try NodeHelper.throwNodeError(vm: vm, code: "Z_MEM_ERROR", message: "brotli stream init failed", errnoVal: 4)
-        }
-        defer { compression_stream_destroy(&stream) }
-
-        var output: [UInt8] = []
-        var limitExceeded = false
-        let chunkSize = 65536
-        var chunk = [UInt8](repeating: 0, count: chunkSize)
-
-        var emptyByte: UInt8 = 0
-        let status: compression_status = input.withUnsafeBufferPointer { inBuf in
-            withUnsafePointer(to: &emptyByte) { emptyPtr in
-                stream.src_ptr = inBuf.baseAddress ?? emptyPtr
-                stream.src_size = inBuf.count
-                while true {
-                    let stepStatus: compression_status = chunk.withUnsafeMutableBufferPointer { dstBuf in
-                        stream.dst_ptr = dstBuf.baseAddress!
-                        stream.dst_size = dstBuf.count
-                        let st = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
-                        let produced = dstBuf.count - stream.dst_size
-                        if produced > 0 {
-                            if maxOutputLength > 0 && output.count + produced > maxOutputLength {
-                                limitExceeded = true
-                                return COMPRESSION_STATUS_ERROR
-                            }
-                            output.append(contentsOf: dstBuf[0..<produced])
-                        }
-                        return st
-                    }
-                    if stepStatus == COMPRESSION_STATUS_END {
-                        return COMPRESSION_STATUS_END
-                    }
-                    if stepStatus != COMPRESSION_STATUS_OK {
-                        return COMPRESSION_STATUS_ERROR
-                    }
-                }
-            }
-        }
-
-        if status != COMPRESSION_STATUS_END {
-            if limitExceeded {
-                try NodeHelper.throwNodeError(vm: vm, code: "ERR_BUFFER_TOO_LARGE", message: "Cannot create a Buffer larger than maxOutputLength", ctorName: "RangeError")
-            }
+        default:
             try NodeHelper.throwNodeError(vm: vm, code: "ERR_ZLIB_BROTLI", message: "brotli \(encode ? "compression" : "decompression") failed", errnoVal: 3)
         }
-        return output
+        #else
+        try NodeHelper.throwNodeError(vm: vm, code: "ERR_UNSUPPORTED_OPERATION", message: "Brotli \(encode ? "compression" : "decompression") is not available on this platform", ctorName: "Error")
+        #endif
     }
-    #endif
 
     // MARK: - Callback Wrapper
 
@@ -384,31 +346,11 @@ enum NodeZlib {
     }
 
     private nonisolated(unsafe) static let brotliCompressSyncFn: NativeFunction = { vm, _, args in
-        #if canImport(Compression)
-        let mark = vm.pushTempRoot(args.count >= 1 ? args[0] : .undefined)
-        let optIdx = vm.pushTempRoot(args.count >= 2 ? args[1] : .undefined)
-        defer { vm.popTempRoots(to: mark) }
-        let input = try extractInputBytes(args.count >= 1 ? vm.tempRoot(at: mark) : nil, vm: vm)
-        let opts = try parseOptions(vm.tempRoot(at: optIdx), vm: vm)
-        let bytes = try runAppleBrotli(encode: true, input: input, maxOutputLength: opts.maxOutputLength, vm: vm)
-        return try wrapOutput(bytes: bytes, info: opts.info, vm: vm)
-        #else
-        try NodeHelper.throwNodeError(vm: vm, code: "ERR_UNSUPPORTED_OPERATION", message: "Brotli compression is not available on this platform", ctorName: "Error")
-        #endif
+        try runBrotli(encode: true, args, vm: vm)
     }
 
     private nonisolated(unsafe) static let brotliDecompressSyncFn: NativeFunction = { vm, _, args in
-        #if canImport(Compression)
-        let mark = vm.pushTempRoot(args.count >= 1 ? args[0] : .undefined)
-        let optIdx = vm.pushTempRoot(args.count >= 2 ? args[1] : .undefined)
-        defer { vm.popTempRoots(to: mark) }
-        let input = try extractInputBytes(args.count >= 1 ? vm.tempRoot(at: mark) : nil, vm: vm)
-        let opts = try parseOptions(vm.tempRoot(at: optIdx), vm: vm)
-        let bytes = try runAppleBrotli(encode: false, input: input, maxOutputLength: opts.maxOutputLength, vm: vm)
-        return try wrapOutput(bytes: bytes, info: opts.info, vm: vm)
-        #else
-        try NodeHelper.throwNodeError(vm: vm, code: "ERR_UNSUPPORTED_OPERATION", message: "Brotli decompression is not available on this platform", ctorName: "Error")
-        #endif
+        try runBrotli(encode: false, args, vm: vm)
     }
 
     private nonisolated(unsafe) static let crc32Fn: NativeFunction = { vm, _, args in

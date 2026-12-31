@@ -1,6 +1,5 @@
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
-import Foundation
 
 /// Implements `node:http` (`Server`, `IncomingMessage`, `OutgoingMessage`, `ServerResponse`,
 /// `ClientRequest`, `Agent`, `globalAgent`, `createServer`, `request`, `get`, `METHODS`,

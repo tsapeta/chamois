@@ -1,8 +1,7 @@
 import CChamoisABI
 import Chamois
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
-import Foundation
 
 /// Options configuring opt-in Node.js built-in modules installed by `NodeBuiltins.install`.
 public struct NodeBuiltinsOptions: Sendable {
@@ -782,6 +781,7 @@ enum NodeHelper {
         message: String,
         syscall: String? = nil,
         path: String? = nil,
+        dest: String? = nil,
         errnoVal: Int32? = nil,
         ctorName: String = "Error"
     ) throws -> Never {
@@ -800,6 +800,9 @@ enum NodeHelper {
         }
         if let path {
             try setStringProp(on: vm.tempRoot(at: errIdx), name: "path", value: path, vm: vm)
+        }
+        if let dest {
+            try setStringProp(on: vm.tempRoot(at: errIdx), name: "dest", value: dest, vm: vm)
         }
         if let errnoVal {
             try setProp(on: vm.tempRoot(at: errIdx), name: "errno", value: .number(Double(-abs(errnoVal))), vm: vm)

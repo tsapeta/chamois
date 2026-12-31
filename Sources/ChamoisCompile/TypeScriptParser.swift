@@ -1,5 +1,4 @@
 import ChamoisCore
-import Foundation
 
 /// Source language mode accepted by `JSCompiler` and `JSVM`.
 public enum SourceLanguage: Equatable, Sendable {

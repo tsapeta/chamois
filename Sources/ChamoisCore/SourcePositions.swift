@@ -1,4 +1,3 @@
-import Foundation
 
 /// A position in a source file. `line` and `column` start at 1, as in `Error.stack` of V8 and
 /// Hermes. The column counts UTF-8 bytes from the start of the line, so it is equal to the UTF-16

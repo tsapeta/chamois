@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Foundation
 
 /// AOT Return-Value Scalar Replacement of Aggregates (SRA) for fixed-layout 2-to-4-field
 /// numeric constructors (direct `function Ctor(x, y, z) { this.x = ...; }` and `Class.create()`

@@ -1,4 +1,3 @@
-import Foundation
 
 /// Resilient, zero-dependency JS/TS syntax highlighter, bracket matcher, and indentation helper
 /// designed for live interactive editing of partial/unterminated REPL input.

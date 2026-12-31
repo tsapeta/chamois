@@ -1,6 +1,5 @@
 import CChamoisABI
 @_spi(ChamoisInternal) import ChamoisCore
-import Foundation
 
 extension JSVM {
     @_spi(ChamoisInternal) public static let symPrefix = "\u{E000}@@"

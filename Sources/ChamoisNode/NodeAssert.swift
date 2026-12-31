@@ -1,6 +1,5 @@
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
-import Foundation
 
 /// Implements `node:assert` and `node:assert/strict`.
 /// Pure in-memory (enabled in `NodeBuiltinsOptions.sandboxed`) and 100% snapshot-safe.

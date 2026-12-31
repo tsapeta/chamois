@@ -1,7 +1,6 @@
 import CChamoisABI
 import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
-import Foundation
 
 /// Opt-in zero-boilerplate conformance allowing any Swift class to be used directly
 /// as a parameter, return value, or property type in `JSConvertible` APIs while

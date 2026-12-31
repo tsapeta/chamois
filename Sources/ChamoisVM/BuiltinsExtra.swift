@@ -1,6 +1,5 @@
 import CChamoisABI
-import ChamoisCore
-import Foundation
+@_spi(ChamoisInternal) import ChamoisCore
 
 extension JSVM {
     func getArrayLikeRawLength(_ obj: JSValue) throws -> Double {
@@ -2233,10 +2232,10 @@ extension JSVM {
             let sIdx = vm.pushTempRoot(try vm.toJSStringValue(thisVal))
             let form = (a0 < 0 || vm.tempRoot(at: a0).isUndefined) ? "NFC" : try vm.toJSString(vm.tempRoot(at: a0))
             switch form {
-            case "NFC": return try vm.mapString(vm.tempRoot(at: sIdx)) { $0.precomposedStringWithCanonicalMapping }
-            case "NFD": return try vm.mapString(vm.tempRoot(at: sIdx)) { $0.decomposedStringWithCanonicalMapping }
-            case "NFKC": return try vm.mapString(vm.tempRoot(at: sIdx)) { $0.precomposedStringWithCompatibilityMapping }
-            case "NFKD": return try vm.mapString(vm.tempRoot(at: sIdx)) { $0.decomposedStringWithCompatibilityMapping }
+            case "NFC": return try vm.mapString(vm.tempRoot(at: sIdx)) { IntlHost.normalized($0, .nfc) }
+            case "NFD": return try vm.mapString(vm.tempRoot(at: sIdx)) { IntlHost.normalized($0, .nfd) }
+            case "NFKC": return try vm.mapString(vm.tempRoot(at: sIdx)) { IntlHost.normalized($0, .nfkc) }
+            case "NFKD": return try vm.mapString(vm.tempRoot(at: sIdx)) { IntlHost.normalized($0, .nfkd) }
             default: throw VMError.jsException("RangeError: The normalization form should be one of NFC, NFD, NFKC, NFKD.")
             }
         }, name: "normalize", length: 0), attrs: .builtinMethod)
@@ -2787,7 +2786,7 @@ extension JSVM {
                 let eqDay = daysFromCivil(year: eqY, month: m0 + 1, day: d)
                 queryMs = Double(eqDay) * 86_400_000.0 + Double(tod)
             }
-            return Double(TimeZone.current.secondsFromGMT(for: Date(timeIntervalSince1970: queryMs / 1000.0))) * 1000.0
+            return Double(IntlHost.localTimeOffset(atSecondsSince1970: queryMs / 1000.0)) * 1000.0
         }
 
         @inline(__always)
@@ -2945,7 +2944,7 @@ extension JSVM {
             // Strip parenthesized timezone name suffix, e.g. "(Central European Standard Time)"
             var s = trimmed
             if let parenIdx = s.firstIndex(of: "(") {
-                s = String(s[..<parenIdx]).trimmingCharacters(in: .whitespaces)
+                s = String(s[..<parenIdx]).trimmedSpaces()
             }
             let parts = s.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "," })
             guard parts.count >= 3 else { return .nan }
@@ -3130,17 +3129,17 @@ extension JSVM {
             guard count > 0 else { return .nan }
             let isoRes = raw.withCString { parseISODateCString($0, count: count) }
             if isoRes.isFinite { return isoRes }
-            return parseLegacyDateString(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+            return parseLegacyDateString(raw.trimmedSpacesAndLines())
         }
 
         let dateCtor = try registerNativeFunction({ vm, _, _ in
-            let nowMs = floor(Date().timeIntervalSince1970 * 1000.0)
+            let nowMs = floor(ChamoisPlatform.millisecondsSince1970())
             var out = WTF8Builder()
             appendToString(nowMs, to: &out)
             return try vm.allocString(out)
         }, name: "Date", length: 7, isConstructor: true, constructor: { vm, _, args in
             if args.isEmpty {
-                return try makeDateObj(vm, ms: floor(Date().timeIntervalSince1970 * 1000.0))
+                return try makeDateObj(vm, ms: floor(ChamoisPlatform.millisecondsSince1970()))
             }
             if args.count == 1 {
                 let v = args[0]
@@ -3171,7 +3170,7 @@ extension JSVM {
         }, prototype: dateProto)
 
         try defineBuiltin(dateCtor, name: "now", value: try registerNativeFunction({ _, _, _ in
-            .number(floor(Date().timeIntervalSince1970 * 1000.0))
+            .number(floor(ChamoisPlatform.millisecondsSince1970()))
         }, name: "now", length: 0), attrs: .builtinMethod)
         setNativeFastKind(getProperty(dateCtor, atomId: internAtom("now")), CH_NATIVE_FAST_DATE_NOW)
         try defineBuiltin(dateCtor, name: "UTC", value: try registerNativeFunction({ vm, _, args in
@@ -3601,8 +3600,8 @@ private func fixedDecimalText(_ n: Double, digits: Int) -> String {
     // in the middle of two results only when it has one more bit after the binary point than the result has decimals.
     let mantissa = n.isNormal ? n.significandBitPattern | (1 << 52) : n.significandBitPattern
     let lowestBit = max(Int(n.exponentBitPattern), 1) - 1075 + mantissa.trailingZeroBitCount
-    guard mantissa != 0, -lowestBit == digits + 1 else { return String(format: "%.\(digits)f", n) }
-    var text = Array(String(format: "%.\(digits + 1)f", n).utf8.dropLast(digits == 0 ? 2 : 1))
+    guard mantissa != 0, -lowestBit == digits + 1 else { return fixedText(n, decimals: digits) }
+    var text = Array(fixedText(n, decimals: digits + 1).utf8.dropLast(digits == 0 ? 2 : 1))
     var i = text.count - 1
     while i >= 0 && text[i] != UInt8(ascii: "-") {
         if text[i] == UInt8(ascii: "9") {
