@@ -201,7 +201,8 @@ private final class FetchOperation: @unchecked Sendable {
     private var lateReason: HostRoot?
     private var hasResponse = false
     private(set) var isAborted = false
-    var response: FetchResponse?
+    /// `FetchResponse.active` keeps it until the end of the response. A strong reference would be a cycle.
+    weak var response: FetchResponse?
 
     init(vm: JSVM, handle: JSAsyncPromiseHandle) {
         self.handle = handle
