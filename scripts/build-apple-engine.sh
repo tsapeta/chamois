@@ -24,7 +24,6 @@ done
 [[ -n "$OUT" ]] || { sed -n '2,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 1; }
 
 IOS_VERSION=16.4 # The same as in Package.swift and in ChamoisReactNative.podspec.
-MODULES=(CChamoisABI ChamoisCore ChamoisVM ChamoisCompile ChamoisInspector ChamoisJSI)
 mkdir -p "$SCRATCH" "$OUT"
 
 build_slice() {
@@ -41,17 +40,12 @@ build_slice() {
   export CHAMOIS_APPLE_ENGINE=1 CHAMOIS_FAST_BUILD=1
   "${build[@]}" > "$dir.log" 2>&1 || { echo "== $1" >&2; grep -E "error" "$dir.log" >&2 || tail -20 "$dir.log" >&2; return 1; }
 
-  # Only the C interface stays visible, so the engine cannot collide with other Swift code of the app.
-  local archive objects=()
+  # Only the C interface stays visible, so the engine cannot collide with other Swift code of the app. The linker reads
+  # the library itself: some versions of SwiftPM put one object file for each source file into it, and names repeat there.
+  local archive
   archive="$("${build[@]}" --show-bin-path 2> /dev/null)/libChamoisEngine.a"
-  rm -rf "$dir/objects"; mkdir -p "$dir/objects"
-  (cd "$dir/objects" && ar x "$archive" && chmod u+rw ./*)
-  for module in "${MODULES[@]}"; do
-    [[ -f "$dir/objects/$module.o" ]] || { echo "build-apple-engine.sh: no $module.o in $archive" >&2; return 1; }
-    objects+=("$dir/objects/$module.o")
-  done
   xcrun --sdk "$sdk" ld -r -arch "$arch" -platform_version "$platform" "$IOS_VERSION" "$sdkVersion" -syslibroot "$sdkPath" \
-    -exported_symbol '_ch_*' -exported_symbol '_chamois_*' -o "$dir/ChamoisEngine.o" "${objects[@]}"
+    -all_load -exported_symbol '_ch_*' -exported_symbol '_chamois_*' -o "$dir/ChamoisEngine.o" "$archive"
   xcrun strip -S "$dir/ChamoisEngine.o"
   rm -f "$dir/libChamoisEngine.a"
   xcrun libtool -static -o "$dir/libChamoisEngine.a" "$dir/ChamoisEngine.o"
