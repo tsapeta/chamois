@@ -97,7 +97,7 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
 - `Sources/ChamoisInspector/` (library; depends on `ChamoisVM` and `ChamoisCompile`):
   - `CDPSession.swift`: Chrome DevTools Protocol session with no transport (`Runtime`, `Debugger`, `Profiler`, `HeapProfiler`): line breakpoints on statement markers, steps, `debugger` statements, console messages, exported breakpoint state. `receive` and `stop` are safe on all threads; all other calls run on the VM thread.
   - `CDPInspectorServer.swift`: Zero-dependency portable TCP socket + pure-C SHA-1 HTTP/WebSocket transport for `CDPSession`.
-- `Sources/ChamoisJSI/` + `Sources/CChamoisJSI/` (opt-in, `CHAMOIS_ENABLE_JSI=1`): `facebook::jsi::Runtime` adapter and its Swift C ABI, including the debugger client API (`chamois_jsi_inspector_*`, `chamois::jsi::InspectorClient`) and the tracker for rejected promises of React Native (`PromiseRejectionTracker.swift`, `LLP 0008#promises-in-react-native`). `ReactNative/ChamoisRuntimeFactory.cpp` is the React Native runtime factory and `RuntimeTargetDelegate`; it compiles only inside a React Native app (CocoaPods).
+- `Sources/ChamoisJSI/` + `Sources/CChamoisJSI/` (opt-in, `CHAMOIS_ENABLE_JSI=1`): `facebook::jsi::Runtime` adapter and its Swift C ABI, including the debugger client API (`chamois_jsi_inspector_*`, `chamois::jsi::InspectorClient`) and the tracker for rejected promises of React Native (`PromiseRejectionTracker.swift`, `LLP 0008#promises-in-react-native`). `ReactNative/ChamoisRuntimeFactory.cpp` is the React Native runtime factory and `RuntimeTargetDelegate`; it compiles only inside a React Native app (`npm/chamois-react-native`).
 - `Sources/ChamoisSeam/`:
   - `JSSeam.swift`: Swift 6 `~Copyable` zero-copy types (`JSReadView` with `@available(macOS 26, iOS 26, *)` `Span` views, `RootScope`, `DetachedBufferScope`), pre-shaped `JSRecord`, `@dynamicMemberLookup`/`@dynamicCallable` `JSHandle`.
   - `JSClass.swift`: Unified Swift class -> JS prototype chain, `instanceof`, JS `extends`, KeyPath and direct `@convention(c)` fast C-ABI properties (`CH_PIC_FAST_ACCESSOR`), weak identity map, lazy expandos.
@@ -137,6 +137,12 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `GcBenchSuite.swift`: GC pause and old-generation growth benchmark (`--gc`, optional `--filter`, `--nursery-mb`, `--old-mb`, `--max-old-mb`, `--jit`).
 - `Sources/ChamoisTest262/main.swift`: Parallel Test262 conformance runner (`--suite`, `--filter`, `--exclude`, `--failures`, `--samples`, `--aot`, `--aot-linked`, `--mapped`, `--jit`, `--fuel`, `--nursery-kb`, `--vm new|fork|snapshot`, `--expect-failures`, `--write-failures`, `--debug-statements`, `--debug-hook`).
 - `Tests/test262-expected-failures.txt`: The Test262 tests that fail now. The CI gate fails when a different test fails, or when a test of the list passes (then remove it from the list).
+- `npm/chamois-react-native/`: The package `@chamois/react-native`, which puts Chamois into React Native and Expo apps for iOS (`LLP 0008#one-library-for-react-native`). It is not published.
+  - `app.plugin.js`: The config plugin for Expo: the runtime factory in `AppDelegate.swift`, the bytecode compiler, and the check of the runtime version of updates.
+  - `lib/hermesc.js`: Accepts the options of `hermesc` and makes Chamois bytecode for iOS. `bin/hermesc` is for Xcode, and `tools/build/bin/hermesc` is for `expo export`.
+  - `ChamoisReactNative.podspec` + `Package.swift`: The same two parts for CocoaPods and for Swift packages.
+  - `ios/` (not in Git): `scripts/prepare-react-native.sh` makes it.
+- `scripts/build-apple-engine.sh` + `scripts/prepare-react-native.sh`: Build `ChamoisEngine.xcframework` (`CHAMOIS_APPLE_ENGINE=1` in `Package.swift`) and put it into the package for React Native, together with the C++ sources that each app compiles.
 - `scripts/check-start.sh` + `scripts/check-frameworks.mjs`: Check that a release CLI for macOS does not link or load Foundation at its start, and that the frameworks work which it loads later (`LLP 0006#start-without-foundation`).
 - `scripts/fetch-test262.sh`: Clones pinned `tc39/test262` checkout into `.test262/` (git-ignored).
 - `Tests/ChamoisTests/ChamoisTests.swift`: Swift Testing suite covering interpreter, AOT parity, UBSan, `gcStress`, Swift classes, seam types, and JSON.
@@ -284,6 +290,9 @@ swift run -c release chamois-test262 --suite built-ins --suite language --exclud
 # JSI tests (need a React Native checkout for the JSI headers), also with GC stress
 CHAMOIS_ENABLE_JSI=1 CHAMOIS_RN_JSI_PATH=/path/to/react-native/packages/react-native/ReactCommon/jsi swift run chamois-jsi-tests
 CHAMOIS_JSI_GC_STRESS=1 CHAMOIS_ENABLE_JSI=1 CHAMOIS_RN_JSI_PATH=/path/to/react-native/packages/react-native/ReactCommon/jsi swift run chamois-jsi-tests
+
+# The package for React Native apps: build the engine for the iPhone and the simulator
+./scripts/prepare-react-native.sh
 
 # Inspect emitted C11 for any ibex3 workload
 swift run -c release chamois-bench --ibex3 --dump j1-1shape

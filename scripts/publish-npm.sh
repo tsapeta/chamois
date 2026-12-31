@@ -31,7 +31,7 @@ Stages, verifies, smoke-tests, and publishes the cross-platform Chamois npm pack
   - chamois (meta-package with optionalDependencies, published last)
 
 Options:
-  --bump <ver>                 Bump version across Swift CLI, podspec, and all 6 npm manifests
+  --bump <ver>                 Bump version across Swift CLI and all 7 npm manifests
   --version <ver>              Release version (default: version in npm/chamois/package.json)
   --from-archives <dir>        Stage binaries and headers from release archives in <dir>
   --from-github-release [tag]  Download release archives via `gh release download` (default tag: v<ver>)
@@ -48,7 +48,7 @@ Options:
   -h, --help                   Show this help
 
 Examples:
-  # Bump all manifests, CLI version, and podspecs to 0.4.0
+  # Bump all manifests and the CLI version to 0.4.0
   ./scripts/publish-npm.sh --bump 0.4.0
 
   # Dry-run and smoke-test all 6 packages from an existing GitHub Release
@@ -139,7 +139,7 @@ if [[ -n "$ARCHIVES_DIR" && "$USE_GH_RELEASE" -eq 1 ]]; then
   exit 1
 fi
 
-# Bump versions across Swift CLI, CocoaPods helper, and all npm manifests.
+# Bump versions across Swift CLI and all npm manifests.
 if [[ -n "$BUMP_VERSION" ]]; then
   if [[ ! "$BUMP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
     echo "publish-npm.sh: invalid semver version '$BUMP_VERSION'" >&2
@@ -163,16 +163,12 @@ if (cliNext === cliSrc && !cliSrc.includes(`let chamoisVersion = "${ver}"`)) {
 }
 fs.writeFileSync(cliPath, cliNext);
 
-const podPath = path.join(root, "scripts", "chamois_podspec.rb");
-const podSrc = fs.readFileSync(podPath, "utf8");
-const podNext = podSrc.replace(
-  /^(\s*VERSION = ')(?:[^']*)(')/m,
-  `$1${ver}$2`
-);
-if (podNext === podSrc && !podSrc.includes(`VERSION = '${ver}'`)) {
-  throw new Error(`Could not find VERSION in ${podPath}`);
-}
-fs.writeFileSync(podPath, podNext);
+// The podspec reads its version from this file.
+const rnPath = path.join(root, "npm", "chamois-react-native", "package.json");
+const rnPkg = JSON.parse(fs.readFileSync(rnPath, "utf8"));
+rnPkg.version = ver;
+rnPkg.dependencies.chamois = ver;
+fs.writeFileSync(rnPath, JSON.stringify(rnPkg, null, 2) + "\n");
 
 const mainPath = path.join(root, "npm", "chamois", "package.json");
 const mainPkg = JSON.parse(fs.readFileSync(mainPath, "utf8"));
@@ -192,7 +188,7 @@ for (const p of platforms) {
 }
 NODE
   echo "    Updated Sources/ChamoisCLI/main.swift"
-  echo "    Updated scripts/chamois_podspec.rb"
+  echo "    Updated npm/chamois-react-native/package.json"
   echo "    Updated npm/chamois/package.json and all ${#ALL_PLATFORMS[@]} platform manifests"
   if [[ -z "$VERSION" ]]; then
     VERSION="$BUMP_VERSION"
@@ -242,11 +238,9 @@ if (cliVer !== expected) {
   errors.push(`Sources/ChamoisCLI/main.swift: ${cliVer} (expected ${expected})`);
 }
 
-const podPath = path.join(root, "scripts", "chamois_podspec.rb");
-const podMatch = fs.readFileSync(podPath, "utf8").match(/^\s*VERSION = '([^']*)'/m);
-const podVer = podMatch ? podMatch[1] : "<missing>";
-if (podVer !== expected) {
-  errors.push(`scripts/chamois_podspec.rb: ${podVer} (expected ${expected})`);
+const rnPkg = JSON.parse(fs.readFileSync(path.join(root, "npm", "chamois-react-native", "package.json"), "utf8"));
+if (rnPkg.version !== expected || rnPkg.dependencies.chamois !== expected) {
+  errors.push(`npm/chamois-react-native/package.json: ${rnPkg.version}, needs chamois ${rnPkg.dependencies.chamois} (expected ${expected})`);
 }
 
 const mainPkg = JSON.parse(

@@ -15,3 +15,4 @@ npm/chamois-*/bin/chamois.exe
 npm/chamois-*/bin/*.dll
 npm/chamois-*/include/*.h
 npm/*.tgz
+npm/chamois-react-native/ios/

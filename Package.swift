@@ -6,6 +6,8 @@ let enableJSI = ProcessInfo.processInfo.environment["CHAMOIS_ENABLE_JSI"] == "1"
 // Opt-in unsafe release flags (used by Chamois's own release CLI/benchmark builds).
 // Kept off by default so downstream SwiftPM / Xcode packages can depend on Chamois by semver tag (`from: "0.3.0"`).
 let enableFastBuild = ProcessInfo.processInfo.environment["CHAMOIS_FAST_BUILD"] == "1"
+// The engine for React Native apps as one static library with a C interface (`scripts/build-apple-engine.sh`).
+let buildsAppleEngine = ProcessInfo.processInfo.environment["CHAMOIS_APPLE_ENGINE"] == "1"
 // Override with CHAMOIS_RN_JSI_PATH when building ChamoisJSI against a local React Native checkout.
 let rnJsiPath = ProcessInfo.processInfo.environment["CHAMOIS_RN_JSI_PATH"]
     ?? "../react-native/packages/react-native/ReactCommon/jsi"
@@ -25,6 +27,9 @@ let runtimeSwiftSettings: [SwiftSetting] = enableFastBuild
             .when(platforms: [.macOS], configuration: .release)),
     ]
     : []
+
+// The parts of the engine library that are not in the hot paths of an app: smaller code in place of faster code.
+let coldSwiftSettings: [SwiftSetting] = runtimeSwiftSettings + (buildsAppleEngine ? [.unsafeFlags(["-Osize"])] : [])
 
 let cAbiSettings: [CSetting] = [
     .define("_CRT_SECURE_NO_WARNINGS", .when(platforms: [.windows])),
@@ -89,7 +94,7 @@ var targets: [Target] = [
     .target(
         name: "ChamoisVM",
         dependencies: ["CChamoisABI", "ChamoisCore"],
-        swiftSettings: runtimeSwiftSettings
+        swiftSettings: coldSwiftSettings
     ),
     .target(
         name: "ChamoisWeb",
@@ -104,7 +109,7 @@ var targets: [Target] = [
     .target(
         name: "ChamoisCompile",
         dependencies: ["ChamoisCore"],
-        swiftSettings: runtimeSwiftSettings
+        swiftSettings: coldSwiftSettings
     ),
     .target(
         name: "ChamoisAOT",
@@ -124,7 +129,7 @@ var targets: [Target] = [
     .target(
         name: "ChamoisInspector",
         dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM", "ChamoisCompile"],
-        swiftSettings: runtimeSwiftSettings
+        swiftSettings: coldSwiftSettings
     ),
     .executableTarget(
         name: "ChamoisCLI",
@@ -155,17 +160,23 @@ var targets: [Target] = [
     ),
 ]
 
+if buildsAppleEngine {
+    products.append(.library(name: "ChamoisEngine", type: .static, targets: ["ChamoisJSI"]))
+}
+if enableJSI || buildsAppleEngine {
+    targets.append(
+        .target(
+            name: "ChamoisJSI",
+            dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM", "ChamoisCompile", "ChamoisInspector"],
+            swiftSettings: runtimeSwiftSettings
+        ))
+}
 if enableJSI {
     products.append(contentsOf: [
         .library(name: "ChamoisJSI", targets: ["ChamoisJSI", "CChamoisJSI"]),
         .executable(name: "chamois-jsi-tests", targets: ["ChamoisJSITestRunner"]),
     ])
     targets.append(contentsOf: [
-        .target(
-            name: "ChamoisJSI",
-            dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM", "ChamoisCompile", "ChamoisInspector"],
-            swiftSettings: runtimeSwiftSettings
-        ),
         .target(
             name: "CChamoisJSI",
             dependencies: ["CChamoisABI", "ChamoisJSI"],
@@ -192,7 +203,8 @@ let package = Package(
     name: "Chamois",
     platforms: [
         .macOS(.v14),
-        .iOS(.v17),
+        // The deployment target of React Native and Expo apps.
+        buildsAppleEngine ? .iOS("16.4") : .iOS(.v17),
     ],
     products: products,
     targets: targets

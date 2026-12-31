@@ -81,7 +81,7 @@ fi
 ARM64_VERSION="$(node -p "require('$NPM_ARM64/package.json').version")"
 OPT_VERSION="$(node -p "require('$NPM_MAIN/package.json').optionalDependencies['@chamois/darwin-arm64']")"
 CLI_VERSION="$(sed -n 's/^let chamoisVersion = "\([^"]*\)"/\1/p' "$ROOT/Sources/ChamoisCLI/main.swift" | head -n 1)"
-POD_VERSION="$(sed -n "s/^[[:space:]]*VERSION = '\([^']*\)'/\1/p" "$ROOT/scripts/chamois_podspec.rb" | head -n 1)"
+RN_VERSION="$(node -p "require('$ROOT/npm/chamois-react-native/package.json').version")"
 
 if [[ "$PKG_VERSION" != "$VERSION" || "$ARM64_VERSION" != "$VERSION" || "$OPT_VERSION" != "$VERSION" ]]; then
   echo "prepare-npm.sh: version mismatch:" >&2
@@ -98,8 +98,8 @@ if [[ "$CLI_VERSION" != "$VERSION" ]]; then
   exit 1
 fi
 
-if [[ "$POD_VERSION" != "$VERSION" ]]; then
-  echo "prepare-npm.sh: scripts/chamois_podspec.rb VERSION ($POD_VERSION) != $VERSION" >&2
+if [[ "$RN_VERSION" != "$VERSION" ]]; then
+  echo "prepare-npm.sh: npm/chamois-react-native version ($RN_VERSION) != $VERSION" >&2
   exit 1
 fi
 

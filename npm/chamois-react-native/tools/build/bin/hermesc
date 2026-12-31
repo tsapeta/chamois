@@ -1,0 +1,4 @@
+#!/bin/sh
+# Takes the place of `hermesc` in `expo export` and EAS Update (`REACT_NATIVE_OVERRIDE_HERMES_DIR` is the folder `tools`).
+# Expo uses this path for all platforms and does not say which one it is.
+exec "${NODE_BINARY:-node}" "$(dirname "$0")/../../../lib/hermesc.js" detect "$@"

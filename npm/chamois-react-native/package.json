@@ -1,0 +1,46 @@
+{
+  "name": "@chamois/react-native",
+  "version": "0.6.0",
+  "private": true,
+  "description": "Chamois as the JavaScript engine of React Native and Expo apps for iOS (experimental)",
+  "license": "MIT",
+  "author": "Tomasz Sapeta",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tsapeta/chamois.git",
+    "directory": "npm/chamois-react-native"
+  },
+  "homepage": "https://github.com/tsapeta/chamois#readme",
+  "bugs": {
+    "url": "https://github.com/tsapeta/chamois/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "bin/",
+    "ios/",
+    "lib/",
+    "tools/",
+    "app.plugin.js",
+    "ChamoisReactNative.podspec",
+    "LICENSE",
+    "Package.swift",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "chamois": "0.6.0"
+  },
+  "peerDependencies": {
+    "expo": "*",
+    "react-native": "*"
+  },
+  "peerDependenciesMeta": {
+    "expo": {
+      "optional": true
+    }
+  }
+}
