@@ -24,6 +24,14 @@ Zero-copy views into the moving GC cage (`JSReadView`, `RootScope`, `DetachedBuf
 - `Span<Double>` and `Span<UInt8>` helpers must stay gated with `@available(macOS 26, iOS 26, *)` so the package continues building on macOS 14+ and iOS 17+.
 - Never introduce JSON serialization on `JSSeam`, `JSRecord`, or `JSClass` fast paths; `JSClass` direct properties use `@convention(c)` `CH_PIC_FAST_ACCESSOR` callbacks and `JSRecord` writes pre-shaped inline slots directly.
 
+## Receivers of Fast Accessors
+
+`JSClassBuilder.fastProperty` gives C functions for a property. They get the raw pointer of the Swift object, and they cannot check its type. Script code can call them with each object: `Object.setPrototypeOf(other, Gauge.prototype)`, `Object.create(gauge)`, or `Reflect.get(gauge, "level", other)`. Before the check, such a read used the memory of a different object.
+
+So each fast accessor has a check of the class (`FastReceiverCheck`), and `JSVM.fastReceiver` runs it before the first call for a shape. Only then does the property cache get an entry (`CH_PIC_FAST_ACCESSOR`). C code compares only the shape, and one shape is for one Swift class and one prototype (`LLP 0003#shapes-of-swift-objects`). An object that the check does not accept goes to the usual getter or setter of the property, which throws an error with the names of the types. Property descriptors and proxies use this getter and setter too.
+
+An accessor that the host defines with `defineAccessor(fastGetter:)` has no check of the class. The host must give such an accessor only to objects of one class.
+
 ## Cross-VM Isolation
 
 Raw 64-bit `JSValue` heap pointers encode 32-bit offsets relative to their owning VM's `HeapCage`. Passing a raw heap `JSValue` across VMs can alias unrelated cells or corrupt GC tracing:

@@ -140,6 +140,8 @@ public final class VMCheckpoint: @unchecked Sendable {
     let hostIdentityMap: [ObjectIdentifier: HeapPtr32]
     let fastGetters: [ChFastGetterFn?]
     let fastSetters: [ChFastSetterFn?]
+    let fastGetterChecks: [FastReceiverCheck?]
+    let fastSetterChecks: [FastReceiverCheck?]
     let swiftClasses: [ObjectIdentifier: JSVM.RegisteredSwiftClass]
     let hostShapeSlotNames: [UInt32: UInt32]
 
@@ -398,6 +400,8 @@ public final class VMCheckpoint: @unchecked Sendable {
         self.fastSetters = vm.fastSetterCount > 0
             ? Array(UnsafeBufferPointer(start: vm.fastSetterBuf, count: vm.fastSetterCount))
             : []
+        self.fastGetterChecks = vm.fastGetterChecks
+        self.fastSetterChecks = vm.fastSetterChecks
         self.swiftClasses = vm.swiftClasses
         self.hostShapeSlotNames = vm.hostShapeSlotNames
 
@@ -838,6 +842,8 @@ extension JSVM {
         for i in 0..<cp.fastSetters.count { fastSetterBuf[i] = cp.fastSetters[i] }
         fastSetterCount = cp.fastSetters.count
         statePtr.pointee.fastSetterCount = UInt32(fastSetterCount)
+        fastGetterChecks = cp.fastGetterChecks
+        fastSetterChecks = cp.fastSetterChecks
 
         swiftClasses = cp.swiftClasses
         hostShapeSlotNames = cp.hostShapeSlotNames

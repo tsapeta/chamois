@@ -164,6 +164,27 @@ private final class Gauge {
     init(level: Double) { self.level = level }
 }
 
+/// A class with the same layout as `FastGauge`, but with a reference where that class has a number.
+private final class Box {
+    var content: AnyObject = Gauge(level: 1)
+}
+
+private final class FastGauge {
+    var level: Double = 1
+}
+
+private func addFastClasses(to vm: JSVM) throws {
+    try vm.registerClass(FastGauge.self, named: "FastGauge") { cls in
+        cls.constructor { FastGauge() }
+        try cls.fastProperty(
+            "level",
+            get: { JSValue.number(Unmanaged<FastGauge>.fromOpaque($0!).takeUnretainedValue().level).raw },
+            set: { Unmanaged<FastGauge>.fromOpaque($0!).takeUnretainedValue().level = JSValue(raw: $1).asNumber ?? -1 }
+        )
+    }
+    try vm.registerClass(Box.self, named: "Box") { cls in cls.constructor { Box() } }
+}
+
 private func addGauge(to vm: JSVM) throws {
     try vm.registerClass(Gauge.self, named: "Gauge") { cls in
         cls.constructor { (level: Double) in Gauge(level: level) }
@@ -204,5 +225,24 @@ struct PropertyHolderTests {
             try vm.rollback(to: checkpoint)
             #expect(vm.readString(try vm.evaluate("show()")) == first)
         }
+    }
+
+    @Test("fast accessors of a Swift class accept only objects of this class")
+    func fastAccessors() throws {
+        try checkInAllModes(#"""
+            const attempt = (f) => { try { return f(); } catch (e) { return "threw"; } };
+            const read = (o) => o.level, write = (o, v) => { "use strict"; o.level = v; return "done"; };
+            const gauge = new FastGauge(), out = [];
+            for (let i = 0; i < 300; i++) { write(gauge, i); if (read(gauge) !== i) out.push("wrong"); }
+            const box = new Box(); Object.setPrototypeOf(box, FastGauge.prototype);
+            const others = [box, Object.create(gauge), Object.create(FastGauge.prototype), FastGauge.prototype, Object.setPrototypeOf([1], FastGauge.prototype), Object.setPrototypeOf(new ArrayBuffer(8), gauge)];
+            for (const o of others) out.push(attempt(() => read(o)), attempt(() => write(o, 5)), attempt(() => Reflect.get(gauge, "level", o)), attempt(() => Reflect.set(gauge, "level", 7, o)));
+            out.push(read(gauge), Reflect.set(gauge, "level", 8), read(gauge));
+            const { get, set } = Object.getOwnPropertyDescriptor(FastGauge.prototype, "level"); out.push(typeof get, typeof set, get.call(gauge), set.call(gauge, 9), read(gauge), attempt(() => get.call(box)));
+            const proxy = new Proxy(gauge, {}); write(gauge, 10); out.push(attempt(() => proxy.level), attempt(() => { proxy.level = 11; return read(gauge); }));
+            class Child extends FastGauge { note = 1; } const child = new Child(); for (let i = 0; i < 300; i++) { write(child, i); if (read(child) !== i) out.push("wrong"); } out.push(Object.keys(child));
+            Object.defineProperty(child, "level", { value: "own", writable: true }); out.push(read(child)); write(child, "new"); out.push(read(child), read(gauge));
+            out.join(" ");
+            """#, expected: "threw threw threw threw threw threw threw threw threw threw threw threw threw threw threw threw threw threw threw threw threw threw threw threw 299 true 8 function function 8  9 threw threw threw note own new 10", name: "fast_accessors", setup: addFastClasses)
     }
 }

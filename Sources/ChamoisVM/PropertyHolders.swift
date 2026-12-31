@@ -1,6 +1,10 @@
 import CChamoisABI
 import ChamoisCore
 
+/// Whether a fast getter or setter accepts a Swift object.
+@_spi(ChamoisInternal)
+public typealias FastReceiverCheck = (AnyObject) -> Bool
+
 // Objects that are not plain objects keep their own properties in a plain object, the property holder. It has the
 // properties that script code adds, and not the ones that come from the cell (`length` and the elements of an array,
 // `prototype` of a function). Each kind of object has its own place for the offset of the holder.
@@ -103,6 +107,34 @@ extension JSVM {
         return true
     }
 
+    /// The Swift object that a fast getter or setter gets as a raw pointer, or nil when the accessor is for a different
+    /// class. Script code can give each object the prototype of a Swift class, and a fast accessor cannot check the type of
+    /// its pointer. C code calls it only after this function accepted an object with the same shape, and one shape is for
+    /// one Swift class.
+    // @ref LLP 0005#receivers-of-fast-accessors -- without this check, script code reads the memory of another object
+    func fastReceiver(_ receiver: JSValue, check: FastReceiverCheck?) -> UnsafeMutableRawPointer? {
+        guard receiver.isObject, let ptr = receiver.asPtr, !ptr.isNull else { return nil }
+        let cell = heap.rawPtr(ptr).load(as: ChHostObjectCell.self)
+        guard UInt32(cell.header.kind) == CH_CELL_HOST_OBJECT, let object = hostObjects[Int(cell.hostId)],
+              check?(object) ?? true else { return nil }
+        return hostPtrBuf[Int(cell.hostId)]
+    }
+
+    /// An accessor with direct C functions for the property of a Swift class. `accepts` says whether a Swift object has this
+    /// class. `getter` and `setter` are for property descriptors, proxies, and `this` values of a different class.
+    @_spi(ChamoisInternal)
+    public func defineFastAccessor(
+        on proto: HeapPtr32, name: String, getter: @escaping NativeFunction, setter: NativeFunction?,
+        fastGetter: @escaping ChFastGetterFn, fastSetter: ChFastSetterFn?, accepts: @escaping FastReceiverCheck
+    ) throws {
+        try withBoundary {
+            try defineAccessorValue(
+                on: .object(proto), name: name, getter: getter, setter: setter,
+                fastGetter: fastGetter, fastSetter: fastSetter, fastReceiverCheck: accepts
+            )
+        }
+    }
+
     /// Calls the setter of an accessor property for an assignment.
     func callSetter(_ accessor: ChAccessorCell, atomId: UInt32, receiverIdx: Int, valueIdx: Int, strict: Bool) throws {
         if accessorHasSetter(accessor) {
@@ -128,16 +160,15 @@ extension JSVM {
         let host = heap.rawPtr(tempRoot(at: objectIdx).asPtr!).load(as: ChHostObjectCell.self)
         let proto = HeapPtr32(unchecked: host.proto)
         if let (accessor, isOldProto, _) = findProtoAccessor(proto: proto, atomId: atomId) {
-            if accessor.fastSetterId != CH_NO_ACCESSOR_FN {
+            if accessor.fastSetterId != CH_NO_ACCESSOR_FN, let setter = fastSetterBuf[Int(accessor.fastSetterId)],
+               let object = fastReceiver(tempRoot(at: objectIdx), check: fastSetterChecks[Int(accessor.fastSetterId)]) {
                 if let ic, isOldProto {
                     markProtoChainInPIC(host.proto)
                     recordHostAccessorPIC(
                         ic: ic, shapeId: host.header.extra, kind: CH_PIC_FAST_ACCESSOR, function: accessor.fastSetterId, atomId: atomId
                     )
                 }
-                if let setter = fastSetterBuf[Int(accessor.fastSetterId)], let object = hostPtrBuf[Int(host.hostId)] {
-                    setter(object, tempRoot(at: valueIdx).raw)
-                }
+                setter(object, tempRoot(at: valueIdx).raw)
                 return
             }
             if let ic, isOldProto, accessorHasSetter(accessor), (accessor.header.aux & UInt16(CH_ACC_AUX_JS_SETTER)) == 0 {

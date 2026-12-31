@@ -1410,6 +1410,9 @@ public final class JSVM: GCRootVisitor {
     var fastSetterCap: Int = 64
     var fastSetterBuf: UnsafeMutablePointer<ChFastSetterFn?>
     var fastSetterCount: Int = 0
+    /// For each fast getter and setter: whether it accepts the Swift object. nil = the host gave no check.
+    var fastGetterChecks: [FastReceiverCheck?] = []
+    var fastSetterChecks: [FastReceiverCheck?] = []
     var byValGetBuf: UnsafeMutablePointer<ChByValEntry>? = nil
     var byValSetBuf: UnsafeMutablePointer<ChByValEntry>? = nil
     internal var freezeCacheBuf: UnsafeMutablePointer<ChFreezeCacheEntry>? = nil
@@ -5953,6 +5956,10 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func registerFastGetter(_ fn: @escaping ChFastGetterFn) -> UInt32 {
+        registerFastGetter(fn, accepts: nil)
+    }
+
+    func registerFastGetter(_ fn: @escaping ChFastGetterFn, accepts check: FastReceiverCheck?) -> UInt32 {
         if fastGetterCount >= fastGetterCap {
             let newCap = fastGetterCap * 2
             let newBuf = UnsafeMutablePointer<ChFastGetterFn?>.allocate(capacity: newCap)
@@ -5965,12 +5972,17 @@ public final class JSVM: GCRootVisitor {
         }
         let id = UInt32(fastGetterCount)
         fastGetterBuf[fastGetterCount] = fn
+        fastGetterChecks.append(check)
         fastGetterCount += 1
         statePtr.pointee.fastGetterCount = UInt32(fastGetterCount)
         return id
     }
 
     public func registerFastSetter(_ fn: @escaping ChFastSetterFn) -> UInt32 {
+        registerFastSetter(fn, accepts: nil)
+    }
+
+    func registerFastSetter(_ fn: @escaping ChFastSetterFn, accepts check: FastReceiverCheck?) -> UInt32 {
         if fastSetterCount >= fastSetterCap {
             let newCap = fastSetterCap * 2
             let newBuf = UnsafeMutablePointer<ChFastSetterFn?>.allocate(capacity: newCap)
@@ -5983,6 +5995,7 @@ public final class JSVM: GCRootVisitor {
         }
         let id = UInt32(fastSetterCount)
         fastSetterBuf[fastSetterCount] = fn
+        fastSetterChecks.append(check)
         fastSetterCount += 1
         statePtr.pointee.fastSetterCount = UInt32(fastSetterCount)
         return id
@@ -6028,12 +6041,13 @@ public final class JSVM: GCRootVisitor {
         getterValue: JSValue? = nil,
         setterValue: JSValue? = nil,
         attrs: PropAttrs = .defaultData,
-        nativeGetterKind: UInt32 = 0
+        nativeGetterKind: UInt32 = 0,
+        fastReceiverCheck: FastReceiverCheck? = nil
     ) throws {
         var getterId = getter.map { registerNativeId($0) } ?? CH_NO_ACCESSOR_FN
         var setterId = setter.map { registerNativeId($0) } ?? CH_NO_ACCESSOR_FN
-        var fastGId = fastGetter.map { registerFastGetter($0) } ?? CH_NO_ACCESSOR_FN
-        var fastSId = fastSetter.map { registerFastSetter($0) } ?? CH_NO_ACCESSOR_FN
+        var fastGId = fastGetter.map { registerFastGetter($0, accepts: fastReceiverCheck) } ?? CH_NO_ACCESSOR_FN
+        var fastSId = fastSetter.map { registerFastSetter($0, accepts: fastReceiverCheck) } ?? CH_NO_ACCESSOR_FN
 
         if let gv = getterValue, getterId != CH_NO_ACCESSOR_FN {
             setAccessorJSValue(getterId, gv)
@@ -8120,16 +8134,12 @@ public final class JSVM: GCRootVisitor {
         protoHolderShape: UInt32 = 0,
         hostAtomId: UInt32 = 0
     ) throws -> JSValue {
-        if acc.fastGetterId != CH_NO_ACCESSOR_FN {
+        if acc.fastGetterId != CH_NO_ACCESSOR_FN, let getter = fastGetterBuf[Int(acc.fastGetterId)],
+           let object = fastReceiver(receiver, check: fastGetterChecks[Int(acc.fastGetterId)]) {
             if let ic, let rShape = receiverShape {
                 recordHostAccessorPIC(ic: ic, shapeId: rShape, kind: CH_PIC_FAST_ACCESSOR, function: acc.fastGetterId, atomId: hostAtomId)
             }
-            if let ptr = receiver.asPtr, !ptr.isNull {
-                let ho = heap.rawPtr(ptr).load(as: ChHostObjectCell.self)
-                if let fn = fastGetterBuf[Int(acc.fastGetterId)], let obj = hostPtrBuf[Int(ho.hostId)] {
-                    return JSValue(raw: fn(obj))
-                }
-            }
+            return JSValue(raw: getter(object))
         }
         if (acc.header.aux & UInt16(CH_ACC_AUX_JS_GETTER)) != 0 {
             if let rShape = receiverShape {

@@ -1,6 +1,6 @@
 import CChamoisABI
 import ChamoisCore
-import ChamoisVM
+@_spi(ChamoisInternal) import ChamoisVM
 import Foundation
 
 /// Opt-in zero-boilerplate conformance allowing any Swift class to be used directly
@@ -93,13 +93,25 @@ public final class JSClassBuilder<T: AnyObject> {
         get: @escaping ChFastGetterFn,
         set: ChFastSetterFn? = nil
     ) throws {
-        try vm.defineAccessor(
+        func pointer(_ vm: JSVM, _ thisVal: JSValue) throws -> UnsafeMutableRawPointer {
+            guard let inst = vm.unwrapHostObject(thisVal, as: T.self) else {
+                throw SeamError.typeMismatch(expected: String(describing: T.self), got: vm.toDisplayString(thisVal))
+            }
+            return Unmanaged.passUnretained(inst).toOpaque()
+        }
+        try vm.defineFastAccessor(
             on: protoPtr,
             name: name,
-            getter: nil,
-            setter: nil,
+            getter: { vm, thisVal, _ in JSValue(raw: get(try pointer(vm, thisVal))) },
+            setter: set.map { set in
+                { vm, thisVal, args in
+                    set(try pointer(vm, thisVal), (args.first ?? .undefined).raw)
+                    return .undefined
+                }
+            },
             fastGetter: get,
-            fastSetter: set
+            fastSetter: set,
+            accepts: { $0 is T }
         )
     }
 
