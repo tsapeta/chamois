@@ -101,6 +101,9 @@ public enum Expr: Sendable {
 public struct SourceSpan: Equatable, Sendable {
     public let start: UInt32
     public let end: UInt32
+    /// The 1-based position of `start`, or 0 when the parser records no positions.
+    public let line: UInt32
+    public let column: UInt32
 }
 
 public struct ClassMethod: Sendable {
@@ -159,8 +162,11 @@ public struct ClassField: Sendable {
     /// The number of methods that come before this field in the class body. Computed names of
     /// fields and methods run in the order of the source text.
     public let methodsBefore: Int
+    /// The `Stmt.sourcePos` marker for the code of the field.
+    public let position: Stmt?
 
-    public init(name: String?, keyExpr: Expr? = nil, isPrivate: Bool = false, isStatic: Bool = false, initExpr: Expr?, staticBlockIndex: Int? = nil, methodsBefore: Int = 0) {
+    public init(name: String?, keyExpr: Expr? = nil, isPrivate: Bool = false, isStatic: Bool = false, initExpr: Expr?, staticBlockIndex: Int? = nil, methodsBefore: Int = 0, position: Stmt? = nil) {
+        self.position = position
         self.name = name
         self.keyExpr = keyExpr
         self.isPrivate = isPrivate

@@ -7059,9 +7059,10 @@ public final class JSVM: GCRootVisitor {
     /// The text of `Error.stack`: `header`, then one line per JS frame, in the V8 format:
     /// `    at name (url:line:column)`. Line and column are 1-based and the column counts UTF-8
     /// bytes. A module without source positions (a `.chbc` file without a debug section) gives
-    /// `    at name (address at url:1:column)` as Hermes does: the column is the code address of
-    /// the instruction plus 1, and the source map from `BytecodeModule.sourceMapJSON` maps it to
-    /// the source. A frame that runs AOT or JIT code has no location after the URL (see `framePc`).
+    /// line 1 and the code address of the instruction plus 1 as the column, and the source map from
+    /// `BytecodeModule.sourceMapJSON` maps it to the source.
+    /// @ref LLP 0001#source-positions-and-debugger-markers -- not the form `address at` of Hermes
+    /// A frame that runs AOT or JIT code has no location after the URL (see `framePc`).
     /// Captures compact `(fnId, pc)` frame tuples without resolving symbols or allocating strings.
     /// Formatted lazily on the first `Error.prototype.stack` read (`materializeErrorStack`).
     func captureLazyErrorStack(owner: HeapPtr32, header: String) -> JSValue {
@@ -7074,6 +7075,9 @@ public final class JSVM: GCRootVisitor {
 
     /// The frames for `Error.stack`, the last call first. With `below`, only the frames below the last call
     /// of this function (none, if it does not run now).
+    ///
+    /// An `async` function has two frames until its first `await`: the step function, which has the code of
+    /// the script, and the function that makes the promise. The second one is left out.
     func captureErrorStackFrames(below function: HeapPtr32? = nil) -> [LazyErrorStackFrame] {
         var frames: [LazyErrorStackFrame] = []
         guard let topFp = statePtr.pointee.fp else { return frames }
@@ -7081,10 +7085,14 @@ public final class JSVM: GCRootVisitor {
         var cur = topFp
         var above: UnsafeMutablePointer<ChCallFrame>? = nil
         var isSkipping = function != nil
+        var isStarter = false
         while cur >= frameStack && frames.count <= 64 {
-            if !isSkipping {
+            if isStarter {
+                isStarter = false
+            } else if !isSkipping {
                 let pc = framePc(cur, above: above).map { Int32($0) } ?? -1
                 frames.append(LazyErrorStackFrame(fnId: cur.pointee.fnId, pc: pc))
+                isStarter = isFirstAsyncStep(cur)
             } else if cur.pointee.closure == function?.raw {
                 isSkipping = false
             }
@@ -7145,8 +7153,8 @@ public final class JSVM: GCRootVisitor {
                 }
             }
             let hasLocation = position != nil || codeAddress != nil || !mod.sourceURL.isEmpty
-            // The top level of a script has no name. Only a code address needs a word before it.
-            let isTopLevel = hasLocation && localId == Int(mod.entryFunctionId)
+            // The top level of a script has no name. The entry of a lazily compiled module is a function.
+            let isTopLevel = hasLocation && localId == Int(mod.entryFunctionId) && mod.parentModuleIndex == nil
             if !isTopLevel {
                 let isASCII = mod.withFunctionNameBytes(localId: localId) { name in
                     guard !name.isEmpty, name.allSatisfy({ $0 < 0x80 }) else { return false }
@@ -7157,13 +7165,9 @@ public final class JSVM: GCRootVisitor {
                     let name = mod.functionName(localId: localId)
                     text.append(name.isEmpty ? "<anonymous>" : name)
                 }
-            } else if codeAddress != nil {
-                text.append("global")
             }
             guard hasLocation else { continue }
-            let hasParentheses = !isTopLevel || codeAddress != nil
-            if hasParentheses { text.append(" (") }
-            if codeAddress != nil { text.append("address at ") }
+            if !isTopLevel { text.append(" (") }
             text.append(mod.sourceURL.isEmpty ? "<anonymous>" : mod.sourceURL)
             if let position {
                 text.append(":")
@@ -7174,7 +7178,7 @@ public final class JSVM: GCRootVisitor {
                 text.append(":1:")
                 text.append(Int64(codeAddress) + 1, width: 1)
             }
-            if hasParentheses { text.append(")") }
+            if !isTopLevel { text.append(")") }
         }
         return text
     }

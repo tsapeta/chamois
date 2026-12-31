@@ -166,7 +166,11 @@ public struct Parser {
     func sourceSpan(from first: Token) -> SourceSpan? {
         let end = previous.end
         guard first.offset >= 0, first.offset < end else { return nil }
-        return SourceSpan(start: UInt32(first.offset), end: UInt32(end))
+        return SourceSpan(
+            start: UInt32(first.offset), end: UInt32(end),
+            line: recordSourcePositions ? UInt32(clamping: first.line) : 0,
+            column: recordSourcePositions ? UInt32(clamping: first.col) : 0
+        )
     }
 
     @inline(__always)
@@ -1664,7 +1668,8 @@ public struct Parser {
         allowIn = true
         defer { allowIn = prevAllowIn }
         let openTok = try expect(.lParen, "'('")
-        var items: [ParamItem] = []
+        // Each item with the position of its default value or pattern.
+        var items: [(item: ParamItem, position: Stmt)] = []
         var formalLength: Int? = nil
         var paramCount = 0
         var allBoundNames: [String] = []
@@ -1686,6 +1691,7 @@ public struct Parser {
                     hasComplexParam = true
                     if formalLength == nil { formalLength = paramCount }
                     if current.kind == .lBracket || current.kind == .lBrace {
+                        let position = sourcePosMarker
                         let pat = try parseBindingPattern(declKind: .varKind)
                         var names: [String] = []
                         collectBindingNames(pat, into: &names)
@@ -1697,7 +1703,7 @@ public struct Parser {
                             try skipOptionalTSTypeAnnotation()
                         }
                         let rName = freshTemp("__ch_rest")
-                        items.append(.restPattern(paramName: rName, pat: pat))
+                        items.append((.restPattern(paramName: rName, pat: pat), position))
                     } else {
                         let rTok = current
                         let rName = try expectIdent("rest parameter name")
@@ -1709,7 +1715,7 @@ public struct Parser {
                         }
                         allBoundNames.append(rName)
                         if !seenNames.insert(rName).inserted { hasDuplicates = true }
-                        items.append(.restIdent(name: rName))
+                        items.append((.restIdent(name: rName), sourcePosMarker))
                     }
                     if current.kind == .assign {
                         throw CompileError.parseError("Rest parameter may not have a default initializer", current.line, current.col)
@@ -1721,6 +1727,7 @@ public struct Parser {
                 }
                 if current.kind == .lBracket || current.kind == .lBrace {
                     hasComplexParam = true
+                    let position = sourcePosMarker
                     let pat = try parseBindingPattern(declKind: .varKind)
                     var names: [String] = []
                     collectBindingNames(pat, into: &names)
@@ -1740,7 +1747,7 @@ public struct Parser {
                         try ensureNoUncoveredInits()
                     }
                     paramCount += 1
-                    items.append(.pattern(paramName: pName, pat: pat, defaultExpr: def))
+                    items.append((.pattern(paramName: pName, pat: pat, defaultExpr: def), position))
                 } else {
                     var isParamProp = false
                     if isTypeScript && allowParamProps {
@@ -1768,7 +1775,9 @@ public struct Parser {
                     allBoundNames.append(pName)
                     if !seenNames.insert(pName).inserted { hasDuplicates = true }
                     var def: Expr? = nil
+                    var position = sourcePosMarker
                     if match(.assign) {
+                        position = sourcePosMarker
                         hasComplexParam = true
                         paramHint = .any
                         if formalLength == nil { formalLength = paramCount }
@@ -1776,7 +1785,7 @@ public struct Parser {
                         try ensureNoUncoveredInits()
                     }
                     paramCount += 1
-                    items.append(.simple(name: pName, defaultExpr: def, typeHint: paramHint))
+                    items.append((.simple(name: pName, defaultExpr: def, typeHint: paramHint), position))
                 }
             } while match(.comma)
         }
@@ -1790,7 +1799,12 @@ public struct Parser {
         var restParam: String? = nil
         var preamble: [Stmt] = []
         var uninit = Set(allBoundNames)
-        for item in items {
+        for (item, position) in items {
+            let firstStmt = preamble.count
+            // An error in a default value or a pattern is an error of the parameter, not of the first
+            // statement of the body.
+            // @ref LLP 0001#source-positions-and-debugger-markers -- code without an entry gets the position of the next statement
+            defer { if recordSourcePositions && preamble.count > firstStmt { preamble.insert(position, at: firstStmt) } }
             switch item {
             case .simple(let name, let def, let typeHint):
                 params.append(name)
@@ -2483,7 +2497,9 @@ public struct Parser {
                     try registerPrivate(pName, isStatic: isStatic, mask: 1, line: keyTok.line, col: keyTok.col)
                 }
                 var initExpr: Expr? = nil
+                var position = Stmt.sourcePos(line: UInt32(clamping: keyTok.line), col: UInt32(clamping: keyTok.col))
                 if match(.assign) {
+                    position = sourcePosMarker
                     let prevAsync = asyncDepth
                     let prevInAsyncParams = inAsyncParams
                     let prevGen = generatorDepth
@@ -2552,7 +2568,7 @@ public struct Parser {
                         effKeyExpr = .identifier(tmpKey)
                     }
                     let backingPriv = freshTemp("#__ch_acc")
-                    fields.append(ClassField(name: backingPriv, keyExpr: nil, isPrivate: true, isStatic: isStatic, initExpr: effInitExpr))
+                    fields.append(ClassField(name: backingPriv, keyExpr: nil, isPrivate: true, isStatic: isStatic, initExpr: effInitExpr, position: recordSourcePositions ? position : nil))
                     methods.append(ClassMethod(
                         name: staticName,
                         keyExpr: effKeyExpr,
@@ -2561,7 +2577,7 @@ public struct Parser {
                         params: [],
                         formalLength: 0,
                         restParam: nil,
-                        body: [.returnStmt(.privateMember(.this, backingPriv))],
+                        body: (recordSourcePositions ? [position] : []) + [.returnStmt(.privateMember(.this, backingPriv))],
                         isStatic: isStatic
                     ))
                     methods.append(ClassMethod(
@@ -2572,11 +2588,11 @@ public struct Parser {
                         params: ["$v"],
                         formalLength: 1,
                         restParam: nil,
-                        body: [.expr(.assign(.privateMember(.this, backingPriv), .assign, .identifier("$v")))],
+                        body: (recordSourcePositions ? [position] : []) + [.expr(.assign(.privateMember(.this, backingPriv), .assign, .identifier("$v")))],
                         isStatic: isStatic
                     ))
                 } else {
-                    fields.append(ClassField(name: staticName, keyExpr: effKeyExpr, isPrivate: isPrivate, isStatic: isStatic, initExpr: effInitExpr, methodsBefore: methods.count))
+                    fields.append(ClassField(name: staticName, keyExpr: effKeyExpr, isPrivate: isPrivate, isStatic: isStatic, initExpr: effInitExpr, methodsBefore: methods.count, position: recordSourcePositions ? position : nil))
                 }
             }
         }

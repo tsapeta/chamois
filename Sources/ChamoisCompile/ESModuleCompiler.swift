@@ -984,7 +984,7 @@ extension JSCompiler {
                 let rwCtor = ctor.map { rwMethod($0, shadowed: nextSh) }
                 let rwMethods = methods.map { rwMethod($0, shadowed: nextSh) }
                 let rwFields = fields.map { f in
-                    ClassField(name: f.name, keyExpr: f.keyExpr.map { rwExpr($0, shadowed: nextSh) }, isPrivate: f.isPrivate, isStatic: f.isStatic, initExpr: f.initExpr.map { rwExpr($0, shadowed: nextSh) }, staticBlockIndex: f.staticBlockIndex, methodsBefore: f.methodsBefore)
+                    ClassField(name: f.name, keyExpr: f.keyExpr.map { rwExpr($0, shadowed: nextSh) }, isPrivate: f.isPrivate, isStatic: f.isStatic, initExpr: f.initExpr.map { rwExpr($0, shadowed: nextSh) }, staticBlockIndex: f.staticBlockIndex, methodsBefore: f.methodsBefore, position: f.position)
                 }
                 let rwSbs = sbs.map { rwBody($0, shadowed: nextSh) }
                 return .classExpr(name: name, superClass: rwSc, constructor: rwCtor, methods: rwMethods, fields: rwFields, staticBlocks: rwSbs, source: source)
@@ -1094,7 +1094,7 @@ extension JSCompiler {
                 return .funcDecl(name: n, params: ps, formalLength: fl, restParam: rp, body: rwBody(body, shadowed: fSh), isNonConstructor: isNC, hasNonSimpleParams: nonSimple, generatorKind: genK, typeHints: hints, source: source)
             case .classDecl(let n, let sc, let ctor, let methods, let fields, let sbs, let source):
                 var cSh = shadowed; cSh.insert(n)
-                return .classDecl(name: n, superClass: sc.map { rwExpr($0, shadowed: shadowed) }, constructor: ctor.map { rwMethod($0, shadowed: cSh) }, methods: methods.map { rwMethod($0, shadowed: cSh) }, fields: fields.map { ClassField(name: $0.name, keyExpr: $0.keyExpr.map { rwExpr($0, shadowed: cSh) }, isPrivate: $0.isPrivate, isStatic: $0.isStatic, initExpr: $0.initExpr.map { rwExpr($0, shadowed: cSh) }, staticBlockIndex: $0.staticBlockIndex, methodsBefore: $0.methodsBefore) }, staticBlocks: sbs.map { rwBody($0, shadowed: cSh) }, source: source)
+                return .classDecl(name: n, superClass: sc.map { rwExpr($0, shadowed: shadowed) }, constructor: ctor.map { rwMethod($0, shadowed: cSh) }, methods: methods.map { rwMethod($0, shadowed: cSh) }, fields: fields.map { ClassField(name: $0.name, keyExpr: $0.keyExpr.map { rwExpr($0, shadowed: cSh) }, isPrivate: $0.isPrivate, isStatic: $0.isStatic, initExpr: $0.initExpr.map { rwExpr($0, shadowed: cSh) }, staticBlockIndex: $0.staticBlockIndex, methodsBefore: $0.methodsBefore, position: $0.position) }, staticBlocks: sbs.map { rwBody($0, shadowed: cSh) }, source: source)
             default:
                 return s
             }

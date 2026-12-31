@@ -6874,7 +6874,7 @@ struct ChamoisTests {
         #expect(mappedVm.readString(try mappedVm.run(mapped)) == expected)
 
         // A module without positions (`chamoisc --strip-debug`, or a file from an older compiler)
-        // gives code addresses as Hermes does: `address at url:1:column`. The module that has
+        // gives code addresses as columns of line 1: `url:1:column`. The module that has
         // the positions and its source map both map each address back to the same statement.
         let stripped = module.withoutSourcePositions()
         #expect(stripped.contentHash == module.contentHash)
@@ -6906,8 +6906,10 @@ struct ChamoisTests {
                     shift = 0
                 }
             }
-            #expect(fields.count == 4)
+            // A function whose first instruction has no position starts with a segment without a source.
+            #expect(fields.count == 4 || fields.count == 1)
             for i in 0..<min(4, fields.count) { mapState[i] += fields[i] }
+            guard fields.count == 4 else { continue }
             mapEntries.append((address: mapState[0], line: mapState[2] + 1, column: mapState[3] + 1))
         }
         #expect(!mapEntries.isEmpty)
@@ -6915,15 +6917,12 @@ struct ChamoisTests {
         func symbolicate(_ stack: String) -> String {
             stack.split(separator: "\n", omittingEmptySubsequences: false).map { lineSub -> String in
                 var line = String(lineSub)
-                guard let range = line.range(of: #"address at pos\.js:1:\d+"#, options: .regularExpression) else { return line }
+                guard let range = line.range(of: #"pos\.js:1:\d+"#, options: .regularExpression) else { return line }
                 let address = (Int(line[range].split(separator: ":").last ?? "") ?? 0) - 1
                 guard let pos = module.sourcePosition(atCodeAddress: address) else { return line }
                 let fromMap = mapEntries.last { $0.address <= address }
                 #expect(fromMap?.line == pos.line && fromMap?.column == pos.column, "address \(address)")
                 line.replaceSubrange(range, with: "pos.js:\(pos.line):\(pos.column)")
-                if line.hasPrefix("    at global (") {
-                    line = "    at " + line.dropFirst("    at global (".count).dropLast()
-                }
                 return line
             }.joined(separator: "\n")
         }
@@ -6933,8 +6932,8 @@ struct ChamoisTests {
                 ? try strippedVm.loadMappedModule(strippedImage, sourceURL: "pos.js")
                 : try strippedVm.loadModule(stripped, sourceURL: "pos.js")
             let strippedStack = strippedVm.readString(try strippedVm.run(strippedLoaded)) ?? ""
-            #expect(strippedStack.contains("    at inner (address at pos.js:1:"))
-            #expect(strippedStack.contains("    at global (address at pos.js:1:"))
+            #expect(strippedStack.contains("    at inner (pos.js:1:"))
+            #expect(strippedStack.contains("    at pos.js:1:"))
             #expect(!strippedStack.contains("pos.js:4:3"))
             #expect(symbolicate(strippedStack) == expected, "mapped image: \(mappedImage)")
         }

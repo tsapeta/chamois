@@ -113,6 +113,25 @@ extension JSVM {
         return words - 1
     }
 
+    /// True when `frame` runs the step function of an `async` function for the first time. Then the frame
+    /// below is always the function that makes the promise: it is the only caller that gives no arguments.
+    ///
+    /// Only a step function starts with an `ENTER_TRY` whose handler reads `__ch_async_reject`.
+    // @ref LLP 0007#resumable-functions -- the layout of a step function
+    func isFirstAsyncStep(_ frame: UnsafeMutablePointer<ChCallFrame>) -> Bool {
+        let fnId = Int(frame.pointee.fnId)
+        guard frame.pointee.argc == 0, fnId >= 0 && fnId < funcCount, funcMetaPtr[fnId].numParams == 2,
+              let (mod, localId) = resolveFunctionOrigin(fnId),
+              let start = debugCodeWord(mod: mod, localId: localId, pc: 0),
+              start & 0xFF == UInt32(CH_OP_ENTER_TRY.rawValue) else { return false }
+        let handler = 1 + (Int(Int32(bitPattern: start)) >> 16)
+        guard let read = debugCodeWord(mod: mod, localId: localId, pc: handler),
+              read & 0xFF == UInt32(CH_OP_GET_GLOBAL.rawValue),
+              let name = debugCodeWord(mod: mod, localId: localId, pc: handler + 1) else { return false }
+        let localAtom = Int(name & 0xFFFF)
+        return localAtom < mod.atomCount && resolveModuleAtomLocked(mod, localAtomId: localAtom) == atom(.asyncReject)
+    }
+
     /// The index of `ip` in the raw code of the function `fnId` in its file-mapped module, or nil
     /// when the function has no such code or `ip` is not in it (the end of the code is in it).
     ///

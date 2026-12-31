@@ -68,17 +68,16 @@ struct RuntimeOptimizationTests {
         let url = sourceURL.isEmpty ? "<anonymous>" : sourceURL
         // Without positions, the column is the address of the instruction plus 1.
         let addresses = text.split(separator: ":1:").dropFirst().map { $0.prefix { $0.isNumber } }
-        let places = isStripped ? addresses.map { "address at \(url):1:\($0)" } : ["1:25", "2:41", "2:20", "3:1", "3:1"].map { "\(url):\($0)" }
+        let places = isStripped ? addresses.map { "\(url):1:\($0)" } : ["1:25", "2:41", "2:20", "3:1", "3:1"].map { "\(url):\($0)" }
         try #require(places.count == 5)
-        let last = isStripped ? ["global (\(places[3]))", "global (\(places[4]))"] : [places[3], places[4]]
         let expected = """
             TypeError: a
             b
                 at \u{17c} (\(places[0]))
                 at <anonymous> (\(places[1]))
                 at outer (\(places[2]))
-                at \(last[0])|Error
-                at \(last[1])
+                at \(places[3])|Error
+                at \(places[4])
             """
         #expect(textDifference(text, expected) == nil)
     }

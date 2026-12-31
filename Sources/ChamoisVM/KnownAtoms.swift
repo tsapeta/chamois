@@ -13,6 +13,8 @@ enum KnownAtom: Int, CaseIterable {
     case length, name, prototype, caller, arguments
     // The functions of setPromiseRejectionHooks
     case promiseRejectHook, promiseHandleHook
+    // The helper in the handler of each async step function
+    case asyncReject
 
     var name: String {
         switch self {
@@ -40,6 +42,7 @@ enum KnownAtom: Int, CaseIterable {
         case .arguments: return "arguments"
         case .promiseRejectHook: return "\(JSVM.internalPrefix)@@onReject"
         case .promiseHandleHook: return "\(JSVM.internalPrefix)@@onHandle"
+        case .asyncReject: return "__ch_async_reject"
         }
     }
 }

@@ -2579,16 +2579,11 @@ public final class JSCompiler {
 
     /// The name that stack traces and profiles show for a function. The step function of an async
     /// function or generator (ResumableFunctions.swift) gets the name of the user's function that it
-    /// implements. Script code cannot read the name of a step function.
+    /// implements, which is always its parent. Script code cannot read the name of a step function.
     private static func traceName(_ name: String, parent: FuncBuilder?) -> String {
         guard ResumableFunctions.Kind(stepName: name) != nil else { return name }
-        var p = parent
-        while let cur = p {
-            if cur.isTopLevel { break }
-            if !cur.name.isEmpty && !cur.name.hasPrefix("$ch_") && cur.name != "<anonymous>" { return cur.name }
-            p = cur.parent
-        }
-        return name
+        guard let parent, !parent.isTopLevel, parent.name != "<anonymous>" else { return "" }
+        return parent.name
     }
 
     private static func hasUseStrictDirective(_ stmts: [Stmt]) -> Bool {
@@ -4737,6 +4732,7 @@ public final class JSCompiler {
             instInitStmts.append(.expr(.assign(.index(.this, brandKey), .assign, .bool(true))))
         }
         for (idx, f) in fields.enumerated() where !f.isStatic {
+            if let position = f.position { instInitStmts.append(position) }
             let valExpr = f.initExpr ?? .undefined
             if f.isPrivate, let pName = f.name, let defineKey = privateMembers.names[pName]?.defineKey {
                 instInitStmts.append(.expr(.assign(.index(.this, defineKey), .assign, valExpr)))
@@ -4764,6 +4760,10 @@ public final class JSCompiler {
             ctorBody = [.expr(.superCall([.spread(.identifier("__ch_forward_args"))]))]
         } else {
             ctorBody = instInitStmts
+        }
+        if ctor == nil, let source, source.line > 0 {
+            // The code of a constructor that the class does not have belongs to the class.
+            ctorBody.insert(.sourcePos(line: source.line, col: source.column), at: 0)
         }
         ctorBody.append(superClass != nil ? .returnStmt(nil) : .returnStmt(.this))
 
@@ -4923,6 +4923,7 @@ public final class JSCompiler {
                 }
                 continue
             }
+            if let position = f.position { pendingFieldStmts.append(position) }
             let valExpr = f.initExpr ?? .undefined
             if f.isPrivate, let pName = f.name, let defineKey = privateMembers.names[pName]?.defineKey {
                 pendingFieldStmts.append(.expr(.assign(.index(.this, defineKey), .assign, valExpr)))
@@ -7210,9 +7211,12 @@ public final class JSCompiler {
         }
         if !fb.derivedFieldInitStmts.isEmpty {
             let postInitReg = fb.nextReg
+            let position = fb.positions.last
             for initStmt in fb.derivedFieldInitStmts {
                 try emitStmt(initStmt, fb: fb)
             }
+            // The code after this belongs to the statement with the `super()` again.
+            if let position { fb.notePosition(line: position.line, column: position.column) }
             fb.nextReg = postInitReg
         }
         if dst != outThisReg {

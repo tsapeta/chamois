@@ -372,9 +372,14 @@ extension BytecodeModule {
 
     /// A Source Map (revision 3) for this module. The generated position of an instruction is
     /// line 1 and the column of its code address (0-based, as in all source maps); the original
-    /// position is the statement in `source`. Hermes source maps have the same form, so the tools
-    /// that symbolicate `address at file:1:column` frames can read it. Write the map from the
-    /// module that has the positions, then ship `withoutSourcePositions()`.
+    /// position is the statement in `source`. A stack frame has the 1-based column, as in V8, so a
+    /// tool subtracts 1 before it looks into the map. Write the map from the module that has the
+    /// positions, then ship `withoutSourcePositions()`.
+    ///
+    /// A tool uses the last segment before an address, so each function has a segment at its first
+    /// instruction. When no statement starts there, the segment has no source, and a frame in the code before
+    /// the first statement has no position, as in a module with positions. Without the segment, the frame would
+    /// get a position in a different function.
     ///
     /// - Parameters:
     ///   - file: The name of the bytecode file (the `file` field).
@@ -384,20 +389,22 @@ extension BytecodeModule {
         var prevAddress = 0
         var prevLine = 0
         var prevColumn = 0
-        var first = true
         var base = 0
-        for fn in functions {
-            SourcePositionTable.decode(fn.positions).forEach { entry in
-                let address = base + Int(entry.pc)
+        func startSegment(at address: Int) {
+            if !mappings.isEmpty { mappings.append(",") }
+            Self.appendVLQ(address - prevAddress, to: &mappings)
+            prevAddress = address
+        }
+        for fn in functions where !fn.code.isEmpty {
+            let entries = SourcePositionTable.decode(fn.positions)
+            if entries.first?.pc != 0 { startSegment(at: base) }
+            for entry in entries {
                 let line = max(0, Int(entry.line) - 1)
                 let column = max(0, Int(entry.column) - 1)
-                if !first { mappings.append(",") }
-                first = false
-                Self.appendVLQ(address - prevAddress, to: &mappings)
+                startSegment(at: base + Int(entry.pc))
                 Self.appendVLQ(0, to: &mappings)
                 Self.appendVLQ(line - prevLine, to: &mappings)
                 Self.appendVLQ(column - prevColumn, to: &mappings)
-                prevAddress = address
                 prevLine = line
                 prevColumn = column
             }
