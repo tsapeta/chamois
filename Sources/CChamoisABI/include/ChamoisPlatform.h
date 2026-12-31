@@ -264,6 +264,16 @@ int64_t ch_tcp_send_all(int64_t fd, const void *buf, size_t len, int32_t *outErr
 void ch_tcp_shutdown_write(int64_t fd);
 void ch_tcp_shutdown_both(int64_t fd);
 void ch_tcp_close(int64_t fd);
+/* Closes a socket that listens. After the call, no process can connect to it. A child process that starts at the same time has
+ * a copy of the socket for a short time, so this function waits for the end of such a start. */
+void ch_tcp_close_listener(int64_t fd);
+
+/* A pipe that ends the wait of another thread. `ends[0]` is for `ch_tcp_wait_readable_or_wakeup`, and `ch_wakeup_signal` gets
+ * `ends[1]`. Returns 0 on Windows, where a wait needs a short timeout. */
+int32_t ch_wakeup_open(int32_t ends[2]);
+void ch_wakeup_signal(int32_t end);
+/* Returns 1 when the socket has data or a connection, 0 after the timeout (-1: no timeout) or a signal, and -1 on an error. */
+int32_t ch_tcp_wait_readable_or_wakeup(int64_t fd, int32_t wakeup, int32_t timeoutMs);
 int32_t ch_tcp_set_nodelay(int64_t fd, int32_t enable);
 int32_t ch_tcp_set_keepalive(int64_t fd, int32_t enable);
 

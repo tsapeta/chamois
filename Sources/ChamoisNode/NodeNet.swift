@@ -72,12 +72,17 @@ enum NodeNet {
         let loop: JSEventLoop
         let onEventPin: HostRoot
         let state: ChamoisLock<State>
+        /// Ends the wait of the thread that accepts connections. The descriptors are open until `finalized`.
+        let wakeup: [Int32]
 
         init(id: Int64, fd: Int64, loop: JSEventLoop, onEventPin: HostRoot) {
             self.id = id
             self.loop = loop
             self.onEventPin = onEventPin
             self.state = ChamoisLock(initialState: State(fd: fd))
+            var ends: [Int32] = [-1, -1]
+            _ = ch_wakeup_open(&ends)
+            wakeup = ends
         }
     }
 
@@ -324,7 +329,7 @@ enum NodeNet {
             while true {
                 let snap = box.state.withLock { ($0.fd, $0.closed) }
                 if snap.1 || snap.0 < 0 { break }
-                let ready = ch_tcp_wait_readable(snap.0, 50)
+                let ready = ch_tcp_wait_readable_or_wakeup(snap.0, box.wakeup[0], box.wakeup[0] >= 0 ? -1 : 50)
                 if ready == 0 { continue }
                 if ready < 0 { break }
 
@@ -391,7 +396,8 @@ enum NodeNet {
             if let info = closeInfo {
                 // Close the listening socket BEFORE posting "listenClosed" so server.close(cb)
                 // sees the port fully closed in the kernel (no Winsock backlog RST race).
-                if info.fd >= 0 { ch_tcp_close(info.fd) }
+                if info.fd >= 0 { ch_tcp_close_listener(info.fd) }
+                for end in box.wakeup { ch_fd_close(end) }
                 registry.withLock { _ = $0.servers.removeValue(forKey: box.id) }
                 let wasRefed = info.wasRefed
                 box.loop.post { vm in
@@ -424,13 +430,10 @@ enum NodeNet {
         guard let idNum = args.first?.asNumber, idNum.isFinite else { return .undefined }
         let id = Int64(idNum)
         guard let box = registry.withLock({ $0.servers[id] }) else { return .undefined }
-        let fdToWake = box.state.withLock { s -> Int64 in
-            if s.closed { return -1 }
+        box.state.withLock { s in
+            if s.closed { return }
             s.closed = true
-            return s.fd
-        }
-        if fdToWake >= 0 {
-            ch_tcp_shutdown_both(fdToWake)
+            if !s.finalized { ch_wakeup_signal(box.wakeup[1]) }
         }
         return .undefined
     }

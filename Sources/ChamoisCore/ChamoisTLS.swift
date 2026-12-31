@@ -1174,7 +1174,7 @@ public final class ChamoisTLSServer: @unchecked Sendable {
             }
             return (-1, nil)
         }
-        if toFree.0 >= 0 { ch_tcp_close(toFree.0) }
+        if toFree.0 >= 0 { ch_tcp_close_listener(toFree.0) }
         if let ctx = toFree.1 { ch_tls_server_ctx_free(ctx) }
     }
 
@@ -1230,7 +1230,7 @@ public final class ChamoisTLSServer: @unchecked Sendable {
             return (fd, -1, nil)
         }
         if wakeFd >= 0 { ch_tcp_shutdown_both(wakeFd) }
-        if closeFd >= 0 { ch_tcp_close(closeFd) }
+        if closeFd >= 0 { ch_tcp_close_listener(closeFd) }
         if let ctx = freeCtx { ch_tls_server_ctx_free(ctx) }
     }
 }

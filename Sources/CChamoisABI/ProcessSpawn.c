@@ -61,6 +61,54 @@ static int ch_pipe(int ends[2]) {
 #endif
 }
 
+int32_t ch_wakeup_open(int32_t ends[2]) {
+    int pair[2];
+    if (ch_pipe(pair) != 0) return 0;
+    ends[0] = pair[0];
+    ends[1] = pair[1];
+    return 1;
+}
+
+void ch_wakeup_signal(int32_t end) {
+    const char byte = 1;
+    ssize_t written;
+    do { written = write(end, &byte, 1); } while (written < 0 && errno == EINTR);
+}
+
+int32_t ch_tcp_wait_readable_or_wakeup(int64_t fd, int32_t wakeup, int32_t timeoutMs) {
+    struct pollfd entries[2] = { { (int)fd, POLLIN, 0 }, { wakeup, POLLIN, 0 } };
+    int count;
+    do { count = poll(entries, wakeup >= 0 ? 2 : 1, timeoutMs); } while (count < 0 && errno == EINTR);
+    if (count < 0 || (entries[0].revents & POLLNVAL) != 0) return -1;
+    return entries[0].revents != 0 && entries[1].revents == 0;
+}
+
+/* The start of a child process holds it for reading. A child has copies of all descriptors until its program runs. */
+static pthread_rwlock_t ch_spawn_lock = PTHREAD_RWLOCK_INITIALIZER;
+
+void ch_tcp_close_listener(int64_t fd) {
+    pthread_rwlock_wrlock(&ch_spawn_lock);
+    ch_tcp_close(fd);
+    pthread_rwlock_unlock(&ch_spawn_lock);
+}
+
+#else
+
+int32_t ch_wakeup_open(int32_t ends[2]) {
+    ends[0] = ends[1] = -1;
+    return 0;
+}
+
+void ch_wakeup_signal(int32_t end) { (void)end; }
+
+int32_t ch_tcp_wait_readable_or_wakeup(int64_t fd, int32_t wakeup, int32_t timeoutMs) {
+    (void)wakeup;
+    return ch_tcp_wait_readable(fd, timeoutMs);
+}
+
+/* A child process gets only the handles in its list. */
+void ch_tcp_close_listener(int64_t fd) { ch_tcp_close(fd); }
+
 #endif
 
 #if defined(_WIN32)
@@ -279,8 +327,10 @@ int32_t ch_process_spawn(const char *path, const char *const *arguments, const c
     posix_spawnattr_setflags(&attributes, flags);
     pid_t pid = 0;
     if (error == 0) {
+        pthread_rwlock_rdlock(&ch_spawn_lock);
         error = posix_spawn(&pid, path, &actions, &attributes, (char *const *)arguments,
                             environment ? (char *const *)environment : ch_environment());
+        pthread_rwlock_unlock(&ch_spawn_lock);
     }
     posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attributes);

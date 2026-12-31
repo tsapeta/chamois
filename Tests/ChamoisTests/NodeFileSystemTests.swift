@@ -145,6 +145,37 @@ struct NodeFileSystemTests {
         #expect(summary == "300000,ERR_ZLIB_BROTLI,ERR_ZLIB_BROTLI,ERR_ZLIB_BROTLI,ERR_ZLIB_BROTLI")
         #endif
     }
+
+    @Test("A closed server accepts no connections while other threads start child processes")
+    func closedServer() throws {
+        #if os(macOS) || os(Linux)
+        let isDone = ChamoisLock(initialState: false)
+        for index in 0..<3 {
+            HostThread.start(name: "chamois.test.spawn.\(index)") {
+                while !isDone.withLock({ $0 }) { _ = try? HostProcess.run("/bin/sh", ["-c", ":"]) }
+            }
+        }
+        defer { isDone.withLock { $0 = true } }
+        let summary = try nodeModuleSummary("""
+        import net from "node:net";
+        const codes = new Set();
+        const start = performance.now();
+        for (let i = 0; i < 300; i++) {
+            const server = net.createServer(() => {});
+            await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+            const { port } = server.address();
+            await new Promise((resolve) => server.close(resolve));
+            codes.add(await new Promise((resolve) => {
+                const socket = net.connect({ host: "127.0.0.1", port });
+                socket.once("connect", () => { socket.destroy(); resolve("connected"); });
+                socket.once("error", (e) => resolve(e.code));
+            }));
+        }
+        export const summary = [...codes].join();
+        """, gcStress: false)
+        #expect(summary == "ECONNREFUSED")
+        #endif
+    }
 }
 
 /// Runs a module with the Node.js library until its event loop ends. Returns the string that it exports as `summary`.
