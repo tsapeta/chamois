@@ -34,8 +34,14 @@ jobs:
           - arch: x64
             runner: windows-latest
             build_arch: amd64
-            shard: suites G-Z and CLI
-            filter_args: --skip '^ChamoisTests\.[A-F]'
+            shard: suites G-P
+            filter_args: --filter '^ChamoisTests\.[G-P]'
+            cli: false
+          - arch: x64
+            runner: windows-latest
+            build_arch: amd64
+            shard: suites Q-Z and CLI
+            filter_args: --skip '^ChamoisTests\.[A-P]'
             cli: true
           - arch: arm64
             runner: windows-11-arm
