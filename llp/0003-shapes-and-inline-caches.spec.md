@@ -110,6 +110,20 @@ An object gets a different prototype in two ways: `super(...)` of a script class
 
 The offset of a prototype is not a correct key for this shape. A prototype moves, and after it dies, a different prototype can get its offset (`SuperCallTests` has a program in which this occurs). The hidden property moves and ends with its prototype. With a prototype that is not a plain object (`null`, a proxy, an array, a function), each object gets a shape of its own.
 
+Entries for the accessors of a Swift class (`CH_PIC_FAST_ACCESSOR`, `CH_PIC_PROTO_ACCESSOR`) keep the atom of the name in `aux`, because the shape says nothing about the own properties of one object. When the object has a property holder, `ch_host_own_prop_hides` looks for the name in the holder before the entry is used. Entries without a name (`CH_PIC_PROTO_INLINE`) are only for objects without a holder.
+
+## Property Holders
+
+Only plain objects have their properties in slots of the cell. All other objects keep the properties that script code adds in a plain object, the property holder (`PropertyHolders.swift`). Each kind has its own place for it: `ChHostObjectCell.expando`, the storage of an array, `ChClosureCell.pad`, `ChNativeFnCell.hostId`, and `JSVM.arrayExpandos` for typed arrays, buffers, and `DataView`. `propertyHolder(of:)` finds it for all kinds.
+
+Each operation on own properties must look at the holder: reads, writes, definitions, deletes, the lists of keys, `Object.freeze`, `Object.seal`, `Object.preventExtensions`, and the search along prototypes. An operation that knows only some kinds gives no error. It returns wrong results for the other kinds: before `propertyHolder(of:)`, `Object.defineProperty(new URL(...), ...)` lost the property. `PropertyHolderTests` runs all operations with all kinds.
+
+- **`this` is the object, not the holder.** A write through `setProperty` on the holder would call a setter with the holder as `this`. So `setOwnPropertyOfHolder` calls the setter itself.
+- **The flags are on the object.** `CH_FLAG_NON_EXTENSIBLE` and `CH_FLAG_FROZEN` of the object decide. The holder has a copy, also when it is made later (`copyIntegrityFlags`), so that a write to an existing property fails in the usual path.
+- **Private fields** of a Swift object are in the holder too, and a frozen object permits writes to them.
+
+`setThroughPrototypes` is the part of `[[Set]]` for the prototypes, for all kinds of objects on the chain.
+
 ## Private Names
 
 Two evaluations of a class have different private names (`#x`), so the code of the class makes a key for each name when it runs. The key of a private field is a symbol cell with `CH_SYMBOL_PRIVATE` in `aux` (`PrivateNames.swift`). Script code can never get it, and its atom starts with U+E001, which hides the property. `ClassPrivateNames.swift` in the compiler emits this code. No instruction exists only for private names, so the bytecode format is the same.

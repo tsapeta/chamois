@@ -3417,16 +3417,7 @@ extension JSVM {
             if nf.hostId != 0 { return HeapPtr32(unchecked: nf.hostId) }
             return createIfNeeded ? try ensureNativeFnProps(objVal) : nil
         case CH_CELL_HOST_OBJECT:
-            let ho = heap.rawPtr(ptr).load(as: ChHostObjectCell.self)
-            if ho.expando != 0 { return HeapPtr32(unchecked: ho.expando) }
-            if !createIfNeeded { return nil }
-            let mark = pushTempRoot(objVal)
-            defer { popTempRoots(to: mark) }
-            let expPtr = try allocObjectCell(inlineCap: 4, proto: .null)
-            let movedPtr = tempRoot(at: mark).asPtr!
-            heap.rawPtr(movedPtr).assumingMemoryBound(to: ChHostObjectCell.self).pointee.expando = expPtr.raw
-            heap.writeBarrier(container: movedPtr.raw, stored: .object(expPtr))
-            return expPtr
+            return createIfNeeded ? try ensureHostObjectHolder(objVal) : propertyHolder(of: ptr)
         default:
             return nil
         }

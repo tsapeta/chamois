@@ -3777,6 +3777,16 @@ static inline int ch_mapped_closure_info(const ChVmState *vm, uint32_t localId, 
 }
 
 #if !defined(CH_AOT_MODULE)
+int ch_prop_holder_may_have(const ChVmState *vm, uint32_t holder, uint32_t atom);
+
+/* Whether an own property of a Swift object can hide the property of a cache entry. `holder` has the own properties.
+ * Only the accessor entries of Swift objects keep the atom of the name (`aux`). */
+// @ref LLP 0003#property-holders -- the shape of a Swift object says nothing about its own properties
+static inline int ch_host_own_prop_hides(const ChVmState *vm, uint32_t holder, uint32_t kind, uint32_t aux) {
+    if (kind != CH_PIC_FAST_ACCESSOR && kind != CH_PIC_PROTO_ACCESSOR) return 1;
+    return aux == 0u || ch_prop_holder_may_have(vm, holder, aux);
+}
+
 /* Out-of-line polymorphic / host-object / overflow PIC fallback helpers.
  * Compiled into Dispatch.c and AotHelpers.c; AOT modules invoke them via vm->aotHelpers. */
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_pic_get_prop_poly(const ChVmState *vm, const uint8_t *cage, uint32_t epoch, uint64_t objVal, const ChPic4 *ic, uint64_t *outVal, uint32_t *outAccFnId) {
@@ -3950,7 +3960,6 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_pic_get_prop_poly(const ChV
     if (hdr.kind == CH_CELL_HOST_OBJECT) {
         ChHostObjectCell ho;
         memcpy(&ho, cage + off, sizeof(ho));
-        if (ho.expando != 0) return 0;
         uint32_t shapeId = hdr.extra;
         for (int i = 0; i < 4; i++) {
             uint32_t ke = ic->entries[i].kindEpoch;
@@ -3958,6 +3967,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_pic_get_prop_poly(const ChV
             if (kind == CH_PIC_EMPTY) break;
             if (ic->entries[i].shapeId == shapeId && (ke >> 8) == epoch) {
                 uint32_t slot = ic->entries[i].slot;
+                if (ho.expando != 0 && ch_host_own_prop_hides(vm, ho.expando, kind, ic->entries[i].aux)) return 0;
                 if (kind == CH_PIC_FAST_ACCESSOR) {
                     if (ho.hostId < vm->hostPtrCount && slot < vm->fastGetterCount) {
                         void *swiftObj = vm->hostPtrs[ho.hostId];
@@ -4139,6 +4149,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_pic_set_prop_poly(ChVmState
             if (kind == CH_PIC_EMPTY) break;
             if (ic->entries[i].shapeId == shapeId && (ke >> 8) == epoch) {
                 uint32_t slot = ic->entries[i].slot;
+                if (ho.expando != 0 && ch_host_own_prop_hides(vm, ho.expando, kind, ic->entries[i].aux)) return 0;
                 if (kind == CH_PIC_FAST_ACCESSOR) {
                     if (ho.hostId < vm->hostPtrCount && slot < vm->fastSetterCount) {
                         void *swiftObj = vm->hostPtrs[ho.hostId];

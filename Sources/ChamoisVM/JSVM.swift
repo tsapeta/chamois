@@ -2458,7 +2458,7 @@ public final class JSVM: GCRootVisitor {
     /// `picEpoch`. Sets `CH_FLAG_PROTO_HOLDER` so C add-inline fast paths bail to Swift, and sets
     /// `hasNurseryProtoInPIC` if any holder is in the nursery so minor GC bumps `picEpoch`.
     @inline(__always)
-    private func markProtoChainInPIC(_ protoOff: UInt32) {
+    func markProtoChainInPIC(_ protoOff: UInt32) {
         var cur = protoOff
         var steps = 0
         while cur != 0 && steps < 64 {
@@ -6131,28 +6131,8 @@ public final class JSVM: GCRootVisitor {
     }
 
     private func lookupOwnAccessorValue(_ target: JSValue, atomId: UInt32) -> ChAccessorCell? {
-        if target.isClosure, let ptr = target.asPtr, !ptr.isNull {
-            let cl = heap.rawPtr(ptr).load(as: ChClosureCell.self)
-            guard cl.pad != 0 else { return nil }
-            return lookupOwnAccessor(HeapPtr32(unchecked: cl.pad), atomId: atomId)
-        }
-        guard target.isObject, let ptr = target.asPtr, !ptr.isNull else { return nil }
-        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
-        if UInt32(hdr.kind) == CH_CELL_NATIVE_FN {
-            let nf = heap.rawPtr(ptr).load(as: ChNativeFnCell.self)
-            guard nf.hostId != 0 else { return nil }
-            return lookupOwnAccessor(HeapPtr32(unchecked: nf.hostId), atomId: atomId)
-        }
-        if UInt32(hdr.kind) == CH_CELL_ARRAY {
-            guard let expVal = readArrayExpando(ptr), let expPtr = expVal.asPtr else { return nil }
-            return lookupOwnAccessor(expPtr, atomId: atomId)
-        }
-        if UInt32(hdr.kind) == CH_CELL_TYPED_ARRAY ||
-           UInt32(hdr.kind) == CH_CELL_ARRAY_BUFFER || UInt32(hdr.kind) == CH_CELL_DATA_VIEW {
-            guard !arrayExpandos.isEmpty, let expVal = arrayExpandos[ptr.raw], let expPtr = expVal.asPtr else { return nil }
-            return lookupOwnAccessor(expPtr, atomId: atomId)
-        }
-        return lookupOwnAccessor(ptr, atomId: atomId)
+        guard target.isObject || target.isClosure, let ptr = target.asPtr, !ptr.isNull else { return nil }
+        return propertyHolder(of: ptr).flatMap { lookupOwnAccessor($0, atomId: atomId) }
     }
 
     /// Define a JS-callable getter and/or setter accessor directly inside `ChAccessorCell`
@@ -7810,30 +7790,16 @@ public final class JSVM: GCRootVisitor {
 
         case CH_CELL_HOST_OBJECT:
             let ho = raw.load(as: ChHostObjectCell.self)
-            if ho.expando != 0 {
-                let expPtr = HeapPtr32(unchecked: ho.expando)
-                let expRaw = heap.rawPtr(expPtr)
-                let expHdr = expRaw.load(as: ChCellHeader.self)
-                if let slot = shapes.lookupSlot(shapeId: expHdr.extra, atomId: atomId) {
-                    if slot < expHdr.aux {
-                        let slots = expRaw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
-                        return heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)]))
-                    } else {
-                        let expObj = expRaw.load(as: ChObjectCell.self)
-                        if expObj.overflow != 0 {
-                            let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: expObj.overflow))
-                            let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-                            return heap.unpackSmallValue(SmallValue(raw: slots[(Int(slot) - Int(expHdr.aux))]))
-                        }
-                    }
-                }
+            if ho.expando != 0, let own = ownSlotValue(HeapPtr32(unchecked: ho.expando), atomId: atomId) {
+                guard let accessor = asAccessorCell(own) else { return own }
+                return try invokeGetter(accessor, receiver: objVal, receiverShape: nil, ic: nil)
             }
             return try lookupProtoProperty(
                 receiver: objVal,
                 proto: HeapPtr32(unchecked: ho.proto),
                 atomId: atomId,
-                receiverShape: ho.expando == 0 ? hdr.extra : nil,
-                ic: ho.expando == 0 ? ic : nil
+                receiverShape: hdr.extra,
+                ic: ic
             )
 
         case CH_CELL_NATIVE_FN:
@@ -8128,7 +8094,7 @@ public final class JSVM: GCRootVisitor {
     }
 
     @inline(__always)
-    private func invokeAccessorSetter(_ acc: ChAccessorCell, receiver: JSValue, value: JSValue) throws {
+    func invokeAccessorSetter(_ acc: ChAccessorCell, receiver: JSValue, value: JSValue) throws {
         var argVal = value
         if (acc.header.aux & UInt16(CH_ACC_AUX_JS_SETTER)) != 0 {
             let fn = heap.unpackSmallValue(SmallValue(raw: acc.setterFnId))
@@ -8151,11 +8117,12 @@ public final class JSVM: GCRootVisitor {
         ownSlot: UInt32? = nil,
         ownAtomId: UInt32? = nil,
         protoSlot: UInt32? = nil,
-        protoHolderShape: UInt32 = 0
+        protoHolderShape: UInt32 = 0,
+        hostAtomId: UInt32 = 0
     ) throws -> JSValue {
         if acc.fastGetterId != CH_NO_ACCESSOR_FN {
             if let ic, let rShape = receiverShape {
-                recordPIC(ic: ic, shapeId: rShape, kind: CH_PIC_FAST_ACCESSOR, slot: acc.fastGetterId, aux: 0)
+                recordHostAccessorPIC(ic: ic, shapeId: rShape, kind: CH_PIC_FAST_ACCESSOR, function: acc.fastGetterId, atomId: hostAtomId)
             }
             if let ptr = receiver.asPtr, !ptr.isNull {
                 let ho = heap.rawPtr(ptr).load(as: ChHostObjectCell.self)
@@ -8199,6 +8166,8 @@ public final class JSVM: GCRootVisitor {
         if let ic, let rShape = receiverShape {
             if let slot = ownSlot {
                 recordPIC(ic: ic, shapeId: rShape, kind: CH_PIC_OWN_ACCESSOR, slot: slot, aux: 0)
+            } else if hostAtomId != 0 {
+                recordHostAccessorPIC(ic: ic, shapeId: rShape, kind: CH_PIC_PROTO_ACCESSOR, function: acc.getterFnId, atomId: hostAtomId)
             } else {
                 recordPIC(ic: ic, shapeId: rShape, kind: CH_PIC_PROTO_ACCESSOR, slot: acc.getterFnId, aux: protoGuard)
             }
@@ -8206,174 +8175,9 @@ public final class JSVM: GCRootVisitor {
         return try invokeNativeId(acc.getterFnId, thisVal: receiver, args: UnsafeBufferPointer(start: nil, count: 0))
     }
 
-    private func checkProtoForSet(proto: HeapPtr32, atomId: UInt32, receiverIdx: Int, valIdx: Int, strict: Bool) throws -> Bool {
-        var pCur = proto.raw
-        var pSteps = 0
-        while pCur != 0 && pSteps < 64 {
-            let pPtr = HeapPtr32(unchecked: pCur)
-            let pRaw = heap.rawPtr(pPtr)
-            let pHdr = pRaw.load(as: ChCellHeader.self)
-            let pKind = UInt32(pHdr.kind)
-            if pKind == CH_CELL_PROXY {
-                let ok = try proxySet(proxy: .object(pPtr), atomId: atomId, value: tempRoot(at: valIdx), receiver: tempRoot(at: receiverIdx))
-                if !ok && strict {
-                    throw VMError.jsException("TypeError: 'set' on proxy returned falsish for property '\(atomName(atomId))'")
-                }
-                return true
-            }
-            if pKind == CH_CELL_TYPED_ARRAY {
-                let key = atomName(atomId)
-                let numCheck = parseCanonicalNumericIndex(key)
-                if numCheck.isNumeric {
-                    if isTypedArrayImmutable(.object(pPtr)) {
-                        if strict {
-                            throw VMError.jsException("TypeError: Cannot assign to an element of a TypedArray backed by an immutable ArrayBuffer")
-                        }
-                        return true
-                    }
-                    let valid: Bool = {
-                        if let idx = numCheck.validIndex {
-                            return idx < Int(ch_typed_array_live_len(statePtr.pointee.cageBase, pPtr.raw))
-                        }
-                        return false
-                    }()
-                    if !valid {
-                        return true
-                    }
-                    return false
-                }
-                if !arrayExpandos.isEmpty, let expVal = arrayExpandos[pPtr.raw], let expPtr = expVal.asPtr {
-                    let eHdr = heap.rawPtr(expPtr).load(as: ChCellHeader.self)
-                    if shapes.lookupSlot(shapeId: eHdr.extra, atomId: atomId) != nil {
-                        if let acc = lookupOwnAccessor(expPtr, atomId: atomId) {
-                            if accessorHasSetter(acc) {
-                                try invokeAccessorSetter(acc, receiver: tempRoot(at: receiverIdx), value: tempRoot(at: valIdx))
-                            } else if strict {
-                                throw VMError.jsException("TypeError: Cannot set property \(atomName(atomId)) which has only a getter")
-                            }
-                            return true
-                        }
-                        if !shapes.attrs(of: eHdr.extra, atomId: atomId).contains(.writable) {
-                            if strict {
-                                throw VMError.jsException("TypeError: Cannot assign to read only property '\(atomName(atomId))'")
-                            }
-                            return true
-                        }
-                        return false
-                    }
-                    pCur = heap.rawPtr(expPtr).load(as: ChObjectCell.self).proto
-                } else {
-                    pCur = typedArraySubProto(for: pHdr.aux).raw
-                }
-                pSteps += 1
-                continue
-            }
-            if pKind == CH_CELL_OBJECT {
-                if shapes.lookupSlot(shapeId: pHdr.extra, atomId: atomId) != nil {
-                    if let acc = lookupOwnAccessor(pPtr, atomId: atomId) {
-                        if accessorHasSetter(acc) {
-                            try invokeAccessorSetter(acc, receiver: tempRoot(at: receiverIdx), value: tempRoot(at: valIdx))
-                        } else if strict {
-                            throw VMError.jsException("TypeError: Cannot set property \(atomName(atomId)) which has only a getter")
-                        }
-                        return true
-                    }
-                    if !shapes.attrs(of: pHdr.extra, atomId: atomId).contains(.writable) {
-                        if strict {
-                            throw VMError.jsException("TypeError: Cannot assign to read only property '\(atomName(atomId))'")
-                        }
-                        return true
-                    }
-                    return false
-                }
-                pCur = pRaw.load(as: ChObjectCell.self).proto
-            } else if pKind == CH_CELL_ARRAY {
-                if let expPtr = readArrayExpando(pPtr)?.asPtr, let acc = lookupOwnAccessor(expPtr, atomId: atomId) {
-                    if accessorHasSetter(acc) {
-                        try invokeAccessorSetter(acc, receiver: tempRoot(at: receiverIdx), value: tempRoot(at: valIdx))
-                    } else if strict {
-                        throw VMError.jsException("TypeError: Cannot set property \(atomName(atomId)) which has only a getter")
-                    }
-                    return true
-                }
-                if let attrs = getOwnPropertyAttrs(.object(pPtr), key: atomName(atomId)) {
-                    if attrs.contains(.writable) { return false }
-                    if strict {
-                        throw VMError.jsException("TypeError: Cannot assign to read only property '\(atomName(atomId))'")
-                    }
-                    return true
-                }
-                pCur = pRaw.load(as: ChArrayCell.self).proto
-            } else if pKind == CH_CELL_CLOSURE {
-                let cl = pRaw.load(as: ChClosureCell.self)
-                let propName = atomName(atomId)
-                if propName == "name" || propName == "length" || (propName == "prototype" && closureHasPrototypeProperty(cl)) {
-                    if cl.pad != 0 {
-                        let cPtr = HeapPtr32(unchecked: cl.pad)
-                        let cHdr = heap.rawPtr(cPtr).load(as: ChCellHeader.self)
-                        if shapes.lookupSlot(shapeId: cHdr.extra, atomId: atomId) != nil {
-                            if let acc = lookupOwnAccessor(cPtr, atomId: atomId) {
-                                if accessorHasSetter(acc) {
-                                    try invokeAccessorSetter(acc, receiver: tempRoot(at: receiverIdx), value: tempRoot(at: valIdx))
-                                } else if strict {
-                                    throw VMError.jsException("TypeError: Cannot set property \(propName) which has only a getter")
-                                }
-                                return true
-                            }
-                            if !shapes.attrs(of: cHdr.extra, atomId: atomId).contains(.writable) {
-                                if strict {
-                                    throw VMError.jsException("TypeError: Cannot assign to read only property '\(propName)'")
-                                }
-                                return true
-                            }
-                            return false
-                        }
-                    }
-                    let isReadOnly = propName == "name" || propName == "length" || (cl.header.flags & UInt8(CH_FLAG_CLASS_CTOR | CH_FLAG_FROZEN)) != 0
-                    if isReadOnly {
-                        if strict {
-                            throw VMError.jsException("TypeError: Cannot assign to read only property '\(propName)'")
-                        }
-                        return true
-                    }
-                    return false
-                }
-                if cl.pad != 0 {
-                    let cPtr = HeapPtr32(unchecked: cl.pad)
-                    let cRaw = heap.rawPtr(cPtr)
-                    let cHdr = cRaw.load(as: ChCellHeader.self)
-                    if shapes.lookupSlot(shapeId: cHdr.extra, atomId: atomId) != nil {
-                        if let acc = lookupOwnAccessor(cPtr, atomId: atomId) {
-                            if accessorHasSetter(acc) {
-                                try invokeAccessorSetter(acc, receiver: tempRoot(at: receiverIdx), value: tempRoot(at: valIdx))
-                            } else if strict {
-                                throw VMError.jsException("TypeError: Cannot set property \(propName) which has only a getter")
-                            }
-                            return true
-                        }
-                        if !shapes.attrs(of: cHdr.extra, atomId: atomId).contains(.writable) {
-                            if strict {
-                                throw VMError.jsException("TypeError: Cannot assign to read only property '\(propName)'")
-                            }
-                            return true
-                        }
-                        return false
-                    }
-                    pCur = cRaw.load(as: ChObjectCell.self).proto
-                } else {
-                    pCur = closureDefaultProto(fnId: Int(cl.header.extra)).raw
-                }
-            } else {
-                break
-            }
-            pSteps += 1
-        }
-        return false
-    }
-
     /// `isOldProto`: the holder and every object before it on the chain are in the old generation,
     /// so a cache entry may hold the holder (see invalidatePICsAfterAccessorDefine).
-    private func findProtoAccessor(proto: HeapPtr32, atomId: UInt32) -> (acc: ChAccessorCell, isOldProto: Bool, depth: Int)? {
+    func findProtoAccessor(proto: HeapPtr32, atomId: UInt32) -> (acc: ChAccessorCell, isOldProto: Bool, depth: Int)? {
         var cur = proto
         var steps = 0
         var allOld = true
@@ -8426,10 +8230,7 @@ public final class JSVM: GCRootVisitor {
     }
 
     func lookupPropertyWithReceiver(on startObj: JSValue, receiver: JSValue, atomId: UInt32) throws -> JSValue {
-        if startObj.isClosure {
-            return try getPropertyThrowing(startObj, atomId: atomId)
-        }
-        guard startObj.isObject, let ptr = startObj.asPtr, !ptr.isNull else {
+        guard startObj.isObject || startObj.isClosure, let ptr = startObj.asPtr, !ptr.isNull else {
             return .undefined
         }
         let kind = UInt32(heap.rawPtr(ptr).load(as: ChCellHeader.self).kind)
@@ -8447,7 +8248,7 @@ public final class JSVM: GCRootVisitor {
                 }
             }
             let protoVal = try getPrototypeOfThrowing(tempRoot(at: mark))
-            if protoVal.isObject, let pp = protoVal.asPtr, !pp.isNull {
+            if protoVal.isObject || protoVal.isClosure, let pp = protoVal.asPtr, !pp.isNull {
                 return try lookupProtoProperty(receiver: tempRoot(at: rIdx), proto: pp, atomId: atomId, receiverShape: nil, ic: nil)
             }
             return .undefined
@@ -8680,6 +8481,13 @@ public final class JSVM: GCRootVisitor {
                 }
                 continue
             }
+            if UInt32(hdr.kind) == CH_CELL_HOST_OBJECT {
+                if let holder = propertyHolder(of: cur), ownSlotValue(holder, atomId: atomId) != nil {
+                    return try lookupProtoProperty(receiver: receiver, proto: holder, atomId: atomId, receiverShape: nil, ic: nil)
+                }
+                cur = HeapPtr32(unchecked: raw.load(as: ChHostObjectCell.self).proto)
+                continue
+            }
             guard UInt32(hdr.kind) == CH_CELL_OBJECT else { break }
             var curRaw = raw
             var curHdr = hdr
@@ -8729,7 +8537,8 @@ public final class JSVM: GCRootVisitor {
                             protoGuard: isPlainObjReceiver ? curProto.raw : 0,
                             ownAtomId: notArgs ? atomId : nil,
                             protoSlot: directPlain ? UInt32(slot) : nil,
-                            protoHolderShape: directPlain ? curHdr.extra : 0
+                            protoHolderShape: directPlain ? curHdr.extra : 0,
+                            hostAtomId: isPlainObjReceiver ? 0 : atomId
                         )
                     }
                     if let rShape = receiverShape, canCacheProto {
@@ -8738,7 +8547,8 @@ public final class JSVM: GCRootVisitor {
                            (heap.rawPtr(rp).load(as: ChCellHeader.self).flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 {
                             recordMegaGet(shapeId: rShape, atomId: atomId, kind: CH_PIC_PROTO_INLINE, slot: UInt32(slot), aux: cur.raw, holderShape: curHdr.extra)
                         }
-                        if let ic {
+                        // The entry has no name, so C code does not use it for a Swift object with own properties.
+                        if let ic, isPlainObjReceiver || curReceiver.asPtr.flatMap({ propertyHolder(of: $0) }) == nil {
                             recordPIC(ic: ic, shapeId: rShape, kind: CH_PIC_PROTO_INLINE, slot: UInt32(slot), aux: cur.raw)
                         }
                     } else if let rShape = receiverShape, isPlainObjReceiver, interPlain && (curHdr.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0 && steps >= 2 && steps <= 15 && slot < 65535 {
@@ -8773,7 +8583,8 @@ public final class JSVM: GCRootVisitor {
                                 receiver: curReceiver,
                                 receiverShape: canCacheProto ? receiverShape : nil,
                                 ic: canCacheProto ? ic : nil,
-                                protoGuard: isPlainObjReceiver ? curProto.raw : 0
+                                protoGuard: isPlainObjReceiver ? curProto.raw : 0,
+                                hostAtomId: isPlainObjReceiver ? 0 : atomId
                             )
                         }
                         if let rShape = receiverShape, isPlainObjReceiver, interPlain && (curHdr.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0 && steps >= 1 && steps <= 15 && ovfIdx < 65535 {
@@ -8853,7 +8664,7 @@ public final class JSVM: GCRootVisitor {
                     ? HeapPtr32(unchecked: heap.rawPtr(HeapPtr32(unchecked: curCl.pad)).load(as: ChObjectCell.self).proto)
                     : closureDefaultProto(fnId: Int(curCl.header.extra))
                 if !protoPtr.isNull {
-                    if try checkProtoForSet(proto: protoPtr, atomId: atomId, receiverIdx: fnIdx, valIdx: valIdx, strict: strict) {
+                    if try setThroughPrototypes(from: protoPtr, atomId: atomId, receiverIdx: fnIdx, valueIdx: valIdx, strict: strict) {
                         return
                     }
                 }
@@ -8868,6 +8679,9 @@ public final class JSVM: GCRootVisitor {
             let propsPtr = try ensureClosureProps(tempRoot(at: fnIdx))
             if isOwnPrototypeProp && !hasOwnProperty(.object(propsPtr), key: "prototype") {
                 try defineOwnProperty(.object(propsPtr), atomId: atomId, value: tempRoot(at: valIdx), attrs: [.writable])
+            } else if hasOwnProp, let accessor = lookupOwnAccessor(propsPtr, atomId: atomId) {
+                try callSetter(accessor, atomId: atomId, receiverIdx: fnIdx, valueIdx: valIdx, strict: strict)
+                return
             } else {
                 try setProperty(.object(propsPtr), atomId: atomId, value: tempRoot(at: valIdx), strict: strict)
                 if let ic, !isOwnPrototypeProp, closurePICAllowed(atomId),
@@ -8928,7 +8742,7 @@ public final class JSVM: GCRootVisitor {
                 let recvIdx = pushTempRoot(objVal)
                 let valIdx = pushTempRoot(value)
                 defer { popTempRoots(to: mark) }
-                if try checkProtoForSet(proto: primProto, atomId: atomId, receiverIdx: recvIdx, valIdx: valIdx, strict: strict) {
+                if try setThroughPrototypes(from: primProto, atomId: atomId, receiverIdx: recvIdx, valueIdx: valIdx, strict: strict) {
                     return
                 }
             }
@@ -8970,7 +8784,7 @@ public final class JSVM: GCRootVisitor {
             if !hasOwnProp {
                 let protoPtr = nativeFnPrototypePtr(curNf)
                 if !protoPtr.isNull {
-                    if try checkProtoForSet(proto: protoPtr, atomId: atomId, receiverIdx: fnIdx, valIdx: valIdx, strict: strict) {
+                    if try setThroughPrototypes(from: protoPtr, atomId: atomId, receiverIdx: fnIdx, valueIdx: valIdx, strict: strict) {
                         return
                     }
                 }
@@ -8985,7 +8799,7 @@ public final class JSVM: GCRootVisitor {
             let propsPtr = try ensureNativeFnProps(tempRoot(at: fnIdx))
             if !hasOwnProp {
                 try defineOwnProperty(.object(propsPtr), atomId: atomId, value: tempRoot(at: valIdx), attrs: .defaultData)
-            } else {
+            } else if try !setOwnPropertyOfHolder(objectIdx: fnIdx, atomId: atomId, valueIdx: valIdx, strict: strict) {
                 try setProperty(.object(propsPtr), atomId: atomId, value: tempRoot(at: valIdx), strict: strict)
             }
             return
@@ -9001,40 +8815,8 @@ public final class JSVM: GCRootVisitor {
         var raw = heap.rawPtr(ptr)
         var hdr = raw.load(as: ChCellHeader.self)
 
-        // Swift HostObject: check prototype accessor setter first; otherwise write to lazy expando!
         if UInt32(hdr.kind) == CH_CELL_HOST_OBJECT {
-            let ho = raw.load(as: ChHostObjectCell.self)
-            if let found = findProtoAccessor(proto: HeapPtr32(unchecked: ho.proto), atomId: atomId) {
-                if found.acc.fastSetterId != CH_NO_ACCESSOR_FN {
-                    if let ic, found.isOldProto {
-                        markProtoChainInPIC(ho.proto)
-                        recordPIC(ic: ic, shapeId: hdr.extra, kind: CH_PIC_FAST_ACCESSOR, slot: found.acc.fastSetterId, aux: 0)
-                    }
-                    if let fn = fastSetterBuf[Int(found.acc.fastSetterId)], let obj = hostPtrBuf[Int(ho.hostId)] {
-                        fn(obj, tempRoot(at: valIdx).raw)
-                    }
-                    syncToC()
-                    return
-                }
-                if accessorHasSetter(found.acc) {
-                    if let ic, found.isOldProto, (found.acc.header.aux & UInt16(CH_ACC_AUX_JS_SETTER)) == 0 {
-                        markProtoChainInPIC(ho.proto)
-                        recordPIC(ic: ic, shapeId: hdr.extra, kind: CH_PIC_PROTO_ACCESSOR, slot: found.acc.setterFnId, aux: 0)
-                    }
-                    try invokeAccessorSetter(found.acc, receiver: tempRoot(at: objIdx), value: tempRoot(at: valIdx))
-                }
-                syncToC()
-                return
-            }
-            var expPtr = HeapPtr32(unchecked: ho.expando)
-            if expPtr.isNull {
-                expPtr = try allocObjectCell(inlineCap: 4, proto: .null)
-                ptr = tempRoot(at: objIdx).asPtr!
-                let movedHo = heap.rawPtr(ptr).assumingMemoryBound(to: ChHostObjectCell.self)
-                movedHo.pointee.expando = expPtr.raw
-                heap.writeBarrier(container: ptr.raw, stored: .object(expPtr))
-            }
-            try setProperty(.object(expPtr), atomId: atomId, value: tempRoot(at: valIdx))
+            try setPropertyOfHostObject(objectIdx: objIdx, atomId: atomId, valueIdx: valIdx, ic: ic, strict: strict)
             syncToC()
             return
         }
@@ -9082,20 +8864,30 @@ public final class JSVM: GCRootVisitor {
                 syncToC()
                 return
             }
-            let expPtr = try ensureGenericExpando(tempRoot(at: objIdx))
-            try setProperty(.object(expPtr), atomId: atomId, value: tempRoot(at: valIdx), strict: strict)
+            try setPropertyOfBuffer(objectIdx: objIdx, atomId: atomId, valueIdx: valIdx, strict: strict)
             syncToC()
             return
         }
         if UInt32(hdr.kind) == CH_CELL_ARRAY_BUFFER || UInt32(hdr.kind) == CH_CELL_DATA_VIEW {
-            let expPtr = try ensureGenericExpando(tempRoot(at: objIdx))
-            try setProperty(.object(expPtr), atomId: atomId, value: tempRoot(at: valIdx), strict: strict)
+            try setPropertyOfBuffer(objectIdx: objIdx, atomId: atomId, valueIdx: valIdx, strict: strict)
             syncToC()
             return
         }
 
         if UInt32(hdr.kind) == CH_CELL_ARRAY {
             if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 && !isHiddenAtom(atomId) {
+                // A setter gets the value also when the array is frozen.
+                if let holder = propertyHolder(of: ptr), let accessor = lookupOwnAccessor(holder, atomId: atomId) {
+                    try callSetter(accessor, atomId: atomId, receiverIdx: objIdx, valueIdx: valIdx, strict: strict)
+                    syncToC()
+                    return
+                }
+                let proto = HeapPtr32(unchecked: raw.load(as: ChArrayCell.self).proto)
+                if !proto.isNull, getOwnPropertyAttrs(tempRoot(at: objIdx), key: atomName(atomId)) == nil,
+                   try setThroughPrototypes(from: proto, atomId: atomId, receiverIdx: objIdx, valueIdx: valIdx, strict: strict) {
+                    syncToC()
+                    return
+                }
                 if strict {
                     throw VMError.jsException("TypeError: Cannot assign to read only property '\(atomName(atomId))' of array")
                 }
@@ -9159,7 +8951,7 @@ public final class JSVM: GCRootVisitor {
                 if !existsInDense && !hadOwnInExpando {
                     // Check prototype chain for setter, Proxy, or read-only data property before creating own element
                     if arrCell0.proto != 0 {
-                        if try checkProtoForSet(proto: HeapPtr32(unchecked: arrCell0.proto), atomId: atomId, receiverIdx: objIdx, valIdx: valIdx, strict: strict) {
+                        if try setThroughPrototypes(from: HeapPtr32(unchecked: arrCell0.proto), atomId: atomId, receiverIdx: objIdx, valueIdx: valIdx, strict: strict) {
                             syncToC()
                             return
                         }
@@ -9202,7 +8994,7 @@ public final class JSVM: GCRootVisitor {
             let curHdrN = heap.rawPtr(curPtrN).load(as: ChCellHeader.self)
             let arrProtoN = heap.rawPtr(curPtrN).load(as: ChArrayCell.self).proto
             if arrProtoN != 0 {
-                if try checkProtoForSet(proto: HeapPtr32(unchecked: arrProtoN), atomId: atomId, receiverIdx: objIdx, valIdx: valIdx, strict: strict) {
+                if try setThroughPrototypes(from: HeapPtr32(unchecked: arrProtoN), atomId: atomId, receiverIdx: objIdx, valueIdx: valIdx, strict: strict) {
                     syncToC()
                     return
                 }
@@ -9301,68 +9093,6 @@ public final class JSVM: GCRootVisitor {
                 let pRaw = heap.rawPtr(pPtr)
                 let pHdr = pRaw.load(as: ChCellHeader.self)
                 let pKind = UInt32(pHdr.kind)
-                if pKind == CH_CELL_PROXY {
-                    let ok = try proxySet(proxy: .object(pPtr), atomId: atomId, value: tempRoot(at: valIdx), receiver: tempRoot(at: objIdx))
-                    syncToC()
-                    if !ok && strict {
-                        throw VMError.jsException("TypeError: 'set' on proxy returned falsish for property '\(atomName(atomId))'")
-                    }
-                    return
-                }
-                if pKind == CH_CELL_TYPED_ARRAY {
-                    let key = atomName(atomId)
-                    let numCheck = parseCanonicalNumericIndex(key)
-                    if numCheck.isNumeric {
-                        if isTypedArrayImmutable(.object(pPtr)) {
-                            if strict {
-                                syncToC()
-                                throw VMError.jsException("TypeError: Cannot assign to an element of a TypedArray backed by an immutable ArrayBuffer")
-                            }
-                            syncToC()
-                            return
-                        }
-                        let valid: Bool
-                        if let idx = numCheck.validIndex {
-                            valid = idx < Int(ch_typed_array_live_len(statePtr.pointee.cageBase, pPtr.raw))
-                        } else {
-                            valid = false
-                        }
-                        if !valid {
-                            syncToC()
-                            return
-                        }
-                        break
-                    }
-                    if !arrayExpandos.isEmpty, let expVal = arrayExpandos[pPtr.raw], let expPtr = expVal.asPtr {
-                        let eHdr = heap.rawPtr(expPtr).load(as: ChCellHeader.self)
-                        if shapes.lookupSlot(shapeId: eHdr.extra, atomId: atomId) != nil {
-                            if let acc = lookupOwnAccessor(expPtr, atomId: atomId) {
-                                if accessorHasSetter(acc) {
-                                    try invokeAccessorSetter(acc, receiver: tempRoot(at: objIdx), value: tempRoot(at: valIdx))
-                                } else if strict {
-                                    syncToC()
-                                    throw VMError.jsException("TypeError: Cannot set property \(atomName(atomId)) which has only a getter")
-                                }
-                                syncToC()
-                                return
-                            }
-                            if !shapes.attrs(of: eHdr.extra, atomId: atomId).contains(.writable) {
-                                if strict {
-                                    syncToC()
-                                    throw VMError.jsException("TypeError: Cannot assign to read only property '\(atomName(atomId))'")
-                                }
-                                syncToC()
-                                return
-                            }
-                            break
-                        }
-                        pCur = heap.rawPtr(expPtr).load(as: ChObjectCell.self).proto
-                    } else {
-                        pCur = typedArraySubProto(for: pHdr.aux).raw
-                    }
-                    pSteps += 1
-                    continue
-                }
                 if pKind == CH_CELL_OBJECT {
                     if let pSlot = shapes.lookupSlot(shapeId: pHdr.extra, atomId: atomId) {
                         var pVal: JSValue = .empty
@@ -9429,27 +9159,11 @@ public final class JSVM: GCRootVisitor {
                         break
                     }
                     pCur = pRaw.load(as: ChObjectCell.self).proto
-                } else if pKind == CH_CELL_ARRAY {
-                    if let expPtr = readArrayExpando(pPtr)?.asPtr, let acc = lookupOwnAccessor(expPtr, atomId: atomId) {
-                        if accessorHasSetter(acc) {
-                            try invokeAccessorSetter(acc, receiver: tempRoot(at: objIdx), value: tempRoot(at: valIdx))
-                        } else if strict {
-                            syncToC()
-                            throw VMError.jsException("TypeError: Cannot set property \(atomName(atomId)) which has only a getter")
-                        }
-                        syncToC()
-                        return
-                    }
-                    if let attrs = getOwnPropertyAttrs(.object(pPtr), key: atomName(atomId)) {
-                        if attrs.contains(.writable) { break }
-                        syncToC()
-                        if strict {
-                            throw VMError.jsException("TypeError: Cannot assign to read only property '\(atomName(atomId))'")
-                        }
-                        return
-                    }
-                    pCur = pRaw.load(as: ChArrayCell.self).proto
                 } else {
+                    if try setThroughPrototypes(from: pPtr, atomId: atomId, receiverIdx: objIdx, valueIdx: valIdx, strict: strict) {
+                        syncToC()
+                        return
+                    }
                     break
                 }
                 pSteps += 1
@@ -9690,6 +9404,7 @@ public final class JSVM: GCRootVisitor {
         } else if movedKind == CH_CELL_ARRAY_BUFFER {
             heap.rawPtr(movedPtr).assumingMemoryBound(to: ChCellHeader.self).pointee.aux |= UInt16(CH_AB_AUX_HAS_PROPS)
         }
+        copyIntegrityFlags(from: movedPtr, to: expPtr)
         arrayExpandos[movedPtr.raw] = .object(expPtr)
         return expPtr
     }
@@ -9938,11 +9653,11 @@ public final class JSVM: GCRootVisitor {
             try defineOwnProperty(.object(expPtr), atomId: atomId, value: valIdx.map { tempRoot(at: $0) }, attrs: attrs)
             return
         }
-        if kind0 == CH_CELL_ARRAY_BUFFER || kind0 == CH_CELL_DATA_VIEW {
+        if kind0 == CH_CELL_ARRAY_BUFFER || kind0 == CH_CELL_DATA_VIEW || kind0 == CH_CELL_HOST_OBJECT {
             let mark = pushTempRoot(objVal)
             let valIdx = value.map { pushTempRoot($0) }
             defer { popTempRoots(to: mark) }
-            let expPtr = try ensureGenericExpando(tempRoot(at: mark))
+            let expPtr = try ensurePropertyHolder(tempRoot(at: mark))
             try defineOwnProperty(.object(expPtr), atomId: atomId, value: valIdx.map { tempRoot(at: $0) }, attrs: attrs)
             return
         }
@@ -10356,7 +10071,7 @@ public final class JSVM: GCRootVisitor {
                 let protoPtr = try ensureClosurePrototype(obj)
                 let pk = UInt32(heap.rawPtr(protoPtr).load(as: ChCellHeader.self).kind)
                 let pVal: JSValue = pk == CH_CELL_CLOSURE ? .closure(protoPtr) : .object(protoPtr)
-                let attrs: PropAttrs = (cl.header.flags & UInt8(CH_FLAG_CLASS_CTOR)) != 0 ? [] : [.writable]
+                let attrs: PropAttrs = (cl.header.flags & UInt8(CH_FLAG_CLASS_CTOR | CH_FLAG_FROZEN)) != 0 ? [] : [.writable]
                 return .data(value: pVal, attrs: attrs)
             }
             if cl.pad != 0 {
@@ -10534,7 +10249,7 @@ public final class JSVM: GCRootVisitor {
         if obj.isClosure, let ptr = obj.asPtr, !ptr.isNull {
             let cl = heap.rawPtr(ptr).load(as: ChClosureCell.self)
             if key == "prototype" && closureHasPrototypeProperty(cl) {
-                return (cl.header.flags & UInt8(CH_FLAG_CLASS_CTOR)) != 0 ? [] : [.writable]
+                return (cl.header.flags & UInt8(CH_FLAG_CLASS_CTOR | CH_FLAG_FROZEN)) != 0 ? [] : [.writable]
             }
             if cl.pad != 0 {
                 return getOwnPropertyAttrs(.object(HeapPtr32(unchecked: cl.pad)), key: key)
@@ -11009,7 +10724,13 @@ public final class JSVM: GCRootVisitor {
         return true
     }
 
-    private func recordPIC(ic: UnsafeMutablePointer<ChPic4>, shapeId: UInt32, kind: UInt32, slot: UInt32, aux: UInt32) {
+    /// A cache entry for an accessor that the class of a Swift object has. The entry keeps the name, because an own
+    /// property of an object with the same shape can hide the accessor.
+    func recordHostAccessorPIC(ic: UnsafeMutablePointer<ChPic4>, shapeId: UInt32, kind: UInt32, function: UInt32, atomId: UInt32) {
+        recordPIC(ic: ic, shapeId: shapeId, kind: kind, slot: function, aux: atomId, auxIsAtom: true)
+    }
+
+    func recordPIC(ic: UnsafeMutablePointer<ChPic4>, shapeId: UInt32, kind: UInt32, slot: UInt32, aux: UInt32, auxIsAtom: Bool = false) {
         // @ref LLP 0003#dictionary-shapes -- a PIC never holds a dictionary shape id (JIT code keeps PIC shapes)
         if ShapeTable.isDictionary(shapeId) { return }
         if (kind == CH_PIC_ADD_INLINE || kind == CH_PIC_ADD_INLINE_PROTO) && shapes.hasLazyProps(shapeId) { return }
@@ -11021,7 +10742,7 @@ public final class JSVM: GCRootVisitor {
         if isProtoKeyed || kind == CH_PIC_FN_PROTO_INLINE || kind == CH_PIC_ARRAY_PROTO_INLINE
             || kind == CH_PIC_STRING_PROTO_INLINE || kind == CH_PIC_NUMBER_PROTO_INLINE || kind == CH_PIC_CLOSURE_PROTO_INLINE
             || kind == CH_PIC_DATAVIEW_PROTO_INLINE || kind == CH_PIC_DATAVIEW_BYTE_LEN || kind == CH_PIC_DATAVIEW_BYTE_OFF {
-            if aux != 0 {
+            if aux != 0 && !auxIsAtom {
                 markProtoChainInPIC(aux)
             }
         } else if kind == CH_PIC_NATIVE_PROTO_INLINE && !functionProto.isNull {
@@ -12178,17 +11899,7 @@ public final class JSVM: GCRootVisitor {
         }
         let hdrPtr = heap.rawPtr(ptr).assumingMemoryBound(to: ChCellHeader.self)
         hdrPtr.pointee.flags |= UInt8(CH_FLAG_NON_EXTENSIBLE)
-        if val.isClosure {
-            let cl = heap.rawPtr(ptr).load(as: ChClosureCell.self)
-            if cl.pad != 0 {
-                heap.rawPtr(HeapPtr32(unchecked: cl.pad)).assumingMemoryBound(to: ChCellHeader.self).pointee.flags |= UInt8(CH_FLAG_NON_EXTENSIBLE)
-            }
-        } else if UInt32(hdr.kind) == CH_CELL_NATIVE_FN {
-            let nf = heap.rawPtr(ptr).load(as: ChNativeFnCell.self)
-            if nf.hostId != 0 {
-                heap.rawPtr(HeapPtr32(unchecked: nf.hostId)).assumingMemoryBound(to: ChCellHeader.self).pointee.flags |= UInt8(CH_FLAG_NON_EXTENSIBLE)
-            }
-        }
+        if UInt32(hdr.kind) != CH_CELL_ARRAY, let holder = propertyHolder(of: ptr) { copyIntegrityFlags(from: ptr, to: holder) }
         invalidatePICs()
         return true
     }
@@ -12439,6 +12150,8 @@ public final class JSVM: GCRootVisitor {
                 try sealObject(expVal)
             }
             return
+        } else if [CH_CELL_HOST_OBJECT, CH_CELL_ARRAY_BUFFER, CH_CELL_DATA_VIEW].contains(UInt32(hdr.kind)) {
+            if let holder = propertyHolder(of: cur.asPtr!) { try sealObject(.object(holder)) }
         } else if UInt32(hdr.kind) == CH_CELL_NATIVE_FN {
             let propsPtr = try ensureNativeFnProps(tempRoot(at: mark))
             try sealObject(.object(propsPtr))
@@ -12569,6 +12282,8 @@ public final class JSVM: GCRootVisitor {
             if !arrayExpandos.isEmpty, let expVal = arrayExpandos[tempRoot(at: mark).asPtr!.raw] {
                 try freezeObject(expVal)
             }
+        } else if [CH_CELL_HOST_OBJECT, CH_CELL_ARRAY_BUFFER, CH_CELL_DATA_VIEW].contains(UInt32(hdr.kind)) {
+            if let holder = propertyHolder(of: cur.asPtr!) { try freezeObject(.object(holder)) }
         } else if UInt32(hdr.kind) == CH_CELL_NATIVE_FN {
             let propsPtr = try ensureNativeFnProps(tempRoot(at: mark))
             try freezeObject(.object(propsPtr))
@@ -12680,7 +12395,7 @@ public final class JSVM: GCRootVisitor {
             }
             return true
         }
-        return true
+        return propertyHolder(of: ptr).map { holderIsSealed($0, frozen: false) } ?? true
     }
 
     func isObjectFrozenThrowing(_ val: JSValue) throws -> Bool {
@@ -12794,7 +12509,7 @@ public final class JSVM: GCRootVisitor {
             }
             return true
         }
-        return true
+        return propertyHolder(of: ptr).map { holderIsSealed($0, frozen: true) } ?? true
     }
 
     /// Ordinary `[[SetPrototypeOf]]` with immutable-prototype and cycle detection.

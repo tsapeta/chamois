@@ -376,8 +376,9 @@ extension JSVM {
                             }
                         }
                     }
-                } else if UInt32(hdr.kind) == CH_CELL_OBJECT {
-                    for (atomId, _) in shapes.orderedEntries(of: hdr.extra, enumerableOnly: false) {
+                } else if let holder = propertyHolder(of: ptr) {
+                    let shape = heap.rawPtr(holder).load(as: ChCellHeader.self).extra
+                    for (atomId, _) in shapes.orderedEntries(of: shape, enumerableOnly: false) {
                         let ks = atomName(atomId)
                         if let k = Int64(ks), k >= minInclusive, k < maxExclusive, String(k) == ks {
                             seen.insert(k)
@@ -5076,15 +5077,14 @@ extension JSVM {
                 try pushOrderedShapeKeys(shapeId: expShape, onlyEnumerable: onlyEnumerable, into: mark)
             }
             return tempRoot(at: mark)
-        case CH_CELL_ARRAY_BUFFER, CH_CELL_DATA_VIEW:
+        case CH_CELL_ARRAY_BUFFER, CH_CELL_DATA_VIEW, CH_CELL_HOST_OBJECT:
             let objIdx = pushTempRoot(obj)
             let arr = try allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let mark = pushTempRoot(arr)
             defer { popTempRoots(to: objIdx) }
-            if !arrayExpandos.isEmpty, let curPtr = tempRoot(at: objIdx).asPtr,
-               let expPtr = arrayExpandos[curPtr.raw]?.asPtr, !expPtr.isNull {
-                let expShape = heap.rawPtr(expPtr).load(as: ChCellHeader.self).extra
-                try pushOrderedShapeKeys(shapeId: expShape, onlyEnumerable: onlyEnumerable, into: mark)
+            if let holder = propertyHolder(of: tempRoot(at: objIdx).asPtr!) {
+                let shape = heap.rawPtr(holder).load(as: ChCellHeader.self).extra
+                try pushOrderedShapeKeys(shapeId: shape, onlyEnumerable: onlyEnumerable, into: mark)
             }
             return tempRoot(at: mark)
         case CH_CELL_NATIVE_FN:
@@ -5185,28 +5185,10 @@ extension JSVM {
                 }
             }
         }
-        if curObj.isClosure, let ptr = curObj.asPtr, !ptr.isNull {
-            let pad = heap.rawPtr(ptr).load(as: ChClosureCell.self).pad
-            if pad != 0 {
-                try pushSymbolsFromObject(HeapPtr32(unchecked: pad))
-            }
-            return tempRoot(at: arrIdx)
-        }
-        guard curObj.isObject, let ptr = curObj.asPtr, !ptr.isNull else { return tempRoot(at: arrIdx) }
-        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
-        let kind = UInt32(hdr.kind)
-        if kind == CH_CELL_OBJECT {
-            try pushSymbolsFromObject(ptr)
-        } else if kind == CH_CELL_NATIVE_FN {
-            let hostId = heap.rawPtr(ptr).load(as: ChNativeFnCell.self).hostId
-            if hostId != 0 {
-                try pushSymbolsFromObject(HeapPtr32(unchecked: hostId))
-            }
-        } else if kind == CH_CELL_ARRAY || kind == CH_CELL_TYPED_ARRAY || kind == CH_CELL_ARRAY_BUFFER || kind == CH_CELL_DATA_VIEW {
-            let expVal: JSValue? = (kind == CH_CELL_ARRAY) ? readArrayExpando(ptr) : (arrayExpandos.isEmpty ? nil : arrayExpandos[ptr.raw])
-            if let expVal, let expPtr = expVal.asPtr, !expPtr.isNull {
-                try pushSymbolsFromObject(expPtr)
-            }
+        guard curObj.isObject || curObj.isClosure, let ptr = curObj.asPtr, !ptr.isNull else { return tempRoot(at: arrIdx) }
+        let kind = UInt32(heap.rawPtr(ptr).load(as: ChCellHeader.self).kind)
+        if let holder = propertyHolder(of: ptr) {
+            try pushSymbolsFromObject(holder)
         } else if kind == CH_CELL_JSI_HOST_OBJ {
             let allKeys = try jsiHostObjectKeysArray(tempRoot(at: objIdx))
             let akIdx = pushTempRoot(allKeys)
@@ -5217,7 +5199,7 @@ extension JSVM {
                     try arrayPush(arrayVal: tempRoot(at: arrIdx), element: k)
                 }
             }
-        } else if UInt32(hdr.kind) == CH_CELL_PROXY {
+        } else if kind == CH_CELL_PROXY {
             let allKeys = try proxyOwnKeys(proxy: tempRoot(at: objIdx))
             let akIdx = pushTempRoot(allKeys)
             let len = getArrayLikeLength(allKeys)

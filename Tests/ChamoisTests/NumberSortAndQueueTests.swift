@@ -99,8 +99,9 @@ struct NumberSortAndQueueTests {
     }
 }
 
-/// Runs a script in the interpreter, from a mapped image, with the JIT, and as AOT code with UBSan, each with 3 kinds of nurseries.
-func checkInAllModes(_ script: String, expected: String, name: String) throws {
+/// Runs a script in the interpreter, from a mapped image, with the JIT, and as AOT code with UBSan, each with 3 kinds of nurseries. `setup`
+/// prepares each VM.
+func checkInAllModes(_ script: String, expected: String, name: String, setup: (JSVM) throws -> Void = { _ in }) throws {
     let bytecode = try JSCompiler.compile(script, moduleName: name)
     let aotLib = try ClangAOTDriver.compileAndLoad(bytecode, ubsan: true)
     defer { withExtendedLifetime(aotLib) {} }
@@ -108,6 +109,7 @@ func checkInAllModes(_ script: String, expected: String, name: String) throws {
     for mode in ["interpreter", "mapped image", "JIT", "AOT"] {
         for (nurseryBytes, gcStress) in [(2 * 1024 * 1024, false), (4096, false), (32_768, true)] {
             let vm = JSVM(nurseryBytes: nurseryBytes, oldSemiSpaceBytes: 8 * 1024 * 1024)
+            try setup(vm)
             vm.jitEnabled = mode == "JIT"
             vm.heap.gcStress = gcStress
             let loaded = mode == "mapped image"

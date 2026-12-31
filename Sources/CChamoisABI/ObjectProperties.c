@@ -1532,3 +1532,14 @@ int ch_object_for_in_keys_cold(ChVmState *vm, uint64_t obj, uint64_t *out) {
     *out = CH_PTAG_OBJECT | (uint64_t)e.keys;
     return 1;
 }
+
+/* ---- Property holders ---- */
+
+/* Whether the property holder at `holder` has a property with this name. 1 also for a dictionary shape, which only
+ * Swift can read. */
+int ch_prop_holder_may_have(const ChVmState *vm, uint32_t holder, uint32_t atom) {
+    ChCellHeader header;
+    memcpy(&header, vm->cageBase + holder, sizeof(header));
+    const ChShapeDesc *shape = ch_shape_desc(vm->shapeStore, header.extra);
+    return shape == NULL || ch_shape_find(vm->shapeStore, shape, atom) != NULL;
+}
