@@ -171,7 +171,7 @@ A host can track promises that are rejected without a handler (`HostPromiseRejec
 
 A program of the CLI ends with exit code 1 when no code handles an exception or a rejected promise, as in Node.js. The base is `JSVM.uncaughtErrorHandler` (`Sources/ChamoisVM/PromiseRejections.swift`), an object of the host with three functions: `unhandledRejection`, `rejectionHandled`, and `uncaughtException`. Different from the functions of [Promise Rejections](#promise-rejections), the event loop calls them, and not the operation of the promise:
 
-- **The order of the event loop:** After each task (the main program, a timer, a callback of the host), `drainHostMicrotasks` runs all microtasks. Then it reports the promises with a late handler, and then the rejected promises that still have no handler, in the order of the rejections. It repeats this until nothing is left. So a handler that code adds in a microtask is not too late, and a handler that code adds in a timer is.
+- **The order of the event loop:** After each task (the main program, a timer, a callback of the host), `drainHostMicrotasks` runs all microtasks. The microtasks of the main program and of a timer come before the next callback of the host, for example a message of a port. Then it reports the promises with a late handler, and then the rejected promises that still have no handler, in the order of the rejections. It repeats this until nothing is left. So a handler that code adds in a microtask is not too late, and a handler that code adds in a timer is.
 - **The list of rejected promises:** C adds a promise to `ChVmState.rejectedPromises` when it rejects the promise without a handler (`CH_REJECTIONS_LIST`). A promise that gets a handler stays in the list: the report skips it, because it has no mark. Swift removes such promises when the list is full, so a loop with `await` of rejected promises does not make the list longer. The list can contain young promises, so each GC must visit it, also a minor GC.
 - **Two marks:** The slot `reactions` of a rejected promise without a handler is `true` before the report and `false` after it. C removes the mark `true` when it adds a handler (`ch_interp_can_handle_settled`). It leaves the mark `false` to Swift, which must report the late handler. Each new path in C that adds a handler to a settled promise must do the same.
 - **Exceptions of tasks:** `runHostTask` gives an exception that leaves a task to `uncaughtException`, and then the event loop continues. An error of another type (`UncaughtScriptError`, memory, fuel) ends the event loop. Without a handler, the exception itself ends it.
@@ -227,6 +227,18 @@ Node.js standard library modules (`node:assert`, `node:assert/strict`, `node:asy
 7. **Compression:** The state of the C code (`ChDeflateStream`, `ChInflateStream` in `Zlib.c`) is a block of memory without pointers in an `ArrayBuffer` that script code cannot see. So a copy of the VM has a copy of the stream. The C code checks the lengths in the block at each call, because the block can come from a file.
 8. **Copies:** `structuredClone` and messages copy `Blob`, `File`, and `DOMException` (`StructuredWire.swift`). All other Web objects give a `DataCloneError`.
 9. **Differences to Node.js:** Chamois follows the DOM standard in these cases. A type of a `Blob` has lowercase letters. The events of `WebSocket` have `isTrusted: true`. `structuredClone` of an event or a signal throws (Node.js gives `{}`). The signals of requests get their events in the order in which the requests were made. Not available: `ReadableStreamBYOBReader`, byte streams, `CryptoKey`, the format `brotli`, and the class `QuotaExceededError` (it is a `DOMException` with this name).
+
+## Message Ports
+
+`MessagePort` is a class in JavaScript (`JSWorkers.messagePrimitiveExports`), and `JSMessagePortRegistry` has the queues, because the two ports of a channel can be in different VMs and threads. The rules for the end of a port follow Node.js, because a wrong rule gives a program that never ends:
+
+- **A port keeps the event loop running only while it has a listener for messages.** The first listener (`on`, `once`, `addEventListener`, `onmessage`) starts the port and calls `ref()`. The end of the last one stops the port and calls `unref()`, and the next messages wait in the queue. A later `unref()` of the script stays valid when more listeners come. Different from browsers, `addEventListener` starts the port too, as in Node.js.
+- **`close()` closes both ports.** The port itself gets no more messages. The other port gets the messages that are already in its queue, and then it closes. Both get the event `close` in a later turn of the event loop. A port that is not started keeps its queue, so it closes only after the script reads the messages.
+- **A port in a message that nobody can read** closes when the message is lost: the queue of a closed port, or a message to a closed port.
+- **`terminate()` of a worker** sets the flag of the worker before it closes the port. The port can be the only reason that the worker runs, and a worker that ends by itself has exit code 0 and not 1.
+- **An error in a listener** goes to the host ([Uncaught Errors](#uncaught-errors)). The other messages come in the next turn of the event loop. Only a message that the VM cannot read gives the event `messageerror`.
+
+Node.js delivers the messages that are in the queue when a listener closes its own port. Chamois does not.
 
 ## Source Text of Functions
 

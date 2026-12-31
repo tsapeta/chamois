@@ -712,17 +712,31 @@ public struct JSStructuredWireValue: @unchecked Sendable {
 public final class JSMessagePortRegistry: @unchecked Sendable {
     public static let shared = JSMessagePortRegistry()
 
+    /// The functions of the VM that owns a port.
+    private struct Owner {
+        let loop: JSEventLoop
+        let onDeliver: HostRoot
+        let onPeerClose: HostRoot?
+
+        func release(on vm: JSVM) {
+            vm.unpinRoot(onDeliver)
+            if let onPeerClose { vm.unpinRoot(onPeerClose) }
+        }
+    }
+
     private final class PortEndpoint: @unchecked Sendable {
         struct State {
             var peerId: Int64
             var closed: Bool = false
             var closeWhenEmpty: Bool = false
+            /// The other port is closed. This port closes after its last message.
+            var peerClosed: Bool = false
             var started: Bool = false
-            var refed: Bool = false // true only while holding an asyncOp on ownerLoop
-            var ownerLoop: JSEventLoop? = nil
-            var onDeliverPin: HostRoot? = nil
+            var refed: Bool = false // true only while holding an asyncOp on the event loop of the owner
+            var owner: Owner? = nil
             var queue: [JSStructuredWireValue] = []
             var drainScheduled: Bool = false
+            var endScheduled: Bool = false
         }
         let id: Int64
         let state: ChamoisLock<State>
@@ -754,34 +768,35 @@ public final class JSMessagePortRegistry: @unchecked Sendable {
         }
     }
 
-    /// Attaches a JS delivery callback on `vm` to `portId`.
+    /// Attaches a JS delivery callback on `vm` to `portId`. It gets the message, and `true` when the message is an error.
     /// Delivery remains paused until `start(portId:)` is called (or `startImmediately == true`).
+    /// `onPeerClose` runs after the last message when the other port is closed, and it must then close this port. Without
+    /// it, this port closes at that time.
+    // @ref LLP 0007#message-ports -- a port must not keep the event loop running after the other port is closed
     public func attach(
         portId: Int64,
         on vm: JSVM,
         onDeliver: JSValue,
+        onPeerClose: JSValue? = nil,
         startImmediately: Bool = false,
         refEventLoop: Bool = false
     ) {
         guard let ep = table.withLock({ $0.endpoints[portId] }) else { return }
         let loop = vm.ensureEventLoop()
-        let pin = vm.pinRoot(onDeliver)
-        var oldPinToUnpin: HostRoot? = nil
+        let owner = Owner(loop: loop, onDeliver: vm.pinRoot(onDeliver), onPeerClose: onPeerClose.map { vm.pinRoot($0) })
+        var unused: Owner? = nil
         var oldLoopToUnref: JSEventLoop? = nil
         ep.state.withLock { s in
             if s.closed {
-                oldPinToUnpin = pin
+                unused = owner
                 return
             }
-            if let prevPin = s.onDeliverPin {
-                oldPinToUnpin = prevPin
-            }
-            if s.refed, let prevLoop = s.ownerLoop {
+            unused = s.owner
+            if s.refed, let prevLoop = s.owner?.loop {
                 oldLoopToUnref = prevLoop
                 s.refed = false
             }
-            s.ownerLoop = loop
-            s.onDeliverPin = pin
+            s.owner = owner
             if startImmediately {
                 s.started = true
             }
@@ -789,12 +804,9 @@ public final class JSMessagePortRegistry: @unchecked Sendable {
                 s.refed = true
                 loop.beginAsyncOp()
             }
-            if s.started && !s.queue.isEmpty && !s.drainScheduled {
-                s.drainScheduled = true
-                scheduleDrainLocked(ep: ep, loop: loop)
-            }
+            scheduleLocked(ep: ep, &s)
         }
-        if let oldPinToUnpin { vm.unpinRoot(oldPinToUnpin) }
+        unused?.release(on: vm)
         if let oldLoopToUnref { oldLoopToUnref.endAsyncOp() }
     }
 
@@ -804,22 +816,26 @@ public final class JSMessagePortRegistry: @unchecked Sendable {
         ep.state.withLock { s in
             guard !s.closed else { return }
             s.started = true
-            if refEventLoop, !s.refed, let loop = s.ownerLoop {
+            if refEventLoop, !s.refed, let loop = s.owner?.loop {
                 s.refed = true
                 loop.beginAsyncOp()
             }
-            if let loop = s.ownerLoop, s.onDeliverPin != nil, !s.queue.isEmpty, !s.drainScheduled {
-                s.drainScheduled = true
-                scheduleDrainLocked(ep: ep, loop: loop)
-            }
+            scheduleLocked(ep: ep, &s)
         }
+    }
+
+    /// Keeps the next messages in the queue until `start(portId:)`.
+    @_spi(ChamoisInternal)
+    public func stop(portId: Int64) {
+        guard let ep = table.withLock({ $0.endpoints[portId] }) else { return }
+        ep.state.withLock { $0.started = false }
     }
 
     /// Toggles whether this port keeps its owning `JSEventLoop` alive.
     public func setRef(portId: Int64, refed: Bool) {
         guard let ep = table.withLock({ $0.endpoints[portId] }) else { return }
         ep.state.withLock { s in
-            guard !s.closed, let loop = s.ownerLoop else { return }
+            guard !s.closed, let loop = s.owner?.loop else { return }
             if refed && !s.refed {
                 s.refed = true
                 loop.beginAsyncOp()
@@ -838,15 +854,13 @@ public final class JSMessagePortRegistry: @unchecked Sendable {
             guard peerId > 0 else { return nil }
             return t.endpoints[peerId]
         }
-        guard let peer else { return }
-        peer.state.withLock { s in
-            guard !s.closed else { return }
+        let isQueued = peer?.state.withLock { s in
+            guard !s.closed else { return false }
             s.queue.append(wire)
-            if s.started, let loop = s.ownerLoop, s.onDeliverPin != nil, !s.drainScheduled {
-                s.drainScheduled = true
-                scheduleDrainLocked(ep: peer, loop: loop)
-            }
+            if let peer { scheduleLocked(ep: peer, &s) }
+            return true
         }
+        if isQueued != true { closePorts(in: [wire]) }
     }
 
     /// Synchronously pops the next queued message from `portId` without waiting (for `receiveMessageOnPort`).
@@ -854,7 +868,9 @@ public final class JSMessagePortRegistry: @unchecked Sendable {
         guard let ep = table.withLock({ $0.endpoints[portId] }) else { return nil }
         return ep.state.withLock { s in
             guard !s.queue.isEmpty else { return nil }
-            return s.queue.removeFirst()
+            let wire = s.queue.removeFirst()
+            scheduleLocked(ep: ep, &s)
+            return wire
         }
     }
 
@@ -862,78 +878,72 @@ public final class JSMessagePortRegistry: @unchecked Sendable {
     /// preserving all buffered incoming messages.
     public func detachForTransfer(portId: Int64, ownerVM: JSVM) {
         guard let ep = table.withLock({ $0.endpoints[portId] }) else { return }
-        var pinToRelease: HostRoot? = nil
-        var loopToUnref: JSEventLoop? = nil
-        ep.state.withLock { s in
-            s.started = false
-            s.drainScheduled = false
-            pinToRelease = s.onDeliverPin
-            s.onDeliverPin = nil
-            if s.refed {
-                loopToUnref = s.ownerLoop
+        let (owner, wasRefed) = ep.state.withLock { s in
+            defer {
+                s.started = false
+                s.drainScheduled = false
+                s.endScheduled = false
+                s.owner = nil
                 s.refed = false
             }
-            s.ownerLoop = nil
+            return (s.owner, s.refed)
         }
-        if let pinToRelease { ownerVM.unpinRoot(pinToRelease) }
-        if let loopToUnref { loopToUnref.endAsyncOp() }
+        owner?.release(on: ownerVM)
+        if wasRefed { owner?.loop.endAsyncOp() }
     }
 
-    /// Closes `portId`, releasing its root and event-loop ref on `ownerVM` (if called on the VM thread)
-    /// or posting cleanup to `ownerLoop` if called cross-thread.
+    /// Closes `portId`, releasing its roots and event-loop ref on `ownerVM` (if called on the VM thread)
+    /// or posting cleanup to the event loop of its owner if called cross-thread. The other port closes after its last message.
     public func close(portId: Int64, ownerVM: JSVM? = nil) {
         let ep = table.withLock { $0.endpoints.removeValue(forKey: portId) }
         guard let ep else { return }
-        var directPin: HostRoot? = nil
-        var directLoopToUnref: JSEventLoop? = nil
-        ep.state.withLock { s in
-            if s.closed { return }
-            s.closed = true
-            s.started = false
-            s.queue.removeAll(keepingCapacity: false)
-            let pin = s.onDeliverPin
-            let loop = s.ownerLoop
-            let wasRefed = s.refed
-            s.onDeliverPin = nil
-            s.ownerLoop = nil
-            s.refed = false
-            if ownerVM != nil {
-                directPin = pin
-                if wasRefed { directLoopToUnref = loop }
-            } else if let loop {
-                if let pin {
-                    loop.post { vm in
-                        vm.unpinRoot(pin)
-                        if wasRefed { loop.endAsyncOp() }
-                    }
-                } else if wasRefed {
-                    loop.endAsyncOp()
+        let (owner, wasRefed, unread, peerId) = ep.state.withLock { s in
+            defer {
+                s.closed = true
+                s.started = false
+                s.queue.removeAll(keepingCapacity: false)
+                s.owner = nil
+                s.refed = false
+            }
+            return (s.owner, s.refed, s.queue, s.peerId)
+        }
+        if let owner {
+            if let ownerVM {
+                owner.release(on: ownerVM)
+                if wasRefed { owner.loop.endAsyncOp() }
+            } else {
+                owner.loop.post { vm in
+                    owner.release(on: vm)
+                    if wasRefed { owner.loop.endAsyncOp() }
                 }
             }
         }
-        if let ownerVM, let directPin { ownerVM.unpinRoot(directPin) }
-        if let directLoopToUnref { directLoopToUnref.endAsyncOp() }
+        closePorts(in: unread)
+        guard let peer = table.withLock({ $0.endpoints[peerId] }) else { return }
+        peer.state.withLock { s in
+            s.peerClosed = true
+            scheduleLocked(ep: peer, &s)
+        }
+    }
+
+    /// Closes the ports in messages that nobody can receive.
+    private func closePorts(in wires: [JSStructuredWireValue]) {
+        for wire in wires {
+            for case .messagePort(let id) in wire.nodes { close(portId: id) }
+        }
     }
 
     /// Marks `portId` to close automatically once all currently queued messages have been delivered
     /// (or immediately if the queue is already empty). Used when a worker exits so messages sent
     /// right before `self.close()` are never dropped.
     public func closeAfterDrain(portId: Int64, ownerVM: JSVM? = nil) {
-        let shouldCloseNow: Bool = {
-            guard let ep = table.withLock({ $0.endpoints[portId] }) else { return false }
-            return ep.state.withLock { s in
-                if s.closed { return false }
-                if s.queue.isEmpty {
-                    return true
-                }
-                s.closeWhenEmpty = true
-                if s.started, let loop = s.ownerLoop, s.onDeliverPin != nil, !s.drainScheduled {
-                    s.drainScheduled = true
-                    scheduleDrainLocked(ep: ep, loop: loop)
-                }
-                return false
-            }
-        }()
+        guard let ep = table.withLock({ $0.endpoints[portId] }) else { return }
+        let shouldCloseNow = ep.state.withLock { s in
+            if s.closed { return false }
+            s.closeWhenEmpty = true
+            scheduleLocked(ep: ep, &s)
+            return s.queue.isEmpty
+        }
         if shouldCloseNow {
             close(portId: portId, ownerVM: ownerVM)
         }
@@ -944,7 +954,7 @@ public final class JSMessagePortRegistry: @unchecked Sendable {
         let ownedIds: [Int64] = table.withLock { t in
             var ids: [Int64] = []
             for (id, ep) in t.endpoints {
-                let matches = ep.state.withLock { $0.ownerLoop === loop }
+                let matches = ep.state.withLock { $0.owner?.loop === loop }
                 if matches { ids.append(id) }
             }
             return ids
@@ -958,59 +968,70 @@ public final class JSMessagePortRegistry: @unchecked Sendable {
     /// `vm`'s thread). Used right before emitting a worker's `"exit"` lifecycle event so messages
     /// posted right before exit are never overtaken by `"exit"`, even if the worker exited before
     /// the parent constructor finished starting the port.
-    public func drainNow(portId: Int64, on vm: JSVM) {
+    public func drainNow(portId: Int64, on vm: JSVM) throws {
         guard let ep = table.withLock({ $0.endpoints[portId] }) else { return }
-        let loop = vm.ensureEventLoop()
-        drainOnCurrentThread(ep: ep, loop: loop, vm: vm, clearScheduled: false)
+        try deliverMessages(ep: ep, loop: vm.ensureEventLoop(), vm: vm)
     }
 
-    private func drainOnCurrentThread(
-        ep: PortEndpoint,
-        loop: JSEventLoop,
-        vm: JSVM,
-        clearScheduled: Bool
-    ) {
-        while true {
-            var shouldCloseAfterLoop = false
-            let next: (wire: JSStructuredWireValue, pin: HostRoot)? = ep.state.withLock { s in
-                guard !s.closed, s.started, s.ownerLoop === loop, let pin = s.onDeliverPin else {
-                    if clearScheduled { s.drainScheduled = false }
-                    return nil
-                }
-                if s.queue.isEmpty {
-                    if clearScheduled { s.drainScheduled = false }
-                    if s.closeWhenEmpty {
-                        shouldCloseAfterLoop = true
-                    }
-                    return nil
-                }
-                return (s.queue.removeFirst(), pin)
+    /// Posts the next work for the port to the event loop of its owner: the messages, and the end of the port after them.
+    private func scheduleLocked(ep: PortEndpoint, _ s: inout PortEndpoint.State) {
+        guard !s.closed, let loop = s.owner?.loop else { return }
+        if s.started, !s.queue.isEmpty, !s.drainScheduled {
+            s.drainScheduled = true
+            loop.post { vm in
+                ep.state.withLock { $0.drainScheduled = false }
+                // After an error in a listener, the other messages come in a later turn of the event loop.
+                defer { ep.state.withLock { self.scheduleLocked(ep: ep, &$0) } }
+                try self.deliverMessages(ep: ep, loop: loop, vm: vm)
             }
-            if shouldCloseAfterLoop {
-                self.close(portId: ep.id, ownerVM: vm)
-                break
+        }
+        // The end has its own turn. So it comes after the event of the port that was closed first, and before the exit of a
+        // worker that had the other port.
+        if s.peerClosed, !s.endScheduled, s.queue.isEmpty || s.drainScheduled {
+            s.endScheduled = true
+            loop.post { vm in
+                ep.state.withLock { $0.endScheduled = false }
+                try self.closeAfterPeer(ep: ep, loop: loop, vm: vm)
+            }
+        }
+    }
+
+    private func deliverMessages(ep: PortEndpoint, loop: JSEventLoop, vm: JSVM) throws {
+        while true {
+            let next: (wire: JSStructuredWireValue, owner: Owner)? = ep.state.withLock { s in
+                guard !s.closed, s.started, let owner = s.owner, owner.loop === loop, !s.queue.isEmpty else { return nil }
+                return (s.queue.removeFirst(), owner)
             }
             guard let next else { break }
-            let cb = vm.getRoot(next.pin)
-            let cbMark = vm.pushTempRoot(cb)
-            defer { vm.popTempRoots(to: cbMark) }
+            let callback = vm.pushTempRoot(vm.getRoot(next.owner.onDeliver))
+            defer { vm.popTempRoots(to: callback) }
+            var isError = false
+            let message: Int
             do {
-                let msgVal = try next.wire.deserialize(into: vm)
-                let mIdx = vm.pushTempRoot(msgVal)
-                _ = try vm.call(vm.tempRoot(at: cbMark), thisVal: .undefined, args: [vm.tempRoot(at: mIdx), .bool(false)])
+                message = vm.pushTempRoot(try next.wire.deserialize(into: vm))
             } catch {
-                if let errVal = try? vm.errorValue(from: error) {
-                    let eIdx = vm.pushTempRoot(errVal)
-                    _ = try? vm.call(vm.tempRoot(at: cbMark), thisVal: .undefined, args: [vm.tempRoot(at: eIdx), .bool(true)])
-                }
+                message = vm.pushTempRoot(try vm.errorValue(from: error))
+                isError = true
             }
+            _ = try vm.call(vm.tempRoot(at: callback), thisVal: .undefined, args: [vm.tempRoot(at: message), .bool(isError)])
+            _ = try vm.drainMicrotasks()
+        }
+        if ep.state.withLock({ !$0.closed && $0.closeWhenEmpty && $0.queue.isEmpty }) {
+            close(portId: ep.id, ownerVM: vm)
         }
     }
 
-    private func scheduleDrainLocked(ep: PortEndpoint, loop: JSEventLoop) {
-        loop.post { vm in
-            self.drainOnCurrentThread(ep: ep, loop: loop, vm: vm, clearScheduled: true)
+    /// Ends a port whose other port is closed.
+    private func closeAfterPeer(ep: PortEndpoint, loop: JSEventLoop, vm: JSVM) throws {
+        let owner: Owner? = ep.state.withLock { s in
+            guard !s.closed, s.peerClosed, s.queue.isEmpty, s.owner?.loop === loop else { return nil }
+            return s.owner
         }
+        guard let owner else { return }
+        guard let onPeerClose = owner.onPeerClose else { return close(portId: ep.id, ownerVM: vm) }
+        let callback = vm.pushTempRoot(vm.getRoot(onPeerClose))
+        defer { vm.popTempRoots(to: callback) }
+        _ = try vm.call(vm.tempRoot(at: callback), thisVal: .undefined, args: [])
     }
 }
 

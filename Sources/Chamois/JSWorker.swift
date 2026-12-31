@@ -251,6 +251,7 @@ public enum JSWorkers {
             "chamois.worker.portCreateChannel": portCreateChannelFn,
             "chamois.worker.portAttach": portAttachFn,
             "chamois.worker.portStart": portStartFn,
+            "chamois.worker.portStop": portStopFn,
             "chamois.worker.portPost": portPostFn,
             "chamois.worker.portReceiveSync": portReceiveSyncFn,
             "chamois.worker.portClose": portCloseFn,
@@ -375,9 +376,10 @@ public enum JSWorkers {
         try def("portCreateChannel", 0, "chamois.worker.portCreateChannel", portCreateChannelFn)
         try def("portAttach", 3, "chamois.worker.portAttach", portAttachFn)
         try def("portStart", 2, "chamois.worker.portStart", portStartFn)
+        try def("portStop", 1, "chamois.worker.portStop", portStopFn)
         try def("portPost", 3, "chamois.worker.portPost", portPostFn)
         try def("portReceiveSync", 1, "chamois.worker.portReceiveSync", portReceiveSyncFn)
-        try def("portClose", 1, "chamois.worker.portClose", portCloseFn)
+        try def("portClose", 2, "chamois.worker.portClose", portCloseFn)
         try def("portCloseAfterDrain", 1, "chamois.worker.portCloseAfterDrain", portCloseAfterDrainFn)
         try def("portSetRef", 2, "chamois.worker.portSetRef", portSetRefFn)
         try def("bcOpen", 2, "chamois.worker.bcOpen", bcOpenFn)
@@ -391,155 +393,200 @@ public enum JSWorkers {
         (function installMessagePrimitives(native) {
             var { Event, EventTarget, MessageEvent } = native;
 
-            // An EventTarget that also has the functions of the EventEmitter of Node.js.
+            const isCapture = (options) => options !== null && typeof options === "object" ? Boolean(options.capture) : Boolean(options);
+
+            // An EventTarget that also has the functions of the EventEmitter of Node.js. The first listener for messages
+            // starts the port and keeps the event loop running, and the end of the last one lets the event loop end.
+            // @ref LLP 0007#message-ports -- when a program with open ports ends
             class MessagePort extends EventTarget {
+                #closed = false;
+                #started = false;
+                #refed = false;
+                // For each event type, the listeners of the script: { fn, capture, listener }. `listener` is the function
+                // that the EventTarget has.
+                #listeners = Object.create(null);
+                #handlers = Object.create(null);
+
                 constructor(portId) {
                     super();
-                    this.__ch_portId = typeof portId === "number" ? portId : 0;
-                    this._started = false;
-                    this._closed = false;
-                    this._refed = false;
-                    this._onmessage = null;
-                    this._onmessageerror = null;
-                    this._nodeListeners = Object.create(null);
-                    var self = this;
-                    super.addEventListener("message", function(ev) { if (self._onmessage) self._onmessage.call(self, ev); });
-                    super.addEventListener("messageerror", function(ev) { if (self._onmessageerror) self._onmessageerror.call(self, ev); });
+                    // StructuredWire.swift reads this property, and sets it to 0 when the port goes to a different VM.
+                    Object.defineProperty(this, "__ch_portId", { value: typeof portId === "number" ? portId : 0, writable: true });
                     if (this.__ch_portId > 0) {
-                        native.portAttach(this.__ch_portId, function(payload, isErr) {
-                            self._deliver(payload, isErr);
-                        }, false);
+                        native.portAttach(this.__ch_portId, (payload, isError) => {
+                            if (!this.#isOpen()) return;
+                            this.dispatchEvent(new MessageEvent(isError ? "messageerror" : "message", { data: payload }));
+                        }, () => {
+                            // The other port is closed, and this port has no more messages.
+                            if (!this.#isOpen()) return;
+                            this.#closed = true;
+                            native.portClose(this.__ch_portId);
+                            this.__ch_portId = 0;
+                            this.dispatchEvent(new Event("close"));
+                        });
                     }
                 }
 
-                _deliver(payload, isErr) {
-                    if (this._closed || !this.__ch_portId) return;
-                    var type = isErr ? "messageerror" : "message";
-                    this.dispatchEvent(new MessageEvent(type, { data: payload }));
-                    this._emitNode(type, payload);
-                }
-
-                _emitNode(type, arg) {
-                    var list = this._nodeListeners[type];
-                    if (!list || list.length === 0) return false;
-                    var snap = list.slice();
-                    for (var i = 0; i < snap.length; i++) {
-                        var item = snap[i];
-                        if (item.once) this.off(type, item.fn);
-                        item.fn.call(this, arg);
-                    }
-                    return true;
-                }
-
-                get onmessage() { return this._onmessage; }
-                set onmessage(fn) {
-                    this._onmessage = typeof fn === "function" ? fn : null;
-                    if (this._onmessage) this.start();
-                }
-
-                get onmessageerror() { return this._onmessageerror; }
-                set onmessageerror(fn) {
-                    this._onmessageerror = typeof fn === "function" ? fn : null;
-                }
-
-                start() {
-                    if (this._closed || !this.__ch_portId) return;
-                    if (!this._started) {
-                        this._started = true;
-                        this._refed = true;
-                        native.portStart(this.__ch_portId, true);
-                    }
-                }
+                #isOpen() { return !this.#closed && this.__ch_portId > 0; }
 
                 postMessage(value, transferList) {
-                    if (this._closed || !this.__ch_portId) return;
-                    var list = transferList;
+                    if (!this.#isOpen()) return;
+                    let list = transferList;
                     if (list && !Array.isArray(list) && typeof list === "object" && list.transfer !== undefined) {
                         list = list.transfer;
                     }
                     native.portPost(this.__ch_portId, value, list);
                 }
 
-                close() {
-                    if (this._closed) return;
-                    this._closed = true;
-                    var pid = this.__ch_portId;
+                start() {
+                    if (!this.#isOpen() || this.#started) return;
+                    this.#started = true;
+                    native.portStart(this.__ch_portId, false);
+                }
+
+                close(callback) {
+                    if (typeof callback === "function") this.once("close", callback);
+                    if (!this.#isOpen()) return;
+                    this.#closed = true;
+                    const id = this.__ch_portId;
                     this.__ch_portId = 0;
-                    if (pid > 0) native.portClose(pid);
-                    this.dispatchEvent(new Event("close"));
-                    this._emitNode("close");
+                    native.portClose(id, () => { this.dispatchEvent(new Event("close")); });
                 }
 
                 _closeAfterDrain() {
-                    if (this._closed) return;
-                    var pid = this.__ch_portId;
-                    if (pid > 0) native.portCloseAfterDrain(pid);
+                    if (this.#isOpen()) native.portCloseAfterDrain(this.__ch_portId);
                 }
 
                 ref() {
-                    if (!this._closed && this.__ch_portId > 0) {
-                        this._refed = true;
+                    if (this.#isOpen()) {
+                        this.#refed = true;
                         native.portSetRef(this.__ch_portId, true);
                     }
                     return this;
                 }
 
                 unref() {
-                    if (!this._closed && this.__ch_portId > 0) {
-                        this._refed = false;
+                    if (this.#isOpen()) {
+                        this.#refed = false;
                         native.portSetRef(this.__ch_portId, false);
                     }
                     return this;
                 }
 
-                on(type, fn) {
-                    if (typeof fn !== "function") return this;
-                    var t = String(type);
-                    if (!this._nodeListeners[t]) this._nodeListeners[t] = [];
-                    this._nodeListeners[t].push({ fn: fn, once: false });
-                    if (t === "message") this.start();
+                hasRef() { return this.#refed; }
+
+                #find(type, fn, capture) {
+                    return this.#listeners[type]?.find((entry) => entry.fn === fn && entry.capture === capture);
+                }
+
+                #add(type, fn, listener, options) {
+                    const capture = isCapture(options);
+                    if (this.#find(type, fn, capture)) return;
+                    const port = this, entry = { fn, capture, listener };
+                    if (options?.once) {
+                        entry.listener = function (event) {
+                            port.#forget(type, entry);
+                            if (typeof listener === "function") listener.call(this, event);
+                            else listener.handleEvent(event);
+                        };
+                    }
+                    super.addEventListener(type, entry.listener, options);
+                    options?.signal?.addEventListener("abort", () => this.#forget(type, entry), { once: true });
+                    const list = this.#listeners[type] ??= [];
+                    list.push(entry);
+                    if (type === "message" && list.length === 1) {
+                        this.start();
+                        this.ref();
+                    }
+                }
+
+                #forget(type, entry) {
+                    const list = this.#listeners[type], index = list.indexOf(entry);
+                    if (index < 0) return;
+                    list.splice(index, 1);
+                    if (type === "message" && list.length === 0) {
+                        // The next listener gets the messages that come from now on.
+                        if (this.#isOpen()) native.portStop(this.__ch_portId);
+                        this.#started = false;
+                        this.unref();
+                    }
+                }
+
+                #remove(type, entry) {
+                    super.removeEventListener(type, entry.listener, entry.capture);
+                    this.#forget(type, entry);
+                }
+
+                // A listener that does not start the port and does not keep the event loop running.
+                _listen(type, listener) { super.addEventListener(type, listener); }
+
+                addEventListener(type, listener, options) {
+                    const isListener = typeof listener === "function" || (typeof listener === "object" && listener !== null);
+                    // The EventTarget makes the errors for wrong arguments. It ignores a signal that is aborted.
+                    if (!isListener || options?.signal?.aborted) return super.addEventListener(...arguments);
+                    this.#add(String(type), listener, listener, options);
+                }
+
+                removeEventListener(type, listener, options) {
+                    if (arguments.length < 2) return super.removeEventListener(...arguments);
+                    const name = String(type), entry = this.#find(name, listener, isCapture(options));
+                    if (entry) this.#remove(name, entry);
+                }
+
+                #setHandler(type, value) {
+                    const fn = typeof value === "function" ? value : null, old = this.#handlers[type];
+                    if (old && fn) {
+                        old.fn = fn;
+                    } else if (old) {
+                        this.#handlers[type] = null;
+                        this.removeEventListener(type, old.listener);
+                    } else if (fn) {
+                        const handler = { fn, listener(event) { return handler.fn.call(this, event); } };
+                        this.#handlers[type] = handler;
+                        this.addEventListener(type, handler.listener);
+                    }
+                }
+
+                get onmessage() { return this.#handlers.message?.fn ?? null; }
+                set onmessage(fn) { this.#setHandler("message", fn); }
+                get onmessageerror() { return this.#handlers.messageerror?.fn ?? null; }
+                set onmessageerror(fn) { this.#setHandler("messageerror", fn); }
+
+                // Listeners in the style of Node.js get the data and not the event.
+                #addNodeListener(type, fn, once) {
+                    if (typeof fn === "function") {
+                        this.#add(String(type), fn, function (event) {
+                            return fn.call(this, event instanceof MessageEvent ? event.data : event);
+                        }, { once });
+                    }
                     return this;
                 }
 
-                addListener(type, fn) { return this.on(type, fn); }
-
-                once(type, fn) {
-                    if (typeof fn !== "function") return this;
-                    var t = String(type);
-                    if (!this._nodeListeners[t]) this._nodeListeners[t] = [];
-                    this._nodeListeners[t].push({ fn: fn, once: true });
-                    if (t === "message") this.start();
-                    return this;
-                }
+                on(type, fn) { return this.#addNodeListener(type, fn, false); }
+                addListener(type, fn) { return this.#addNodeListener(type, fn, false); }
+                once(type, fn) { return this.#addNodeListener(type, fn, true); }
 
                 off(type, fn) {
-                    var t = String(type);
-                    var list = this._nodeListeners[t];
-                    if (!list) return this;
-                    for (var i = list.length - 1; i >= 0; i--) {
-                        if (list[i].fn === fn) { list.splice(i, 1); break; }
-                    }
+                    this.removeEventListener(type, fn);
                     return this;
                 }
 
                 removeListener(type, fn) { return this.off(type, fn); }
 
                 removeAllListeners(type) {
-                    if (type === undefined) {
-                        this._nodeListeners = Object.create(null);
-                    } else {
-                        delete this._nodeListeners[String(type)];
+                    for (const name of type === undefined ? Object.keys(this.#listeners) : [String(type)]) {
+                        for (const entry of [...this.#listeners[name] ?? []]) this.#remove(name, entry);
                     }
                     return this;
                 }
 
-                listenerCount(type) {
-                    var list = this._nodeListeners[String(type)];
-                    return list ? list.length : 0;
-                }
+                listenerCount(type) { return this.#listeners[String(type)]?.length ?? 0; }
+
+                eventNames() { return Object.keys(this.#listeners).filter((name) => this.#listeners[name].length > 0); }
 
                 emit(type, arg) {
-                    return this._emitNode(String(type), arg);
+                    const name = String(type), hasListeners = this.listenerCount(name) > 0;
+                    this.dispatchEvent(new MessageEvent(name, { data: arg }));
+                    return hasListeners;
                 }
             }
 
@@ -722,10 +769,12 @@ public enum JSWorkers {
                 terminate() {
                     if (this._terminated) return;
                     this._terminated = true;
-                    if (this._port) this._port.close();
+                    // The worker must know that it is terminated before its port closes, because the port can be the only
+                    // reason that it runs.
                     if (this._workerId) {
                         native.terminate(this._workerId, null);
                     }
+                    if (this._port) this._port.close();
                 }
 
                 ref() {
@@ -1045,7 +1094,7 @@ public enum JSWorkers {
                     }
                 }
                 if finalize && mainPortId > 0 {
-                    JSMessagePortRegistry.shared.drainNow(portId: mainPortId, on: vm)
+                    try JSMessagePortRegistry.shared.drainNow(portId: mainPortId, on: vm)
                 }
                 guard let pin else { return }
                 let cb = vm.getRoot(pin)
@@ -1293,7 +1342,7 @@ public enum JSWorkers {
             var onMsgErr = null;
             var listeners = Object.create(null);
 
-            port.addEventListener("message", function(ev) {
+            port._listen("message", function(ev) {
                 if (typeof onMsg === "function") onMsg.call(globalThis, ev);
                 var list = listeners["message"];
                 if (list && list.length > 0) {
@@ -1304,7 +1353,7 @@ public enum JSWorkers {
                     }
                 }
             });
-            port.addEventListener("messageerror", function(ev) {
+            port._listen("messageerror", function(ev) {
                 if (typeof onMsgErr === "function") onMsgErr.call(globalThis, ev);
             });
 
@@ -1377,13 +1426,11 @@ public enum JSWorkers {
 
     private nonisolated(unsafe) static let portAttachFn: NativeFunction = { vm, _, args in
         guard args.count >= 2, let idNum = args[0].asNumber, idNum.isFinite else { return .undefined }
-        let startNow = args.count >= 3 ? vm.isTruthy(args[2]) : false
         JSMessagePortRegistry.shared.attach(
             portId: Int64(idNum),
             on: vm,
             onDeliver: args[1],
-            startImmediately: startNow,
-            refEventLoop: startNow
+            onPeerClose: args.count >= 3 ? args[2] : nil
         )
         return .undefined
     }
@@ -1392,6 +1439,12 @@ public enum JSWorkers {
         guard let idNum = args.first?.asNumber, idNum.isFinite else { return .undefined }
         let refLoop = args.count >= 2 ? vm.isTruthy(args[1]) : true
         JSMessagePortRegistry.shared.start(portId: Int64(idNum), refEventLoop: refLoop)
+        return .undefined
+    }
+
+    private nonisolated(unsafe) static let portStopFn: NativeFunction = { _, _, args in
+        guard let idNum = args.first?.asNumber, idNum.isFinite else { return .undefined }
+        JSMessagePortRegistry.shared.stop(portId: Int64(idNum))
         return .undefined
     }
 
@@ -1419,6 +1472,16 @@ public enum JSWorkers {
 
     private nonisolated(unsafe) static let portCloseFn: NativeFunction = { vm, _, args in
         guard let idNum = args.first?.asNumber, idNum.isFinite else { return .undefined }
+        if args.count >= 2 {
+            // The port gets its event after the current code, and before the event of the other port.
+            let onClose = vm.pinRoot(args[1])
+            vm.ensureEventLoop().post { vm in
+                let callback = vm.pushTempRoot(vm.getRoot(onClose))
+                defer { vm.popTempRoots(to: callback) }
+                vm.unpinRoot(onClose)
+                _ = try vm.call(vm.tempRoot(at: callback), thisVal: .undefined, args: [])
+            }
+        }
         JSMessagePortRegistry.shared.close(portId: Int64(idNum), ownerVM: vm)
         return .undefined
     }

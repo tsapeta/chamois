@@ -202,13 +202,15 @@ enum NodeWorkerThreads {
                         return Promise.resolve(this._exitCode !== null ? this._exitCode : 0);
                     }
                     this._terminated = true;
-                    if (this._port) this._port.close();
-                    return new Promise(function(resolve) {
+                    var result = new Promise(function(resolve) {
                         if (!self._workerId) { resolve(0); return; }
                         native.terminate(self._workerId, function(code) {
                             resolve(typeof code === "number" ? code : 1);
                         });
                     });
+                    // After the call above: the port can be the only reason that the worker runs.
+                    if (this._port) this._port.close();
+                    return result;
                 }
 
                 ref() {

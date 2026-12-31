@@ -417,6 +417,8 @@ public final class JSEventLoop: @unchecked Sendable {
         shouldStop: (() -> Bool)? = nil
     ) throws {
         while true {
+            // The microtasks of the main program or of a timer come before the callbacks of the host.
+            try vm.drainHostMicrotasks()
             try vm.runHostTask { try drainHostCallbacks(on: vm) }
             try vm.runHostTask { try vm.pollAtomicAsyncWaiters() }
             try vm.drainHostMicrotasks()
@@ -470,6 +472,7 @@ public final class JSEventLoop: @unchecked Sendable {
         on lockedVM: LockedJSVM,
         shouldStop: (@Sendable () -> Bool)? = nil
     ) async throws {
+        try lockedVM.withVM { vm in _ = try vm.drainMicrotasks() }
         while true {
             try Task.checkCancellation()
             if shouldStop?() == true { return }

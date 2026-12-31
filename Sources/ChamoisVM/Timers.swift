@@ -291,6 +291,8 @@ public final class JSTimerScheduler {
     ) throws {
         let loop = vm.attachedEventLoop
         while true {
+            // The microtasks of the main program or of a timer come before the callbacks of the host.
+            try vm.drainHostMicrotasks()
             if let loop {
                 try vm.runHostTask { try loop.drainHostCallbacks(on: vm) }
             }
