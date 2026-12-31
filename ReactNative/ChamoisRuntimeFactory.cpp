@@ -2,6 +2,7 @@
 
 #include "ChamoisJSIRuntime.h"
 
+#include <jsi/instrumentation.h>
 #include <jsinspector-modern/InspectorFlags.h>
 #include <jsinspector-modern/ReactCdp.h>
 #include <react/runtime/JSRuntimeFactory.h>
@@ -214,6 +215,18 @@ class ChamoisRuntimeFactory final : public JSRuntimeFactory {
         .getPropertyAsObject(*runtime, "Error")
         .getPropertyAsObject(*runtime, "prototype")
         .setProperty(*runtime, "jsEngine", "chamois");
+    // Hermes has this function in React Native apps too, and libraries call it in their tests.
+    runtime->global().setProperty(
+        *runtime,
+        "gc",
+        jsi::Function::createFromHostFunction(
+            *runtime,
+            jsi::PropNameID::forAscii(*runtime, "gc"),
+            0,
+            [](jsi::Runtime &rt, const jsi::Value & /*thisVal*/, const jsi::Value * /*args*/, size_t /*count*/) {
+              rt.instrumentation().collectGarbage("gc()");
+              return jsi::Value::undefined();
+            }));
     // React Native then uses the native Promise (polyfillPromise.js), and not its polyfill.
     // @ref LLP 0008#promises-in-react-native -- the drain of the microtasks makes this correct
     jsi::Object nativePromise(*runtime);

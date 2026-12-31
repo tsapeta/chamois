@@ -52,6 +52,16 @@ TEST_P(JSITest, ChamoisBytecodeFile) {
   flipped[flipped.size() - 5] ^= 0x40;
   EXPECT_THROW(rt.evaluateJavaScript(std::make_shared<StringBuffer>(flipped), "flipped.chbc"), JSIException);
 
+  // The bundle of an app with Hermes: the error says so, and is not a syntax error of the file.
+  const std::string hermes("\xC6\x1F\xBC\x03\xC1\x03\x19\x1F\x63\x00\x00\x00", 12);
+  std::string message;
+  try {
+    rt.evaluateJavaScript(std::make_shared<StringBuffer>(hermes), "main.jsbundle");
+  } catch (const JSIException& error) {
+    message = error.what();
+  }
+  EXPECT_NE(message.find("main.jsbundle is Hermes bytecode"), std::string::npos);
+
   // A compile error comes back as a message.
   const std::string broken = "var = 1;";
   EXPECT_EQ(

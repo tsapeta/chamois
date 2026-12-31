@@ -242,6 +242,16 @@ private func decodeUTF8String(_ ptr: UnsafePointer<UInt8>?, _ len: Int) -> Strin
     return String(decoding: UnsafeBufferPointer(start: ptr, count: len), as: UTF8.self)
 }
 
+/// The bundle of an app that was built for Hermes.
+private struct HermesBytecodeError: Error, CustomStringConvertible {
+    static let magic: [UInt8] = [0xC6, 0x1F, 0xBC, 0x03, 0xC1, 0x03, 0x19, 0x1F]
+    let sourceURL: String
+
+    var description: String {
+        "\(sourceURL) is Hermes bytecode, but this app runs on Chamois. Compile the bundle with `chamois compile`"
+    }
+}
+
 /// A script buffer holds JavaScript source or a `.chbc` bytecode file (BytecodeFile.swift), which a
 /// build step makes with `chamoisc`. `.chbc` v2 files stay zero-copy in place by retaining
 /// `bufferOwner` inside `MappedBytecodeImage`; ownership of `bufferOwner` is always consumed and
@@ -280,6 +290,7 @@ private func prepareScriptBacking(
             }
             return .bytecode(try BytecodeModule(serialized: bytes))
         }
+        if bytes.starts(with: HermesBytecodeError.magic) { throw HermesBytecodeError(sourceURL: moduleName) }
     }
     return .bytecode(try JSCompiler.compile(
         decodeUTF8String(ptr, len),
