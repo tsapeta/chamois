@@ -24,10 +24,10 @@ Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built from scratch
 
 ## Why Chamois?
 
-- **Fast without a JIT, with 10/10 wins against Static Hermes on Meta's Hermes Showcase (plus opt-in desktop ARM64 JIT):** Scores **44,637** on unmodified V8-v7 in C11 AOT with the JIT off (1.65x Ibex AOT `b8a31814` at 27,091; 5.14x Static Hermes AOT, 6.56x Hermes, 7.39x V8 `--jitless`, 8.19x JSC `--useJIT=false`) and **16,233** in the pure bytecode interpreter (1.53x Ibex Interpreter at 10,607; 1.87x Static Hermes AOT, 2.38x Hermes, 2.69x V8 `--jitless`, 2.98x JSC `--useJIT=false`) on Apple M5 Pro, or **48,039** with the opt-in `--jit` tier on macOS/Linux ARM64 (compiled out completely on iOS and Windows). Beats Static Hermes (`-O`) on **10 of 10** Hermes Showcase workloads, JSC (`--useJIT=false`) on **10 of 10**, and Ibex AOT on **15 of 16** `expo/ibex3` workloads with zero JIT entitlements; on 15 real-world React/app workloads, the pure interpreter averages **2.23x faster than Hermes** (faster in **14 of 15**), **2.02x faster than JSC (`--useJIT=false`)** (**15 of 15**), **1.81x faster than V8 (`--jitless`)** (**15 of 15**), and **1.13x faster than Ibex** (**8 of 15**).
-- **Microsecond VM fork &amp; atomic rollback (transactional sandboxing):** Because every internal heap reference is a 32-bit offset inside one contiguous cage, Chamois checkpoints, forks (`22,750 ns`, ~44,000 isolated sandboxes/sec), and rolls back (`5,792 ns`, ~173,000 rollbacks/sec) even a ~1 MiB warmed VM in constant time via OS Copy-on-Write with zero object-graph deserialization. Paired with deterministic fuel limits, strict cage memory caps, no JIT (`MAP_JIT`) pages unless the host turns the JIT on, and capability-only globals, untrusted plugin or LLM-generated code can even trigger OOM or infinite loops and rewind cleanly via `vm.withTransaction`.
+- **Fast without a JIT, with 10/10 wins against Static Hermes on Meta's Hermes Showcase (plus opt-in desktop ARM64 JIT):** Scores **53,247** on unmodified V8-v7 in C11 AOT with the JIT off (1.97x Ibex AOT `d5f38b35` at 27,089; 5.93x Static Hermes AOT, 7.55x Hermes, 8.80x V8 `--jitless`, 9.76x JSC `--useJIT=false`) and **16,217** in the pure bytecode interpreter (1.53x Ibex Interpreter at 10,570; 1.81x Static Hermes AOT, 2.30x Hermes, 2.68x V8 `--jitless`, 2.97x JSC `--useJIT=false`) on Apple M5 Pro, or **47,464** with the opt-in `--jit` tier on macOS/Linux ARM64 (compiled out completely on iOS and Windows). Beats Static Hermes (`-O`) on **10 of 10** Hermes Showcase workloads, JSC (`--useJIT=false`) on **10 of 10**, and Ibex AOT on **15 of 16** `expo/ibex3` workloads with zero JIT entitlements; on 15 real-world React/app workloads, the pure interpreter averages **2.25x faster than Hermes** (faster in **15 of 15**), **2.07x faster than JSC (`--useJIT=false`)** (**15 of 15**), **1.82x faster than V8 (`--jitless`)** (**15 of 15**), and **1.15x faster than Ibex** (**8 of 15**).
+- **Microsecond VM fork &amp; atomic rollback (transactional sandboxing):** Because every internal heap reference is a 32-bit offset inside one contiguous cage, Chamois checkpoints, forks (`26,167 ns`, ~38,000 isolated sandboxes/sec), and rolls back (`8,584 ns`, ~116,000 rollbacks/sec) even a ~1 MiB warmed VM in constant time via OS Copy-on-Write with zero object-graph deserialization. Paired with deterministic fuel limits, strict cage memory caps, no JIT (`MAP_JIT`) pages unless the host turns the JIT on, and capability-only globals, untrusted plugin or LLM-generated code can even trigger OOM or infinite loops and rewind cleanly via `vm.withTransaction`.
 - **Modern cross-platform Swift 6 alternative to `JavaScriptCore`:** Zero C++ runtime, zero bundled ICU tables, and zero external SwiftPM dependencies. Compiles out of the box with SwiftPM (`from: "0.6.0"`) on **macOS, iOS, Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`)**. Share pre-shaped `JSRecord` structs, Swift classes with real JS prototype chains and `extends`, raw binary buffers (`JSReadView`, `DetachedBufferScope` via Swift 6 `~Copyable` lifetimes, 10 ns property reads), and native Swift `async`/`await` <-> JS `Promise` calls (`LockedJSVM`, `JSEventLoop`, opt-in Web/WinterCG globals).
-- **Direct TypeScript, JSX/TSX, `node_modules` resolution &amp; standalone binaries:** Parses and runs `.ts`, `.jsx`, and `.tsx` directly (classic and React 17+ automatic JSX runtimes, `@jsx`/`@jsxImportSource` pragmas), resolves `node_modules` (`package.json` `exports`/`imports`, scoped packages, symlinks, CommonJS interop), and uses `: number` and `TypedArray` annotations in C11 AOT for SIMD-friendly loops (**11.11x to 89.73x** faster than untyped JS AOT). Bundle JS/TS/TSX, ESM, CJS, and `node_modules` graphs into self-contained executables (`chamois build app.tsx -o myapp [--aot]`) on macOS (Mach-O), Linux (ELF), and Windows (PE), or emit App Store-safe static `.a` archives (`chamois compile-aot --target ios-arm64 --pgo app.cpuprofile --aot-size`).
+- **Direct TypeScript, JSX/TSX, `node_modules` resolution &amp; standalone binaries:** Parses and runs `.ts`, `.jsx`, and `.tsx` directly (classic and React 17+ automatic JSX runtimes, `@jsx`/`@jsxImportSource` pragmas), resolves `node_modules` (`package.json` `exports`/`imports`, scoped packages, symlinks, CommonJS interop), and uses `: number` and `TypedArray` annotations in C11 AOT for SIMD-friendly loops (**11.40x to 87.93x** faster than untyped JS AOT). Bundle JS/TS/TSX, ESM, CJS, and `node_modules` graphs into self-contained executables (`chamois build app.tsx -o myapp [--aot]`) on macOS (Mach-O), Linux (ELF), and Windows (PE), or emit App Store-safe static `.a` archives (`chamois compile-aot --target ios-arm64 --pgo app.cpuprofile --aot-size`).
 - **Battle-tested compatibility (99.97% Test262 &amp; experimental React Native JSI):** Passes **43,092 / 43,103** across 91 `built-ins/*` and `language/*` suites (88 at 100.0%, zero skips, 8.4 s full run) plus **941 / 1,221** ECMA-402 `intl402` tests using system Foundation APIs (zero ICU bloat). An optional experimental `ChamoisJSI` adapter runs BareExpo, the test app of the Expo repository, on a physical iPhone 16 Pro. The app starts as fast as with Hermes and uses **18.4% less memory** at first content (`34,883,448 B` vs `42,764,080 B`). The adapter averages **1.35x faster than Hermes** across the 183 benchmarks of `expo-modules-jsi`.
 
 ## When to Use (and Not Use) Chamois
@@ -356,7 +356,7 @@ All macOS numbers below were measured on Apple Silicon (Apple M5 Pro, arm64 macO
 
 ### V8 Benchmark Suite v7 (Unmodified JS, Embeddable JIT-less Engines)
 
-Unmodified 8-suite `v8-v7` composite score across embeddable JIT-less JS engines on Apple M5 Pro (higher is faster; median of 3 alternating runs in `-c release` with `CHAMOIS_FAST_BUILD=1`; `expo/ibex` `b8a31814` compiled with `--script`, its AOT program also with `--aot-no-lockdown`, and run with `--no-lockdown --max-heap-mb 512` so `Splay` does not hit its default heap cap). Opt-in desktop ARM64 JIT tiers (compiled out on iOS) are included separately in the breakdown table below:
+Unmodified 8-suite `v8-v7` composite score across embeddable JIT-less JS engines on Apple M5 Pro (higher is faster; median of 3 alternating runs in `-c release` with `CHAMOIS_FAST_BUILD=1`; `expo/ibex` `d5f38b35` compiled with `--script`, its AOT program also with `--aot-no-lockdown`, and run with `--no-lockdown --max-heap-mb 512` so `Splay` does not hit its default heap cap). Opt-in desktop ARM64 JIT tiers (compiled out on iOS) are included separately in the breakdown table below:
 
 <p align="center">
   <img alt="Chamois V8 Benchmark Suite v7 results on Apple M5 Pro" src="assets/bench-v8-v7.svg" width="100%">
@@ -367,16 +367,16 @@ Unmodified 8-suite `v8-v7` composite score across embeddable JIT-less JS engines
 
 | Engine | Score | Richards | DeltaBlue | Crypto | RayTrace | EarleyBoyer | RegExp | Splay | NavierStokes |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Chamois (AOT, JIT off)** | **44,637** | 11,840 | 29,429 | 45,376 | 43,733 | 47,816 | 38,860 | 47,835 | 256,435 |
-| Ibex (AOT, JIT off, `b8a31814`) | 27,091 | 7,237 | 8,324 | 47,626 | 14,401 | 31,217 | 20,862 | 50,842 | 212,064 |
-| **Chamois (Interpreter, JIT off)** | **16,233** | 6,785 | 11,657 | 7,911 | 23,606 | 23,854 | 35,402 | 28,628 | 13,504 |
-| Ibex (Interpreter, JIT off, `b8a31814`) | 10,607 | 4,790 | 5,785 | 3,572 | 19,166 | 20,452 | 20,406 | 25,450 | 7,950 |
-| Static Hermes (AOT, `-O`, `ad4b25d2`) | 8,683 | 5,352 | 5,045 | 8,297 | 14,401 | 17,238 | 4,459 | 13,307 | 9,794 |
-| Hermes (Interpreter, `ad4b25d2`) | 6,809 | 3,315 | 3,481 | 5,601 | 10,960 | 13,714 | 4,112 | 12,452 | 9,293 |
-| V8 (JIT off, Node.js `--jitless`) | 6,040 | 2,916 | 3,256 | 2,876 | 9,268 | 13,676 | 7,223 | 16,184 | 4,378 |
-| JSC (JIT off, `jsc --useJIT=false`) | 5,448 | 3,488 | 2,880 | 4,256 | 7,960 | 11,591 | 2,211 | 16,698 | 5,332 |
-| ***Chamois Opt-In JIT (`--jit`, ARM64)*** | ***48,039*** | *21,679* | *27,082* | *44,195* | *70,003* | *42,307* | *37,222* | *37,453* | *264,746* |
-| *Ibex Opt-In JIT (`--jit`, ARM64, `b8a31814`)* | *46,568* | *25,509* | *33,687* | *48,510* | *58,533* | *32,531* | *30,973* | *75,306* | *119,462* |
+| **Chamois (AOT, JIT off)** | **53,247** | 53,475 | 30,613 | 45,148 | 42,137 | 48,851 | 39,315 | 41,552 | 259,997 |
+| Ibex (AOT, JIT off, `d5f38b35`) | 27,089 | 7,237 | 8,344 | 47,880 | 14,460 | 31,251 | 20,841 | 50,573 | 210,580 |
+| **Chamois (Interpreter, JIT off)** | **16,217** | 6,891 | 11,723 | 7,954 | 23,286 | 23,866 | 35,584 | 27,960 | 13,464 |
+| Ibex (Interpreter, JIT off, `d5f38b35`) | 10,570 | 4,692 | 5,719 | 3,551 | 19,035 | 20,567 | 20,638 | 25,336 | 7,990 |
+| Static Hermes (AOT, `-O`, `ea249431`) | 8,974 | 5,609 | 5,060 | 10,051 | 14,549 | 17,170 | 4,398 | 13,275 | 10,108 |
+| Hermes (Interpreter, `ea249431`) | 7,048 | 3,403 | 3,703 | 5,983 | 11,004 | 13,593 | 4,338 | 12,599 | 9,874 |
+| V8 (JIT off, Node.js `--jitless`) | 6,053 | 2,898 | 3,270 | 2,870 | 9,287 | 13,734 | 7,288 | 16,502 | 4,318 |
+| JSC (JIT off, `jsc --useJIT=false`) | 5,454 | 3,467 | 2,889 | 4,242 | 7,952 | 11,701 | 2,203 | 16,689 | 5,388 |
+| ***Chamois Opt-In JIT (`--jit`, ARM64)*** | ***47,464*** | *22,007* | *27,168* | *43,119* | *69,781* | *42,491* | *37,313* | *34,210* | *264,004* |
+| *Ibex Opt-In JIT (`--jit`, ARM64, `d5f38b35`)* | *46,387* | *25,379* | *33,879* | *48,044* | *57,661* | *32,484* | *31,125* | *74,605* | *119,314* |
 
 </details>
 
@@ -427,24 +427,24 @@ taskpolicy -a ./ibex3-jit --jit --no-lockdown --max-heap-mb 512 ibex-v8-v7.ibc
 
 ### Meta Hermes Showcase Suite (10 Workloads, JIT-less VMs)
 
-Untyped JavaScript workloads from `facebook/hermes/benchmarks` on Apple M5 Pro (median of 7 runs in `ms`, lower is faster; `expo/ibex` `b8a31814` with its default options). Chamois AOT beats Static Hermes (`-O`) on **10 of 10**, Hermes on **9 of 10**, V8 (`--jitless`) on **10 of 10**, JSC (`--useJIT=false`) on **10 of 10**, and Ibex AOT on **3 of 10**. The pure interpreter beats Hermes on **8 of 10**, V8 (`--jitless`) on **10 of 10**, JSC on **10 of 10**, and the Ibex interpreter on **7 of 10**:
+Untyped JavaScript workloads from `facebook/hermes/benchmarks` on Apple M5 Pro (median of 7 runs in `ms`, lower is faster; `expo/ibex` `d5f38b35` with its default options). Chamois AOT beats Static Hermes (`-O`) on **10 of 10**, Hermes on **9 of 10**, V8 (`--jitless`) on **10 of 10**, JSC (`--useJIT=false`) on **10 of 10**, and Ibex AOT on **4 of 10**. The pure interpreter beats Hermes on **8 of 10**, V8 (`--jitless`) on **10 of 10**, JSC on **10 of 10**, and the Ibex interpreter on **7 of 10**:
 
 | Benchmark | Chamois AOT | Chamois Interp | Ibex AOT | Ibex Interp | Static Hermes (`-O`) | Hermes | V8 (`--jitless`) | JSC (`--useJIT=false`) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `nbody` | **44 ms** | 233 ms | 180 ms | 243 ms | 137 ms | 217 ms | 653 ms | 470 ms |
-| `raytracer` | **190 ms** | 328 ms | 1,434 ms | 1,515 ms | 361 ms | 473 ms | 661 ms | 592 ms |
-| `widgets` | 334 ms | 371 ms | **186 ms** | 339 ms | 459 ms | 533 ms | 463 ms | 830 ms |
-| `widgets-classes` | 314 ms | 364 ms | **153 ms** | 321 ms | 443 ms | 504 ms | 467 ms | 844 ms |
-| `MiniReact` | 537 ms | 826 ms | **353 ms** | 865 ms | 898 ms | 1,148 ms | 1,626 ms | 1,870 ms |
-| `richards` | 118 ms | 203 ms | **11 ms** | 191 ms | 193 ms | 379 ms | 475 ms | 403 ms |
-| `many-subclasses` | **2,839 ms** | 5,014 ms | 4,121 ms | 7,676 ms | 4,648 ms | 7,796 ms | 8,644 ms | 14,380 ms |
-| `map-objects` | 204 ms | **152 ms** | 200 ms | 355 ms | 265 ms | 280 ms | 543 ms | 333 ms |
-| `map-strings` | 204 ms | **167 ms** | 184 ms | 304 ms | 360 ms | 378 ms | 531 ms | 382 ms |
-| `string-switch` | 228 ms | 254 ms | 213 ms | 305 ms | 1,445 ms | **210 ms** | 1,482 ms | 582 ms |
+| `nbody` | **43 ms** | 234 ms | 182 ms | 251 ms | 141 ms | 218 ms | 670 ms | 474 ms |
+| `raytracer` | **195 ms** | 331 ms | 1,451 ms | 1,527 ms | 361 ms | 479 ms | 670 ms | 598 ms |
+| `widgets` | 333 ms | 372 ms | **188 ms** | 341 ms | 457 ms | 531 ms | 466 ms | 845 ms |
+| `widgets-classes` | 320 ms | 369 ms | **154 ms** | 324 ms | 442 ms | 505 ms | 470 ms | 852 ms |
+| `MiniReact` | 528 ms | 824 ms | **364 ms** | 877 ms | 877 ms | 1,134 ms | 1,638 ms | 1,907 ms |
+| `richards` | 27 ms | 203 ms | **11 ms** | 192 ms | 195 ms | 380 ms | 483 ms | 399 ms |
+| `many-subclasses` | **2,848 ms** | 5,206 ms | 4,163 ms | 7,774 ms | 4,526 ms | 7,972 ms | 8,627 ms | 14,482 ms |
+| `map-objects` | 203 ms | **156 ms** | 205 ms | 359 ms | 266 ms | 287 ms | 549 ms | 335 ms |
+| `map-strings` | 208 ms | **168 ms** | 184 ms | 304 ms | 364 ms | 387 ms | 539 ms | 384 ms |
+| `string-switch` | 225 ms | 251 ms | 216 ms | 308 ms | 1,510 ms | **214 ms** | 1,492 ms | 588 ms |
 
 ### Real-World App &amp; React Patterns (15 Workloads, Pure Bytecode Interpreters)
 
-Common React, React Native, and application JS patterns (props destructuring/rest/spread, multi-source `Object.assign`, `Object.create`, `Object.values().filter().map()`, `shallowEqual`, string normalization, template literals, dense array mutations, `WeakMap`, `parseInt`/`parseFloat`/`Number.*`, `Date.now`, `bind`/`call`/`apply`, 30-row VDOM render, and `async`/`await`) measured on Apple M5 Pro with pure JIT-less bytecode interpreters (median of 5 runs in `ns`, lower is faster; `expo/ibex` `b8a31814`). Across all 15 workloads, Chamois's interpreter averages **2.23x faster than Hermes** (geomean; faster in **14 of 15**), **2.02x faster than JSC `--useJIT=false`** (15 of 15), **1.81x faster than V8 `--jitless`** (15 of 15), and **1.13x faster than the Ibex interpreter** (8 of 15):
+Common React, React Native, and application JS patterns (props destructuring/rest/spread, multi-source `Object.assign`, `Object.create`, `Object.values().filter().map()`, `shallowEqual`, string normalization, template literals, dense array mutations, `WeakMap`, `parseInt`/`parseFloat`/`Number.*`, `Date.now`, `bind`/`call`/`apply`, 30-row VDOM render, and `async`/`await`) measured on Apple M5 Pro with pure JIT-less bytecode interpreters (median of 5 runs in `ns`, lower is faster; `expo/ibex` `d5f38b35`). Across all 15 workloads, Chamois's interpreter averages **2.25x faster than Hermes** (geomean; faster in **15 of 15**), **2.07x faster than JSC `--useJIT=false`** (15 of 15), **1.82x faster than V8 `--jitless`** (15 of 15), and **1.15x faster than the Ibex interpreter** (8 of 15):
 
 <p align="center">
   <img alt="Chamois Pure Interpreter Real-World App and React Patterns benchmarks on Apple M5 Pro" src="assets/bench-real-world-interp.svg" width="100%">
@@ -455,21 +455,21 @@ Common React, React Native, and application JS patterns (props destructuring/res
 
 | Workload | Chamois Interp | Ibex Interp | Hermes (`-Xmicrotask-queue`) | V8 (`--jitless`) | JSC (`--useJIT=false`) | vs Ibex | vs Hermes | vs V8 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `react-props-rest+spread (4 excl)` | 66 ns | **55 ns** | 182 ns | 132 ns | 111 ns | 0.83x | 2.76x | 2.00x |
-| `object-assign-3src` | **35 ns** | **35 ns** | 219 ns | 78 ns | 75 ns | 1.00x | 6.26x | 2.23x |
-| `object-create (null & proto)` | **26 ns** | 30 ns | 36 ns | 53 ns | 58 ns | 1.15x | 1.38x | 2.04x |
-| `object-values+filter+map (40)` | 580 ns | **575 ns** | 1,285 ns | 2,574 ns | 1,687 ns | 0.99x | 2.22x | 4.44x |
-| `react-shallow-equal (6 keys)` | **186 ns** | 203 ns | 256 ns | 311 ns | 358 ns | 1.09x | 1.38x | 1.67x |
-| `str-trim+replace(str)+split` | **102 ns** | 176 ns | 410 ns | 226 ns | 223 ns | 1.73x | 4.02x | 2.22x |
-| `template-literal-url` | **40 ns** | 43 ns | 76 ns | 56 ns | 91 ns | 1.07x | 1.90x | 1.40x |
-| `array-shift+unshift+splice` | 84 ns | **67 ns** | 165 ns | 119 ns | 110 ns | 0.80x | 1.96x | 1.42x |
-| `weakmap-get+has+set` | 30 ns | 36 ns | **28 ns** | 40 ns | 43 ns | 1.20x | 0.93x | 1.33x |
-| `parseInt+parseFloat+Number.*` | **62 ns** | 96 ns | 174 ns | 91 ns | 170 ns | 1.55x | 2.81x | 1.47x |
+| `react-props-rest+spread (4 excl)` | 65 ns | **56 ns** | 174 ns | 129 ns | 112 ns | 0.86x | 2.68x | 1.98x |
+| `object-assign-3src` | 35 ns | **34 ns** | 221 ns | 78 ns | 75 ns | 0.97x | 6.31x | 2.23x |
+| `object-create (null & proto)` | **26 ns** | 30 ns | 36 ns | 51 ns | 59 ns | 1.15x | 1.38x | 1.96x |
+| `object-values+filter+map (40)` | 577 ns | **575 ns** | 1,290 ns | 2,531 ns | 1,687 ns | 1.00x | 2.24x | 4.39x |
+| `react-shallow-equal (6 keys)` | **184 ns** | 201 ns | 253 ns | 312 ns | 360 ns | 1.09x | 1.38x | 1.70x |
+| `str-trim+replace(str)+split` | **102 ns** | 178 ns | 387 ns | 224 ns | 224 ns | 1.75x | 3.79x | 2.20x |
+| `template-literal-url` | **39 ns** | 44 ns | 79 ns | 56 ns | 91 ns | 1.13x | 2.03x | 1.44x |
+| `array-shift+unshift+splice` | 85 ns | **66 ns** | 154 ns | 118 ns | 109 ns | 0.78x | 1.81x | 1.39x |
+| `weakmap-get+has+set` | **22 ns** | 36 ns | 29 ns | 39 ns | 43 ns | 1.64x | 1.32x | 1.77x |
+| `parseInt+parseFloat+Number.*` | **63 ns** | 93 ns | 175 ns | 91 ns | 171 ns | 1.48x | 2.78x | 1.44x |
 | `Date.now()` | **22 ns** | 31 ns | 24 ns | 29 ns | 35 ns | 1.41x | 1.09x | 1.32x |
-| `bind+call+apply` | 51 ns | **48 ns** | 66 ns | 93 ns | 82 ns | 0.94x | 1.29x | 1.82x |
-| `react-vdom-render-30-rows` | 4,990 ns | **4,283 ns** | 12,533 ns | 8,470 ns | 10,829 ns | 0.86x | 2.51x | 1.70x |
-| `array-reduce+join+includes` | 121 ns | **113 ns** | 232 ns | 230 ns | 373 ns | 0.93x | 1.92x | 1.90x |
-| `async-await (2 awaits/iter)` | **102 ns** | 212 ns | 884 ns | 161 ns | 200 ns | 2.08x | 8.67x | 1.58x |
+| `bind+call+apply` | 51 ns | **49 ns** | 67 ns | 92 ns | 83 ns | 0.96x | 1.31x | 1.80x |
+| `react-vdom-render-30-rows` | 4,919 ns | **4,217 ns** | 12,450 ns | 8,378 ns | 10,880 ns | 0.86x | 2.53x | 1.70x |
+| `array-reduce+join+includes` | 127 ns | **115 ns** | 217 ns | 229 ns | 373 ns | 0.91x | 1.71x | 1.80x |
+| `async-await (2 awaits/iter)` | **105 ns** | 212 ns | 876 ns | 162 ns | 201 ns | 2.02x | 8.34x | 1.54x |
 
 </details>
 
@@ -479,12 +479,12 @@ Measured on Apple M5 Pro in `-c release` (median of 11 runs after a warm-up of 1
 
 | Operation | Median |
 | :--- | ---: |
-| Cold `JSVM()` + preload 200 objects + `Map` | 103,792 ns |
-| `vm.checkpoint()` (compact old-gen, 35 KiB) | 24,875 ns |
-| `vm.rollback(to: cp)` (35 KiB heap) | **6,125 ns** |
-| `cp.fork()` -> isolated `JSVM` (35 KiB heap) | **24,792 ns** |
-| `vm.rollback(to: bigCP)` (~1 MiB CoW heap, 12k objects) | **5,792 ns** |
-| `bigCP.fork()` -> isolated `JSVM` (~1 MiB CoW heap, 12k objects) | **22,750 ns** |
+| Cold `JSVM()` + preload 200 objects + `Map` | 111,000 ns |
+| `vm.checkpoint()` (compact old-gen, 35 KiB) | 24,167 ns |
+| `vm.rollback(to: cp)` (35 KiB heap) | **6,208 ns** |
+| `cp.fork()` -> isolated `JSVM` (35 KiB heap) | **23,875 ns** |
+| `vm.rollback(to: bigCP)` (~1 MiB CoW heap, 12k objects) | **8,584 ns** |
+| `bigCP.fork()` -> isolated `JSVM` (~1 MiB CoW heap, 12k objects) | **26,167 ns** |
 
 ### TypeScript Level 2 Type-Guided AOT (`chamois-bench --ts-aot`)
 
@@ -492,67 +492,67 @@ Identical workloads compiled as untyped JavaScript vs TypeScript with `: number`
 
 | Workload | Description | Interpreter | Untyped JS AOT | Typed TS L2 AOT | TS vs JS AOT | TS vs Interp |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `xormix_i32_250k` | 250k `Int32Array` bitwise xor-mix kernel | 1,707,666 ns | 2,000,250 ns | **22,291 ns** | 89.73x | 76.61x |
-| `blur3_f32_250k` | 250k `Float32Array` 3-tap box blur | 2,429,667 ns | 2,014,250 ns | **61,459 ns** | 32.77x | 39.53x |
-| `saxpy_f64_250k` | 250k `Float64Array` SAXPY (`y[i] = a * x[i] + y[i]`) | 1,435,208 ns | 1,317,833 ns | **44,541 ns** | 29.59x | 32.22x |
-| `shade_chain_200k` | 200k unboxed multi-function `: number` call chain | 6,442,042 ns | 3,272,500 ns | **249,667 ns** | 13.11x | 25.80x |
-| `dot_f64_250k` | 250k `Float64Array` dot product | 1,122,791 ns | 1,449,917 ns | **119,334 ns** | 12.15x | 9.41x |
-| `rgba_gray_250k` | 250k-pixel `Uint8ClampedArray` RGBA -> luma | 2,615,584 ns | 2,154,583 ns | **193,875 ns** | 11.11x | 13.49x |
+| `xormix_i32_250k` | 250k `Int32Array` bitwise xor-mix kernel | 1,711,834 ns | 1,956,459 ns | **22,250 ns** | 87.93x | 76.94x |
+| `blur3_f32_250k` | 250k `Float32Array` 3-tap box blur | 2,371,291 ns | 1,998,667 ns | **61,458 ns** | 32.52x | 38.58x |
+| `saxpy_f64_250k` | 250k `Float64Array` SAXPY (`y[i] = a * x[i] + y[i]`) | 1,417,583 ns | 1,390,209 ns | **44,625 ns** | 31.15x | 31.77x |
+| `shade_chain_200k` | 200k unboxed multi-function `: number` call chain | 6,437,666 ns | 3,270,541 ns | **250,708 ns** | 13.05x | 25.68x |
+| `rgba_gray_250k` | 250k-pixel `Uint8ClampedArray` RGBA -> luma | 2,602,667 ns | 2,238,625 ns | **193,875 ns** | 11.55x | 13.42x |
+| `dot_f64_250k` | 250k `Float64Array` dot product | 1,171,708 ns | 1,366,167 ns | **119,792 ns** | 11.40x | 9.78x |
 
 ### Experimental React Native iOS App on iPhone 16 Pro (Release)
 
-BareExpo, the test app of the Expo repository (5,672 modules, 28,589,531 B of JavaScript, React Native 0.89.1), on a physical iPhone 16 Pro. One Release build has all three engines. Median of 11 cold launches for each engine in alternating order, after one warm-up launch. All engines load bytecode and run without AOT code. Ibex is `56b98ec9`:
+BareExpo, the test app of the Expo repository (5,673 modules, 28,592,576 B of JavaScript, React Native 0.89.1), on a physical iPhone 16 Pro. One Release build has all three engines. Median of 11 cold launches for each engine in alternating order, after one warm-up launch. All engines load bytecode and run without AOT code. Ibex is `d5f38b35`:
 
 | Metric | Chamois | Hermes | Ibex |
 | :--- | ---: | ---: | ---: |
-| Process start to first content | 364,560,000 ns | 364,510,000 ns | 379,050,000 ns |
-| Creation of the runtime factory to interactive | **153,630,000 ns** | 157,490,000 ns | 164,560,000 ns |
-| Bundle load and top-level code | **11,270,000 ns** | 14,540,000 ns | 15,230,000 ns |
-| Memory footprint at first content | **34,883,448 B** | 42,764,080 B | 43,976,544 B |
-| Memory footprint 5 s later | **89,671,616 B** | 94,603,248 B | 93,636,616 B |
-| Instructions up to first content | **1,884,976,865** | 1,983,600,712 | 2,484,849,502 |
-| Bundle as bytecode | 23,561,400 B | 20,026,705 B | **16,316,151 B** |
-| Bundle as bytecode, `brotli -q 11` | **5,172,645 B** | 5,846,486 B | 5,663,534 B |
-| Stripped engine with its JSI adapter | 7,841,920 B | **2,501,120 B** | 8,089,048 B |
+| Process start to first content | **401,730,000 ns** | 402,540,000 ns | 408,420,000 ns |
+| Creation of the runtime factory to interactive | **158,630,000 ns** | 161,150,000 ns | 168,090,000 ns |
+| Bundle load and top-level code | **12,630,000 ns** | 14,500,000 ns | 15,760,000 ns |
+| Memory footprint at first content | **34,064,224 B** | 40,355,608 B | 41,469,768 B |
+| Memory footprint 5 s later | **91,031,512 B** | 91,080,592 B | 91,949,040 B |
+| Instructions up to first content | **1,614,164,235** | 1,706,480,471 | 2,190,659,705 |
+| Bundle as bytecode | 17,903,296 B | 20,055,732 B | **16,318,738 B** |
+| Bundle as bytecode, `brotli -q 11` | **4,775,237 B** | 5,846,896 B | 5,668,745 B |
+| Stripped engine with its JSI adapter | 6,497,152 B | **2,501,120 B** | 8,072,664 B |
 
-The Chamois library includes the JavaScript compiler and the debugger (1,728,723 B).
+The Chamois library includes the JavaScript compiler and the debugger (1,725,246 B).
 
 Benchmarks in the same app, median of 3 runs:
 
 | Benchmark | Chamois | Hermes | Ibex |
 | :--- | ---: | ---: | ---: |
-| React: render 200 rows again | **7,507,584 ns** | 7,999,292 ns | 7,695,354 ns |
-| 500 `React.createElement` calls | **226,768 ns** | 453,597 ns | 258,347 ns |
-| Expo Modules: empty synchronous function | **156 ns** | 173 ns | 180 ns |
-| `JSON.parse`, 100 KB | 105,500 ns | 167,356 ns | **66,029 ns** |
-| `JSON.stringify`, 100 KB | **25,169 ns** | 194,829 ns | 50,435 ns |
-| Sort 5,000 numbers | 229,117 ns | 2,743,117 ns | **165,133 ns** |
-| Map and Set, 5,000 changes | **471,100 ns** | 1,128,283 ns | 580,267 ns |
-| Allocations of one frame, median | **63,146 ns** | 191,354 ns | 75,750 ns |
-| Allocations of one frame, maximum | 1,338,250 ns | 1,047,125 ns | **268,625 ns** |
+| React: render 200 rows again | **7,445,604 ns** | 7,973,542 ns | 7,693,854 ns |
+| 500 `React.createElement` calls | **225,673 ns** | 466,202 ns | 258,581 ns |
+| Expo Modules: empty synchronous function | **159 ns** | 177 ns | 179 ns |
+| `JSON.parse`, 100 KB | **52,625 ns** | 167,194 ns | 66,017 ns |
+| `JSON.stringify`, 100 KB | **23,454 ns** | 200,319 ns | 49,723 ns |
+| Sort 5,000 numbers | 226,925 ns | 2,813,475 ns | **165,467 ns** |
+| Map and Set, 5,000 changes | **460,975 ns** | 1,137,867 ns | 582,433 ns |
+| Allocations of one frame, median | **62,896 ns** | 192,438 ns | 74,584 ns |
+| Allocations of one frame, maximum | 1,230,917 ns | 987,250 ns | **273,709 ns** |
 
 ### Exact `expo/ibex3` Suite (16 Workloads)
 
-Median of 7 calibrated 50 ms samples (5 samples for `j7-u8-16m`), and of 3 such runs, in nanoseconds (`ns`), comparing against Ibex (`b8a31814`), Bun `1.4.5` (JavaScriptCore FTL), Node.js `v26.13.1` (V8 14.6 TurboFan), Static Hermes (`shermes -O`), and Hermes on the same machine under identical interactive QoS. Chamois AOT beats Ibex AOT on **15 of 16** workloads. Chamois's pure interpreter beats Hermes on **12 of 16** and the Ibex interpreter on **7 of 16**:
+Median of 7 calibrated 50 ms samples (5 samples for `j7-u8-16m`), and of 3 such runs, in nanoseconds (`ns`), comparing against Ibex (`d5f38b35`), Bun `1.4.5` (JavaScriptCore FTL), Node.js `v26.13.1` (V8 14.6 TurboFan), Static Hermes (`shermes -O`), and Hermes on the same machine under identical interactive QoS. Chamois AOT beats Ibex AOT on **15 of 16** workloads. Chamois's pure interpreter beats Hermes on **11 of 16** and the Ibex interpreter on **7 of 16**:
 
 | Workload | Chamois AOT | Ibex AOT | Bun (JSC FTL) | Node.js (V8) | Static Hermes (`-O`) | Hermes | Chamois Interp | Ibex Interp |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `j1-1shape` | **70,379 ns** | 127,634 ns | 105,150 ns | 88,462 ns | 786,802 ns | 1,440,366 ns | 1,313,721 ns | 661,734 ns |
-| `j1-2shape` | **87,510 ns** | 136,276 ns | 113,363 ns | 115,759 ns | 2,152,779 ns | 1,837,211 ns | 1,458,750 ns | 718,605 ns |
-| `j1-4shape` | **94,086 ns** | 190,328 ns | 151,036 ns | 171,519 ns | 2,135,133 ns | 1,848,838 ns | 1,506,366 ns | 764,475 ns |
-| `j3-json-1m` | **363,863 ns** | 778,477 ns | 620,336 ns | 1,310,715 ns | 1,903,613 ns | 2,081,083 ns | 365,342 ns | 823,612 ns |
-| `j4-schema` | **336,843 ns** | 990,550 ns | 648,919 ns | 1,269,369 ns | 2,962,263 ns | 3,690,472 ns | 2,964,065 ns | 2,455,898 ns |
-| `j7-u8-16m` | **386,427 ns** | 871,145 ns | 4,023,689 ns | 5,497,542 ns | 224,999,936 ns | 212,999,936 ns | 68,544,500 ns | 10,484,278 ns |
-| `m-loop` | 65,406 ns | **13,850 ns** | 225,545 ns | 224,846 ns | 606,987 ns | 2,270,270 ns | 4,102,476 ns | 2,465,948 ns |
-| `m-call0` | **7 ns** | 539,332 ns | 218,301 ns | 223,149 ns | 3,195,124 ns | 5,222,215 ns | 4,143,997 ns | 5,519,612 ns |
-| `m-call1` | **65,387 ns** | 464,667 ns | 224,439 ns | 225,938 ns | 4,324,324 ns | 5,849,997 ns | 4,725,780 ns | 6,208,819 ns |
-| `m-call3` | **65,339 ns** | 464,239 ns | 225,583 ns | 224,927 ns | 4,514,289 ns | 6,150,003 ns | 5,171,557 ns | 7,054,200 ns |
-| `m-call-method` | **10 ns** | 540,748 ns | 218,129 ns | 223,236 ns | 5,031,248 ns | 5,950,003 ns | 3,966,661 ns | 5,713,467 ns |
-| `m-alloc-obj0` | **779,083 ns** | 2,850,542 ns | 2,653,238 ns | 4,780,258 ns | 3,488,887 ns | 4,705,882 ns | 4,926,780 ns | 5,529,613 ns |
-| `m-alloc-obj4` | **1,245,150 ns** | 3,649,211 ns | 2,383,102 ns | 4,774,128 ns | 10,187,504 ns | 14,545,455 ns | 11,718,333 ns | 8,919,938 ns |
-| `m-alloc-arr4` | **1,616,017 ns** | 4,735,875 ns | 3,166,627 ns | 5,383,458 ns | 12,000,000 ns | 12,999,995 ns | 15,195,438 ns | 9,041,486 ns |
-| `m-alloc-closure` | **762,833 ns** | 4,338,809 ns | 3,537,792 ns | 6,604,440 ns | 4,558,825 ns | 7,600,000 ns | 10,731,050 ns | 8,858,952 ns |
-| `m-alloc-concat` | **594,086 ns** | 7,049,558 ns | 2,205,721 ns | 852,071 ns | 12,099,994 ns | 13,699,994 ns | 11,798,933 ns | 12,354,083 ns |
+| `j1-1shape` | **72,828 ns** | 130,184 ns | 105,094 ns | 89,050 ns | 766,668 ns | 1,541,284 ns | 1,336,371 ns | 666,942 ns |
+| `j1-2shape` | **89,436 ns** | 137,686 ns | 113,946 ns | 113,292 ns | 2,169,813 ns | 1,931,034 ns | 1,454,989 ns | 733,172 ns |
+| `j1-4shape` | **101,232 ns** | 192,049 ns | 150,859 ns | 173,633 ns | 2,166,667 ns | 1,898,736 ns | 1,548,889 ns | 776,966 ns |
+| `j3-json-1m` | **373,486 ns** | 794,545 ns | 617,089 ns | 1,289,533 ns | 1,938,271 ns | 1,938,274 ns | 375,707 ns | 822,783 ns |
+| `j4-schema` | **337,633 ns** | 1,033,345 ns | 655,738 ns | 1,286,829 ns | 2,925,928 ns | 3,720,930 ns | 2,931,380 ns | 2,372,317 ns |
+| `j7-u8-16m` | **385,322 ns** | 870,086 ns | 4,014,045 ns | 5,511,435 ns | 105,000,064 ns | 96,000,000 ns | 69,613,500 ns | 10,507,847 ns |
+| `m-loop` | 65,326 ns | **13,851 ns** | 227,210 ns | 225,608 ns | 554,007 ns | 2,200,002 ns | 4,095,580 ns | 2,442,162 ns |
+| `m-call0` | **7 ns** | 538,744 ns | 217,987 ns | 223,417 ns | 3,219,999 ns | 4,787,875 ns | 4,168,462 ns | 5,457,117 ns |
+| `m-call1` | **65,364 ns** | 464,786 ns | 227,164 ns | 223,407 ns | 4,236,840 ns | 5,699,994 ns | 4,810,486 ns | 6,281,417 ns |
+| `m-call3` | **65,312 ns** | 464,848 ns | 226,630 ns | 225,855 ns | 4,102,564 ns | 6,100,006 ns | 5,208,091 ns | 7,017,328 ns |
+| `m-call-method` | **10 ns** | 539,206 ns | 217,973 ns | 223,492 ns | 5,031,248 ns | 5,700,006 ns | 3,984,562 ns | 5,754,042 ns |
+| `m-alloc-obj0` | **780,113 ns** | 2,927,691 ns | 2,623,627 ns | 4,803,226 ns | 3,456,523 ns | 4,750,003 ns | 4,961,333 ns | 5,485,983 ns |
+| `m-alloc-obj4` | **1,251,944 ns** | 3,621,768 ns | 2,412,556 ns | 4,793,243 ns | 10,000,000 ns | 15,000,000 ns | 11,807,008 ns | 9,036,826 ns |
+| `m-alloc-arr4` | **1,605,244 ns** | 4,763,822 ns | 3,152,676 ns | 5,565,183 ns | 12,071,424 ns | 12,818,176 ns | 15,356,323 ns | 9,111,819 ns |
+| `m-alloc-closure` | **764,247 ns** | 4,338,045 ns | 3,535,494 ns | 6,697,656 ns | 7,600,000 ns | 9,923,092 ns | 10,818,500 ns | 8,928,604 ns |
+| `m-alloc-concat` | **596,764 ns** | 6,705,940 ns | 2,201,115 ns | 853,991 ns | 9,687,504 ns | 12,769,241 ns | 12,839,525 ns | 13,007,458 ns |
 
 ### Realistic Application JS Suite (6 Workloads)
 
@@ -560,24 +560,24 @@ The same measurement method and engines:
 
 | Workload | Description | Chamois AOT | Ibex AOT | Bun (JSC FTL) | Node.js (V8) | Static Hermes (`-O`) | Chamois Interp | Ibex Interp |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `r1-fib30` | Recursive numeric compute (`fib(30)`) | **1,113,000 ns** | 14,769,885 ns | 2,620,901 ns | 3,854,482 ns | 14,083,349 ns | 15,781,864 ns | 13,076,742 ns |
-| `r2-u8-frame-sum` | 4 MiB global `Uint8Array` checksum | **34,612 ns** | 172,036 ns | 946,491 ns | 954,059 ns | 56,000,000 ns | 21,388,111 ns | 2,571,971 ns |
-| `r3-json-api-feed` | 2,048-row JSON parse + filter + stringify | **137,408 ns** | 217,209 ns | 206,344 ns | 510,009 ns | 484,177 ns | 147,453 ns | 222,859 ns |
-| `r4-particle-energy` | 8k polymorphic 3D particle energy pass | **105,036 ns** | 176,259 ns | 162,671 ns | 153,893 ns | 2,476,926 ns | 1,550,418 ns | 827,499 ns |
-| `r5-config-validator` | 5k nested DTO schema validations | **238,598 ns** | 702,462 ns | 502,218 ns | 985,206 ns | 2,138,891 ns | 1,972,640 ns | 1,666,043 ns |
-| `r6-bitwise-hash` | 1M FNV-like integer mixing loop | 442,205 ns | 3,377,729 ns | **441,100 ns** | 441,994 ns | 3,291,664 ns | 8,826,257 ns | 6,733,406 ns |
+| `r1-fib30` | Recursive numeric compute (`fib(30)`) | **1,113,772 ns** | 15,134,313 ns | 2,590,625 ns | 3,900,476 ns | 14,166,656 ns | 16,019,990 ns | 13,165,633 ns |
+| `r2-u8-frame-sum` | 4 MiB global `Uint8Array` checksum | **34,751 ns** | 172,635 ns | 942,546 ns | 955,764 ns | 25,428,590 ns | 21,253,875 ns | 2,572,098 ns |
+| `r3-json-api-feed` | 2,048-row JSON parse + filter + stringify | **139,290 ns** | 224,031 ns | 207,254 ns | 513,520 ns | 519,164 ns | 146,984 ns | 226,997 ns |
+| `r4-particle-energy` | 8k polymorphic 3D particle energy pass | **105,736 ns** | 177,025 ns | 156,002 ns | 162,948 ns | 2,516,125 ns | 1,584,154 ns | 830,300 ns |
+| `r5-config-validator` | 5k nested DTO schema validations | **234,362 ns** | 702,651 ns | 475,143 ns | 998,432 ns | 2,152,775 ns | 1,946,567 ns | 1,668,980 ns |
+| `r6-bitwise-hash` | 1M FNV-like integer mixing loop | 442,444 ns | 3,376,456 ns | **439,912 ns** | 441,546 ns | 3,368,421 ns | 8,832,812 ns | 6,749,828 ns |
 
 ### Swift <-> JS Zero-Copy Seam Suite (`Tests/ChamoisBenchmarks`)
 
 | Scenario | Median | Min |
 | :--- | ---: | ---: |
 | `host-fn: noop` (JS -> Swift raw native call) | 10 ns | 10 ns |
-| `host-fn: add two Ints` (JS -> Swift typed thunk) | 16 ns | 16 ns |
-| `host-fn: concat two strings` (JS -> Swift typed thunk) | 47 ns | 46 ns |
+| `host-fn: add two Ints` (JS -> Swift typed thunk) | 17 ns | 16 ns |
+| `host-fn: concat two strings` (JS -> Swift typed thunk) | 47 ns | 47 ns |
 | `JSClass: CH_PIC_FAST_ACCESSOR read` (2 Swift properties) | 10 ns | 10 ns |
 | `JSClass: CH_PIC_FAST_ACCESSOR write` (1 Swift property) | 6 ns | 6 ns |
-| `JSRecord: 1,000-row Swift -> JS zero-copy + AOT sum` | 30,388 ns | 29,457 ns |
-| `DetachedBufferScope: 1 MiB zero-copy Swift -> JS AOT sum` | 8,472 ns | 8,429 ns |
+| `JSRecord: 1,000-row Swift -> JS zero-copy + AOT sum` | 29,935 ns | 29,249 ns |
+| `DetachedBufferScope: 1 MiB zero-copy Swift -> JS AOT sum` | 8,530 ns | 8,410 ns |
 
 ## Test262 Conformance Suite
 

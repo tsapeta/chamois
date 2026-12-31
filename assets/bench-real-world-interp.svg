@@ -95,19 +95,19 @@
 
   <!-- 3 KPI Cards -->
   <rect x="48" y="114" width="356" height="106" rx="14" fill="url(#kpiAcc)" stroke="#fbbf24" stroke-opacity="0.35" stroke-width="1"/>
-  <text x="70" y="158" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="33" font-weight="700" fill="#fcd34d">2.23x</text>
+  <text x="70" y="158" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="33" font-weight="700" fill="#fcd34d">2.25x</text>
   <text x="70" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#e2e8f0">Faster than Hermes (geomean)</text>
-  <text x="70" y="203" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#94a3b8">Wins 14 / 15 · up to 8.67x on async-await</text>
+  <text x="70" y="203" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#94a3b8">Wins 15 / 15 · up to 8.34x on async-await</text>
 
   <rect x="422" y="114" width="356" height="106" rx="14" fill="#0f1520" fill-opacity="0.88" stroke="#94a3b8" stroke-opacity="0.16" stroke-width="1"/>
-  <text x="444" y="158" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="33" font-weight="700" fill="#ffffff">1.81x</text>
+  <text x="444" y="158" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="33" font-weight="700" fill="#ffffff">1.82x</text>
   <text x="444" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#e2e8f0">Faster than V8 (--jitless)</text>
-  <text x="444" y="203" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#94a3b8">Wins 15 / 15 · up to 4.44x on object-values+filter+map</text>
+  <text x="444" y="203" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#94a3b8">Wins 15 / 15 · up to 4.39x on object-values+filter+map</text>
 
   <rect x="796" y="114" width="356" height="106" rx="14" fill="#0f1520" fill-opacity="0.88" stroke="#94a3b8" stroke-opacity="0.16" stroke-width="1"/>
-  <text x="818" y="158" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="33" font-weight="700" fill="#ffffff">1.13x</text>
+  <text x="818" y="158" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="33" font-weight="700" fill="#ffffff">1.15x</text>
   <text x="818" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#e2e8f0">Faster than Ibex (geomean)</text>
-  <text x="818" y="203" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#94a3b8">Wins 8 / 15 · up to 2.08x on async-await</text>
+  <text x="818" y="203" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#94a3b8">Wins 8 / 15 · up to 2.02x on async-await</text>
 
   <!-- Main Chart Card -->
   <rect x="48" y="240" width="1104" height="486" rx="16" fill="#0d121c" fill-opacity="0.90" stroke="#94a3b8" stroke-opacity="0.14" stroke-width="1"/>
@@ -125,116 +125,116 @@
   
     <text x="72" y="312.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">async-await (2 awaits/iter)</text>
     <rect x="320" y="295.0" width="330" height="10.5" rx="3.5" fill="#161f30"/>
-    <rect x="320" y="295.0" width="36.2" height="10.5" rx="3.5" fill="url(#barCh)"/>
+    <rect x="320" y="295.0" width="37.6" height="10.5" rx="3.5" fill="url(#barCh)"/>
     <rect x="320" y="309.5" width="330" height="10.5" rx="3.5" fill="#161f30"/>
     <rect x="320" y="309.5" width="314.0" height="10.5" rx="3.5" fill="url(#barHe)"/>
-    <text x="742" y="312.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">102 ns</text>
+    <text x="742" y="312.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">105 ns</text>
     <text x="832" y="312.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">212 ns</text>
-    <text x="922" y="312.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">884 ns</text>
-    <text x="1012" y="312.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">161 ns</text>
+    <text x="922" y="312.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">876 ns</text>
+    <text x="1012" y="312.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">162 ns</text>
     <rect x="1028" y="296.0" width="104" height="23" rx="6" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
-    <text x="1080.0" y="311.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">8.67x faster</text>
+    <text x="1080.0" y="311.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">8.34x faster</text>
     <text x="72" y="354.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">object-assign-3src</text>
     <rect x="320" y="337.5" width="330" height="10.5" rx="3.5" fill="#161f30"/>
-    <rect x="320" y="337.5" width="50.2" height="10.5" rx="3.5" fill="url(#barCh)"/>
+    <rect x="320" y="337.5" width="49.7" height="10.5" rx="3.5" fill="url(#barCh)"/>
     <rect x="320" y="352.0" width="330" height="10.5" rx="3.5" fill="#161f30"/>
     <rect x="320" y="352.0" width="314.0" height="10.5" rx="3.5" fill="url(#barHe)"/>
     <text x="742" y="354.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">35 ns</text>
-    <text x="832" y="354.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#e2e8f0">35 ns</text>
-    <text x="922" y="354.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">219 ns</text>
+    <text x="832" y="354.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#e2e8f0">34 ns</text>
+    <text x="922" y="354.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">221 ns</text>
     <text x="1012" y="354.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">78 ns</text>
     <rect x="1028" y="338.5" width="104" height="23" rx="6" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
-    <text x="1080.0" y="354.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">6.26x faster</text>
+    <text x="1080.0" y="354.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">6.31x faster</text>
     <text x="72" y="397.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">str-trim+replace(str)+split</text>
     <rect x="320" y="380.0" width="330" height="10.5" rx="3.5" fill="#161f30"/>
-    <rect x="320" y="380.0" width="78.1" height="10.5" rx="3.5" fill="url(#barCh)"/>
+    <rect x="320" y="380.0" width="82.8" height="10.5" rx="3.5" fill="url(#barCh)"/>
     <rect x="320" y="394.5" width="330" height="10.5" rx="3.5" fill="#161f30"/>
     <rect x="320" y="394.5" width="314.0" height="10.5" rx="3.5" fill="url(#barHe)"/>
     <text x="742" y="397.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">102 ns</text>
-    <text x="832" y="397.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">176 ns</text>
-    <text x="922" y="397.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">410 ns</text>
-    <text x="1012" y="397.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">226 ns</text>
+    <text x="832" y="397.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">178 ns</text>
+    <text x="922" y="397.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">387 ns</text>
+    <text x="1012" y="397.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">224 ns</text>
     <rect x="1028" y="381.0" width="104" height="23" rx="6" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
-    <text x="1080.0" y="396.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">4.02x faster</text>
+    <text x="1080.0" y="396.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">3.79x faster</text>
     <text x="72" y="439.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">parseInt+parseFloat+Number.*</text>
     <rect x="320" y="422.5" width="330" height="10.5" rx="3.5" fill="#161f30"/>
-    <rect x="320" y="422.5" width="111.9" height="10.5" rx="3.5" fill="url(#barCh)"/>
+    <rect x="320" y="422.5" width="113.0" height="10.5" rx="3.5" fill="url(#barCh)"/>
     <rect x="320" y="437.0" width="330" height="10.5" rx="3.5" fill="#161f30"/>
     <rect x="320" y="437.0" width="314.0" height="10.5" rx="3.5" fill="url(#barHe)"/>
-    <text x="742" y="439.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">62 ns</text>
-    <text x="832" y="439.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">96 ns</text>
-    <text x="922" y="439.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">174 ns</text>
+    <text x="742" y="439.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">63 ns</text>
+    <text x="832" y="439.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">93 ns</text>
+    <text x="922" y="439.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">175 ns</text>
     <text x="1012" y="439.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">91 ns</text>
     <rect x="1028" y="423.5" width="104" height="23" rx="6" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
-    <text x="1080.0" y="439.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">2.81x faster</text>
+    <text x="1080.0" y="439.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">2.78x faster</text>
     <text x="72" y="482.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">react-props-rest+spread</text>
     <rect x="320" y="465.0" width="330" height="10.5" rx="3.5" fill="#161f30"/>
-    <rect x="320" y="465.0" width="113.9" height="10.5" rx="3.5" fill="url(#barCh)"/>
+    <rect x="320" y="465.0" width="117.3" height="10.5" rx="3.5" fill="url(#barCh)"/>
     <rect x="320" y="479.5" width="330" height="10.5" rx="3.5" fill="#161f30"/>
     <rect x="320" y="479.5" width="314.0" height="10.5" rx="3.5" fill="url(#barHe)"/>
-    <text x="742" y="482.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">66 ns</text>
-    <text x="832" y="482.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#e2e8f0">55 ns</text>
-    <text x="922" y="482.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">182 ns</text>
-    <text x="1012" y="482.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">132 ns</text>
+    <text x="742" y="482.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">65 ns</text>
+    <text x="832" y="482.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#e2e8f0">56 ns</text>
+    <text x="922" y="482.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">174 ns</text>
+    <text x="1012" y="482.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">129 ns</text>
     <rect x="1028" y="466.0" width="104" height="23" rx="6" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
-    <text x="1080.0" y="481.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">2.76x faster</text>
+    <text x="1080.0" y="481.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">2.68x faster</text>
     <text x="72" y="524.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">react-vdom-render-30-rows</text>
     <rect x="320" y="507.5" width="330" height="10.5" rx="3.5" fill="#161f30"/>
-    <rect x="320" y="507.5" width="125.0" height="10.5" rx="3.5" fill="url(#barCh)"/>
+    <rect x="320" y="507.5" width="124.1" height="10.5" rx="3.5" fill="url(#barCh)"/>
     <rect x="320" y="522.0" width="330" height="10.5" rx="3.5" fill="#161f30"/>
     <rect x="320" y="522.0" width="314.0" height="10.5" rx="3.5" fill="url(#barHe)"/>
-    <text x="742" y="524.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">4,990 ns</text>
-    <text x="832" y="524.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#e2e8f0">4,283 ns</text>
-    <text x="922" y="524.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">12,533 ns</text>
-    <text x="1012" y="524.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">8,470 ns</text>
+    <text x="742" y="524.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">4,919 ns</text>
+    <text x="832" y="524.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#e2e8f0">4,217 ns</text>
+    <text x="922" y="524.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">12,450 ns</text>
+    <text x="1012" y="524.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">8,378 ns</text>
     <rect x="1028" y="508.5" width="104" height="23" rx="6" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
-    <text x="1080.0" y="524.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">2.51x faster</text>
+    <text x="1080.0" y="524.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">2.53x faster</text>
     <text x="72" y="567.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">object-values+filter+map</text>
     <rect x="320" y="550.0" width="330" height="10.5" rx="3.5" fill="#161f30"/>
-    <rect x="320" y="550.0" width="141.7" height="10.5" rx="3.5" fill="url(#barCh)"/>
+    <rect x="320" y="550.0" width="140.4" height="10.5" rx="3.5" fill="url(#barCh)"/>
     <rect x="320" y="564.5" width="330" height="10.5" rx="3.5" fill="#161f30"/>
     <rect x="320" y="564.5" width="314.0" height="10.5" rx="3.5" fill="url(#barHe)"/>
-    <text x="742" y="567.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">580 ns</text>
+    <text x="742" y="567.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">577 ns</text>
     <text x="832" y="567.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#e2e8f0">575 ns</text>
-    <text x="922" y="567.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">1,285 ns</text>
-    <text x="1012" y="567.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">2,574 ns</text>
+    <text x="922" y="567.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">1,290 ns</text>
+    <text x="1012" y="567.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">2,531 ns</text>
     <rect x="1028" y="551.0" width="104" height="23" rx="6" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
-    <text x="1080.0" y="566.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">2.22x faster</text>
-    <text x="72" y="609.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">array-shift+unshift+splice</text>
+    <text x="1080.0" y="566.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">2.24x faster</text>
+    <text x="72" y="609.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">template-literal-url</text>
     <rect x="320" y="592.5" width="330" height="10.5" rx="3.5" fill="#161f30"/>
-    <rect x="320" y="592.5" width="159.9" height="10.5" rx="3.5" fill="url(#barCh)"/>
+    <rect x="320" y="592.5" width="155.0" height="10.5" rx="3.5" fill="url(#barCh)"/>
     <rect x="320" y="607.0" width="330" height="10.5" rx="3.5" fill="#161f30"/>
     <rect x="320" y="607.0" width="314.0" height="10.5" rx="3.5" fill="url(#barHe)"/>
-    <text x="742" y="609.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">84 ns</text>
-    <text x="832" y="609.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#e2e8f0">67 ns</text>
-    <text x="922" y="609.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">165 ns</text>
-    <text x="1012" y="609.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">119 ns</text>
+    <text x="742" y="609.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">39 ns</text>
+    <text x="832" y="609.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">44 ns</text>
+    <text x="922" y="609.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">79 ns</text>
+    <text x="1012" y="609.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">56 ns</text>
     <rect x="1028" y="593.5" width="104" height="23" rx="6" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
-    <text x="1080.0" y="609.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">1.96x faster</text>
-    <text x="72" y="652.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">array-reduce+join+includes</text>
+    <text x="1080.0" y="609.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">2.03x faster</text>
+    <text x="72" y="652.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">array-shift+unshift+splice</text>
     <rect x="320" y="635.0" width="330" height="10.5" rx="3.5" fill="#161f30"/>
-    <rect x="320" y="635.0" width="163.8" height="10.5" rx="3.5" fill="url(#barCh)"/>
+    <rect x="320" y="635.0" width="173.3" height="10.5" rx="3.5" fill="url(#barCh)"/>
     <rect x="320" y="649.5" width="330" height="10.5" rx="3.5" fill="#161f30"/>
     <rect x="320" y="649.5" width="314.0" height="10.5" rx="3.5" fill="url(#barHe)"/>
-    <text x="742" y="652.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">121 ns</text>
-    <text x="832" y="652.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#e2e8f0">113 ns</text>
-    <text x="922" y="652.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">232 ns</text>
-    <text x="1012" y="652.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">230 ns</text>
+    <text x="742" y="652.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">85 ns</text>
+    <text x="832" y="652.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#e2e8f0">66 ns</text>
+    <text x="922" y="652.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">154 ns</text>
+    <text x="1012" y="652.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">118 ns</text>
     <rect x="1028" y="636.0" width="104" height="23" rx="6" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
-    <text x="1080.0" y="651.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">1.92x faster</text>
-    <text x="72" y="694.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">template-literal-url</text>
+    <text x="1080.0" y="651.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">1.81x faster</text>
+    <text x="72" y="694.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">array-reduce+join+includes</text>
     <rect x="320" y="677.5" width="330" height="10.5" rx="3.5" fill="#161f30"/>
-    <rect x="320" y="677.5" width="165.3" height="10.5" rx="3.5" fill="url(#barCh)"/>
+    <rect x="320" y="677.5" width="183.8" height="10.5" rx="3.5" fill="url(#barCh)"/>
     <rect x="320" y="692.0" width="330" height="10.5" rx="3.5" fill="#161f30"/>
     <rect x="320" y="692.0" width="314.0" height="10.5" rx="3.5" fill="url(#barHe)"/>
-    <text x="742" y="694.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">40 ns</text>
-    <text x="832" y="694.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">43 ns</text>
-    <text x="922" y="694.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">76 ns</text>
-    <text x="1012" y="694.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">56 ns</text>
+    <text x="742" y="694.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">127 ns</text>
+    <text x="832" y="694.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#e2e8f0">115 ns</text>
+    <text x="922" y="694.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">217 ns</text>
+    <text x="1012" y="694.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">229 ns</text>
     <rect x="1028" y="678.5" width="104" height="23" rx="6" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
-    <text x="1080.0" y="694.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">1.90x faster</text>
+    <text x="1080.0" y="694.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">1.71x faster</text>
 
   <!-- Footer -->
-  <text x="48" y="756" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#64748b">Apple M5 Pro · Median of 5 runs (ns/op) · Ibex b8a31814 · Hermes -Xmicrotask-queue · Node v26.13.1 --jitless · jsc --useJIT=false</text>
+  <text x="48" y="756" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#64748b">Apple M5 Pro · Median of 5 runs (ns/op) · Ibex d5f38b35 · Hermes -Xmicrotask-queue · Node v26.13.1 --jitless · jsc --useJIT=false</text>
   <text x="1152" y="756" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="500" fill="#94a3b8">github.com/tsapeta/chamois</text>
 </svg>
