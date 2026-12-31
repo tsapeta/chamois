@@ -1,6 +1,7 @@
 import CChamoisABI
 import Chamois
 @testable import ChamoisVM
+import Foundation
 import Testing
 
 // Operations that compiled code (AOT and JIT) does through shared functions in C: globals while the global object changes,
@@ -311,6 +312,29 @@ struct CompiledCodeCallTests {
                 #expect(ch_byval_pack_key(state.cageBase, key.raw, &lo, &hi, &hi2, &hi3, &length, &index, shape) != 0)
                 #expect(ch_byval_find(state.byValGet, index, shape, lo, hi, hi2, hi3, length, state.picEpoch) != nil, "\(mode), \(change), \(name)")
             }
+        }
+    }
+
+    @Test("functions that keep the registers of their callers are static or hidden")
+    func preserveMostFunctionsAreHidden() throws {
+        // @ref LLP 0001#preserve-most-functions-are-hidden -- the first call of an exported function on Linux can lose registers
+        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Sources/CChamoisABI").standardizedFileURL
+        let header = try String(contentsOf: folder.appendingPathComponent("include/DispatchABI.h"), encoding: .utf8)
+        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).filter { ["c", "h", "m"].contains($0.pathExtension) }
+        var names: [String] = []
+        for file in files {
+            for line in try String(contentsOf: file, encoding: .utf8).split(whereSeparator: \.isNewline) {
+                guard !line.contains("static "), let match = line.firstMatch(of: /^(?:\w+ )*CH_PRESERVE_MOST \w+ \**(\w+)\(/) else { continue }
+                names.append(String(match.1))
+            }
+        }
+        #expect(names.count >= 14)
+        let declarations = header.split(whereSeparator: \.isNewline)
+        for name in names {
+            #expect(declarations.contains { $0.contains("CH_PRESERVE_MOST_HIDDEN ") && $0.contains(" \(name)(") }, "\(name) must have a CH_PRESERVE_MOST_HIDDEN declaration")
+        }
+        for line in declarations where line.hasPrefix("extern CH_PRESERVE_MOST ") || line.hasPrefix("CH_PRESERVE_MOST ") {
+            Issue.record("this declaration is not hidden: \(line)")
         }
     }
 }

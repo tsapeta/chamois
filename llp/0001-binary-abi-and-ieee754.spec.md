@@ -117,3 +117,10 @@ A `CH_CELL_ARRAY` keeps its elements in two places. The dense storage (`ChSmallV
 - **Windows dispatch ABI:** `CH_HAVE_TAIL_DISPATCH` and `CH_PRESERVE_MOST` are disabled on `_WIN32` in `DispatchABI.h`. Apple and Linux arm64/x86_64 use 32-byte-aligned `preserve_none` + `musttail` tail-call dispatch; Windows uses the computed-goto loop under the standard Win64/ARM64 ABI.
 - **DLL symbol export:** Emitted AOT module descriptors carry `CH_AOT_EXPORT` (`__declspec(dllexport)` on `_WIN32` unless `CH_AOT_STATIC_OBJECT` is defined, `__attribute__((visibility("default")))` on GCC/Clang).
 - **OS header isolation:** `ChamoisPlatform.h` is a pure C11 header exposing no OS headers (`<windows.h>`, `<winsock2.h>`, `<pthread.h>`, `<sys/mman.h>` stay private inside `Platform.c` and `Sync.c`) so Swift's Clang importer never sees Win32/POSIX macro collisions.
+
+## Preserve-Most Functions Are Hidden
+
+- A `CH_PRESERVE_MOST` function keeps almost all registers of its caller, so the caller does not save them. In a shared library on Linux, the first call of an exported function by its name goes through the procedure linkage table (PLT) to the resolver of the dynamic linker. The resolver keeps only the registers of normal arguments. A caller with a live value in `r10` (x64) or in `x9` to `x15` (arm64) then continues with a wrong value. This happens only at the first call in a process.
+- So each `CH_PRESERVE_MOST` function that several C files call by its name has a declaration with `CH_PRESERVE_MOST_HIDDEN` in `DispatchABI.h`. Calls of hidden functions do not use the PLT. All other `CH_PRESERVE_MOST` functions are `static`.
+- AOT modules and JIT code are separate images. They call these functions only through the pointers of `vm->aotHelpers`, which the dynamic linker fills before the first call.
+- Executables that contain the runtime (such as the CLI) do not use the PLT for their own functions.

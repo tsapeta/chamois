@@ -135,6 +135,13 @@ extern "C" {
 #  define CH_PRESERVE_NONE
 #  define CH_MUSTTAIL
 #endif
+/* A CH_PRESERVE_MOST function that several C files of the runtime call by its name. It must be hidden.
+ * @ref LLP 0001#preserve-most-functions-are-hidden -- the dynamic linker of Linux does not keep all registers */
+#if defined(__clang__) && !defined(_WIN32)
+#  define CH_PRESERVE_MOST_HIDDEN CH_PRESERVE_MOST __attribute__((visibility("hidden")))
+#else
+#  define CH_PRESERVE_MOST_HIDDEN CH_PRESERVE_MOST
+#endif
 
 /* -------------------------------------------------------------------------
  * 64-bit NaN-boxed Value & 32-bit Heap SmallValue
@@ -3101,9 +3108,9 @@ int chamois_coll_size(const ChVmState *vm, uint32_t getterId, uint64_t recv, uin
 uint32_t chamois_aot_prepare_callee(ChVmState *vm, uint32_t *clOff, uint64_t *thisVal);
 int32_t chamois_aot_call_closure(ChVmState *vm, ChCallFrame *fp, uint32_t nregs, uint32_t clOff, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet);
 uint32_t chamois_ecma_number_to_ascii(double d, uint8_t *out);
-CH_PRESERVE_MOST int chamois_iter_step(ChVmState *vm, uint64_t helper, uint64_t iterVal, uint64_t next, uint64_t *outVal);
-CH_PRESERVE_MOST uint64_t chamois_for_of_next(ChVmState *vm, uint64_t iterVal, uint64_t how);
-CH_PRESERVE_MOST int chamois_array_join_ascii(ChVmState *vm, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out);
+CH_PRESERVE_MOST_HIDDEN int chamois_iter_step(ChVmState *vm, uint64_t helper, uint64_t iterVal, uint64_t next, uint64_t *outVal);
+CH_PRESERVE_MOST_HIDDEN uint64_t chamois_for_of_next(ChVmState *vm, uint64_t iterVal, uint64_t how);
+CH_PRESERVE_MOST_HIDDEN int chamois_array_join_ascii(ChVmState *vm, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out);
 int32_t chamois_aot_call_getter(ChVmState *vm, ChCallFrame *fp, uint64_t getter, uint64_t recv, uint64_t *outVal);
 #endif
 
@@ -10666,10 +10673,10 @@ unpack_lg:
 }
 
 #if !defined(CH_AOT_MODULE)
-extern CH_PRESERVE_MOST uint64_t ch_aot_leaf_get_prop_known_obj_cold(
+extern CH_PRESERVE_MOST_HIDDEN uint64_t ch_aot_leaf_get_prop_known_obj_cold(
     const ChVmState *vm, const uint8_t *cage, uint32_t epoch,
     uint32_t off, uint32_t sh, const ChPic4 *ic);
-extern CH_PRESERVE_MOST uint64_t ch_aot_leaf_get_method_cold(
+extern CH_PRESERVE_MOST_HIDDEN uint64_t ch_aot_leaf_get_method_cold(
     const ChVmState *vm, const uint8_t *cage, uint32_t epoch,
     uint64_t objVal, const ChPic4 *ic);
 #else
@@ -12170,21 +12177,21 @@ static inline int ch_aot_coll_add_fast(
 
 #if !defined(__swift__)
 #if !defined(CH_AOT_MODULE)
-extern CH_PRESERVE_MOST int ch_aot_array_index_of_fast(
+extern CH_PRESERVE_MOST_HIDDEN int ch_aot_array_index_of_fast(
     ChVmState *vm, uint64_t thisVal, uint64_t search, uint64_t *outVal);
-extern CH_PRESERVE_MOST int ch_aot_array_includes_fast(
+extern CH_PRESERVE_MOST_HIDDEN int ch_aot_array_includes_fast(
     ChVmState *vm, uint64_t thisVal, uint64_t search, uint64_t *outVal);
-extern CH_PRESERVE_MOST int ch_aot_regexp_test_fast(
+extern CH_PRESERVE_MOST_HIDDEN int ch_aot_regexp_test_fast(
     ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t *outVal);
-extern CH_PRESERVE_MOST int ch_aot_regexp_exec_fast(
+extern CH_PRESERVE_MOST_HIDDEN int ch_aot_regexp_exec_fast(
     ChVmState *vm, uint64_t thisVal, uint64_t arg0, int discardResult, uint64_t *outVal);
-extern CH_PRESERVE_MOST int ch_aot_str_replace_fast(
+extern CH_PRESERVE_MOST_HIDDEN int ch_aot_str_replace_fast(
     ChVmState *vm, uint64_t thisVal, uint64_t arg0, uint64_t arg1, int discardResult, uint64_t *outVal);
-extern CH_PRESERVE_MOST int ch_aot_verify_shape_view_cold(
+extern CH_PRESERVE_MOST_HIDDEN int ch_aot_verify_shape_view_cold(
     ChVmState *vm, const ChFuncMeta *fm, ChPic4 *ics, uint32_t epoch,
     uint32_t siteKey, uint32_t objOff, uint32_t shapeId, uint32_t inlineCap,
     const uint64_t *icSlotsPacked, uint32_t count);
-extern CH_PRESERVE_MOST int ch_aot_array_join_fast(
+extern CH_PRESERVE_MOST_HIDDEN int ch_aot_array_join_fast(
     ChVmState *vm, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outVal);
 #else
 static inline int ch_aot_array_index_of_fast(
@@ -13095,8 +13102,8 @@ static inline int ch_tree_must_stop(const ChVmState *vm) {
 
 #if !defined(CH_AOT_MODULE)
 struct ChTree *chamois_tree_enter(ChVmState *vm, const struct ChTreeSpec *spec, uint32_t fnId, uint32_t *globals);
-CH_PRESERVE_MOST int chamois_tree_class(ChVmState *vm, struct ChTree *tree, const struct ChTreeSpec *spec, uint32_t classIdx, uint32_t sv);
-CH_PRESERVE_MOST int chamois_tree_fills_hole(const ChVmState *vm, uint32_t arrayOff);
+CH_PRESERVE_MOST_HIDDEN int chamois_tree_class(ChVmState *vm, struct ChTree *tree, const struct ChTreeSpec *spec, uint32_t classIdx, uint32_t sv);
+CH_PRESERVE_MOST_HIDDEN int chamois_tree_fills_hole(const ChVmState *vm, uint32_t arrayOff);
 int32_t chamois_tree_exit(ChVmState *vm, ChCallFrame *fp, struct ChTree *tree, uint32_t exit, const uint64_t *values);
 #endif
 #endif /* !defined(__swift__) */
