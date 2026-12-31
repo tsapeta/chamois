@@ -147,6 +147,10 @@ jobs:
           test "$("$bin" "$tmp/app.chbc")" = "2870"
           "$bin" build "$tmp/app.ts" -o "$tmp/app" --aot
           test "$("$tmp/app")" = "2870"
+          # The default output path is a directory: an error, and the directory stays.
+          mkdir "$tmp/dir" && echo keep > "$tmp/dir/file" && cp "$tmp/app.ts" "$tmp/dir.ts"
+          ! "$bin" build "$tmp/dir.ts" -o "$tmp/dir"
+          test "$(cat "$tmp/dir/file")" = "keep"
           rm -rf "$tmp"
 
       # The release CLI must start without Foundation (LLP 0006, Start Without Foundation).

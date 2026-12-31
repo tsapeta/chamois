@@ -441,6 +441,8 @@ enum MachOBundleInjector {
     }
 
     static func inject(stubPath: String, payload: [UInt8], outputPath: String) throws {
+        // `chamois build app.js` writes `app`, which can be the name of a directory with files of the user.
+        if HostFiles.isDirectory(outputPath) { throw HostFileError(errno: 21, operation: "open", path: outputPath) }
         #if !canImport(MachO)
         // ELF (Linux) and PE (Windows): append an 8-byte-aligned overlay payload + 16-byte trailer.
         var stubData = try HostFiles.read(stubPath)
