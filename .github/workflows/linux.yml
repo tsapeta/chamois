@@ -25,7 +25,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     # Red Hat UBI 9 ships glibc 2.34, giving broad compatibility across modern Linux distros.
     container: swift:6.4.0-rhel-ubi9@sha256:802a003f1eacbca9c20664a8ba79621d13f4538c3d329e745b7f8d53c70604a3
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       MAX_GLIBC_VERSION: '2.34'
     strategy:
