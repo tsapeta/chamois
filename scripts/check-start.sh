@@ -13,18 +13,28 @@ if grep -E '/(Core)?Foundation\.framework/|/Security\.framework/|/Network\.frame
   exit 1
 fi
 
-# A library that the program links can load Foundation too.
-loaded="$(DYLD_PRINT_LIBRARIES=1 "$binary" --version 2>&1 | grep -c '/CoreFoundation$' || true)"
-if [[ "$loaded" != "0" ]]; then
-  echo "check-start.sh: $binary loads CoreFoundation at its start" >&2
-  exit 1
-fi
-
 directory="$(mktemp -d)"
 trap 'rm -r "$directory"' EXIT
+
+# A library that the program links can load Foundation too. The Swift standard library of older systems does this for each
+# Swift program, and the CLI cannot change that. So the check compares the CLI with an empty Swift program.
+loads_foundation() {
+  DYLD_PRINT_LIBRARIES=1 "$@" 2>&1 | grep -c '/CoreFoundation$' || true
+}
+if [[ "$(loads_foundation "$binary" --version)" != "0" ]]; then
+  echo 'print("")' > "$directory/empty.swift"
+  xcrun swiftc -O "$directory/empty.swift" -o "$directory/empty"
+  if [[ "$(loads_foundation "$directory/empty")" == "0" ]]; then
+    echo "check-start.sh: $binary loads CoreFoundation at its start, and an empty Swift program does not. The libraries before it:" >&2
+    DYLD_PRINT_LIBRARIES=1 "$binary" --version 2>&1 | sed -n '1,/\/CoreFoundation$/p' >&2
+    exit 1
+  fi
+  echo "check-start.sh: on macOS $(sw_vers -productVersion), an empty Swift program loads CoreFoundation too"
+fi
+
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=localhost -keyout "$directory/key.pem" -out "$directory/cert.pem" 2> /dev/null
 if ! "$binary" "$(dirname "$0")/check-frameworks.mjs" "$directory/cert.pem" "$directory/key.pem" > /dev/null; then
   echo "check-start.sh: a framework does not work in $binary" >&2
   exit 1
 fi
-echo "check-start.sh: $binary starts without Foundation"
+echo "check-start.sh: $binary does not load Foundation itself, and the frameworks work"

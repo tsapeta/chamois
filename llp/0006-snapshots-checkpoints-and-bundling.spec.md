@@ -72,4 +72,6 @@ On macOS, a program that links CoreFoundation loads about 480 more libraries at 
 - **Modules that import Foundation:** An overlay such as `Compression` imports Foundation, and then Swift can select a function of Foundation (such as `contains` of `StringProtocol`) in all files of the module, without an `import Foundation`. So the runtime targets must not import such modules: C code calls their functions (`Brotli.c`).
 - **The linker:** `Package.swift` lists the libraries of the CLI, and the linker ignores the libraries that the modules ask for. So a use of Foundation is an error of the linker in a release build. `scripts/check-start.sh <binary>` checks the finished program. CI and `scripts/prepare-npm.sh` run it. It also runs `scripts/check-frameworks.mjs`, which uses each framework, because `swift test` has the Foundation API and Objective-C code without optimizations.
 
+The gain depends on the version of the system. On macOS 27, `libswiftCore` does not need Foundation. In the runtime of iOS 26.4, `libswiftCore` links Foundation, and on macOS 26.7 the CLI still loads it. So `check-start.sh` accepts a loaded CoreFoundation only when an empty Swift program loads it too.
+
 Linux and Windows have no such cost, because the program contains the parts of Foundation that it uses. There the implementations of `IntlHost`, `HTTPTask`, and `ICURegExp` use Foundation.
