@@ -1173,8 +1173,10 @@ extension BytecodeModule {
     }
 
     /// Serializes this module with the given hashes, one for each function (`functionHashes()`).
+    /// Without hashes (an empty array) the file is smaller, and only AOT code of exactly this module
+    /// attaches to it, not AOT code of an older bundle.
     public func serialized(functionHashes hashes: [UInt64]) -> [UInt8] {
-        precondition(hashes.count == functions.count)
+        precondition(hashes.isEmpty || hashes.count == functions.count)
         let doneLocalAtom = atoms.firstIndex(of: "done").map { UInt32($0) } ?? UInt32.max
         let valueLocalAtom = atoms.firstIndex(of: "value").map { UInt32($0) } ?? UInt32.max
 

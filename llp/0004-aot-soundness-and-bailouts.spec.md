@@ -191,6 +191,7 @@ A `.chbc` file has one 64-bit hash for each function (the optional section `CHBC
 - **The hash does not depend on the rest of the module.** Indexes of tables and ids of functions are not in it. The code of other functions is not in it either: native code that has the body of a callee checks the function id of the callee before it runs that body.
 - **Names, source text, positions, and TypeScript type hints are not in it.** Native code reads the names and positions of the module that runs, and it checks the type hints (the `.chbc` file does not have them).
 - **Two functions can have the same hash.** They have the same code, so each can use the native code of the other.
+- **A file can leave the hashes out** (`--no-function-hashes`, `serialized(functionHashes: [])`). Hashes do not compress: they are 351,601 of the 4,353,990 bytes of a large React Native bundle after Brotli. Linked AOT code attaches to such a file only when it was compiled from exactly this module (`contentHash`, then `ChAotLinkInfo.sourceFunctions`). So the bundle inside an app never needs hashes. An over-the-air update needs them when the app has native code: without them, all its functions run in the interpreter. The default keeps the hashes, because the compiler does not know where the file goes.
 
 ## Linked AOT
 

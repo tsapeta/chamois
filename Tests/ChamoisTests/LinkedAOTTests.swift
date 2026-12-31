@@ -443,6 +443,26 @@ struct LinkedAOTTests {
         }
     }
 
+    @Test("a file without function hashes gets only the native code of exactly this module")
+    func withoutFunctionHashes() throws {
+        let old = "const f = (x) => x * 3 + 1, g = (x) => [f(x), f(x + 1)]; JSON.stringify(g(4));"
+        let oldModule = try JSCompiler.compile(old, moduleName: "bundle.js")
+        let newModule = try JSCompiler.compile(old + " JSON.stringify(g(5));", moduleName: "bundle.js")
+        let library = try Self.compile(oldModule)
+        for (module, hasHashes, expected, count) in [(oldModule, true, "[13,16]", 3), (oldModule, false, "[13,16]", 3),
+                                                     (newModule, true, "[16,19]", 2), (newModule, false, "[16,19]", 0)] {
+            for gcStress in [false, true] {
+                let bytes = hasHashes ? module.serialized() : module.serialized(functionHashes: [])
+                let vm = makeVM(gcStress ? 32_768 : 2 * 1024 * 1024, gcStress: gcStress)
+                let loaded = try vm.loadMappedModule(bytes.withUnsafeBytes { try MappedBytecodeImage(copying: $0) }, sourceURL: "bundle.js")
+                try vm.registerAOTModule(library.modulePointer, for: loaded)
+                #expect(vm.aotFunctionCount(for: loaded) == count, "hashes: \(hasHashes)")
+                #expect(vm.readString(try vm.run(loaded)) == expected)
+            }
+        }
+        withExtendedLifetime(library) {}
+    }
+
     @Test("functions that ran before keep their entries, and an in-memory module gives an error")
     func attachment() throws {
         let module = try JSCompiler.compile("""

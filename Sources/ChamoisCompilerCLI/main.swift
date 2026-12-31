@@ -7,11 +7,15 @@ import Foundation
 //
 //     chamoisc <input.js|ts|jsx|tsx> -o <output.chbc> [--module-name <name>] [--ts|--jsx|--tsx]
 //              [--source-map <output.map>] [--source-name <name>] [--strip-debug] [--keep-source-text]
+//              [--no-function-hashes]
 //
 // The bytecode file has a debug section with the source position of each statement, so stack
 // traces give `file:line:column` of the input file. `--strip-debug` leaves the section out for a
-// smaller file; stack traces then give code addresses (`address at file:1:column`), and the
-// source map from `--source-map` maps them to the input file.
+// smaller file; stack traces then give code addresses as columns of line 1 (`file:1:column`), and
+// the source map from `--source-map` maps them to the input file.
+//
+// With the function hashes in the file, the AOT code of an older bundle finds its functions in this one
+// (over-the-air updates). Other files do not need them: `--no-function-hashes` leaves them out.
 //
 // The file does not have the source text of the functions, so `String(function)` gives
 // `function name() { [native code] }`. `--keep-source-text` puts the text into the file.
@@ -30,7 +34,8 @@ var sourceMapPath: String?
 var sourceName: String?
 var stripDebug = false
 var keepSourceText = false
-let usage = "usage: chamoisc <input.js|ts|jsx|tsx> -o <output.chbc> [--module-name <name>] [--ts|--jsx|--tsx] [--source-map <output.map>] [--source-name <name>] [--strip-debug] [--keep-source-text]"
+var functionHashes = true
+let usage = "usage: chamoisc <input.js|ts|jsx|tsx> -o <output.chbc> [--module-name <name>] [--ts|--jsx|--tsx] [--source-map <output.map>] [--source-name <name>] [--strip-debug] [--keep-source-text] [--no-function-hashes]"
 var args = CommandLine.arguments.dropFirst()
 while let arg = args.popFirst() {
     switch arg {
@@ -63,6 +68,8 @@ while let arg = args.popFirst() {
         stripDebug = true
     case "--keep-source-text":
         keepSourceText = true
+    case "--no-function-hashes":
+        functionHashes = false
     case "-h", "--help":
         print(usage)
         ChamoisPlatform.exitProcess(0)
@@ -90,7 +97,7 @@ do {
     }
     var shipped = stripDebug ? module.withoutSourcePositions() : module
     if !keepSourceText { shipped = shipped.withoutSourceText() }
-    try Data(shipped.serialized()).write(to: URL(fileURLWithPath: output))
+    try Data(functionHashes ? shipped.serialized() : shipped.serialized(functionHashes: [])).write(to: URL(fileURLWithPath: output))
 } catch {
     fail("\(input): \(error)")
 }

@@ -279,6 +279,7 @@ Error: x
 ```
 
 - `chamoisc app.js -o app.chbc --source-map app.chbc.map --strip-debug` writes the bytecode without positions and a Source Map (revision 3). A frame of stripped code prints a code address (`at f (address at app.chbc:1:42)`), in the form that Hermes symbolication tools read.
+- `--no-function-hashes` leaves out the function hashes (8 bytes for each function, which do not compress). Only an over-the-air update of an app with AOT code needs them: the AOT code of the older bundle finds its functions with them.
 - The `.chbc` files of `chamoisc` and `chamois compile` do not contain the source text of the functions, so `String(function)` returns `function name() { [native code] }` there. `--keep-source-text` puts the text into the file.
 - CPU profiles (`--profile-out`, `Profiler` domain) and debugger call frames report the same lines and columns.
 - Frames of code that runs as C11 AOT or JIT code have the function name but no line and column.

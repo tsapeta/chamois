@@ -123,6 +123,14 @@ struct FunctionHashTests {
         #expect(read.functionHashes() == hashes)
         #expect(read.serialized() == data)
 
+        // The writer can leave the section out. All other bytes are the same, except the checksum.
+        let small = module.serialized(functionHashes: [])
+        #expect(small.count == data.count - hashes.count * 8 - 16)
+        #expect(small.dropLast(8).elementsEqual(data.prefix(small.count - 8)))
+        let smallImage = try small.withUnsafeBytes { try MappedBytecodeImage(copying: $0) }
+        #expect(smallImage.functionHashesPtr == nil && smallImage.hasDebugLocals == debug)
+        #expect(try smallImage.materializeBytecodeModule().serialized() == data)
+
         // A reader that does not find the section, or finds a section of a different size, works without it.
         let offset = data.count - 8 - hashes.count * 8 - 16
         #expect(data[offset..<offset + 8].elementsEqual("CHBCFNH\u{1}".utf8))

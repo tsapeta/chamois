@@ -66,6 +66,7 @@ Options:
   --source-map <path>    With `compile`: write a source map from code addresses to source positions
   --source-name <name>   With `compile`: the source file name in the source map (default: input file name)
   --strip-debug          With `compile`: leave the source positions out of the .chbc file
+  --no-function-hashes   With `compile`: leave out the hashes that AOT code of an older bundle needs (updates)
   --keep-source-text     With `compile`: put the source text into the .chbc file, for `String(function)`
   --stub <path>          Custom chamois binary stub for `build`
   --profile              Enable CPU profiler and print hot functions + PGO AOT recommendations
@@ -111,6 +112,7 @@ struct CLIOptions {
     var sourceMapPath: String?
     var sourceName: String?
     var stripDebug = false
+    var functionHashes = true
     var keepSourceText = false
     var stubPath: String?
     var profile = false
@@ -1093,7 +1095,8 @@ private func runCompile(inputPath: String, outputPath: String, options: CLIOptio
     }
     var shipped = options.stripDebug ? module.withoutSourcePositions() : module
     if !options.keepSourceText { shipped = shipped.withoutSourceText() }
-    try HostFiles.write(shipped.serialized(), to: outputPath)
+    // @ref LLP 0004#function-hashes -- without hashes, only AOT code of exactly this module attaches
+    try HostFiles.write(options.functionHashes ? shipped.serialized() : shipped.serialized(functionHashes: []), to: outputPath)
 }
 
 private func loadOrCompileBytecode(inputPath: String, options: CLIOptions) throws -> BytecodeModule {
@@ -1344,6 +1347,8 @@ private func parseArguments(_ rawArgs: [String]) -> (Command, CLIOptions) {
             options.sourceName = name
         case "--strip-debug":
             options.stripDebug = true
+        case "--no-function-hashes":
+            options.functionHashes = false
         case "--keep-source-text":
             options.keepSourceText = true
         case "--stub":
