@@ -15903,7 +15903,18 @@ struct ChamoisTests {
         }
         #expect(sawPendingErr)
 
-        // 2. Synchronous JSVM.awaitPromise + createPromise + AOT UBSan + gcStress
+        // 2. Synchronous JSVM.awaitPromise + createPromise + AOT UBSan + gcStress. It blocks its thread, so it must not use a
+        // thread of the Swift pool: the tasks of the promises need these threads.
+        let (value, hasRunGC) = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Double?, Bool), any Error>) in
+            Thread.detachNewThread {
+                continuation.resume(with: Result { try Self.awaitPromisesSynchronously() })
+            }
+        }
+        #expect(value == 122.0)
+        #expect(hasRunGC)
+    }
+
+    private static func awaitPromisesSynchronously() throws -> (Double?, Bool) {
         let aotVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
         aotVm.heap.gcStress = true
         _ = try aotVm.installEventLoop()
@@ -15929,8 +15940,7 @@ struct ChamoisTests {
         let resolvedVal = try withExtendedLifetime(aotLib) {
             try aotVm.awaitPromise(aotPromise)
         }
-        #expect(resolvedVal.asNumber == 122.0)
-        #expect(aotVm.heap.minorGCs > 5)
+        return (resolvedVal.asNumber, aotVm.heap.minorGCs > 5)
     }
 
     @Test("Opt-in Web globals (atob/btoa, TextEncoder/TextDecoder, structuredClone, crypto, URL/URLSearchParams, Headers/Request/Response/fetch) pass interpreter, AOT UBSan, gcStress, and CLI")

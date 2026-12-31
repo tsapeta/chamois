@@ -777,6 +777,9 @@ public extension JSVM {
 
     /// Synchronously drives microtasks, timers, and the event loop until `val` settles.
     ///
+    /// The call blocks its thread. Do not call it in an `async` function: the Swift tasks that the promise waits for can need
+    /// this thread. Use `LockedJSVM.awaitPromise` there.
+    ///
     /// - If `val` is not a Promise (nor a thenable), returns `val` directly.
     /// - If `val` fulfills, returns the fulfilled `JSValue`.
     /// - If `val` rejects, throws `VMError.jsException(...)`.
