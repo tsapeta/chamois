@@ -1712,6 +1712,17 @@ int64_t ch_fd_write(int32_t fd, const void *buf, size_t len, int32_t *outErrno) 
     }
 #if defined(_WIN32)
     unsigned int toWrite = len > 0x7fffffffu ? 0x7fffffffu : (unsigned int)len;
+    /* The C library adds a carriage return to each line feed on the standard streams. The bytes must stay as they are. */
+    if (fd == 1 || fd == 2) {
+        const HANDLE handle = (HANDLE)_get_osfhandle(fd);
+        DWORD written = 0;
+        if (handle != INVALID_HANDLE_VALUE && WriteFile(handle, buf, toWrite, &written, NULL)) {
+            if (outErrno) *outErrno = 0;
+            return (int64_t)written;
+        }
+        if (outErrno) *outErrno = handle == INVALID_HANDLE_VALUE ? EBADF : GetLastError() == ERROR_NO_DATA || GetLastError() == ERROR_BROKEN_PIPE ? EPIPE : EIO;
+        return -1;
+    }
     int n = _write(fd, buf, toWrite);
     if (n < 0) {
         if (outErrno) *outErrno = errno;
