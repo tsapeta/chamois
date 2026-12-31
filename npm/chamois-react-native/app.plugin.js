@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { CodeGenerator, createRunOncePlugin, withAppDelegate, withDangerousMod } = require('expo/config-plugins');
 
+const { setExportCompiler } = require('./lib/exportCompiler');
 const { checkRuntimeVersion } = require('./lib/runtimeVersion');
 const pkg = require('./package.json');
 
@@ -49,8 +50,7 @@ function withBytecodeCompiler(config) {
 
 function withChamois(config) {
   checkRuntimeVersion(config);
-  // Expo reads the app config in the process of `expo export` (also in EAS Update) before it makes the bytecode.
-  process.env.REACT_NATIVE_OVERRIDE_HERMES_DIR ??= path.join(__dirname, 'tools');
+  setExportCompiler();
   return withBytecodeCompiler(withRuntimeFactory(config));
 }
 

@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 
+const { setExportCompiler } = require('../lib/exportCompiler');
 const { detectPlatform, parseArguments } = require('../lib/hermesc');
 const { checkRuntimeVersion } = require('../lib/runtimeVersion');
 
@@ -55,4 +56,18 @@ test('only a runtime version that changes with the engine is accepted', () => {
     { runtimeVersion: { policy: 'sdkVersion' } },
     { runtimeVersion: { policy: 'fingerprint' }, ios: { runtimeVersion: '2' } },
   ]) assert.throws(() => checkRuntimeVersion(config), /"policy": "fingerprint"/);
+});
+
+test('only the commands that make bytecode get the variable for the compiler', () => {
+  const variable = (argv, env = {}) => {
+    setExportCompiler(['node', '/app/node_modules/.bin/expo', ...argv], env);
+    return env.REACT_NATIVE_OVERRIDE_HERMES_DIR;
+  };
+  const tools = path.join(__dirname, '..', 'tools');
+  assert.equal(variable(['export', '--platform', 'ios']), tools);
+  assert.equal(variable(['export:embed', '--bytecode', 'true']), tools);
+  assert.ok(fs.existsSync(path.join(tools, 'build', 'bin', 'hermesc')));
+  // These commands start `pod install`, and the pod `hermes-engine` builds Hermes from source when the variable exists.
+  for (const argv of [['prebuild', '--clean'], ['run:ios'], ['start'], ['config', '--type', 'introspect'], []]) assert.equal(variable(argv), undefined);
+  assert.equal(variable(['export'], { REACT_NATIVE_OVERRIDE_HERMES_DIR: '/hermes' }), '/hermes');
 });

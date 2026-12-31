@@ -413,7 +413,7 @@ fi
 # Files that the npm package for React Native must have. `npm pack` leaves out missing files without an error.
 RN_FILES=(
   Package.swift ChamoisReactNative.podspec app.plugin.js LICENSE README.md
-  bin/hermesc tools/build/bin/hermesc lib/hermesc.js lib/runtimeVersion.js
+  bin/hermesc tools/build/bin/hermesc lib/exportCompiler.js lib/hermesc.js lib/runtimeVersion.js
   ios/ChamoisJSIRuntime.cpp ios/ChamoisRuntimeFactory.cpp ios/include/ChamoisJSIRuntime.h ios/include/ChamoisRuntimeFactory.h
   ios/include/ChamoisJSIBridge.h ios/include/DispatchABI.h ios/include/module.modulemap
   ios/ChamoisEngine.xcframework/Info.plist
