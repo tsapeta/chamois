@@ -137,7 +137,7 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `GcBenchSuite.swift`: GC pause and old-generation growth benchmark (`--gc`, optional `--filter`, `--nursery-mb`, `--old-mb`, `--max-old-mb`, `--jit`).
 - `Sources/ChamoisTest262/main.swift`: Parallel Test262 conformance runner (`--suite`, `--filter`, `--exclude`, `--failures`, `--samples`, `--aot`, `--aot-linked`, `--mapped`, `--jit`, `--fuel`, `--nursery-kb`, `--vm new|fork|snapshot`, `--expect-failures`, `--write-failures`, `--debug-statements`, `--debug-hook`).
 - `Tests/test262-expected-failures.txt`: The Test262 tests that fail now. The CI gate fails when a different test fails, or when a test of the list passes (then remove it from the list).
-- `npm/chamois-react-native/`: The package `@chamois/react-native`, which puts Chamois into React Native and Expo apps for iOS (`LLP 0008#one-library-for-react-native`). It is not published.
+- `npm/chamois-react-native/`: The package `@chamois/react-native`, which puts Chamois into React Native and Expo apps for iOS (`LLP 0008#one-library-for-react-native`).
   - `app.plugin.js`: The config plugin for Expo: the runtime factory in `AppDelegate.swift`, the bytecode compiler, and the check of the runtime version of updates.
   - `lib/hermesc.js`: Accepts the options of `hermesc` and makes Chamois bytecode for iOS. `bin/hermesc` is for Xcode, and `tools/build/bin/hermesc` is for `expo export`.
   - `ChamoisReactNative.podspec` + `Package.swift`: The same two parts for CocoaPods and for Swift packages.

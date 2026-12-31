@@ -85,6 +85,33 @@ jobs:
           path: dist/chamois-v${{ needs.resolve-version.outputs.version }}-darwin-arm64.tar.gz
           if-no-files-found: error
 
+  build-react-native:
+    name: Build the engine for React Native (iOS)
+    needs: resolve-version
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "${GITHUB_SHA}" || git fetch --depth 1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Build and archive
+        run: |
+          ./scripts/prepare-react-native.sh --archive dist
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: chamois-v${{ needs.resolve-version.outputs.version }}-react-native
+          path: dist/chamois-v${{ needs.resolve-version.outputs.version }}-react-native.tar.gz
+          if-no-files-found: error
+
   build-linux:
     name: Build Linux (${{ matrix.arch }})
     needs: resolve-version
@@ -325,7 +352,7 @@ jobs:
 
   publish-npm:
     name: Stage, verify & publish npm packages
-    needs: [resolve-version, build-macos, verify-linux, verify-windows]
+    needs: [resolve-version, build-macos, build-react-native, verify-linux, verify-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -380,7 +407,7 @@ jobs:
 
   github-release:
     name: Create GitHub Release
-    needs: [resolve-version, build-macos, verify-linux, verify-windows]
+    needs: [resolve-version, build-macos, build-react-native, verify-linux, verify-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:

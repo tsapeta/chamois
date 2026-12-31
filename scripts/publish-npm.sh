@@ -11,6 +11,7 @@ GH_RELEASE_TAG=""
 USE_GH_RELEASE=0
 PLATFORMS_CSV=""
 INCLUDE_ROOT=1
+INCLUDE_RN=1
 STAGE_ONLY=0
 SMOKE_TEST=0
 DRY_RUN=0
@@ -28,7 +29,12 @@ Stages, verifies, smoke-tests, and publishes the cross-platform Chamois npm pack
   - @chamois/linux-arm64
   - @chamois/win32-x64
   - @chamois/win32-arm64
-  - chamois (meta-package with optionalDependencies, published last)
+  - chamois (meta-package with optionalDependencies, published after the platforms)
+  - @chamois/react-native (needs `chamois`, published last)
+
+npm accepts Trusted Publishing only for packages that exist, so CI skips a package that npm does not
+know yet. Publish its first version from a computer after `npm login`:
+  ./scripts/publish-npm.sh --from-github-release
 
 Options:
   --bump <ver>                 Bump version across Swift CLI and all 7 npm manifests
@@ -38,6 +44,7 @@ Options:
   --platforms <csv>            Comma-separated subset of platforms
                                (default: darwin-arm64,linux-x64,linux-arm64,win32-x64,win32-arm64)
   --no-root                    Skip packing and publishing the root `chamois` package
+  --no-react-native            Skip packing and publishing `@chamois/react-native`
   --stage-only                 Stage and verify packages without running `npm publish`
   --smoke-test                 Pack tarballs, check contents, and test installing the host platform
   --dry-run                    Run all checks and `npm publish --dry-run` without uploading
@@ -92,6 +99,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-root)
       INCLUDE_ROOT=0
+      shift
+      ;;
+    --no-react-native)
+      INCLUDE_RN=0
       shift
       ;;
     --stage-only)
@@ -301,6 +312,9 @@ if [[ "$USE_GH_RELEASE" -eq 1 ]]; then
       DL_ARGS+=(-p "chamois-v${VERSION}-${p}.tar.gz")
     fi
   done
+  if [[ "$INCLUDE_RN" -eq 1 ]]; then
+    DL_ARGS+=(-p "chamois-v${VERSION}-react-native.tar.gz")
+  fi
   gh release download "$GH_RELEASE_TAG" "${DL_ARGS[@]}" --dir "$ARCHIVES_DIR" --clobber
 fi
 
@@ -381,6 +395,37 @@ if [[ -n "$ARCHIVES_DIR" ]]; then
     fi
     cp "${headers[@]}" "$pkg_dir/include/"
     cp "$ROOT/LICENSE" "$pkg_dir/LICENSE"
+  done
+
+  if [[ "$INCLUDE_RN" -eq 1 ]]; then
+    archive="$ARCHIVES_DIR/chamois-v${VERSION}-react-native.tar.gz"
+    if [[ ! -f "$archive" ]]; then
+      echo "publish-npm.sh: missing archive $archive" >&2
+      exit 1
+    fi
+    tar -xzf "$archive" -C "$WORK_TMP"
+    rm -rf "$ROOT/npm/chamois-react-native/ios"
+    cp -R "$WORK_TMP/chamois-v${VERSION}-react-native/ios" "$ROOT/npm/chamois-react-native/ios"
+    echo "    Staged @chamois/react-native: ios/"
+  fi
+fi
+
+# Files that the npm package for React Native must have. `npm pack` leaves out missing files without an error.
+RN_FILES=(
+  Package.swift ChamoisReactNative.podspec app.plugin.js LICENSE README.md
+  bin/hermesc tools/build/bin/hermesc lib/hermesc.js lib/runtimeVersion.js
+  ios/ChamoisJSIRuntime.cpp ios/ChamoisRuntimeFactory.cpp ios/include/ChamoisJSIRuntime.h ios/include/ChamoisRuntimeFactory.h
+  ios/include/ChamoisJSIBridge.h ios/include/DispatchABI.h ios/include/module.modulemap
+  ios/ChamoisEngine.xcframework/Info.plist
+  ios/ChamoisEngine.xcframework/ios-arm64/libChamoisEngine.a
+  ios/ChamoisEngine.xcframework/ios-arm64_x86_64-simulator/libChamoisEngine.a
+)
+if [[ "$INCLUDE_RN" -eq 1 ]]; then
+  for file in "${RN_FILES[@]}"; do
+    if [[ ! -s "$ROOT/npm/chamois-react-native/$file" ]]; then
+      echo "publish-npm.sh: npm/chamois-react-native/$file is missing. Run scripts/prepare-react-native.sh or pass --no-react-native" >&2
+      exit 1
+    fi
   done
 fi
 
@@ -532,6 +577,16 @@ if [[ "$SMOKE_TEST" -eq 1 ]]; then
     echo "    Packed $main_name ($main_bytes bytes)"
   fi
 
+  if [[ "$INCLUDE_RN" -eq 1 ]]; then
+    rn_name="$(cd "$ROOT/npm/chamois-react-native" && npm pack --silent --pack-destination "$PACK_DIR" | tail -n 1)"
+    files="$(tar -tzf "$PACK_DIR/$rn_name")"
+    for file in "${RN_FILES[@]}"; do
+      grep -qx "package/$file" <<< "$files" || { echo "publish-npm.sh: $file is not in $rn_name" >&2; exit 1; }
+    done
+    node --test "$ROOT/npm/chamois-react-native/test/" > /dev/null || { echo "publish-npm.sh: the tests of npm/chamois-react-native failed" >&2; exit 1; }
+    echo "    Packed $rn_name ($(node -p "require('node:fs').statSync(process.argv[1]).size" "$PACK_DIR/$rn_name") bytes)"
+  fi
+
   if [[ -n "$HOST_TGZ" && -n "$MAIN_TGZ" ]]; then
     echo "==> Running isolated consumer install smoke test on $HOST_PLATFORM..."
     TEST_DIR="$WORK_TMP/consumer"
@@ -645,6 +700,9 @@ done
 if [[ "$INCLUDE_ROOT" -eq 1 ]]; then
   PUBLISH_DIRS+=("npm/chamois")
 fi
+if [[ "$INCLUDE_RN" -eq 1 ]]; then
+  PUBLISH_DIRS+=("npm/chamois-react-native")
+fi
 
 PUBLISH_FLAGS=(--access public --tag "$DIST_TAG")
 if [[ "$PROVENANCE" == "1" ]]; then
@@ -669,6 +727,10 @@ for rel_dir in "${PUBLISH_DIRS[@]}"; do
     else
       echo "    ${name}@${VERSION} is already published on npm; skipping."
     fi
+    continue
+  fi
+  if [[ "${GITHUB_ACTIONS:-}" == "true" && "$DRY_RUN" -eq 0 && -z "${NPM_TOKEN:-}" ]] && npm view "$name" version 2>&1 | grep -q E404; then
+    echo "::warning::${name} is not on npm yet. Publish its first version from a computer: npm login && ./scripts/publish-npm.sh --from-github-release v${VERSION}"
     continue
   fi
   echo "    Publishing ${name}@${VERSION}..."
