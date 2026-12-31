@@ -30,17 +30,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - shard: core 1/2
-            filter_args: --filter '^ChamoisTests\.ChamoisTests/[^tT]'
+          - shard: core
+            filter_args: --filter '^ChamoisTests\.ChamoisTests/'
             check_refs: true
-          - shard: core 2/2
-            filter_args: --filter '^ChamoisTests\.ChamoisTests/[tT]'
+          - shard: suites A-G
+            filter_args: --filter '^ChamoisTests\.[A-G]' --skip '^ChamoisTests\.ChamoisTests/'
             check_refs: false
-          - shard: suites A-H
-            filter_args: --filter '^ChamoisTests\.[A-H]' --skip '^ChamoisTests\.ChamoisTests/'
+          - shard: suites H-O
+            filter_args: --filter '^ChamoisTests\.[H-O]'
             check_refs: false
-          - shard: suites I-Z
-            filter_args: --skip '^ChamoisTests\.[A-H]'
+          - shard: suites P-Z
+            filter_args: --skip '^ChamoisTests\.[A-O]'
             check_refs: false
     steps:
       - name: Checkout
