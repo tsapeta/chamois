@@ -583,7 +583,8 @@ if [[ "$SMOKE_TEST" -eq 1 ]]; then
     for file in "${RN_FILES[@]}"; do
       grep -qx "package/$file" <<< "$files" || { echo "publish-npm.sh: $file is not in $rn_name" >&2; exit 1; }
     done
-    node --test "$ROOT/npm/chamois-react-native/test/" > /dev/null || { echo "publish-npm.sh: the tests of npm/chamois-react-native failed" >&2; exit 1; }
+    node --test "$ROOT/npm/chamois-react-native/test/package.test.js" > "$WORK_TMP/rn-test.log" 2>&1 \
+      || { cat "$WORK_TMP/rn-test.log" >&2; echo "publish-npm.sh: the tests of npm/chamois-react-native failed" >&2; exit 1; }
     echo "    Packed $rn_name ($(node -p "require('node:fs').statSync(process.argv[1]).size" "$PACK_DIR/$rn_name") bytes)"
   fi
 
@@ -729,7 +730,8 @@ for rel_dir in "${PUBLISH_DIRS[@]}"; do
     fi
     continue
   fi
-  if [[ "${GITHUB_ACTIONS:-}" == "true" && "$DRY_RUN" -eq 0 && -z "${NPM_TOKEN:-}" ]] && npm view "$name" version 2>&1 | grep -q E404; then
+  registry_info="$(npm view "$name" version 2>&1 || true)"
+  if [[ "${GITHUB_ACTIONS:-}" == "true" && "$DRY_RUN" -eq 0 && -z "${NPM_TOKEN:-}" && "$registry_info" == *E404* ]]; then
     echo "::warning::${name} is not on npm yet. Publish its first version from a computer: npm login && ./scripts/publish-npm.sh --from-github-release v${VERSION}"
     continue
   fi
