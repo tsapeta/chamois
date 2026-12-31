@@ -925,6 +925,17 @@ extension JSVM {
             vm.syncToC()
         } }
 
+        ops.holdPrototypes = { state, protoOff in
+            recoverVM(state)._withUnsafeGuaranteedRef { $0.markProtoChainInPIC(protoOff) }
+        }
+
+        ops.moduleAtom = { state, fnId, atomIdx in
+            recoverVM(state)._withUnsafeGuaranteedRef { vm in
+                guard let (module, _) = vm.resolveFunctionCode(fnId), Int(atomIdx) < module.atomCount else { return 0 }
+                return vm.resolveModuleAtomLocked(module, localAtomId: Int(atomIdx))
+            }
+        }
+
         ops.prepareFunc = { state, fnId, warm in recoverVM(state)._withUnsafeGuaranteedRef { vm in
             vm.syncFromC()
             vm.hasPendingJSException = false

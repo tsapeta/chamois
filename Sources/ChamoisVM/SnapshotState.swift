@@ -983,6 +983,7 @@ extension JSVM {
         if let buf = statePtr.pointee.shapeViewCache {
             memset(buf, 0, Int(CH_SHAPE_VIEW_CACHE_SIZE) * MemoryLayout<ChShapeViewEntry>.stride)
         }
+        chamois_trees_free(statePtr)
         statePtr.pointee.nurserySettled = 0
 
         let zeroTuple: (UnsafeMutableRawPointer, Int) -> Void = { ptr, size in

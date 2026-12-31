@@ -2209,6 +2209,7 @@ public final class JSVM: GCRootVisitor {
             statePtr.pointee.shapeViewCache = nil
             free(buf)
         }
+        chamois_trees_free(statePtr)
         fastGetterBuf.deallocate()
         fastSetterBuf.deallocate()
         if funcMetaMmapBytes > 0 {
@@ -4287,6 +4288,8 @@ public final class JSVM: GCRootVisitor {
                 throw VMError.aotMismatch("Function count mismatch")
             }
             guard let fnTable = aotMod.pointee.functions else { return }
+            // The tables of an older library for this module: the new one can have other tables at the same address.
+            chamois_trees_free(statePtr)
             let regFnTable = aotMod.pointee.regFunctions
             if regFnTable != nil {
                 ensureFuncAotRegFnsCapacity(funcMetaCap)

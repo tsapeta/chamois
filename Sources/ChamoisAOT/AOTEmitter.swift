@@ -15,6 +15,10 @@ public struct AOTEmitOptions: Sendable {
     /// when an update changed other functions (`LinkedModule`). When `false`, it attaches only to the
     /// whole module that was compiled, which can also be an in-memory `BytecodeModule`.
     public var linked: Bool
+    /// False leaves out the call trees, for tests that compare the code with and without them.
+    var callTrees = true
+    /// The runs of call trees leave them at each of their checks, for tests of the exits.
+    var testsCallTreeExits = false
 
     public init(
         symbolPrefix: String = "chamois_aot",
@@ -135,6 +139,7 @@ public enum AOTEmitter {
         if options.sizeMode {
             out += "#define CH_AOT_SIZE_MODE 1\n"
         }
+        if options.testsCallTreeExits { out += "#define CH_TREE_TESTS_EXITS 1\n" }
         out += "#include \"DispatchABI.h\"\n\n"
 
         // Analyze static callee hints before FastLeaf so Pass-2 nested inline leaves and
@@ -272,6 +277,10 @@ public enum AOTEmitter {
             upvalCandidates: calleeHints.upvalCandidates
         )
 
+        let trees = options.sizeMode || !options.callTrees
+            ? [:]
+            : CallTreeBuilder.trees(of: module, compiled: compiled, closureTargets: closureTargets, prefix: prefix)
+
         // Forward declarations (mark large functions CH_NOINLINE in multi-function bundles so
         // Clang inlines small constructors/helpers at devirtualized sites without compile bloat)
         let isLargeBundle = nf > 32
@@ -341,37 +350,50 @@ public enum AOTEmitter {
                 funcsOut += "#endif\n#if CH_AOT_IN_PART(\(partCount))\n\n"
                 partCount += 1
             }
-            emitFunction(
-                module.functions[id],
-                fnId: id,
-                module: module,
-                closureTargets: closureTargets,
-                prefix: prefix,
-                isLargeBundle: isLargeBundle,
-                compiled: compiled,
-                regEntryKind: regEntryKinds[id],
-                regEntryMask: regEntryMask,
-                reg6EntryMask: reg6EntryMask,
-                liveMaskSafe: liveMaskSafe,
-                unboxedSpecs: unboxedSpecs,
-                inlineLeaves: activeInlineLeaves,
-                inlineLeavesById: inlineLeavesById,
-                ctorLeavesById: ctorLeavesById,
-                forwardingWrappers: forwardingWrappers,
-                calleeHints: calleeHints,
-                plannedLayouts: plannedLayouts,
-                sraModule: sraModule,
-                sunkArgCallees: sunkArgCallees,
-                sunkLoops: activeSunkLoops,
-                usedInlineLeafIds: &usedInlineLeafIds,
-                usedCtorLeafIds: &usedCtorLeafIds,
-                usedInitLeafIds: &usedInitLeafIds,
-                usedForwardingWrapperIds: &usedForwardingWrapperIds,
-                usedSunkArgCalleeIds: &usedSunkArgCalleeIds,
-                usedSraLeafIds: &usedSraLeafIds,
-                usedSraLayoutIds: &usedSraLayoutIds,
-                into: &funcsOut
-            )
+            let start = funcsOut.utf8.count
+            var ownTrees = trees[id] ?? []
+            while true {
+                let calledTrees = emitFunction(
+                    module.functions[id],
+                    fnId: id,
+                    trees: ownTrees,
+                    module: module,
+                    closureTargets: closureTargets,
+                    prefix: prefix,
+                    isLargeBundle: isLargeBundle,
+                    compiled: compiled,
+                    regEntryKind: regEntryKinds[id],
+                    regEntryMask: regEntryMask,
+                    reg6EntryMask: reg6EntryMask,
+                    liveMaskSafe: liveMaskSafe,
+                    unboxedSpecs: unboxedSpecs,
+                    inlineLeaves: activeInlineLeaves,
+                    inlineLeavesById: inlineLeavesById,
+                    ctorLeavesById: ctorLeavesById,
+                    forwardingWrappers: forwardingWrappers,
+                    calleeHints: calleeHints,
+                    plannedLayouts: plannedLayouts,
+                    sraModule: sraModule,
+                    sunkArgCallees: sunkArgCallees,
+                    sunkLoops: activeSunkLoops,
+                    usedInlineLeafIds: &usedInlineLeafIds,
+                    usedCtorLeafIds: &usedCtorLeafIds,
+                    usedInitLeafIds: &usedInitLeafIds,
+                    usedForwardingWrapperIds: &usedForwardingWrapperIds,
+                    usedSunkArgCalleeIds: &usedSunkArgCalleeIds,
+                    usedSraLeafIds: &usedSraLeafIds,
+                    usedSraLayoutIds: &usedSraLayoutIds,
+                    into: &funcsOut
+                )
+                if let calledTrees {
+                    let code = ownTrees.filter { calledTrees.contains($0.startPc) }.map(\.code).joined()
+                    if !code.isEmpty { funcsOut.insert(contentsOf: code, at: funcsOut.utf8.index(funcsOut.startIndex, offsetBy: start)) }
+                    break
+                }
+                // A pass joined instructions around a label that a tree needs: the function has no trees.
+                funcsOut.removeSubrange(funcsOut.utf8.index(funcsOut.startIndex, offsetBy: start)...)
+                ownTrees = []
+            }
         }
 
         // Pull transitive SRA helper & layout dependencies before constructor/wrapper pulling.
@@ -1155,9 +1177,12 @@ public enum AOTEmitter {
         if isList { lists.insert(ins.a) } else { lists.remove(ins.a) }
     }
 
+    /// Writes the C function of a function, and returns the start of each tree that it calls. The result is nil when the code does not have
+    /// the labels that these trees need.
     private static func emitFunction(
         _ fn: FunctionBytecode,
         fnId: Int,
+        trees: [CallTreeBuilder.Tree],
         module: BytecodeModule,
         closureTargets: ClosureTargets,
         prefix: String,
@@ -1185,7 +1210,7 @@ public enum AOTEmitter {
         usedSraLeafIds: inout Set<Int>,
         usedSraLayoutIds: inout Set<Int>,
         into out: inout String
-    ) {
+    ) -> Set<Int>? {
         let nregs = Int(fn.numRegs)
         // Discover jump targets & try catch targets before scalar-register sizing so collapsed
         // string-switch chains don't penalize effective code size.
@@ -1235,6 +1260,7 @@ public enum AOTEmitter {
             }
             scan += Int(ch_insn_word_count(w))
         }
+        var writtenLabels: Set<Int> = [], calledTrees: Set<Int> = []
         let decodedInsts = decodeInstructions(fn.code)
         // The reads of methods for tail calls (`joinMethodTailCalls`).
         let methodReadPcs = Set(decodedInsts.lazy.filter { $0.op == UInt32(CH_OP_TAIL_CALL.rawValue) }.compactMap(\.methodPc))
@@ -1245,7 +1271,7 @@ public enum AOTEmitter {
         let rawStringSwitchChains = detectStringSwitchChains(
             insts: decodedInsts,
             strings: module.strings,
-            labelPcs: labelPcs,
+            labelPcs: labelPcs.union(trees.lazy.flatMap(\.labels)),
             catchPcs: catchPcs
         )
         let stringSwitchSavedWords = rawStringSwitchChains.values.reduce(0) { $0 + ($1.endPc - $1.startPc) }
@@ -1390,6 +1416,7 @@ public enum AOTEmitter {
         if let unboxedSpec {
             UnboxedNumOpt.emitEntryGuard(unboxedSpec, prefix: prefix, into: &out)
         }
+        for tree in trees { out += "    uint32_t _noTree_\(tree.startPc) = 0u; (void)_noTree_\(tree.startPc);\n" }
 
         // Entry-guarded TypeScript `: number` parameter hints -> seed KnownNum dataflow.
         // If an untyped JS caller passes a non-number, fall back immediately to the C interpreter
@@ -1600,6 +1627,15 @@ public enum AOTEmitter {
             )
             allocLoops.merge(capturedLoops) { old, _ in old }
         }
+        // The other loop passes come first: the labels of a tree must not keep them from a loop.
+        let trees = trees.filter { tree in
+            let pc = tree.startPc
+            return specializedLoops[pc] == nil && allocLoops[pc] == nil && gridStencils[pc] == nil && arrayLoops[pc] == nil &&
+                objLoops[pc] == nil && ptrLoops[pc] == nil
+        }
+        // What the function knows about values is also true after a tree, so that these labels keep the hints about calls.
+        let treeOnlyPcs = Set(trees.flatMap(\.labels)).subtracting(labelPcs)
+        labelPcs.formUnion(treeOnlyPcs)
 
         // Detect sunk-result + lazy-arg callsites (zero wrapper allocation, skip dead path concat)
         let sunkCallSites: [Int: SunkCallSite] = (useFullScalarRegs && (inlineLeaves.contains { $0.supportsSunkFastPath } || !sunkLoops.isEmpty))
@@ -1687,7 +1723,7 @@ public enum AOTEmitter {
         var getPropClosureHintAtPc: Set<Int> = []
         var callMethodClosureHintAtPc: Set<Int> = []
         for ins in decodedInsts {
-            if labelPcs.contains(ins.pc) && !fusedOnlyExitPcs.contains(ins.pc) {
+            if labelPcs.contains(ins.pc) && !fusedOnlyExitPcs.contains(ins.pc) && !treeOnlyPcs.contains(ins.pc) {
                 // A value from before the first jump to this label is the same on all paths: `f(c ? a : b)`.
                 let firstJump = firstJumpToLabel[ins.pc] ?? 0
                 let isKept = { (reg: Int) in regHintPc[reg].map { $0 < firstJump } ?? false }
@@ -2538,6 +2574,7 @@ public enum AOTEmitter {
                 knownPrimSV.removeAll(keepingCapacity: true)
                 knownStrings.removeAll(keepingCapacity: true)
                 out += "L_pc_\(pc):\n"
+                writtenLabels.insert(pc)
                 if hasPropCache && backJumpTargetPcs.contains(pc) {
                     // `_propValidMask` is dynamically invalidated on every register def, aliasing
                     // `SET_PROP`, non-pure call, mutating op, and GC safepoint, so property-key
@@ -2601,6 +2638,15 @@ public enum AOTEmitter {
                 knownStrings.removeAll(keepingCapacity: true)
                 if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
                 PtrLoopOpt.emitFastLoop(ptrLoop, consts: fn.consts, into: &out)
+            } else if let tree = trees.first(where: { $0.startPc == pc }) {
+                if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL(\(sraLive));\n"; mayBeSra.removeAll(keepingCapacity: true) }
+                knownConstTag.removeAll(keepingCapacity: true)
+                knownPrimSV.removeAll(keepingCapacity: true)
+                knownStrings.removeAll(keepingCapacity: true)
+                if hasPropCache { out += "    _propValidMask = 0u;\n"; mayBeCached.removeAll(keepingCapacity: true) }
+                tree.emitCall(prefix: prefix, registerCount: nregs, isRegisterEntry: isRegEntry,
+                              clearCaches: "CH_CLEAR_OBJ_CACHES();" + (hasPropCache ? " _propValidMask = 0u;" : ""), into: &out)
+                calledTrees.insert(pc)
             }
             if let saSite = sunkArgSites[pc] {
                 if sraPlan != nil && !mayBeSra.isEmpty { out += "    CH_SRA_MAT_ALL(\(sraLive));\n"; mayBeSra.removeAll(keepingCapacity: true) }
@@ -4426,6 +4472,8 @@ public enum AOTEmitter {
             out += "    return _rr.status;\n"
             out += "}\n\n"
         }
+        let needed = trees.lazy.filter { calledTrees.contains($0.startPc) }.flatMap(\.labels)
+        return needed.allSatisfy(writtenLabels.contains) ? calledTrees : nil
     }
 
     struct RegSet: Equatable {
@@ -4517,7 +4565,7 @@ public enum AOTEmitter {
         let defs: [RegSet]
     }
 
-    private static func computeLiveness(insts: [DecodedInst], nregs: Int, numParams: Int, catchPcs: Set<Int>) -> LivenessInfo {
+    static func computeLiveness(insts: [DecodedInst], nregs: Int, numParams: Int, catchPcs: Set<Int>) -> LivenessInfo {
         let count = insts.count
         var pcToIdx: [Int: Int] = [:]
         pcToIdx.reserveCapacity(count)

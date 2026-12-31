@@ -1049,6 +1049,10 @@ static const ChAotHelpers g_chamois_aot_helpers = {
     .leafGetMethodCold         = ch_aot_leaf_get_method_cold,
     .forOfNext                 = chamois_for_of_next,
     .getLengthSlow             = ch_aot_get_length_slow_impl,
+    .treeEnter                 = chamois_tree_enter,
+    .treeClass                 = chamois_tree_class,
+    .treeFillsHole             = chamois_tree_fills_hole,
+    .treeExit                  = chamois_tree_exit,
 };
 
 const ChAotHelpers *chamois_aot_helpers_table(void) {

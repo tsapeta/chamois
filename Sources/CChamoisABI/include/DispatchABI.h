@@ -1500,7 +1500,7 @@ typedef struct {
 /* Returned only by chamois_jsi_call_fast: the call was not started; take the Swift call path. */
 #define CH_DISPATCH_FALLBACK    (-1)
 
-#define CH_AOT_ABI_VERSION      10u
+#define CH_AOT_ABI_VERSION      11u
 #define CH_AOT_MAX_DEPTH        256u
 /* Values that stay free above `regEnd`: a call can write this many values above the registers of the
  * callee, because it copies arguments and fills registers four at a time (`ch_tc_init_call_regs`). */
@@ -1607,6 +1607,9 @@ typedef struct {
 typedef struct ChVmState ChVmState;
 typedef struct ChCallFrame ChCallFrame;
 typedef struct ChAotHelpers ChAotHelpers;
+struct ChTree;
+struct ChTrees;
+struct ChTreeSpec;
 #if defined(__clang__)
 #define CH_NOINLINE_CALL [[clang::noinline]]
 #else
@@ -2008,6 +2011,11 @@ typedef struct {
     /* ch_ctor_scan_names with the code of a function that the interpreter did not prepare yet. It prepares nothing and
      * runs no GC. */
     uint32_t (*ctorNames)(ChVmState *vm, uint32_t fnId, ChCtorName *names, uint32_t count);
+    /* A cache holds a property of the object at `protoOff` or of its prototypes: each change of one of these objects then
+     * changes vm->picEpoch. It allocates nothing on the JavaScript heap. */
+    void (*holdPrototypes)(ChVmState *vm, uint32_t protoOff);
+    /* The atom of a name of the module that has the code of function `fnId`. It runs no GC. */
+    uint32_t (*moduleAtom)(ChVmState *vm, uint32_t fnId, uint32_t atomIdx);
 } ChSlowOps;
 
 /* Heap values that C code keeps across a call back into JS (which can run a moving GC). The block
@@ -2505,7 +2513,23 @@ struct ChVmState {
     uint32_t mappedCompactPad;
     uint32_t *mappedColdCodeCur;
     uint32_t *mappedColdCodeEnd;
+    /* The tables of the call trees of AOT code (CallTrees.c), or NULL. */
+    struct ChTrees *callTrees;
 };
+
+/* ---- Call trees: the constants for the tables in the generated code (see the end of this file) ---- */
+/* The slot of a property that the tree writes (ChTreeClassSpec.words). */
+#define CH_TREE_PROP_WRITTEN 0x80000000u
+/* The most functions that a tree has active at one point. */
+#define CH_TREE_MAX_FRAMES 10u
+/* The kinds of values in an exit (ChTreeSpec.states): bits 0..7 are the register, bits 8..15 the kind, and the upper
+ * bits the index in `values`. A constant has its value in the next word. */
+#define CH_TREE_VALUE_SV    0u
+#define CH_TREE_VALUE_INT   1u
+#define CH_TREE_VALUE_F64   2u
+#define CH_TREE_VALUE_BOOL  3u
+#define CH_TREE_VALUE_CONST 4u
+#define CH_TREE_VALUE_WORD  5u /* a closure from a word of the tree */
 
 /* ChVmState.microtaskCurSwallow: the running closure is the handler of a reaction. Its result or its
  * exception settles the derived promise. (0 = an exception ends the loop, 1 = it is ignored.) */
@@ -3051,6 +3075,12 @@ struct ChAotHelpers {
     uint64_t (CH_PRESERVE_MOST *forOfNext)(ChVmState *vm, uint64_t iterVal, uint64_t how);
     int32_t (CH_PRESERVE_MOST *getLengthSlow)(
         ChVmState *vm, ChCallFrame *fp, int hit, uint64_t objVal, uint64_t *outVal);
+    /* Call trees (CallTrees.c). */
+    struct ChTree *(*treeEnter)(ChVmState *vm, const struct ChTreeSpec *spec, uint32_t fnId, uint32_t *globals);
+    int (CH_PRESERVE_MOST *treeClass)(
+        ChVmState *vm, struct ChTree *tree, const struct ChTreeSpec *spec, uint32_t classIdx, uint32_t sv);
+    int (CH_PRESERVE_MOST *treeFillsHole)(const ChVmState *vm, uint32_t arrayOff);
+    int32_t (*treeExit)(ChVmState *vm, ChCallFrame *fp, struct ChTree *tree, uint32_t exit, const uint64_t *values);
 };
 
 /* `shape` of callMethod: the number of arguments, the number of registers of the caller, and a flag
@@ -12843,7 +12873,245 @@ static inline int ch_objloop_store_f64(uint8_t *cage, uint32_t objOff, uint32_t 
     }
     return 0;
 }
+
+/* -------------------------------------------------------------------------
+ * Call trees of AOT code (CallTrees.c, CallTreeBuilder.swift)
+ *
+ * A call tree is a second version of a loop together with the bodies of the functions that it calls. It has no frames and
+ * no general paths. All values are SmallValue, int32_t, double, or 0/1 values. It starts at the head of the loop with the
+ * registers of the function. When a check fails, the general code continues: from the start of this step of the loop, or
+ * at the instruction, after the interpreter ran the rest of the called functions.
+ * A tree allocates nothing on the JavaScript heap and calls no script code, so no GC runs in it.
+ * ------------------------------------------------------------------------- */
+// @ref LLP 0004#call-trees -- what a tree may assume, and what each table entry proves
+
+/* The results of the C function of a tree. The numbers after CH_TREE_ENDS are the places after the loop where the function
+ * continues, and then the exits. */
+#define CH_TREE_DID_NOT_RUN 0 /* the registers did not change */
+#define CH_TREE_REPEATS     1 /* the general code must run the next step: the values are the registers at its start */
+#define CH_TREE_RETURNS     2 /* the function returns the first value */
+#define CH_TREE_ENDS        3
+
+/* The objects that `new` makes with one constructor: what the code of a tree assumes about them. */
+typedef struct {
+    /* `propCount` pairs (atom, slot | CH_TREE_PROP_WRITTEN), then `methodCount` triples (atom, function, word of the tree
+     * that gets the offset of the closure). The functions and atoms have the indexes of the module. */
+    const uint32_t *words;
+    uint32_t propCount;
+    uint32_t methodCount;
+} ChTreeClassSpec;
+
+typedef struct ChTreeSpec {
+    uint32_t fnId;          /* the function with the loop */
+    uint32_t classCount;
+    uint32_t wordCount;     /* the words after the classes in ChTree */
+    uint32_t globalCount;
+    uint32_t functionCount;
+    uint32_t testsExits;    /* 1 for tests: each run leaves the tree at a different check */
+    const ChTreeClassSpec *classes;
+    const uint32_t *globals;   /* atoms */
+    const uint32_t *functions; /* the functions that the tree has inside, without methods of classes */
+    const uint32_t *exits;     /* the start of each exit in `states` */
+    const uint32_t *states;
+    /* 1 when the tree left too often in some VM. The general code then does not call it in any VM. */
+    uint32_t *isOff;
+} ChTreeSpec;
+
+/* What a tree knows about the objects of a class: the header (CH_TREE_HEADER_MASK) and the prototype. */
+typedef struct {
+    uint64_t header;
+    uint64_t header2; /* a second shape with the same slots for the properties that the tree uses */
+    uint32_t proto;
+    uint32_t pad;
+} ChTreeClass;
+
+typedef struct ChTree {
+    const ChTreeSpec *spec;
+    struct ChTree *sibling; /* the tree of another loop of the function */
+    uint64_t steps;    /* the steps of the loop in all runs */
+    uint32_t epoch;    /* vm->picEpoch when the tables were filled */
+    uint32_t realm;
+    uint32_t baseFn;   /* the function id of the first function of the module */
+    uint32_t runs;
+    uint32_t exits;
+    uint32_t resets;
+    uint32_t globalShape;
+    uint32_t lexShape;
+    uint32_t countdown; /* the checks until a run with `testsExits` leaves the tree */
+    ChTreeClass classes[]; /* then wordCount words: closures of methods, then the places of the globals */
+} ChTree;
+
+/* All trees of a VM that ran. */
+struct ChTrees {
+    uint32_t count; /* the entries of `byFunction` */
+    uint32_t used;  /* the entries of `functions` */
+    uint32_t *functions; /* the functions with trees */
+    ChTree *byFunction[];
+};
+
+/* The kind, the shape, and the flags PROTO_HOLDER, FROZEN, and ARGUMENTS of an object. */
+#define CH_TREE_HEADER_MASK UINT64_C(0xffffffff000061ff)
+#define CH_TREE_WORDS(tree, classCount) ((uint32_t *)(void *)((tree)->classes + (classCount)))
+
+/* The condition for an exit. A module for tests has its own definition, which also leaves without a reason. */
+#if defined(CH_TREE_TESTS_EXITS)
+#define CH_TREE_FAILS(condition) __builtin_expect((condition) || --T->countdown == 0u, 0)
+#define CH_TREE_IS_TEST 1u
+#else
+#define CH_TREE_FAILS(condition) CH_TREE_STORE_FAILS(condition)
+#define CH_TREE_IS_TEST 0u
+#endif
+/* The same for a store that did nothing when it fails. A test must not leave after a store that worked. */
+#define CH_TREE_STORE_FAILS(condition) __builtin_expect(!!(condition), 0)
+
+/* The general code reads this value at the start of each step, and VMs on other threads can write it. */
+static inline int ch_tree_is_off(const uint32_t *isOff) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n(isOff, __ATOMIC_RELAXED) != 0u;
+#else
+    return *(const volatile uint32_t *)isOff != 0u;
+#endif
+}
+
+static inline void ch_tree_turn_off(const ChTreeSpec *spec) {
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(spec->isOff, 1u, __ATOMIC_RELAXED);
+#else
+    *(volatile uint32_t *)spec->isOff = 1u;
+#endif
+}
+
+/* Counts an exit. A tree that leaves too often costs more than it saves. */
+static inline void ch_tree_count_exit(ChTree *tree, uint32_t steps, int isTest) {
+    tree->steps += steps;
+    tree->exits++;
+    if (tree->exits >= 10u && (uint64_t)tree->exits * 8u > tree->steps && !isTest) ch_tree_turn_off(tree->spec);
+}
+
+/* A register has a value that the tree has no form for. */
+static inline int32_t ch_tree_refuse(ChTree *tree) {
+    ch_tree_count_exit(tree, 0u, CH_TREE_IS_TEST != 0u);
+    return CH_TREE_DID_NOT_RUN;
+}
+
+/* An exit in a step that has no store yet (`hasStores` is 0): the general code can run the step from its start. Tests use
+ * both kinds of exits. */
+static inline int ch_tree_can_repeat(const ChTree *tree, int hasStores) {
+    return !hasStores && (CH_TREE_IS_TEST == 0u || (tree->runs & 1u) == 0u);
+}
+
+static inline uint32_t ch_tree_load(const uint8_t *cage, uint32_t off) {
+    uint32_t v;
+    memcpy(&v, cage + off, 4);
+    return v;
+}
+
+static inline uint64_t ch_tree_header(const uint8_t *cage, uint32_t off) {
+    uint64_t v;
+    memcpy(&v, cage + off, 8);
+    return v & CH_TREE_HEADER_MASK;
+}
+
+/* Stores a value that is not a boxed double in a slot of the cell at `off`. */
+static inline void ch_tree_store(ChVmState *vm, uint8_t *cage, uint32_t off, uint32_t slotOff, uint32_t sv) {
+    memcpy(cage + slotOff, &sv, 4);
+    const uint8_t flags = cage[off + 1u];
+    if (__builtin_expect((flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_barrier_ptr(vm->barrierLimit, sv), 0)) {
+        ch_record_write_barrier(vm, off, flags, sv);
+    }
+}
+
+/* The number is an integer that an int32_t (or a SmallValue) can hold. -0 is not. */
+static inline int ch_tree_is_int(double d) {
+    return d >= -2147483648.0 && d <= 2147483647.0 && (double)(int32_t)d == d && !(d == 0.0 && signbit(d));
+}
+/* The value of a register as a number. (`ch_try_pack_sv_noalloc` gives it as a SmallValue.) */
+static inline int ch_tree_register_int(uint64_t v, int32_t *out) {
+    if (v >= CH_FIRST_TAG_BITS || !ch_tree_is_int(ch_u64_to_f64(v))) return 0;
+    *out = (int32_t)ch_u64_to_f64(v);
+    return 1;
+}
+static inline int ch_tree_register_f64(uint64_t v, double *out) {
+    *out = ch_u64_to_f64(v);
+    return v < CH_FIRST_TAG_BITS;
+}
+static inline int ch_tree_is_small_int(double d) {
+    return d >= -268435456.0 && d <= 268435455.0 && (double)(int32_t)d == d && !(d == 0.0 && signbit(d));
+}
+
+/* Stores a value that is not a pointer. */
+static inline void ch_tree_put(uint8_t *cage, uint32_t slotOff, uint32_t sv) { memcpy(cage + slotOff, &sv, 4); }
+
+/* Stores a number. Returns 0 when it needs a new cell. */
+static inline int ch_tree_store_f64(uint8_t *cage, uint32_t slotOff, double d) {
+    const uint32_t old = ch_tree_load(cage, slotOff);
+    if ((old & CH_STAG_MASK) == CH_STAG_BOXED_DOUBLE && (cage[(old & ~7u) + 1u] & CH_FLAG_BOXED_OWNED) != 0u) {
+        const uint64_t bits = ch_box_arith_result(d);
+        memcpy(cage + (old & ~7u) + 8u, &bits, 8);
+        return 1;
+    }
+    if (!ch_tree_is_small_int(d)) return 0;
+    ch_tree_put(cage, slotOff, ((uint32_t)(int32_t)d << 3) | CH_STAG_SMI);
+    return 1;
+}
+
+static inline int ch_tree_is_nullish(uint32_t sv) { return sv == CH_SV_NULL || sv == CH_SV_UNDEFINED; }
+
+/* ToBoolean, or -1 for a string, a BigInt, and a boxed double. */
+static inline int ch_tree_truthy(uint32_t sv) {
+    const uint32_t tag = sv & CH_STAG_MASK;
+    if (tag == CH_STAG_SMI) return sv != CH_STAG_SMI;
+    if (tag == CH_STAG_OBJECT || tag == CH_STAG_CLOSURE) return 1;
+    if (tag == 7u && sv != CH_SV_EMPTY) return sv == CH_SV_TRUE;
+    return -1;
+}
+
+/* a == b or a === b, or -1 when the result needs the contents of cells or a conversion. */
+static inline int ch_tree_equal(uint32_t a, uint32_t b, int isStrict) {
+    const uint32_t ta = a & CH_STAG_MASK, tb = b & CH_STAG_MASK;
+    if (ta == CH_STAG_BOXED_DOUBLE || tb == CH_STAG_BOXED_DOUBLE) return -1;
+    if (a == b) return a == CH_SV_EMPTY ? -1 : 1;
+    if (ta == tb && (ta == CH_STAG_SMI || ta == CH_STAG_OBJECT || ta == CH_STAG_CLOSURE)) return 0;
+    if (ta == CH_STAG_CELL || tb == CH_STAG_CELL || (ta == CH_STAG_STRING && tb == CH_STAG_STRING)) return -1;
+    if (isStrict) return 0;
+    if (ch_tree_is_nullish(a) || ch_tree_is_nullish(b)) return ch_tree_is_nullish(a) && ch_tree_is_nullish(b);
+    if ((ta == CH_STAG_OBJECT || ta == CH_STAG_CLOSURE) && (tb == CH_STAG_OBJECT || tb == CH_STAG_CLOSURE)) return 0;
+    if (ta == 7u && tb == 7u) return 0;
+    return -1;
+}
+
+/* The value as a number, or 0 when it is not a number. */
+static inline int ch_tree_to_f64(const uint8_t *cage, uint32_t sv, double *out) {
+    return ch_sv_to_f64_fast(cage, sv, out);
+}
+
+static inline int ch_tree_must_stop(const ChVmState *vm) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n(&vm->debugFlags, __ATOMIC_RELAXED) != 0u;
+#else
+    return *(const volatile uint32_t *)&vm->debugFlags != 0u;
+#endif
+}
+
+#if !defined(CH_AOT_MODULE)
+struct ChTree *chamois_tree_enter(ChVmState *vm, const struct ChTreeSpec *spec, uint32_t fnId, uint32_t *globals);
+CH_PRESERVE_MOST int chamois_tree_class(ChVmState *vm, struct ChTree *tree, const struct ChTreeSpec *spec, uint32_t classIdx, uint32_t sv);
+CH_PRESERVE_MOST int chamois_tree_fills_hole(const ChVmState *vm, uint32_t arrayOff);
+int32_t chamois_tree_exit(ChVmState *vm, ChCallFrame *fp, struct ChTree *tree, uint32_t exit, const uint64_t *values);
+#endif
 #endif /* !defined(__swift__) */
+
+/* Frees the tables of all call trees of a VM. */
+void chamois_trees_free(ChVmState *vm);
+
+/* The numbers of all call trees of a VM, for tests. */
+typedef struct {
+    uint32_t trees; /* the trees that ran */
+    uint64_t runs;
+    uint64_t exits;
+    uint64_t steps; /* the steps of the loops in the trees */
+} ChTreeStatistics;
+void chamois_trees_statistics(const ChVmState *vm, ChTreeStatistics *out);
 
 #ifdef __cplusplus
 }
