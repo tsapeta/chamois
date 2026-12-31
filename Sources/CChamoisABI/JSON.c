@@ -377,7 +377,8 @@ typedef struct {
     uint32_t pos;
     uint32_t depth;
     uint32_t dictShapes;   /* the shapes that host->releaseShapes must release */
-    uint64_t tplLost;      /* bytes of nested values that templates parsed for nothing (jp_templates_pay) */
+    uint32_t tplDepths;    /* objects at a smaller depth can use templates */
+    uint64_t tplLost;      /* bytes of nested values that templates parsed for nothing */
 
     /* GC-rooted value stack synced with vm->cTempRoots.
      * roots[0] is ALWAYS the input JSON string value! */
@@ -1459,10 +1460,70 @@ static __attribute__((noinline)) void jp_materialize_local_roots(
 
 static int jp_parse_object(JsonParser *p, uint64_t *outVal);
 
-/* A template that does not match after a nested value makes the parser read that value again, and each
- * level can do that. Without a limit, the time grows exponentially with the depth of the text. */
-static inline int jp_templates_pay(const JsonParser *p) {
-    return p->tplLost <= (uint64_t)p->len + 4096u;
+/* Reads the rest of a number for a template. The caller read the sign and at least one digit: `mant` is their value, and
+ * `sigDigits` is their number, or 0 for the digit 0. Returns the position of the `,` or `}` after the number, or 0 when the
+ * general parser must read the object: an error, more than 19 digits, a value that needs strtod, or a full nursery. */
+static __attribute__((noinline)) uint32_t jp_template_number(
+    JsonParser *p, uint32_t pos, uint64_t mant, uint32_t sigDigits, int neg, uint32_t *outSv
+) {
+    const uint8_t * __restrict s = p->src;
+    const uint32_t n = p->len;
+    if (sigDigits != 0u) {
+        while (pos < n && (uint32_t)(s[pos] - '0') <= 9u && sigDigits < 19u) {
+            mant = mant * 10u + (uint64_t)(s[pos] - '0');
+            sigDigits++;
+            pos++;
+        }
+    }
+    if (pos >= n || (uint32_t)(s[pos] - '0') <= 9u) return 0u;
+    double d;
+    if (s[pos] == ',' || s[pos] == '}') {
+        d = neg ? -(double)mant : (double)mant;
+    } else {
+        int32_t fracExp = 0;
+        if (s[pos] == '.') {
+            pos++;
+            if (pos >= n || (uint32_t)(s[pos] - '0') > 9u) return 0u;
+            while (pos < n && (uint32_t)(s[pos] - '0') <= 9u) {
+                const uint32_t digit = (uint32_t)(s[pos] - '0');
+                if (mant != 0u || digit != 0u) {
+                    if (sigDigits >= 19u) return 0u;
+                    mant = mant * 10u + (uint64_t)digit;
+                    sigDigits++;
+                }
+                if (fracExp > -1000) fracExp--;
+                pos++;
+            }
+        }
+        int32_t expVal = 0;
+        int expNeg = 0;
+        if (pos < n && (s[pos] == 'e' || s[pos] == 'E')) {
+            pos++;
+            if (pos < n && (s[pos] == '+' || s[pos] == '-')) expNeg = s[pos++] == '-';
+            if (pos >= n || (uint32_t)(s[pos] - '0') > 9u) return 0u;
+            while (pos < n && (uint32_t)(s[pos] - '0') <= 9u) {
+                if (expVal < 10000) expVal = expVal * 10 + (int32_t)(s[pos] - '0');
+                pos++;
+            }
+        }
+        if (pos >= n || (s[pos] != ',' && s[pos] != '}')) return 0u;
+        if (__builtin_expect(!jp_fast_decimal_to_double(mant, (expNeg ? -expVal : expVal) + fracExp, neg, &d), 0)) return 0u;
+    }
+    if (d >= -268435456.0 && d <= 268435455.0) {
+        const int32_t asInt = (int32_t)d;
+        if ((double)asInt == d && !(asInt == 0 && signbit(d))) {
+            *outSv = ((uint32_t)asInt << 3) | CH_STAG_SMI;
+            return pos;
+        }
+    }
+    ChVmState *vm = p->vm;
+    const uint32_t boxOff = vm->nurseryPtr;
+    if (__builtin_expect(boxOff + 16u > vm->nurseryEnd || boxOff + 16u < boxOff, 0)) return 0u;
+    vm->nurseryPtr = boxOff + 16u;
+    ChBoxedDoubleCell bd = { { CH_CELL_BOXED_DOUBLE, vm->allocFlags, 0u, 0u }, d };
+    memcpy(vm->cageBase + boxOff, &bd, sizeof(bd));
+    *outSv = boxOff | CH_STAG_BOXED_DOUBLE;
+    return pos;
 }
 
 /*
@@ -1507,104 +1568,25 @@ static __attribute__((noinline)) int jp_parse_object_template(
         if (__builtin_expect(pos >= n, 0)) goto miss;
 
         uint8_t vc = s[pos];
-        if ((uint32_t)(vc - '0') <= 9u || vc == '-') {
-            int neg = 0;
-            if (vc == '-') {
-                neg = 1;
-                pos++;
-                if (__builtin_expect(pos >= n, 0)) goto miss;
-                vc = s[pos];
-                if (__builtin_expect((uint32_t)(vc - '0') > 9u, 0)) goto miss;
+        if ((uint32_t)(vc - '0') <= 9u) {
+            /* Integers with up to 8 digits need no function call. */
+            uint32_t acc = (uint32_t)(vc - '0');
+            uint32_t end = pos + 1u;
+            if (vc != '0') {
+                while (end < n && (uint32_t)(s[end] - '0') <= 9u && end - pos < 8u) acc = acc * 10u + (uint32_t)(s[end++] - '0');
             }
-            uint64_t mant = 0;
-            uint32_t sigDigits = 0;
-            if (vc == '0') {
-                pos++;
-                if (__builtin_expect(pos < n && (uint32_t)(s[pos] - '0') <= 9u, 0)) goto miss;
+            if (__builtin_expect(end < n && (s[end] == ',' || s[end] == '}'), 1)) {
+                svs[k] = (acc << 3) | CH_STAG_SMI;
+                pos = end;
             } else {
-                mant = (uint64_t)(vc - '0');
-                sigDigits = 1u;
-                pos++;
-                while (pos < n && (uint32_t)(s[pos] - '0') <= 9u && sigDigits < 19u) {
-                    mant = mant * 10u + (uint64_t)(s[pos] - '0');
-                    sigDigits++;
-                    pos++;
-                }
-                if (__builtin_expect(pos < n && (uint32_t)(s[pos] - '0') <= 9u, 0)) goto miss;
+                pos = jp_template_number(p, end, acc, vc == '0' ? 0u : end - pos, 0, &svs[k]);
+                if (__builtin_expect(pos == 0u, 0)) goto miss;
             }
-            if (__builtin_expect(pos < n && (s[pos] == ',' || s[pos] == '}'), 1)) {
-                if (__builtin_expect(!neg && mant <= 268435455u, 1)) {
-                    svs[k] = ((uint32_t)mant << 3) | CH_STAG_SMI;
-                } else if (neg && mant > 0u && mant <= 268435456u) {
-                    int32_t sval = -(int32_t)mant;
-                    svs[k] = ((uint32_t)sval << 3) | CH_STAG_SMI;
-                } else {
-                    double d = neg ? ((mant == 0u) ? -0.0 : -(double)mant) : (double)mant;
-                    ChVmState *vmBox = p->vm;
-                    uint32_t boxOff = vmBox->nurseryPtr;
-                    if (__builtin_expect(boxOff + 16u > vmBox->nurseryEnd || boxOff + 16u < boxOff, 0)) goto miss;
-                    vmBox->nurseryPtr = boxOff + 16u;
-                    ChBoxedDoubleCell bd = { { CH_CELL_BOXED_DOUBLE, vmBox->allocFlags, 0u, 0u }, d };
-                    memcpy(vmBox->cageBase + boxOff, &bd, sizeof(bd));
-                    svs[k] = boxOff | CH_STAG_BOXED_DOUBLE;
-                }
-            } else if (pos < n && (s[pos] == '.' || s[pos] == 'e' || s[pos] == 'E')) {
-                int32_t fracExp = 0;
-                if (s[pos] == '.') {
-                    pos++;
-                    if (__builtin_expect(pos >= n || (uint32_t)(s[pos] - '0') > 9u, 0)) goto miss;
-                    while (pos < n && (uint32_t)(s[pos] - '0') <= 9u) {
-                        uint32_t dig = (uint32_t)(s[pos] - '0');
-                        if (mant == 0u && dig == 0u) {
-                            if (fracExp > -1000) fracExp--;
-                        } else if (sigDigits < 19u) {
-                            mant = mant * 10u + (uint64_t)dig;
-                            sigDigits++;
-                            if (fracExp > -1000) fracExp--;
-                        } else {
-                            goto miss;
-                        }
-                        pos++;
-                    }
-                }
-                int32_t expVal = 0;
-                int expNeg = 0;
-                if (pos < n && (s[pos] == 'e' || s[pos] == 'E')) {
-                    pos++;
-                    if (pos < n && (s[pos] == '+' || s[pos] == '-')) {
-                        expNeg = (s[pos] == '-');
-                        pos++;
-                    }
-                    if (__builtin_expect(pos >= n || (uint32_t)(s[pos] - '0') > 9u, 0)) goto miss;
-                    while (pos < n && (uint32_t)(s[pos] - '0') <= 9u) {
-                        if (expVal < 10000) expVal = expVal * 10 + (int32_t)(s[pos] - '0');
-                        pos++;
-                    }
-                }
-                if (__builtin_expect(pos >= n || (s[pos] != ',' && s[pos] != '}'), 0)) goto miss;
-                double d;
-                int32_t totalExp = (expNeg ? -expVal : expVal) + fracExp;
-                if (__builtin_expect(!jp_fast_decimal_to_double(mant, totalExp, neg, &d), 0)) goto miss;
-                if (d >= -268435456.0 && d <= 268435455.0) {
-                    int32_t asInt = (int32_t)d;
-                    if ((double)asInt == d && !(asInt == 0 && signbit(d))) {
-                        svs[k] = ((uint32_t)asInt << 3) | CH_STAG_SMI;
-                        goto tpl_val_done;
-                    }
-                }
-                {
-                    ChVmState *vmBox = p->vm;
-                    uint32_t boxOff = vmBox->nurseryPtr;
-                    if (__builtin_expect(boxOff + 16u > vmBox->nurseryEnd || boxOff + 16u < boxOff, 0)) goto miss;
-                    vmBox->nurseryPtr = boxOff + 16u;
-                    ChBoxedDoubleCell bd = { { CH_CELL_BOXED_DOUBLE, vmBox->allocFlags, 0u, 0u }, d };
-                    memcpy(vmBox->cageBase + boxOff, &bd, sizeof(bd));
-                    svs[k] = boxOff | CH_STAG_BOXED_DOUBLE;
-                }
-            tpl_val_done:;
-            } else {
-                goto miss;
-            }
+        } else if (vc == '-') {
+            const uint32_t digit = pos + 1u < n ? (uint32_t)(s[pos + 1u] - '0') : 10u;
+            if (__builtin_expect(digit > 9u, 0)) goto miss;
+            pos = jp_template_number(p, pos + 2u, digit, digit != 0u, 1, &svs[k]);
+            if (__builtin_expect(pos == 0u, 0)) goto miss;
         } else if (vc == '"') {
             p->pos = pos;
             uint64_t val = CH_ETAG_UNDEFINED;
@@ -1699,7 +1681,10 @@ static __attribute__((noinline)) int jp_parse_object_template(
     return 1;
 
 miss:
+    /* A template that does not match after a nested value makes the parser read that value again, and each
+     * level can do that. Without a limit, the time grows exponentially with the depth of the text. */
     p->tplLost += nestedEnd - objContentPos;
+    if (__builtin_expect(p->tplLost > (uint64_t)n + 4096u, 0)) p->tplDepths = 0u;
     p->pos = objContentPos;
     return 0;
 }
@@ -1714,8 +1699,8 @@ static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
         jp_skip_ws(p);
     }
 
-    if (__builtin_expect(p->depth < CH_JSON_TPL_DEPTHS && !p->vm->gcStress, 1)) {
-        for (uint32_t way = 0u; way < CH_JSON_TPL_WAYS && jp_templates_pay(p); way++) {
+    if (__builtin_expect(p->depth < p->tplDepths, 1)) {
+        for (uint32_t way = 0u; way < CH_JSON_TPL_WAYS && p->tplDepths != 0u; way++) {
             const ChJsonObjTemplate *tpl = &p->cache->objTpl[p->depth][way];
             if (!tpl->valid) continue;
             int tr = jp_parse_object_template(p, tpl, p->pos, outVal);
@@ -2247,6 +2232,7 @@ int32_t ch_json_parse(
     p.pos = 0;
     p.depth = 0;
     p.dictShapes = 0;
+    p.tplDepths = vm->gcStress ? 0u : CH_JSON_TPL_DEPTHS;
     p.tplLost = 0u;
     uint8_t borrowedCacheRoots = 0;
     if (!cache->rootsInUse) {
