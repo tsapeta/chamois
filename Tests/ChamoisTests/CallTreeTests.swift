@@ -843,6 +843,27 @@ struct CallTreeTests {
         }
     }
 
+    @Test("a tree never contains a loop that another pass has a faster version of", arguments: [
+        // The inner loops are in a function that the outer loop calls: integers, a small function, an array, and a typed array.
+        "function count() { let s = 0; for (let i = 0; i < 100000; i++) s += i & 1; return s; }",
+        "function next(x) { return x + 1 | 0; }\nfunction count() { let s = 0; for (let i = 0; i < 100000; i++) s = next(s); return s; }",
+        "const list = Array.from({ length: 1000 }, (_, i) => i);\nfunction count() { let s = 0; for (let i = 0; i < list.length; i++) s += list[i]; return s; }",
+        "const bytes = new Uint8Array(1000).fill(3);\nfunction count() { let s = 0; for (let i = 0; i < bytes.length; i++) s += bytes[i]; return s; }",
+        // The inner loop is in the function with the outer loop.
+        "function one() { return 1; }\nfunction count(k) { let s = 0; for (let j = 0; j < 3; j++) { s += one(j); for (let i = 0; i < 1000; i++) s += i & 1; } return s; }",
+    ])
+    func loopsOfOtherPasses(functions: String) throws {
+        for (before, after) in [("", ""), ("(function () { 'use strict';\n", "\n})();")] {
+            let bytecode = try JSCompiler.compile(
+                before + functions + "\nfunction work(n) { let r = 0; for (let k = 0; k < n; k++) r = count(k); return r; }\nglobalThis.result = work(50);" + after,
+                moduleName: "fastloops.js")
+            var options = AOTEmitOptions()
+            let code = try AOTEmitter.emitCModule(bytecode, options: options)
+            options.callTrees = false
+            #expect(try code == AOTEmitter.emitCModule(bytecode, options: options), "\(functions)")
+        }
+    }
+
     @Test("a loop that always leaves its tree does not start it again")
     func offTrees() throws {
         let (vm, library) = try run(Self.counter)

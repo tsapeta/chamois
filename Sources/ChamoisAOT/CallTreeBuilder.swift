@@ -212,6 +212,8 @@ final class CallTreeBuilder {
         let liveAtStart: AOTEmitter.RegSet
         let maxFrames: Int
         let maxRegisters: Int
+        /// The first instructions of all loops in the tree, by function.
+        let loops: [Int: Set<Int>]
 
         /// The labels that the function needs for the tree.
         var labels: [Int] { ends.map(\.pc) + exits.map(\.pc) }
@@ -260,8 +262,19 @@ final class CallTreeBuilder {
         }
     }
 
+    /// The first instructions of the loops of a function that the other passes have a version of.
+    struct OtherLoops {
+        /// Loops with numbers and arrays. No tree contains one of them.
+        var numeric: Set<Int> = []
+        /// Loops that follow the links of objects. A tree does not start at one of them, but it can contain them.
+        var lists: Set<Int> = []
+    }
+
     /// The trees of all functions of a module that are useful, by function id.
-    static func trees(of module: BytecodeModule, compiled: [Bool], closureTargets: ClosureTargets, prefix: String) -> [Int: [Tree]] {
+    /// `otherLoops` gives the loops of a function that the other passes have a version of.
+    static func trees(
+        of module: BytecodeModule, compiled: [Bool], closureTargets: ClosureTargets, prefix: String, otherLoops: (Int) -> OtherLoops
+    ) -> [Int: [Tree]] {
         let flow = ObjectFlow(module, closureTargets: closureTargets)
         let roots = module.functions.indices.filter { compiled[$0] && hasLoopWithCalls(flow.instructions($0)) }
         guard !roots.isEmpty, flow.run() else { return [:] }
@@ -272,7 +285,9 @@ final class CallTreeBuilder {
             var trees: [Tree] = [], end = -1
             // The outer loops first. When a loop has no tree, the loops inside it can have one.
             for start in root.loops.keys.sorted() where start > end && root.loops[start]!.canStart {
-                if let tree = build(root, loopAt: start, program: program, prefix: prefix) {
+                // @ref LLP 0004#call-trees -- the versions of the other passes (vectors, 64-bit integers) are faster than a loop in a tree
+                if let tree = build(root, loopAt: start, program: program, prefix: prefix),
+                   !otherLoops(id).lists.contains(start), !tree.loops.contains(where: { !otherLoops($0.key).numeric.isDisjoint(with: $0.value) }) {
                     trees.append(tree)
                     end = root.loops[start]!.lastPc
                 }
@@ -332,11 +347,12 @@ final class CallTreeBuilder {
             fnId: root.id, startPc: start, code: code, bufferSize: bufferSize, inputs: inputs,
             changedRegisters: loop.variables.map(\.register), ends: ends,
             exits: places.map { pc in (pc, root.liveness.liveIn[root.indexOfPc[pc]!]) },
-            liveAtStart: root.liveness.liveIn[root.indexOfPc[start]!], maxFrames: maxFrames, maxRegisters: maxRegisters
+            liveAtStart: root.liveness.liveIn[root.indexOfPc[start]!], maxFrames: maxFrames, maxRegisters: maxRegisters, loops: loopsInside
         )
     }
 
     private var bufferSize = 1
+    private var loopsInside: [Int: Set<Int>] = [:]
 
     // MARK: - Values
 
@@ -852,7 +868,10 @@ final class CallTreeBuilder {
                 merge(current == nil ? edges : [Activation.Edge(block: current!, registers: active.registers)] + edges, at: ins.pc)
             }
             guard current != nil else { continue }
-            if let loop = function.loops[ins.pc] { openLoop(loop, at: ins.pc) }
+            if let loop = function.loops[ins.pc] {
+                openLoop(loop, at: ins.pc)
+                loopsInside[function.id, default: []].insert(ins.pc)
+            }
             if function.methodReads.contains(ins.pc) { _ = checkpoint() }
             try step(ins)
         }

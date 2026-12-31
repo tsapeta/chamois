@@ -277,10 +277,6 @@ public enum AOTEmitter {
             upvalCandidates: calleeHints.upvalCandidates
         )
 
-        let trees = options.sizeMode || !options.callTrees
-            ? [:]
-            : CallTreeBuilder.trees(of: module, compiled: compiled, closureTargets: closureTargets, prefix: prefix)
-
         // Forward declarations (mark large functions CH_NOINLINE in multi-function bundles so
         // Clang inlines small constructors/helpers at devirtualized sites without compile bloat)
         let isLargeBundle = nf > 32
@@ -340,6 +336,55 @@ public enum AOTEmitter {
         var usedSunkArgCalleeIds: Set<Int> = []
         var usedSraLeafIds: Set<Int> = []
         var usedSraLayoutIds: Set<Int> = []
+        func emit(_ id: Int, trees: [CallTreeBuilder.Tree], loops: inout CallTreeBuilder.OtherLoops, into text: inout String) -> Set<Int>? {
+            emitFunction(
+                module.functions[id],
+                fnId: id,
+                trees: trees,
+                module: module,
+                closureTargets: closureTargets,
+                prefix: prefix,
+                isLargeBundle: isLargeBundle,
+                compiled: compiled,
+                regEntryKind: regEntryKinds[id],
+                regEntryMask: regEntryMask,
+                reg6EntryMask: reg6EntryMask,
+                liveMaskSafe: liveMaskSafe,
+                unboxedSpecs: unboxedSpecs,
+                inlineLeaves: activeInlineLeaves,
+                inlineLeavesById: inlineLeavesById,
+                ctorLeavesById: ctorLeavesById,
+                forwardingWrappers: forwardingWrappers,
+                calleeHints: calleeHints,
+                plannedLayouts: plannedLayouts,
+                sraModule: sraModule,
+                sunkArgCallees: sunkArgCallees,
+                sunkLoops: activeSunkLoops,
+                usedInlineLeafIds: &usedInlineLeafIds,
+                usedCtorLeafIds: &usedCtorLeafIds,
+                usedInitLeafIds: &usedInitLeafIds,
+                usedForwardingWrapperIds: &usedForwardingWrapperIds,
+                usedSunkArgCalleeIds: &usedSunkArgCalleeIds,
+                usedSraLeafIds: &usedSraLeafIds,
+                usedSraLayoutIds: &usedSraLayoutIds,
+                otherLoops: &loops,
+                into: &text
+            )
+        }
+        // The loops of a function that the other passes have a version of. The code of the function is not used.
+        var knownLoops: [Int: CallTreeBuilder.OtherLoops] = [:]
+        func otherLoops(of id: Int) -> CallTreeBuilder.OtherLoops {
+            if let known = knownLoops[id] { return known }
+            let used = (usedInlineLeafIds, usedCtorLeafIds, usedInitLeafIds, usedForwardingWrapperIds, usedSunkArgCalleeIds, usedSraLeafIds, usedSraLayoutIds)
+            var text = "", loops = CallTreeBuilder.OtherLoops()
+            _ = emit(id, trees: [], loops: &loops, into: &text)
+            (usedInlineLeafIds, usedCtorLeafIds, usedInitLeafIds, usedForwardingWrapperIds, usedSunkArgCalleeIds, usedSraLeafIds, usedSraLayoutIds) = used
+            knownLoops[id] = loops
+            return loops
+        }
+        let trees = options.sizeMode || !options.callTrees
+            ? [:]
+            : CallTreeBuilder.trees(of: module, compiled: compiled, closureTargets: closureTargets, prefix: prefix, otherLoops: otherLoops)
         var funcsOut = ""
         funcsOut.reserveCapacity(max(nf * 2048, 8192))
         var partCount = 1, partStart = 0
@@ -353,38 +398,8 @@ public enum AOTEmitter {
             let start = funcsOut.utf8.count
             var ownTrees = trees[id] ?? []
             while true {
-                let calledTrees = emitFunction(
-                    module.functions[id],
-                    fnId: id,
-                    trees: ownTrees,
-                    module: module,
-                    closureTargets: closureTargets,
-                    prefix: prefix,
-                    isLargeBundle: isLargeBundle,
-                    compiled: compiled,
-                    regEntryKind: regEntryKinds[id],
-                    regEntryMask: regEntryMask,
-                    reg6EntryMask: reg6EntryMask,
-                    liveMaskSafe: liveMaskSafe,
-                    unboxedSpecs: unboxedSpecs,
-                    inlineLeaves: activeInlineLeaves,
-                    inlineLeavesById: inlineLeavesById,
-                    ctorLeavesById: ctorLeavesById,
-                    forwardingWrappers: forwardingWrappers,
-                    calleeHints: calleeHints,
-                    plannedLayouts: plannedLayouts,
-                    sraModule: sraModule,
-                    sunkArgCallees: sunkArgCallees,
-                    sunkLoops: activeSunkLoops,
-                    usedInlineLeafIds: &usedInlineLeafIds,
-                    usedCtorLeafIds: &usedCtorLeafIds,
-                    usedInitLeafIds: &usedInitLeafIds,
-                    usedForwardingWrapperIds: &usedForwardingWrapperIds,
-                    usedSunkArgCalleeIds: &usedSunkArgCalleeIds,
-                    usedSraLeafIds: &usedSraLeafIds,
-                    usedSraLayoutIds: &usedSraLayoutIds,
-                    into: &funcsOut
-                )
+                var loops = CallTreeBuilder.OtherLoops()
+                let calledTrees = emit(id, trees: ownTrees, loops: &loops, into: &funcsOut)
                 if let calledTrees {
                     let code = ownTrees.filter { calledTrees.contains($0.startPc) }.map(\.code).joined()
                     if !code.isEmpty { funcsOut.insert(contentsOf: code, at: funcsOut.utf8.index(funcsOut.startIndex, offsetBy: start)) }
@@ -1178,7 +1193,7 @@ public enum AOTEmitter {
     }
 
     /// Writes the C function of a function, and returns the start of each tree that it calls. The result is nil when the code does not have
-    /// the labels that these trees need.
+    /// the labels that these trees need. `otherLoops` gets the loops that the loop passes have a version of.
     private static func emitFunction(
         _ fn: FunctionBytecode,
         fnId: Int,
@@ -1209,6 +1224,7 @@ public enum AOTEmitter {
         usedSunkArgCalleeIds: inout Set<Int>,
         usedSraLeafIds: inout Set<Int>,
         usedSraLayoutIds: inout Set<Int>,
+        otherLoops: inout CallTreeBuilder.OtherLoops,
         into out: inout String
     ) -> Set<Int>? {
         let nregs = Int(fn.numRegs)
@@ -1627,12 +1643,8 @@ public enum AOTEmitter {
             )
             allocLoops.merge(capturedLoops) { old, _ in old }
         }
-        // The other loop passes come first: the labels of a tree must not keep them from a loop.
-        let trees = trees.filter { tree in
-            let pc = tree.startPc
-            return specializedLoops[pc] == nil && allocLoops[pc] == nil && gridStencils[pc] == nil && arrayLoops[pc] == nil &&
-                objLoops[pc] == nil && ptrLoops[pc] == nil
-        }
+        otherLoops.numeric = Set(specializedLoops.keys).union(allocLoops.keys).union(gridStencils.keys).union(arrayLoops.keys).union(objLoops.keys)
+        otherLoops.lists = Set(ptrLoops.keys)
         // What the function knows about values is also true after a tree, so that these labels keep the hints about calls.
         let treeOnlyPcs = Set(trees.flatMap(\.labels)).subtracting(labelPcs)
         labelPcs.formUnion(treeOnlyPcs)
