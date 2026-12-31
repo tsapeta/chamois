@@ -44,8 +44,11 @@ build_slice() {
   # the library itself: some versions of SwiftPM put one object file for each source file into it, and names repeat there.
   local archive
   archive="$("${build[@]}" --show-bin-path 2> /dev/null)/libChamoisEngine.a"
+  # An exact list: the linker of Xcode 26 does not accept a pattern that matches a hidden symbol.
+  xcrun nm -gUm "$archive" 2> /dev/null | awk '/ external / && !/private external/ && $NF ~ /^_(ch|chamois)_/ { print $NF }' \
+    | sort -u > "$dir/symbols.txt"
   xcrun --sdk "$sdk" ld -r -arch "$arch" -platform_version "$platform" "$IOS_VERSION" "$sdkVersion" -syslibroot "$sdkPath" \
-    -all_load -exported_symbol '_ch_*' -exported_symbol '_chamois_*' -o "$dir/ChamoisEngine.o" "$archive"
+    -all_load -exported_symbols_list "$dir/symbols.txt" -o "$dir/ChamoisEngine.o" "$archive"
   xcrun strip -S "$dir/ChamoisEngine.o"
   rm -f "$dir/libChamoisEngine.a"
   xcrun libtool -static -o "$dir/libChamoisEngine.a" "$dir/ChamoisEngine.o"
