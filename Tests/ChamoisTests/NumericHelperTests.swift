@@ -411,6 +411,25 @@ struct NumericHelperTests {
         }
     }
 
+    @Test("a loop of a helper reads a captured variable that it does not use")
+    func unusedVariables() throws {
+        try checkInAllModes("""
+            (function () {
+                let k = 5, g = (x) => x + 1;
+                const unused = (n) => { let s = 0; for (let i = 0; i < n; i++) { let v = k; s = s + i; } return s; };
+                const withCall = (n) => { let s = 0; for (let i = 0; i < n; i++) { let v = k; s = s + g(i); } return s; };
+                const late = (n) => { let s = 0; for (let i = 0; i < n; i++) { let v = z; s = s + i; } return s; };
+                let r = 0, error = '';
+                for (let i = 0; i < 100; i++) r += unused(i) + withCall(i);
+                k = 'a';
+                r += unused(5) + withCall(5);
+                try { late(1); } catch (e) { error = e.name; }
+                let z = 1;
+                return [r, error, late(4)].join();
+            })();
+            """, expected: "328375,ReferenceError,6", name: "unused.js")
+    }
+
     @Test("tail calls of strict functions do not use the stack", arguments: ["interpreter", "JIT", "AOT with UBSan"])
     func tailCalls(mode: String) throws {
         let source = """

@@ -1192,6 +1192,8 @@ enum LoopOpt {
 
     /// Emits the loop that starts at `loopTopPc` of a numeric helper with integers, when it has such a version.
     /// The caller emits the label of the loop before it, and the general code of the loop after it.
+    /// A helper has no closure and no caches. It can read a variable from outside the function only when it does not use the
+    /// value, and such a loop has no integer version.
     // @ref LLP 0004#numeric-helpers -- the loops of a helper need integers too, or a type annotation makes them slower
     static func emitHelperLoop(_ spec: UnboxedNumSpec, allSpecs: [Int: UnboxedNumSpec], loopTopPc: Int, into out: inout String) {
         let insts = spec.insts
@@ -1227,12 +1229,13 @@ enum LoopOpt {
             isLiveAtTop: { liveAtTop?.contains($0) ?? true }, isLiveAfter: { liveAfter?.contains($0) ?? true }
         ) else { return }
         if let loop = matchPureNumericLoop(loopTopPc: loopTopPc, afterPc: afterPc, code: code, condReg: condReg, liveAtTop: liveAtTop) {
-            if integerVersion(loop, consts: spec.consts) != nil {
+            if usedVariables(loop.header + loop.body).isEmpty, integerVersion(loop, consts: spec.consts) != nil {
                 emitPureNumericLoop(loop, fnConsts: spec.consts, registers: .unboxed, into: &out)
             }
         } else if let (loop, call) = matchCallLoop(
             loopTopPc: loopTopPc, afterPc: afterPc, code: code, condReg: condReg, liveAtTop: liveAtTop, liveAfter: liveAfter
         ), case .unboxedFn(let target) = spec.callTargets[call.inst.pc], let callee = allSpecs[target],
+           usedVariables(loop.header + loop.body + call.after).isEmpty,
            let leaf = Int64Leaf(callee.insts, numRegs: callee.numRegs),
            let bound = integerCallBound(loop, call: call, leaf: leaf, consts: spec.consts) {
             // The entry of the helper checked the function already.

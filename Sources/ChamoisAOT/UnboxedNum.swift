@@ -460,7 +460,8 @@ enum UnboxedNumOpt {
                           activeCandidates.contains(cands[0]) {
                     out[a] = .function(targetFnId: cands[0], source: .global(ic: ins.extIC))
                 } else {
-                    out[a] = .bottom
+                    // The read can throw or call a getter, also when nothing uses the value.
+                    return nil
                 }
             case UInt32(CH_OP_LOAD_THIS.rawValue):
                 out[a] = b == 2 ? .function(targetFnId: fnId, source: nil) : .bottom
@@ -473,7 +474,8 @@ enum UnboxedNumOpt {
                     out[a] = capturedFunction(b, source: .upvalue(b))
                 }
             case UInt32(CH_OP_LOAD_CELL.rawValue):
-                guard case .cell(let u) = inS[b] else { return nil }
+                // A read of a variable without a value yet throws, also when nothing uses the value.
+                guard case .cell(let u) = inS[b], case .function = capturedFunction(u, source: .upvalueCell(u)) else { return nil }
                 out[a] = capturedFunction(u, source: .upvalueCell(u))
             case UInt32(CH_OP_GET_PROP.rawValue):
                 guard case .globalMath(let mathIC) = inS[b], Int(ins.extAtom) < module.atoms.count else { return nil }
