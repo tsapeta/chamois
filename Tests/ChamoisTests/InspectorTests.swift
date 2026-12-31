@@ -209,6 +209,69 @@ struct InspectorTests {
         session.detach()
     }
 
+    @Test("Debugger.scriptParsed has the source map URL from the comment at the end of the script")
+    func sourceMapURL() throws {
+        let map = "http://localhost:8081/index.map?platform=ios&dev=true"
+        let scripts: [(source: String, expected: String?)] = [
+            ("f();\n//# sourceMappingURL=\(map)\n//# sourceURL=http://localhost:8081/index.bundle", map),
+            ("f();\n//# sourceMappingURL=\(map)\n\n", map),
+            ("f();\n  //@ sourceMappingURL=old.map  ", "old.map"),
+            ("//# sourceMappingURL=first.map\n//# sourceMappingURL=last.map", "last.map"),
+            ("//# sourceMappingURL=before-code.map\nf();", nil),
+            ("f('//# sourceMappingURL=string.map');", nil),
+            ("f();\n//# sourceMappingURL=", nil),
+            ("", nil),
+        ]
+        for (source, expected) in scripts {
+            let vm = JSVM()
+            let session = CDPSession(title: "main.js", scriptURL: Self.scriptURL)
+            session.attach(to: vm)
+            let client = ScriptedCDPClient(session: session)
+            session.registerScript(scriptId: "1", url: Self.scriptURL, source: source)
+            client.send("Debugger.enable")
+            session.drainPendingCommands(vm: vm)
+            let event = try #require(client.events("Debugger.scriptParsed").first)
+            #expect(event["sourceMapURL"] as? String == expected, "\(source)")
+            session.stop()
+            session.detach()
+        }
+    }
+
+    @Test("Debugger.enable reports the modules of an idle VM to each client one time")
+    func scriptsOfIdleVM() throws {
+        let vm = JSVM()
+        let session = CDPSession(title: "app", scriptURL: "")
+        session.scriptSourceProvider = { "// source of \($0)" }
+        nonisolated(unsafe) var urls: [Int64: [String]] = [:]
+        session.sendMessage = { clientId, data in
+            guard let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  message["method"] as? String == "Debugger.scriptParsed",
+                  let params = message["params"] as? [String: Any] else { return }
+            urls[clientId, default: []].append(params["url"] as? String ?? "")
+        }
+        func load(_ name: String) throws {
+            let code = try JSCompiler.compile("globalThis.x = 1;", moduleName: name, debugStatements: true)
+            _ = try vm.run(try vm.loadModule(code, sourceURL: name))
+        }
+        func enable(_ clientId: Int64) {
+            session.clientConnected(clientId)
+            session.receive(Data(#"{"id":1,"method":"Debugger.enable"}"#.utf8), from: clientId)
+            session.drainPendingCommands(vm: vm)
+        }
+        try load("http://localhost/first.js")
+        session.attach(to: vm)
+        try load("http://localhost/second.js")
+        enable(1)
+        #expect(urls[1]?.sorted() == ["http://localhost/first.js", "http://localhost/second.js"])
+        try load("http://localhost/third.js")
+        enable(2)
+        for clientId in [1, 2] as [Int64] {
+            #expect(urls[clientId]?.sorted() == ["http://localhost/first.js", "http://localhost/second.js", "http://localhost/third.js"])
+        }
+        session.stop()
+        session.detach()
+    }
+
     @Test("Line breakpoints, steps, and debugger statements stop on the correct lines (interpreter, GC stress, file-mapped module, JIT on)")
     func breakpointsAndSteps() throws {
         for (gcStress, mapped, jit) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
@@ -374,7 +437,7 @@ struct InspectorTests {
         #expect(context?["id"] as? Int == 7)
         #expect(context?["name"] as? String == "main")
         #expect(context?["origin"] as? String == "app://origin")
-        #expect(client.events("Debugger.scriptParsed").count == 1)
+        #expect(client.events("Debugger.scriptParsed").compactMap { $0["url"] as? String } == [Self.scriptURL, "<eval>"])
         let buffered = client.events("Runtime.consoleAPICalled")
         #expect(buffered.count == 1)
         #expect(buffered.first?["type"] as? String == "warning")

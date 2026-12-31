@@ -918,6 +918,8 @@ public final class CDPSession: @unchecked Sendable {
             for (sid, info) in scriptSources.sorted(by: { $0.key < $1.key }) {
                 emitScriptParsed(scriptId: sid, url: info.url, source: info.source, onlyTo: cmd.clientId)
             }
+            // The modules that the VM loaded since then. An idle VM sends no debug event that would find them.
+            syncScripts(vm: vm)
             if waitingForInitialResume {
                 emitDebuggerPaused(vm: vm, reason: "Break on start", hitBreakpoints: [], onlyTo: cmd.clientId)
             }
@@ -1376,7 +1378,7 @@ public final class CDPSession: @unchecked Sendable {
 
     private func emitScriptParsed(scriptId: String, url: String, source: String, onlyTo clientId: Int64? = nil) {
         let lines = source.split(separator: "\n", omittingEmptySubsequences: false)
-        let params: [String: Any] = [
+        var params: [String: Any] = [
             "scriptId": scriptId,
             "url": url,
             "startLine": 0,
@@ -1387,11 +1389,27 @@ public final class CDPSession: @unchecked Sendable {
             "hash": hexText(Self.scriptHash(source), digits: 8),
             "length": source.utf16.count,
         ]
+        if let sourceMapURL = Self.sourceMapURL(lines) { params["sourceMapURL"] = sourceMapURL }
         if let clientId {
             sendEvent(method: "Debugger.scriptParsed", params: params, to: clientId)
         } else {
             broadcastEvent(method: "Debugger.scriptParsed", params: params)
         }
+    }
+
+    /// The URL in the comment `//# sourceMappingURL=<url>` at the end of a script. DevTools shows the
+    /// original files with it. Only comments and empty lines can come after it.
+    private static func sourceMapURL(_ lines: [Substring]) -> String? {
+        for line in lines.reversed() {
+            let text = line.trimmingPrefix(while: \.isWhitespace)
+            if text.isEmpty { continue }
+            guard text.hasPrefix("//") else { return nil }
+            for mark in ["//# sourceMappingURL=", "//@ sourceMappingURL="] where text.hasPrefix(mark) {
+                let url = text.dropFirst(mark.count).prefix { !$0.isWhitespace }
+                return url.isEmpty ? nil : String(url)
+            }
+        }
+        return nil
     }
 
     private static func scriptHash(_ text: String) -> UInt32 {
