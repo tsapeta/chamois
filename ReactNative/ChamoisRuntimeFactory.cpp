@@ -3,6 +3,7 @@
 #include "ChamoisJSIRuntime.h"
 
 #include <jsi/instrumentation.h>
+#include <jsinspector-modern/FallbackRuntimeTargetDelegate.h>
 #include <jsinspector-modern/InspectorFlags.h>
 #include <jsinspector-modern/ReactCdp.h>
 #include <react/runtime/JSRuntimeFactory.h>
@@ -12,11 +13,25 @@
 #include <string>
 #include <utility>
 
+// The debugger of the engine is in the app only when React Native has its debugger too: in debug builds, as with Hermes.
+// Without a reference from this file, the linker removes the debugger session of the engine from the app. A release build
+// with the debugger needs CHAMOIS_ENABLE_DEBUGGER=1.
+// @ref LLP 0008#size-of-the-library -- what the debugger adds to an app
+#if !defined(CHAMOIS_ENABLE_DEBUGGER)
+#if defined(DEBUG) || defined(REACT_NATIVE_DEBUGGER_ENABLED)
+#define CHAMOIS_ENABLE_DEBUGGER 1
+#else
+#define CHAMOIS_ENABLE_DEBUGGER 0
+#endif
+#endif
+
 namespace {
 
 using namespace facebook;
 using namespace facebook::react;
 using namespace facebook::react::jsinspector_modern;
+
+#if CHAMOIS_ENABLE_DEBUGGER
 
 /// The breakpoints of a debugger frontend, kept across a reload of the React Native instance.
 class ChamoisExportedState final : public RuntimeAgentDelegate::ExportedState {
@@ -167,6 +182,16 @@ class ChamoisRuntimeTargetDelegate final : public RuntimeTargetDelegate {
   jsi::Runtime &runtime_;
 };
 
+#else
+
+/// Without the debugger of the engine: the delegate of React Native for engines that have no debugger.
+class ChamoisRuntimeTargetDelegate final : public FallbackRuntimeTargetDelegate {
+ public:
+  explicit ChamoisRuntimeTargetDelegate(jsi::Runtime & /*runtime*/) : FallbackRuntimeTargetDelegate("Chamois") {}
+};
+
+#endif // CHAMOIS_ENABLE_DEBUGGER
+
 class ChamoisJSRuntime final : public JSRuntime {
  public:
   explicit ChamoisJSRuntime(std::unique_ptr<jsi::Runtime> runtime) : runtime_(std::move(runtime)) {}
@@ -203,12 +228,14 @@ class ChamoisRuntimeFactory final : public JSRuntimeFactory {
     // checksum verification, per-function bytecode/const rescans, and eager atom interning.
     config.skipBytecodeChecksum = 1;
 #endif
+#if CHAMOIS_ENABLE_DEBUGGER
     // With the React Native debugger enabled, JavaScript source gets a debugger marker at each
     // statement, for line breakpoints and statement steps. The markers make interpreted code
     // slower, so builds without the debugger do not have them.
     if (InspectorFlags::getInstance().getFuseboxEnabled()) {
       config.debugStatements = 1;
     }
+#endif
     auto runtime = chamois::jsi::makeChamoisJSIRuntime(config);
     // React Native adds this name to its error reports, as with Hermes.
     runtime->global()

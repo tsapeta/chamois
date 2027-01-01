@@ -58,7 +58,8 @@ With a source map (`SOURCEMAP_FILE` in Xcode, `expo export --source-maps`, EAS U
 
 ## Known differences
 
-- The app contains both engines, because React Native and some libraries still link to Hermes. So the app is larger than before.
+- The app contains both engines, because React Native and some libraries still link to Hermes. So the app is larger than before: Chamois adds about 4.7 MB to the app for the iPhone (about 2.3 MB compressed).
+- React Native DevTools works only in debug builds, as with Hermes. To have the debugger in a release build, define `CHAMOIS_ENABLE_DEBUGGER=1` for the C++ code of this package.
 - Worklets of Reanimated run on Hermes.
 - The performance trace of React Native DevTools has no JavaScript samples. The CPU profiler, breakpoints, and the console work.
 
