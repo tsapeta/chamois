@@ -56,6 +56,18 @@ The npm package `@chamois/react-native` (`npm/chamois-react-native`) puts Chamoi
 - **Runtime version of updates:** an update with Chamois bytecode must never reach an app with Hermes, and the opposite. Only the `fingerprint` policy changes the runtime version together with this package, so `app.plugin.js` stops for all other versions. As a second guard, the runtime reports a bundle that starts with the first 8 bytes of Hermes bytecode.
 - **`gc()`:** `ChamoisRuntimeFactory` defines this global function, as Hermes does.
 
+## Size of the Library
+
+The engine is a part of each app that uses `@chamois/react-native`. `scripts/check-engine-size.sh` links it in the same way as a release build of an app, and CI has a limit for the result. Without the debugger, the engine and its JSI adapter add 4,673,656 bytes to an app for the iPhone (2,251,820 bytes with gzip), and with the debugger 4,839,040 bytes. Before these rules, version 0.7.0 added 6,647,928 bytes.
+
+- **The linker of the app must see what is unused.** `engineSwiftSettings` in `Package.swift` has `-internalize-at-link`. Without it, each public Swift symbol has the mark "no dead strip", and the linker keeps it together with all code that it calls.
+- **No metadata for reflection** (`-disable-reflection-metadata`). Swift then cannot make the text of a value from its type: `"\(error)"` gives only the name of the type. So each error type, and each other type whose text a user can see, needs a `description`. `ValueDescriptionTests` checks the source code for error types without one, and compares the texts with the texts of Swift. `Mirror` does not work in the engine.
+- **No Foundation in the JSI bridge.** The library uses `ChamoisLock` and byte arrays, and `CHAMOIS_NO_FOUNDATION_API` leaves out the public functions with types of Foundation.
+- **A section of its own for the interpreter.** `DispatchTail.h` puts the handlers into `__TEXT,__ch_interp`. The handlers need an alignment of 32 bytes, and a section has the largest alignment of its functions. In one section with all other code, the linker of the app keeps the address of each function modulo 32, and adds padding for each function that it removes.
+- **Definitions of builtins are calls and not inline code.** Use `JSVM.defineMethod` for a builtin method. `registerNativeFunction` and `defineBuiltin` with their error paths at each of more than 300 places were a large part of the install functions.
+- **Do not use `-conditional-runtime-records`.** Together with link-time optimization, it removed a record that Swift needs for a dictionary type, and the app crashed at its first regular expression. Without link-time optimization it saves 16 bytes.
+- **Two options that are not in use:** `minsize` for C code that runs rarely, and `-Osize` for `ChamoisCore` and `ChamoisJSI`. Together they save 49,064 bytes (9,472 bytes with gzip), but the compiler for regular expressions needs 1.85 % more instructions and the compiler for a JavaScript bundle 0.8 % more.
+
 ## Stack-Borrowed Handles and GC Rooting
 
 JSI callback trampolines (`hostFunctionCallTrampoline` for `argc <= 8`, `hostObjectGetTrampoline`, `hostObjectSetTrampoline`, and `lazyResolveTrampoline`) wrap `const` `thisVal`, `args[]`, and `PropNameID` parameters in stack-allocated `ChJsiBorrowedHandle` instances (whose `invalidate()` is an empty no-op) instead of allocating pooled handles.

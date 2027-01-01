@@ -28,10 +28,18 @@ typedef int32_t (*ChTcHandler)(
 
 #define CH_TC_ARGS vm, fp, fm, ip, regs, ics, cage, tbl, w
 
-#if defined(__aarch64__) || defined(_M_ARM64)
-#  define CH_TC_ALIGN __attribute__((aligned(32)))
+// On Apple platforms the handlers have a section of their own. In the section of all other code, their alignment would be
+// the alignment of the section. Then each function of a prelinked library (`ld -r`) has a fixed address modulo 32, and the
+// linker of an app adds padding after each function that it removes (about 34 KB in the engine for React Native).
+#if defined(__APPLE__)
+#  define CH_TC_SECTION __attribute__((section("__TEXT,__ch_interp,regular,pure_instructions")))
 #else
-#  define CH_TC_ALIGN __attribute__((aligned(16)))
+#  define CH_TC_SECTION
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+#  define CH_TC_ALIGN __attribute__((aligned(32))) CH_TC_SECTION
+#else
+#  define CH_TC_ALIGN __attribute__((aligned(16))) CH_TC_SECTION
 #endif
 
 #define CH_TC_DISPATCH() do { \

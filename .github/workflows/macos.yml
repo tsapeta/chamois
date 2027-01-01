@@ -245,6 +245,8 @@ jobs:
           nm -gU "$RUNNER_TEMP"/engine/ChamoisEngine.xcframework/ios-arm64/libChamoisEngine.a | awk 'NF == 3 { print $3 }' > "$RUNNER_TEMP/symbols.txt"
           grep -q '^_chamois_jsi_get_bridge_ops$' "$RUNNER_TEMP/symbols.txt"
           ! grep -v -E '^_(ch|chamois)_' "$RUNNER_TEMP/symbols.txt"
+          CHAMOIS_RN_JSI_PATH="$RUNNER_TEMP/react-native/packages/react-native/ReactCommon/jsi" \
+            ./scripts/check-engine-size.sh "$RUNNER_TEMP/engine/ChamoisEngine.xcframework" 4900000
 
       - name: Dump macOS crash reports on failure
         if: failure()

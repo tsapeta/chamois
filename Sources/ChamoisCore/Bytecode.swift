@@ -772,6 +772,27 @@ public enum BytecodeVerifyError: Error, Equatable {
     case literalTemplateOutOfBounds(String, Int, Int)
 }
 
+// The same text that Swift makes from reflection metadata, which the engine library for React Native does not have.
+extension BytecodeVerifyError: CustomStringConvertible {
+    public var description: String {
+        switch self {
+        case .invalidFunctionId(let id): return "invalidFunctionId(\(id))"
+        case .invalidRegisterCount(let name): return "invalidRegisterCount(\(name.debugDescription))"
+        case .invalidOpcode(let name, let pc, let word): return "invalidOpcode(\(name.debugDescription), \(pc), \(word))"
+        case .registerOutOfBounds(let name, let pc, let reg, let count):
+            return "registerOutOfBounds(\(name.debugDescription), \(pc), \(reg), \(count))"
+        case .constOutOfBounds(let name, let pc, let index): return "constOutOfBounds(\(name.debugDescription), \(pc), \(index))"
+        case .stringOutOfBounds(let name, let pc, let index): return "stringOutOfBounds(\(name.debugDescription), \(pc), \(index))"
+        case .atomOutOfBounds(let name, let pc, let index): return "atomOutOfBounds(\(name.debugDescription), \(pc), \(index))"
+        case .icOutOfBounds(let name, let pc, let index): return "icOutOfBounds(\(name.debugDescription), \(pc), \(index))"
+        case .jumpOutOfBounds(let name, let pc, let target): return "jumpOutOfBounds(\(name.debugDescription), \(pc), \(target))"
+        case .truncatedInstruction(let name, let pc): return "truncatedInstruction(\(name.debugDescription), \(pc))"
+        case .literalTemplateOutOfBounds(let name, let pc, let index):
+            return "literalTemplateOutOfBounds(\(name.debugDescription), \(pc), \(index))"
+        }
+    }
+}
+
 /// Helper constructors for packing 32-bit Chamois bytecode instructions.
 public enum Insn {
     @inline(__always)

@@ -28,8 +28,22 @@ let runtimeSwiftSettings: [SwiftSetting] = enableFastBuild
     ]
     : []
 
+// The engine library shows only its C interface, and the linker of the app removes the code that the app does not use.
+// Without `-internalize-at-link`, each public Swift symbol has the mark "no dead strip" and stays in the app with all code
+// that it calls. The library has no metadata for reflection, so each value that the engine prints needs a `description`.
+// @ref LLP 0008#size-of-the-library -- what these flags save, and why each error type has a description
+let engineSwiftSettings: [SwiftSetting] = buildsAppleEngine
+    ? [
+        .define("CHAMOIS_NO_FOUNDATION_API"),
+        .unsafeFlags(
+            ["-internalize-at-link", "-disable-force-load-symbols", "-disable-reflection-metadata", "-mergeable-traps"]
+                .flatMap { ["-Xfrontend", $0] }),
+    ]
+    : []
+
 // The parts of the engine library that are not in the hot paths of an app: smaller code in place of faster code.
-let coldSwiftSettings: [SwiftSetting] = runtimeSwiftSettings + (buildsAppleEngine ? [.unsafeFlags(["-Osize"])] : [])
+let coldSwiftSettings: [SwiftSetting] =
+    runtimeSwiftSettings + engineSwiftSettings + (buildsAppleEngine ? [.unsafeFlags(["-Osize"])] : [])
 
 let cAbiSettings: [CSetting] = [
     .define("_CRT_SECURE_NO_WARNINGS", .when(platforms: [.windows])),
@@ -89,7 +103,7 @@ var targets: [Target] = [
     .target(
         name: "ChamoisCore",
         dependencies: ["CChamoisABI"],
-        swiftSettings: runtimeSwiftSettings
+        swiftSettings: runtimeSwiftSettings + engineSwiftSettings
     ),
     .target(
         name: "ChamoisVM",
@@ -168,7 +182,7 @@ if enableJSI || buildsAppleEngine {
         .target(
             name: "ChamoisJSI",
             dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM", "ChamoisCompile", "ChamoisInspector"],
-            swiftSettings: runtimeSwiftSettings
+            swiftSettings: runtimeSwiftSettings + engineSwiftSettings
         ))
 }
 if enableJSI {

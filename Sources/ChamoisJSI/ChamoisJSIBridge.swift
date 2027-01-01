@@ -1,9 +1,8 @@
 import CChamoisABI
 import ChamoisCompile
-import ChamoisCore
-import ChamoisInspector
+@_spi(ChamoisInternal) import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisInspector
 import ChamoisVM
-import Foundation
 
 /// The state that the JSI bridge keeps with each VM (`JSVM.embedderData`).
 private final class JSIVMState {
@@ -12,20 +11,19 @@ private final class JSIVMState {
     /// With `debugStatements`: the source text of each script by URL, for the debugger clients.
     /// JS thread only.
     var scriptSources: [String: String] = [:]
-    private let lock = NSLock()
-    private var inspectorStorage: JSIInspector?
+    private let inspectorStorage = ChamoisLock<JSIInspector?>(initialState: nil)
 
     /// The debugger session of the VM. Safe on all threads.
     func inspector(create: Bool) -> JSIInspector? {
-        lock.lock()
-        defer { lock.unlock() }
-        if inspectorStorage == nil && create {
-            let inspector = JSIInspector()
-            // Runs on the JS thread.
-            inspector.session.scriptSourceProvider = { [weak self] url in self?.scriptSources[url] }
-            inspectorStorage = inspector
+        inspectorStorage.withLock { storage in
+            if storage == nil && create {
+                let inspector = JSIInspector()
+                // Runs on the JS thread.
+                inspector.session.scriptSourceProvider = { [weak self] url in self?.scriptSources[url] }
+                storage = inspector
+            }
+            return storage
         }
-        return inspectorStorage
     }
 }
 
@@ -54,41 +52,40 @@ private final class JSIInspectorClient: @unchecked Sendable {
 
 /// The debugger session of one VM and its clients.
 private final class JSIInspector: @unchecked Sendable {
+    private struct ClientsState {
+        var clients: [Int64: JSIInspectorClient] = [:]
+        var nextClientId: Int64 = 1
+    }
     let session = CDPSession(title: "Chamois", scriptURL: "")
     /// Guards `clients`. No send runs with the lock held.
-    private let lock = NSLock()
-    private var clients: [Int64: JSIInspectorClient] = [:]
-    private var nextClientId: Int64 = 1
+    private let state = ChamoisLock(initialState: ClientsState())
     /// JS thread only.
     var isAttached = false
 
     init() {
         session.evaluatesTypeScript = false
-        session.sendMessage = { [unowned self] clientId, data in
-            self.lock.lock()
-            let found = self.clients[clientId]
-            self.lock.unlock()
+        session.sendBytes = { [unowned self] clientId, bytes in
+            let found = self.state.withLock { $0.clients[clientId] }
             guard let client = found, let send = client.sendFn else { return }
-            data.withUnsafeBytes { raw in
-                send(client.ctx, raw.bindMemory(to: UInt8.self).baseAddress, raw.count)
+            bytes.withUnsafeBufferPointer { buf in
+                send(client.ctx, buf.baseAddress, buf.count)
             }
         }
     }
 
     func addClient(ctx: UnsafeMutableRawPointer?, sendFn: ChJsiInspectorSendFn?, releaseFn: ChJsiReleaseFn?) -> JSIInspectorClient {
-        lock.lock()
-        let client = JSIInspectorClient(inspector: self, id: nextClientId, ctx: ctx, sendFn: sendFn, releaseFn: releaseFn)
-        nextClientId += 1
-        clients[client.id] = client
-        lock.unlock()
+        let client = state.withLock { s -> JSIInspectorClient in
+            let client = JSIInspectorClient(inspector: self, id: s.nextClientId, ctx: ctx, sendFn: sendFn, releaseFn: releaseFn)
+            s.nextClientId += 1
+            s.clients[client.id] = client
+            return client
+        }
         session.clientConnected(client.id)
         return client
     }
 
     func removeClient(_ client: JSIInspectorClient) {
-        lock.lock()
-        let known = clients.removeValue(forKey: client.id) != nil
-        lock.unlock()
+        let known = state.withLock { $0.clients.removeValue(forKey: client.id) != nil }
         guard known else { return }
         session.clientDisconnected(client.id)
     }
@@ -149,7 +146,7 @@ public func chamoisJsiInspectorConnect(
     if cfg.enableRuntimeDomain != 0 { session.queueHostCommand("Runtime.enable", for: client.id) }
     if cfg.enableDebuggerDomain != 0 { session.queueHostCommand("Debugger.enable", for: client.id) }
     if let state = cfg.importedState, cfg.importedStateLen > 0 {
-        session.importState(Data(bytes: state, count: Int(cfg.importedStateLen)), for: client.id)
+        session.importState(json: Array(UnsafeBufferPointer(start: state, count: Int(cfg.importedStateLen))), for: client.id)
     }
     return Unmanaged.passRetained(client).toOpaque()
 }
@@ -160,7 +157,7 @@ public func chamoisJsiInspectorDispatch(
 ) -> Int32 {
     guard let clientPtr, let json, len > 0 else { return 0 }
     let client = Unmanaged<JSIInspectorClient>.fromOpaque(clientPtr).takeUnretainedValue()
-    return client.inspector.session.receive(Data(bytes: json, count: len), from: client.id) ? 1 : 0
+    return client.inspector.session.receive(bytes: Array(UnsafeBufferPointer(start: json, count: len)), from: client.id) ? 1 : 0
 }
 
 @_cdecl("chamois_jsi_inspector_drain")
@@ -201,9 +198,9 @@ public func chamoisJsiInspectorExportState(
 ) {
     guard let clientPtr, let sink else { return }
     let client = Unmanaged<JSIInspectorClient>.fromOpaque(clientPtr).takeUnretainedValue()
-    let data = client.inspector.session.exportedState
-    data.withUnsafeBytes { raw in
-        sink(ctx, raw.bindMemory(to: UInt8.self).baseAddress, raw.count)
+    let bytes = client.inspector.session.exportedStateJSON
+    bytes.withUnsafeBufferPointer { buf in
+        sink(ctx, buf.baseAddress, buf.count)
     }
 }
 

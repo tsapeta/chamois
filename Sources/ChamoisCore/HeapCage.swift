@@ -10,6 +10,18 @@ public enum HeapError: Error, Equatable {
     case snapshotIOError(String)
 }
 
+// The same text that Swift makes from reflection metadata, which the engine library for React Native does not have.
+extension HeapError: CustomStringConvertible {
+    public var description: String {
+        switch self {
+        case .outOfMemory: return "outOfMemory"
+        case .externalBufferNotSnapshotable: return "externalBufferNotSnapshotable"
+        case .incompatibleSnapshotLayout: return "incompatibleSnapshotLayout"
+        case .snapshotIOError(let message): return "snapshotIOError(\(message.debugDescription))"
+        }
+    }
+}
+
 /// Summary of a single linear pass over a major-GC-compacted old-gen cage during `.chsnap` export.
 public struct SnapshotCageAudit: Sendable {
     public struct StringReloc: Sendable {
