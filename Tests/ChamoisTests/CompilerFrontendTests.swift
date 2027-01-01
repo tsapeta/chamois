@@ -1,5 +1,6 @@
 import CChamoisABI
 import Chamois
+@testable import ChamoisCompile
 import Testing
 
 // Sources that are large, deep, or have line terminators and characters of all kinds. The expected
@@ -147,6 +148,31 @@ struct CompilerFrontendTests {
             if let aot { try vm.registerAOTModule(aot, for: loaded) }
             let difference = textDifference(vm.readString(try vm.run(loaded)), expected)
             #expect(difference == nil, "\(name), \(mode), AOT: \(aot != nil)")
+        }
+    }
+
+    @Test("Each token has the tag of its kind, and the parser can compare it with all tags")
+    func tokenTags() throws {
+        let source = """
+            let const var function return if else while do for switch case default break continue true false null undefined
+            new this typeof void delete in throw try catch finally class extends super instanceof debugger with
+            ( ) { } [ ] , . ... ; : ? ?. => @ + - * ** x / % ++ -- = += -= *= **=
+            x /= 2; x %= &= |= ^= <<= >>= >>>= &&= ||= ??= == != === !== < <= > >= && || ?? ! ~ & | ^ << >> >>>
+            1.5; 10n; "text"; name; #field; `plain`; `a${1}b${2}c`; x = /a+/g;
+            """
+        var lexer = Lexer(source)
+        let tokens = try lexer.tokenize()
+        var seen: Set<UInt8> = [TokenTag.lazyBody.rawValue] // Only the lazy mode makes this token.
+        for token in tokens {
+            #expect(token.tag == token.kind.tag)
+            #expect(token.is(token.kind.tag) && !token.is(.lazyBody))
+            let name = String(describing: token.kind.tag), text = "\(token.kind)"
+            #expect(text == name || text.hasPrefix(name + "("))
+            seen.insert(token.tag.rawValue)
+        }
+        for value in UInt8.min...UInt8.max {
+            guard let tag = TokenTag(rawValue: value) else { continue }
+            #expect(seen.contains(value), "the source has no token \(tag)")
         }
     }
 

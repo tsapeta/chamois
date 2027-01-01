@@ -39,120 +39,121 @@ public enum TokenKind: Equatable, Sendable {
 
     case eof
 
+    /// The kind without its value.
     @inline(__always)
-    private var tag: UInt8 {
+    var tag: TokenTag {
         switch self {
-        case .number: return 1
-        case .bigInt: return 2
-        case .string: return 3
-        case .regex: return 4
-        case .identifier: return 5
-        case .privateIdent: return 6
-        case .kwLet: return 10
-        case .kwConst: return 11
-        case .kwVar: return 12
-        case .kwFunction: return 13
-        case .kwReturn: return 14
-        case .kwIf: return 15
-        case .kwElse: return 16
-        case .kwWhile: return 17
-        case .kwDo: return 18
-        case .kwFor: return 19
-        case .kwSwitch: return 20
-        case .kwCase: return 21
-        case .kwDefault: return 22
-        case .kwBreak: return 23
-        case .kwContinue: return 24
-        case .kwTrue: return 25
-        case .kwFalse: return 26
-        case .kwNull: return 27
-        case .kwUndefined: return 28
-        case .kwNew: return 29
-        case .kwThis: return 30
-        case .kwTypeof: return 31
-        case .kwVoid: return 32
-        case .kwDelete: return 33
-        case .kwIn: return 34
-        case .kwThrow: return 35
-        case .kwTry: return 36
-        case .kwCatch: return 37
-        case .kwFinally: return 38
-        case .kwClass: return 39
-        case .kwExtends: return 40
-        case .kwSuper: return 41
-        case .kwInstanceof: return 42
-        case .kwDebugger: return 43
-        case .kwWith: return 44
-        case .lParen: return 50
-        case .rParen: return 51
-        case .lBrace: return 52
-        case .rBrace: return 53
-        case .lBracket: return 54
-        case .rBracket: return 55
-        case .comma: return 56
-        case .dot: return 57
-        case .ellipsis: return 58
-        case .semicolon: return 59
-        case .colon: return 60
-        case .question: return 61
-        case .questionDot: return 62
-        case .arrow: return 63
-        case .at: return 64
-        case .plus: return 70
-        case .minus: return 71
-        case .star: return 72
-        case .starStar: return 73
-        case .slash: return 74
-        case .percent: return 75
-        case .plusPlus: return 76
-        case .minusMinus: return 77
-        case .assign: return 78
-        case .plusAssign: return 79
-        case .minusAssign: return 80
-        case .starAssign: return 81
-        case .starStarAssign: return 82
-        case .slashAssign: return 83
-        case .percentAssign: return 84
-        case .bitAndAssign: return 85
-        case .bitOrAssign: return 86
-        case .bitXorAssign: return 87
-        case .shlAssign: return 88
-        case .shrAssign: return 89
-        case .ushrAssign: return 90
-        case .andAndAssign: return 91
-        case .orOrAssign: return 92
-        case .nullishAssign: return 93
-        case .eq: return 94
-        case .neq: return 95
-        case .strictEq: return 96
-        case .strictNeq: return 97
-        case .lt: return 98
-        case .le: return 99
-        case .gt: return 100
-        case .ge: return 101
-        case .andAnd: return 102
-        case .orOr: return 103
-        case .nullish: return 104
-        case .bang: return 105
-        case .bitNot: return 106
-        case .bitAnd: return 107
-        case .bitOr: return 108
-        case .bitXor: return 109
-        case .shl: return 110
-        case .shr: return 111
-        case .ushr: return 112
-        case .eof: return 120
-        case .templateNoSub: return 121
-        case .templateHead: return 122
-        case .templateMiddle: return 123
-        case .templateTail: return 124
-        case .lazyBody: return 125
+        case .number: return .number
+        case .bigInt: return .bigInt
+        case .string: return .string
+        case .regex: return .regex
+        case .identifier: return .identifier
+        case .privateIdent: return .privateIdent
+        case .kwLet: return .kwLet
+        case .kwConst: return .kwConst
+        case .kwVar: return .kwVar
+        case .kwFunction: return .kwFunction
+        case .kwReturn: return .kwReturn
+        case .kwIf: return .kwIf
+        case .kwElse: return .kwElse
+        case .kwWhile: return .kwWhile
+        case .kwDo: return .kwDo
+        case .kwFor: return .kwFor
+        case .kwSwitch: return .kwSwitch
+        case .kwCase: return .kwCase
+        case .kwDefault: return .kwDefault
+        case .kwBreak: return .kwBreak
+        case .kwContinue: return .kwContinue
+        case .kwTrue: return .kwTrue
+        case .kwFalse: return .kwFalse
+        case .kwNull: return .kwNull
+        case .kwUndefined: return .kwUndefined
+        case .kwNew: return .kwNew
+        case .kwThis: return .kwThis
+        case .kwTypeof: return .kwTypeof
+        case .kwVoid: return .kwVoid
+        case .kwDelete: return .kwDelete
+        case .kwIn: return .kwIn
+        case .kwThrow: return .kwThrow
+        case .kwTry: return .kwTry
+        case .kwCatch: return .kwCatch
+        case .kwFinally: return .kwFinally
+        case .kwClass: return .kwClass
+        case .kwExtends: return .kwExtends
+        case .kwSuper: return .kwSuper
+        case .kwInstanceof: return .kwInstanceof
+        case .kwDebugger: return .kwDebugger
+        case .kwWith: return .kwWith
+        case .lParen: return .lParen
+        case .rParen: return .rParen
+        case .lBrace: return .lBrace
+        case .rBrace: return .rBrace
+        case .lBracket: return .lBracket
+        case .rBracket: return .rBracket
+        case .comma: return .comma
+        case .dot: return .dot
+        case .ellipsis: return .ellipsis
+        case .semicolon: return .semicolon
+        case .colon: return .colon
+        case .question: return .question
+        case .questionDot: return .questionDot
+        case .arrow: return .arrow
+        case .at: return .at
+        case .plus: return .plus
+        case .minus: return .minus
+        case .star: return .star
+        case .starStar: return .starStar
+        case .slash: return .slash
+        case .percent: return .percent
+        case .plusPlus: return .plusPlus
+        case .minusMinus: return .minusMinus
+        case .assign: return .assign
+        case .plusAssign: return .plusAssign
+        case .minusAssign: return .minusAssign
+        case .starAssign: return .starAssign
+        case .starStarAssign: return .starStarAssign
+        case .slashAssign: return .slashAssign
+        case .percentAssign: return .percentAssign
+        case .bitAndAssign: return .bitAndAssign
+        case .bitOrAssign: return .bitOrAssign
+        case .bitXorAssign: return .bitXorAssign
+        case .shlAssign: return .shlAssign
+        case .shrAssign: return .shrAssign
+        case .ushrAssign: return .ushrAssign
+        case .andAndAssign: return .andAndAssign
+        case .orOrAssign: return .orOrAssign
+        case .nullishAssign: return .nullishAssign
+        case .eq: return .eq
+        case .neq: return .neq
+        case .strictEq: return .strictEq
+        case .strictNeq: return .strictNeq
+        case .lt: return .lt
+        case .le: return .le
+        case .gt: return .gt
+        case .ge: return .ge
+        case .andAnd: return .andAnd
+        case .orOr: return .orOr
+        case .nullish: return .nullish
+        case .bang: return .bang
+        case .bitNot: return .bitNot
+        case .bitAnd: return .bitAnd
+        case .bitOr: return .bitOr
+        case .bitXor: return .bitXor
+        case .shl: return .shl
+        case .shr: return .shr
+        case .ushr: return .ushr
+        case .eof: return .eof
+        case .templateNoSub: return .templateNoSub
+        case .templateHead: return .templateHead
+        case .templateMiddle: return .templateMiddle
+        case .templateTail: return .templateTail
+        case .lazyBody: return .lazyBody
         }
     }
 
     public static func == (lhs: TokenKind, rhs: TokenKind) -> Bool {
-        let lt = lhs.tag
-        if lt != rhs.tag { return false }
+        let lt = lhs.tag.rawValue
+        if lt != rhs.tag.rawValue { return false }
         if lt >= 10 && lt <= 120 { return true }
         switch (lhs, rhs) {
         case (.number(let a), .number(let b)): return a == b
@@ -172,8 +173,121 @@ public enum TokenKind: Equatable, Sendable {
     }
 }
 
+/// The kind of a token as one byte. Each token keeps it next to its `TokenKind`, which has values of up to 41 bytes.
+/// A comparison of a `TokenKind` with a constant is a search through all cases of the enum (about 1 KB of code for each
+/// comparison in the parser), and it copies the token with its strings. A comparison of two tags is one instruction.
+enum TokenTag: UInt8, Sendable {
+    case number = 1
+    case bigInt = 2
+    case string = 3
+    case regex = 4
+    case identifier = 5
+    case privateIdent = 6
+    case kwLet = 10
+    case kwConst = 11
+    case kwVar = 12
+    case kwFunction = 13
+    case kwReturn = 14
+    case kwIf = 15
+    case kwElse = 16
+    case kwWhile = 17
+    case kwDo = 18
+    case kwFor = 19
+    case kwSwitch = 20
+    case kwCase = 21
+    case kwDefault = 22
+    case kwBreak = 23
+    case kwContinue = 24
+    case kwTrue = 25
+    case kwFalse = 26
+    case kwNull = 27
+    case kwUndefined = 28
+    case kwNew = 29
+    case kwThis = 30
+    case kwTypeof = 31
+    case kwVoid = 32
+    case kwDelete = 33
+    case kwIn = 34
+    case kwThrow = 35
+    case kwTry = 36
+    case kwCatch = 37
+    case kwFinally = 38
+    case kwClass = 39
+    case kwExtends = 40
+    case kwSuper = 41
+    case kwInstanceof = 42
+    case kwDebugger = 43
+    case kwWith = 44
+    case lParen = 50
+    case rParen = 51
+    case lBrace = 52
+    case rBrace = 53
+    case lBracket = 54
+    case rBracket = 55
+    case comma = 56
+    case dot = 57
+    case ellipsis = 58
+    case semicolon = 59
+    case colon = 60
+    case question = 61
+    case questionDot = 62
+    case arrow = 63
+    case at = 64
+    case plus = 70
+    case minus = 71
+    case star = 72
+    case starStar = 73
+    case slash = 74
+    case percent = 75
+    case plusPlus = 76
+    case minusMinus = 77
+    case assign = 78
+    case plusAssign = 79
+    case minusAssign = 80
+    case starAssign = 81
+    case starStarAssign = 82
+    case slashAssign = 83
+    case percentAssign = 84
+    case bitAndAssign = 85
+    case bitOrAssign = 86
+    case bitXorAssign = 87
+    case shlAssign = 88
+    case shrAssign = 89
+    case ushrAssign = 90
+    case andAndAssign = 91
+    case orOrAssign = 92
+    case nullishAssign = 93
+    case eq = 94
+    case neq = 95
+    case strictEq = 96
+    case strictNeq = 97
+    case lt = 98
+    case le = 99
+    case gt = 100
+    case ge = 101
+    case andAnd = 102
+    case orOr = 103
+    case nullish = 104
+    case bang = 105
+    case bitNot = 106
+    case bitAnd = 107
+    case bitOr = 108
+    case bitXor = 109
+    case shl = 110
+    case shr = 111
+    case ushr = 112
+    case eof = 120
+    case templateNoSub = 121
+    case templateHead = 122
+    case templateMiddle = 123
+    case templateTail = 124
+    case lazyBody = 125
+}
+
 public struct Token: Equatable, Sendable {
     public let kind: TokenKind
+    /// `kind.tag`, for comparisons with constant kinds.
+    let tag: TokenTag
     private let line32: Int32
     private let col32: Int32
     public let escaped: Bool
@@ -187,13 +301,19 @@ public struct Token: Equatable, Sendable {
     public var line: Int { Int(line32) }
     public var col: Int { Int(col32) }
 
+    @inline(__always)
     public init(kind: TokenKind, line: Int, col: Int, escaped: Bool = false, legacyStrictError: Bool = false) {
         self.kind = kind
+        self.tag = kind.tag
         self.line32 = Int32(truncatingIfNeeded: line)
         self.col32 = Int32(truncatingIfNeeded: col)
         self.escaped = escaped
         self.legacyStrictError = legacyStrictError
     }
+
+    /// True when the token has the kind `tag`. For kinds with a value, it does not compare the value.
+    @inline(__always)
+    func `is`(_ tag: TokenTag) -> Bool { self.tag == tag }
 }
 
 public enum CompileError: Error, CustomStringConvertible, Equatable {
@@ -949,7 +1069,7 @@ public struct Lexer {
                             if case .identifier("async") = $0.kind, !$0.escaped, $0.line == startLine { return true }
                             return false
                         } ?? false
-                        let isPropName = prev.map { $0.kind == .dot || $0.kind == .questionDot } ?? false
+                        let isPropName = prev.map { $0.is(.dot) || $0.is(.questionDot) } ?? false
                         if !isAsyncFn && !isPropName && !eagerFunctions.contains(startIdx) {
                             fnStage = 1
                             fnStartIdx = startIdx
@@ -1490,7 +1610,7 @@ public struct Lexer {
         case .identifier(let name):
             // `await /re/` and `yield /re/` start a regex literal when not a property name (after `.`)
             if !last.escaped && (name == "await" || name == "yield") {
-                if lastIdx < 1 || tokens[lastIdx - 1].kind != .dot {
+                if lastIdx < 1 || !tokens[lastIdx - 1].is(.dot) {
                     return false
                 }
             }
@@ -1514,21 +1634,21 @@ public struct Lexer {
             while i >= 0 {
                 if case .lazyBody = tokens[i].kind, i == lastIdx {
                     depth = 0
-                } else if tokens[i].kind == .rBrace { depth += 1 }
-                else if tokens[i].kind == .lBrace {
+                } else if tokens[i].is(.rBrace) { depth += 1 }
+                else if tokens[i].is(.lBrace) {
                     depth -= 1
                 }
                 if depth == 0 {
                         if i == 0 { return false }
                         let prevIdx: Int
-                        if tokens[i - 1].kind == .rParen {
+                        if tokens[i - 1].is(.rParen) {
                             // `function [name](...) { ... } / expr` divides when `function` is an expression.
                             var pDepth = 0
                             var j = i - 1
                             var matchedLParen = -1
                             while j >= 0 {
-                                if tokens[j].kind == .rParen { pDepth += 1 }
-                                else if tokens[j].kind == .lParen {
+                                if tokens[j].is(.rParen) { pDepth += 1 }
+                                else if tokens[j].is(.lParen) {
                                     pDepth -= 1
                                     if pDepth == 0 { matchedLParen = j; break }
                                 }
@@ -1537,8 +1657,8 @@ public struct Lexer {
                             guard matchedLParen > 0 else { return false }
                             var fnIdx = matchedLParen - 1
                             if case .identifier = tokens[fnIdx].kind { fnIdx -= 1 }
-                            if fnIdx >= 0 && tokens[fnIdx].kind == .star { fnIdx -= 1 }
-                            guard fnIdx >= 0 && tokens[fnIdx].kind == .kwFunction else { return false }
+                            if fnIdx >= 0 && tokens[fnIdx].is(.star) { fnIdx -= 1 }
+                            guard fnIdx >= 0 && tokens[fnIdx].is(.kwFunction) else { return false }
                             if fnIdx > 0, case .identifier("async") = tokens[fnIdx - 1].kind, !tokens[fnIdx - 1].escaped,
                                tokens[fnIdx - 1].line == tokens[fnIdx].line {
                                 fnIdx -= 1
@@ -1573,8 +1693,8 @@ public struct Lexer {
             var depth = 0
             var i = lastIdx
             while i >= 0 {
-                if tokens[i].kind == .rParen { depth += 1 }
-                else if tokens[i].kind == .lParen {
+                if tokens[i].is(.rParen) { depth += 1 }
+                else if tokens[i].is(.lParen) {
                     depth -= 1
                     if depth == 0 {
                         if i > 0 {

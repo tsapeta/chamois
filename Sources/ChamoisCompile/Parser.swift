@@ -182,6 +182,23 @@ public struct Parser {
         return tokens[i]
     }
 
+    /// The tag of the token at `index`. It reads one byte and copies no token.
+    @inline(__always)
+    func tagAt(_ index: Int) -> TokenTag {
+        if let stream = jsxStream {
+            return stream.tag(at: index)
+        }
+        return tokens[min(index, tokens.count - 1)].tag
+    }
+
+    /// True when the current token has the kind `tag`.
+    @inline(__always)
+    func at(_ tag: TokenTag) -> Bool { tagAt(pos) == tag }
+
+    /// True when the token `offset` places after the current token has the kind `tag`.
+    @inline(__always)
+    func peekAt(_ offset: Int, _ tag: TokenTag) -> Bool { tagAt(pos + offset) == tag }
+
     @inline(__always)
     mutating func setToken(at index: Int, _ tok: Token, startPos: Lexer.Position? = nil) {
         if let stream = jsxStream {
@@ -212,7 +229,7 @@ public struct Parser {
     mutating func advance() -> Token {
         let t = tokenAt(pos)
         if let stream = jsxStream {
-            if t.kind != .eof || pos + 1 < stream.tokens.count {
+            if !t.is(.eof) || pos + 1 < stream.tokens.count {
                 pos += 1
             }
         } else {
@@ -221,8 +238,8 @@ public struct Parser {
         return t
     }
 
-    mutating func match(_ kind: TokenKind) -> Bool {
-        if current.kind == kind {
+    mutating func match(_ tag: TokenTag) -> Bool {
+        if at(tag) {
             advance()
             return true
         }
@@ -230,8 +247,8 @@ public struct Parser {
     }
 
     @discardableResult
-    mutating func expect(_ kind: TokenKind, _ msg: String) throws -> Token {
-        if current.kind == kind {
+    mutating func expect(_ tag: TokenTag, _ msg: String) throws -> Token {
+        if at(tag) {
             return advance()
         }
         try checkCurrentLexError()
@@ -267,11 +284,11 @@ public struct Parser {
             guard case .string(let s) = tok.kind else { break }
             let nextIdx = k + 1
             let nxt = tokenAt(nextIdx)
-            let isTerminated = nxt.kind == .semicolon || nxt.kind == .rBrace || nxt.kind == .eof || nxt.line != tok.line
+            let isTerminated = nxt.is(.semicolon) || nxt.is(.rBrace) || nxt.is(.eof) || nxt.line != tok.line
             if !isTerminated { break }
             if s == "use strict" && !tok.escaped { return true }
-            if nxt.kind == .eof { break }
-            k = nxt.kind == .semicolon ? nextIdx + 1 : nextIdx
+            if nxt.is(.eof) { break }
+            k = nxt.is(.semicolon) ? nextIdx + 1 : nextIdx
         }
         return false
     }
@@ -292,7 +309,7 @@ public struct Parser {
             case .kwFor, .kwWhile, .kwDo:
                 return true
             case .identifier:
-                if tokenAt(k + 1).kind == .colon {
+                if tagAt(k + 1) == .colon {
                     k += 2
                     continue
                 }
@@ -803,11 +820,11 @@ public struct Parser {
             advance()
             return s
         }
-        if !inStrictMode && current.kind == .kwLet {
+        if !inStrictMode && at(.kwLet) {
             advance()
             return "let"
         }
-        if current.kind == .kwUndefined {
+        if at(.kwUndefined) {
             advance()
             return "undefined"
         }
@@ -830,7 +847,7 @@ public struct Parser {
 
     mutating func expectSemicolonOrASI() throws {
         if match(.semicolon) { return }
-        if current.kind == .rBrace || current.kind == .eof || current.line != previous.line {
+        if at(.rBrace) || at(.eof) || current.line != previous.line {
             return
         }
         throw CompileError.parseError("Expected ';' or newline, got \(current.kind)", current.line, current.col)
@@ -858,7 +875,7 @@ public struct Parser {
             inStrictMode = isModule || peekBodyHasUseStrict(at: pos)
         }
         var stmts: [Stmt] = []
-        while current.kind != .eof {
+        while !at(.eof) {
             if recordSourcePositions { stmts.append(sourcePosMarker) }
             stmts.append(try parseStatement(allowLexDecl: true, allowFuncDecl: true, allowUsingDecl: isModule))
         }
@@ -889,7 +906,7 @@ public struct Parser {
         if inForHeader, case .identifier("of") = nxt.kind, !nxt.escaped {
             // `for (using of = ...;;)` is a C-style for loop with `using` binding named `of`;
             // `for (using of iterable)` is a for-of loop assigning to identifier `using`.
-            return peek(2).kind == .assign
+            return peekAt(2, .assign)
         }
         return isUsingBindingStart(nxt)
     }
@@ -931,7 +948,7 @@ public struct Parser {
             }
             return try parseUsingDecl(isAwait: true, consumeSemi: true)
         case .kwFunction:
-            if peek(1).kind == .star {
+            if peekAt(1, .star) {
                 if !allowLexDecl {
                     throw CompileError.parseError("Generator declaration cannot appear in a single-statement context", current.line, current.col)
                 }
@@ -939,7 +956,7 @@ public struct Parser {
                 throw CompileError.parseError("Function declaration cannot appear in this single-statement context", current.line, current.col)
             }
             return try parseFuncDecl(isAsync: false)
-        case .identifier("async") where !current.escaped && peek(1).kind == .kwFunction && peek(1).line == current.line:
+        case .identifier("async") where !current.escaped && peekAt(1, .kwFunction) && peek(1).line == current.line:
             if !allowLexDecl {
                 throw CompileError.parseError("Async function declaration cannot appear in a single-statement context", current.line, current.col)
             }
@@ -958,7 +975,7 @@ public struct Parser {
             if isTypeScript && isTSAbstractClassStart() {
                 advance()
             }
-            guard current.kind == .kwClass else {
+            guard at(.kwClass) else {
                 throw CompileError.parseError("Decorators are only valid on classes and class elements", current.line, current.col)
             }
             return try parseClassDecl(decorators: decs)
@@ -992,9 +1009,9 @@ public struct Parser {
         case .semicolon:
             advance()
             return .block([])
-        case .identifier(let s) where peek(1).kind == .colon && !isIllegalIdent(s, escaped: current.escaped):
+        case .identifier(let s) where peekAt(1, .colon) && !isIllegalIdent(s, escaped: current.escaped):
             return try parseLabeledStmt(label: s, allowFuncDecl: allowFuncDecl, allowLabelledFunc: allowLabelledFunc)
-        case .kwUndefined where peek(1).kind == .colon:
+        case .kwUndefined where peekAt(1, .colon):
             return try parseLabeledStmt(label: "undefined", allowFuncDecl: allowFuncDecl, allowLabelledFunc: allowLabelledFunc)
         default:
             let e = try parseExpression()
@@ -1025,11 +1042,11 @@ public struct Parser {
         let declKind: VarDeclKind = isAwait ? .awaitUsingKind : .usingKind
         var decls: [Stmt] = []
         repeat {
-            if current.kind == .lBracket || current.kind == .lBrace {
+            if at(.lBracket) || at(.lBrace) {
                 throw CompileError.parseError("Destructuring is not allowed in using declaration", current.line, current.col)
             }
             let nameTok = current
-            if nameTok.kind == .kwLet {
+            if nameTok.is(.kwLet) {
                 throw CompileError.parseError("let is disallowed as a lexically bound name", nameTok.line, nameTok.col)
             }
             let name = try expectIdent("variable name")
@@ -1196,8 +1213,8 @@ public struct Parser {
     @inline(never)
     private mutating func parseLetStmt(allowLexDecl: Bool, allowFuncDecl: Bool, allowLabelledFunc: Bool = true) throws -> Stmt {
         if !allowLexDecl {
-            if !inStrictMode && peek(1).kind != .lBracket {
-                if peek(1).kind == .colon {
+            if !inStrictMode && !peekAt(1, .lBracket) {
+                if peekAt(1, .colon) {
                     return try parseLabeledStmt(label: "let", allowFuncDecl: allowFuncDecl, allowLabelledFunc: allowLabelledFunc)
                 }
                 let e = try parseExpression()
@@ -1208,7 +1225,7 @@ public struct Parser {
             throw CompileError.parseError("Lexical declaration cannot appear in a single-statement context", current.line, current.col)
         }
         if !inStrictMode && !isLetDeclStart() {
-            if peek(1).kind == .colon {
+            if peekAt(1, .colon) {
                 return try parseLabeledStmt(label: "let", allowFuncDecl: allowFuncDecl, allowLabelledFunc: allowLabelledFunc)
             }
             let e = try parseExpression()
@@ -1227,10 +1244,10 @@ public struct Parser {
             if case .identifier(let lbl) = current.kind, !isIllegalIdent(lbl, escaped: current.escaped) {
                 advance()
                 label = lbl
-            } else if !inStrictMode && current.kind == .kwLet {
+            } else if !inStrictMode && at(.kwLet) {
                 advance()
                 label = "let"
-            } else if current.kind == .kwUndefined {
+            } else if at(.kwUndefined) {
                 advance()
                 label = "undefined"
             }
@@ -1269,7 +1286,7 @@ public struct Parser {
             throw CompileError.parseError("Illegal return statement", retLine, retCol)
         }
         advance()
-        if current.kind == .semicolon || current.kind == .rBrace || current.kind == .eof || current.line != retLine {
+        if at(.semicolon) || at(.rBrace) || at(.eof) || current.line != retLine {
             consumeOptionalSemicolon()
             return .returnStmt(nil)
         }
@@ -1283,7 +1300,7 @@ public struct Parser {
     private mutating func parseThrowStmt() throws -> Stmt {
         let throwLine = current.line
         advance()
-        if current.kind == .semicolon || current.kind == .eof || current.line != throwLine {
+        if at(.semicolon) || at(.eof) || current.line != throwLine {
             throw CompileError.parseError("Illegal newline after throw", current.line, current.col)
         }
         let e = try parseExpression()
@@ -1302,7 +1319,7 @@ public struct Parser {
         defer { allowIn = prevAllowIn }
         let openTok = try expect(.lBrace, "'{'")
         var stmts: [Stmt] = []
-        while current.kind != .rBrace && current.kind != .eof {
+        while !at(.rBrace) && !at(.eof) {
             if recordSourcePositions { stmts.append(sourcePosMarker) }
             stmts.append(try parseStatement(allowLexDecl: true, allowFuncDecl: true, allowUsingDecl: true))
         }
@@ -1326,14 +1343,14 @@ public struct Parser {
             defer { allowIn = prevAllowIn }
             var elems: [(BindingPattern?, Expr?)] = []
             var rest: BindingPattern? = nil
-            while current.kind != .rBracket && current.kind != .eof {
+            while !at(.rBracket) && !at(.eof) {
                 if match(.comma) {
                     elems.append((nil, nil))
                     continue
                 }
                 if match(.ellipsis) {
                     rest = try parseBindingPattern(declKind: declKind)
-                    if current.kind == .comma {
+                    if at(.comma) {
                         throw CompileError.parseError("Rest element may not have a trailing comma", current.line, current.col)
                     }
                     break
@@ -1355,7 +1372,7 @@ public struct Parser {
             defer { allowIn = prevAllowIn }
             var props: [(keyExpr: Expr, staticKey: String?, target: BindingPattern, defaultExpr: Expr?)] = []
             var rest: String? = nil
-            while current.kind != .rBrace && current.kind != .eof {
+            while !at(.rBrace) && !at(.eof) {
                 if match(.ellipsis) {
                     let rTok = current
                     let rName = try expectIdent("rest property name")
@@ -1366,7 +1383,7 @@ public struct Parser {
                         throw CompileError.parseError("let is disallowed as a lexically bound name", rTok.line, rTok.col)
                     }
                     rest = rName
-                    if current.kind == .comma {
+                    if at(.comma) {
                         throw CompileError.parseError("Rest element may not have a trailing comma", current.line, current.col)
                     }
                     break
@@ -1602,7 +1619,7 @@ public struct Parser {
         }()
         var decls: [Stmt] = []
         repeat {
-            if current.kind == .lBracket || current.kind == .lBrace {
+            if at(.lBracket) || at(.lBrace) {
                 let pat = try parseBindingPattern(declKind: declKind)
                 if isTypeScript {
                     _ = match(.bang)
@@ -1678,11 +1695,11 @@ public struct Parser {
         var hasDuplicates = false
         var paramProps: [String] = []
 
-        if current.kind != .rParen {
+        if !at(.rParen) {
             repeat {
-                if current.kind == .rParen { break } // trailing comma
+                if at(.rParen) { break } // trailing comma
                 // TypeScript fake `this: Type` parameter (stripped completely)
-                if isTypeScript && paramCount == 0 && items.isEmpty && current.kind == .kwThis {
+                if isTypeScript && paramCount == 0 && items.isEmpty && at(.kwThis) {
                     advance() // this
                     try skipOptionalTSTypeAnnotation()
                     continue
@@ -1690,7 +1707,7 @@ public struct Parser {
                 if match(.ellipsis) {
                     hasComplexParam = true
                     if formalLength == nil { formalLength = paramCount }
-                    if current.kind == .lBracket || current.kind == .lBrace {
+                    if at(.lBracket) || at(.lBrace) {
                         let position = sourcePosMarker
                         let pat = try parseBindingPattern(declKind: .varKind)
                         var names: [String] = []
@@ -1717,15 +1734,15 @@ public struct Parser {
                         if !seenNames.insert(rName).inserted { hasDuplicates = true }
                         items.append((.restIdent(name: rName), sourcePosMarker))
                     }
-                    if current.kind == .assign {
+                    if at(.assign) {
                         throw CompileError.parseError("Rest parameter may not have a default initializer", current.line, current.col)
                     }
-                    if current.kind == .comma {
+                    if at(.comma) {
                         throw CompileError.parseError("Rest parameter must be last formal parameter", current.line, current.col)
                     }
                     break
                 }
-                if current.kind == .lBracket || current.kind == .lBrace {
+                if at(.lBracket) || at(.lBrace) {
                     hasComplexParam = true
                     let position = sourcePosMarker
                     let pat = try parseBindingPattern(declKind: .varKind)
@@ -1898,7 +1915,7 @@ public struct Parser {
         if isTypeScript && match(.colon) {
             returnHint = try parseTSReturnTypeHint(allowFunctionType: true)
         }
-        if isTypeScript && current.kind != .lBrace {
+        if isTypeScript && !at(.lBrace) {
             // Bodyless TypeScript function overload signature
             try expectSemicolonOrASI()
             return .block([])
@@ -1942,7 +1959,7 @@ public struct Parser {
                 source: sourceSpan(from: startTok)
             )
         }
-        let bodyHasUSD = current.kind == .lBrace && peekBodyHasUseStrict(at: pos + 1)
+        let bodyHasUSD = at(.lBrace) && peekBodyHasUseStrict(at: pos + 1)
         if bodyHasUSD && !paramRes.isSimple {
             throw CompileError.parseError("Illegal 'use strict' directive in function with non-simple parameter list", fnTok.line, fnTok.col)
         }
@@ -2131,7 +2148,7 @@ public struct Parser {
         var superClass: Expr? = nil
         if match(.kwExtends) {
             superClass = try parseCallOrMember(allowCall: true)
-            if isTypeScript && current.kind == .lt {
+            if isTypeScript && at(.lt) {
                 try skipTSTypeArguments()
             }
             try ensureNoUncoveredInits()
@@ -2174,10 +2191,10 @@ public struct Parser {
             declaredPrivates[pName] = (isStatic, mask)
         }
 
-        while current.kind != .rBrace && current.kind != .eof {
+        while !at(.rBrace) && !at(.eof) {
             if match(.semicolon) { continue }
             let elemTok = current
-            let elemDecs = current.kind == .at ? try parseDecoratorList() : []
+            let elemDecs = at(.at) ? try parseDecoratorList() : []
             var isStatic = false
             var isTSAbstractMember = false
             var isTSDeclareMember = false
@@ -2192,12 +2209,12 @@ public struct Parser {
                 }
             }
             if !isStatic, case .identifier("static") = current.kind, !current.escaped,
-               peek(1).kind != .lParen && peek(1).kind != .assign && peek(1).kind != .semicolon && peek(1).kind != .rBrace &&
-               (!isTypeScript || (peek(1).kind != .colon && peek(1).kind != .question && peek(1).kind != .bang && peek(1).kind != .lt)) {
+               !peekAt(1, .lParen) && !peekAt(1, .assign) && !peekAt(1, .semicolon) && !peekAt(1, .rBrace) &&
+               (!isTypeScript || (!peekAt(1, .colon) && !peekAt(1, .question) && !peekAt(1, .bang) && !peekAt(1, .lt))) {
                 isStatic = true
                 advance()
                 // Static initialization block: `static { ... }`
-                if current.kind == .lBrace {
+                if at(.lBrace) {
                     if !elemDecs.isEmpty {
                         throw CompileError.parseError("Decorators are not valid on class static initialization blocks", elemTok.line, elemTok.col)
                     }
@@ -2250,7 +2267,7 @@ public struct Parser {
             // TypeScript class index signature: `[key: string]: Type;`
             if isTypeScript && isTSClassIndexSignatureStart() {
                 advance() // '['
-                while current.kind != .rBracket && current.kind != .eof { advance() }
+                while !at(.rBracket) && !at(.eof) { advance() }
                 try expect(.rBracket, "']'")
                 try skipOptionalTSTypeAnnotation()
                 _ = match(.semicolon)
@@ -2261,8 +2278,8 @@ public struct Parser {
             var isAutoAccessor = false
             if case .identifier("accessor") = current.kind, !current.escaped,
                peek(1).line == current.line,
-               peek(1).kind != .lParen && peek(1).kind != .assign && peek(1).kind != .semicolon && peek(1).kind != .rBrace &&
-               (!isTypeScript || (peek(1).kind != .colon && peek(1).kind != .question && peek(1).kind != .bang && peek(1).kind != .lt)) {
+               !peekAt(1, .lParen) && !peekAt(1, .assign) && !peekAt(1, .semicolon) && !peekAt(1, .rBrace) &&
+               (!isTypeScript || (!peekAt(1, .colon) && !peekAt(1, .question) && !peekAt(1, .bang) && !peekAt(1, .lt))) {
                 isAutoAccessor = true
                 advance()
             }
@@ -2273,15 +2290,15 @@ public struct Parser {
             var isMethodGen = false
             if !isAutoAccessor {
                 if case .identifier(let mod) = current.kind, !current.escaped, (mod == "get" || mod == "set"),
-                   peek(1).kind != .lParen && peek(1).kind != .assign && peek(1).kind != .semicolon && peek(1).kind != .rBrace && peek(1).kind != .star &&
-                   (!isTypeScript || (peek(1).kind != .colon && peek(1).kind != .question && peek(1).kind != .bang && peek(1).kind != .lt)) {
+                   !peekAt(1, .lParen) && !peekAt(1, .assign) && !peekAt(1, .semicolon) && !peekAt(1, .rBrace) && !peekAt(1, .star) &&
+                   (!isTypeScript || (!peekAt(1, .colon) && !peekAt(1, .question) && !peekAt(1, .bang) && !peekAt(1, .lt))) {
                     memberKind = (mod == "get") ? .getter : .setter
                     advance()
                 } else {
                     if case .identifier("async") = current.kind, !current.escaped,
                        peek(1).line == current.line,
-                       peek(1).kind != .lParen && peek(1).kind != .assign && peek(1).kind != .semicolon && peek(1).kind != .rBrace &&
-                       (!isTypeScript || (peek(1).kind != .colon && peek(1).kind != .question && peek(1).kind != .bang && peek(1).kind != .lt)) {
+                       !peekAt(1, .lParen) && !peekAt(1, .assign) && !peekAt(1, .semicolon) && !peekAt(1, .rBrace) &&
+                       (!isTypeScript || (!peekAt(1, .colon) && !peekAt(1, .question) && !peekAt(1, .bang) && !peekAt(1, .lt))) {
                         isMethodAsync = true
                         advance()
                     }
@@ -2310,12 +2327,12 @@ public struct Parser {
 
             if isTypeScript {
                 _ = match(.question) || match(.bang)
-                if current.kind == .lt {
+                if at(.lt) {
                     try skipTSTypeParameters()
                 }
             }
 
-            if current.kind == .lParen {
+            if at(.lParen) {
                 if isAutoAccessor {
                     throw CompileError.parseError("Unexpected '(' after accessor field", current.line, current.col)
                 }
@@ -2352,7 +2369,7 @@ public struct Parser {
                     if isTypeScript && match(.colon) {
                         returnHint = try parseTSReturnTypeHint(allowFunctionType: true)
                     }
-                    if isTypeScript && current.kind != .lBrace {
+                    if isTypeScript && !at(.lBrace) {
                         // Bodyless method/constructor overload or abstract signature
                         isOverloadOrAbstractSig = true
                         try expectSemicolonOrASI()
@@ -2363,7 +2380,7 @@ public struct Parser {
                         if memberKind == .setter && (paramRes.params.count != 1 || paramRes.restParam != nil) {
                             throw CompileError.parseError("Setter must have exactly one formal parameter", keyTok.line, keyTok.col)
                         }
-                        let bodyHasUSD = current.kind == .lBrace && peekBodyHasUseStrict(at: pos + 1)
+                        let bodyHasUSD = at(.lBrace) && peekBodyHasUseStrict(at: pos + 1)
                         if bodyHasUSD && !paramRes.isSimple {
                             throw CompileError.parseError("Illegal 'use strict' directive in function with non-simple parameter list", keyTok.line, keyTok.col)
                         }
@@ -2480,9 +2497,9 @@ public struct Parser {
                 if isTypeScript {
                     try skipOptionalTSTypeAnnotation()
                 }
-                if isTypeScript && (isTSDeclareMember || isTSAbstractMember) && current.kind != .assign {
+                if isTypeScript && (isTSDeclareMember || isTSAbstractMember) && !at(.assign) {
                     let sawSemi = match(.semicolon)
-                    if !sawSemi && current.kind != .rBrace && current.kind != .eof && current.line == previous.line {
+                    if !sawSemi && !at(.rBrace) && !at(.eof) && current.line == previous.line {
                         throw CompileError.parseError("Unexpected token '\(current.kind)' after class field", current.line, current.col)
                     }
                     continue
@@ -2528,7 +2545,7 @@ public struct Parser {
                     initExpr = staticName.map { Self.inferName(rhs, name: $0) } ?? rhs
                 }
                 let sawSemi = match(.semicolon)
-                if !sawSemi && current.kind != .rBrace && current.kind != .eof && current.line == previous.line {
+                if !sawSemi && !at(.rBrace) && !at(.eof) && current.line == previous.line {
                     throw CompileError.parseError("Unexpected token '\(current.kind)' after class field", current.line, current.col)
                 }
                 var effInitExpr = initExpr
@@ -2803,7 +2820,7 @@ public struct Parser {
         var cases: [SwitchCase] = []
         var allCaseStmts: [Stmt] = []
         var sawDefault = false
-        while current.kind != .rBrace && current.kind != .eof {
+        while !at(.rBrace) && !at(.eof) {
             let test: Expr?
             if match(.kwCase) {
                 test = try parseExpression()
@@ -2820,7 +2837,7 @@ public struct Parser {
                 throw CompileError.parseError("Expected 'case' or 'default' in switch, got \(current.kind)", current.line, current.col)
             }
             var body: [Stmt] = []
-            while current.kind != .kwCase && current.kind != .kwDefault && current.kind != .rBrace && current.kind != .eof {
+            while !at(.kwCase) && !at(.kwDefault) && !at(.rBrace) && !at(.eof) {
                 if recordSourcePositions { body.append(sourcePosMarker) }
                 let s = try parseStatement(allowLexDecl: true, allowFuncDecl: true)
                 body.append(s)
@@ -2847,7 +2864,7 @@ public struct Parser {
         try expect(.lParen, "'('")
         var initStmt: Stmt? = nil
         var headerLexNames: Set<String> = []
-        if isForAwait && current.kind == .semicolon {
+        if isForAwait && at(.semicolon) {
             throw CompileError.parseError("Invalid for-await-of loop", current.line, current.col)
         }
         if !match(.semicolon) {
@@ -2860,14 +2877,14 @@ public struct Parser {
                 let declKind: VarDeclKind = isAwaitUsingFor ? .awaitUsingKind : .usingKind
                 let nameOffset = isAwaitUsingFor ? 2 : 1
                 let nextAfterName = peek(nameOffset + 1)
-                if nextAfterName.kind == .kwIn {
+                if nextAfterName.is(.kwIn) {
                     throw CompileError.parseError("for-in loop head may not contain a using declaration", nextAfterName.line, nextAfterName.col)
                 }
                 if case .identifier("of") = nextAfterName.kind, !nextAfterName.escaped {
                     if isAwaitUsingFor { advance() } // await
                     advance() // using
                     let nameTok = current
-                    if nameTok.kind == .kwLet {
+                    if nameTok.is(.kwLet) {
                         throw CompileError.parseError("let is disallowed as a lexically bound name", nameTok.line, nameTok.col)
                     }
                     let name = try expectIdent("loop variable")
@@ -2911,7 +2928,7 @@ public struct Parser {
                     throw error
                 }
                 allowIn = prevAllowIn
-                if current.kind == .kwIn || (current.kind == .identifier("of") && !current.escaped) {
+                if at(.kwIn) || (current.kind == .identifier("of") && !current.escaped) {
                     throw CompileError.parseError("Invalid initializer in for-in/of loop", current.line, current.col)
                 }
                 if isForAwait {
@@ -2930,13 +2947,13 @@ public struct Parser {
                 collectUsingHeaderLex(declStmt)
                 try expect(.semicolon, "';'")
                 var cond: Expr? = nil
-                if current.kind != .semicolon {
+                if !at(.semicolon) {
                     cond = try parseExpression()
                     try ensureNoUncoveredInits()
                 }
                 try expect(.semicolon, "';'")
                 var update: Expr? = nil
-                if current.kind != .rParen {
+                if !at(.rParen) {
                     update = try parseExpression()
                     try ensureNoUncoveredInits()
                 }
@@ -2957,9 +2974,9 @@ public struct Parser {
                     .forStmt(initStmt: nil, cond: cond, update: update, body: body)
                 ]))
             }
-            let isLetDecl = current.kind == .kwLet && (inStrictMode || isLetDeclStart())
-            if isLetDecl || current.kind == .kwConst || current.kind == .kwVar {
-                let declKind: VarDeclKind = current.kind == .kwLet ? .letKind : (current.kind == .kwConst ? .constKind : .varKind)
+            let isLetDecl = at(.kwLet) && (inStrictMode || isLetDeclStart())
+            if isLetDecl || at(.kwConst) || at(.kwVar) {
+                let declKind: VarDeclKind = at(.kwLet) ? .letKind : (at(.kwConst) ? .constKind : .varKind)
                 let next1 = peek(1).kind
                 let next2 = peek(2).kind
                 let isSimpleIdent: Bool = {
@@ -3021,7 +3038,7 @@ public struct Parser {
                     let savedParens = parenPatternPositions
                     advance() // let/const/var
                     if let pat = try? parseBindingPattern(declKind: declKind),
-                       (current.kind == .kwIn || (current.kind == .identifier("of") && !current.escaped)) {
+                       (at(.kwIn) || (current.kind == .identifier("of") && !current.escaped)) {
                         var patNames: [String] = []
                         collectBindingNames(pat, into: &patNames)
                         if declKind == .letKind || declKind == .constKind {
@@ -3090,7 +3107,7 @@ public struct Parser {
                     throw error
                 }
                 allowIn = prevAllowIn
-                if current.kind == .kwIn || (current.kind == .identifier("of") && !current.escaped) {
+                if at(.kwIn) || (current.kind == .identifier("of") && !current.escaped) {
                     throw CompileError.parseError("Invalid initializer in for-in/of loop", current.line, current.col)
                 }
                 if isForAwait {
@@ -3177,13 +3194,13 @@ public struct Parser {
             }
         }
         var cond: Expr? = nil
-        if current.kind != .semicolon {
+        if !at(.semicolon) {
             cond = try parseExpression()
             try ensureNoUncoveredInits()
         }
         try expect(.semicolon, "';'")
         var update: Expr? = nil
-        if current.kind != .rParen {
+        if !at(.rParen) {
             update = try parseExpression()
             try ensureNoUncoveredInits()
         }
@@ -3213,7 +3230,7 @@ public struct Parser {
             var catchExtraLex: Set<String> = []
             var catchCheckVar = false
             if match(.lParen) {
-                if current.kind == .lBracket || current.kind == .lBrace {
+                if at(.lBracket) || at(.lBrace) {
                     let pat = try parseBindingPattern(declKind: .letKind)
                     var patNames: [String] = []
                     collectBindingNames(pat, into: &patNames)
@@ -3369,7 +3386,7 @@ public struct Parser {
 
     mutating func parseExpression() throws -> Expr {
         let first = try parseAssignment()
-        if current.kind != .comma {
+        if !at(.comma) {
             return first
         }
         var items: [Expr] = [first]
@@ -3384,7 +3401,7 @@ public struct Parser {
         // ES6 YieldExpression inside generator functions (`yield`, `yield expr`, `yield* expr`)
         if generatorDepth > 0, case .identifier("yield") = current.kind, !current.escaped {
             let yieldTok = advance()
-            if current.kind == .star && current.line == yieldTok.line {
+            if at(.star) && current.line == yieldTok.line {
                 advance()
                 let rhs = try parseAssignment()
                 return .yieldExpr(rhs, delegate: true)
@@ -3453,7 +3470,7 @@ public struct Parser {
             dupProtoPositions = savedDupProtos
             invalidDestructSpreadPositions = savedSpreads
             parenPatternPositions = savedParens
-            if case .identifier(let n) = lhs, tokenAt(lhsStart).kind != .lParen {
+            if case .identifier(let n) = lhs, tagAt(lhsStart) != .lParen {
                 rhs = Self.inferName(rhs, name: n)
             }
             return .assign(lhs, op, rhs)
@@ -3469,10 +3486,10 @@ public struct Parser {
         if case .identifier("async") = current.kind, !current.escaped {
             let nextTok = peek(1)
             let isAsyncArrowNext: Bool = {
-                if nextTok.kind == .lParen || nextTok.kind == .kwUndefined || (!inStrictMode && nextTok.kind == .kwLet) {
+                if nextTok.is(.lParen) || nextTok.is(.kwUndefined) || (!inStrictMode && nextTok.is(.kwLet)) {
                     return true
                 }
-                if isTypeScript && nextTok.kind == .lt { return true }
+                if isTypeScript && nextTok.is(.lt) { return true }
                 if case .identifier = nextTok.kind { return true }
                 return false
             }()
@@ -3482,7 +3499,7 @@ public struct Parser {
             }
         }
         var hadGenericArrowParams = false
-        if isTypeScript && current.kind == .lt {
+        if isTypeScript && at(.lt) {
             if trySkipTSGenericArrowParams() {
                 hadGenericArrowParams = true
             } else {
@@ -3495,11 +3512,11 @@ public struct Parser {
                 if case .identifier(let p) = current.kind, !isIllegalIdent(p, escaped: current.escaped) {
                     return p
                 }
-                if current.kind == .kwUndefined { return "undefined" }
-                if !inStrictMode && current.kind == .kwLet { return "let" }
+                if at(.kwUndefined) { return "undefined" }
+                if !inStrictMode && at(.kwLet) { return "let" }
                 return nil
             }()
-            if let p = singleParamName, peek(1).kind == .arrow, peek(1).line == current.line {
+            if let p = singleParamName, peekAt(1, .arrow), peek(1).line == current.line {
                 let pTok = current
                 if isAsync && p == "await" {
                     throw CompileError.parseError("Unexpected 'await' in async arrow parameter", pTok.line, pTok.col)
@@ -3523,7 +3540,7 @@ public struct Parser {
                 return try parseArrowBody(paramRes: paramRes, returnHint: .any, isAsync: isAsync, startTok: startTok)
             }
         }
-        if current.kind == .lParen {
+        if at(.lParen) {
             let isArrowHeader: Bool
             if isTypeScript {
                 isArrowHeader = tsIsArrowHeaderFromLParen()
@@ -3532,7 +3549,7 @@ public struct Parser {
                     let tailStream = JSXTokenStream(rescanning: jsxStream!, isTypeScript: false)
                     tailStream.lexer.restore(info.afterClosePos)
                     let afterTok = tailStream.token(at: 0)
-                    isArrowHeader = afterTok.kind == .arrow && afterTok.line == info.closeLine
+                    isArrowHeader = afterTok.is(.arrow) && afterTok.line == info.closeLine
                 } else {
                     isArrowHeader = false
                 }
@@ -3547,7 +3564,7 @@ public struct Parser {
                     else if k == .rParen {
                         depth -= 1
                         if depth == 0 {
-                            if scan + 1 < tokens.count && tokens[scan + 1].kind == .arrow && tokens[scan + 1].line == tokens[scan].line {
+                            if scan + 1 < tokens.count && tokens[scan + 1].is(.arrow) && tokens[scan + 1].line == tokens[scan].line {
                                 found = true
                             }
                             break
@@ -3604,7 +3621,7 @@ public struct Parser {
     }
 
     private mutating func parseArrowBody(paramRes: ParamListResult, returnHint: TypeHint = .any, isAsync: Bool = false, startTok: Token) throws -> Expr {
-        let bodyHasUSD = current.kind == .lBrace && peekBodyHasUseStrict(at: pos + 1)
+        let bodyHasUSD = at(.lBrace) && peekBodyHasUseStrict(at: pos + 1)
         if bodyHasUSD && !paramRes.isSimple {
             throw CompileError.parseError("Illegal 'use strict' directive in function with non-simple parameter list", startTok.line, startTok.col)
         }
@@ -3646,7 +3663,7 @@ public struct Parser {
             inStaticBlock = prevStatic
         }
         let bodyStmts: [Stmt]
-        if current.kind == .lBrace {
+        if at(.lBrace) {
             bodyStmts = try parseBlock(
                 extraLexNames: Set(paramRes.boundNames),
                 checkExtraAgainstVar: false,
@@ -3685,17 +3702,17 @@ public struct Parser {
     private mutating func parseTernary() throws -> Expr {
         var expr = try parseBinaryExpr(minPrec: 1)
         var operators = 0
-        if current.kind == .nullish {
+        if at(.nullish) {
             while match(.nullish) {
                 operators += 1
                 try checkStack(operators: operators)
                 let rhs = try parseBinaryExpr(minPrec: 1)
-                if current.kind == .orOr || current.kind == .andAnd {
+                if at(.orOr) || at(.andAnd) {
                     throw CompileError.parseError("Cannot mix '??' with '||' or '&&' without parentheses", current.line, current.col)
                 }
                 expr = .binary(.nullish, expr, rhs)
             }
-        } else if current.kind == .andAnd || current.kind == .orOr {
+        } else if at(.andAnd) || at(.orOr) {
             while match(.andAnd) {
                 operators += 1
                 try checkStack(operators: operators)
@@ -3712,7 +3729,7 @@ public struct Parser {
                 }
                 expr = .binary(.logicalOr, expr, rhs)
             }
-            if current.kind == .nullish {
+            if at(.nullish) {
                 throw CompileError.parseError("Cannot mix '??' with '||' or '&&' without parentheses", current.line, current.col)
             }
         }
@@ -3782,7 +3799,7 @@ public struct Parser {
 
     private mutating func parseBinaryExpr(minPrec: Int) throws -> Expr {
         var expr: Expr
-        if minPrec <= 5, case .privateIdent(let pName) = current.kind, allowIn && peek(1).kind == .kwIn {
+        if minPrec <= 5, case .privateIdent(let pName) = current.kind, allowIn && peekAt(1, .kwIn) {
             advance() // #x
             advance() // in
             let rhs = try parseBinaryExpr(minPrec: 6)
@@ -3865,8 +3882,8 @@ public struct Parser {
 
     private mutating func parsePostfixAndExp(expMode: ExpMode) throws -> Expr {
         var expr: Expr
-        if current.kind == .plusPlus || current.kind == .minusMinus {
-            let isInc = current.kind == .plusPlus
+        if at(.plusPlus) || at(.minusMinus) {
+            let isInc = at(.plusPlus)
             let opTok = advance()
             let targetStart = pos
             let target = try parseUnary(expMode: .stop)
@@ -3878,18 +3895,18 @@ public struct Parser {
             let targetEnd = pos
             // [no LineTerminator here] before postfix ++ / --
             if current.line == previous.line {
-                if current.kind == .plusPlus {
+                if at(.plusPlus) {
                     let opTok = advance()
                     try validateAssignmentTarget(expr, isCompound: true, lhsStartPos: targetStart, lhsEndPos: targetEnd, line: opTok.line, col: opTok.col)
                     expr = .update(isPrefix: false, isIncrement: true, target: expr)
-                } else if current.kind == .minusMinus {
+                } else if at(.minusMinus) {
                     let opTok = advance()
                     try validateAssignmentTarget(expr, isCompound: true, lhsStartPos: targetStart, lhsEndPos: targetEnd, line: opTok.line, col: opTok.col)
                     expr = .update(isPrefix: false, isIncrement: false, target: expr)
                 }
             }
         }
-        if current.kind == .starStar {
+        if at(.starStar) {
             switch expMode {
             case .forbid:
                 throw CompileError.parseError("Unary operator used immediately before exponentiation expression", current.line, current.col)
@@ -3924,9 +3941,9 @@ public struct Parser {
             parenPatternPositions = savedParens
         }
         var args: [Expr] = []
-        if current.kind != .rParen {
+        if !at(.rParen) {
             repeat {
-                if current.kind == .rParen { break } // trailing comma
+                if at(.rParen) { break } // trailing comma
                 if match(.ellipsis) {
                     args.append(.spread(try parseAssignment()))
                 } else {
@@ -3958,18 +3975,18 @@ public struct Parser {
             parenPatternPositions = savedParens
         }
         try expect(.lParen, "'('")
-        if current.kind == .rParen {
+        if at(.rParen) {
             throw CompileError.parseError("import() requires a specifier argument", startTok.line, startTok.col)
         }
-        if current.kind == .ellipsis {
+        if at(.ellipsis) {
             throw CompileError.parseError("Spread syntax is not allowed in import()", current.line, current.col)
         }
         let spec = try parseAssignment()
         try ensureNoUncoveredInits()
         var options: Expr? = nil
         if match(.comma) {
-            if current.kind != .rParen {
-                if current.kind == .ellipsis {
+            if !at(.rParen) {
+                if at(.ellipsis) {
                     throw CompileError.parseError("Spread syntax is not allowed in import()", current.line, current.col)
                 }
                 options = try parseAssignment()
@@ -3986,13 +4003,13 @@ public struct Parser {
         var expr: Expr
         if case .identifier("import") = current.kind, !current.escaped {
             let impTok = current
-            if peek(1).kind == .lParen {
+            if peekAt(1, .lParen) {
                 if !allowCall {
                     throw CompileError.parseError("Cannot use new with import()", impTok.line, impTok.col)
                 }
                 advance() // import
                 expr = try parseDynamicImportArgs(phase: "eval", startTok: impTok)
-            } else if peek(1).kind == .dot {
+            } else if peekAt(1, .dot) {
                 let propTok = peek(2)
                 if case .identifier("meta") = propTok.kind, !propTok.escaped {
                     if !isModule {
@@ -4041,7 +4058,7 @@ public struct Parser {
                     coverInitPositions = savedCovers; dupProtoPositions = savedDupProtos; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
                     try expect(.rBracket, "']'")
                     optOps!.append(.index(idx, isOptional: true))
-                } else if isTypeScript && allowCall && current.kind == .lt && trySkipTSTypeArguments(isValidFollower: { next, _ in next == .lParen }) {
+                } else if isTypeScript && allowCall && at(.lt) && trySkipTSTypeArguments(isValidFollower: { next, _ in next == .lParen }) {
                     try expect(.lParen, "'('")
                     let args = try parseCallArgs()
                     optOps!.append(.call(args, isOptional: true))
@@ -4093,10 +4110,10 @@ public struct Parser {
                 } else {
                     expr = .index(expr, idx)
                 }
-            } else if isTypeScript && current.kind == .bang && current.line == previous.line {
+            } else if isTypeScript && at(.bang) && current.line == previous.line {
                 // TypeScript postfix non-null assertion `expr!`
                 advance()
-            } else if isTypeScript && current.kind == .lt && trySkipTSTypeArguments(isValidFollower: { next, _ in
+            } else if isTypeScript && at(.lt) && trySkipTSTypeArguments(isValidFollower: { next, _ in
                 if allowCall {
                     if next == .lParen { return true }
                     if case .templateNoSub = next { return true }
@@ -4423,7 +4440,7 @@ public struct Parser {
             return .this
         case .kwSuper:
             return try parseSuperExpr()
-        case .identifier("async") where !current.escaped && peek(1).kind == .kwFunction && peek(1).line == current.line:
+        case .identifier("async") where !current.escaped && peekAt(1, .kwFunction) && peek(1).line == current.line:
             advance() // async
             return try parseFuncExpr(isAsync: true)
         case .kwLet where !inStrictMode:
@@ -4462,7 +4479,7 @@ public struct Parser {
             return try parseClassExpr()
         case .at:
             let decs = try parseDecoratorList()
-            guard current.kind == .kwClass else {
+            guard at(.kwClass) else {
                 throw CompileError.parseError("Decorators are only valid on classes and class elements", current.line, current.col)
             }
             return try parseClassExpr(decorators: decs)
@@ -4546,7 +4563,7 @@ public struct Parser {
         if case .superCall = callee {
             throw CompileError.parseError("'new super()' is not valid", newTok.line, newTok.col)
         }
-        if isTypeScript && current.kind == .lt {
+        if isTypeScript && at(.lt) {
             _ = trySkipTSTypeArguments { next, sameLine in
                 next == .lParen || next == .semicolon || next == .comma || next == .rParen ||
                 next == .rBracket || next == .rBrace || next == .eof || !sameLine
@@ -4569,17 +4586,17 @@ public struct Parser {
         defer { allowIn = prevAllowIn }
         var elems: [Expr] = []
         var sawSpread = false
-        if current.kind != .rBracket {
+        if !at(.rBracket) {
             repeat {
-                if current.kind == .rBracket { break } // trailing comma
-                if current.kind == .comma {
+                if at(.rBracket) { break } // trailing comma
+                if at(.comma) {
                     elems.append(.hole) // elision [,]
                     continue
                 }
                 if match(.ellipsis) {
                     sawSpread = true
                     elems.append(.spread(try parseAssignment()))
-                    if current.kind == .comma {
+                    if at(.comma) {
                         invalidDestructSpreadPositions.append(lBracketPos)
                     }
                 } else {
@@ -4637,7 +4654,7 @@ public struct Parser {
         if accessorKind == "set" && (paramRes.params.count != 1 || paramRes.restParam != nil) {
             throw CompileError.parseError("Setter must have exactly one formal parameter", tok.line, tok.col)
         }
-        let bodyHasUSD = current.kind == .lBrace && peekBodyHasUseStrict(at: pos + 1)
+        let bodyHasUSD = at(.lBrace) && peekBodyHasUseStrict(at: pos + 1)
         if bodyHasUSD && !paramRes.isSimple {
             throw CompileError.parseError("Illegal 'use strict' directive in function with non-simple parameter list", tok.line, tok.col)
         }
@@ -4706,14 +4723,14 @@ public struct Parser {
                 }
             }
         }
-        if current.kind != .rBrace {
+        if !at(.rBrace) {
             repeat {
-                if current.kind == .rBrace { break } // trailing comma
+                if at(.rBrace) { break } // trailing comma
                 if match(.ellipsis) {
                     sawSpread = true
                     promoteToRich()
                     richItems.append(.spread(try parseAssignment()))
-                    if current.kind == .comma {
+                    if at(.comma) {
                         invalidDestructSpreadPositions.append(lBracePos)
                     }
                     continue
@@ -4724,7 +4741,7 @@ public struct Parser {
                 // Getter / Setter shorthand: `{ get foo() { ... }, set foo(v) { ... } }`
                 if case .identifier(let accKind) = current.kind, !current.escaped,
                    (accKind == "get" || accKind == "set"),
-                   peek(1).kind != .colon && peek(1).kind != .lParen && peek(1).kind != .comma && peek(1).kind != .rBrace && peek(1).kind != .assign {
+                   !peekAt(1, .colon) && !peekAt(1, .lParen) && !peekAt(1, .comma) && !peekAt(1, .rBrace) && !peekAt(1, .assign) {
                     let accTok = advance()
                     promoteToRich()
                     let keyExpr: Expr
@@ -4761,7 +4778,7 @@ public struct Parser {
                 var methodStartTok: Token? = nil
                 if case .identifier("async") = current.kind, !current.escaped,
                    peek(1).line == current.line,
-                   peek(1).kind != .colon && peek(1).kind != .lParen && peek(1).kind != .comma && peek(1).kind != .rBrace && peek(1).kind != .assign {
+                   !peekAt(1, .colon) && !peekAt(1, .lParen) && !peekAt(1, .comma) && !peekAt(1, .rBrace) && !peekAt(1, .assign) {
                     isObjMethodAsync = true
                     methodStartTok = advance()
                 }
@@ -4784,7 +4801,7 @@ public struct Parser {
                     }
                     coverInitPositions = savedCovers; dupProtoPositions = savedDupProtos; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
                     try expect(.rBracket, "']'")
-                    if current.kind == .lParen || isObjMethodAsync || isObjMethodGen || (isTypeScript && current.kind == .lt) {
+                    if at(.lParen) || isObjMethodAsync || isObjMethodGen || (isTypeScript && at(.lt)) {
                         let fnExpr = try parseObjectMethodExpr(name: nil, isAsync: isObjMethodAsync, isGen: isObjMethodGen, tok: keyTok)
                         richItems.append(.computedProp(keyExpr, fnExpr))
                     } else {
@@ -4798,7 +4815,7 @@ public struct Parser {
                 let keyTok = current
                 let key = try parsePropertyName()
                 let valExpr: Expr
-                if current.kind == .lParen || isObjMethodAsync || isObjMethodGen || (isTypeScript && current.kind == .lt) {
+                if at(.lParen) || isObjMethodAsync || isObjMethodGen || (isTypeScript && at(.lt)) {
                     valExpr = try parseObjectMethodExpr(name: key, isAsync: isObjMethodAsync, isGen: isObjMethodGen, tok: methodStartTok ?? keyTok)
                 } else if match(.colon) {
                     let rhs = try parseAssignment()
@@ -4873,11 +4890,11 @@ public struct Parser {
                 name = s
                 advance()
             }
-        } else if !inStrictMode && current.kind == .kwLet {
+        } else if !inStrictMode && at(.kwLet) {
             nameTok = current
             name = "let"
             advance()
-        } else if current.kind == .kwUndefined {
+        } else if at(.kwUndefined) {
             nameTok = current
             name = "undefined"
             advance()
@@ -4967,7 +4984,7 @@ public struct Parser {
                 typeHints: paramRes.makeTypeHints(returnType: returnHint)
             )
         }
-        let bodyHasUSD = current.kind == .lBrace && peekBodyHasUseStrict(at: pos + 1)
+        let bodyHasUSD = at(.lBrace) && peekBodyHasUseStrict(at: pos + 1)
         if bodyHasUSD && !paramRes.isSimple {
             throw CompileError.parseError("Illegal 'use strict' directive in function with non-simple parameter list", fnTok.line, fnTok.col)
         }

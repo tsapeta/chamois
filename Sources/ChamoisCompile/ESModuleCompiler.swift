@@ -169,11 +169,11 @@ extension Parser {
 
     private mutating func parseImportAttributes() throws -> [String: String] {
         var attrs: [String: String] = [:]
-        guard current.kind == .kwWith else { return attrs }
+        guard at(.kwWith) else { return attrs }
         advance() // with
         try expect(.lBrace, "'{'")
         var seen: Set<String> = []
-        while current.kind != .rBrace && current.kind != .eof {
+        while !at(.rBrace) && !at(.eof) {
             let keyTok = current
             let key: String
             if case .string(let s) = current.kind {
@@ -217,9 +217,9 @@ extension Parser {
         if isTypeScript, case .identifier("type") = current.kind, !current.escaped {
             let nxt = peek(1)
             let isTypeKeyword: Bool = {
-                if nxt.kind == .lBrace || nxt.kind == .star { return true }
+                if nxt.is(.lBrace) || nxt.is(.star) { return true }
                 if case .identifier(let s) = nxt.kind, !nxt.escaped, s == "from" { return false }
-                if nxt.kind == .comma || nxt.kind == .assign { return false }
+                if nxt.is(.comma) || nxt.is(.assign) { return false }
                 if case .identifier = nxt.kind { return true }
                 return false
             }()
@@ -231,7 +231,7 @@ extension Parser {
         var phase = "eval"
         var bindings: [ESModuleImportBinding] = []
         var strippedTypeNamedBinding = false
-        if !isTypeOnlyImport, case .identifier("defer") = current.kind, !current.escaped, peek(1).kind == .star {
+        if !isTypeOnlyImport, case .identifier("defer") = current.kind, !current.escaped, peekAt(1, .star) {
             phase = "defer"
             advance() // defer
             advance() // *
@@ -240,7 +240,7 @@ extension Parser {
             let local = try parseImportBindingIdent()
             bindings.append(ESModuleImportBinding(localName: local, importedName: nil))
         } else if !isTypeOnlyImport, case .identifier("source") = current.kind, !current.escaped,
-                  peek(1).kind != .comma,
+                  !peekAt(1, .comma),
                   (!(peek(1).kind == .identifier("from") && !peek(1).escaped) ||
                    (peek(2).kind == .identifier("from") && !peek(2).escaped)) {
             phase = "source"
@@ -252,7 +252,7 @@ extension Parser {
             else { throw CompileError.parseError("Expected 'as' after 'import *'", current.line, current.col) }
             let local = try parseImportBindingIdent()
             bindings.append(ESModuleImportBinding(localName: local, importedName: nil))
-        } else if current.kind == .lBrace {
+        } else if at(.lBrace) {
             let (named, hadType) = try parseNamedImports()
             bindings.append(contentsOf: named)
             strippedTypeNamedBinding = hadType
@@ -265,7 +265,7 @@ extension Parser {
                     else { throw CompileError.parseError("Expected 'as' after '*'", current.line, current.col) }
                     let local = try parseImportBindingIdent()
                     bindings.append(ESModuleImportBinding(localName: local, importedName: nil))
-                } else if current.kind == .lBrace {
+                } else if at(.lBrace) {
                     let (named, hadType) = try parseNamedImports()
                     bindings.append(contentsOf: named)
                     strippedTypeNamedBinding = hadType
@@ -292,14 +292,14 @@ extension Parser {
         try expect(.lBrace, "'{'")
         var out: [ESModuleImportBinding] = []
         var hadTypeOnly = false
-        while current.kind != .rBrace && current.kind != .eof {
+        while !at(.rBrace) && !at(.eof) {
             // Inline TypeScript `import { type Foo, type Bar as Baz } from "..."`
             var isSpecTypeOnly = false
             if isTypeScript, case .identifier("type") = current.kind, !current.escaped {
                 let nxt = peek(1).kind
                 if nxt != .comma && nxt != .rBrace && !(nxt == .identifier("as") && !peek(1).escaped && peek(2).kind != .identifier("as")) {
                     // Distinguish `{ type }` / `{ type as t }` from `{ type Foo }` / `{ type as as x }`
-                    let isAsAlias = (nxt == .identifier("as") && !peek(1).escaped && (peek(2).kind != .identifier("as") || peek(3).kind == .comma || peek(3).kind == .rBrace))
+                    let isAsAlias = (nxt == .identifier("as") && !peek(1).escaped && (peek(2).kind != .identifier("as") || peekAt(3, .comma) || peekAt(3, .rBrace)))
                     if !isAsAlias {
                         isSpecTypeOnly = true
                         hadTypeOnly = true
@@ -379,7 +379,7 @@ extension Parser {
             }
         }
 
-        while current.kind != .eof {
+        while !at(.eof) {
             // TypeScript `import Alias = Namespace.Member;`
             if isTypeScript && isTSImportEqualsStart() {
                 stmts.append(try parseTSImportEqualsDecl())
@@ -387,7 +387,7 @@ extension Parser {
             }
             // `import` declaration (distinguished from `import(...)` and `import.meta` / `import.defer(...)`)
             if case .identifier("import") = current.kind, !current.escaped,
-               peek(1).kind != .lParen && peek(1).kind != .dot {
+               !peekAt(1, .lParen) && !peekAt(1, .dot) {
                 let impTok = current
                 if let imp = try parseImportDecl() {
                     for b in imp.bindings {
@@ -402,19 +402,19 @@ extension Parser {
             }
 
             // Leading decorators on module-level class or `export [default] class`
-            if current.kind == .at {
+            if at(.at) {
                 let decs = try parseDecoratorList()
                 if case .identifier("export") = current.kind, !current.escaped {
                     let expTok = advance()
                     if match(.kwDefault) {
                         if isTypeScript && isTSAbstractClassStart() { advance() }
-                        guard current.kind == .kwClass else {
+                        guard at(.kwClass) else {
                             throw CompileError.parseError("Decorators before 'export default' are only valid on classes", current.line, current.col)
                         }
                         try registerExportName("default", line: expTok.line, col: expTok.col)
                         let hasName: Bool = {
                             if case .identifier = peek(1).kind { return true }
-                            return peek(1).kind == .kwUndefined
+                            return peekAt(1, .kwUndefined)
                         }()
                         if hasName {
                             let clsStmt = try parseClassDecl(decorators: decs)
@@ -432,7 +432,7 @@ extension Parser {
                         }
                     } else {
                         if isTypeScript && isTSAbstractClassStart() { advance() }
-                        guard current.kind == .kwClass else {
+                        guard at(.kwClass) else {
                             throw CompileError.parseError("Decorators before 'export' are only valid on classes", current.line, current.col)
                         }
                         let declStmt = try parseClassDecl(decorators: decs)
@@ -447,7 +447,7 @@ extension Parser {
                     continue
                 }
                 if isTypeScript && isTSAbstractClassStart() { advance() }
-                guard current.kind == .kwClass else {
+                guard at(.kwClass) else {
                     throw CompileError.parseError("Decorators are only valid on classes and class elements", current.line, current.col)
                 }
                 if recordSourcePositions { stmts.append(sourcePosMarker) }
@@ -473,7 +473,7 @@ extension Parser {
                         continue
                     }
                     if case .identifier("type") = current.kind, !current.escaped,
-                       (peek(1).kind == .lBrace || peek(1).kind == .star) {
+                       (peekAt(1, .lBrace) || peekAt(1, .star)) {
                         advance() // 'type'
                         if match(.star) {
                             if case .identifier("as") = current.kind, !current.escaped {
@@ -524,16 +524,16 @@ extension Parser {
                     requestedModules.append(ESModuleRequest(specifier: spec, phase: "eval", attributes: attrs))
                     continue
                 }
-                if current.kind == .lBrace {
+                if at(.lBrace) {
                     advance() // '{'
                     var items: [(local: String, exported: String, isStr: Bool, line: Int, col: Int)] = []
                     var hadTypeOnlySpec = false
-                    while current.kind != .rBrace && current.kind != .eof {
+                    while !at(.rBrace) && !at(.eof) {
                         var isSpecTypeOnly = false
                         if isTypeScript, case .identifier("type") = current.kind, !current.escaped {
                             let nxt = peek(1).kind
                             if nxt != .comma && nxt != .rBrace {
-                                let isAsAlias = (nxt == .identifier("as") && !peek(1).escaped && (peek(2).kind != .identifier("as") || peek(3).kind == .comma || peek(3).kind == .rBrace))
+                                let isAsAlias = (nxt == .identifier("as") && !peek(1).escaped && (peek(2).kind != .identifier("as") || peekAt(3, .comma) || peekAt(3, .rBrace)))
                                 if !isAsAlias {
                                     isSpecTypeOnly = true
                                     hadTypeOnlySpec = true
@@ -600,15 +600,15 @@ extension Parser {
                     let isAbstractDefaultCls = isTypeScript && isTSAbstractClassStart()
                     if isAbstractDefaultCls { advance() } // abstract
                     try registerExportName("default", line: expTok.line, col: expTok.col)
-                    let isAsyncFn = (current.kind == .identifier("async") && !current.escaped && peek(1).kind == .kwFunction && peek(1).line == current.line)
-                    if current.kind == .kwFunction || isAsyncFn {
+                    let isAsyncFn = (current.kind == .identifier("async") && !current.escaped && peekAt(1, .kwFunction) && peek(1).line == current.line)
+                    if at(.kwFunction) || isAsyncFn {
                         let isAsync = isAsyncFn
                         if isAsync { advance() }
                         // Peek if named or anonymous
-                        let nameIdx = peek(1).kind == .star ? 2 : 1
+                        let nameIdx = peekAt(1, .star) ? 2 : 1
                         let hasName: Bool = {
                             if case .identifier = peek(nameIdx).kind { return true }
-                            return peek(nameIdx).kind == .kwUndefined
+                            return peekAt(nameIdx, .kwUndefined)
                         }()
                         if hasName {
                             let fnStmt = try parseFuncDecl(isAsync: isAsync)
@@ -640,15 +640,15 @@ extension Parser {
                             }
                             localExports.append(ESModuleLocalExport(exportedName: "default", localName: defTmp))
                         }
-                    } else if current.kind == .kwClass || current.kind == .at {
-                        let decs = current.kind == .at ? try parseDecoratorList() : []
+                    } else if at(.kwClass) || at(.at) {
+                        let decs = at(.at) ? try parseDecoratorList() : []
                         if isTypeScript && isTSAbstractClassStart() { advance() }
-                        guard current.kind == .kwClass else {
+                        guard at(.kwClass) else {
                             throw CompileError.parseError("Decorators are only valid on classes", current.line, current.col)
                         }
                         let hasName: Bool = {
                             if case .identifier = peek(1).kind { return true }
-                            return peek(1).kind == .kwUndefined
+                            return peekAt(1, .kwUndefined)
                         }()
                         if hasName {
                             let clsStmt = try parseClassDecl(decorators: decs)
@@ -696,7 +696,7 @@ extension Parser {
                         declStmt = try parseUsingDecl(isAwait: true, consumeSemi: true)
                     case .kwFunction:
                         declStmt = try parseFuncDecl(isAsync: false)
-                    case .identifier("async") where !current.escaped && peek(1).kind == .kwFunction && peek(1).line == current.line:
+                    case .identifier("async") where !current.escaped && peekAt(1, .kwFunction) && peek(1).line == current.line:
                         advance()
                         declStmt = try parseFuncDecl(isAsync: true)
                     case .kwClass:
@@ -704,7 +704,7 @@ extension Parser {
                     case .at:
                         let decs = try parseDecoratorList()
                         if isTypeScript && isTSAbstractClassStart() { advance() }
-                        guard current.kind == .kwClass else {
+                        guard at(.kwClass) else {
                             throw CompileError.parseError("Decorators after 'export' are only valid on classes", current.line, current.col)
                         }
                         declStmt = try parseClassDecl(decorators: decs)

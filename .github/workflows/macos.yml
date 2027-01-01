@@ -161,6 +161,13 @@ jobs:
           bin="$(swift build -c release --scratch-path .build/fast --show-bin-path)/chamois"
           ./scripts/check-start.sh "$bin"
 
+      # The frames of a release build are smaller than in `swift test`, so the parser accepts deeper code (LLP 0007, Compiler Stack Protection).
+      - name: Deep nested code
+        timeout-minutes: 10
+        run: |
+          bin="$(swift build -c release --show-bin-path)/chamois"
+          "$bin" scripts/check-nesting.mjs "$bin"
+
       # Fails when a Test262 test fails that is not in Tests/test262-expected-failures.txt.
       # After a fix, remove the tests that pass now from that file (the runner prints them).
       - name: Test262 conformance

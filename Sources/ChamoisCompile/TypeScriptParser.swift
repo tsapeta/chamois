@@ -177,7 +177,7 @@ extension Parser {
         if case .identifier("asserts") = current.kind, !current.escaped {
             let nxt = peek(1)
             let isPredTarget: Bool = {
-                if nxt.kind == .kwThis { return true }
+                if nxt.is(.kwThis) { return true }
                 if case .identifier = nxt.kind { return true }
                 return false
             }()
@@ -193,7 +193,7 @@ extension Parser {
         }
         // `this is Type` or `ident is Type`
         let canBePredTarget: Bool = {
-            if current.kind == .kwThis { return true }
+            if at(.kwThis) { return true }
             if case .identifier = current.kind { return true }
             return false
         }()
@@ -216,7 +216,7 @@ extension Parser {
             return
         }
         try skipTSUnionOrIntersectionType(allowFunctionType: allowFunctionType)
-        if allowConditional && current.kind == .kwExtends && current.line == previous.line {
+        if allowConditional && at(.kwExtends) && current.line == previous.line {
             advance() // extends
             try skipTSType(allowFunctionType: allowFunctionType, allowConditional: false)
             try expect(.question, "'?' in conditional type")
@@ -227,19 +227,19 @@ extension Parser {
     }
 
     private func tsIsFunctionOrConstructorTypeStart() -> Bool {
-        if current.kind == .kwNew {
+        if at(.kwNew) {
             let nxt = peek(1).kind
             return nxt == .lParen || nxt == .lt
         }
         if case .identifier("abstract") = current.kind, !current.escaped,
-           peek(1).kind == .kwNew && peek(1).line == current.line {
+           peekAt(1, .kwNew) && peek(1).line == current.line {
             let nxt = peek(2).kind
             return nxt == .lParen || nxt == .lt
         }
-        if current.kind == .lt {
+        if at(.lt) {
             return true
         }
-        if current.kind == .lParen {
+        if at(.lParen) {
             // Check if matching ')' is immediately followed by '=>'
             var depth = 0
             var scan = pos
@@ -249,7 +249,7 @@ extension Parser {
                 else if k == .rParen {
                     depth -= 1
                     if depth == 0 {
-                        return tokenAt(scan + 1).kind == .arrow
+                        return tagAt(scan + 1) == .arrow
                     }
                 } else if k == .eof {
                     return false
@@ -261,13 +261,13 @@ extension Parser {
     }
 
     private mutating func skipTSFunctionOrConstructorType(allowConditional: Bool) throws {
-        if case .identifier("abstract") = current.kind, !current.escaped, peek(1).kind == .kwNew {
+        if case .identifier("abstract") = current.kind, !current.escaped, peekAt(1, .kwNew) {
             advance() // abstract
             advance() // new
         } else if match(.kwNew) {
             // constructor type
         }
-        if current.kind == .lt {
+        if at(.lt) {
             try skipTSTypeParameters()
         }
         try skipTSBalancedParens()
@@ -278,11 +278,11 @@ extension Parser {
 
     private mutating func skipTSUnionOrIntersectionType(allowFunctionType: Bool) throws {
         // Leading `|` or `&` is valid in TypeScript union/intersection types
-        while current.kind == .bitOr || current.kind == .bitAnd {
+        while at(.bitOr) || at(.bitAnd) {
             advance()
         }
         try skipTSTypeOperatorOrPostfix(allowFunctionType: allowFunctionType)
-        while current.kind == .bitOr || current.kind == .bitAnd {
+        while at(.bitOr) || at(.bitAnd) {
             advance()
             if allowFunctionType && tsIsFunctionOrConstructorTypeStart() {
                 try skipTSFunctionOrConstructorType(allowConditional: false)
@@ -316,7 +316,7 @@ extension Parser {
         }
         try skipTSPrimaryType()
         // Postfix array `T[]` and indexed access `T[K]`
-        while current.kind == .lBracket {
+        while at(.lBracket) {
             advance()
             if !match(.rBracket) {
                 try skipTSType(allowFunctionType: true, allowConditional: true)
@@ -337,7 +337,7 @@ extension Parser {
         case .lBracket:
             // Tuple type: `[number, string?, ...boolean[], label?: number]`
             advance()
-            while current.kind != .rBracket && current.kind != .eof {
+            while !at(.rBracket) && !at(.eof) {
                 _ = match(.ellipsis)
                 // Optional named tuple element `label?: Type` or `label: Type`
                 if tsIsNamedTupleLabel() {
@@ -352,15 +352,15 @@ extension Parser {
             try expect(.rBracket, "']' in tuple type")
         case .kwTypeof:
             advance()
-            if case .identifier("import") = current.kind, !current.escaped, peek(1).kind == .lParen {
+            if case .identifier("import") = current.kind, !current.escaped, peekAt(1, .lParen) {
                 try skipTSImportType()
             } else {
                 try skipTSQualifiedEntityName()
-                if current.kind == .lt {
+                if at(.lt) {
                     try skipTSTypeArguments()
                 }
             }
-        case .identifier("import") where !current.escaped && peek(1).kind == .lParen:
+        case .identifier("import") where !current.escaped && peekAt(1, .lParen):
             try skipTSImportType()
         case .string, .number, .bigInt, .kwTrue, .kwFalse, .kwNull, .kwUndefined, .kwVoid, .kwThis, .templateNoSub:
             advance()
@@ -387,7 +387,7 @@ extension Parser {
             }
         default:
             try skipTSQualifiedEntityName()
-            if current.kind == .lt {
+            if at(.lt) {
                 try skipTSTypeArguments()
             }
         }
@@ -408,8 +408,8 @@ extension Parser {
                    k0 == .kwTrue || k0 == .kwFalse || k0 == .kwDebugger
         }()
         guard isName else { return false }
-        if peek(1).kind == .colon { return true }
-        if peek(1).kind == .question && peek(2).kind == .colon { return true }
+        if peekAt(1, .colon) { return true }
+        if peekAt(1, .question) && peekAt(2, .colon) { return true }
         return false
     }
 
@@ -419,7 +419,7 @@ extension Parser {
         while match(.dot) {
             _ = try parseTSIdentOrKeywordName()
         }
-        if current.kind == .lt {
+        if at(.lt) {
             try skipTSTypeArguments()
         }
     }
@@ -477,20 +477,20 @@ extension Parser {
     /// Skip `<T, const U extends Foo = Bar>` type parameter list if present.
     @discardableResult
     mutating func skipTSTypeParameters() throws -> Bool {
-        guard isTypeScript, current.kind == .lt else { return false }
+        guard isTypeScript, at(.lt) else { return false }
         advance() // '<'
         var unambiguousInTSX = false
-        while !tsIsClosingAngle() && current.kind != .eof {
+        while !tsIsClosingAngle() && !at(.eof) {
             // Optional variance / const modifiers: `const`, `in`, `out`, `in out`
             while true {
-                if current.kind == .kwConst {
+                if at(.kwConst) {
                     let nxt = peek(1).kind
                     if nxt != .comma && nxt != .assign && nxt != .kwExtends && !tsIsClosingAngle() {
                         unambiguousInTSX = true
                         advance()
                         continue
                     }
-                } else if current.kind == .kwIn {
+                } else if at(.kwIn) {
                     let nxt = peek(1).kind
                     if nxt != .comma && nxt != .assign && nxt != .kwExtends && !tsIsClosingAngle() {
                         unambiguousInTSX = true
@@ -529,7 +529,7 @@ extension Parser {
     /// Skip `<Type1, Type2>` type arguments (assumes current token is `<`).
     mutating func skipTSTypeArguments() throws {
         try expect(.lt, "'<'")
-        while !tsIsClosingAngle() && current.kind != .eof {
+        while !tsIsClosingAngle() && !at(.eof) {
             try skipTSType(allowFunctionType: true, allowConditional: true)
             if !match(.comma) { break }
         }
@@ -539,7 +539,7 @@ extension Parser {
     /// Speculatively skip `<Type1, Type2>` in expression position (`foo<T>(x)`, `new Map<K, V>()`).
     /// Commits only when the token immediately after `>` matches `isValidFollower`.
     mutating func trySkipTSTypeArguments(isValidFollower: (TokenKind, Bool) -> Bool) -> Bool {
-        guard isTypeScript, current.kind == .lt else { return false }
+        guard isTypeScript, at(.lt) else { return false }
         let saved = tsSave()
         do {
             advance() // '<'
@@ -547,7 +547,7 @@ extension Parser {
                 tsRestore(saved)
                 return false
             }
-            while !tsIsClosingAngle() && current.kind != .eof {
+            while !tsIsClosingAngle() && !at(.eof) {
                 try skipTSType(allowFunctionType: true, allowConditional: true)
                 if !match(.comma) { break }
             }
@@ -570,7 +570,7 @@ extension Parser {
 
     /// Speculatively skip `<T, U extends V>` right before `(...) =>` in `tryParseArrowFunction`.
     mutating func trySkipTSGenericArrowParams() -> Bool {
-        guard isTypeScript, current.kind == .lt else { return false }
+        guard isTypeScript, at(.lt) else { return false }
         let saved = tsSave()
         do {
             let unambiguousInTSX = try skipTSTypeParameters()
@@ -579,7 +579,7 @@ extension Parser {
                 tsRestore(saved)
                 return false
             }
-            if current.kind == .lParen {
+            if at(.lParen) {
                 tsCommit(saved)
                 return true
             }
@@ -594,16 +594,16 @@ extension Parser {
     /// Check if `(` starts a TS arrow function header `(...) [: ReturnType] =>` on the same line.
     /// Returns true if a valid arrow header follows; always leaves `pos` unchanged.
     mutating func tsIsArrowHeaderFromLParen() -> Bool {
-        guard current.kind == .lParen else { return false }
+        guard at(.lParen) else { return false }
         if isJSX {
             guard let info = jsxScanMatchingRParenInfo(from: pos) else { return false }
             let tailStream = JSXTokenStream(rescanning: jsxStream!, isTypeScript: true)
             tailStream.lexer.restore(info.afterClosePos)
             let firstAfter = tailStream.token(at: 0)
-            if firstAfter.kind == .arrow && firstAfter.line == info.closeLine {
+            if firstAfter.is(.arrow) && firstAfter.line == info.closeLine {
                 return true
             }
-            if firstAfter.kind == .colon {
+            if firstAfter.is(.colon) {
                 var tailParser = Parser(
                     jsxStream: tailStream,
                     isModule: isModule,
@@ -615,7 +615,7 @@ extension Parser {
                 tailParser.advance() // ':'
                 do {
                     try tailParser.skipTSReturnType(allowFunctionType: false)
-                    return tailParser.current.kind == .arrow && tailParser.current.line == tailParser.previous.line
+                    return tailParser.at(.arrow) && tailParser.current.line == tailParser.previous.line
                 } catch {
                     return false
                 }
@@ -625,7 +625,7 @@ extension Parser {
         let saved = tsSave()
         defer { tsRestore(saved) }
         var depth = 0
-        while current.kind != .eof {
+        while !at(.eof) {
             let k = current.kind
             if k == .lParen { depth += 1 }
             else if k == .rParen {
@@ -633,13 +633,13 @@ extension Parser {
                 if depth == 0 {
                     let closeLine = current.line
                     advance() // ')'
-                    if current.kind == .arrow && current.line == closeLine {
+                    if at(.arrow) && current.line == closeLine {
                         return true
                     }
                     if isTypeScript && match(.colon) {
                         do {
                             try skipTSReturnType(allowFunctionType: false)
-                            return current.kind == .arrow && current.line == previous.line
+                            return at(.arrow) && current.line == previous.line
                         } catch {
                             return false
                         }
@@ -655,9 +655,9 @@ extension Parser {
     mutating func skipTSBalancedBraces() throws {
         try expect(.lBrace, "'{'")
         var depth = 1
-        while depth > 0 && current.kind != .eof {
-            if current.kind == .lBrace { depth += 1 }
-            else if current.kind == .rBrace { depth -= 1 }
+        while depth > 0 && !at(.eof) {
+            if at(.lBrace) { depth += 1 }
+            else if at(.rBrace) { depth -= 1 }
             advance()
         }
         if depth != 0 {
@@ -668,9 +668,9 @@ extension Parser {
     mutating func skipTSBalancedParens() throws {
         try expect(.lParen, "'('")
         var depth = 1
-        while depth > 0 && current.kind != .eof {
-            if current.kind == .lParen { depth += 1 }
-            else if current.kind == .rParen { depth -= 1 }
+        while depth > 0 && !at(.eof) {
+            if at(.lParen) { depth += 1 }
+            else if at(.rParen) { depth -= 1 }
             advance()
         }
         if depth != 0 {
@@ -690,7 +690,7 @@ extension Parser {
 
     private func isTSIdentLikeToken(_ tok: Token) -> Bool {
         if case .identifier = tok.kind { return true }
-        return tok.kind == .kwUndefined || (!inStrictMode && tok.kind == .kwLet)
+        return tok.is(.kwUndefined) || (!inStrictMode && tok.is(.kwLet))
     }
 
     /// True if current position starts `type Foo<...> = ...;` (not `type = 1` or `type()`).
@@ -708,7 +708,7 @@ extension Parser {
         let nameTok = peek(1)
         guard nameTok.line == current.line, isTSIdentLikeToken(nameTok) else { return false }
         let afterName = peek(2)
-        if afterName.kind == .lBrace || afterName.kind == .lt || afterName.kind == .kwExtends {
+        if afterName.is(.lBrace) || afterName.is(.lt) || afterName.is(.kwExtends) {
             return true
         }
         return false
@@ -733,7 +733,7 @@ extension Parser {
     /// True if current position starts `abstract class ...`.
     func isTSAbstractClassStart() -> Bool {
         guard isTypeScript, isTSContextualIdent("abstract") else { return false }
-        return peek(1).kind == .kwClass && peek(1).line == current.line
+        return peekAt(1, .kwClass) && peek(1).line == current.line
     }
 
     /// True if current position starts `enum Name { ... }` or `const enum Name { ... }`.
@@ -742,7 +742,7 @@ extension Parser {
         if isTSContextualIdent("enum") {
             return peek(1).line == current.line && isTSIdentLikeToken(peek(1))
         }
-        if current.kind == .kwConst && isTSContextualIdent("enum", at: 1) && peek(1).line == current.line {
+        if at(.kwConst) && isTSContextualIdent("enum", at: 1) && peek(1).line == current.line {
             return peek(2).line == peek(1).line && isTSIdentLikeToken(peek(2))
         }
         return false
@@ -767,7 +767,7 @@ extension Parser {
     func isTSImportEqualsStart() -> Bool {
         guard isTypeScript, isTSContextualIdent("import") else { return false }
         let nxt = peek(1)
-        return nxt.line == current.line && isTSIdentLikeToken(nxt) && peek(2).kind == .assign
+        return nxt.line == current.line && isTSIdentLikeToken(nxt) && peekAt(2, .assign)
     }
 
     /// Try to parse a TypeScript-only statement/declaration. Returns `nil` if current token is regular JS.
@@ -808,7 +808,7 @@ extension Parser {
     mutating func skipTSTypeAliasDecl() throws {
         advance() // 'type'
         _ = try parseTSIdentOrKeywordName()
-        if current.kind == .lt {
+        if at(.lt) {
             try skipTSTypeParameters()
         }
         try expect(.assign, "'=' in type alias")
@@ -819,13 +819,13 @@ extension Parser {
     mutating func skipTSInterfaceDecl() throws {
         advance() // 'interface'
         _ = try parseTSIdentOrKeywordName()
-        if current.kind == .lt {
+        if at(.lt) {
             try skipTSTypeParameters()
         }
         if match(.kwExtends) {
             repeat {
                 try skipTSQualifiedEntityName()
-                if current.kind == .lt {
+                if at(.lt) {
                     try skipTSTypeArguments()
                 }
             } while match(.comma)
@@ -838,7 +838,7 @@ extension Parser {
         advance() // implements
         repeat {
             try skipTSQualifiedEntityName()
-            if current.kind == .lt {
+            if at(.lt) {
                 try skipTSTypeArguments()
             }
         } while match(.comma)
@@ -866,14 +866,14 @@ extension Parser {
             } else {
                 try skipTSQualifiedEntityName()
             }
-            if current.kind == .lBrace {
+            if at(.lBrace) {
                 try skipTSBalancedBraces()
             } else {
                 try expectSemicolonOrASI()
             }
             return
         }
-        if current.kind == .kwConst && isTSContextualIdent("enum", at: 1) {
+        if at(.kwConst) && isTSContextualIdent("enum", at: 1) {
             advance() // const
             advance() // enum
             _ = try parseTSIdentOrKeywordName()
@@ -889,10 +889,10 @@ extension Parser {
         if isTSContextualIdent("abstract") {
             advance()
         }
-        if current.kind == .kwClass {
+        if at(.kwClass) {
             advance()
             if isTSIdentLikeToken(current) { advance() }
-            if current.kind == .lt { try skipTSTypeParameters() }
+            if at(.lt) { try skipTSTypeParameters() }
             if match(.kwExtends) {
                 try skipTSType(allowFunctionType: false, allowConditional: false)
             }
@@ -900,26 +900,26 @@ extension Parser {
             try skipTSBalancedBraces()
             return
         }
-        if isTSContextualIdent("async") && peek(1).kind == .kwFunction {
+        if isTSContextualIdent("async") && peekAt(1, .kwFunction) {
             advance()
         }
-        if current.kind == .kwFunction {
+        if at(.kwFunction) {
             advance()
             _ = match(.star)
             if isTSIdentLikeToken(current) { advance() }
-            if current.kind == .lt { try skipTSTypeParameters() }
+            if at(.lt) { try skipTSTypeParameters() }
             try skipTSBalancedParens()
             if match(.colon) {
                 try skipTSReturnType(allowFunctionType: true)
             }
-            if current.kind == .lBrace {
+            if at(.lBrace) {
                 try skipTSBalancedBraces()
             } else {
                 try expectSemicolonOrASI()
             }
             return
         }
-        if current.kind == .kwVar || current.kind == .kwLet || current.kind == .kwConst {
+        if at(.kwVar) || at(.kwLet) || at(.kwConst) {
             advance()
             repeat {
                 _ = try parseTSIdentOrKeywordName()
@@ -967,7 +967,7 @@ extension Parser {
         var prevWasDefinitelyString = false
         var memberIdx = 0
 
-        while current.kind != .rBrace && current.kind != .eof {
+        while !at(.rBrace) && !at(.eof) {
             let memberTok = current
             let memberName: String
             let isStringKey: Bool
@@ -1071,7 +1071,7 @@ extension Parser {
         if case .string = current.kind {
             // Ambient module declaration `module "foo" { ... }`
             advance()
-            if current.kind == .lBrace {
+            if at(.lBrace) {
                 try skipTSBalancedBraces()
             } else {
                 try expectSemicolonOrASI()
@@ -1122,7 +1122,7 @@ extension Parser {
 
     private mutating func parseTSNamespaceBody(targetIdent: String) throws -> [Stmt] {
         var stmts: [Stmt] = []
-        while current.kind != .rBrace && current.kind != .eof {
+        while !at(.rBrace) && !at(.eof) {
             if isTSContextualIdent("export") {
                 advance() // export
                 if isTSTypeAliasStart() {
@@ -1154,7 +1154,7 @@ extension Parser {
                         decl = try parseVarDecl(consumeSemi: true)
                     case .kwFunction:
                         decl = try parseFuncDecl(isAsync: false)
-                    case .identifier("async") where !current.escaped && peek(1).kind == .kwFunction && peek(1).line == current.line:
+                    case .identifier("async") where !current.escaped && peekAt(1, .kwFunction) && peek(1).line == current.line:
                         advance()
                         decl = try parseFuncDecl(isAsync: true)
                     case .kwClass:
@@ -1206,7 +1206,7 @@ extension Parser {
         guard isMod else { return false }
         let nxt = peek(1)
         // `static { ... }` is a static block handled separately; otherwise modifier must stay on same line
-        if mod == "static" && nxt.kind == .lBrace { return false }
+        if mod == "static" && nxt.is(.lBrace) { return false }
         if nxt.line != current.line { return false }
         switch nxt.kind {
         case .lParen, .assign, .semicolon, .rBrace, .colon, .question, .bang, .lt:
@@ -1232,8 +1232,8 @@ extension Parser {
 
     /// True if `[` inside a class body starts a TS index signature `[key: string]: Type;`.
     func isTSClassIndexSignatureStart() -> Bool {
-        guard isTypeScript, current.kind == .lBracket else { return false }
-        if case .identifier = peek(1).kind, peek(2).kind == .colon {
+        guard isTypeScript, at(.lBracket) else { return false }
+        if case .identifier = peek(1).kind, peekAt(2, .colon) {
             return true
         }
         return false

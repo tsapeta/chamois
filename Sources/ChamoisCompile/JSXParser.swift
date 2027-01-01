@@ -162,9 +162,18 @@ final class JSXTokenStream {
         return tokens.last ?? Token(kind: .eof, line: 1, col: 1)
     }
 
+    /// The tag of the token at `index`, without a copy of the token.
+    func tag(at index: Int) -> TokenTag {
+        ensure(through: index)
+        if index < tokens.count {
+            return tokens[index].tag
+        }
+        return tokens.last?.tag ?? .eof
+    }
+
     func ensure(through index: Int) {
         while tokens.count <= index {
-            if let last = tokens.last, last.kind == .eof {
+            if let last = tokens.last, last.is(.eof) {
                 break
             }
             let prePos = lexer.position
@@ -288,7 +297,7 @@ extension Parser {
         return expr
     }
 
-    /// Entry point from `parsePrimary()` when `isJSX == true && current.kind == .lt`.
+    /// Entry point from `parsePrimary()` when `isJSX == true && at(.lt)`.
     mutating func parseJSXElementOrFragment() throws -> Expr {
         guard let stream = jsxStream else {
             throw CompileError.parseError("JSX parsing requires JSX mode", current.line, current.col)
@@ -425,7 +434,7 @@ extension Parser {
                     )
                     stream.lexer.pushJSXExprFrame()
                     pos = stream.tokens.count
-                    if current.kind == .rBrace {
+                    if at(.rBrace) {
                         throw CompileError.parseError("JSX attributes must only be assigned a non-empty expression", current.line, current.col)
                     }
                     let valExpr = try parseAssignment()
@@ -538,7 +547,7 @@ extension Parser {
                 )
                 stream.lexer.pushJSXExprFrame()
                 pos = stream.tokens.count
-                if current.kind == .rBrace {
+                if at(.rBrace) {
                     // Empty JSX expression `{}` or comment `{/* ... */}`: emits no child
                     let rBraceIdx = pos
                     advance()
@@ -720,7 +729,7 @@ extension Parser {
     func jsxScanMatchingRParenInfo(from openParenPos: Int) -> (closeLine: Int, afterClosePos: Lexer.Position)? {
         guard let stream = jsxStream else { return nil }
         // Fast O(1) rejection for `(<div />)` / `(<>...</>)`: an arrow param list cannot start with `<`.
-        if stream.token(at: openParenPos + 1).kind == .lt {
+        if stream.tag(at: openParenPos + 1) == .lt {
             return nil
         }
         stream.ensure(through: openParenPos)
@@ -733,13 +742,13 @@ extension Parser {
             guard let (tok, _) = try? scanLexer.nextTokenWithStart(prevTokens: prevTokens) else {
                 return nil
             }
-            if tok.kind == .eof { return nil }
-            if tok.kind == .lParen {
+            if tok.is(.eof) { return nil }
+            if tok.is(.lParen) {
                 depth += 1
                 prevTokens.append(tok)
                 continue
             }
-            if tok.kind == .rParen {
+            if tok.is(.rParen) {
                 depth -= 1
                 if depth == 0 {
                     return (tok.line, scanLexer.position)
@@ -747,7 +756,7 @@ extension Parser {
                 prevTokens.append(tok)
                 continue
             }
-            if tok.kind == .lt && Self.canStartJSXAfter(prevTokens.last?.kind) {
+            if tok.is(.lt) && Self.canStartJSXAfter(prevTokens.last?.kind) {
                 if Self.skipBalancedJSXElement(&scanLexer) {
                     prevTokens.append(Token(kind: .kwNull, line: scanLexer.currentLine, col: scanLexer.currentCol))
                     continue

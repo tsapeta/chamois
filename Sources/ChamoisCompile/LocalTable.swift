@@ -14,6 +14,7 @@ extension JSCompiler.FuncBuilder {
 
         var startIndex: Int { 0 }
         var endIndex: Int { items.count }
+        var count: Int { items.count }
 
         /// A change must keep the name of the variable.
         subscript(i: Int) -> JSCompiler.FuncBuilder.Local {
