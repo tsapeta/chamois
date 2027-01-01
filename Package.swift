@@ -52,12 +52,16 @@ let engineSwiftSettings: [SwiftSetting] = buildsEngine
             ["-internalize-at-link", "-disable-force-load-symbols", "-disable-reflection-metadata", "-mergeable-traps"]
                 .flatMap { ["-Xfrontend", $0] }),
         .unsafeFlags(["-Xfrontend", "-function-sections"], .when(platforms: [.android])),
-    ]
+    ] + (buildsAndroidEngine ? [.define("CHAMOIS_ENGINE_NO_CONCURRENCY")] : [])
     : []
 
 // The parts of the engine library that are not in the hot paths of an app: smaller code in place of faster code.
 let coldSwiftSettings: [SwiftSetting] =
     runtimeSwiftSettings + engineSwiftSettings + (buildsEngine ? [.unsafeFlags(["-Osize"])] : [])
+// On Android, compiling ChamoisVM at `-O` instead of `-Osize` avoids outlined stubs in cold startup paths
+// (property creation, shape transitions, JSI lookups) for +221 KB stripped (+30 KB gzipped). Apple keeps `-Osize`.
+let vmSwiftSettings: [SwiftSetting] =
+    buildsAndroidEngine ? (runtimeSwiftSettings + engineSwiftSettings) : coldSwiftSettings
 
 let cAbiSettings: [CSetting] = [
     .define("_CRT_SECURE_NO_WARNINGS", .when(platforms: [.windows])),
@@ -124,7 +128,7 @@ var targets: [Target] = [
     .target(
         name: "ChamoisVM",
         dependencies: ["CChamoisABI", "ChamoisCore"],
-        swiftSettings: coldSwiftSettings
+        swiftSettings: vmSwiftSettings
     ),
     .target(
         name: "ChamoisWeb",

@@ -107,6 +107,16 @@ EXPORTS_MAP="$SCRATCH/libchamois_engine.map"
   echo "};"
 } > "$EXPORTS_MAP"
 
+# Swift emits small writable metadata sections named `.rodata` (SHF_WRITE), which otherwise cause
+# lld to merge all read-only `.rodata.*` sections into the writable PT_LOAD segment (~966 KiB).
+# Routing `.rodata.*` into a read-only output section keeps those pages in the R E segment.
+RODATA_LD="$SCRATCH/rodata.ld"
+cat > "$RODATA_LD" <<'EOF'
+SECTIONS {
+  .rodata.const : { *(.rodata.*) }
+} INSERT BEFORE .eh_frame_hdr;
+EOF
+
 UNDEF_FLAGS=()
 for sym in "${EXPORTED_SYMBOLS[@]}"; do
   UNDEF_FLAGS+=("-Wl,-u,${sym}")
@@ -148,11 +158,16 @@ for abi in "${ABIS[@]}"; do
   # Link one self-contained pure-C shared library with static Swift runtime and static libc++,
   # hiding all internal symbols behind the version script so apps using any NDK (r27..r30) never
   # hit libc++_shared.so ABI mismatches and need no Swift toolchain at Gradle build time.
+  # Packed Android relocations (`--pack-dyn-relocs=android`, API 23+) and `--icf=safe` shrink
+  # `.rela.dyn` and binary size, and `RODATA_LD` keeps `.rodata.*` read-only.
   out_so="$OUT/$abi/libchamois_engine.so"
   "$LLVM_BIN/${clang_prefix}-clang++" -shared -fPIC -fuse-ld=lld \
     -Wl,-soname,libchamois_engine.so \
     -Wl,--version-script="$EXPORTS_MAP" \
+    -Wl,-T,"$RODATA_LD" \
     -Wl,--gc-sections \
+    -Wl,--icf=safe \
+    -Wl,--pack-dyn-relocs=android \
     -Wl,-z,max-page-size=16384 \
     -Wl,--no-undefined \
     "${UNDEF_FLAGS[@]}" \
@@ -161,12 +176,8 @@ for abi in "${ABIS[@]}"; do
     -Wl,--start-group \
     "$archive" \
     "$swift_static/libswiftCore.a" \
-    "$swift_static/libswift_Concurrency.a" \
     "$swift_static/libswiftAndroid.a" \
-    "$swift_static/libswiftDispatch.a" \
     "$swift_static/libswiftSynchronization.a" \
-    "$swift_static/libdispatch.a" \
-    "$swift_static/libBlocksRuntime.a" \
     -Wl,--end-group \
     -llog -lm -ldl \
     -o "$out_so"

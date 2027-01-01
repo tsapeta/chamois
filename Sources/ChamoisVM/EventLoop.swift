@@ -1,6 +1,5 @@
 import CChamoisABI
 @_spi(ChamoisInternal) import ChamoisCore
-import Dispatch
 
 /// Same-VM handle for a newly created ES `Promise` and its `resolve` / `reject` callbacks.
 ///
@@ -199,7 +198,7 @@ public final class JSEventLoop: @unchecked Sendable {
 
     private struct AsyncWaiter {
         let id: UInt64
-        let continuation: CheckedContinuation<Void, Never>
+        let resume: @Sendable () -> Void
     }
 
     private struct State {
@@ -213,7 +212,15 @@ public final class JSEventLoop: @unchecked Sendable {
 
     public let timers: JSTimerScheduler
     private let state = ChamoisLock<State>(initialState: State())
-    private let wakeSemaphore = DispatchSemaphore(value: 0)
+    private let wakeCondition = HostCondition()
+    private var wakePending: Bool = false
+
+    private func signalWake() {
+        wakeCondition.withLock {
+            wakePending = true
+            wakeCondition.signal()
+        }
+    }
 
     public init(timers: JSTimerScheduler = JSTimerScheduler()) {
         self.timers = timers
@@ -259,8 +266,8 @@ public final class JSEventLoop: @unchecked Sendable {
             s.asyncWaiters.removeAll(keepingCapacity: true)
             return w
         }
-        wakeSemaphore.signal()
-        for w in waiters { w.continuation.resume() }
+        signalWake()
+        for w in waiters { w.resume() }
     }
 
     /// Post a closure from any thread to execute on the VM thread on the next event loop turn.
@@ -273,8 +280,8 @@ public final class JSEventLoop: @unchecked Sendable {
             s.asyncWaiters.removeAll(keepingCapacity: true)
             return w
         }
-        wakeSemaphore.signal()
-        for w in waiters { w.continuation.resume() }
+        signalWake()
+        for w in waiters { w.resume() }
     }
 
     @_spi(ChamoisInternal)
@@ -293,8 +300,8 @@ public final class JSEventLoop: @unchecked Sendable {
             s.asyncWaiters.removeAll(keepingCapacity: true)
             return w
         }
-        wakeSemaphore.signal()
-        for w in waiters { w.continuation.resume() }
+        signalWake()
+        for w in waiters { w.resume() }
     }
 
     /// Create a JS `Promise` paired with a `Sendable` `JSAsyncPromiseHandle` tracked by this loop.
@@ -353,11 +360,18 @@ public final class JSEventLoop: @unchecked Sendable {
     /// Block synchronously up to `timeoutNs` nanoseconds, returning early as soon as `post` fires.
     func waitSynchronously(timeoutNs: UInt64) {
         guard timeoutNs > 0 else { return }
-        let clamped = min(timeoutNs, UInt64(Int.max))
-        let deadline = DispatchTime.now() + DispatchTimeInterval.nanoseconds(Int(clamped))
-        _ = wakeSemaphore.wait(timeout: deadline)
+        let start = ChamoisPlatform.monotonicNanoseconds()
+        wakeCondition.withLock {
+            while !wakePending {
+                let elapsed = ChamoisPlatform.monotonicNanoseconds() &- start
+                if elapsed >= timeoutNs { return }
+                _ = wakeCondition.wait(nanoseconds: timeoutNs &- elapsed)
+            }
+            wakePending = false
+        }
     }
 
+    #if !CHAMOIS_ENGINE_NO_CONCURRENCY
     /// Suspend asynchronously (without blocking cooperative pool threads) until `wakeGeneration`
     /// changes, a callback arrives, or `timeoutNs` elapses.
     func waitAsync(since generation: UInt64, timeoutNs: UInt64?) async {
@@ -389,7 +403,7 @@ public final class JSEventLoop: @unchecked Sendable {
                     if s.stopped || s.wakeGeneration != generation || !s.callbacks.isEmpty {
                         return true
                     }
-                    s.asyncWaiters.append(AsyncWaiter(id: waiterId, continuation: continuation))
+                    s.asyncWaiters.append(AsyncWaiter(id: waiterId, resume: { continuation.resume() }))
                     return false
                 }
                 if resumeImmediately {
@@ -403,12 +417,13 @@ public final class JSEventLoop: @unchecked Sendable {
     }
 
     private func resumeAsyncWaiter(id: UInt64) {
-        let cont: CheckedContinuation<Void, Never>? = state.withLock { s in
+        let resume: (@Sendable () -> Void)? = state.withLock { s in
             guard let idx = s.asyncWaiters.firstIndex(where: { $0.id == id }) else { return nil }
-            return s.asyncWaiters.remove(at: idx).continuation
+            return s.asyncWaiters.remove(at: idx).resume
         }
-        cont?.resume()
+        resume?()
     }
+    #endif
 
     /// Run the unified event loop synchronously on the current thread until no host callbacks,
     /// in-flight async ops, timers, microtasks, or `Atomics.waitAsync` waiters remain.
@@ -467,6 +482,7 @@ public final class JSEventLoop: @unchecked Sendable {
         }
     }
 
+    #if !CHAMOIS_ENGINE_NO_CONCURRENCY
     /// Run the unified event loop asynchronously on a `LockedJSVM` without blocking Swift's
     /// cooperative thread pool.
     public func drainAsync(
@@ -526,6 +542,7 @@ public final class JSEventLoop: @unchecked Sendable {
             await waitAsync(since: stepResult.generation, timeoutNs: stepResult.timeoutNs)
         }
     }
+    #endif
 
     /// Cancel all pending timers and release all queued callbacks and roots.
     public func clearAll(on vm: JSVM? = nil, markStopped: Bool = false) {
@@ -545,8 +562,8 @@ public final class JSEventLoop: @unchecked Sendable {
                 item.cleanup?(vm)
             }
         }
-        wakeSemaphore.signal()
-        for w in waiters { w.continuation.resume() }
+        signalWake()
+        for w in waiters { w.resume() }
     }
 }
 
@@ -757,6 +774,7 @@ public extension JSVM {
         }
     }
 
+    #if !CHAMOIS_ENGINE_NO_CONCURRENCY
     /// Creates a JS `Promise` resolved by running a Swift `async throws` closure returning `JSTransferValue`.
     func createPromise(
         eventLoop: JSEventLoop? = nil,
@@ -776,6 +794,7 @@ public extension JSVM {
         }
         return promise
     }
+    #endif
 
     /// Synchronously drives microtasks, timers, and the event loop until `val` settles.
     ///
@@ -894,6 +913,7 @@ public extension LockedJSVM {
         }
     }
 
+    #if !CHAMOIS_ENGINE_NO_CONCURRENCY
     /// Pumps the VM's event loop asynchronously until all timers, microtasks, and host ops finish.
     func drainEventLoopAsync(shouldStop: (@Sendable () -> Bool)? = nil) async throws {
         let loop = ensureEventLoop()
@@ -1027,4 +1047,5 @@ public extension LockedJSVM {
             try vm.exportTransferValue(val)
         }
     }
+    #endif
 }

@@ -54,6 +54,8 @@ target_compile_definitions(
 
 if(CMAKE_BUILD_TYPE MATCHES Debug)
   target_compile_definitions(chamoisinstancejni PRIVATE DEBUG=1 CHAMOIS_ENABLE_DEBUGGER=1)
+else()
+  target_compile_options(chamoisinstancejni PRIVATE -O3)
 endif()
 
 target_link_options(

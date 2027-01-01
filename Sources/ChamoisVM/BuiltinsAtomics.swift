@@ -1,6 +1,5 @@
 import CChamoisABI
 @_spi(ChamoisInternal) import ChamoisCore
-import Dispatch
 
 /// Physical shared-memory wait key `(baseAddr, byteOffset)` shared across all `JSVM` runtimes.
 struct AtomicWaitLocation: Hashable, Sendable {

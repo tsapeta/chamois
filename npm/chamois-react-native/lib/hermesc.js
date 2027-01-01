@@ -71,7 +71,7 @@ function resolveHermesc() {
 
 function resolveChamoisBin(env = process.env) {
   if (env.CHAMOIS_BIN) return env.CHAMOIS_BIN;
-  return require('chamois').binPath();
+  return require(require.resolve('chamois', { paths: [__dirname, process.cwd()] })).binPath();
 }
 
 function run(command, args) {
@@ -115,4 +115,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { detectPlatform, enabledPlatforms, parseArguments };
+module.exports = { detectPlatform, enabledPlatforms, parseArguments, resolveChamoisBin };

@@ -12,7 +12,7 @@ const {
   applyAndroidMainApplication,
 } = require('../lib/androidPlugin');
 const { setExportCompiler } = require('../lib/exportCompiler');
-const { detectPlatform, enabledPlatforms, parseArguments } = require('../lib/hermesc');
+const { detectPlatform, enabledPlatforms, parseArguments, resolveChamoisBin } = require('../lib/hermesc');
 const { checkRuntimeVersion } = require('../lib/runtimeVersion');
 
 test('the arguments of hermesc that Xcode, Gradle, and `expo export` use', () => {
@@ -95,6 +95,7 @@ test('only the commands that make bytecode get the variable for the compiler', (
   assert.equal(variable(['export'], { REACT_NATIVE_OVERRIDE_HERMES_DIR: '/hermes' }).REACT_NATIVE_OVERRIDE_HERMES_DIR, '/hermes');
   assert.deepEqual([...enabledPlatforms({})].sort(), ['android', 'ios']);
   assert.deepEqual([...enabledPlatforms({ CHAMOIS_RN_PLATFORMS: 'ios' })], ['ios']);
+  assert.equal(resolveChamoisBin({ CHAMOIS_BIN: '/custom/chamois' }), '/custom/chamois');
 });
 
 test('Android config plugin transforms MainApplication.kt, app/build.gradle, and gradle.properties idempotently', () => {

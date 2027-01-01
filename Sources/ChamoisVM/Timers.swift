@@ -1,5 +1,4 @@
 import ChamoisCore
-import Dispatch
 
 /// A reference to a VM that does not keep it alive and that is nil after the VM ends. Use it and not a
 /// `weak` reference: the first `weak` reference to an object gives the object a side table, and then
