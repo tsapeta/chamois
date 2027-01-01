@@ -582,6 +582,16 @@ struct CapturedVariableTests {
         }
         #expect(compile(captured(256)) == "ok")
         #expect(compile(captured(257)).contains("too many captured variables"))
+        // The compiler stops at the first name above the limit, for reads, writes, and names that go through other functions.
+        for use in ["%;", "% = 1;", "[%] = [1];", "typeof %;", "(() => %)();", "{ const f = () => () => { % = 2; }; }"] {
+            func program(_ count: Int) -> String {
+                let names = (0..<count).map { "v\($0)" }
+                let uses = names.map { use.split(separator: "%", omittingEmptySubsequences: false).joined(separator: $0) }.joined(separator: " ")
+                return "(function () { let \(names.joined(separator: " = 0, ")) = 0; return () => { \(uses) }; })"
+            }
+            #expect(compile(program(256)) == "ok", "\(use)")
+            #expect(compile(program(257)).contains("too many captured variables"), "\(use)")
+        }
         // Each `finally` block is in the code two times, so the compiler must stop before it emits 2^40 copies.
         func nestedFinally(_ count: Int) -> String {
             "function f() { \(String(repeating: "try { g(); } finally { ", count: count)) \(String(repeating: "}", count: count)) }"

@@ -5287,6 +5287,9 @@ public final class JSCompiler {
                 fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: local.reg))
             }
         } else if let uv = fb.resolveUpvalue(name) {
+            // Each new name goes through all functions around this one, so stop at the first name that does not fit.
+            // @ref LLP 0007#time-for-nested-code -- a function with too many captured variables must end early
+            try checkOperands(fb)
             if uv.isBoxed {
                 let cellReg = try fb.allocReg()
                 fb.emit(Insn.abc(CH_OP_GET_UPVAL, a: cellReg, b: uv.index))
@@ -9198,6 +9201,7 @@ public final class JSCompiler {
                         fb.emit(Insn.abc(CH_OP_MOVE, a: local.reg, b: valueReg))
                     }
                 } else if let uv = fb.resolveUpvalue(name) {
+                    try checkOperands(fb)
                     if uv.isConst && !allowConstInit {
                         if uv.isSelfFnName && !fb.isStrict {
                             return

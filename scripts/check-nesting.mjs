@@ -84,8 +84,12 @@ if (binary === 'child') {
   const timeLimit = 6_000;
   const stopTime = 1_500;
   let stopped = 0;
-  const run = ({ kind, depth, stack }) =>
+  // Programs that needed too much time while 7 others ran. They run again alone.
+  const slow = [];
+  let slowest = { time: 0, title: '' };
+  const run = (job, isAlone) =>
     new Promise((resolve) => {
+      const { kind, depth, stack } = job;
       const child = spawn('/bin/sh', ['-c', `ulimit -s ${stack}; exec "$0" "$@"`, binary, script, 'child', kind, String(depth)]);
       let output = '';
       let isStopped = false;
@@ -99,20 +103,27 @@ if (binary === 'child') {
         clearTimeout(timer);
         const title = `${kind} with ${depth} levels and a stack of ${stack} KiB`;
         const result = /^(?:ok|RangeError|SyntaxError|TypeError) (?:ok|RangeError|SyntaxError|TypeError) (\d+)\n$/.exec(output);
+        const time = Number(result?.[1]);
+        if (depth <= 1_000 && time > slowest.time) slowest = { time, title };
         if (isStopped && depth > 1_000) stopped += 1;
         else if (isStopped) failures.push(`${title}: no result after ${5 * timeLimit} ms`);
         else if (code !== 0 || !result) failures.push(`${title}: ${signal ?? code} ${output.trim().slice(-200)}`);
-        else if (depth <= 1_000 && Number(result[1]) > timeLimit) failures.push(`${title}: ${result[1]} ms`);
+        else if (depth <= 1_000 && time > timeLimit) {
+          if (isAlone) failures.push(`${title}: ${time} ms`);
+          else slow.push(job);
+        }
         resolve();
       });
     });
   const queue = jobs[Symbol.iterator]();
   await Promise.all(
     Array.from({ length: 8 }, async () => {
-      for (const job of queue) await run(job);
+      for (const job of queue) await run(job, false);
     })
   );
+  for (const job of slow) await run(job, true);
   for (const failure of failures) console.error('check-nesting.mjs: ' + failure);
   console.log(`check-nesting.mjs: ${jobs.length} programs, ${failures.length} failures, ${stopped} stopped after ${stopTime} ms`);
+  console.log(`check-nesting.mjs: the slowest program with up to 1000 levels: ${slowest.title}, ${slowest.time} ms`);
   process.exitCode = failures.length ? 1 : 0;
 }

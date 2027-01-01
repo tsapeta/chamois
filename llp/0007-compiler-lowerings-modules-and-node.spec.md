@@ -58,8 +58,9 @@ The compiler analyzes a function before it emits it, and some of these passes al
 - **Keys of the summaries:** the address of the array with the statements. The summary keeps the array, so the address stays unique. A pass that changes a body makes a new array, and then a new summary.
 - **Functions that bind their own name:** `findSelfBoundVarFuncs` looks at the code after an assignment (`exits`) and at inner functions only when there is a candidate.
 - **Parentheses:** the search for the `)` of a possible arrow function also stores the pairs inside (`Parser.closingParen`).
+- **Too many captured variables:** each new name goes through all functions around the one that uses it. The compiler stops at the first name above the limit of 256 (`checkOperands` after `resolveUpvalue`), and not at the end of the function.
 
-`scripts/check-nesting.mjs` fails when one of its programs with 1,000 levels needs more than 6 seconds. Some parts still grow with the square of the depth: the search for a name in all outer functions, `async` functions and generators, and the search for `)` in JSX and TSX files.
+`scripts/check-nesting.mjs` fails when one of its programs with 1,000 levels needs more than 6 seconds. A program that is too slow while others run gets a second run alone, because the computers of the CI are slow. Some parts still grow with the square of the depth: the search for a name in all outer functions, `async` functions and generators, and the search for `)` in JSX and TSX files.
 
 ## Resumable Functions
 
