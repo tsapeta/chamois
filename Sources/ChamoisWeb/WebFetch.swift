@@ -197,7 +197,7 @@ private final class FetchOperation: @unchecked Sendable {
     let handle: JSAsyncPromiseHandle
     private let vmID: ObjectIdentifier
     private var signal: (id: Int, object: HostRoot, step: HostRoot)?
-    /// The reason of an abort, for a response that is on its way to the promise.
+    /// The reason of an abort, for a response or an error that is on its way to the promise.
     private var lateReason: HostRoot?
     private var hasResponse = false
     private(set) var isAborted = false
@@ -231,7 +231,7 @@ private final class FetchOperation: @unchecked Sendable {
         try vm.removeAbortStep(step, fromSignalAt: object)
     }
 
-    /// Call this before the promise gets its response. After an abort, it throws the reason.
+    /// Call this before the promise gets its response or the error of the network. After an abort, it throws the reason.
     func willRespond(on vm: JSVM) throws {
         hasResponse = true
         guard let lateReason else { return }
@@ -394,7 +394,13 @@ private final class FetchResponse: @unchecked Sendable {
             if !state.isCancelled { state.error = message }
             return state.hasHead
         }
-        if !hasHead { operation.handle.reject { try $0.makeError(name: "TypeError", message: message ?? "fetch failed") } }
+        if !hasHead {
+            operation.handle.resolve { vm in
+                // The signal can abort the call after the error and before this function.
+                try self.operation.willRespond(on: vm)
+                throw vm.throwJSValue(try vm.makeError(name: "TypeError", message: message ?? "fetch failed"))
+            }
+        }
         eventLoop.postCompletion(
             work: { vm in
                 try self.operation.finish(on: vm)

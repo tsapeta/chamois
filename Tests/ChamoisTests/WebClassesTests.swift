@@ -1081,4 +1081,32 @@ struct WebClassesTests {
             #expect(vm.readString(text) == "201fixedtrue", "\(label)")
         }
     }
+
+    /// A late abort of `fetch` throws its reason in the function that makes the result.
+    @Test("a promise of the host gets the same value that the host function throws", arguments: [false, true])
+    func thrownValue(gcStress: Bool) throws {
+        let vm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 8 * 1024 * 1024)
+        vm.heap.gcStress = gcStress
+        _ = try vm.evaluate("""
+            var reasons = [{ a: 1 }, "text", new RangeError("r"), undefined], seen = [];
+            var throwIt = (i) => { throw reasons[i]; };
+            """)
+        let loop = vm.ensureEventLoop()
+        for i in 0..<5 {
+            let (promise, handle) = try loop.makeAsyncPromise(on: vm)
+            try vm.setGlobal("promise", promise)
+            _ = try vm.evaluate("promise.then(() => seen.push('fulfilled'), (e) => seen.push(\(i) < 4 ? e === reasons[\(i)] : e instanceof RangeError && e.message));")
+            handle.resolve { vm in
+                // An error with only a text becomes a new error object.
+                if i == 4 { throw VMError.jsException("RangeError: host") }
+                // Both ways to throw a value: from script code, and from Swift code.
+                if i % 2 == 0 { return try vm.evaluate("throwIt(\(i))") }
+                throw vm.throwJSValue(try vm.evaluate("reasons[\(i)]"))
+            }
+            try vm.drainEventLoop()
+            #expect(vm.peekPendingExceptionValue() == nil)
+        }
+        let difference = textDifference(vm.readString(try vm.evaluate("seen.join()")), "true,true,true,true,host")
+        #expect(difference == nil, "\(difference ?? "")")
+    }
 }

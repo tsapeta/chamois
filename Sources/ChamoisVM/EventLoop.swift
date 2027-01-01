@@ -110,8 +110,10 @@ public final class JSAsyncPromiseHandle: @unchecked Sendable {
                     defer { vm.popTempRoots(to: mark) }
                     _ = try vm.call(vm.getRoot(resRoot), thisVal: .undefined, args: [vm.tempRoot(at: mark)])
                 } catch {
-                    let errVal = try vm.errorValue(from: error)
-                    let mark = vm.pushTempRoot(errVal)
+                    // A value that script code or `throwJSValue` threw stays the same value.
+                    var thrown: JSValue?
+                    if case VMError.jsException = error { thrown = vm.takePendingExceptionValue() }
+                    let mark = vm.pushTempRoot(try thrown ?? vm.errorValue(from: error))
                     defer { vm.popTempRoots(to: mark) }
                     _ = try vm.call(vm.getRoot(rejRoot), thisVal: .undefined, args: [vm.tempRoot(at: mark)])
                 }
