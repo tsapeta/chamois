@@ -277,6 +277,16 @@ int32_t ch_tcp_wait_readable_or_wakeup(int64_t fd, int32_t wakeup, int32_t timeo
 int32_t ch_tcp_set_nodelay(int64_t fd, int32_t enable);
 int32_t ch_tcp_set_keepalive(int64_t fd, int32_t enable);
 
+#if defined(_WIN32)
+/* Windows inbox icu.dll collator (Windows 10 1903+), avoiding swift-corelibs-foundation's
+ * CFStringInlineBuffer corruption on non-UTF-16 strings with long combining mark runs.
+ * options bitmask: 1 = ignoreCase, 2 = ignoreDiacritics, 4 = numeric. */
+void *ch_win_icu_collator_open(const char *localeTag, int32_t options);
+int32_t ch_win_icu_collator_compare(
+    void *collator, const char *a, size_t aLen, const char *b, size_t bLen, int32_t *outOrder);
+void ch_win_icu_collator_close(void *collator);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

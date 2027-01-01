@@ -300,8 +300,24 @@ final class IntlLocale {
     }
     #else
     fileprivate let locale: Foundation.Locale
+    #if os(Windows)
+    private let tag: String
+    private var winCollators: [UnsafeMutableRawPointer?] = Array(repeating: nil, count: 8)
+    private var winCollatorTried: UInt8 = 0
 
-    init(_ tag: String) { locale = Foundation.Locale(identifier: tag) }
+    deinit {
+        for collator in winCollators {
+            if let collator { ch_win_icu_collator_close(collator) }
+        }
+    }
+    #endif
+
+    init(_ tag: String) {
+        locale = Foundation.Locale(identifier: tag)
+        #if os(Windows)
+        self.tag = tag
+        #endif
+    }
 
     func name(_ kind: IntlHost.NameKind, _ code: String) -> String? {
         switch kind {
@@ -371,6 +387,29 @@ final class IntlLocale {
 
     /// -1, 0, or 1.
     func compare(_ a: String, _ b: String, _ options: IntlHost.CompareOptions) -> Int {
+        #if os(Windows)
+        let slot = Int(options.rawValue & 7)
+        let bit = UInt8(1 << slot)
+        if (winCollatorTried & bit) == 0 {
+            winCollatorTried |= bit
+            winCollators[slot] = tag.withCString { ch_win_icu_collator_open($0, options.rawValue & 7) }
+        }
+        if let collator = winCollators[slot] {
+            var a = a, b = b
+            var order: Int32 = 0
+            let ok: Int32 = a.withUTF8 { aBuf in
+                b.withUTF8 { bBuf in
+                    aBuf.withMemoryRebound(to: CChar.self) { aPtr in
+                        bBuf.withMemoryRebound(to: CChar.self) { bPtr in
+                            ch_win_icu_collator_compare(
+                                collator, aPtr.baseAddress, aPtr.count, bPtr.baseAddress, bPtr.count, &order)
+                        }
+                    }
+                }
+            }
+            if ok != 0 { return Int(order) }
+        }
+        #endif
         var flags: String.CompareOptions = []
         if options.contains(.ignoresCase) { flags.insert(.caseInsensitive) }
         if options.contains(.ignoresDiacritics) { flags.insert(.diacriticInsensitive) }

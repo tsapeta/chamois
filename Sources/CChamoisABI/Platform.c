@@ -2727,3 +2727,96 @@ int32_t ch_tcp_set_keepalive(int64_t fd, int32_t enable) {
     return setsockopt((int)fd, SOL_SOCKET, SO_KEEPALIVE, &val, (socklen_t)sizeof(val)) == 0 ? 1 : 0;
 #endif
 }
+
+#if defined(_WIN32)
+typedef void *(*ChWinUcolOpenFn)(const char *loc, int32_t *status);
+typedef void (*ChWinUcolCloseFn)(void *coll);
+typedef void (*ChWinUcolSetAttrFn)(void *coll, int32_t attr, int32_t value, int32_t *status);
+typedef int32_t (*ChWinUcolStrcollUtf8Fn)(
+    const void *coll, const char *source, int32_t sourceLength,
+    const char *target, int32_t targetLength, int32_t *status);
+
+typedef struct {
+    ChWinUcolOpenFn open;
+    ChWinUcolCloseFn close;
+    ChWinUcolSetAttrFn setAttr;
+    ChWinUcolStrcollUtf8Fn strcollUtf8;
+} ChWinIcuFns;
+
+static INIT_ONCE g_ch_win_icu_once = INIT_ONCE_STATIC_INIT;
+static ChWinIcuFns g_ch_win_icu = {0};
+
+static BOOL CALLBACK ch_win_icu_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    HMODULE mod = LoadLibraryW(L"icu.dll");
+    if (!mod) return TRUE;
+    ChWinUcolOpenFn openFn = (ChWinUcolOpenFn)(void *)GetProcAddress(mod, "ucol_open");
+    ChWinUcolCloseFn closeFn = (ChWinUcolCloseFn)(void *)GetProcAddress(mod, "ucol_close");
+    ChWinUcolSetAttrFn setAttrFn = (ChWinUcolSetAttrFn)(void *)GetProcAddress(mod, "ucol_setAttribute");
+    ChWinUcolStrcollUtf8Fn strcollFn = (ChWinUcolStrcollUtf8Fn)(void *)GetProcAddress(mod, "ucol_strcollUTF8");
+    if (openFn && closeFn && setAttrFn && strcollFn) {
+        g_ch_win_icu.open = openFn;
+        g_ch_win_icu.close = closeFn;
+        g_ch_win_icu.setAttr = setAttrFn;
+        g_ch_win_icu.strcollUtf8 = strcollFn;
+    }
+    return TRUE;
+}
+
+void *ch_win_icu_collator_open(const char *localeTag, int32_t options) {
+    InitOnceExecuteOnce(&g_ch_win_icu_once, ch_win_icu_init_cb, NULL, NULL);
+    if (!g_ch_win_icu.open) return NULL;
+    int32_t status = 0;
+    void *col = g_ch_win_icu.open(localeTag ? localeTag : "", &status);
+    if (!col || status > 0) {
+        if (col) g_ch_win_icu.close(col);
+        return NULL;
+    }
+    const int ignoresCase = (options & 1) != 0;
+    const int ignoresDiacritics = (options & 2) != 0;
+    const int numeric = (options & 4) != 0;
+    /* UCOL_ALTERNATE_HANDLING=1 -> UCOL_NON_IGNORABLE=21; UCOL_NORMALIZATION_MODE=4 -> UCOL_ON=17;
+     * UCOL_STRENGTH=5 -> PRIMARY=0/SECONDARY=1/TERTIARY=2; UCOL_CASE_LEVEL=3; UCOL_NUMERIC_COLLATION=7. */
+    status = 0;
+    g_ch_win_icu.setAttr(col, 1, 21, &status);
+    status = 0;
+    g_ch_win_icu.setAttr(col, 4, 17, &status);
+    status = 0;
+    if (ignoresCase && ignoresDiacritics) {
+        g_ch_win_icu.setAttr(col, 5, 0, &status);
+    } else if (ignoresDiacritics) {
+        g_ch_win_icu.setAttr(col, 5, 0, &status);
+        status = 0;
+        g_ch_win_icu.setAttr(col, 3, 17, &status);
+    } else if (ignoresCase) {
+        g_ch_win_icu.setAttr(col, 5, 1, &status);
+    } else {
+        g_ch_win_icu.setAttr(col, 5, 2, &status);
+    }
+    if (numeric) {
+        status = 0;
+        g_ch_win_icu.setAttr(col, 7, 17, &status);
+    }
+    return col;
+}
+
+int32_t ch_win_icu_collator_compare(
+    void *collator, const char *a, size_t aLen, const char *b, size_t bLen, int32_t *outOrder
+) {
+    if (!collator || !g_ch_win_icu.strcollUtf8 || !outOrder) return 0;
+    if (aLen > (size_t)INT32_MAX || bLen > (size_t)INT32_MAX) return 0;
+    int32_t status = 0;
+    int32_t r = g_ch_win_icu.strcollUtf8(
+        collator,
+        (aLen > 0 && a) ? a : "", (int32_t)aLen,
+        (bLen > 0 && b) ? b : "", (int32_t)bLen,
+        &status);
+    if (status > 0) return 0;
+    *outOrder = r < 0 ? -1 : (r > 0 ? 1 : 0);
+    return 1;
+}
+
+void ch_win_icu_collator_close(void *collator) {
+    if (collator && g_ch_win_icu.close) g_ch_win_icu.close(collator);
+}
+#endif
