@@ -1083,43 +1083,42 @@ struct WebClassesTests {
         }
     }
 
+    #if canImport(FoundationNetworking) && !os(Windows)
     /// On Linux and Windows, the library stopped the process when a request ended while a `cancel()` waited for the cache of the
     /// session (LLP 0007, Web Classes, item 10). Nothing listens on the port, so each request ends at once. The error needs a
-    /// busy computer, so other threads use all processors for this time.
+    /// busy computer, so other threads use all processors for this time. All threads stop at a fixed time and do not wait for the
+    /// thread pool, because hundreds of other tests use it. The test does not run on Windows: many sockets that close at the same
+    /// time can stop the process there (swift-corelibs-libdispatch, pull requests 772 and 979).
     @Test("a request can be cancelled directly after its start", arguments: [false, true])
     func cancelAfterStart(hasHostSession: Bool) async {
         struct Session: @unchecked Sendable { let value: AnyObject? }
         let session = Session(value: hasHostSession ? HTTPTask.session(for: URLSession(configuration: .default)) : nil)
         let counts = ChamoisLock(initialState: (started: 0, ended: 0, running: 4))
-        for _ in 0..<2 * ProcessInfo.processInfo.activeProcessorCount {
-            Thread.detachNewThread { while counts.withLock({ $0.running }) > 0 { for i in 0..<100_000 where i == -1 { print(i) } } }
-        }
-        await withTaskGroup(of: Void.self) { group in
+        let last = Date().addingTimeInterval(2)
+        await withCheckedContinuation { continuation in
+            for _ in 0..<2 * ProcessInfo.processInfo.activeProcessorCount {
+                Thread.detachNewThread { while Date() < last {} }
+            }
             for _ in 0..<4 {
-                group.addTask {
-                    // A thread of its own: the library needs the threads of the pool.
-                    await withCheckedContinuation { continuation in
-                        Thread.detachNewThread {
-                            let request = HTTPRequest(url: "http://127.0.0.1:1/", method: "GET", headers: [], body: nil)
-                            let last = Date().addingTimeInterval(4)
-                            for _ in 0..<1000 where Date() < last {
-                                let end = DispatchSemaphore(value: 0)
-                                counts.withLock { $0.started += 1 }
-                                let task = HTTPTask.start(request, session: session.value, onResponse: { _ in }, onData: { _ in }, onEnd: { _ in end.signal() })
-                                task?.cancel()
-                                guard end.wait(timeout: .now() + 30) == .success else { break }
-                                counts.withLock { $0.ended += 1 }
-                            }
-                            counts.withLock { $0.running -= 1 }
-                            continuation.resume()
-                        }
+                Thread.detachNewThread {
+                    let request = HTTPRequest(url: "http://127.0.0.1:1/", method: "GET", headers: [], body: nil)
+                    while Date() < last {
+                        let end = DispatchSemaphore(value: 0)
+                        counts.withLock { $0.started += 1 }
+                        let task = HTTPTask.start(request, session: session.value, onResponse: { _ in }, onData: { _ in }, onEnd: { _ in end.signal() })
+                        task?.cancel()
+                        guard end.wait(timeout: .now() + 60) == .success else { break }
+                        counts.withLock { $0.ended += 1 }
                     }
+                    let isLast = counts.withLock { $0.running -= 1; return $0.running == 0 }
+                    if isLast { continuation.resume() }
                 }
             }
         }
         let result = counts.withLock { $0 }
         #expect(result.started > 0 && result.ended == result.started)
     }
+    #endif
 
     /// A late abort of `fetch` throws its reason in the function that makes the result.
     @Test("a promise of the host gets the same value that the host function throws", arguments: [false, true])
@@ -1149,6 +1148,7 @@ struct WebClassesTests {
         #expect(difference == nil, "\(difference ?? "")")
     }
 
+    #if !os(Windows) // See `cancelAfterStart`.
     @Test("a signal can abort a fetch at each moment", arguments: [false, true])
     func abortMoments(hasHostSession: Bool) throws {
         let vm = try runModule(#"""
@@ -1184,4 +1184,5 @@ struct WebClassesTests {
             """#, nurseryBytes: 2 * 1024 * 1024, gcStress: false, jit: false, session: hasHostSession ? URLSession(configuration: .default) : nil)
         #expect(try result(vm) == "750,true,0,")
     }
+    #endif
 }
