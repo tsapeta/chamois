@@ -1,7 +1,7 @@
 // @ref LLP 0007#urls -- The parser and the setters of the URL standard, which RFC 3986 parsers such as URLComponents do not follow
 import CChamoisABI
 @_spi(ChamoisInternal) import ChamoisCore
-#if !canImport(Darwin)
+#if !canImport(Darwin) && !os(Android)
 import Foundation
 #endif
 
@@ -617,7 +617,7 @@ public struct WebURL: Equatable, Sendable {
         let isSimple = domain.withUTF8 { $0.allSatisfy { $0 < 0x80 } }
             && !domain.utf8.split(separator: UInt8(ascii: ".")).contains { $0.prefix(4).map(lowercased) == Array("xn--".utf8) }
         if isSimple { return String(decoding: domain.utf8.map(lowercased), as: UTF8.self) }
-        #if canImport(Darwin)
+        #if canImport(Darwin) || os(Android)
         var capacity = 256
         while true {
             var length = 0
@@ -625,7 +625,13 @@ public struct WebURL: Equatable, Sendable {
             let text = String(unsafeUninitializedCapacity: capacity) { buffer in
                 length = domain.withUTF8 { bytes in
                     buffer.withMemoryRebound(to: CChar.self) { out in
-                        bytes.withMemoryRebound(to: CChar.self) { ch_icu_domain_to_ascii($0.baseAddress, $0.count, out.baseAddress, capacity, &errors) }
+                        bytes.withMemoryRebound(to: CChar.self) {
+                            #if canImport(Darwin)
+                            ch_icu_domain_to_ascii($0.baseAddress, $0.count, out.baseAddress, capacity, &errors)
+                            #else
+                            ch_android_domain_to_ascii($0.baseAddress, $0.count, out.baseAddress, capacity, &errors)
+                            #endif
+                        }
                     }
                 }
                 return min(length, capacity)

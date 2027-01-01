@@ -1,6 +1,6 @@
 // @ref LLP 0001#regexp-tiers -- ICU runs only the patterns that ch_re_compile refuses, and matches that reach its limits
 import CChamoisABI
-#if !canImport(Darwin)
+#if !canImport(Darwin) && !os(Android)
 import Foundation
 #endif
 
@@ -30,14 +30,14 @@ public struct ICUMatch: Sendable {
 public struct ICUText {
     /// Take the text of a match from these units.
     public let units: [UInt16]
-    #if !canImport(Darwin)
+    #if !canImport(Darwin) && !os(Android)
     /// It has U+FFFD for each lone surrogate. The positions are the same as in `units`.
     let string: String
     #endif
 
     public init(_ units: [UInt16]) {
         self.units = units
-        #if !canImport(Darwin)
+        #if !canImport(Darwin) && !os(Android)
         string = units.withUnsafeBufferPointer { buffer in
             guard let base = buffer.baseAddress, !buffer.isEmpty else { return "" }
             return NSString(characters: base, length: buffer.count) as String
@@ -48,11 +48,12 @@ public struct ICUText {
     public var count: Int { units.count }
 }
 
-/// A pattern that ICU runs. Apple platforms have ICU in the system library. Linux and Windows use the ICU of Foundation.
+/// A pattern that ICU runs. Apple platforms use system `libicucore`, Android uses ART's ICU-backed
+/// `java.util.regex.Pattern` via JNI, and Linux/Windows use Foundation's ICU.
 /// Only one thread at a time can use an object, as for the VM that owns it.
 @_spi(ChamoisInternal)
 public final class ICURegExp {
-    #if canImport(Darwin)
+    #if canImport(Darwin) || os(Android)
     private let handle: OpaquePointer
     private let groups: Int
 

@@ -135,7 +135,7 @@ struct IntlCollatorData {
         self.numeric = numeric
         self.caseFirst = caseFirst
         self.collation = collation
-        self.hasASCIIOrder = !ignorePunctuation && IntlFormatterEngine.hasRootASCIIOrder(locale)
+        self.hasASCIIOrder = !ignorePunctuation && collation == "default" && caseFirst != "upper" && IntlFormatterEngine.hasRootASCIIOrder(locale)
     }
 }
 
@@ -440,7 +440,7 @@ enum IntlTagEngine {
                 throw VMError.jsException("RangeError: Invalid language tag: \(rawTag)")
             }
         }
-        if rawTag.hasPrefix("-") || rawTag.hasSuffix("-") || rawTag.contains("--") {
+        if rawTag.hasPrefix("-") || rawTag.hasSuffix("-") || rawTag.containsText("--") {
             throw VMError.jsException("RangeError: Invalid language tag: \(rawTag)")
         }
 
@@ -1307,7 +1307,7 @@ enum IntlFormatterEngine {
             "bit": isSingular ? "bit" : "bits", "kilobit": "kb", "megabit": "Mb", "gigabit": "Gb", "terabit": "Tb",
             "percent": "%", "hectare": "ha", "acre": "ac", "stone": "st", "fluid-ounce": "fl oz",
         ]
-        if unit.contains("-per-") {
+        if unit.containsText("-per-") {
             let parts = unit.splitText("-per-")
             if parts.count == 2 {
                 let num = formatUnitLabel(unit: parts[0], display: display, pluralValue: pluralValue)
@@ -1526,13 +1526,75 @@ enum IntlFormatterEngine {
         return weights
     }()
 
-    /// Whether the collation of a locale has the root order for ASCII text. Other languages have
-    /// letter pairs (`ch` in Czech, `aa` in Danish) or a different order of the letters. The tag must
-    /// have only a language and a region: a variant (`POSIX`) or an extension can change the order.
+    /// Languages whose default CLDR collation keeps the root order for printable ASCII text (adopted from `ibex-jsi`).
+    /// Languages with ASCII digraphs or reordered letters (`cs`, `da`, `et`, `hr`, `hu`, `lt`, `lv`, `nb`, `nn`, `sk`, `sr`, `tr`, ...) are excluded.
+    private static let rootASCIILanguages: Set<String> = [
+        "af", "am", "ar", "as", "be", "bg", "bn", "ca", "de", "el", "en", "eo", "es", "eu", "fa", "fi",
+        "fr", "ga", "gd", "gl", "gu", "he", "hi", "hy", "ia", "id", "is", "it", "ja", "ka", "kk", "km",
+        "kn", "ko", "ku", "ky", "lb", "lo", "mk", "ml", "mn", "mr", "ms", "my", "ne", "nl", "or",
+        "pa", "pl", "ps", "pt", "rm", "ro", "ru", "si", "sl", "so", "sv", "sw", "ta", "te", "tk", "ug",
+        "uk", "ur", "vi", "wo", "xh", "zh", "zu",
+    ]
+
+    /// Whether the collation of a locale has the root order for ASCII text. The tag must have only a
+    /// language and an optional 2-letter or 3-digit region: a script, variant (`en-US-POSIX`), or
+    /// extension (`-u-`, `-x-`) can change the order.
     static func hasRootASCIIOrder(_ tag: String) -> Bool {
         let parts = tag.split(separator: "-", omittingEmptySubsequences: false)
-        guard parts.count <= 2, parts.count == 1 || parts[1].count == 2 || parts[1].count == 3 else { return false }
-        return ["en", "de", "fr", "it", "pt", "es", "nl", "pl", "ru", "uk", "ja", "ko", "zh"].contains(parts[0])
+        guard !parts.isEmpty, parts.count <= 2, rootASCIILanguages.contains(String(parts[0])) else { return false }
+        if parts.count == 2 {
+            let reg = parts[1].utf8
+            return (reg.count == 2 && reg.allSatisfy { ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x61 && $0 <= 0x7A) })
+                || (reg.count == 3 && reg.allSatisfy { $0 >= 0x30 && $0 <= 0x39 })
+        }
+        return true
+    }
+
+    /// Inserts U+034F (Combining Grapheme Joiner, zero collation weight) after every 256 consecutive
+    /// Unicode combining marks so CoreFoundation and `android.icu.text.Collator` never hit quadratic
+    /// time on pathological mark runs (adopted from `ibex-jsi`).
+    static func splitCombiningMarks(_ text: String) -> String {
+        let maxHostMarks = 256
+        // Every combining mark is >= U+0300 (at least 2 UTF-8 bytes), so short strings cannot exceed the limit.
+        guard text.utf8.count > maxHostMarks * 2 else { return text }
+        var marks = 0
+        var hasLongRun = false
+        for scalar in text.unicodeScalars {
+            if scalar.value >= 0x0300 && isCombiningMark(scalar) {
+                marks += 1
+                if marks > maxHostMarks {
+                    hasLongRun = true
+                    break
+                }
+            } else {
+                marks = 0
+            }
+        }
+        guard hasLongRun else { return text }
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(text.unicodeScalars.count + text.unicodeScalars.count / maxHostMarks)
+        marks = 0
+        for scalar in text.unicodeScalars {
+            if scalar.value >= 0x0300 && isCombiningMark(scalar) {
+                if marks == maxHostMarks {
+                    out.append(Unicode.Scalar(0x034F)!)
+                    marks = 1
+                } else {
+                    marks += 1
+                }
+            } else {
+                marks = 0
+            }
+            out.append(scalar)
+        }
+        return String(out)
+    }
+
+    private static func isCombiningMark(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .nonspacingMark, .spacingMark, .enclosingMark: return true
+        default: return false
+        }
     }
 
     /// The order that `compareStrings` gives, when ASCII characters decide it. Returns `nil` when the
@@ -1597,7 +1659,9 @@ enum IntlFormatterEngine {
         }
         if data.numeric { options.insert(.numeric) }
 
-        let order = cache.locale(data.locale).compare(a, b, options)
+        let safeA = splitCombiningMarks(a)
+        let safeB = splitCombiningMarks(b)
+        let order = cache.locale(data.locale).compare(safeA, safeB, options)
         if order != 0 { return order }
 
         // Apply caseFirst tie-break when sensitivity distinguishes case
@@ -1730,7 +1794,7 @@ enum IntlFormatterEngine {
     // MARK: Segmenter (UTF-16 accurate)
 
     static func computeSegments(_ data: IntlSegmenterData, input: String) -> [IntlSegmentEntry] {
-        #if canImport(Darwin)
+        #if canImport(Darwin) || os(Android)
         let breaks = IntlTextBreaks(input)
         if breaks.count == 0 { return [] }
         let units = Array(input.utf16)
@@ -1987,7 +2051,7 @@ enum IntlFormatterEngine {
     }
 
     private static func relativeTimeText(_ data: IntlRelativeTimeFormatData, _ intVal: Int, isPast: Bool, canonUnit: String, cache: IntlCache) -> String {
-        #if canImport(Darwin)
+        #if canImport(Darwin) || os(Android)
         let hostUnit: IntlHost.RelativeUnit
         switch canonUnit {
         case "year": hostUnit = .year
@@ -2943,7 +3007,7 @@ extension JSVM {
                 parsed.region = region.uppercased()
             }
             if let variantsStr = try vm.intlGetOptionString(optIdx, property: "variants") {
-                guard !variantsStr.isEmpty && !variantsStr.hasPrefix("-") && !variantsStr.hasSuffix("-") && !variantsStr.contains("--") else {
+                guard !variantsStr.isEmpty && !variantsStr.hasPrefix("-") && !variantsStr.hasSuffix("-") && !variantsStr.containsText("--") else {
                     throw VMError.jsException("RangeError: Invalid variants option: \(variantsStr)")
                 }
                 let parts = variantsStr.lowercased().split(separator: "-", omittingEmptySubsequences: false).map(String.init)

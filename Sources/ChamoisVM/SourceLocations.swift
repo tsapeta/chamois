@@ -1,5 +1,5 @@
 import CChamoisABI
-import ChamoisCore
+@_spi(ChamoisInternal) import ChamoisCore
 
 // Source positions of running code: `Error.stack`, the CPU profiler, and the debugger read them
 // from the `SourcePositionTable` of each function (see ChamoisCore/SourcePositions.swift).
@@ -274,7 +274,7 @@ extension JSVM {
         func path(_ url: String) -> String {
             var p = Substring(url)
             if p.hasPrefix("file://") { p = p.dropFirst("file://".count) }
-            guard p.contains("./") else { return String(p) }
+            guard p.containsText("./") else { return String(p) }
             let isAbsolute = p.hasPrefix("/")
             var parts: [Substring] = []
             for part in p.split(separator: "/", omittingEmptySubsequences: true) {

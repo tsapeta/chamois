@@ -23,6 +23,7 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `include/ChamoisPlatform.h` + `Platform.c` + `Zlib.c` + `TLS.c`: Pure C11 cross-platform OS, crypto, compression, and TLS layer (VM alloc, `ch_vm_reserve` / `ch_vm_commit` for the growing old generation, read-only file mapping, thread stack bounds, large-stack worker threads, monotonic clock, CSPRNG, SHA-1/256/384/512, HMAC, `dlopen`/`LoadLibraryW`, `ch_memmem`, TCP sockets, RFC 1950/1951/1952 zlib/gzip, and Linux `dlopen` OpenSSL / Windows Schannel TLS).
   - `Files.c` + `ProcessSpawn.c`: Files, directories, paths of the system, and child processes for macOS, Linux, and Windows (`LLP 0006#start-without-foundation`).
   - `AppleFrameworks.h/.m` + `AppleTLS.m` + `AppleIntl.m` + `AppleFetch.m`: The only code that uses Foundation, Security, and Network on Apple platforms. It loads them at the first use. Do not add a direct call, a class name, or an `@"..."` literal: use `CH_CLASS`, `CH_SYMBOL`, and `CH_CONSTANT`.
+  - `include/ChamoisAndroid.h` + `AndroidInternal.h` + `AndroidPlatform.c` + `AndroidIntl.c` + `AndroidRegExp.c` + `AndroidFetch.c`: Foundation-free Android platform layer (API 24+) calling public `android.icu.*`, `java.util.regex.Pattern`, `java.util.Locale` (`Locale.Category.FORMAT`), and `java.net.HttpURLConnection` via JNI, with an NDK `libicu.so` / `persist.sys.timezone` / `tzdata` fallback when running standalone without a JVM (`LLP 0006#start-without-foundation`).
   - `RegExpICU.c` + `Domain.c` + `Brotli.c`: Regular expressions and domain names with the ICU of Apple platforms (`libicucore`), and Brotli with `libcompression`.
   - `UTF8.c`: Checks and copies of UTF-8 for `TextEncoder` and `TextDecoder`.
   - `Sync.c` + `AotHelpers.c`: Allocation-free re-entrant locks (`os_unfair_lock` / `pthread_mutex_t` / `SRWLOCK`), shared AOT helpers, and process-wide static AOT registry.
@@ -48,8 +49,8 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `SourcePositions.swift`: `SourcePosition`, the per-function `SourcePositionTable` (pc -> line and column), code addresses, and Source Map output (`sourceMapJSON`).
   - `UTF8Key.swift`: The key type for sets and dictionaries of JavaScript strings. Do not use `String`: it treats canonically equivalent strings as equal (`LLP 0001#string-keys`).
   - `HostPath.swift`, `HostFiles.swift`, `HostThreads.swift`, `HostProcess.swift`, `TextSupport.swift`, `JSONTree.swift`: What the runtime needs in place of Foundation: paths, files, environment variables, threads, conditions, clocks, child processes, text functions, Base64, and JSON as a tree of Swift values. They are `@_spi(ChamoisInternal)`. Do not import Foundation, or a module that imports it, in the runtime targets (`LLP 0006#start-without-foundation`).
-  - `ICURegExp.swift`: The patterns that ICU runs (`libicucore` on Apple platforms, `NSRegularExpression` on Linux and Windows).
-  - `FoundationAPI.swift` (also in other modules): The public API that has types of Foundation (`Data`, `URL`). `CHAMOIS_NO_FOUNDATION_API` leaves it out of the release CLI for macOS.
+  - `ICURegExp.swift`: The patterns that ICU runs (`libicucore` on Apple platforms, `java.util.regex.Pattern` via JNI on Android, `NSRegularExpression` on Linux and Windows).
+  - `FoundationAPI.swift` (also in other modules): The public API that has types of Foundation (`Data`, `URL`). `CHAMOIS_NO_FOUNDATION_API` leaves it out of the release CLI for macOS, Apple/Android engine libraries, and all Android builds.
   - `DynamicCode.swift`: `DynamicCodeCompiler`, the interface through which a host gives the VM a compiler for `eval` and `Function`.
 - `Sources/ChamoisVM/`:
   - `JSVM.swift`: VM lifecycle, `syncFromC()` / `syncToC()`, GC root visitor (`visitRoots`), atom table, allocation helpers, AOT module registration.
@@ -79,7 +80,7 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `Builtins.swift`: Built-in JS globals (`Math`, `console`, `Array`, `ArrayBuffer`, `Uint8Array`, `Int32Array`, `Float64Array`, `String.prototype`, `Object`).
   - `IntlCache.swift`: Per-VM cache for `Intl` and the `toLocale...String` methods (`Locale` values, number symbols, `DateFormatter`s, and the resolved data of calls without options). It must not keep a result that depends on an options object.
   - `BuiltinsIntl.swift`: Zero-bloat ECMA-402 `Intl` (`Locale`, `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, `Segmenter`, `ListFormat`, `RelativeTimeFormat`, `DisplayNames`) with the functions of `IntlHost.swift`.
-  - `IntlHost.swift`: The locale data and the formatters of the system: `AppleIntl.m` on Apple platforms, and Foundation on Linux and Windows.
+  - `IntlHost.swift`: The locale data and the formatters of the system: `AppleIntl.m` on Apple platforms, `AndroidIntl.c` on Android, and Foundation on Linux and Windows.
   - `Profiler.swift`: Sampling CPU profiler (V8 `.cpuprofile` JSON, PGO selective AOT `buildPGOCompileMask`) and live debugger call-frame hooks.
   - `JSONBuiltin.swift`: Swift host bridge for `JSON.c` (`toJSON`, accessors, and values that the C writer cannot write, `LLP 0003#json-stringify`), plus optional `reviver` and `replacer` support.
 - `Sources/ChamoisWeb/` (library; `Chamois` exports it, `ChamoisRuntime` and `ChamoisJSI` do not contain it):

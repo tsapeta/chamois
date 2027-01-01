@@ -305,7 +305,7 @@ public enum JSRegExpCompiler {
         // (can hit ICU nesting limits) or uses lookbehind assertions (which ICU rejects if unbounded).
         // If our native C engine compiles the pattern (supporting deep parens and full backward
         // variable-length lookbehind), skip eager ICU validation.
-        let needsEagerICU = effective.utf8.count > 256 || effective.contains("(?<=") || effective.contains("(?<!")
+        let needsEagerICU = effective.utf8.count > 256 || effective.containsText("(?<=") || effective.containsText("(?<!")
         if needsEagerICU {
             if let nativeRe = compileNative(nativePattern, flags: flags) {
                 return CompiledJSRegExp(

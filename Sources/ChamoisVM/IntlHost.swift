@@ -1,7 +1,7 @@
-// @ref LLP 0006#program-start -- On Apple platforms, only the functions of AppleIntl.m use Foundation
+// @ref LLP 0006#program-start -- Apple loads Foundation lazily via AppleIntl.m; Android uses android.icu.* via JNI without Foundation
 import CChamoisABI
 @_spi(ChamoisInternal) import ChamoisCore
-#if !canImport(Darwin)
+#if !canImport(Darwin) && !os(Android)
 import Foundation
 #endif
 
@@ -88,6 +88,51 @@ enum IntlHost {
         var string = string
         return string.withUTF8 { bytes in
             bytes.withMemoryRebound(to: CChar.self) { text(ch_apple_normalize($0.baseAddress, $0.count, Int32(form))) }
+        } ?? string
+    }
+    #elseif os(Android)
+    /// The text that a function of AndroidIntl.c returned. This function frees it.
+    fileprivate static func text(_ value: ChAndroidText) -> String? {
+        guard let bytes = value.bytes else { return nil }
+        defer { free(bytes) }
+        return String(decoding: UnsafeRawBufferPointer(start: bytes, count: value.length), as: UTF8.self)
+    }
+
+    /// An opaque handle owned by AndroidIntl.c.
+    fileprivate final class Object {
+        let handle: UnsafeMutableRawPointer
+        init(_ handle: UnsafeMutableRawPointer) { self.handle = handle }
+        deinit { ch_android_release(handle) }
+    }
+
+    private static func list(_ list: Int) -> [String] {
+        var items: [String] = []
+        withUnsafeMutablePointer(to: &items) { ctx in
+            ch_android_intl_list(Int32(list), { bytes, count, raw in
+                guard let bytes, let raw else { return }
+                let list = raw.assumingMemoryBound(to: [String].self)
+                list.pointee.append(String(decoding: UnsafeRawBufferPointer(start: bytes, count: count), as: UTF8.self))
+            }, ctx)
+        }
+        return items
+    }
+
+    static var currentLocaleIdentifier: String { text(ch_android_intl_current_locale()) ?? "en-US" }
+    static var currentTimeZone: String { text(ch_android_intl_current_time_zone()) ?? "UTC" }
+    static var availableLocaleIdentifiers: [String] { list(Int(CH_ANDROID_INTL_LIST_LOCALES)) }
+    static var timeZones: [String] { list(Int(CH_ANDROID_INTL_LIST_TIME_ZONES)) }
+    static var currencies: [String] { list(Int(CH_ANDROID_INTL_LIST_CURRENCIES)) }
+
+    static func normalized(_ string: String, _ form: NormalizationForm) -> String {
+        let form = switch form {
+        case .nfc: CH_ANDROID_NORMALIZE_NFC
+        case .nfd: CH_ANDROID_NORMALIZE_NFD
+        case .nfkc: CH_ANDROID_NORMALIZE_NFKC
+        case .nfkd: CH_ANDROID_NORMALIZE_NFKD
+        }
+        var string = string
+        return string.withUTF8 { bytes in
+            bytes.withMemoryRebound(to: CChar.self) { text(ch_android_normalize($0.baseAddress, $0.count, Int32(form))) }
         } ?? string
     }
     #else
@@ -182,6 +227,72 @@ final class IntlLocale {
                 a.withMemoryRebound(to: CChar.self) { a in
                     b.withMemoryRebound(to: CChar.self) { b in
                         Int(ch_intl_compare(handle, a.baseAddress, a.count, b.baseAddress, b.count, options.rawValue))
+                    }
+                }
+            }
+        }
+    }
+    #elseif os(Android)
+    fileprivate let object: IntlHost.Object
+    private var handle: UnsafeMutableRawPointer { object.handle }
+
+    init(_ tag: String) { object = IntlHost.Object(ch_android_intl_locale_create(tag)) }
+
+    func name(_ kind: IntlHost.NameKind, _ code: String) -> String? {
+        let kind = switch kind {
+        case .locale: CH_ANDROID_INTL_NAME_LOCALE
+        case .language: CH_ANDROID_INTL_NAME_LANGUAGE
+        case .region: CH_ANDROID_INTL_NAME_REGION
+        case .script: CH_ANDROID_INTL_NAME_SCRIPT
+        case .currency: CH_ANDROID_INTL_NAME_CURRENCY
+        case .calendar: CH_ANDROID_INTL_NAME_CALENDAR
+        }
+        return IntlHost.text(ch_android_intl_display_name(handle, Int32(kind), code))
+    }
+
+    func changingCase(_ string: String, upper: Bool) -> String {
+        var string = string
+        return string.withUTF8 { bytes in
+            bytes.withMemoryRebound(to: CChar.self) {
+                IntlHost.text(ch_android_intl_change_case(handle, $0.baseAddress, $0.count, upper ? 1 : 0))
+            }
+        } ?? string
+    }
+
+    /// The first day of a week (Sunday is 1), and the days that the first week of a year must have.
+    var week: (firstWeekday: Int, minimumDays: Int) {
+        var first: Int32 = 1, minimum: Int32 = 1
+        ch_android_intl_week(handle, &first, &minimum)
+        return (Int(first), Int(minimum))
+    }
+
+    var numberSymbols: IntlHost.NumberSymbols {
+        let symbols = ch_android_intl_number_symbols(handle)
+        return IntlHost.NumberSymbols(
+            decimal: IntlHost.text(symbols.decimal), grouping: IntlHost.text(symbols.grouping),
+            minus: IntlHost.text(symbols.minus), plus: IntlHost.text(symbols.plus), percent: IntlHost.text(symbols.percent),
+            nan: IntlHost.text(symbols.nan), infinity: IntlHost.text(symbols.infinity)
+        )
+    }
+
+    /// The text for one unit of a currency, and the symbol of the currency.
+    func currencySample(_ code: String) -> (text: String?, symbol: String?) {
+        var symbol = ChAndroidText()
+        let sample = ch_android_intl_currency_sample(handle, code, &symbol)
+        return (IntlHost.text(sample), IntlHost.text(symbol))
+    }
+
+    /// The date pattern of the locale for a template, for example `j`.
+    func datePattern(template: String) -> String? { IntlHost.text(ch_android_intl_date_pattern_from_template(handle, template)) }
+
+    /// -1, 0, or 1.
+    func compare(_ a: String, _ b: String, _ options: IntlHost.CompareOptions) -> Int {
+        var a = a, b = b
+        return a.withUTF8 { a in
+            b.withUTF8 { b in
+                a.withMemoryRebound(to: CChar.self) { a in
+                    b.withMemoryRebound(to: CChar.self) { b in
+                        Int(ch_android_intl_compare(handle, a.baseAddress, a.count, b.baseAddress, b.count, options.rawValue))
                     }
                 }
             }
@@ -312,6 +423,36 @@ final class IntlDateFormatter {
     var pattern: String? { IntlHost.text(ch_intl_date_formatter_pattern(object.handle)) }
 
     func string(secondsSince1970 seconds: Double) -> String { IntlHost.text(ch_intl_date_format(object.handle, seconds)) ?? "" }
+    #elseif os(Android)
+    private let object: IntlHost.Object
+
+    /// The time zone is an offset when `offset` is not nil. The formatter uses the two styles when `template` is nil.
+    init(
+        locale: IntlLocale, calendar: String, timeZone: String, offset: Int?,
+        template: String?, dateStyle: IntlHost.DateStyle, timeStyle: IntlHost.DateStyle
+    ) {
+        func style(_ style: IntlHost.DateStyle) -> Int32 {
+            let value = switch style {
+            case .none: CH_ANDROID_INTL_STYLE_NONE
+            case .short: CH_ANDROID_INTL_STYLE_SHORT
+            case .medium: CH_ANDROID_INTL_STYLE_MEDIUM
+            case .long: CH_ANDROID_INTL_STYLE_LONG
+            case .full: CH_ANDROID_INTL_STYLE_FULL
+            }
+            return Int32(value)
+        }
+        object = IntlHost.Object(ch_android_intl_date_formatter_create(
+            locale.object.handle, calendar, offset == nil ? timeZone : nil, Int32(offset ?? 0), template, style(dateStyle), style(timeStyle)
+        ))
+    }
+
+    private init(_ source: IntlDateFormatter, pattern: String) {
+        object = IntlHost.Object(ch_android_intl_date_formatter_for_pattern(source.object.handle, pattern))
+    }
+
+    var pattern: String? { IntlHost.text(ch_android_intl_date_formatter_pattern(object.handle)) }
+
+    func string(secondsSince1970 seconds: Double) -> String { IntlHost.text(ch_android_intl_date_format(object.handle, seconds)) ?? "" }
     #else
     private let formatter = DateFormatter()
 
@@ -357,22 +498,32 @@ final class IntlDateFormatter {
     #endif
 }
 
-#if canImport(Darwin)
+#if canImport(Darwin) || os(Android)
 /// A formatter for texts such as "in 2 days".
 final class IntlRelativeFormatter {
     private let object: IntlHost.Object
 
     /// `usesNames` allows texts without a number, such as "yesterday".
     init(locale: IntlLocale, usesNames: Bool, style: String) {
+        #if canImport(Darwin)
         let units = switch style {
         case "short": CH_INTL_UNITS_SHORT
         case "narrow": CH_INTL_UNITS_ABBREVIATED
         default: CH_INTL_UNITS_FULL
         }
         object = IntlHost.Object(ch_intl_relative_formatter_create(locale.object.handle, usesNames ? 1 : 0, Int32(units)))
+        #else
+        let units = switch style {
+        case "short": CH_ANDROID_INTL_UNITS_SHORT
+        case "narrow": CH_ANDROID_INTL_UNITS_ABBREVIATED
+        default: CH_ANDROID_INTL_UNITS_FULL
+        }
+        object = IntlHost.Object(ch_android_intl_relative_formatter_create(locale.object.handle, usesNames ? 1 : 0, Int32(units)))
+        #endif
     }
 
     func string(_ value: Int, _ unit: IntlHost.RelativeUnit) -> String {
+        #if canImport(Darwin)
         let unit = switch unit {
         case .year: CH_INTL_UNIT_YEAR
         case .month: CH_INTL_UNIT_MONTH
@@ -383,6 +534,18 @@ final class IntlRelativeFormatter {
         case .second: CH_INTL_UNIT_SECOND
         }
         return IntlHost.text(ch_intl_relative_format(object.handle, Int32(unit), Int64(value))) ?? ""
+        #else
+        let unit = switch unit {
+        case .year: CH_ANDROID_INTL_UNIT_YEAR
+        case .month: CH_ANDROID_INTL_UNIT_MONTH
+        case .week: CH_ANDROID_INTL_UNIT_WEEK
+        case .day: CH_ANDROID_INTL_UNIT_DAY
+        case .hour: CH_ANDROID_INTL_UNIT_HOUR
+        case .minute: CH_ANDROID_INTL_UNIT_MINUTE
+        case .second: CH_ANDROID_INTL_UNIT_SECOND
+        }
+        return IntlHost.text(ch_android_intl_relative_format(object.handle, Int32(unit), Int64(value))) ?? ""
+        #endif
     }
 }
 
@@ -394,22 +557,56 @@ struct IntlTextBreaks {
 
     init(_ string: String) {
         var string = string, count = 0
+        #if canImport(Darwin)
         object = IntlHost.Object(string.withUTF8 { bytes in
             bytes.withMemoryRebound(to: CChar.self) { ch_intl_string_create($0.baseAddress, $0.count, &count) }
         })
+        #else
+        object = IntlHost.Object(string.withUTF8 { bytes in
+            bytes.withMemoryRebound(to: CChar.self) { ch_android_intl_string_create($0.baseAddress, $0.count, &count) }
+        })
+        #endif
         self.count = count
     }
 
     private func ranges(in range: Range<Int>, _ kind: Int) -> [Range<Int>] {
         var ranges: [Range<Int>] = []
+        #if canImport(Darwin)
         ch_intl_segments(object.handle, range.lowerBound, range.count, Int32(kind)) { start, count in ranges.append(start..<(start + count)) }
+        #else
+        withUnsafeMutablePointer(to: &ranges) { ctx in
+            ch_android_intl_segments(object.handle, range.lowerBound, range.count, Int32(kind), { start, count, raw in
+                guard let raw else { return }
+                let list = raw.assumingMemoryBound(to: [Range<Int>].self)
+                list.pointee.append(start..<(start + count))
+            }, ctx)
+        }
+        #endif
         return ranges
     }
 
     /// The parts of a range of UTF-16 units.
-    func characters(in range: Range<Int>) -> [Range<Int>] { ranges(in: range, CH_INTL_GRAPHEMES) }
+    func characters(in range: Range<Int>) -> [Range<Int>] {
+        #if canImport(Darwin)
+        ranges(in: range, CH_INTL_GRAPHEMES)
+        #else
+        ranges(in: range, Int(CH_ANDROID_INTL_GRAPHEMES))
+        #endif
+    }
     /// These parts do not contain the characters between two words.
-    var words: [Range<Int>] { ranges(in: 0..<count, CH_INTL_WORDS) }
-    var sentences: [Range<Int>] { ranges(in: 0..<count, CH_INTL_SENTENCES) }
+    var words: [Range<Int>] {
+        #if canImport(Darwin)
+        ranges(in: 0..<count, CH_INTL_WORDS)
+        #else
+        ranges(in: 0..<count, Int(CH_ANDROID_INTL_WORDS))
+        #endif
+    }
+    var sentences: [Range<Int>] {
+        #if canImport(Darwin)
+        ranges(in: 0..<count, CH_INTL_SENTENCES)
+        #else
+        ranges(in: 0..<count, Int(CH_ANDROID_INTL_SENTENCES))
+        #endif
+    }
 }
 #endif

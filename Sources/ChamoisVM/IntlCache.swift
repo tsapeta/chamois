@@ -60,7 +60,7 @@ final class IntlCache {
     private var dateFormatters = RecentResults<IntlDateTimeFormatData, IntlDateFormatter>(limit: 8)
     private var hourCycles = RecentResults<String, Bool>(limit: 8)
 
-    #if canImport(Darwin)
+    #if canImport(Darwin) || os(Android)
     struct RelativeKey: Equatable {
         let locale: String
         let numeric: String

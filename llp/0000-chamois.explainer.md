@@ -10,7 +10,7 @@
 
 ## Overview
 
-Chamois is a Swift-native JavaScript and TypeScript engine that is designed to run without a JIT, targeting Swift 6 on macOS 14+, iOS 17+, Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`) with zero external SwiftPM dependencies.
+Chamois is a Swift-native JavaScript and TypeScript engine that is designed to run without a JIT, targeting Swift 6 on macOS 14+, iOS 17+, Android (API 24+, `arm64`/`x64`), Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`) with zero external SwiftPM dependencies.
 
 It combines four layers:
 - Ahead-of-time register bytecode (`.chbc` v4, file-mapped, with code that the VM decodes at the first call)
@@ -56,7 +56,7 @@ Source positions are a per-function table (`SourcePositionTable`, [LLP 0001](./0
 
 ### Zero external SwiftPM dependencies
 
-Chamois links no C++ runtime, no bundled ICU tables, and no external Swift packages. On Apple platforms, ECMA-402 `Intl`, `fetch`, and TLS use the public frameworks of the system, which load at the first use ([LLP 0006](./0006-snapshots-checkpoints-and-bundling.spec.md#start-without-foundation)), and the ICU of the system (`libicucore`) runs some patterns and domain names. Linux and Windows use the Foundation of the Swift toolchain. Pure-C SHA-1/256/384/512 and POSIX/WinSock2 TCP sockets live in `CChamoisABI/Platform.c` so `crypto.subtle` and the CDP inspector work identically without `CryptoKit` or third-party packages.
+Chamois links no C++ runtime, no bundled ICU tables, and no external Swift packages. On Apple platforms, ECMA-402 `Intl`, `fetch`, and TLS use the public frameworks of the system, which load at the first use ([LLP 0006](./0006-snapshots-checkpoints-and-bundling.spec.md#start-without-foundation)), and the ICU of the system (`libicucore`) runs some patterns and domain names. On Android (API 24+), ECMA-402 `Intl`, `String.prototype.normalize`, ICU `RegExp`, UTS #46 domain names, and `fetch` call public Android SDK classes (`android.icu.*`, `java.util.regex.Pattern`, `java.net.HttpURLConnection`, `java.util.Locale`) through JNI in `CChamoisABI` without linking Foundation or bundled ICU data, with an NDK `libicu.so` / `tzdata` fallback when running standalone without a JVM. Linux and Windows use the Foundation of the Swift toolchain. Pure-C SHA-1/256/384/512 and POSIX/WinSock2 TCP sockets live in `CChamoisABI/Platform.c` so `crypto.subtle` and the CDP inspector work identically without `CryptoKit` or third-party packages.
 
 ### Release-only unchecked exclusivity
 

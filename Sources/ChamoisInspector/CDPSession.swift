@@ -1401,7 +1401,7 @@ public final class CDPSession: @unchecked Sendable {
     /// original files with it. Only comments and empty lines can come after it.
     private static func sourceMapURL(_ lines: [Substring]) -> String? {
         for line in lines.reversed() {
-            let text = line.trimmingPrefix(while: \.isWhitespace)
+            let text = line.drop(while: \.isWhitespace)
             if text.isEmpty { continue }
             guard text.hasPrefix("//") else { return nil }
             for mark in ["//# sourceMappingURL=", "//@ sourceMappingURL="] where text.hasPrefix(mark) {

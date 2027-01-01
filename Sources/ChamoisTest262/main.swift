@@ -1,8 +1,8 @@
 import CChamoisABI
 import Chamois
+@_spi(ChamoisInternal) import ChamoisCore
 @_spi(ChamoisInternal) import ChamoisVM
 import Dispatch
-import Foundation
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -32,7 +32,7 @@ let nurseryKBOverride: Int? = {
     let args = CommandLine.arguments
     guard let i = args.firstIndex(of: "--nursery-kb") else { return nil }
     guard i + 1 < args.count, let kb = Int(args[i + 1]), kb >= 4, kb <= 1_048_576 else {
-        FileHandle.standardError.write(Data("Error: --nursery-kb needs a number of KiB from 4 to 1048576\n".utf8))
+        HostOutput.writeToStandardError("Error: --nursery-kb needs a number of KiB from 4 to 1048576\n")
         exit(2)
     }
     return kb
@@ -48,7 +48,7 @@ enum TestVMSource: String {
         let args = CommandLine.arguments
         guard let i = args.firstIndex(of: "--vm") else { return .new }
         guard i + 1 < args.count, let source = TestVMSource(rawValue: args[i + 1]) else {
-            FileHandle.standardError.write(Data("Error: --vm needs new, fork, or snapshot\n".utf8))
+            HostOutput.writeToStandardError("Error: --vm needs new, fork, or snapshot\n")
             exit(2)
         }
         return source
@@ -112,45 +112,50 @@ struct Test262Metadata {
 
 func parseFrontmatter(_ src: String) -> Test262Metadata {
     var meta = Test262Metadata()
-    guard let startRange = src.range(of: "/*---"),
-          let endRange = src.range(of: "---*/", range: startRange.upperBound..<src.endIndex) else {
+    let partsAfterStart = src.splitText("/*---")
+    guard partsAfterStart.count >= 2 else {
         return meta
     }
-    let yaml = src[startRange.upperBound..<endRange.lowerBound]
-        .replacingOccurrences(of: "\r\n", with: "\n")
-        .replacingOccurrences(of: "\r", with: "\n")
+    let afterStart = partsAfterStart.dropFirst().joined(separator: "/*---")
+    let partsBeforeEnd = afterStart.splitText("---*/")
+    guard partsBeforeEnd.count >= 2 else {
+        return meta
+    }
+    let yaml = partsBeforeEnd[0]
+        .replacingText("\r\n", with: "\n")
+        .replacingText("\r", with: "\n")
     var inSection: String? = nil
     for rawLine in yaml.split(separator: "\n", omittingEmptySubsequences: false) {
-        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        let trimmed = rawLine.trimmedSpaces()
         if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
         let isIndented = rawLine.first == " " || rawLine.first == "\t"
 
         if !isIndented {
             inSection = nil
             if trimmed.hasPrefix("includes:") {
-                let rest = trimmed.dropFirst("includes:".count).trimmingCharacters(in: .whitespaces)
+                let rest = trimmed.dropFirst("includes:".count).trimmedSpaces()
                 if rest.hasPrefix("[") && rest.hasSuffix("]") {
                     let inner = rest.dropFirst().dropLast()
-                    meta.includes = inner.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                    meta.includes = inner.split(separator: ",").map { $0.trimmedSpacesAndLines() }.filter { !$0.isEmpty }
                 } else {
                     inSection = "includes"
                 }
             } else if trimmed.hasPrefix("flags:") {
-                let rest = trimmed.dropFirst("flags:".count).trimmingCharacters(in: .whitespaces)
+                let rest = trimmed.dropFirst("flags:".count).trimmedSpaces()
                 if rest.hasPrefix("[") && rest.hasSuffix("]") {
                     let inner = rest.dropFirst().dropLast()
                     for item in inner.split(separator: ",") {
-                        let s = item.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let s = item.trimmedSpacesAndLines()
                         if !s.isEmpty { meta.flags.insert(s) }
                     }
                 } else {
                     inSection = "flags"
                 }
             } else if trimmed.hasPrefix("features:") {
-                let rest = trimmed.dropFirst("features:".count).trimmingCharacters(in: .whitespaces)
+                let rest = trimmed.dropFirst("features:".count).trimmedSpaces()
                 if rest.hasPrefix("[") && rest.hasSuffix("]") {
                     let inner = rest.dropFirst().dropLast()
-                    meta.features = inner.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                    meta.features = inner.split(separator: ",").map { $0.trimmedSpacesAndLines() }.filter { !$0.isEmpty }
                 } else {
                     inSection = "features"
                 }
@@ -159,19 +164,19 @@ func parseFrontmatter(_ src: String) -> Test262Metadata {
             }
         } else if let sec = inSection {
             if sec == "includes", trimmed.hasPrefix("-") {
-                let v = trimmed.dropFirst().trimmingCharacters(in: .whitespaces)
+                let v = trimmed.dropFirst().trimmedSpaces()
                 if !v.isEmpty { meta.includes.append(v) }
             } else if sec == "flags", trimmed.hasPrefix("-") {
-                let v = trimmed.dropFirst().trimmingCharacters(in: .whitespaces)
+                let v = trimmed.dropFirst().trimmedSpaces()
                 if !v.isEmpty { meta.flags.insert(v) }
             } else if sec == "features", trimmed.hasPrefix("-") {
-                let v = trimmed.dropFirst().trimmingCharacters(in: .whitespaces)
+                let v = trimmed.dropFirst().trimmedSpaces()
                 if !v.isEmpty { meta.features.append(v) }
             } else if sec == "negative" {
                 if trimmed.hasPrefix("phase:") {
-                    meta.negativePhase = trimmed.dropFirst("phase:".count).trimmingCharacters(in: .whitespaces)
+                    meta.negativePhase = trimmed.dropFirst("phase:".count).trimmedSpaces()
                 } else if trimmed.hasPrefix("type:") {
-                    meta.negativeType = trimmed.dropFirst("type:".count).trimmingCharacters(in: .whitespaces)
+                    meta.negativeType = trimmed.dropFirst("type:".count).trimmedSpaces()
                 }
             }
         }
@@ -266,7 +271,7 @@ final class Test262TimerQueue {
 }
 
 final class Test262AgentCoordinator: @unchecked Sendable {
-    private let cond = NSCondition()
+    private let cond = HostCondition()
     private let group = DispatchGroup()
     private var broadcastGen: Int = 0
     private var broadcastBox: ExternalBufferBox? = nil
@@ -369,7 +374,7 @@ final class Test262AgentCoordinator: @unchecked Sendable {
         group.enter()
 
         let coord = self
-        let thread = Thread {
+        HostThread.start(name: "test262.agent", stackBytes: 4 * 1024 * 1024) {
             var abortToken: Int? = nil
             defer {
                 coord.workerDidFinish(token: abortToken)
@@ -419,10 +424,6 @@ final class Test262AgentCoordinator: @unchecked Sendable {
                 // Worker script errors do not crash the host runner
             }
         }
-        #if canImport(Darwin)
-        thread.stackSize = 4 * 1024 * 1024
-        #endif
-        thread.start()
     }
 }
 
@@ -712,12 +713,10 @@ final class Test262ModuleLoader {
         if specifier == "<module source>" {
             return "<module source>"
         }
-        if specifier.hasPrefix("/") {
-            return URL(fileURLWithPath: specifier).standardizedFileURL.path
+        if HostPath.isAbsolute(specifier) {
+            return HostPath.resolve(specifier)
         }
-        let refURL = URL(fileURLWithPath: referrer)
-        let dirURL = refURL.deletingLastPathComponent()
-        return dirURL.appendingPathComponent(specifier).standardizedFileURL.path
+        return HostPath.resolve(specifier, in: HostPath.directory(of: referrer))
     }
 
     private func moduleTypeFromAttributes(_ attrs: [String: String]) throws -> String {
@@ -763,14 +762,14 @@ final class Test262ModuleLoader {
             states[cacheKey] = st
             return st
         }
-        let canonicalPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        let canonicalPath = HostPath.resolve(path)
         let cacheKey = moduleType == "js" ? canonicalPath : "\(moduleType):\(canonicalPath)"
         if let existing = states[cacheKey] {
             return existing
         }
         let path = canonicalPath
         if moduleType == "bytes" {
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+            guard let data = try? HostFiles.read(path) else {
                 throw VMError.jsException("Error: Cannot find module '\(path)'")
             }
             let ab = try vm.allocArrayBuffer(byteLength: data.count, isImmutable: true)
@@ -781,8 +780,7 @@ final class Test262ModuleLoader {
                 let u8CtorPin = vm.pinRoot(u8Ctor)
                 defer { vm.unpinRoot(u8CtorPin) }
                 // Populate immutable backing before exposing via Uint8Array
-                let tmpAb = try data.withUnsafeBytes { rawBuf -> JSValue in
-                    let u8Ptr = rawBuf.bindMemory(to: UInt8.self)
+                let tmpAb = try data.withUnsafeBufferPointer { u8Ptr -> JSValue in
                     return try vm.allocArrayBuffer(copying: u8Ptr)
                 }
                 let tmpPin = vm.pinRoot(tmpAb)
@@ -838,7 +836,7 @@ final class Test262ModuleLoader {
                 return st
             }
         }
-        guard let src = try? String(contentsOfFile: path, encoding: .utf8) else {
+        guard let src = try? HostFiles.readText(path) else {
             throw VMError.jsException("Error: Cannot find module '\(path)'")
         }
         if moduleType == "json" || moduleType == "text" {
@@ -1463,7 +1461,7 @@ func runSingleTest(
     useJIT: Bool,
     fuelLimit: Int64
 ) -> TestOutcome {
-    guard let src = try? String(contentsOfFile: path, encoding: .utf8) else {
+    guard let src = try? HostFiles.readText(path) else {
         return .fail("IOError: failed to read file")
     }
     let meta = parseFrontmatter(src)
@@ -1589,7 +1587,7 @@ func runSingleTest(
                 _ = try vm.performPromiseThen(vm.getRoot(modPin), onFulfilled: .undefined, onRejected: vm.getRoot(rejPin))
             }
         } else if let bc {
-            let canonicalPath = URL(fileURLWithPath: path).standardizedFileURL.path
+            let canonicalPath = HostPath.resolve(path)
             // Linked AOT code attaches only to file-mapped modules.
             let loaded = try loadTestCode(bc, sourceURL: canonicalPath, mapped: linkedAOT || mappedMode, on: vm)
             if useAOT {
@@ -1660,13 +1658,15 @@ func runSingleTest(
 func normalizeReason(_ msg: String) -> String {
     // Group similar parse/runtime errors by stripping line/col numbers and test-specific payloads
     if msg.hasPrefix("CompileError: ParseError(") {
-        if let close = msg.range(of: "): ") {
-            return "ParseError: " + String(msg[close.upperBound...])
+        let parts = msg.splitText("): ")
+        if parts.count >= 2 {
+            return "ParseError: " + parts.dropFirst().joined(separator: "): ")
         }
     }
     if msg.hasPrefix("CompileError: LexError(") {
-        if let close = msg.range(of: "): ") {
-            return "LexError: " + String(msg[close.upperBound...])
+        let parts = msg.splitText("): ")
+        if parts.count >= 2 {
+            return "LexError: " + parts.dropFirst().joined(separator: "): ")
         }
     }
     if msg.hasPrefix("VMError: JSException: ") {
@@ -1682,7 +1682,25 @@ func normalizeReason(_ msg: String) -> String {
 
 /// A test path with `/` separators on all platforms, so one expectation file serves all of them.
 func portableTestPath(_ rel: String) -> String {
-    rel.replacingOccurrences(of: "\\", with: "/")
+    rel.replacingText("\\", with: "/")
+}
+
+func rightPadInt(_ value: Int, width: Int) -> String {
+    let text = String(value)
+    return text.count >= width ? text : String(repeating: " ", count: width - text.count) + text
+}
+
+func collectJSFiles(in directory: String, relativePrefix: String, into out: inout [(full: String, rel: String)]) {
+    guard let entries = try? HostFiles.list(directory) else { return }
+    for name in entries {
+        let full = HostPath.join(directory, name)
+        let rel = relativePrefix.isEmpty ? name : "\(relativePrefix)/\(name)"
+        if HostFiles.isDirectory(full) {
+            collectJSFiles(in: full, relativePrefix: rel, into: &out)
+        } else if name.hasSuffix(".js"), !rel.contains("_FIXTURE") {
+            out.append((full, rel))
+        }
+    }
 }
 
 var test262Root = ".test262"
@@ -1757,27 +1775,26 @@ if suites.isEmpty {
 
 // An absolute root gives each module one path. With a relative root, a module that imports
 // itself gets a second path, and 28 module tests fail.
-test262Root = URL(fileURLWithPath: test262Root).standardizedFileURL.path
+test262Root = HostPath.resolve(test262Root)
 
-let fm = FileManager.default
-let harnessDir = (test262Root as NSString).appendingPathComponent("harness")
-guard fm.fileExists(atPath: harnessDir) else {
-    FileHandle.standardError.write(Data("Error: test262 not found at '\(test262Root)'. Run scripts/fetch-test262.sh first.\n".utf8))
+let harnessDir = HostPath.join(test262Root, "harness")
+guard HostFiles.exists(harnessDir) else {
+    HostOutput.writeToStandardError("Error: test262 not found at '\(test262Root)'. Run scripts/fetch-test262.sh first.\n")
     ChamoisPlatform.exitProcess(1)
 }
 
 var compiledHarness: [String: BytecodeModule] = [:]
-if let hFiles = try? fm.contentsOfDirectory(atPath: harnessDir) {
+if let hFiles = try? HostFiles.list(harnessDir) {
     for f in hFiles where f.hasSuffix(".js") {
-        let p = (harnessDir as NSString).appendingPathComponent(f)
-        if let txt = try? String(contentsOfFile: p, encoding: .utf8),
+        let p = HostPath.join(harnessDir, f)
+        if let txt = try? HostFiles.readText(p),
            let mod = try? JSCompiler.compile(txt, moduleName: "harness/\(f)", debugStatements: debugStatementsMode) {
             compiledHarness[f] = mod
         }
     }
 }
 
-let testBase = (test262Root as NSString).appendingPathComponent("test")
+let testBase = HostPath.join(test262Root, "test")
 let finalHarness = compiledHarness
 let finalUseAOT = useAOT
 let finalLinkedAOT = linkedAOT
@@ -1796,16 +1813,14 @@ var passedTests: Set<String> = []
 let tStart = ChamoisPlatform.monotonicNanoseconds()
 
 for suite in suites {
-    let suiteDir = (testBase as NSString).appendingPathComponent(suite)
+    let suiteDir = HostPath.join(testBase, suite)
+    var rawFiles: [(full: String, rel: String)] = []
+    collectJSFiles(in: suiteDir, relativePrefix: suite, into: &rawFiles)
     var files: [(full: String, rel: String)] = []
-    if let enumerator = fm.enumerator(atPath: suiteDir) {
-        for case let rel as String in enumerator {
-            guard rel.hasSuffix(".js"), !rel.contains("_FIXTURE") else { continue }
-            let fullRel = (suite as NSString).appendingPathComponent(rel)
-            if let filterSubstr, !fullRel.contains(filterSubstr) { continue }
-            if excludeSubstrs.contains(where: { fullRel.contains($0) }) { continue }
-            files.append(((suiteDir as NSString).appendingPathComponent(rel), fullRel))
-        }
+    for item in rawFiles {
+        if let filterSubstr, !item.rel.contains(filterSubstr) { continue }
+        if excludeSubstrs.contains(where: { item.rel.contains($0) }) { continue }
+        files.append(item)
     }
     files.sort { $0.rel < $1.rel }
 
@@ -1857,7 +1872,7 @@ for suite in suites {
     let executed = pass + fail
     let pct = executed > 0 ? (Double(pass) * 100.0 / Double(executed)) : 0.0
     let paddedSuite = suite.count >= 28 ? suite : suite + String(repeating: " ", count: 28 - suite.count)
-    print("\(paddedSuite)  \(String(format: "pass=%4d  fail=%4d  skip=%3d  (%.1f%% of %d)", pass, fail, skip, pct, executed))")
+    print("\(paddedSuite)  pass=\(rightPadInt(pass, width: 4))  fail=\(rightPadInt(fail, width: 4))  skip=\(rightPadInt(skip, width: 3))  (\(fixedText(pct, decimals: 1))% of \(executed))")
     grandTotal += count
     grandPass += pass
     grandSkip += skip
@@ -1867,13 +1882,12 @@ for suite in suites {
 let elapsedMs = Double(ChamoisPlatform.monotonicNanoseconds() - tStart) / 1_000_000.0
 let grandExec = grandPass + grandFail
 let grandPct = grandExec > 0 ? (Double(grandPass) * 100.0 / Double(grandExec)) : 0.0
-print(String(format: "TOTAL: pass=%d fail=%d skip=%d (%.1f%% of %d) in %.0f ms",
-             grandPass, grandFail, grandSkip, grandPct, grandExec, elapsedMs))
+print("TOTAL: pass=\(grandPass) fail=\(grandFail) skip=\(grandSkip) (\(fixedText(grandPct, decimals: 1))% of \(grandExec)) in \(fixedText(elapsedMs, decimals: 0)) ms")
 
 if showTopFailures > 0 && !globalReasons.isEmpty {
     print("\nTop failure reasons:")
     for (reason, cnt) in globalReasons.sorted(by: { $0.value > $1.value }).prefix(showTopFailures) {
-        print("  \(String(format: "%5d", cnt))  \(reason)")
+        print("  \(rightPadInt(cnt, width: 5))  \(reason)")
     }
 }
 
@@ -1891,23 +1905,23 @@ if let writeFailuresPath {
         + "# Update: swift run -c release chamois-test262 <suites> --write-failures <this file>\n"
     let body = failedTests.isEmpty ? "" : failedTests.joined(separator: "\n") + "\n"
     do {
-        try Data((header + body).utf8).write(to: URL(fileURLWithPath: writeFailuresPath))
+        try HostFiles.write(header + body, to: writeFailuresPath)
         print("\nWrote \(failedTests.count) failing test paths to \(writeFailuresPath)")
     } catch {
-        FileHandle.standardError.write(Data("Error: cannot write '\(writeFailuresPath)': \(error.localizedDescription)\n".utf8))
+        HostOutput.writeToStandardError("Error: cannot write '\(writeFailuresPath)': \(errorText(error))\n")
         ChamoisPlatform.exitProcess(1)
     }
 }
 
 if let expectFailuresPath {
-    guard let text = try? String(contentsOfFile: expectFailuresPath, encoding: .utf8) else {
-        FileHandle.standardError.write(Data("Error: cannot read '\(expectFailuresPath)'\n".utf8))
+    guard let text = try? HostFiles.readText(expectFailuresPath) else {
+        HostOutput.writeToStandardError("Error: cannot read '\(expectFailuresPath)'\n")
         ChamoisPlatform.exitProcess(1)
     }
     var expected: Set<String> = []
     for line in text.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" || $0 == "\r" }) {
         let entry = line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map {
-            $0.trimmingCharacters(in: .whitespaces)
+            $0.trimmedSpaces()
         } ?? ""
         if !entry.isEmpty { expected.insert(entry) }
     }
@@ -1918,7 +1932,7 @@ if let expectFailuresPath {
         for rel in nowPassing { print("  \(rel)") }
     }
     if grandExec == 0 {
-        FileHandle.standardError.write(Data("Error: no test ran\n".utf8))
+        HostOutput.writeToStandardError("Error: no test ran\n")
         ChamoisPlatform.exitProcess(1)
     }
     if !unexpected.isEmpty {

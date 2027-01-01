@@ -32,8 +32,8 @@ extern char **environ;
 #  endif
 #endif
 
-/* Apps on iOS cannot start other programs. */
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+/* Apps on iOS cannot start other programs, and bionic declares posix_spawn only from API 28. */
+#if (defined(__APPLE__) && TARGET_OS_IPHONE) || (defined(__ANDROID__) && __ANDROID_API__ < 28)
 #  define CH_HAVE_SPAWN 0
 #else
 #  define CH_HAVE_SPAWN 1

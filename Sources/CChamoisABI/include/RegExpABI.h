@@ -202,9 +202,10 @@ int32_t ch_re_has_match(
     int32_t max_steps
 );
 
-#if defined(__APPLE__)
-/* The RegExp engine of ICU in the system library, for the patterns that ch_re_compile refuses (RegExpICU.c). A handle keeps
- * the state of its last match, so only one thread at a time can use it. */
+#if defined(__APPLE__) || defined(__ANDROID__)
+/* The RegExp engine of ICU in the system library (Apple: libicucore in RegExpICU.c; Android: java.util.regex.Pattern in
+ * AndroidRegExp.c), for the patterns that ch_re_compile refuses. A handle keeps the state of its last match, so only one
+ * thread at a time can use it. */
 typedef struct ChIcuRegex ChIcuRegex;
 /* NULL when ICU does not accept the pattern. */
 ChIcuRegex *ch_icu_re_open(const uint16_t *pattern, int32_t length, int32_t ignoreCase, int32_t multiline);

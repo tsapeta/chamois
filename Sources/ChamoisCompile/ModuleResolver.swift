@@ -627,7 +627,7 @@ public final class ModuleResolver {
     }
 
     public static func containsCommonJSSyntax(_ source: String) -> Bool {
-        source.contains("module.exports") || source.contains("exports.") || source.contains("require(")
+        source.containsText("module.exports") || source.containsText("exports.") || source.containsText("require(")
     }
 
     // MARK: - Internals

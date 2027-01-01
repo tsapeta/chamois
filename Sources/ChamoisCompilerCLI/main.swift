@@ -1,6 +1,5 @@
 import ChamoisCompile
 @_spi(ChamoisInternal) import ChamoisCore
-import Foundation
 
 // chamoisc: compiles a JavaScript or TypeScript file (for example a React Native bundle) to a
 // `.chbc` bytecode file at build time, so the app loads bytecode instead of parsing and compiling at launch.
@@ -21,7 +20,7 @@ import Foundation
 // `function name() { [native code] }`. `--keep-source-text` puts the text into the file.
 
 func fail(_ message: String) -> Never {
-    FileHandle.standardError.write(Data("chamoisc: \(message)\n".utf8))
+    HostOutput.writeToStandardError("chamoisc: \(message)\n")
     ChamoisPlatform.exitProcess(1)
 }
 
@@ -82,22 +81,22 @@ guard let input, let output else { fail(usage) }
 
 let source: String
 do {
-    source = try String(contentsOfFile: input, encoding: .utf8)
+    source = try HostFiles.readText(input)
 } catch {
-    fail("cannot read \(input): \(error.localizedDescription)")
+    fail("cannot read \(input): \(errorText(error))")
 }
 let language: SourceLanguage = languageOverride ?? .infer(fromPath: input)
 do {
     let module = try JSCompiler.compile(source, moduleName: moduleName, language: language, jsx: jsxOptions)
     if let sourceMapPath {
         let map = module.sourceMapJSON(
-            file: URL(fileURLWithPath: output).lastPathComponent,
-            source: sourceName ?? URL(fileURLWithPath: input).lastPathComponent)
-        try Data(map.utf8).write(to: URL(fileURLWithPath: sourceMapPath))
+            file: HostPath.lastComponent(of: output),
+            source: sourceName ?? HostPath.lastComponent(of: input))
+        try HostFiles.write(map, to: sourceMapPath)
     }
     var shipped = stripDebug ? module.withoutSourcePositions() : module
     if !keepSourceText { shipped = shipped.withoutSourceText() }
-    try Data(functionHashes ? shipped.serialized() : shipped.serialized(functionHashes: [])).write(to: URL(fileURLWithPath: output))
+    try HostFiles.write(functionHashes ? shipped.serialized() : shipped.serialized(functionHashes: []), to: output)
 } catch {
     fail("\(input): \(error)")
 }

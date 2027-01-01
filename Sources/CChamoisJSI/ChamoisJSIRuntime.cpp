@@ -13,8 +13,8 @@
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <os/lock.h>
 #if defined(__APPLE__)
+#include <os/lock.h>
 #include <pthread.h>
 #endif
 #include <stdexcept>
@@ -34,6 +34,20 @@ namespace chamois::jsi {
 namespace fjsi = facebook::jsi;
 
 namespace {
+
+#if defined(__APPLE__)
+struct ChJsiLock {
+  os_unfair_lock inner = OS_UNFAIR_LOCK_INIT;
+  void lock() noexcept { os_unfair_lock_lock(&inner); }
+  void unlock() noexcept { os_unfair_lock_unlock(&inner); }
+};
+#else
+struct ChJsiLock {
+  std::mutex inner;
+  void lock() noexcept { inner.lock(); }
+  void unlock() noexcept { inner.unlock(); }
+};
+#endif
 
 constexpr uint32_t kHandleChunkSize = 256;
 constexpr uint32_t kMaxJsErrorDepth = 4;
@@ -262,9 +276,7 @@ class ChJsiHandlePool {
       : ops_(ops),
         swiftVm_(swiftVm),
         lockedAlloc_(lockedAlloc),
-        nurseryLimit_(nurseryLimit) {
-    lock_ = OS_UNFAIR_LOCK_INIT;
-  }
+        nurseryLimit_(nurseryLimit) {}
 
   bool lockedAlloc() const noexcept {
     return lockedAlloc_;
@@ -272,10 +284,10 @@ class ChJsiHandlePool {
 
   void pushBorrowedFrame(BorrowedFrame* frame) noexcept {
     if (__builtin_expect(lockedAlloc_, 0)) {
-      os_unfair_lock_lock(&lock_);
+      lock_.lock();
       frame->prev = borrowedTop_;
       borrowedTop_ = frame;
-      os_unfair_lock_unlock(&lock_);
+      lock_.unlock();
     } else {
       frame->prev = borrowedTop_;
       borrowedTop_ = frame;
@@ -284,24 +296,24 @@ class ChJsiHandlePool {
 
   void popBorrowedFrame(BorrowedFrame* frame) noexcept {
     if (__builtin_expect(lockedAlloc_, 0)) {
-      os_unfair_lock_lock(&lock_);
+      lock_.lock();
       borrowedTop_ = frame->prev;
-      os_unfair_lock_unlock(&lock_);
+      lock_.unlock();
     } else {
       borrowedTop_ = frame->prev;
     }
   }
 
   void setShuttingDown(bool v) noexcept {
-    os_unfair_lock_lock(&lock_);
+    lock_.lock();
     shuttingDown_.store(v, std::memory_order_release);
-    os_unfair_lock_unlock(&lock_);
+    lock_.unlock();
   }
 
   void detachRuntimeAndRelease() noexcept {
     bool deleteSelf = false;
     {
-      os_unfair_lock_lock(&lock_);
+      lock_.lock();
       shuttingDown_.store(true, std::memory_order_release);
       ops_ = nullptr;
       swiftVm_ = nullptr;
@@ -315,7 +327,7 @@ class ChJsiHandlePool {
       if (liveSlots_ == 0) {
         deleteSelf = true;
       }
-      os_unfair_lock_unlock(&lock_);
+      lock_.unlock();
     }
     if (deleteSelf) {
       delete this;
@@ -382,7 +394,7 @@ class ChJsiHandlePool {
       uint8_t isMajor,
       ChJsiRootSlotVisitFn visitSlot) noexcept {
     auto* self = static_cast<ChJsiHandlePool*>(poolPtr);
-    os_unfair_lock_lock(&self->lock_);
+    self->lock_.lock();
     const uint32_t nurseryLimit = self->nurseryLimit_;
     // Visit stack-borrowed handles from active JSI callback frames.
     for (BorrowedFrame* f = self->borrowedTop_; f != nullptr; f = f->prev) {
@@ -439,7 +451,7 @@ class ChJsiHandlePool {
         }
       }
     }
-    os_unfair_lock_unlock(&self->lock_);
+    self->lock_.unlock();
   }
 
  private:
@@ -454,12 +466,12 @@ class ChJsiHandlePool {
   void releaseSlotLocked(ChJsiHandle* h) noexcept {
     bool deleteSelf = false;
     {
-      os_unfair_lock_lock(&lock_);
+      lock_.lock();
       finishOne(h);
       if (liveSlots_ == 0 && runtimeDestroyed_) {
         deleteSelf = true;
       }
-      os_unfair_lock_unlock(&lock_);
+      lock_.unlock();
     }
     if (deleteSelf) {
       delete this;
@@ -495,7 +507,7 @@ class ChJsiHandlePool {
 
   CH_NOINLINE ChJsiHandle* allocSlotSlow(HandleKind kind, uint64_t rawVal) {
     if (__builtin_expect(lockedAlloc_, 0)) {
-      os_unfair_lock_lock(&lock_);
+      lock_.lock();
     }
     if (__builtin_expect(free_ == nullptr, 0)) {
       free_ = released_.exchange(nullptr, std::memory_order_acquire);
@@ -522,12 +534,12 @@ class ChJsiHandlePool {
           chunkHasYoung_.push_back(0);
         }
       } else {
-        os_unfair_lock_lock(&lock_);
+        lock_.lock();
         chunks_.push_back(std::move(chunk));
         if (newChunkIndex < 65535u) {
           chunkHasYoung_.push_back(0);
         }
-        os_unfair_lock_unlock(&lock_);
+        lock_.unlock();
       }
     }
     ChJsiHandle* slot = free_;
@@ -557,7 +569,7 @@ class ChJsiHandlePool {
         1,
         lockedAlloc_ ? std::memory_order_release : std::memory_order_relaxed);
     if (__builtin_expect(lockedAlloc_, 0)) {
-      os_unfair_lock_unlock(&lock_);
+      lock_.unlock();
     }
     if (__builtin_expect(weakReleased, 0)) {
       releaseWeak(weakPacked);
@@ -574,7 +586,7 @@ class ChJsiHandlePool {
   bool runtimeDestroyed_ = false;
   bool overflowChunksHaveYoung_ = false;
   uint32_t liveSlots_ = 0;
-  os_unfair_lock lock_;
+  ChJsiLock lock_;
   std::atomic<ChJsiHandle*> released_{nullptr};
   // Slots ready for allocation: new ones (kind Free) and released ones (kind not Free).
   ChJsiHandle* free_ = nullptr;

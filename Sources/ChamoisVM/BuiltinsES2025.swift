@@ -2402,7 +2402,7 @@ extension JSVM {
                     try define("filename", path)
                     try define("dirname", HostPath.directory(of: path))
                 }
-            } else if modName.contains("://") {
+            } else if modName.containsText("://") {
                 try define("url", modName)
             }
 

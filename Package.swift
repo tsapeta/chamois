@@ -6,17 +6,26 @@ let enableJSI = ProcessInfo.processInfo.environment["CHAMOIS_ENABLE_JSI"] == "1"
 // Opt-in unsafe release flags (used by Chamois's own release CLI/benchmark builds).
 // Kept off by default so downstream SwiftPM / Xcode packages can depend on Chamois by semver tag (`from: "0.3.0"`).
 let enableFastBuild = ProcessInfo.processInfo.environment["CHAMOIS_FAST_BUILD"] == "1"
-// The engine for React Native apps as one static library with a C interface (`scripts/build-apple-engine.sh`).
+// The engine for React Native apps as one static library with a C interface (`scripts/build-apple-engine.sh`,
+// `scripts/build-android-engine.sh`).
 let buildsAppleEngine = ProcessInfo.processInfo.environment["CHAMOIS_APPLE_ENGINE"] == "1"
+let buildsAndroidEngine = ProcessInfo.processInfo.environment["CHAMOIS_ANDROID_ENGINE"] == "1"
+let buildsEngine = buildsAppleEngine || buildsAndroidEngine
 // Override with CHAMOIS_RN_JSI_PATH when building ChamoisJSI against a local React Native checkout.
 let rnJsiPath = ProcessInfo.processInfo.environment["CHAMOIS_RN_JSI_PATH"]
     ?? "../react-native/packages/react-native/ReactCommon/jsi"
+
+// Android never links Foundation or bundled ICU data (`LLP 0006#start-without-foundation`).
+// Defining this with `.define` uses no `unsafeFlags`, so semver SwiftPM consumers stay unaffected.
+let platformSwiftSettings: [SwiftSetting] = [
+    .define("CHAMOIS_NO_FOUNDATION_API", .when(platforms: [.android])),
+]
 
 // Release CLI/benchmark builds (`CHAMOIS_FAST_BUILD=1`) skip Swift's dynamic exclusivity checks
 // (`swift_beginAccess`). Debug builds, `swift test`, and default SwiftPM tag consumers keep
 // standard safe flags with zero `unsafeFlags`.
 // @ref LLP 0000#release-only-unchecked-exclusivity -- Release skips dynamic exclusivity checks under CHAMOIS_FAST_BUILD=1; Debug/tests and semver consumers stay unsafeFlags-free
-let runtimeSwiftSettings: [SwiftSetting] = enableFastBuild
+let runtimeSwiftSettings: [SwiftSetting] = platformSwiftSettings + (enableFastBuild
     ? [
         .unsafeFlags(["-enforce-exclusivity=unchecked"], .when(configuration: .release)),
         // @ref LLP 0006#program-start -- Programs of these builds start without Foundation, so the public API with its types is not there
@@ -24,26 +33,31 @@ let runtimeSwiftSettings: [SwiftSetting] = enableFastBuild
         // The linker can remove public Swift symbols that the program does not use.
         .unsafeFlags(
             ["-Xfrontend", "-internalize-at-link", "-Xfrontend", "-disable-force-load-symbols"],
-            .when(platforms: [.macOS], configuration: .release)),
+            .when(platforms: [.macOS, .android], configuration: .release)),
+        // ELF linkers need per-function sections so `--gc-sections` dead-strips unused Swift functions.
+        .unsafeFlags(
+            ["-Xfrontend", "-function-sections"],
+            .when(platforms: [.android], configuration: .release)),
     ]
-    : []
+    : [])
 
 // The engine library shows only its C interface, and the linker of the app removes the code that the app does not use.
 // Without `-internalize-at-link`, each public Swift symbol has the mark "no dead strip" and stays in the app with all code
 // that it calls. The library has no metadata for reflection, so each value that the engine prints needs a `description`.
 // @ref LLP 0008#size-of-the-library -- what these flags save, and why each error type has a description
-let engineSwiftSettings: [SwiftSetting] = buildsAppleEngine
+let engineSwiftSettings: [SwiftSetting] = buildsEngine
     ? [
         .define("CHAMOIS_NO_FOUNDATION_API"),
         .unsafeFlags(
             ["-internalize-at-link", "-disable-force-load-symbols", "-disable-reflection-metadata", "-mergeable-traps"]
                 .flatMap { ["-Xfrontend", $0] }),
+        .unsafeFlags(["-Xfrontend", "-function-sections"], .when(platforms: [.android])),
     ]
     : []
 
 // The parts of the engine library that are not in the hot paths of an app: smaller code in place of faster code.
 let coldSwiftSettings: [SwiftSetting] =
-    runtimeSwiftSettings + engineSwiftSettings + (buildsAppleEngine ? [.unsafeFlags(["-Osize"])] : [])
+    runtimeSwiftSettings + engineSwiftSettings + (buildsEngine ? [.unsafeFlags(["-Osize"])] : [])
 
 let cAbiSettings: [CSetting] = [
     .define("_CRT_SECURE_NO_WARNINGS", .when(platforms: [.windows])),
@@ -52,6 +66,7 @@ let cAbiSettings: [CSetting] = [
 ] + (enableFastBuild ? [
     // @ref LLP 0001#ieee-754-determinism -- DispatchABI.h already sets `#pragma STDC FP_CONTRACT OFF`; CHAMOIS_FAST_BUILD adds -O3 + explicit flags
     .unsafeFlags(["-O3", "-ffp-contract=off", "-fno-fast-math"]),
+    .unsafeFlags(["-ffunction-sections", "-fdata-sections"], .when(platforms: [.android], configuration: .release)),
 ] : [])
 
 let cliLinkerSettings: [LinkerSetting] = enableFastBuild
@@ -89,6 +104,7 @@ var targets: [Target] = [
         cSettings: cAbiSettings,
         linkerSettings: [
             .linkedLibrary("m", .when(platforms: [.linux, .android])),
+            .linkedLibrary("dl", .when(platforms: [.android])),
             // RegExpICU.c and Domain.c.
             .linkedLibrary("icucore", .when(platforms: [.macOS, .macCatalyst, .iOS, .tvOS, .watchOS, .visionOS])),
             // Brotli.c.
@@ -157,7 +173,8 @@ var targets: [Target] = [
     ),
     .executableTarget(
         name: "ChamoisTest262",
-        dependencies: ["CChamoisABI", "ChamoisVM", "Chamois"]
+        dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM", "Chamois"],
+        swiftSettings: runtimeSwiftSettings
     ),
     .executableTarget(
         name: "ChamoisCompilerCLI",
@@ -174,10 +191,10 @@ var targets: [Target] = [
     ),
 ]
 
-if buildsAppleEngine {
+if buildsEngine {
     products.append(.library(name: "ChamoisEngine", type: .static, targets: ["ChamoisJSI"]))
 }
-if enableJSI || buildsAppleEngine {
+if enableJSI || buildsEngine {
     targets.append(
         .target(
             name: "ChamoisJSI",
@@ -197,6 +214,7 @@ if enableJSI {
             publicHeadersPath: "include",
             cxxSettings: [
                 .unsafeFlags(["-std=c++20", "-I\(rnJsiPath)"]),
+                .unsafeFlags(["-fno-cxx-modules"], .when(platforms: [.android])),
             ]
         ),
         .executableTarget(
@@ -208,6 +226,7 @@ if enableJSI {
                     "-std=c++20",
                     "-I\(rnJsiPath)",
                 ]),
+                .unsafeFlags(["-fno-cxx-modules"], .when(platforms: [.android])),
             ]
         ),
     ])

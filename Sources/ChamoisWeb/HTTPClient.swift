@@ -1,7 +1,7 @@
-// @ref LLP 0006#program-start -- On Apple platforms, only the functions of AppleFetch.m use Foundation
+// @ref LLP 0006#program-start -- Apple loads Foundation lazily via AppleFetch.m; Android uses java.net.HttpURLConnection via JNI
 import CChamoisABI
 @_spi(ChamoisInternal) import ChamoisCore
-#if !canImport(Darwin)
+#if !canImport(Darwin) && !os(Android)
 import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
@@ -54,6 +54,27 @@ final class HTTPTask: Sendable {
     deinit { ch_apple_release(handle) }
 
     func cancel() { ch_http_cancel(handle) }
+    #elseif os(Android)
+    private nonisolated(unsafe) let handle: UnsafeMutableRawPointer
+    fileprivate init(_ handle: UnsafeMutableRawPointer) { self.handle = handle }
+    deinit { ch_android_release(handle) }
+
+    func cancel() { ch_android_http_cancel(handle) }
+
+    private final class AndroidHTTPHandlers: @unchecked Sendable {
+        let onResponse: @Sendable (HTTPResponseHead) -> Void
+        let onData: @Sendable ([UInt8]) -> Void
+        let onEnd: @Sendable (String?) -> Void
+        init(
+            onResponse: @escaping @Sendable (HTTPResponseHead) -> Void,
+            onData: @escaping @Sendable ([UInt8]) -> Void,
+            onEnd: @escaping @Sendable (String?) -> Void
+        ) {
+            self.onResponse = onResponse
+            self.onData = onData
+            self.onEnd = onEnd
+        }
+    }
     #else
     private let task: URLSessionTask
     fileprivate init(_ task: URLSessionTask) { self.task = task }
@@ -78,7 +99,7 @@ final class HTTPTask: Sendable {
 
     /// The session that `start` needs for a `URLSession` of the host.
     static func session(for session: AnyObject) -> AnyObject {
-        #if canImport(Darwin)
+        #if canImport(Darwin) || os(Android)
         return session
         #else
         return (session as? URLSession).map(withoutCache) ?? session
@@ -127,6 +148,54 @@ final class HTTPTask: Sendable {
             }
         }
         return handle.map { HTTPTask($0) }
+        #elseif os(Android)
+        var bytes: [CChar] = []
+        func add(_ text: String) -> Int {
+            defer { bytes.append(0) }
+            let start = bytes.count
+            bytes.append(contentsOf: text.utf8.lazy.map { CChar(bitPattern: $0) })
+            return start
+        }
+        let url = add(request.url), method = add(request.method)
+        let headers = request.headers.flatMap { [add($0.0), add($0.1)] }
+        let handlers = AndroidHTTPHandlers(onResponse: onResponse, onData: onData, onEnd: onEnd)
+        let ctx = Unmanaged.passRetained(handlers).toOpaque()
+        let handle = bytes.withUnsafeBufferPointer { bytes in
+            let headers = headers.map { UnsafePointer<CChar>?(bytes.baseAddress! + $0) }
+            return headers.withUnsafeBufferPointer { headers in
+                (request.body ?? []).withUnsafeBufferPointer { body in
+                    var message = ChAndroidHttpRequest(
+                        url: bytes.baseAddress! + url, method: bytes.baseAddress! + method, headers: headers.baseAddress,
+                        headerCount: headers.count / 2, body: body.baseAddress, bodyLength: body.count,
+                        hasBody: request.body == nil ? 0 : 1)
+                    return ch_android_http_start(&message, { response, raw in
+                        guard let response, let raw else { return }
+                        let h = Unmanaged<AndroidHTTPHandlers>.fromOpaque(raw).takeUnretainedValue()
+                        let r = response.pointee
+                        let pairs = (0..<r.headerCount).map { i in
+                            (String(cString: r.headers[i * 2]!), String(cString: r.headers[i * 2 + 1]!))
+                        }
+                        h.onResponse(HTTPResponseHead(status: Int(r.status), url: r.url.map { String(cString: $0) }, headers: pairs))
+                    }, { part, count, raw in
+                        guard let part, let raw else { return }
+                        let h = Unmanaged<AndroidHTTPHandlers>.fromOpaque(raw).takeUnretainedValue()
+                        h.onData(Array(UnsafeBufferPointer(start: part, count: count)))
+                    }, { error, raw in
+                        guard let raw else { return }
+                        let h = Unmanaged<AndroidHTTPHandlers>.fromOpaque(raw).takeUnretainedValue()
+                        h.onEnd(error.map { String(cString: $0) })
+                    }, { raw in
+                        guard let raw else { return }
+                        Unmanaged<AndroidHTTPHandlers>.fromOpaque(raw).release()
+                    }, ctx)
+                }
+            }
+        }
+        guard let handle else {
+            Unmanaged<AndroidHTTPHandlers>.fromOpaque(ctx).release()
+            return nil
+        }
+        return HTTPTask(handle)
         #else
         guard let url = URL(string: request.url) else { return nil }
         var message = URLRequest(url: url)

@@ -115,6 +115,61 @@ struct IntlCacheTests {
         for locale in ["cs", "da-DK", "tr", "en-US-POSIX", "en-US-u-kn", "de-u-co-phonebk", "sr-Latn", "en-Latn-US", ""] {
             #expect(!IntlFormatterEngine.hasRootASCIIOrder(locale), "\(locale)")
         }
+        // `caseFirst: "upper"` and non-default collations must bypass the lowercase-first ASCII fast path.
+        let upperFirst = IntlCollatorData(
+            locale: "en-US", usage: "sort", sensitivity: "variant", ignorePunctuation: false, numeric: false, caseFirst: "upper", collation: "default"
+        )
+        #expect(!upperFirst.hasASCIIOrder)
+        let phonebk = IntlCollatorData(
+            locale: "de-DE", usage: "sort", sensitivity: "variant", ignorePunctuation: false, numeric: false, caseFirst: "false", collation: "phonebk"
+        )
+        #expect(!phonebk.hasASCIIOrder)
+    }
+
+    @Test("All root-ASCII languages match platform collation on ASCII pairs")
+    func allRootASCIILanguagesMatchPlatform() {
+        let cache = IntlCache()
+        let sample = ["a", "A", "b", "B", "c", "ch", "d", "h", "i", "I", "l", "ll", "n", "o", "s", "v", "w", "x", "y", "z", "0", "9", "_", "-", " "]
+        let locales = [
+            "af", "am", "ar", "as", "be", "bg", "bn", "ca", "de", "el", "en", "eo", "es", "eu", "fa", "fi",
+            "fr", "ga", "gd", "gl", "gu", "he", "hi", "hy", "ia", "id", "is", "it", "ja", "ka", "kk", "km",
+            "kn", "ko", "ku", "ky", "lb", "lo", "mk", "ml", "mn", "mr", "ms", "my", "ne", "nl", "or",
+            "pa", "pl", "ps", "pt", "rm", "ro", "ru", "si", "sl", "so", "sv", "sw", "ta", "te", "tk", "ug",
+            "uk", "ur", "vi", "wo", "xh", "zh", "zu",
+        ]
+        for locale in locales {
+            #expect(IntlFormatterEngine.hasRootASCIIOrder(locale), "\(locale)")
+            let data = IntlCollatorData(
+                locale: locale, usage: "sort", sensitivity: "variant", ignorePunctuation: false, numeric: false, caseFirst: "false", collation: "default"
+            )
+            for i in 0..<sample.count {
+                for j in (i + 1)..<sample.count {
+                    let a = Array(sample[i].utf8), b = Array(sample[j].utf8)
+                    let fast = a.withUnsafeBufferPointer { a in b.withUnsafeBufferPointer { b in IntlFormatterEngine.compareASCII(data, a, b) } }
+                    let general = IntlFormatterEngine.compareStrings(data, sample[i], sample[j], cache: cache)
+                    #expect(fast == general, "locale=\(locale) \(sample[i]) vs \(sample[j]): fast=\(String(describing: fast)) general=\(general)")
+                }
+            }
+        }
+    }
+
+    @Test("Long combining mark runs insert U+034F guards and stay fast")
+    func splitCombiningMarksGuardsLongRuns() {
+        #expect(IntlFormatterEngine.splitCombiningMarks("hello world") == "hello world")
+        let shortMarks = "a" + String(repeating: "\u{0301}", count: 256)
+        #expect(IntlFormatterEngine.splitCombiningMarks(shortMarks) == shortMarks)
+        let longMarks = "a" + String(repeating: "\u{0301}", count: 600)
+        let guarded = IntlFormatterEngine.splitCombiningMarks(longMarks)
+        let cgjCount = guarded.unicodeScalars.filter { $0.value == 0x034F }.count
+        #expect(cgjCount == 2)
+        // Comparing two strings with 2,000 alternating combining marks must finish cleanly without quadratic blowup.
+        let cache = IntlCache()
+        let data = IntlCollatorData(
+            locale: "en-US", usage: "sort", sensitivity: "variant", ignorePunctuation: false, numeric: false, caseFirst: "false", collation: "default"
+        )
+        let a = "a" + String(repeating: "\u{0301}\u{0302}", count: 1000) + "x"
+        let b = "a" + String(repeating: "\u{0301}\u{0302}", count: 1000) + "y"
+        #expect(IntlFormatterEngine.compareStrings(data, a, b, cache: cache) < 0)
     }
 
     @Test("The digits of a number are the same as from String(format:)")
