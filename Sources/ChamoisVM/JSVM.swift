@@ -1387,7 +1387,7 @@ public final class JSVM: GCRootVisitor {
     var textDecoderStreams: [UInt32: TextDecoderStream] = [:]
     /// The shapes that mark the kinds of Web objects (`makeUniqueWebShape`), by kind.
     @_spi(ChamoisInternal) public var webShapeIds: [String: UInt32] = [:]
-    /// The `URLSession` of the host for `fetch`. This module does not know the type.
+    /// The `URLSession` for `fetch` that the host chose (`HTTPTask.session(for:)`). This module does not know the type.
     @_spi(ChamoisInternal) public var webFetchSession: AnyObject? = nil
     var tempRoots = RawRootStack()
     @_spi(ChamoisInternal) public var tempRootCount: Int { tempRoots.count }

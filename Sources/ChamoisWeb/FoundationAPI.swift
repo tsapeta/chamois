@@ -8,6 +8,8 @@ import FoundationNetworking
 
 public extension WebGlobalsOptions {
     /// Optional custom `URLSession` used by `fetch`. The default is a session of the engine with the default configuration.
+    /// On Linux and Windows, `fetch` replaces a session that has a cache with a session of its own, which has the same settings
+    /// and delegate but no cache. So `invalidateAndCancel` of your session does not stop the requests of `fetch` there.
     var urlSession: URLSession? {
         get { session as? URLSession }
         set { session = newValue }

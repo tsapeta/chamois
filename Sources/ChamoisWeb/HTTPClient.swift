@@ -59,11 +59,35 @@ final class HTTPTask: Sendable {
     fileprivate init(_ task: URLSessionTask) { self.task = task }
 
     func cancel() { task.cancel() }
+
+    private static let defaultSession = withoutCache(.shared)
+
+    /// A session with the settings and the delegate of `session`, but without its cache.
+    ///
+    /// With a cache, `cancel()` can stop the process when it comes directly after the start of a task. The library stores no
+    /// HTTP responses in the cache, so nothing else changes.
+    /// @ref LLP 0007#web-classes -- Do not give a task a session with a cache (item 10)
+    private static func withoutCache(_ session: URLSession) -> URLSession {
+        guard session.configuration.urlCache != nil else { return session }
+        // `configuration` is the object of the session and not a copy.
+        let configuration = session.configuration.copy() as! URLSessionConfiguration
+        configuration.urlCache = nil
+        return URLSession(configuration: configuration, delegate: session.delegate, delegateQueue: session.delegateQueue)
+    }
     #endif
+
+    /// The session that `start` needs for a `URLSession` of the host.
+    static func session(for session: AnyObject) -> AnyObject {
+        #if canImport(Darwin)
+        return session
+        #else
+        return (session as? URLSession).map(withoutCache) ?? session
+        #endif
+    }
 
     /// Starts a request, or returns nil when the platform does not know its URL. The functions run on other threads, one
     /// after the other: `onResponse` at the start of the response, `onData` for each part of its body, and at the end `onEnd`
-    /// with the text of the error. `session` is a `URLSession` of the host, or nil for the default session.
+    /// with the text of the error. `session` comes from `session(for:)`, or is nil for the default session.
     static func start(
         _ request: HTTPRequest, session: AnyObject?,
         onResponse: @escaping @Sendable (HTTPResponseHead) -> Void,
@@ -111,7 +135,7 @@ final class HTTPTask: Sendable {
         message.httpBody = request.body.map { Data($0) }
         // The delegate of a task in swift-corelibs-foundation stops libcurl until it gets the answer to a response, which can
         // block connections that are used again. So the whole response comes at one time.
-        let task = (session as? URLSession ?? .shared).dataTask(with: message) { data, response, error in
+        let task = (session as? URLSession ?? defaultSession).dataTask(with: message) { data, response, error in
             if let error {
                 onEnd(error.localizedDescription)
                 return

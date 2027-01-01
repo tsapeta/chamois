@@ -4,6 +4,7 @@ import ChamoisCompile
 import ChamoisCore
 import ChamoisNode
 @testable @_spi(ChamoisInternal) import ChamoisVM
+@testable import ChamoisWeb
 import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
@@ -1082,6 +1083,44 @@ struct WebClassesTests {
         }
     }
 
+    /// On Linux and Windows, the library stopped the process when a request ended while a `cancel()` waited for the cache of the
+    /// session (LLP 0007, Web Classes, item 10). Nothing listens on the port, so each request ends at once. The error needs a
+    /// busy computer, so other threads use all processors for this time.
+    @Test("a request can be cancelled directly after its start", arguments: [false, true])
+    func cancelAfterStart(hasHostSession: Bool) async {
+        struct Session: @unchecked Sendable { let value: AnyObject? }
+        let session = Session(value: hasHostSession ? HTTPTask.session(for: URLSession(configuration: .default)) : nil)
+        let counts = ChamoisLock(initialState: (started: 0, ended: 0, running: 4))
+        for _ in 0..<2 * ProcessInfo.processInfo.activeProcessorCount {
+            Thread.detachNewThread { while counts.withLock({ $0.running }) > 0 { for i in 0..<100_000 where i == -1 { print(i) } } }
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<4 {
+                group.addTask {
+                    // A thread of its own: the library needs the threads of the pool.
+                    await withCheckedContinuation { continuation in
+                        Thread.detachNewThread {
+                            let request = HTTPRequest(url: "http://127.0.0.1:1/", method: "GET", headers: [], body: nil)
+                            let last = Date().addingTimeInterval(4)
+                            for _ in 0..<1000 where Date() < last {
+                                let end = DispatchSemaphore(value: 0)
+                                counts.withLock { $0.started += 1 }
+                                let task = HTTPTask.start(request, session: session.value, onResponse: { _ in }, onData: { _ in }, onEnd: { _ in end.signal() })
+                                task?.cancel()
+                                guard end.wait(timeout: .now() + 30) == .success else { break }
+                                counts.withLock { $0.ended += 1 }
+                            }
+                            counts.withLock { $0.running -= 1 }
+                            continuation.resume()
+                        }
+                    }
+                }
+            }
+        }
+        let result = counts.withLock { $0 }
+        #expect(result.started > 0 && result.ended == result.started)
+    }
+
     /// A late abort of `fetch` throws its reason in the function that makes the result.
     @Test("a promise of the host gets the same value that the host function throws", arguments: [false, true])
     func thrownValue(gcStress: Bool) throws {
@@ -1108,5 +1147,41 @@ struct WebClassesTests {
         }
         let difference = textDifference(vm.readString(try vm.evaluate("seen.join()")), "true,true,true,true,host")
         #expect(difference == nil, "\(difference ?? "")")
+    }
+
+    @Test("a signal can abort a fetch at each moment", arguments: [false, true])
+    func abortMoments(hasHostSession: Bool) throws {
+        let vm = try runModule(#"""
+            import http from "node:http";
+            const counts = { ok: 0, AbortError: 0, TypeError: 0 }, wrong = [];
+            globalThis.result = () => [counts.ok + counts.AbortError + counts.TypeError, counts.AbortError >= 150, wrong.length, wrong[0]].join();
+            // The servers answer at once, refuse the connection, or close it.
+            const server = http.createServer((q, r) => { if (q.url === "/close") q.socket.destroy(); else r.end("ok"); });
+            await new Promise((done) => server.listen(0, "127.0.0.1", done));
+            const base = "http://127.0.0.1:" + server.address().port, urls = [base + "/", "http://127.0.0.1:1/", base + "/close"];
+            const moments = [
+              (c) => c.abort(),
+              (c) => queueMicrotask(() => c.abort()),
+              (c) => setTimeout(() => c.abort(), 0),
+              (c, i) => setTimeout(() => c.abort(), i % 7),
+              (c, i, end) => end.then(() => c.abort(), () => c.abort()),
+            ];
+            const one = async (i) => {
+              const c = new AbortController(), url = i % urls.length, moment = i % moments.length;
+              const end = fetch(urls[url], { signal: c.signal }).then((r) => r.text());
+              moments[moment](c, i, end);
+              try {
+                const text = await end;
+                if (text === "ok" && url === 0 && moment > 1) counts.ok++; else wrong.push([i, text]);
+              } catch (e) {
+                const isExpected = e.name === "AbortError" ? moment !== 4 : e.name === "TypeError" && url > 0 && moment > 0;
+                if (isExpected) counts[e.name]++; else wrong.push([i, String(e)]);
+              }
+            };
+            let next = 0;
+            await Promise.all(Array.from({ length: 25 }, async () => { while (next < 750) await one(next++); }));
+            server.close();
+            """#, nurseryBytes: 2 * 1024 * 1024, gcStress: false, jit: false, session: hasHostSession ? URLSession(configuration: .default) : nil)
+        #expect(try result(vm) == "750,true,0,")
     }
 }

@@ -969,7 +969,7 @@ extension JSVM {
     }
 
     func installFetchGlobals(session: AnyObject?) throws {
-        if let session { webFetchSession = session }
+        if let session { webFetchSession = HTTPTask.session(for: session) }
         try defineLazyGlobals(["fetch", "Headers", "Request", "Response", "__ch_fetch_cancel_task"], key: "chamois.lazy.web.fetch") {
             try $0.defineFetchClasses()
         }
