@@ -138,10 +138,10 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `GcBenchSuite.swift`: GC pause and old-generation growth benchmark (`--gc`, optional `--filter`, `--nursery-mb`, `--old-mb`, `--max-old-mb`, `--jit`).
 - `Sources/ChamoisTest262/main.swift`: Parallel Test262 conformance runner (`--suite`, `--filter`, `--exclude`, `--failures`, `--samples`, `--aot`, `--aot-linked`, `--mapped`, `--jit`, `--fuel`, `--nursery-kb`, `--vm new|fork|snapshot`, `--expect-failures`, `--write-failures`, `--debug-statements`, `--debug-hook`).
 - `Tests/test262-expected-failures.txt`: The Test262 tests that fail now. The CI gate fails when a different test fails, or when a test of the list passes (then remove it from the list).
-- `npm/chamois-react-native/`: The package `@chamois/react-native`, which puts Chamois into React Native and Expo apps for iOS (`LLP 0008#one-library-for-react-native`).
-  - `app.plugin.js`: The config plugin for Expo: the runtime factory in `AppDelegate.swift`, the bytecode compiler, and the check of the runtime version of updates.
-  - `lib/hermesc.js`: Accepts the options of `hermesc` and makes Chamois bytecode for iOS. `bin/hermesc` is for Xcode, and `tools/build/bin/hermesc` is for `expo export`.
-  - `ChamoisReactNative.podspec` + `Package.swift`: The same two parts for CocoaPods and for Swift packages.
+- `npm/chamois-react-native/`: The package `@chamois/react-native`, which puts Chamois into React Native and Expo apps for iOS and Android (`LLP 0008#one-library-for-react-native`).
+  - `app.plugin.js` + `lib/androidPlugin.js`: The config plugin for Expo: the runtime factory in `AppDelegate.swift` and `MainApplication.kt`, the bytecode compiler (`ios/.xcode.env` and `android/app/build.gradle`), 64-bit Android ABI filtering (`arm64-v8a,x86_64`), and the check of the runtime version of updates.
+  - `lib/hermesc.js`: Accepts the options of `hermesc` and makes Chamois bytecode for enabled platforms. `bin/hermesc` is for Xcode, `bin/hermesc-android` is for Android Gradle, and `tools/build/bin/hermesc` is for `expo export`.
+  - `ChamoisReactNative.podspec` + `Package.swift` + `android/`: The prebuilt iOS (`ChamoisEngine.xcframework`) and Android (`jniLibs/<abi>/libchamois_engine.so`) engines with app-compiled C++/JNI glue (`ChamoisInstance`, `JChamoisInstance`, `OnLoad.cpp`).
   - `ios/` (not in Git): `scripts/prepare-react-native.sh` makes it.
 - `scripts/build-apple-engine.sh` + `scripts/prepare-react-native.sh`: Build `ChamoisEngine.xcframework` (`CHAMOIS_APPLE_ENGINE=1` in `Package.swift`) and put it into the package for React Native, together with the C++ sources that each app compiles.
 - `scripts/check-start.sh` + `scripts/check-frameworks.mjs`: Check that a release CLI for macOS does not link or load Foundation at its start, and that the frameworks work which it loads later (`LLP 0006#start-without-foundation`).

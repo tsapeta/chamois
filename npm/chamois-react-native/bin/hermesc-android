@@ -1,0 +1,3 @@
+#!/bin/sh
+# Takes the place of `hermesc` in the Android Gradle build of React Native (`hermesCommand`).
+exec "${NODE_BINARY:-node}" "$(dirname "$0")/../lib/hermesc.js" android "$@"

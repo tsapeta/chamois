@@ -407,13 +407,28 @@ if [[ -n "$ARCHIVES_DIR" ]]; then
     rm -rf "$ROOT/npm/chamois-react-native/ios"
     cp -R "$WORK_TMP/chamois-v${VERSION}-react-native/ios" "$ROOT/npm/chamois-react-native/ios"
     echo "    Staged @chamois/react-native: ios/"
+    if [[ -d "$WORK_TMP/chamois-v${VERSION}-react-native/android/src/main/jniLibs" ]]; then
+      rm -rf "$ROOT/npm/chamois-react-native/android/src/main/jniLibs" \
+        "$ROOT/npm/chamois-react-native/android/src/main/cpp/vendor"
+      cp -R "$WORK_TMP/chamois-v${VERSION}-react-native/android/src/main/jniLibs" \
+        "$ROOT/npm/chamois-react-native/android/src/main/jniLibs"
+      cp -R "$WORK_TMP/chamois-v${VERSION}-react-native/android/src/main/cpp/vendor" \
+        "$ROOT/npm/chamois-react-native/android/src/main/cpp/vendor"
+      echo "    Staged @chamois/react-native: android/"
+    fi
   fi
 fi
 
 # Files that the npm package for React Native must have. `npm pack` leaves out missing files without an error.
 RN_FILES=(
   Package.swift ChamoisReactNative.podspec app.plugin.js LICENSE README.md
-  bin/hermesc tools/build/bin/hermesc lib/exportCompiler.js lib/hermesc.js lib/runtimeVersion.js
+  bin/hermesc bin/hermesc-android bin/hermesc-android.cmd tools/build/bin/hermesc
+  lib/androidPlugin.js lib/exportCompiler.js lib/hermesc.js lib/runtimeVersion.js
+  android/build.gradle android/proguard-rules.pro android/src/main/AndroidManifest.xml
+  android/src/main/java/com/chamois/reactnative/ChamoisInstance.kt
+  android/src/main/java/com/chamois/reactnative/ChamoisReactNativePackage.kt
+  android/src/main/cpp/CMakeLists.txt android/src/main/cpp/JChamoisInstance.h
+  android/src/main/cpp/JChamoisInstance.cpp android/src/main/cpp/OnLoad.cpp
   ios/ChamoisJSIRuntime.cpp ios/ChamoisRuntimeFactory.cpp ios/include/ChamoisJSIRuntime.h ios/include/ChamoisRuntimeFactory.h
   ios/include/ChamoisJSIBridge.h ios/include/DispatchABI.h ios/include/module.modulemap
   ios/ChamoisEngine.xcframework/Info.plist

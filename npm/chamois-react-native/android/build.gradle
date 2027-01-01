@@ -1,0 +1,126 @@
+apply plugin: 'com.android.library'
+
+def shouldEnableAgpFallback() {
+  def agpMajorVersion = com.android.Version.ANDROID_GRADLE_PLUGIN_VERSION.tokenize('.')[0].toInteger()
+  if (agpMajorVersion <= 8) {
+    return true
+  }
+  def propertyVal = providers.gradleProperty('android.builtInKotlin').orNull
+  def isBuiltInKotlinEnabled = propertyVal != null ? propertyVal.toBoolean() : true
+  return !isBuiltInKotlinEnabled
+}
+
+if (shouldEnableAgpFallback()) {
+  apply plugin: 'kotlin-android'
+}
+
+def getExtOrDefault(name, defaultValue) {
+  return rootProject.ext.has(name) ? rootProject.ext.get(name) : defaultValue
+}
+
+def resolveReactNativeDir() {
+  def searchPaths = [rootProject.projectDir.absolutePath, rootProject.projectDir.parentFile?.absolutePath, projectDir.absolutePath].findAll { it != null }
+  def pathsJson = groovy.json.JsonOutput.toJson(searchPaths)
+  def proc = ['node', '-e', "const p = require('path'); console.log(p.dirname(require.resolve('react-native/package.json', { paths: ${pathsJson} })));"].execute(null, rootProject.projectDir)
+  def stdout = new StringBuilder()
+  def stderr = new StringBuilder()
+  proc.waitForProcessOutput(stdout, stderr)
+  if (proc.exitValue() != 0) {
+    throw new GradleException("ChamoisReactNative: cannot locate react-native package: ${stderr.toString().trim()}")
+  }
+  return new File(stdout.toString().trim()).absolutePath
+}
+
+def requestedAbis() {
+  def prop = rootProject.findProperty('reactNativeArchitectures') ?: project.findProperty('reactNativeArchitectures')
+  if (prop) {
+    return prop.toString().split(',').collect { it.trim() }.findAll { !it.isEmpty() }
+  }
+  return ['arm64-v8a', 'x86_64']
+}
+
+def supportedAbis = ['arm64-v8a', 'x86_64']
+def activeAbis = requestedAbis()
+def unsupportedAbis = activeAbis.findAll { !(it in supportedAbis) }
+if (!unsupportedAbis.isEmpty()) {
+  throw new GradleException(
+    "ChamoisReactNative: unsupported 32-bit Android ABI(s) ${unsupportedAbis.join(', ')}. " +
+    "Chamois supports 64-bit ABIs only (${supportedAbis.join(', ')}). " +
+    "Set reactNativeArchitectures=arm64-v8a,x86_64 in android/gradle.properties."
+  )
+}
+
+def jniLibsDir = file('src/main/jniLibs')
+def vendorDir = file('src/main/cpp/vendor')
+if (!new File(vendorDir, 'ChamoisJSIRuntime.cpp').exists()) {
+  throw new GradleException(
+    'ChamoisReactNative: android/src/main/cpp/vendor is missing. ' +
+    'In the Chamois repository, run scripts/prepare-react-native.sh --android first.'
+  )
+}
+activeAbis.each { abi ->
+  def engineSo = new File(jniLibsDir, "${abi}/libchamois_engine.so")
+  if (!engineSo.exists()) {
+    throw new GradleException(
+      "ChamoisReactNative: ${engineSo} is missing. " +
+      "In the Chamois repository, run scripts/build-android-engine.sh android/src/main/jniLibs --abis ${abi}."
+    )
+  }
+}
+
+def reactNativeDir = resolveReactNativeDir()
+
+android {
+  namespace 'com.chamois.reactnative'
+
+  compileSdk getExtOrDefault('compileSdkVersion', 36)
+  if (rootProject.ext.has('ndkVersion')) {
+    ndkVersion rootProject.ext.ndkVersion
+  }
+
+  defaultConfig {
+    minSdk Math.max(getExtOrDefault('minSdkVersion', 24) as int, 24)
+    consumerProguardFiles 'proguard-rules.pro'
+
+    externalNativeBuild {
+      cmake {
+        arguments(
+          '-DANDROID_STL=c++_shared',
+          '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON',
+          "-DREACT_NATIVE_DIR=${reactNativeDir}",
+        )
+        abiFilters(*activeAbis)
+      }
+    }
+  }
+
+  externalNativeBuild {
+    cmake {
+      path 'src/main/cpp/CMakeLists.txt'
+    }
+  }
+
+  buildFeatures {
+    prefab true
+  }
+
+  packagingOptions {
+    jniLibs {
+      excludes += [
+        '**/libc++_shared.so',
+        '**/libfbjni.so',
+        '**/libjsi.so',
+        '**/libreactnative.so',
+      ]
+    }
+  }
+
+  compileOptions {
+    sourceCompatibility JavaVersion.VERSION_17
+    targetCompatibility JavaVersion.VERSION_17
+  }
+}
+
+dependencies {
+  implementation 'com.facebook.react:react-android'
+}

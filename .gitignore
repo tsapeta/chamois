@@ -16,3 +16,7 @@ npm/chamois-*/bin/*.dll
 npm/chamois-*/include/*.h
 npm/*.tgz
 npm/chamois-react-native/ios/
+npm/chamois-react-native/android/src/main/jniLibs/
+npm/chamois-react-native/android/src/main/cpp/vendor/
+npm/chamois-react-native/android/.cxx/
+npm/chamois-react-native/android/build/

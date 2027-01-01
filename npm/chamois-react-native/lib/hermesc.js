@@ -2,7 +2,7 @@
 
 // Makes Chamois bytecode for callers that expect the command line of `hermesc`:
 //   -emit-binary [-O|-Og|...] [-output-source-map] -out <file> <input.js>
-// The first argument is `ios`, or `detect` when the caller does not know the platform.
+// The first argument is `ios`, `android`, or `detect` when the caller does not know the platform.
 
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -47,6 +47,12 @@ function detectPlatform(input) {
   return counts.ios > counts.android ? 'ios' : 'android';
 }
 
+function enabledPlatforms(env = process.env) {
+  const raw = env.CHAMOIS_RN_PLATFORMS;
+  if (!raw) return new Set(['ios', 'android']);
+  return new Set(raw.split(',').map((s) => s.trim()).filter(Boolean));
+}
+
 /** The `hermesc` that Expo would use for this project without this package. */
 function resolveHermesc() {
   const reactNative = path.dirname(require.resolve('react-native/package.json', { paths: [process.cwd(), __dirname] }));
@@ -59,8 +65,13 @@ function resolveHermesc() {
     // React Native before 0.83 has the compiler in its own package.
   }
   const found = folders.map((root) => path.join(root, folder, name)).find((file) => fs.existsSync(file));
-  if (!found) throw new Error('cannot find hermesc for the Android bundle');
+  if (!found) throw new Error('cannot find hermesc for the non-Chamois bundle');
   return found;
+}
+
+function resolveChamoisBin(env = process.env) {
+  if (env.CHAMOIS_BIN) return env.CHAMOIS_BIN;
+  return require('chamois').binPath();
 }
 
 function run(command, args) {
@@ -69,12 +80,21 @@ function run(command, args) {
   return status ?? 1;
 }
 
-function main([target, ...args]) {
+function main([target, ...args], env = process.env) {
   const { input, output, sourceMap } = parseArguments(args);
-  const platform = target === 'detect' ? detectPlatform(input) : target;
-  if (platform === 'android') return run(resolveHermesc(), args);
-  if (platform !== 'ios') {
-    throw new Error(`cannot find the platform of ${input}. Export one platform at a time, and remove the plugin for Android.`);
+  const enabled = enabledPlatforms(env);
+  if (target === 'detect') {
+    if (!(enabled.has('ios') && enabled.has('android'))) {
+      const platform = detectPlatform(input);
+      if (platform && !enabled.has(platform)) return run(resolveHermesc(), args);
+      if (!platform) {
+        throw new Error(`cannot find the platform of ${input}. Export one platform at a time.`);
+      }
+    }
+  } else if (target === 'ios' || target === 'android') {
+    if (!enabled.has(target)) return run(resolveHermesc(), args);
+  } else {
+    throw new Error(`unknown target platform "${target}"`);
   }
 
   // The path of the input can be a temporary folder. It must not be in the file: equal bundles must make equal files.
@@ -83,7 +103,7 @@ function main([target, ...args]) {
     // As in hermesc: with a source map, the file has no positions. Without a map it keeps them, or stack traces would have no lines.
     compileArgs.push('--strip-debug', '--source-map', `${output}.map`, '--source-name', path.basename(input));
   }
-  return run(require('chamois').binPath(), compileArgs);
+  return run(resolveChamoisBin(env), compileArgs);
 }
 
 if (require.main === module) {
@@ -95,4 +115,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { detectPlatform, parseArguments };
+module.exports = { detectPlatform, enabledPlatforms, parseArguments };

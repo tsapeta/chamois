@@ -1,0 +1,2 @@
+-keep class com.chamois.reactnative.ChamoisInstance { *; }
+-keep class com.chamois.reactnative.ChamoisReactNativePackage { *; }
