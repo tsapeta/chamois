@@ -13802,18 +13802,22 @@ struct ChamoisTests {
         defer {
             outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
-            if proc.isRunning {
-                proc.terminate()
-                let deadline = Date().addingTimeInterval(3.0)
+            // Do not call `waitUntilExit()` here: on macOS it sometimes did not return, although the process was gone.
+            func waitForExit(seconds: TimeInterval) {
+                let deadline = Date().addingTimeInterval(seconds)
                 while proc.isRunning && Date() < deadline {
                     ch_sleep_us(20_000)
                 }
+            }
+            if proc.isRunning {
+                proc.terminate()
+                waitForExit(seconds: 3)
                 #if !os(Windows)
                 if proc.isRunning {
                     kill(proc.processIdentifier, SIGKILL)
+                    waitForExit(seconds: 3)
                 }
                 #endif
-                proc.waitUntilExit()
             }
         }
 
