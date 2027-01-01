@@ -44,6 +44,7 @@ public struct Parser {
         return id
     }
     var tokens: [Token]
+    private var parenPairs: [(open: Int, close: Int)] = []
     let sourceText: String
     var pos: Int = 0
     var allowIn: Bool = true
@@ -3478,6 +3479,33 @@ public struct Parser {
         return lhs
     }
 
+    /// The index of the ')' that belongs to the '(' at `index`. One search also finds the pairs inside, and the parser asks
+    /// for those next, so that the time does not grow with the square of the depth.
+    mutating func closingParen(of index: Int) -> Int? {
+        if let first = parenPairs.first, index >= first.open, index <= parenPairs[parenPairs.count - 1].open {
+            var low = 0, high = parenPairs.count - 1
+            while low < high {
+                let middle = (low + high) / 2
+                if parenPairs[middle].open < index { low = middle + 1 } else { high = middle }
+            }
+            if parenPairs[low].open == index { return parenPairs[low].close < 0 ? nil : parenPairs[low].close }
+        }
+        parenPairs.removeAll(keepingCapacity: true)
+        var open: [Int] = []
+        var scan = index
+        while scan < tokens.count {
+            if tokens[scan].is(.lParen) {
+                open.append(parenPairs.count)
+                parenPairs.append((scan, -1))
+            } else if tokens[scan].is(.rParen) {
+                parenPairs[open.removeLast()].close = scan
+                if open.isEmpty { return scan }
+            }
+            scan += 1
+        }
+        return nil
+    }
+
     private mutating func tryParseArrowFunction() throws -> Expr? {
         let saved = pos
         let savedTS: TSBacktrackState? = isTypeScript ? tsSave() : nil
@@ -3554,27 +3582,12 @@ public struct Parser {
                     isArrowHeader = false
                 }
             } else {
-                // Scan ahead cheaply to find matching ')' followed by '=>' on the same line
-                var depth = 0
-                var scan = pos
-                var found = false
-                while scan < tokens.count {
-                    let k = tokens[scan].kind
-                    if k == .lParen { depth += 1 }
-                    else if k == .rParen {
-                        depth -= 1
-                        if depth == 0 {
-                            if scan + 1 < tokens.count && tokens[scan + 1].is(.arrow) && tokens[scan + 1].line == tokens[scan].line {
-                                found = true
-                            }
-                            break
-                        }
-                    } else if k == .eof {
-                        break
-                    }
-                    scan += 1
+                // An arrow function has '=>' after the matching ')' on the same line.
+                if let close = closingParen(of: pos), close + 1 < tokens.count {
+                    isArrowHeader = tokens[close + 1].is(.arrow) && tokens[close + 1].line == tokens[close].line
+                } else {
+                    isArrowHeader = false
                 }
-                isArrowHeader = found
             }
             if isArrowHeader {
                 if let s = savedTS { tsCommit(s) }

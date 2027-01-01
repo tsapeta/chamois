@@ -7,8 +7,8 @@ import ChamoisVM
 import Testing
 
 // Variables that nested functions use, and names that nested functions and blocks declare again
-// (`LLP 0007#captured-variables`): about 45 fixed programs, 70 random programs, and async functions. The
-// expected strings come from Node.js.
+// (`LLP 0007#captured-variables`): about 45 fixed programs, 70 random programs, async functions, and 60 programs
+// with 10 to 16 functions, loops, and blocks inside each other. The expected strings come from Node.js.
 private let capturedVariableScript = #"""
     (function () {
     const out = [];
@@ -381,6 +381,139 @@ private let lazyCaptureExpected = #"""
     2/0/2 TypeError133
     """#
 
+// Makes programs with many levels: functions of all kinds, classes, loops, and blocks inside each other, which declare, read,
+// and write a few names. From 8 functions on, the analysis uses summaries (`LLP 0007#time-for-nested-code`). The function
+// gives the source text. `__result()` gives the number of the values that each program logged, and a hash of them.
+private let nestedGenerator = #"""
+    (function (seed, count, resumable) {
+      let s = seed;
+      const r = (n) => { s = (Math.imul(s, 1103515245) + 12345) >>> 0; return (s >>> 16) % n; };
+      const pick = (...list) => list[r(list.length)];
+      const name = () => pick("a", "b", "c", "d", "e");
+      const write = (x) => pick(`${x}++;`, `${x} += ${r(9)};`, `[${x}] = [${r(9)}];`, `({ ${x} } = { ${x}: ${r(9)} });`, `${x} = ${name()};`);
+      // `lexical` has the names that the blocks of the same function declare: a `var` with such a name is an error.
+      const inner = (depth, exit, lexical) => {
+        if (depth === 0) return `log(${name()});`;
+        const p = name(), v = r(9), next = () => body(depth - 1, "return;", ""), here = (e, names = lexical) => body(depth - 1, e, names);
+        const kinds = [
+          () => `((${p}) => { ${next()} })(${v});`,
+          () => `((${p} = ${name()}, q = () => ${p}) => { ${next()} log(q()); })();`,
+          () => `(function (${p}) { ${next()} })(${v});`,
+          () => `(function ${p}(q) { ${next()} log(${p}); })(${v});`,
+          () => `fs.push((${p}) => { ${next()} return ${name()}; });`,
+          () => `function f${depth}(${p}) { ${next()} } f${depth}(${v});`,
+          () => `({ m(${p}) { ${next()} } }).m(${v});`,
+          () => `({ get [${p}]() { ${next()} return 1; } })[${p}];`,
+          () => `new (class { constructor(${p}) { ${next()} } })(${v});`,
+          () => `new (class { x = (() => { ${next()} })(); static y = ${p}; })();`,
+          () => `(class { static { ${body(depth - 1, "", "")} } });`,
+          () => `for (let ${p} = 0, g = () => ${p}; ${p} < ${1 + (r(4) === 0)} && step(); ${p}++) { fs.push(g); ${here("break;", lexical + p)} }`,
+          () => `for (let ${p} = (() => { ${next()} return 0; })(); ${p} < 1 && step(); ${p}++) fs.push(() => ${p}++);`,
+          () => `for (let ${p} = 0; ${p} < 1 && step(); ${p}++, (() => { ${next()} })()) log(${p});`,
+          () => `for (${pick("let", "let", "const")} ${p} of (() => { ${next()} return [${v}]; })()) fs.push(() => ${p});`,
+          () => `for (${p} of [${v}]) { ${here("continue;")} }`,
+          () => `for (${pick("let", "let", "const")} ${p} in { x${v}: 1 }) { ${here("break;", lexical + p)} }`,
+          () => `try { throw ${v}; } catch (${p}) { ${here(exit)} }`,
+          () => `try { ${here(exit)} } finally { ${write(p)} }`,
+          () => `switch (${v}) { default: let ${p} = ${v}; ${here("break;", lexical + p)} }`,
+          () => `{ { { ${here(exit)} } } ${write(p)} }`,
+          () => `for (; step();) { ${lexical.includes(p) ? "" : "var "}${p} = function (n) { ${next()} return n ? typeof ${p} : 0; }; log(${p}(1)); ${pick("break;", exit)} break; }`,
+          () => `for (; step();) { { ${p} = function (n) { ${next()} return n ? typeof ${p} : 0; }; fs.push(${p}); } if (${name()}) { ${pick("break;", exit)} } ${exit} break; }`,
+          () => `log((((${p}) => (((q) => ((${p} + q)))))(${v})((${name()})))); ${here(exit)}`,
+        ];
+        if (resumable) kinds.push(
+          () => `(async (${p}) => { try { ${next()} await 0; log(${p}); } catch (e) { log(e.name); } })(${v});`,
+          () => `(async function (${p}) { try { await 0; ${next()} var ${p}; ${write(p)} log(${p}); } catch (e) { log(e.name); } })(${v});`,
+          () => `log([...(function* (${p}) { ${next()} yield ${p}; var ${name()} = ${v}; yield () => ${p}; })(${v})].length);`
+        );
+        return kinds[r(kinds.length)]();
+      };
+      const body = (depth, exit, lexical) => {
+        const own = name(), form = r(9), names = form > 3 ? lexical + own : lexical;
+        const code = `${pick("", write(name()))} ${inner(depth, exit, names)} ${pick("", write(name()))} log(${name()});`;
+        if (form < 4) return form > 1 || lexical.includes(own) ? code : `var ${own}${form ? "" : " = " + r(9)}; ${code}`;
+        return [`{ let ${own} = ${r(9)}; ${code} }`, `{ let ${own} = ${r(9)}; ${code} fs.push(() => ${own}); }`, `{ ${pick("let", "let", "let", "const")} ${own} = ${r(9)}; ${code} }`,
+          `{ class ${own} {} ${code} }`, `{ ${code} function ${own}() {} }`][form - 4];
+      };
+      const programs = Array.from({ length: count }, () => `(log, fs, step) => { ${pick("", '"use strict";')} let a = 1, b = 2; var c = 3, d = 4, e = 5; ${body(10 + r(7), "return;", "ab")} log([a, b, c, d, e].map(String).join()); }`);
+      return `globalThis.__logs = [${programs.join(",\n")}].map((f) => {
+        const out = [], fs = [], log = (x) => { if (out.length < 400) out.push(typeof x === "function" ? "f" : String(x)); };
+        let steps = 0;
+        try { f(log, fs, () => ++steps < 100); } catch (e) { log(e.name); }
+        for (let i = 0; i < 20 && i < fs.length; i++) { try { log(fs[i](i)); } catch (e) { log(e.name); } }
+        return out;
+      });
+      globalThis.__result = () => __logs.map((out, i) => {
+        let h = 0x811c9dc5;
+        for (const c of out.join(" ")) h = Math.imul(h ^ c.charCodeAt(0), 0x01000193) >>> 0;
+        return i + ": " + out.length + " " + h.toString(16);
+      }).join("\\n");`;
+    })
+    """#
+
+private let nestedExpected = #"""
+    0: 18 3f280d4c
+    1: 5 91a85978
+    2: 23 b9729cd5
+    3: 17 76c270a9
+    4: 16 9add3664
+    5: 1 3e18a6fc
+    6: 43 4b8d75a7
+    7: 1 152c8259
+    8: 18 c5d0281e
+    9: 13 468cd072
+    10: 13 325da735
+    11: 1 152c8259
+    12: 10 64aa36e2
+    13: 11 26430a36
+    14: 23 955df828
+    15: 23 651085b6
+    16: 20 7ef9ce14
+    17: 10 58e1385b
+    18: 3 bc9f06fc
+    19: 16 90989e4f
+    20: 1 3e18a6fc
+    21: 19 f09eea27
+    22: 7 5a601227
+    23: 16 4d07047e
+    24: 16 26e2a598
+    25: 7 e5aa821d
+    26: 27 f24ec800
+    27: 14 f0e31993
+    28: 11 40a1b28c
+    29: 16 ac5d2930
+    30: 2 b060e211
+    31: 20 5b72b5bd
+    32: 2 b060e211
+    33: 2 c1c33934
+    34: 6 b08aa8ff
+    35: 21 cb972d9c
+    36: 22 4483bd66
+    37: 11 f88b4378
+    38: 22 9738abf7
+    39: 1 3e18a6fc
+    40: 1 3e18a6fc
+    41: 9 81af9775
+    42: 19 b589dfc7
+    43: 15 da67296b
+    44: 1 152c8259
+    45: 22 177ac01b
+    46: 27 12456d65
+    47: 2 c1c33934
+    48: 5 355a3675
+    49: 4 19f01290
+    50: 3 468a51a4
+    51: 5 d3c3e1dc
+    52: 1 3e18a6fc
+    53: 18 6b0f16aa
+    54: 7 84dc7830
+    55: 1 3e18a6fc
+    56: 12 1e0eb18b
+    57: 12 29066ad5
+    58: 22 30f72b25
+    59: 16 8c8f880c
+    """#
+
 @Suite("Captured Variables")
 struct CapturedVariableTests {
     @Test("captured variables match Node.js", arguments: ["interpreter", "mapped image", "JIT", "AOT with UBSan", "debugger statements"])
@@ -403,6 +536,32 @@ struct CapturedVariableTests {
             _ = try vm.evaluate("__async().then((r) => { globalThis.__result = r; }, (e) => { globalThis.__result = String(e); })")
             try vm.drainMicrotasks()
             #expect(vm.readString(try vm.evaluate("__result")) == capturedVariableAsyncExpected, "\(mode), nursery: \(nurseryBytes), GC stress: \(gcStress)")
+        }
+    }
+
+    @Test("functions, loops, and blocks inside each other match Node.js", arguments: ["interpreter", "mapped image", "JIT", "AOT with UBSan", "debugger statements"])
+    func nestedCodeMatchesNode(mode: String) throws {
+        // The C compiler needs much time for the code of all programs.
+        let count = mode == "AOT with UBSan" ? 12 : 60
+        let generator = JSVM()
+        let source = try #require(generator.readString(try generator.evaluate("\(nestedGenerator)(7, \(count), true)")))
+        let expected = nestedExpected.split(separator: "\n").prefix(count).joined(separator: "\n")
+        let bytecode = try JSCompiler.compile(source, moduleName: "nested.js", debugStatements: mode == "debugger statements")
+        let aotLib = mode == "AOT with UBSan" ? try ClangAOTDriver.compileAndLoad(bytecode, ubsan: true) : nil
+        defer { withExtendedLifetime(aotLib) {} }
+        let image = bytecode.serialized()
+        for (nurseryBytes, gcStress) in [(2 * 1024 * 1024, false), (4096, false), (32_768, true)] {
+            let vm = JSVM(nurseryBytes: nurseryBytes, oldSemiSpaceBytes: 8 * 1024 * 1024)
+            vm.jitEnabled = mode == "JIT"
+            vm.heap.gcStress = gcStress
+            let loaded = mode == "mapped image"
+                ? try vm.loadMappedModule(image.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }, sourceURL: "nested.js")
+                : try vm.loadModule(bytecode, sourceURL: "nested.js")
+            if let aotLib { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
+            _ = try vm.run(loaded)
+            try vm.drainMicrotasks()
+            let difference = textDifference(vm.readString(try vm.evaluate("__result()")), expected)
+            #expect(difference == nil, "\(mode), nursery: \(nurseryBytes), GC stress: \(gcStress)")
         }
     }
 
@@ -465,5 +624,10 @@ struct CapturedVariableTests {
         #expect(try cells("(function (list) { const t = list.map((x, i) => x + i); let s = 0; for (let i = 0; i < 9; i++) { let x = i; x += 2; s += x; } return s + t[0]; })") == 0)
         #expect(try cells("(function () { let i = 0; const f = () => { let s = 0; for (let i = 0; i < 9; i++) s += i; try { s++; } catch (i) { i++; } return s; }; i++; return f() + i; })") == 0)
         #expect(try cells("(function () { let i = 0; const f = () => { { let i = 2; i++; } return i; }; i++; return f() + i; })") == 1)
+        // The step function of an async function or generator shares names only with its own outer function.
+        for kind in ["async () => { var NAME = 1; await 0; NAME++; return NAME; }", "function* () { var NAME = 1; yield 0; NAME++; return NAME; }"] {
+            let code = { (name: String) in "(function () { var i = 0; const f = \(kind.replacing("NAME", with: name)); i++; f(); return i; })" }
+            #expect(try cells(code("i")) == cells(code("other")))
+        }
     }
 }

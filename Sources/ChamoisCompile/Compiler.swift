@@ -17,7 +17,41 @@ extension DynamicCodeCompiler {
 }
 
 /// Pure-Swift ahead-of-time compiler lowering JS source -> verified `BytecodeModule`.
+/// The names that each function uses from the code around it. `findCapturedNames` runs for each function and needs these names
+/// for all functions in it, also for the functions in those. With the summaries it does not read the code of a function again
+/// for each function around it.
+// @ref LLP 0007#time-for-nested-code -- each function has one summary; the array of its body is the key and must stay alive
+private final class NestedNameSummaries {
+    struct Names {
+        let params: [String]
+        let restParam: String?
+        /// The array of the syntax tree. It stays alive here, so no other array can get its address.
+        let body: [Stmt]
+        let used: [String]
+        /// The names in `nestedMutated` and `mutatedIdents` of `findCapturedNames`.
+        let written: [String]
+        let mutated: [String]
+    }
+    private var names: [UnsafeRawPointer: Names] = [:]
+
+    private static func address(_ body: [Stmt]) -> UnsafeRawPointer? {
+        body.withUnsafeBufferPointer { $0.count == 0 ? nil : UnsafeRawPointer($0.baseAddress) }
+    }
+    func find(_ body: [Stmt], params: [String], restParam: String?) -> Names? {
+        guard let address = Self.address(body), let found = names[address], found.body.count == body.count,
+              found.params == params, found.restParam == restParam else { return nil }
+        return found
+    }
+    func add(_ value: Names) {
+        if let address = Self.address(value.body) { names[address] = value }
+    }
+}
+
 public final class JSCompiler {
+    private let nestedNameSummaries = NestedNameSummaries()
+    /// The number of functions around a function from which `findCapturedNames` uses summaries. Each summary needs sets of its
+    /// own, so they make the compile of usual code slower.
+    private static let summaryDepth = 8
     private var functions: [FunctionBytecode] = []
     private var strings: [String] = []
     private var stringMap: [UTF8Key: UInt16] = [:]
@@ -552,7 +586,10 @@ public final class JSCompiler {
         var localEvalVarDepth: Int = 0
         var totalEvalVarDepth: Int { entryTotalEvalVarDepth + localEvalVarDepth }
         var hasActiveEvar: Bool { totalEvalVarDepth > 0 }
+        /// Set when the function, or a function in it, has a direct `eval`.
         var forceBoxAllLocals: Bool = false
+        /// The number of functions around this function.
+        var depth = 0
         /// Registers that closures captured directly (one entry per capture), in emission order.
         var capturedLocalRegs: [UInt8] = []
         var inParamEvalScope: Bool = false
@@ -934,48 +971,60 @@ public final class JSCompiler {
         var candidates: Set<String> = []
         var hasWithOrEval = false
 
-        func stmtMayBreakOrContinue(_ s: Stmt) -> Bool {
-            switch s {
-            case .breakStmt, .continueStmt:
-                return true
-            case .block(let bs), .seq(let bs):
-                return bs.contains(where: stmtMayBreakOrContinue)
-            case .labeled(_, let b), .withStmt(_, let b):
-                return stmtMayBreakOrContinue(b)
-            case .ifStmt(_, let t, let e):
-                return stmtMayBreakOrContinue(t) || (e.map(stmtMayBreakOrContinue) ?? false)
-            case .whileStmt(_, let b), .doWhileStmt(let b, _), .forStmt(_, _, _, let b),
-                 .forInStmt(_, _, _, _, let b), .forOfStmt(_, _, _, _, let b), .forAwaitOfStmt(_, _, _, _, let b):
-                return stmtMayBreakOrContinue(b)
-            case .switchStmt(_, let cases):
-                return cases.contains { $0.body.contains(where: stmtMayBreakOrContinue) }
-            case .tryCatch(let tb, _, let cb, let fb, _):
-                return tb.contains(where: stmtMayBreakOrContinue) ||
-                    (cb?.contains(where: stmtMayBreakOrContinue) ?? false) ||
-                    (fb?.contains(where: stmtMayBreakOrContinue) ?? false)
-            default:
-                return false
-            }
-        }
-        func stmtAlwaysExits(_ s: Stmt) -> Bool {
+        // Whether a statement always leaves the function, and whether it can have a `break` or `continue`. One pass over the
+        // statement gives both, so that the time does not grow with the square of the depth of nested blocks.
+        func exitOf(_ s: Stmt) -> (always: Bool, mayJump: Bool) {
             switch s {
             case .returnStmt, .throwStmt:
-                return true
+                return (true, false)
+            case .breakStmt, .continueStmt:
+                return (false, true)
             case .block(let bs), .seq(let bs):
-                return stmtsAlwaysExit(bs)
+                return exitOf(bs)
             case .ifStmt(_, let t, let e):
-                return stmtAlwaysExits(t) && (e.map { stmtAlwaysExits($0) } ?? false)
+                let then = exitOf(t)
+                let other: (always: Bool, mayJump: Bool) = e.map { exitOf($0) } ?? (false, false)
+                return (then.always && other.always, then.mayJump || other.mayJump)
+            case .labeled(_, let b), .withStmt(_, let b), .whileStmt(_, let b), .doWhileStmt(let b, _), .forStmt(_, _, _, let b),
+                 .forInStmt(_, _, _, _, let b), .forOfStmt(_, _, _, _, let b), .forAwaitOfStmt(_, _, _, _, let b):
+                return (false, exitOf(b).mayJump)
+            case .switchStmt(_, let cases):
+                return (false, cases.contains { exitOf($0.body).mayJump })
+            case .tryCatch(let tb, _, let cb, let fb, _):
+                return (false, exitOf(tb).mayJump || (cb.map { exitOf($0).mayJump } ?? false) || (fb.map { exitOf($0).mayJump } ?? false))
             default:
-                return false
+                return (false, false)
             }
         }
-        func stmtsAlwaysExit(_ list: [Stmt]) -> Bool {
+        func exitOf(_ list: [Stmt]) -> (always: Bool, mayJump: Bool) {
+            var always = false, mayJump = false
             for s in list {
-                if stmtAlwaysExits(s) { return true }
-                if stmtMayBreakOrContinue(s) { return false }
+                let exit = exitOf(s)
+                if exit.always && !mayJump { always = true }
+                mayJump = mayJump || exit.mayJump
             }
-            return false
+            return (always, mayJump)
         }
+        // The lists of statements around the current position, with the index of the current statement. Only an assignment
+        // of a function in a loop needs to know if the code after it always leaves the function (`exits`).
+        var lists: [(list: [Stmt], index: Int, after: Int)] = []
+        let never = -1, always = -2
+        func exits(_ after: Int) -> Bool {
+            var after = after
+            while after >= 0 {
+                let (list, index, outer) = lists[after]
+                for s in list[(index + 1)...] {
+                    let exit = exitOf(s)
+                    if exit.always { return true }
+                    if exit.mayJump { return false }
+                }
+                after = outer
+            }
+            return after == always
+        }
+        // The code of nested functions, which matters only if there are candidates.
+        var nestedBodies: [[Stmt]] = []
+        var nestedExprs: [Expr] = []
 
         func markDisqualTarget(_ e: Expr) {
             switch e {
@@ -1111,43 +1160,43 @@ public final class JSCompiler {
             }
         }
 
-        func recordWrite(_ name: String, rhs: Expr, op: AssignOp, loopDepth: Int, tryDepth: Int, exitsAfter: Bool) {
+        func recordWrite(_ name: String, rhs: Expr, op: AssignOp, loopDepth: Int, tryDepth: Int, exitsAfter: Int) {
             let count = (writeCounts[name] ?? 0) + 1
             writeCounts[name] = count
             if count == 1 && op == .assign && !name.hasPrefix("__ch_") && !name.hasPrefix("$ch_") &&
-               tryDepth == 0 && (loopDepth == 0 || exitsAfter) &&
-               isQualifyingSelfBoundFuncExpr(rhs) {
+               tryDepth == 0 && isQualifyingSelfBoundFuncExpr(rhs) &&
+               (loopDepth == 0 || exits(exitsAfter)) {
                 candidates.insert(name)
             } else {
                 disqualified.insert(name)
             }
         }
 
-        func visitExpr(_ e: Expr, loopDepth: Int, tryDepth: Int, exitsAfter: Bool) {
+        func visitExpr(_ e: Expr, loopDepth: Int, tryDepth: Int, exitsAfter: Int) {
             switch e {
             case .identifier: break
-            case .array(let xs): xs.forEach { visitExpr($0, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
-            case .object(let ps): ps.forEach { visitExpr($0.1, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+            case .array(let xs): xs.forEach { visitExpr($0, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never) }
+            case .object(let ps): ps.forEach { visitExpr($0.1, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never) }
             case .objectRich(let items):
                 for it in items {
                     switch it {
                     case .staticProp(_, let v), .setProto(let v), .spread(let v):
-                        visitExpr(v, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                        visitExpr(v, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
                     case .computedProp(let k, let v), .getter(let k, let v), .setter(let k, let v):
-                        visitExpr(k, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
-                        visitExpr(v, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                        visitExpr(k, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
+                        visitExpr(v, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
                     }
                 }
             case .spread(let x), .unary(_, let x), .awaitExpr(let x), .member(let x, _),
                  .privateMember(let x, _), .privateIn(_, let x), .superIndex(let x):
-                visitExpr(x, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                visitExpr(x, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
             case .yieldExpr(let x, _):
-                if let x { visitExpr(x, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+                if let x { visitExpr(x, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never) }
             case .binary(_, let l, let r), .index(let l, let r):
-                visitExpr(l, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
-                visitExpr(r, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                visitExpr(l, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
+                visitExpr(r, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
             case .ternary(let c, let t, let f):
-                visitExpr(c, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                visitExpr(c, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
                 visitExpr(t, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: exitsAfter)
                 visitExpr(f, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: exitsAfter)
             case .assign(let l, let op, let r):
@@ -1155,70 +1204,64 @@ public final class JSCompiler {
                     recordWrite(n, rhs: r, op: op, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: exitsAfter)
                 } else {
                     markDisqualTarget(l)
-                    visitExpr(l, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                    visitExpr(l, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
                 }
-                visitExpr(r, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                visitExpr(r, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
             case .update(_, _, let t):
                 if case .identifier(let n) = t { disqualified.insert(n) }
-                visitExpr(t, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                visitExpr(t, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
             case .optionalChain(let base, let ops):
-                visitExpr(base, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                visitExpr(base, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
                 for op in ops {
                     switch op {
                     case .member, .privateMember: break
-                    case .index(let k, _): visitExpr(k, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
-                    case .call(let args, _): args.forEach { visitExpr($0, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+                    case .index(let k, _): visitExpr(k, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
+                    case .call(let args, _): args.forEach { visitExpr($0, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never) }
                     }
                 }
             case .sequence(let es):
                 for sub in es { visitExpr(sub, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: exitsAfter) }
             case .call(let c, let args):
                 if case .identifier("eval") = c { hasWithOrEval = true }
-                visitExpr(c, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
-                args.forEach { visitExpr($0, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+                visitExpr(c, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
+                args.forEach { visitExpr($0, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never) }
             case .newExpr(let c, let args):
-                visitExpr(c, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
-                args.forEach { visitExpr($0, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+                visitExpr(c, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
+                args.forEach { visitExpr($0, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never) }
             case .dynamicImport(let s, let o, _):
-                visitExpr(s, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
-                if let o { visitExpr(o, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+                visitExpr(s, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
+                if let o { visitExpr(o, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never) }
             case .superCall(let args):
-                args.forEach { visitExpr($0, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
+                args.forEach { visitExpr($0, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never) }
             case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _):
-                body.forEach { scanNestedStmt($0) }
+                nestedBodies.append(body)
             case .classExpr(_, let sc, let ctor, let methods, let fields, let sbs, _):
-                if let sc { visitExpr(sc, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
-                ctor?.body.forEach { scanNestedStmt($0) }
+                if let sc { visitExpr(sc, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never) }
+                if let ctor { nestedBodies.append(ctor.body) }
                 methods.forEach { m in
-                    if let ke = m.keyExpr { visitExpr(ke, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
-                    m.body.forEach { scanNestedStmt($0) }
+                    if let ke = m.keyExpr { visitExpr(ke, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never) }
+                    nestedBodies.append(m.body)
                 }
                 fields.forEach { f in
-                    if let ke = f.keyExpr { visitExpr(ke, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
-                    if let ie = f.initExpr { scanNestedExpr(ie) }
+                    if let ke = f.keyExpr { visitExpr(ke, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never) }
+                    if let ie = f.initExpr { nestedExprs.append(ie) }
                 }
-                sbs.forEach { b in b.forEach { scanNestedStmt($0) } }
+                nestedBodies.append(contentsOf: sbs)
             default: break
             }
         }
 
-        func visitStmtList(_ list: [Stmt], loopDepth: Int, tryDepth: Int, exitsAfter: Bool) {
-            var suffixExits = [Bool](repeating: false, count: list.count)
-            var running = exitsAfter
-            for i in stride(from: list.count - 1, through: 0, by: -1) {
-                suffixExits[i] = running
-                if stmtAlwaysExits(list[i]) {
-                    running = true
-                } else if stmtMayBreakOrContinue(list[i]) {
-                    running = false
-                }
-            }
+        func visitStmtList(_ list: [Stmt], loopDepth: Int, tryDepth: Int, exitsAfter: Int) {
+            let position = lists.count
+            lists.append((list, 0, exitsAfter))
             for (i, s) in list.enumerated() {
-                visitStmt(s, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: suffixExits[i])
+                lists[position].index = i
+                visitStmt(s, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: position)
             }
+            lists.removeLast()
         }
 
-        func visitStmt(_ s: Stmt, loopDepth: Int, tryDepth: Int, exitsAfter: Bool) {
+        func visitStmt(_ s: Stmt, loopDepth: Int, tryDepth: Int, exitsAfter: Int) {
             switch s {
             case .expr(let e):
                 visitExpr(e, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: exitsAfter)
@@ -1231,7 +1274,7 @@ public final class JSCompiler {
                 }
                 if let initE {
                     recordWrite(name, rhs: initE, op: .assign, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: exitsAfter)
-                    visitExpr(initE, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                    visitExpr(initE, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
                 } else if kind.isLexical {
                     writeCounts[name, default: 0] += 1
                     disqualified.insert(name)
@@ -1239,69 +1282,73 @@ public final class JSCompiler {
             case .block(let bs), .seq(let bs):
                 visitStmtList(bs, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: exitsAfter)
             case .labeled(_, let b):
-                visitStmt(b, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                visitStmt(b, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
             case .ifStmt(let c, let t, let e):
-                visitExpr(c, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                visitExpr(c, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
                 visitStmt(t, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: exitsAfter)
                 if let e { visitStmt(e, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: exitsAfter) }
             case .whileStmt(let c, let b):
-                visitExpr(c, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: false)
-                visitStmt(b, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: false)
+                visitExpr(c, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: never)
+                visitStmt(b, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: never)
             case .doWhileStmt(let b, let c):
-                visitStmt(b, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: false)
-                visitExpr(c, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: false)
+                visitStmt(b, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: never)
+                visitExpr(c, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: never)
             case .switchStmt(let d, let cases):
-                visitExpr(d, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                visitExpr(d, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
                 for c in cases {
-                    if let t = c.test { visitExpr(t, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
-                    visitStmtList(c.body, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                    if let t = c.test { visitExpr(t, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never) }
+                    visitStmtList(c.body, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
                 }
             case .forStmt(let i, let c, let u, let b):
-                if let i { visitStmt(i, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
-                if let c { visitExpr(c, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: false) }
-                if let u { visitExpr(u, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: false) }
-                visitStmt(b, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: false)
+                if let i { visitStmt(i, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never) }
+                if let c { visitExpr(c, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: never) }
+                if let u { visitExpr(u, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: never) }
+                visitStmt(b, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: never)
             case .forInStmt(_, _, let target, let iterable, let b),
                  .forOfStmt(_, _, let target, let iterable, let b),
                  .forAwaitOfStmt(_, _, let target, let iterable, let b):
                 markDisqualTarget(target)
-                visitExpr(iterable, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
-                visitStmt(b, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: false)
+                visitExpr(iterable, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
+                visitStmt(b, loopDepth: loopDepth + 1, tryDepth: tryDepth, exitsAfter: never)
             case .returnStmt(let e):
-                if let e { visitExpr(e, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: tryDepth == 0) }
+                if let e { visitExpr(e, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: tryDepth == 0 ? always : never) }
             case .throwStmt(let e):
-                visitExpr(e, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: tryDepth == 0)
+                visitExpr(e, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: tryDepth == 0 ? always : never)
             case .tryCatch(let tb, let catchVar, let cb, let fb, _):
                 if let cv = catchVar { disqualified.insert(cv) }
-                visitStmtList(tb, loopDepth: loopDepth, tryDepth: tryDepth + 1, exitsAfter: false)
-                if let cb { visitStmtList(cb, loopDepth: loopDepth, tryDepth: tryDepth + 1, exitsAfter: false) }
-                if let fb { visitStmtList(fb, loopDepth: loopDepth, tryDepth: tryDepth + 1, exitsAfter: false) }
+                visitStmtList(tb, loopDepth: loopDepth, tryDepth: tryDepth + 1, exitsAfter: never)
+                if let cb { visitStmtList(cb, loopDepth: loopDepth, tryDepth: tryDepth + 1, exitsAfter: never) }
+                if let fb { visitStmtList(fb, loopDepth: loopDepth, tryDepth: tryDepth + 1, exitsAfter: never) }
             case .withStmt(let obj, let b):
                 hasWithOrEval = true
-                visitExpr(obj, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
-                visitStmt(b, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false)
+                visitExpr(obj, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
+                visitStmt(b, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never)
             case .funcDecl(let fname, _, _, _, let body, _, _, _, _, _):
                 disqualified.insert(fname)
-                body.forEach { scanNestedStmt($0) }
+                nestedBodies.append(body)
             case .classDecl(let cname, let sc, let ctor, let methods, let fields, let sbs, _):
                 disqualified.insert(cname)
-                if let sc { visitExpr(sc, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
-                ctor?.body.forEach { scanNestedStmt($0) }
+                if let sc { visitExpr(sc, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never) }
+                if let ctor { nestedBodies.append(ctor.body) }
                 methods.forEach { m in
-                    if let ke = m.keyExpr { visitExpr(ke, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
-                    m.body.forEach { scanNestedStmt($0) }
+                    if let ke = m.keyExpr { visitExpr(ke, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never) }
+                    nestedBodies.append(m.body)
                 }
                 fields.forEach { f in
-                    if let ke = f.keyExpr { visitExpr(ke, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: false) }
-                    if let ie = f.initExpr { scanNestedExpr(ie) }
+                    if let ke = f.keyExpr { visitExpr(ke, loopDepth: loopDepth, tryDepth: tryDepth, exitsAfter: never) }
+                    if let ie = f.initExpr { nestedExprs.append(ie) }
                 }
-                sbs.forEach { b in b.forEach { scanNestedStmt($0) } }
+                nestedBodies.append(contentsOf: sbs)
             case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos: break
             case .lazyBody: hasWithOrEval = true
             }
         }
 
-        visitStmtList(stmts, loopDepth: 0, tryDepth: 0, exitsAfter: true)
+        visitStmtList(stmts, loopDepth: 0, tryDepth: 0, exitsAfter: always)
+        candidates.subtract(disqualified)
+        if hasWithOrEval || candidates.isEmpty { return [] }
+        for body in nestedBodies { body.forEach { scanNestedStmt($0) } }
+        nestedExprs.forEach { scanNestedExpr($0) }
         if hasWithOrEval { return [] }
         var result: Set<String> = []
         for name in candidates where !disqualified.contains(name) {
@@ -1323,7 +1370,8 @@ public final class JSCompiler {
         in stmts: [Stmt],
         paramNames: Set<String> = [],
         selfBoundVars: Set<String> = [],
-        allowAfterLastWriteUnboxing: Bool = false
+        allowAfterLastWriteUnboxing: Bool = false,
+        summaries: NestedNameSummaries, usesSummaries: Bool
     ) -> (captured: Set<String>, nested: Set<String>) {
         var nestedIdents: Set<String> = []
         var mutatedIdents: Set<String> = []
@@ -1373,16 +1421,44 @@ public final class JSCompiler {
             leaveScope(mark)
         }
 
-        // The step function of an `async` function or generator uses the parameters of its outer function,
-        // also when its body has a `var` with the same name (`beginStep`).
-        var stepShared: Set<String>?
+        // The nested function around the current position.
+        var outer: (params: [String], restParam: String?, body: [Stmt])?
+        var usesSummaries = usesSummaries
         func scanNestedFunction(name: String? = nil, params: [String], restParam: String?, body: [Stmt], skipSelfBoundName: String?) {
-            let mark = hiddenStack.count
-            var shared: Set<String> = []
+            // The step function of an `async` function or generator uses the parameters of its outer function,
+            // also when its body has a `var` with the same name (`beginStep`). So its names depend on the outer function.
             if let name, ResumableFunctions.Kind(stepName: name) != nil {
-                shared = stepShared ?? paramNames.union(collectHoistedVars(in: stmts)).union(["arguments"])
-                stepShared = shared
+                let shared = (outer.map { Set($0.params).union($0.restParam.map { [$0] } ?? []) } ?? paramNames)
+                    .union(collectHoistedVars(in: outer?.body ?? stmts)).union(["arguments"])
+                scanFunctionCode(params: params, restParam: restParam, body: body, shared: shared, skipSelfBoundName: skipSelfBoundName)
+                return
             }
+            if body.isEmpty { return }
+            let savedOuter = outer
+            defer { outer = savedOuter }
+            outer = (params, restParam, body)
+            guard usesSummaries else {
+                scanFunctionCode(params: params, restParam: restParam, body: body, shared: [], skipSelfBoundName: skipSelfBoundName)
+                return
+            }
+            let names: NestedNameSummaries.Names
+            if let known = summaries.find(body, params: params, restParam: restParam) {
+                names = known
+            } else {
+                let saved = (nestedIdents, mutatedIdents, nestedMutated, hidden, hiddenStack, perIterationWrites)
+                (nestedIdents, mutatedIdents, nestedMutated, hidden, hiddenStack, perIterationWrites) = ([], [], [], [:], [], [])
+                scanFunctionCode(params: params, restParam: restParam, body: body, shared: [], skipSelfBoundName: nil)
+                names = .init(params: params, restParam: restParam, body: body,
+                              used: Array(nestedIdents), written: Array(nestedMutated), mutated: Array(mutatedIdents))
+                (nestedIdents, mutatedIdents, nestedMutated, hidden, hiddenStack, perIterationWrites) = saved
+                summaries.add(names)
+            }
+            for name in names.used where name != skipSelfBoundName && hidden[name] == nil { nestedIdents.insert(name) }
+            for name in names.written where hidden[name] == nil { nestedMutated.insert(name) }
+            for name in names.mutated where hidden[name] == nil { mutatedIdents.insert(name) }
+        }
+        func scanFunctionCode(params: [String], restParam: String?, body: [Stmt], shared: Set<String>, skipSelfBoundName: String?) {
+            let mark = hiddenStack.count
             func hideFunctionDecls(_ list: [Stmt]) {
                 let blockMark = hiddenStack.count
                 for name in collectHoistedVars(in: list) { hide(name) }
@@ -1589,7 +1665,10 @@ public final class JSCompiler {
                 // can see the update's write, so its names keep the cell.
                 var headLets: Set<String> = []
                 if let i { collectLetNames(i, into: &headLets) }
+                // The functions in the head are read two times. Without summaries, heads inside heads double the time at each level.
+                let savedUse = usesSummaries
                 if !headLets.isEmpty {
+                    usesSummaries = true
                     headLets.subtract(namesInNestedFunctions {
                         if let i { scanStmt(i, inNested: false) }
                         if let c { scanExpr(c, inNested: false) }
@@ -1608,6 +1687,7 @@ public final class JSCompiler {
                     scanExpr(u, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
                     perIterationWrites = saved
                 }
+                usesSummaries = savedUse
                 scanStmt(b, inNested: inNested, skipSelfBoundName: skipSelfBoundName)
                 leaveScope(mark)
             case .forInStmt(let isDecl, let declKind, let target, let iterable, let b),
@@ -3178,12 +3258,14 @@ public final class JSCompiler {
             conflicts: isTopLevel || evalContext != nil || (isArrow && stepKind == nil) ? evalContext?.forbiddenVarNames ?? [] : ["arguments"]) {
             body = exposed
         }
+        // A function that is in a function without a direct `eval` has none, so most programs need one scan.
+        let mayHaveEval = parent?.forceBoxAllLocals ?? true
+        let bodyHasEval = mayHaveEval && Self.containsDirectEval(in: body, recurseIntoFunctions: true)
         // Scalar replacement of object literals that never escape (ScalarReplacement.swift). Not for
         // top-level code (its bindings are global), eval code, direct eval, debug builds (keep local
         // objects inspectable), or constructors with field initializers.
         body = (isTopLevel || evalContext != nil || !derivedFieldInitStmts.isEmpty
-            || emitDebugLocals || debugEvalWriteback
-            || Self.containsDirectEval(in: body, recurseIntoFunctions: true))
+            || emitDebugLocals || debugEvalWriteback || bodyHasEval)
             ? body
             : Self.scalarReplaceObjectLiterals(in: body, params: params + outerParams, restParam: restParam)
         if isStrict && !debugEvalWriteback {
@@ -3220,9 +3302,9 @@ public final class JSCompiler {
             numUpvalues: 0, numICs: 0, code: [], consts: []
         ))
 
-        let hasDescendantEval = Self.containsDirectEval(in: body, recurseIntoFunctions: true)
-            || Self.containsDirectEval(in: derivedFieldInitStmts, recurseIntoFunctions: true)
-        let hasLocalEval = Self.containsDirectEval(in: body, recurseIntoFunctions: false)
+        let hasDescendantEval = bodyHasEval
+            || mayHaveEval && Self.containsDirectEval(in: derivedFieldInitStmts, recurseIntoFunctions: true)
+        let hasLocalEval = bodyHasEval && Self.containsDirectEval(in: body, recurseIntoFunctions: false)
         var allParamNames = Set(params + outerParams)
         if let restParam { allParamNames.insert(restParam) }
         let needsArguments = !isTopLevel && evalContext == nil && !debugEvalWriteback && !isArrow && !params.contains("arguments") && restParam != "arguments" && Self.usesArguments(in: body)
@@ -3245,11 +3327,13 @@ public final class JSCompiler {
         let selfBoundVars: Set<String> = canUnboxCaptures
             ? Self.findSelfBoundVarFuncs(in: body, paramNames: allParamNames)
             : []
+        let depth = parent.map { $0.depth + 1 } ?? 0
         let analysis = Self.findCapturedNames(
             in: bodyWithoutStep,
             paramNames: allParamNames,
             selfBoundVars: selfBoundVars,
-            allowAfterLastWriteUnboxing: canUnboxCaptures
+            allowAfterLastWriteUnboxing: canUnboxCaptures,
+            summaries: nestedNameSummaries, usesSummaries: depth >= Self.summaryDepth
         )
         let fb = FuncBuilder(
             name: name,
@@ -3265,6 +3349,7 @@ public final class JSCompiler {
         fb.selfBoundVarFuncs = selfBoundVars
         fb.sharesParamsWithStep = sharesParamsWithStep
         fb.forceBoxAllLocals = hasDescendantEval
+        fb.depth = depth
         fb.trackDebugLocals = emitDebugLocals && !debugEvalWriteback
         fb.inClassFieldScope = inClassField
         if let ec = evalContext {
