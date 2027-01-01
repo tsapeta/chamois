@@ -558,7 +558,31 @@ static inline __attribute__((always_inline)) void ch_gc_copy_cell(uint8_t * __re
     memcpy(dst, src, (size_t)size);
 }
 
-static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_core(ChGcCtx * __restrict ctx, uint32_t off) {
+/* Minor GC uses LIFO DFS evacuation so each object and its owned children promote
+ * contiguously (preserving mutator cache locality and coalesced free-list spans). */
+static inline __attribute__((always_inline)) void ch_gc_push_copied(ChGcCtx * __restrict ctx, uint32_t k, const uint8_t *dstRaw, uint32_t dstOff) {
+    if (k <= 20u && ((CH_GC_SCANNABLE_KIND_MASK >> k) & 1u) != 0u) {
+        if (k != CH_CELL_DOUBLE_ARRAY) {
+            ch_gc_push_evac(ctx, dstOff);
+        } else {
+            uint32_t pad = 0u;
+            memcpy(&pad, dstRaw + offsetof(ChDoubleArrayCell, pad), 4u);
+            if (pad != 0u) ch_gc_push_evac(ctx, dstOff);
+        }
+    }
+}
+
+static inline __attribute__((always_inline)) uint32_t ch_gc_forward(uint8_t *srcRaw, ChCellHeader hdr, uint32_t dstOff) {
+    hdr.flags |= CH_FLAG_FORWARDED;
+    hdr.extra = dstOff;
+    memcpy(srcRaw, &hdr, sizeof(hdr));
+    return dstOff;
+}
+
+/* Copies one cell and returns its new offset. Not inline: each scan function has 28 places that copy a cell, and the
+ * inline copies were 340 KB of code. Only the hottest loop has a short inline version (ch_gc_evacuate_small). */
+// @ref LLP 0002#copy-of-a-cell -- one function for all scans, and the inline version for small cells
+static CH_NOINLINE uint32_t ch_gc_evacuate_core(ChGcCtx * __restrict ctx, uint32_t off) {
     uint8_t * __restrict base = ctx->base;
     uint8_t *srcRaw = base + off;
     ChCellHeader hdr;
@@ -616,10 +640,7 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_core(ChGcCt
             if (__builtin_expect(ctx->isIncMarking != 0u, 0)) {
                 ch_gc_mark_black_allocated(ctx, dstOff, inlineSize);
             }
-            hdr.flags |= CH_FLAG_FORWARDED;
-            hdr.extra = dstOff;
-            memcpy(srcRaw, &hdr, sizeof(hdr));
-            return dstOff;
+            return ch_gc_forward(srcRaw, hdr, dstOff);
         }
     }
 
@@ -654,25 +675,39 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_core(ChGcCt
         ch_gc_mark_black_allocated(ctx, dstOff, size);
     }
 
-    /* Minor GC uses LIFO DFS evacuation so each object and its owned children promote
-     * contiguously (preserving mutator cache locality and coalesced free-list spans). */
-    if (__builtin_expect(ctx->isMajor == 0u, 1)) {
-        uint32_t k = (uint32_t)hdr.kind;
-        if (k <= 20u && ((CH_GC_SCANNABLE_KIND_MASK >> k) & 1u) != 0u) {
-            if (k != CH_CELL_DOUBLE_ARRAY) {
-                ch_gc_push_evac(ctx, dstOff);
-            } else {
-                uint32_t pad = 0u;
-                memcpy(&pad, dstRaw + offsetof(ChDoubleArrayCell, pad), 4u);
-                if (pad != 0u) ch_gc_push_evac(ctx, dstOff);
-            }
-        }
-    }
+    if (__builtin_expect(ctx->isMajor == 0u, 1)) ch_gc_push_copied(ctx, (uint32_t)hdr.kind, dstRaw, dstOff);
+    return ch_gc_forward(srcRaw, hdr, dstOff);
+}
 
-    hdr.flags |= CH_FLAG_FORWARDED;
-    hdr.extra = dstOff;
-    memcpy(srcRaw, &hdr, sizeof(hdr));
-    return dstOff;
+/* The same copy for the cells that a minor GC without incremental marking finds most often: at most 64 bytes, and room
+ * in the current destination. All other cells go to ch_gc_evacuate_core. */
+static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_small(ChGcCtx * __restrict ctx, uint32_t off) {
+    uint8_t * __restrict base = ctx->base;
+    uint8_t *srcRaw = base + off;
+    ChCellHeader hdr;
+    memcpy(&hdr, srcRaw, sizeof(hdr));
+    if ((hdr.flags & CH_FLAG_FORWARDED) != 0) return hdr.extra;
+    const uint32_t k = (uint32_t)hdr.kind;
+    /* These kinds need more than a copy of their bytes. */
+    if (__builtin_expect((k == CH_CELL_STRING_EXT && (hdr.flags & CH_FLAG_HOST_ARENA) != 0) || k == CH_CELL_ARRAY_BUFFER, 0)) {
+        return ch_gc_evacuate_core(ctx, off);
+    }
+    const uint32_t size = ch_gc_cell_size_fast(srcRaw, hdr);
+    const uint32_t dstOff = ctx->dstPtr;
+    if (__builtin_expect(size > 64u || size > ctx->dstEnd - dstOff, 0)) return ch_gc_evacuate_core(ctx, off);
+    ctx->dstPtr = dstOff + size;
+    ctx->promotedBytes += (uint64_t)size;
+    uint8_t *dstRaw = base + dstOff;
+    /* Cells have at least 16 bytes, and their sizes are multiples of 8. */
+    uint32_t c = 0u;
+    do {
+        memcpy(dstRaw + c, srcRaw + c, 16u);
+        c += 16u;
+    } while (c + 16u <= size);
+    if (c < size) memcpy(dstRaw + c, srcRaw + c, 8u);
+    dstRaw[offsetof(ChCellHeader, flags)] = (uint8_t)((hdr.flags & ~(CH_FLAG_REMEMBERED | CH_FLAG_FORWARDED)) | CH_FLAG_OLD_GEN);
+    ch_gc_push_copied(ctx, k, dstRaw, dstOff);
+    return ch_gc_forward(srcRaw, hdr, dstOff);
 }
 
 static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_minor(ChGcCtx * __restrict ctx, uint32_t off) {
@@ -711,6 +746,15 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_sv_minor(Ch
     uint32_t nStart = ctx->nurseryStart;
     if ((uint32_t)(off - nStart) >= (ctx->nurseryEnd - nStart)) return sv;
     return ch_gc_evacuate_core(ctx, off) | tag;
+}
+
+static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_sv_minor_small(ChGcCtx * __restrict ctx, uint32_t sv) {
+    uint32_t tag = sv & CH_STAG_MASK;
+    if (((0x37u >> tag) & 1u) == 0) return sv;
+    uint32_t off = sv & ~CH_STAG_MASK;
+    uint32_t nStart = ctx->nurseryStart;
+    if ((uint32_t)(off - nStart) >= (ctx->nurseryEnd - nStart)) return sv;
+    return ch_gc_evacuate_small(ctx, off) | tag;
 }
 
 static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_sv_minor_inc(ChGcCtx * __restrict ctx, uint32_t sv) {
@@ -1178,7 +1222,7 @@ void ch_gc_dfs_scan_evac(ChGcCtx *ctx) {
             uint8_t *raw = base + off;
             ChCellHeader hdr;
             memcpy(&hdr, raw, sizeof(hdr));
-            CH_GC_SCAN_CELL_BODY(ch_gc_evacuate_minor, ch_gc_evacuate_sv_minor);
+            CH_GC_SCAN_CELL_BODY(ch_gc_evacuate_minor, ch_gc_evacuate_sv_minor_small);
         }
     }
 }
