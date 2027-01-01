@@ -347,11 +347,12 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
     ops.vmCreate = { configPtr in
         let cfg = configPtr?.pointee ?? ChJsiRuntimeConfig()
         let nursery = cfg.nurseryBytes > 0 ? cfg.nurseryBytes : 4 * 1024 * 1024
-        let oldSpace = cfg.oldSemiSpaceBytes > 0 ? cfg.oldSemiSpaceBytes : 64 * 1024 * 1024
+        let oldSpace = cfg.oldSemiSpaceBytes > 0 ? cfg.oldSemiSpaceBytes : 32 * 1024 * 1024
         // The old generation starts at `oldSpace` and can grow to `maxOldSpace`.
         let maxOldSpace = cfg.maxOldSemiSpaceBytes > 0
             ? max(cfg.maxOldSemiSpaceBytes, oldSpace)
             : max(oldSpace, 512 * 1024 * 1024)
+        let maxNursery: Int? = cfg.maxNurseryBytes > 0 ? cfg.maxNurseryBytes : nil
         let mode = VMThreadSafetyMode(rawValue: cfg.threadSafetyMode) ?? .unchecked
         let vmConfig = JSVMConfiguration(
             threadSafety: mode,
@@ -364,6 +365,7 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
             oldSemiSpaceBytes: oldSpace,
             maxOldSemiSpaceBytes: maxOldSpace,
             launchNurseryBytes: cfg.launchNurseryBytes,
+            maxNurseryBytes: maxNursery,
             configuration: vmConfig
         )
         // eval and Function compile with ChamoisCompile (JSVMConfiguration.allowsDynamicCode).
@@ -424,8 +426,22 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
         outInfo.pointee = unwrapVM(swiftVm).jsiHeapInfo()
     }
 
-    ops.setExternalMemoryPressure = { swiftVm, bytes in
-        unwrapVM(swiftVm).setExternalMemoryPressure(Int(bytes))
+    ops.setExternalMemoryPressure = { swiftVm, objRaw, bytes in
+        unwrapVM(swiftVm).jsiSetExternalMemoryPressure(JSValue(raw: objRaw), bytes: Int(bytes))
+    }
+
+    ops.setFinalizeCallbacks = { swiftVm, ctx, willFinalize, didFinalize in
+        let vm = unwrapVM(swiftVm)
+        if let willFinalize {
+            vm.heap.onWillFinalize = { willFinalize(ctx) }
+        } else {
+            vm.heap.onWillFinalize = nil
+        }
+        if let didFinalize {
+            vm.heap.onDidFinalize = { didFinalize(ctx) }
+        } else {
+            vm.heap.onDidFinalize = nil
+        }
     }
 
     // MARK: Compilation, evaluation, microtasks

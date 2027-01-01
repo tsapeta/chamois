@@ -1039,20 +1039,26 @@ typedef struct {
     uint32_t descOff;  /* HeapPtr32 to description string cell, or 0 for undefined */
 } ChSymbolCell;
 
+/* header.aux flag on CH_CELL_NATIVE_STATE and CH_CELL_JSI_HOST_OBJ when explicit
+ * external memory pressure was recorded via setExternalMemoryPressure(obj, bytes).
+ * On CH_CELL_NATIVE_STATE the byte count is stored in pad0 (low 32) and pad1 (high 32).
+ * On CH_CELL_JSI_HOST_OBJ the byte count (clamped to UINT32_MAX) is stored in pad. */
+#define CH_NS_AUX_HAS_PRESSURE 1u
+
 /* Dynamic JSI HostObject cell under CH_PTAG_OBJECT.
  * header.extra = jsiHostObjId in VM's JSI HostObject table. */
 typedef struct {
     ChCellHeader header;
     uint32_t proto;    /* HeapPtr32 to prototype ObjectCell */
-    uint32_t pad;
+    uint32_t pad;      /* explicit external pressure bytes when header.aux & CH_NS_AUX_HAS_PRESSURE */
 } ChJsiHostObjectCell;
 
 /* NativeState attachment cell stored in an invisible internal slot on CH_CELL_OBJECT.
- * header.extra = nativeStateId in VM's NativeState table (finalized on GC sweep). */
+ * header.extra = nativeStateId in VM's NativeState table (0 for pressure-only cells; finalized on GC sweep). */
 typedef struct {
     ChCellHeader header;
-    uint32_t pad0;
-    uint32_t pad1;
+    uint32_t pad0;     /* low 32 bits of explicit external pressure when CH_NS_AUX_HAS_PRESSURE */
+    uint32_t pad1;     /* high 32 bits of explicit external pressure when CH_NS_AUX_HAS_PRESSURE */
 } ChNativeStateCell;
 
 /* ES6 Proxy cell under CH_PTAG_OBJECT (target = object/closure, handler = object or 0 if revoked). */

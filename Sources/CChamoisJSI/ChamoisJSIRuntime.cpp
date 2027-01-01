@@ -8,13 +8,18 @@
 #include <atomic>
 #include <cassert>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <os/lock.h>
+#if defined(__APPLE__)
+#include <pthread.h>
+#endif
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -629,6 +634,202 @@ class ChamoisPreparedJavaScript final : public fjsi::PreparedJavaScript {
 
 class ChamoisJSIRuntime;
 
+// @ref LLP 0008#background-jsi-finalization -- Lazy batched background finalizer thread for JSI C++ wrappers
+// Batched background finalizer queue for JSI HostObject, HostFunction, and NativeState wrappers
+// (analogous to Hermes's finalizerExecutor_). During a GC sweep, finalizeCell callbacks run inside
+// beginBatch()/endBatch(), staging dead boxes on the GC thread with zero per-object locking. At
+// endBatch(), the batch moves into pending_ under a single lock + notify_one() so C++ teardown
+// (such as React Native Fabric ShadowNode trees) runs off the JS thread. Releases outside a GC
+// batch (such as NativeState overwrites or runtime teardown after shutdown()) destroy synchronously
+// and spawn no thread.
+class JsiFinalizerQueue {
+ public:
+  struct Item {
+    void* ctx;
+    void (*destroy)(void*) noexcept;
+  };
+
+  JsiFinalizerQueue() = default;
+  ~JsiFinalizerQueue() {
+    shutdown();
+  }
+
+  JsiFinalizerQueue(const JsiFinalizerQueue&) = delete;
+  JsiFinalizerQueue& operator=(const JsiFinalizerQueue&) = delete;
+
+  void beginBatch() noexcept {
+    ++batchDepth_;
+  }
+
+  void endBatch() noexcept {
+    if (batchDepth_ == 0) {
+      return;
+    }
+    --batchDepth_;
+    if (batchDepth_ != 0 || staging_.empty()) {
+      return;
+    }
+    flushStaging();
+  }
+
+  void enqueue(void* ctx, void (*destroy)(void*) noexcept) noexcept {
+    if (!ctx || !destroy) {
+      return;
+    }
+    if (batchDepth_ > 0 && !shuttingDown_.load(std::memory_order_acquire)) {
+      staging_.push_back(Item{ctx, destroy});
+      return;
+    }
+    destroy(ctx);
+  }
+
+  void drain() noexcept {
+    if (!workerStarted_.load(std::memory_order_acquire)) {
+      return;
+    }
+    if (std::this_thread::get_id() == workerId_) {
+      return;
+    }
+    std::unique_lock<std::mutex> lock(mutex_);
+    drainedCv_.wait(lock, [this]() {
+      return pending_.empty() && !processing_;
+    });
+  }
+
+  void shutdown() noexcept {
+    shuttingDown_.store(true, std::memory_order_release);
+    if (!staging_.empty()) {
+      std::vector<Item> local;
+      local.swap(staging_);
+      for (const Item& item : local) {
+        item.destroy(item.ctx);
+      }
+    }
+    std::thread toJoin;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stop_ = true;
+      wakeCv_.notify_all();
+      drainedCv_.notify_all();
+      if (worker_.joinable()) {
+        toJoin = std::move(worker_);
+      }
+    }
+    if (toJoin.joinable()) {
+      if (std::this_thread::get_id() == toJoin.get_id()) {
+        toJoin.detach();
+      } else {
+        toJoin.join();
+      }
+    }
+    workerStarted_.store(false, std::memory_order_release);
+  }
+
+  static void willFinalizeTrampoline(void* ctx) noexcept {
+    static_cast<JsiFinalizerQueue*>(ctx)->beginBatch();
+  }
+
+  static void didFinalizeTrampoline(void* ctx) noexcept {
+    static_cast<JsiFinalizerQueue*>(ctx)->endBatch();
+  }
+
+ private:
+  static constexpr size_t kBackpressureLimit = 32768;
+
+  void flushStaging() noexcept {
+    std::vector<Item> batch;
+    batch.swap(staging_);
+    if (shuttingDown_.load(std::memory_order_acquire)) {
+      for (const Item& item : batch) {
+        item.destroy(item.ctx);
+      }
+      return;
+    }
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (stop_) {
+      lock.unlock();
+      for (const Item& item : batch) {
+        item.destroy(item.ctx);
+      }
+      return;
+    }
+    if (!workerStarted_.load(std::memory_order_relaxed)) {
+      try {
+        worker_ = std::thread([this]() { workerLoop(); });
+        workerId_ = worker_.get_id();
+        workerStarted_.store(true, std::memory_order_release);
+      } catch (...) {
+        lock.unlock();
+        for (const Item& item : batch) {
+          item.destroy(item.ctx);
+        }
+        return;
+      }
+    }
+    if (pending_.size() >= kBackpressureLimit &&
+        std::this_thread::get_id() != workerId_) {
+      drainedCv_.wait(lock, [this]() {
+        return pending_.size() < kBackpressureLimit / 2 || stop_;
+      });
+    }
+    if (pending_.empty()) {
+      pending_.swap(batch);
+    } else {
+      pending_.insert(pending_.end(), batch.begin(), batch.end());
+    }
+    wakeCv_.notify_one();
+  }
+
+  void workerLoop() noexcept {
+#if defined(__APPLE__)
+    pthread_setname_np("chamois.finalizer");
+#endif
+    std::vector<Item> local;
+    while (true) {
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        wakeCv_.wait(lock, [this]() {
+          return !pending_.empty() || stop_;
+        });
+        if (pending_.empty() && stop_) {
+          processing_ = false;
+          drainedCv_.notify_all();
+          return;
+        }
+        local.swap(pending_);
+        processing_ = true;
+      }
+      for (const Item& item : local) {
+        item.destroy(item.ctx);
+      }
+      local.clear();
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        processing_ = false;
+        if (pending_.empty() || pending_.size() < kBackpressureLimit / 2) {
+          drainedCv_.notify_all();
+        }
+      }
+    }
+  }
+
+  // GC-thread-only staging state (serialized by JSVM).
+  uint32_t batchDepth_ = 0;
+  std::vector<Item> staging_;
+
+  // Shared synchronization with the lazy worker thread.
+  std::atomic<bool> shuttingDown_{false};
+  std::atomic<bool> workerStarted_{false};
+  std::mutex mutex_;
+  std::condition_variable wakeCv_;
+  std::condition_variable drainedCv_;
+  std::vector<Item> pending_;
+  bool processing_ = false;
+  bool stop_ = false;
+  std::thread worker_;
+  std::thread::id workerId_{};
+};
+
 struct HostObjectBox {
   ChamoisJSIRuntime* rt;
   std::shared_ptr<fjsi::HostObject> ho;
@@ -640,6 +841,7 @@ struct HostFunctionBox {
 };
 
 struct NativeStateBox {
+  JsiFinalizerQueue* finalizers;
   std::shared_ptr<fjsi::NativeState> state;
 };
 
@@ -649,8 +851,11 @@ struct MutableBufferBox {
 
 class ChamoisInstrumentation final : public fjsi::Instrumentation {
  public:
-  ChamoisInstrumentation(const ChJsiBridgeOps* ops, void* swiftVm) noexcept
-      : ops_(ops), swiftVm_(swiftVm) {}
+  ChamoisInstrumentation(
+      const ChJsiBridgeOps* ops,
+      void* swiftVm,
+      JsiFinalizerQueue* finalizers) noexcept
+      : ops_(ops), swiftVm_(swiftVm), finalizers_(finalizers) {}
 
   std::string getRecordedGCStats() override {
     return "";
@@ -677,6 +882,9 @@ class ChamoisInstrumentation final : public fjsi::Instrumentation {
   void collectGarbage(std::string /*cause*/) override {
     if (ops_ && ops_->collectMajor && swiftVm_) {
       ops_->collectMajor(swiftVm_);
+    }
+    if (finalizers_) {
+      finalizers_->drain();
     }
   }
 
@@ -715,6 +923,7 @@ class ChamoisInstrumentation final : public fjsi::Instrumentation {
  private:
   const ChJsiBridgeOps* ops_;
   void* swiftVm_;
+  JsiFinalizerQueue* finalizers_;
 };
 
 class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
@@ -729,7 +938,16 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     vmState_ = ops_.vmGetState(swiftVm_);
     pool_ = new ChJsiHandlePool(
         &ops_, swiftVm_, threadSafetyMode_ != 0, ops_.nurseryLimit(swiftVm_));
-    instrumentation_ = std::make_unique<ChamoisInstrumentation>(&ops_, swiftVm_);
+    finalizers_ = std::make_unique<JsiFinalizerQueue>();
+    if (ops_.setFinalizeCallbacks) {
+      ops_.setFinalizeCallbacks(
+          swiftVm_,
+          finalizers_.get(),
+          &JsiFinalizerQueue::willFinalizeTrampoline,
+          &JsiFinalizerQueue::didFinalizeTrampoline);
+    }
+    instrumentation_ = std::make_unique<ChamoisInstrumentation>(
+        &ops_, swiftVm_, finalizers_.get());
 
     vmState_->jsiHandlePool = pool_;
     vmState_->visitJsiHandles = &ChJsiHandlePool::visitCallback;
@@ -742,13 +960,21 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
 
   ~ChamoisJSIRuntime() override {
     // @ref LLP 0008#single-owner-handle-pool-and-teardown -- 5-step teardown order so destructors and outliving handles stay safe
-    // 1. Detach GC handle root & direct C++ dispatch callbacks before teardown.
+    // 1. Detach GC handle root, batch finalizer hooks, and direct C++ dispatch callbacks, then
+    //    drain and join any lazy background finalizer thread while pool_, runtimeData_, and
+    //    swiftVm_ are still alive.
+    if (swiftVm_ && ops_.setFinalizeCallbacks) {
+      ops_.setFinalizeCallbacks(swiftVm_, nullptr, nullptr, nullptr);
+    }
     if (vmState_) {
       vmState_->visitJsiHandles = nullptr;
       vmState_->jsiHandlePool = nullptr;
       vmState_->jsiHostCallFast = nullptr;
       vmState_->jsiHostObjGetFast = nullptr;
       vmState_->jsiHostObjSetFast = nullptr;
+    }
+    if (finalizers_) {
+      finalizers_->shutdown();
     }
 
     // 2. Release custom runtime data while handlePool_ and swiftVm_ are alive.
@@ -775,20 +1001,21 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       pool_->setShuttingDown(true);
     }
 
-    // 4. Destroy Swift JSVM while handlePool_ is STILL alive, so HostObjects,
-    //    HostFunctions, and NativeStates holding jsi::Value/Object members can
-    //    safely invalidate their handles inside their C++ destructors.
+    // 4. Destroy Swift JSVM while handlePool_ and finalizers_ (already shut down, so synchronous)
+    //    are STILL alive, so HostObjects, HostFunctions, and NativeStates holding jsi::Value/Object
+    //    members can safely invalidate their handles inside their C++ destructors.
     if (swiftVm_) {
       ops_.vmDestroy(swiftVm_);
       swiftVm_ = nullptr;
       vmState_ = nullptr;
     }
 
-    // 5. Destroy instrumentation and detach handle pool last.
+    // 5. Destroy instrumentation and finalizer queue, then detach handle pool last.
     //    If any jsi::Value / PropNameID handles outlive this runtime (e.g. Swift -O
     //    releasing a local JavaScriptRuntime before a local ~Copyable JavaScriptValue),
     //    the handle pool stays alive until the last handle invalidates and frees itself.
     instrumentation_.reset();
+    finalizers_.reset();
     if (pool_) {
       pool_->detachRuntimeAndRelease();
       pool_ = nullptr;
@@ -1772,7 +1999,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       checkStatus(ops_.setNativeState(swiftVm_, rawOf(obj), nullptr, nullptr));
       return;
     }
-    auto* box = new NativeStateBox{std::move(state)};
+    auto* box = new NativeStateBox{finalizers_.get(), std::move(state)};
     int32_t st = ops_.setNativeState(
         swiftVm_, rawOf(obj), box, &nativeStateReleaseTrampoline);
     if (st != CH_DISPATCH_OK) {
@@ -3372,9 +3599,17 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     return out != 0;
   }
 
-  void setExternalMemoryPressure(const fjsi::Object& /*obj*/, size_t amount)
+  void setExternalMemoryPressure(const fjsi::Object& obj, size_t amount)
       override {
-    ops_.setExternalMemoryPressure(swiftVm_, amount);
+    uint64_t raw = rawOf(obj);
+    if (ch_is_object(raw)) {
+      ChCellHeader hdr;
+      std::memcpy(&hdr, vmState_->cageBase + ch_as_ptr(raw), sizeof(hdr));
+      if (hdr.kind == CH_CELL_PROXY) {
+        throw fjsi::JSINativeException("Cannot set external memory on Proxy");
+      }
+    }
+    checkStatus(ops_.setExternalMemoryPressure(swiftVm_, raw, amount));
   }
 
   // MARK: Native Intrinsic Error Constructors
@@ -4155,8 +4390,17 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     }
   }
 
-  static void hostObjectReleaseTrampoline(void* ctx) noexcept {
+  static void destroyHostObjectBox(void* ctx) noexcept {
     delete static_cast<HostObjectBox*>(ctx);
+  }
+
+  static void hostObjectReleaseTrampoline(void* ctx) noexcept {
+    auto* box = static_cast<HostObjectBox*>(ctx);
+    if (box && box->rt && box->rt->finalizers_) {
+      box->rt->finalizers_->enqueue(box, &destroyHostObjectBox);
+      return;
+    }
+    delete box;
   }
 
   static CH_NOINLINE int32_t hostFunctionCallManyArgs(
@@ -4293,12 +4537,30 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     }
   }
 
-  static void hostFunctionReleaseTrampoline(void* ctx) noexcept {
+  static void destroyHostFunctionBox(void* ctx) noexcept {
     delete static_cast<HostFunctionBox*>(ctx);
   }
 
-  static void nativeStateReleaseTrampoline(void* ctx) noexcept {
+  static void hostFunctionReleaseTrampoline(void* ctx) noexcept {
+    auto* box = static_cast<HostFunctionBox*>(ctx);
+    if (box && box->rt && box->rt->finalizers_) {
+      box->rt->finalizers_->enqueue(box, &destroyHostFunctionBox);
+      return;
+    }
+    delete box;
+  }
+
+  static void destroyNativeStateBox(void* ctx) noexcept {
     delete static_cast<NativeStateBox*>(ctx);
+  }
+
+  static void nativeStateReleaseTrampoline(void* ctx) noexcept {
+    auto* box = static_cast<NativeStateBox*>(ctx);
+    if (box && box->finalizers) {
+      box->finalizers->enqueue(box, &destroyNativeStateBox);
+      return;
+    }
+    delete box;
   }
 
   static void mutableBufferDeallocTrampoline(void* ctx) noexcept {
@@ -4315,6 +4577,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   uint8_t threadSafetyMode_ = 0;
   uint32_t jsErrorDepth_ = 0;
   ChJsiHandlePool* pool_ = nullptr;
+  std::unique_ptr<JsiFinalizerQueue> finalizers_;
   std::unique_ptr<ChamoisInstrumentation> instrumentation_;
   // Sparse maps keyed by atomId / shapeId: JSI callers only touch a tiny subset of the VM's
   // atoms and shapes, so dense vectors would waste megabytes on untouched slots.

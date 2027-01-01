@@ -1715,6 +1715,7 @@ public final class JSVM: GCRootVisitor {
         oldSemiSpaceBytes: Int = 6 * 1024 * 1024,
         maxOldSemiSpaceBytes: Int? = nil,
         launchNurseryBytes: Int = 0,
+        maxNurseryBytes: Int? = nil,
         regStackCapacity: Int = 262_144,
         frameStackCapacity: Int = 8_192,
         configuration: JSVMConfiguration = .init()
@@ -1727,6 +1728,7 @@ public final class JSVM: GCRootVisitor {
             maxOldSemiSpaceBytes: maxOldSemiSpaceBytes
                 ?? max(oldSemiSpaceBytes, HeapCage.defaultMaxOldSemiSpaceBytes),
             launchNurseryBytes: launchNurseryBytes,
+            maxNurseryBytes: maxNurseryBytes,
             nurseryOffsetStagger: stagger,
             separateOffsets: configuration.validateForeignValues
         )
@@ -2141,6 +2143,8 @@ public final class JSVM: GCRootVisitor {
         heap.onReleaseJsiHostObject = nil
         heap.onReleaseNativeState = nil
         heap.onReleaseJsiHostFunction = nil
+        heap.onWillFinalize = nil
+        heap.onDidFinalize = nil
         heap.onVisitEphemerons = nil
         heap.onUpdateWeakRefs = nil
         removeDictionaryShapeSupport()

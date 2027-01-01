@@ -495,6 +495,8 @@ public final class HeapCage {
     private let pageBytes: Int
     /// Highest nursery offset reached since the last OS page discard.
     private var nurseryDirtyHighWater: UInt32 = 0
+    /// Highest old-gen offset reached in the active semi-space since the last OS page discard.
+    private var oldDirtyHighWater: UInt32 = 0
     /// Monotonic timestamp (ns) of the previous minor GC; gates nursery tail discard so tight
     /// allocation loops do not pay repeated page-fault overhead.
     private var lastMinorGcNs: UInt64 = 0
@@ -511,9 +513,43 @@ public final class HeapCage {
     /// Direct pointer to `ChVmState` so C inline barriers and Swift barriers share one live cursor.
     public var cRemStatePtr: UnsafeMutablePointer<ChVmState>?
 
-    /// Tracked cells requiring Swift-side cleanup on sweep (HostObject / ArrayBuffer).
+    /// Tracked cells requiring Swift-side cleanup on sweep (HostObject / ArrayBuffer / JSI).
     private var nurseryFinalizers: [UInt32] = []
     private var oldFinalizers: [UInt32] = []
+
+    /// Implicit native memory weight assigned to unweighted NativeState / HostObject / JSI
+    /// HostObject cells so dead native subtrees (such as React Native Fabric ShadowNodes)
+    /// trigger incremental old-gen collection even when the host does not call
+    /// `setExternalMemoryPressure`.
+    public static let implicitNativeObjectBytes = 4096
+    /// Smaller implicit weight for JSI HostFunction closures (mostly long-lived module methods).
+    public static let implicitHostFunctionBytes = 256
+    /// Minimum native-pressure trigger before the first major GC.
+    private static let minNativeMarkTriggerBytes = 8 * 1024 * 1024
+
+    /// Weighted native memory (explicit `setExternalMemoryPressure` plus implicit weights on
+    /// unweighted native wrappers) kept alive by `oldFinalizers`.
+    public private(set) var oldNativePressureBytes: Int = 0
+    /// Total explicit `setExternalMemoryPressure` bytes across all live objects (nursery + old).
+    public private(set) var explicitExternalPressureBytes: Int = 0
+    /// Explicit `setExternalMemoryPressure` bytes currently attributed to nursery cells.
+    public private(set) var nurseryExplicitPressureBytes: Int = 0
+    /// Positive explicit `setExternalMemoryPressure` bytes added since the last GC (nursery + old).
+    public private(set) var explicitPressureDeltaSinceGC: Int = 0
+    /// Next `oldNativePressureBytes` threshold that triggers an incremental old-gen mark cycle.
+    public private(set) var nextNativeMarkTriggerBytes: Int = minNativeMarkTriggerBytes
+    /// Number of tracked old-gen finalizer cells.
+    public var oldFinalizerCount: Int { oldFinalizers.count }
+    /// Snapshot of `oldFinalizers.count` taken at `startIncrementalMark` so floating garbage
+    /// promoted during marking (allocate-black) never ratchets `nextNativeMarkTriggerBytes`.
+    private var markStartOldFinalizerCount: Int = 0
+    /// True when the active incremental cycle is driven by native memory pressure.
+    private var markCycleForNativePressure: Bool = false
+
+    /// Optional batch hooks bracketed around non-empty finalizer sweeps so JSI runtimes can
+    /// transfer dead native boxes to a background finalizer thread in one lock per GC.
+    public var onWillFinalize: (() -> Void)?
+    public var onDidFinalize: (() -> Void)?
 
     /// External buffers keyed by `externalId` stored in `ChArrayBufferCell`.
     private var externalBuffers: [UInt32: ExternalBufferBox] = [:]
@@ -631,6 +667,11 @@ public final class HeapCage {
     private var sweepLowerEnd: UInt32 = 0
     private var nextMarkTriggerBytes: Int = 0
 
+    @inline(__always)
+    private var markTriggerReached: Bool {
+        oldUsedBytes >= nextMarkTriggerBytes || oldNativePressureBytes >= nextNativeMarkTriggerBytes
+    }
+
     // Segregated free lists (`CH_GC_NUM_FREE_CLASSES` = 32) and reusable DFS minor-GC worklist
     private let freeListHeads: UnsafeMutablePointer<UInt32>
     private var freeListMask: UInt32 = 0
@@ -681,6 +722,8 @@ public final class HeapCage {
     ///   - launchNurseryBytes: Size of the nursery until the first GC, when it is larger than
     ///     `nurseryBytes`. A cage uses it only when it can reserve 64 MiB for the old generation,
     ///     and it uses at most 1/8 of this reservation.
+    ///   - maxNurseryBytes: Optional upper bound for adaptive nursery growth after the first GC
+    ///     (`nil` keeps the default adaptive ceiling of up to 16 MiB).
     ///   - nurseryOffsetStagger: Bytes between the start of the cage and the nursery.
     ///   - separateOffsets: Gives the cage offsets that no other live cage with this option uses.
     ///     The cage starts at offset 0 when no such range is free.
@@ -689,6 +732,7 @@ public final class HeapCage {
         oldSemiSpaceBytes: Int = 6 * 1024 * 1024,
         maxOldSemiSpaceBytes: Int? = nil,
         launchNurseryBytes: Int = 0,
+        maxNurseryBytes: Int? = nil,
         nurseryOffsetStagger: UInt32 = 0,
         separateOffsets: Bool = false
     ) {
@@ -703,7 +747,12 @@ public final class HeapCage {
         let canGrow = maxOldSemiSpaceBytes != nil && preliminaryRBytes >= 64 * 1024 * 1024
         let adaptiveNurseryBytes: Int
         if canGrow && nBytes >= 1 * 1024 * 1024 {
-            adaptiveNurseryBytes = max(nBytes, min(16 * 1024 * 1024, preliminaryRBytes / 16))
+            let defaultMax = min(16 * 1024 * 1024, preliminaryRBytes / 16)
+            if let cap = maxNurseryBytes, cap > 0 {
+                adaptiveNurseryBytes = max(nBytes, min(defaultMax, align8(cap)))
+            } else {
+                adaptiveNurseryBytes = max(nBytes, defaultMax)
+            }
         } else {
             adaptiveNurseryBytes = nBytes
         }
@@ -790,6 +839,7 @@ public final class HeapCage {
         self.oldFromStart = self.spaceAStart
         self.oldFromEnd = self.oldFromStart + UInt32(oBytes)
         self.oldPtr = self.oldFromStart
+        self.oldDirtyHighWater = self.oldFromStart
 
         self.oldToStart = self.spaceBStart
         self.oldToEnd = self.oldToStart + UInt32(oBytes)
@@ -861,6 +911,7 @@ public final class HeapCage {
         self.oldFromStart = snapshot.oldFromStart
         self.oldFromEnd = snapshot.oldFromEnd
         self.oldPtr = snapshot.oldFromStart
+        self.oldDirtyHighWater = snapshot.oldFromStart
 
         self.oldToStart = snapshot.oldToStart
         self.oldToEnd = snapshot.oldToEnd
@@ -964,7 +1015,12 @@ public final class HeapCage {
             lowSurvivalStreak += 1
             highSurvivalStreak = 0
             if lowSurvivalStreak >= 2 {
-                let maxByReserve = Int(nurseryMaxEnd &- nurseryStart)
+                var maxByReserve = Int(nurseryMaxEnd &- nurseryStart)
+                // When native-backed objects exert pressure, keep the nursery compact (<= 4 MiB)
+                // so incremental mark/sweep slices stay frequent and young native wrappers die early.
+                if oldNativePressureBytes >= 4 * 1024 * 1024 {
+                    maxByReserve = min(maxByReserve, max(initialCap, 4 * 1024 * 1024))
+                }
                 let maxByOld = min(oldCapacityBytes / 2, oldHardLimitBytes / 8)
                 let frontierAvail = oldFromEnd > oldPtr ? Int(oldFromEnd &- oldPtr) / 2 : 0
                 let maxAllowed = min(maxByReserve, min(maxByOld, frontierAvail))
@@ -1158,7 +1214,7 @@ public final class HeapCage {
               Int(initialNurseryEnd &- nurseryStart) >= 1 * 1024 * 1024 else {
             return false
         }
-        if incrementalGCEnabled && incrementalPhase == .idle && oldUsedBytes >= nextMarkTriggerBytes {
+        if incrementalGCEnabled && incrementalPhase == .idle && markTriggerReached {
             return false
         }
         let winMax = UInt32(directWindowBytes)
@@ -1267,8 +1323,11 @@ public final class HeapCage {
             if incrementalPhase == .sweeping {
                 room = frontierAvail + Int(freeListBytes) + Int(sweepEnd &- sweepCursor) / 2
             } else {
-                let roomToTrigger = nextMarkTriggerBytes > oldUsedBytes ? (nextMarkTriggerBytes - oldUsedBytes) : 0
-                room = min(roomToTrigger, frontierAvail + Int(freeListBytes))
+                let jsRoom = nextMarkTriggerBytes > oldUsedBytes ? (nextMarkTriggerBytes - oldUsedBytes) : 0
+                let nativeRoom = nextNativeMarkTriggerBytes > oldNativePressureBytes
+                    ? (nextNativeMarkTriggerBytes - oldNativePressureBytes)
+                    : 0
+                room = min(min(jsRoom, nativeRoom), frontierAvail + Int(freeListBytes))
             }
         } else {
             room = frontierAvail
@@ -1534,6 +1593,7 @@ public final class HeapCage {
         self.oldFromStart = self.spaceAStart
         self.oldFromEnd = self.oldFromStart + UInt32(oBytes)
         self.oldPtr = self.oldFromStart
+        self.oldDirtyHighWater = self.oldFromStart
 
         self.oldToStart = self.spaceBStart
         self.oldToEnd = self.oldToStart + UInt32(oBytes)
@@ -1783,6 +1843,7 @@ public final class HeapCage {
         normalNurseryEnd = initialNurseryEnd
         nurseryEnd = initialNurseryEnd
         oldPtr = oldFromStart &+ UInt32(oldUsedBytes)
+        oldDirtyHighWater = oldPtr
         updateNextMarkTrigger(liveBytes: oldUsedBytes)
 
         if oldUsedBytes > 0 {
@@ -1839,6 +1900,7 @@ public final class HeapCage {
             }
         }
         oldFinalizers = newOldFinalizers
+        recomputeOldNativePressureAfterRestore()
         nextExternalId = newNextExternalId
         externalBytes = newExternalBytes
         externalSoftLimitBytes = min(externalHardLimitBytes, max(initialOldBytes * 4, externalBytes * 2))
@@ -2027,6 +2089,7 @@ public final class HeapCage {
         lowSurvivalStreak = 0
         highSurvivalStreak = 0
         oldPtr = oldFromStart &+ UInt32(snapshot.oldUsedBytes)
+        oldDirtyHighWater = oldPtr
         updateNextMarkTrigger(liveBytes: snapshot.oldUsedBytes)
 
         if snapshot.oldUsedBytes > 0, let src = snapshot.oldGenBuffer {
@@ -2063,6 +2126,7 @@ public final class HeapCage {
             }
         }
         oldFinalizers = snapshot.oldFinalizers
+        recomputeOldNativePressureAfterRestore()
         nextExternalId = snapshot.nextExternalId
         externalBytes = snapshot.externalBytes
         if externalBytes > externalHardLimitBytes {
@@ -2176,13 +2240,106 @@ public final class HeapCage {
         return true
     }
 
+    /// Returns `(total, explicit)` native memory weight for a finalizable cell.
+    /// Explicit `setExternalMemoryPressure` overrides the implicit weight for the same cell so
+    /// native objects are never double-counted.
+    @inline(__always)
+    private static func cellNativeBytes(at raw: UnsafeRawPointer, header: ChCellHeader) -> (total: Int, explicit: Int) {
+        switch UInt32(header.kind) {
+        case CH_CELL_NATIVE_STATE:
+            if (header.aux & UInt16(CH_NS_AUX_HAS_PRESSURE)) != 0 {
+                let ns = raw.load(as: ChNativeStateCell.self)
+                let raw64 = UInt64(ns.pad0) | (UInt64(ns.pad1) << 32)
+                let bytes = Int(min(raw64, UInt64(Int.max / 4)))
+                return (bytes, bytes)
+            }
+            return header.extra != 0 ? (implicitNativeObjectBytes, 0) : (0, 0)
+        case CH_CELL_JSI_HOST_OBJ:
+            if (header.aux & UInt16(CH_NS_AUX_HAS_PRESSURE)) != 0 {
+                let ho = raw.load(as: ChJsiHostObjectCell.self)
+                let bytes = Int(ho.pad)
+                return (bytes, bytes)
+            }
+            return (implicitNativeObjectBytes, 0)
+        case CH_CELL_HOST_OBJECT:
+            return (implicitNativeObjectBytes, 0)
+        case CH_CELL_NATIVE_FN:
+            if (header.flags & UInt8(CH_FLAG_JSI_HOST_FN)) != 0 {
+                return (implicitHostFunctionBytes, 0)
+            }
+            return (0, 0)
+        default:
+            return (0, 0)
+        }
+    }
+
+    private func updateNextNativeMarkTrigger(liveNativeBytes: Int) {
+        // Allow max(6 MiB, live / 2) of additional native pressure above the true pre-mark live
+        // baseline, capped at +12 MiB so dead native trees (e.g. unmounted UI views) are reclaimed
+        // promptly instead of accumulating tens of megabytes of off-heap memory.
+        let headroom = min(max(6 * 1024 * 1024, liveNativeBytes / 2), 12 * 1024 * 1024)
+        nextNativeMarkTriggerBytes = max(Self.minNativeMarkTriggerBytes, liveNativeBytes + headroom)
+    }
+
+    private func recomputeOldNativePressureAfterRestore() {
+        var totalNative = 0
+        var totalExplicit = 0
+        for off in oldFinalizers {
+            let raw = base.advanced(by: Int(off))
+            let hdr = raw.load(as: ChCellHeader.self)
+            let w = Self.cellNativeBytes(at: raw, header: hdr)
+            totalNative &+= w.total
+            totalExplicit &+= w.explicit
+        }
+        oldNativePressureBytes = totalNative
+        explicitExternalPressureBytes = totalExplicit
+        nurseryExplicitPressureBytes = 0
+        explicitPressureDeltaSinceGC = 0
+        updateNextNativeMarkTrigger(liveNativeBytes: totalNative)
+    }
+
+    /// Updates tracked native pressure when `setExternalMemoryPressure` mutates an existing
+    /// finalizable cell in place.
+    public func adjustExternalMemoryPressure(
+        cellOff: UInt32,
+        oldTotal: Int,
+        newTotal: Int,
+        oldExplicit: Int,
+        newExplicit: Int
+    ) {
+        let deltaExplicit = newExplicit - oldExplicit
+        explicitExternalPressureBytes = max(0, explicitExternalPressureBytes + deltaExplicit)
+        if deltaExplicit > 0 {
+            explicitPressureDeltaSinceGC &+= deltaExplicit
+        }
+        if isInNursery(cellOff) {
+            nurseryExplicitPressureBytes = max(0, nurseryExplicitPressureBytes + deltaExplicit)
+        } else {
+            let deltaTotal = newTotal - oldTotal
+            oldNativePressureBytes = max(0, oldNativePressureBytes + deltaTotal)
+        }
+    }
+
     /// Register a nursery or old-gen cell that needs finalization when swept.
     @inline(__always)
     public func registerFinalizer(_ ptr: HeapPtr32) {
+        let raw = base.advanced(by: Int(ptr.raw))
+        let hdr = raw.load(as: ChCellHeader.self)
+        let w = Self.cellNativeBytes(at: raw, header: hdr)
+        if w.explicit > 0 {
+            explicitExternalPressureBytes &+= w.explicit
+            explicitPressureDeltaSinceGC &+= w.explicit
+        }
         if isInNursery(ptr.raw) {
             nurseryFinalizers.append(ptr.raw)
+            if w.explicit > 0 {
+                nurseryExplicitPressureBytes &+= w.explicit
+            }
         } else {
             oldFinalizers.append(ptr.raw)
+            if w.total > 0 {
+                oldNativePressureBytes &+= w.total
+            }
         }
     }
 
@@ -2593,6 +2750,8 @@ public final class HeapCage {
         sweepEnd = 0
         sweepHotBoundary = 0
         sweepLowerEnd = 0
+        markStartOldFinalizerCount = 0
+        markCycleForNativePressure = false
         oldAllocDuringMark.removeAll(keepingCapacity: true)
         resetFreeLists()
     }
@@ -2688,7 +2847,11 @@ public final class HeapCage {
         return headroom
     }
 
-    private func computeMarkSliceBudget(promotedBytes: UInt64, frontierHeadroom: Int64) -> UInt32 {
+    private func computeMarkSliceBudget(
+        promotedBytes: UInt64,
+        promotedNativeBytes: Int,
+        frontierHeadroom: Int64
+    ) -> UInt32 {
         let atHardWall = frontierHeadroom == 0
             && freeListBytes < UInt64(nurseryCapacityBytes)
             && oldCapacityBytes >= oldHardLimitBytes
@@ -2722,13 +2885,26 @@ public final class HeapCage {
         }
         let totalHeadroom = max(1, Int(frontierHeadroom) + Int(freeListBytes * 3 / 4))
         let promotedStep = max(Int(promotedBytes), 128 * 1024)
-        let estSlicesLeft = max(1, totalHeadroom / promotedStep)
-        // Smooth linear pacing capped per pause (~2 MiB max, throttled to ~1.25 MiB when minor
-        // evac already promoted >= 2 MiB) so mark slices stay ~150-260 us while finishing ahead
-        // of steady-state promotion without pushing oldPtr into compaction.
+        var estSlicesLeft = max(1, totalHeadroom / promotedStep)
+        var maxSliceCap = 2 * 1024 * 1024
+        var minSliceCap = 1024 * 1024
+        // When native pressure drives the cycle, pace marking against native growth as well so
+        // marking finishes in ~3-4 minor GCs instead of letting allocate-black floating native
+        // objects accumulate across dozens of slices.
+        if markCycleForNativePressure || oldNativePressureBytes >= nextNativeMarkTriggerBytes {
+            markCycleForNativePressure = true
+            let nativeStep = max(promotedNativeBytes, 512 * 1024)
+            let nativeSlack = min(6 * 1024 * 1024, max(nextNativeMarkTriggerBytes / 3, 2 * 1024 * 1024))
+            let nativeSlicesLeft = max(1, min(4, nativeSlack / nativeStep))
+            estSlicesLeft = min(estSlicesLeft, nativeSlicesLeft)
+            maxSliceCap = 4 * 1024 * 1024
+            minSliceCap = 2 * 1024 * 1024
+        }
+        // Smooth linear pacing capped per pause so mark slices stay sub-millisecond while
+        // finishing ahead of steady-state JS and native promotion.
         let raw = (remainingWork * 5) / (estSlicesLeft * 4)
         let evacPenalty = Int(min(promotedBytes, 2 * 1024 * 1024)) * 3 / 8
-        let maxSlice = max(1024 * 1024, 2 * 1024 * 1024 - evacPenalty)
+        let maxSlice = max(minSliceCap, maxSliceCap - evacPenalty)
         return UInt32(min(max(raw, 256 * 1024), maxSlice))
     }
 
@@ -2743,6 +2919,8 @@ public final class HeapCage {
         ensureMarkStack(minCap: 4096)
         markStackCount = 0
         markedBytes = 0
+        markStartOldFinalizerCount = oldFinalizers.count
+        markCycleForNativePressure = oldNativePressureBytes >= nextNativeMarkTriggerBytes
         oldAllocDuringMark.removeAll(keepingCapacity: true)
         majorGCRequested = false
         onMajorGCWillScan?()
@@ -2824,20 +3002,47 @@ public final class HeapCage {
         onMajorGCDidScan?(ctx.poisoned == 0)
 
         // Finalize dead old-gen cells before sweep overwrites them with CH_CELL_FREE.
+        var survivingPreMarkNative = 0
+        var survivingTotalNative = 0
+        var survivingExplicit = 0
         if !oldFinalizers.isEmpty {
+            let preMarkCutoff = min(markStartOldFinalizerCount, oldFinalizers.count)
             var surviving: [UInt32] = []
             surviving.reserveCapacity(oldFinalizers.count)
-            for off in oldFinalizers {
+            var didFinalizeAny = false
+            for i in 0..<oldFinalizers.count {
+                let off = oldFinalizers[i]
+                let raw = base.advanced(by: Int(off))
+                let hdr = raw.load(as: ChCellHeader.self)
                 if isAliveInOld(off) {
                     surviving.append(off)
+                    let w = Self.cellNativeBytes(at: raw, header: hdr)
+                    survivingTotalNative &+= w.total
+                    survivingExplicit &+= w.explicit
+                    if i < preMarkCutoff {
+                        survivingPreMarkNative &+= w.total
+                    }
                 } else {
-                    let raw = base.advanced(by: Int(off))
-                    let hdr = raw.load(as: ChCellHeader.self)
+                    if !didFinalizeAny {
+                        didFinalizeAny = true
+                        onWillFinalize?()
+                    }
                     finalizeCell(at: raw, header: hdr)
                 }
             }
+            if didFinalizeAny {
+                onDidFinalize?()
+            }
             oldFinalizers = surviving
         }
+        oldNativePressureBytes = survivingTotalNative
+        explicitExternalPressureBytes = survivingExplicit
+        nurseryExplicitPressureBytes = 0
+        explicitPressureDeltaSinceGC = 0
+        markStartOldFinalizerCount = 0
+        // Base the next native trigger only on pre-mark survivors so allocate-black floating
+        // garbage promoted during marking never ratchets the threshold upward.
+        updateNextNativeMarkTrigger(liveNativeBytes: survivingPreMarkNative)
 
         // Prune dead weak references and collection backings before sweep reclaims memory.
         if hasActiveWeakRefs, let updateWeak = onUpdateWeakRefs {
@@ -2878,6 +3083,7 @@ public final class HeapCage {
             sweepCursor = markCeiling
             sweepEnd = markCeiling
             sweepLowerEnd = 0
+            markCycleForNativePressure = false
             incrementalPhase = .idle
         } else {
             // Reset free lists first: every old free block < markCeiling has mark bit 0 and will
@@ -2919,6 +3125,7 @@ public final class HeapCage {
 
     private func finishSweepAccounting() {
         incrementalPhase = .idle
+        markCycleForNativePressure = false
         // Because CH_STAG_STRING cells are marked black without DRAM header reads (counting 16 B
         // during marking), sweep computes the exact live bytes of [markBase ..< markCeiling).
         if sweptLiveBytes > markedBytes {
@@ -2930,10 +3137,32 @@ public final class HeapCage {
             }
             updateNextMarkTrigger(liveBytes: exactLive)
         }
+        discardShrunkOldTailIfSignificant()
+    }
+
+    /// Returns physical pages above `oldPtr` to the OS when incremental sweep shrinks the active
+    /// old-gen frontier significantly (keeping a small warm reserve above `oldPtr`).
+    private func discardShrunkOldTailIfSignificant() {
+        guard isMmapBacked, !gcStress else { return }
+        if oldPtr > oldDirtyHighWater {
+            oldDirtyHighWater = oldPtr
+            return
+        }
+        let warmReserve = max(nurseryCapacityBytes, 2 * 1024 * 1024)
+        let activeCommittedEnd = oldFromStart &+ UInt32(min((oldFromStart == spaceAStart) ? committedA : committedB, oldReservedBytes))
+        let keepEnd = min(activeCommittedEnd, oldFromStart &+ UInt32(pageAlign(Int(oldPtr &- oldFromStart) + warmReserve)))
+        let highEnd = min(activeCommittedEnd, oldFromStart &+ UInt32(pageAlign(Int(oldDirtyHighWater &- oldFromStart))))
+        if highEnd > keepEnd && Int(highEnd &- keepEnd) >= 1024 * 1024 {
+            ch_vm_discard(base.advanced(by: Int(keepEnd)), Int(highEnd &- keepEnd))
+            oldDirtyHighWater = keepEnd
+        }
     }
 
     private func stepIncrementalSweep(byteBudget: UInt32) {
         guard incrementalPhase == .sweeping, let bm = markBitmap else { return }
+        if oldPtr > oldDirtyHighWater {
+            oldDirtyHighWater = oldPtr
+        }
         sweepCursor = ch_gc_sweep_slice(
             base.assumingMemoryBound(to: UInt8.self),
             sweepCursor,
@@ -2981,7 +3210,7 @@ public final class HeapCage {
             let needMark: Bool
             if incrementalGCEnabled {
                 needMark = majorGCRequested
-                    || (incrementalPhase == .idle && (currentOldUsed >= nextMarkTriggerBytes || lowHeadroom))
+                    || (incrementalPhase == .idle && (markTriggerReached || lowHeadroom))
             } else {
                 needMark = majorGCRequested
                     || frontierHeadroom < 512 * 1024
@@ -3078,6 +3307,7 @@ public final class HeapCage {
                 let postHeadroom = ensureMarkingHeadroom(reserve: reserve)
                 let budget = computeMarkSliceBudget(
                     promotedBytes: 0,
+                    promotedNativeBytes: 0,
                     frontierHeadroom: postHeadroom
                 )
                 stepIncrementalMark(byteBudget: budget)
@@ -3167,9 +3397,12 @@ public final class HeapCage {
             ctx.markBitmap = markBitmap
             ctx.sweepCursor = sweepCursor
             ctx.sweepEnd = sweepEnd
-            // Keep per-pause lazy sweep paced ahead of nursery promotion (~2.5 MiB weighted cap)
-            // so free-list reuse finishes sweeping without pushing oldPtr into compaction.
-            ctx.sweepBudget = UInt32(min(max(2 * 1024 * 1024, nurseryCapacityBytes / 2), 3 * 1024 * 1024))
+            // Keep per-pause lazy sweep paced ahead of nursery promotion (~2.5 MiB weighted cap,
+            // rising to 6 MiB when native pressure needs the next mark cycle soon).
+            let nativeSweepUrgent = markCycleForNativePressure || oldNativePressureBytes >= nextNativeMarkTriggerBytes
+            ctx.sweepBudget = nativeSweepUrgent
+                ? UInt32(6 * 1024 * 1024)
+                : UInt32(min(max(2 * 1024 * 1024, nurseryCapacityBytes / 2), 3 * 1024 * 1024))
             ctx.sweptLiveBytes = sweptLiveBytes
         }
 
@@ -3255,6 +3488,9 @@ public final class HeapCage {
         }
 
         oldPtr = ctx.frontierPtr
+        if oldPtr > oldDirtyHighWater {
+            oldDirtyHighWater = oldPtr
+        }
         freeListMask = ctx.freeListMask
         freeListBytes = ctx.freeListBytes
         if incSweeping {
@@ -3270,19 +3506,42 @@ public final class HeapCage {
         if ctx.poisoned != 0 { isPoisoned = true }
 
         // 4. Sweep nursery finalizers (promote surviving ones, finalize dead ones)
+        var promotedNativeBytes = 0
         if !nurseryFinalizers.isEmpty {
             let pendingFinalizers = nurseryFinalizers
             nurseryFinalizers.removeAll(keepingCapacity: true)
+            var didFinalizeAny = false
             for off in pendingFinalizers {
                 let raw = base.advanced(by: Int(off))
                 let hdr = raw.load(as: ChCellHeader.self)
                 if (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 {
-                    oldFinalizers.append(hdr.extra)
+                    let newOff = hdr.extra
+                    oldFinalizers.append(newOff)
+                    let dstRaw = base.advanced(by: Int(newOff))
+                    let dstHdr = dstRaw.load(as: ChCellHeader.self)
+                    let w = Self.cellNativeBytes(at: dstRaw, header: dstHdr)
+                    if w.total > 0 {
+                        oldNativePressureBytes &+= w.total
+                        promotedNativeBytes &+= w.total
+                    }
                 } else {
+                    let w = Self.cellNativeBytes(at: raw, header: hdr)
+                    if w.explicit > 0 {
+                        explicitExternalPressureBytes = max(0, explicitExternalPressureBytes - w.explicit)
+                    }
+                    if !didFinalizeAny {
+                        didFinalizeAny = true
+                        onWillFinalize?()
+                    }
                     finalizeCell(at: raw, header: hdr)
                 }
             }
+            if didFinalizeAny {
+                onDidFinalize?()
+            }
         }
+        nurseryExplicitPressureBytes = 0
+        explicitPressureDeltaSinceGC = 0
 
         // 4b. Update weak identity references before resetting nursery
         if hasActiveWeakRefs, let updateWeak = onUpdateWeakRefs {
@@ -3317,12 +3576,18 @@ public final class HeapCage {
                 let hardWall = frontierHeadroom == 0
                     && freeListBytes < UInt64(nurseryCapacityBytes)
                     && oldCapacityBytes >= oldHardLimitBytes
+                let nativeSweepUrgent = markCycleForNativePressure || oldNativePressureBytes >= nextNativeMarkTriggerBytes
                 if majorGCRequested || hardWall {
                     finishFullSweep()
                 } else if ctx.sweepBudget > 0 {
                     // Use the remaining per-pause sweep budget not spent by lazy LAB sweep,
                     // keeping total sweep work paced ahead of promotions while bounded per pause.
-                    let bgCap: UInt32 = ctx.promotedBytes >= 2 * 1024 * 1024 ? 1024 * 1024 : 2 * 1024 * 1024
+                    let bgCap: UInt32
+                    if nativeSweepUrgent {
+                        bgCap = 6 * 1024 * 1024
+                    } else {
+                        bgCap = ctx.promotedBytes >= 2 * 1024 * 1024 ? 1024 * 1024 : 2 * 1024 * 1024
+                    }
                     let bgSweepBudget = min(ctx.sweepBudget, bgCap)
                     if bgSweepBudget > 0 {
                         stepIncrementalSweep(byteBudget: bgSweepBudget)
@@ -3334,7 +3599,7 @@ public final class HeapCage {
                     && freeListBytes < UInt64(nurseryCapacityBytes)
                     && oldUsedBytes >= oldCapacityBytes / 2
                 let shouldStart = majorGCRequested
-                    || oldUsedBytes >= nextMarkTriggerBytes
+                    || markTriggerReached
                     || lowHeadroom
                 if shouldStart && oldPtr > oldFromStart {
                     startIncrementalMark(roots: roots)
@@ -3345,7 +3610,18 @@ public final class HeapCage {
                     if majorGCRequested || hardWall {
                         let budget = computeMarkSliceBudget(
                             promotedBytes: ctx.promotedBytes,
+                            promotedNativeBytes: promotedNativeBytes,
                             frontierHeadroom: frontierHeadroom
+                        )
+                        stepIncrementalMark(byteBudget: budget)
+                    } else if markCycleForNativePressure {
+                        let budget = min(
+                            computeMarkSliceBudget(
+                                promotedBytes: ctx.promotedBytes,
+                                promotedNativeBytes: promotedNativeBytes,
+                                frontierHeadroom: frontierHeadroom
+                            ),
+                            2 * 1024 * 1024
                         )
                         stepIncrementalMark(byteBudget: budget)
                     } else if ctx.promotedBytes < 512 * 1024 {
@@ -3353,6 +3629,7 @@ public final class HeapCage {
                         let budget = min(
                             computeMarkSliceBudget(
                                 promotedBytes: ctx.promotedBytes,
+                                promotedNativeBytes: promotedNativeBytes,
                                 frontierHeadroom: frontierHeadroom
                             ),
                             512 * 1024
@@ -3364,6 +3641,7 @@ public final class HeapCage {
                 frontierHeadroom = ensureMarkingHeadroom(reserve: reserve)
                 let budget = computeMarkSliceBudget(
                     promotedBytes: ctx.promotedBytes,
+                    promotedNativeBytes: promotedNativeBytes,
                     frontierHeadroom: frontierHeadroom
                 )
                 stepIncrementalMark(byteBudget: budget)
@@ -3416,6 +3694,7 @@ public final class HeapCage {
         if activeCommitted > liveOldAligned {
             ch_vm_discard(base.advanced(by: Int(oldFromStart) + liveOldAligned), activeCommitted - liveOldAligned)
         }
+        oldDirtyHighWater = oldFromStart &+ UInt32(liveOldAligned)
     }
 
     /// The first GC is done: gives the pages above the normal nursery back to the OS.
@@ -3531,12 +3810,25 @@ public final class HeapCage {
 
         // Sweep all finalizers (both nursery and old-gen)
         var survivingOldFinalizers: [UInt32] = []
+        var survivingTotalNative = 0
+        var survivingExplicit = 0
+        var didFinalizeAny = false
         for off in nurseryFinalizers {
             let raw = base.advanced(by: Int(off))
             let hdr = raw.load(as: ChCellHeader.self)
             if (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 {
-                survivingOldFinalizers.append(hdr.extra)
+                let newOff = hdr.extra
+                survivingOldFinalizers.append(newOff)
+                let dstRaw = base.advanced(by: Int(newOff))
+                let dstHdr = dstRaw.load(as: ChCellHeader.self)
+                let w = Self.cellNativeBytes(at: dstRaw, header: dstHdr)
+                survivingTotalNative &+= w.total
+                survivingExplicit &+= w.explicit
             } else {
+                if !didFinalizeAny {
+                    didFinalizeAny = true
+                    onWillFinalize?()
+                }
                 finalizeCell(at: raw, header: hdr)
             }
         }
@@ -3544,13 +3836,31 @@ public final class HeapCage {
             let raw = base.advanced(by: Int(off))
             let hdr = raw.load(as: ChCellHeader.self)
             if (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 {
-                survivingOldFinalizers.append(hdr.extra)
+                let newOff = hdr.extra
+                survivingOldFinalizers.append(newOff)
+                let dstRaw = base.advanced(by: Int(newOff))
+                let dstHdr = dstRaw.load(as: ChCellHeader.self)
+                let w = Self.cellNativeBytes(at: dstRaw, header: dstHdr)
+                survivingTotalNative &+= w.total
+                survivingExplicit &+= w.explicit
             } else {
+                if !didFinalizeAny {
+                    didFinalizeAny = true
+                    onWillFinalize?()
+                }
                 finalizeCell(at: raw, header: hdr)
             }
         }
+        if didFinalizeAny {
+            onDidFinalize?()
+        }
         nurseryFinalizers.removeAll(keepingCapacity: true)
         oldFinalizers = survivingOldFinalizers
+        oldNativePressureBytes = survivingTotalNative
+        explicitExternalPressureBytes = survivingExplicit
+        nurseryExplicitPressureBytes = 0
+        explicitPressureDeltaSinceGC = 0
+        updateNextNativeMarkTrigger(liveNativeBytes: survivingTotalNative)
 
         // Update weak identity references before swapping semi-spaces
         if hasActiveWeakRefs, let updateWeak = onUpdateWeakRefs {
@@ -3567,6 +3877,7 @@ public final class HeapCage {
         swap(&oldFromStart, &oldToStart)
         swap(&oldFromEnd, &oldToEnd)
         oldPtr = toPtr
+        oldDirtyHighWater = toPtr
         nurseryPtr = nurseryStart
         normalNurseryEnd = initialNurseryEnd
         if nurseryEnd != initialNurseryEnd {
@@ -3631,7 +3942,9 @@ public final class HeapCage {
         case CH_CELL_JSI_HOST_OBJ:
             onReleaseJsiHostObject?(header.extra)
         case CH_CELL_NATIVE_STATE:
-            onReleaseNativeState?(header.extra)
+            if header.extra != 0 {
+                onReleaseNativeState?(header.extra)
+            }
         case CH_CELL_NATIVE_FN:
             if (header.flags & UInt8(CH_FLAG_JSI_HOST_FN)) != 0 {
                 onReleaseJsiHostFunction?(header.extra)

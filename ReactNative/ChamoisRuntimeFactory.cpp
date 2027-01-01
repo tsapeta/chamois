@@ -219,10 +219,12 @@ class ChamoisRuntimeFactory final : public JSRuntimeFactory {
       std::shared_ptr<MessageQueueThread> /*msgQueueThread*/) noexcept override {
     ChJsiRuntimeConfig config{};
     // The first GC runs after 16 MB of new cells, so that most apps show their first screen before it.
-    // Then the nursery drops to 2 MB for sub-millisecond 120 Hz frame pauses, and the other pages go
-    // back to the OS. Pages without cells use no memory.
+    // Then the nursery drops to 2 MB (and stays capped at 2 MB for sub-millisecond 120 Hz frame pauses
+    // and frequent incremental GC slices), while the other pages go back to the OS.
     config.nurseryBytes = 2 * 1024 * 1024;
+    config.maxNurseryBytes = 2 * 1024 * 1024;
     config.launchNurseryBytes = 16 * 1024 * 1024;
+    config.oldSemiSpaceBytes = 16 * 1024 * 1024;
 #ifndef DEBUG
     // Match Hermes's Release behavior: trust code-signed app bundles to skip full-file
     // checksum verification, per-function bytecode/const rescans, and eager atom interning.

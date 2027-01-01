@@ -2446,6 +2446,309 @@ TEST_P(JSITest, ChamoisTextCodingGlobals) {
       "\u20AC");
 }
 
+TEST_P(JSITest, ChamoisBackgroundJsiFinalization) {
+  const std::thread::id jsThreadId = std::this_thread::get_id();
+  std::atomic<int> destroyedCount{0};
+  std::atomic<int> offJsThreadCount{0};
+  std::atomic<int> onJsThreadCount{0};
+
+  struct TrackedNativeState : NativeState {
+    std::thread::id jsId;
+    std::atomic<int>& destroyed;
+    std::atomic<int>& offJs;
+    std::atomic<int>& onJs;
+    // Hold JSI handles inside the NativeState to verify cross-thread release into ChJsiHandlePool.
+    std::optional<Object> heldObj;
+    std::optional<WeakObject> heldWeak;
+
+    TrackedNativeState(
+        std::thread::id js,
+        std::atomic<int>& d,
+        std::atomic<int>& off,
+        std::atomic<int>& on,
+        Object obj,
+        WeakObject weak)
+        : jsId(js),
+          destroyed(d),
+          offJs(off),
+          onJs(on),
+          heldObj(std::move(obj)),
+          heldWeak(std::move(weak)) {}
+
+    ~TrackedNativeState() override {
+      if (std::this_thread::get_id() == jsId) {
+        onJs.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        offJs.fetch_add(1, std::memory_order_relaxed);
+      }
+      destroyed.fetch_add(1, std::memory_order_release);
+    }
+  };
+
+  struct TrackedHostObject : HostObject {
+    std::thread::id jsId;
+    std::atomic<int>& destroyed;
+    std::atomic<int>& offJs;
+    std::optional<String> heldStr;
+
+    TrackedHostObject(
+        std::thread::id js,
+        std::atomic<int>& d,
+        std::atomic<int>& off,
+        String s)
+        : jsId(js), destroyed(d), offJs(off), heldStr(std::move(s)) {}
+
+    ~TrackedHostObject() override {
+      if (std::this_thread::get_id() != jsId) {
+        offJs.fetch_add(1, std::memory_order_relaxed);
+      }
+      destroyed.fetch_add(1, std::memory_order_release);
+    }
+  };
+
+  // 1. Overwriting NativeState destroys the previous NativeState synchronously on the JS thread.
+  {
+    Object obj(rt);
+    Object keptA(rt);
+    Object keptB(rt);
+    obj.setNativeState(
+        rt,
+        std::make_shared<TrackedNativeState>(
+            jsThreadId,
+            destroyedCount,
+            offJsThreadCount,
+            onJsThreadCount,
+            Object(rt),
+            WeakObject(rt, keptA)));
+    obj.setNativeState(
+        rt,
+        std::make_shared<TrackedNativeState>(
+            jsThreadId,
+            destroyedCount,
+            offJsThreadCount,
+            onJsThreadCount,
+            Object(rt),
+            WeakObject(rt, keptB)));
+    EXPECT_EQ(destroyedCount.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(onJsThreadCount.load(std::memory_order_relaxed), 1);
+    obj.setNativeState(rt, nullptr);
+    EXPECT_EQ(destroyedCount.load(std::memory_order_acquire), 2);
+    EXPECT_EQ(onJsThreadCount.load(std::memory_order_relaxed), 2);
+  }
+
+  // 2. Dead NativeStates, HostObjects, and HostFunctions collected by GC finalize off the JS thread.
+  destroyedCount.store(0);
+  offJsThreadCount.store(0);
+  onJsThreadCount.store(0);
+  {
+    Object anchor(rt);
+    for (int i = 0; i < 64; ++i) {
+      Object nsObj(rt);
+      nsObj.setNativeState(
+          rt,
+          std::make_shared<TrackedNativeState>(
+              jsThreadId,
+              destroyedCount,
+              offJsThreadCount,
+              onJsThreadCount,
+              Object(rt),
+              WeakObject(rt, anchor)));
+
+      (void)Object::createFromHostObject(
+          rt,
+          std::make_shared<TrackedHostObject>(
+              jsThreadId,
+              destroyedCount,
+              offJsThreadCount,
+              String::createFromAscii(rt, "ho-held")));
+
+      auto fnTag = std::make_shared<TrackedNativeState>(
+          jsThreadId,
+          destroyedCount,
+          offJsThreadCount,
+          onJsThreadCount,
+          Object(rt),
+          WeakObject(rt, anchor));
+      (void)Function::createFromHostFunction(
+          rt,
+          PropNameID::forAscii(rt, "deadFn"),
+          0,
+          [fnTag](Runtime&, const Value&, const Value*, size_t) -> Value {
+            return Value::undefined();
+          });
+    }
+  }
+  // collectGarbage() must drain the background finalizer queue deterministically before returning.
+  rt.instrumentation().collectGarbage("drain-background-finalizers");
+  EXPECT_EQ(destroyedCount.load(std::memory_order_acquire), 64 * 3);
+  EXPECT_EQ(offJsThreadCount.load(std::memory_order_relaxed), 64 * 3);
+
+  // 3. Dedicated runtime teardown with both GC-finalized and teardown-surviving native objects,
+  //    tested in both unchecked (mode 0) and locked multi-thread (mode 2) runtimes.
+  for (uint8_t mode : {uint8_t{0}, uint8_t{2}}) {
+    std::atomic<int> tdDestroyed{0};
+    std::atomic<int> tdOffJs{0};
+    std::atomic<int> tdOnJs{0};
+    {
+      ChJsiRuntimeConfig cfg{};
+      cfg.nurseryBytes = 256 * 1024;
+      cfg.oldSemiSpaceBytes = 2 * 1024 * 1024;
+      cfg.threadSafetyMode = mode;
+      auto subRt = chamois::jsi::makeChamoisJSIRuntime(cfg);
+      Object livePin(*subRt);
+      for (int i = 0; i < 16; ++i) {
+        Object dead(*subRt);
+        dead.setNativeState(
+            *subRt,
+            std::make_shared<TrackedNativeState>(
+                jsThreadId,
+                tdDestroyed,
+                tdOffJs,
+                tdOnJs,
+                Object(*subRt),
+                WeakObject(*subRt, livePin)));
+      }
+      // Trigger minor GC to spawn the background thread before runtime destruction.
+      subRt->evaluateJavaScript(
+          std::make_shared<StringBuffer>(
+              "for (let i = 0; i < 8000; i++) { const o = { i, s: 'x' + i }; }"),
+          "churn.js");
+      // Also pin one NativeState on globalThis so it survives until ~ChamoisJSIRuntime() Step 4.
+      Object survivor(*subRt);
+      survivor.setNativeState(
+          *subRt,
+          std::make_shared<TrackedNativeState>(
+              jsThreadId,
+              tdDestroyed,
+              tdOffJs,
+              tdOnJs,
+              Object(*subRt),
+              WeakObject(*subRt, livePin)));
+      subRt->global().setProperty(*subRt, "__survivor", survivor);
+    }
+    EXPECT_EQ(tdDestroyed.load(std::memory_order_acquire), 17);
+  }
+}
+
+TEST_P(JSITest, ChamoisPerObjectExternalMemoryPressure) {
+  auto externalBytes = [&]() -> int64_t {
+    return rt.instrumentation().getHeapInfo(false).at("chamois_externalBytes");
+  };
+  const int64_t baseline = externalBytes();
+
+  // 1. Plain object: updates in place, hasNativeState stays false, hidden from JS, debits on GC.
+  {
+    Object plain(rt);
+    plain.setProperty(rt, "a", 1);
+    plain.setExternalMemoryPressure(rt, 128 * 1024);
+    EXPECT_FALSE(plain.hasNativeState(rt));
+    EXPECT_EQ(externalBytes(), baseline + 128 * 1024);
+    plain.setExternalMemoryPressure(rt, 256 * 1024);
+    EXPECT_EQ(externalBytes(), baseline + 256 * 1024);
+    rt.global().setProperty(rt, "__extPlain", plain);
+    EXPECT_EQ(
+        eval("Reflect.ownKeys(__extPlain).join(',')").getString(rt).utf8(rt),
+        "a");
+    rt.global().setProperty(rt, "__extPlain", Value::undefined());
+  }
+  rt.instrumentation().collectGarbage("ext-plain");
+  EXPECT_EQ(externalBytes(), baseline);
+
+  // 2. HostObject: tracks pressure inline, updates in place, debits on GC.
+  {
+    struct DummyHostObject : HostObject {};
+    Object ho = Object::createFromHostObject(rt, std::make_shared<DummyHostObject>());
+    ho.setExternalMemoryPressure(rt, 300 * 1024);
+    EXPECT_EQ(externalBytes(), baseline + 300 * 1024);
+    ho.setExternalMemoryPressure(rt, 100 * 1024);
+    EXPECT_EQ(externalBytes(), baseline + 100 * 1024);
+  }
+  rt.instrumentation().collectGarbage("ext-ho");
+  EXPECT_EQ(externalBytes(), baseline);
+
+  // 3. Object with NativeState: setting pressure before or after setNativeState stays exact.
+  {
+    struct DummyState : NativeState {};
+    Object o1(rt);
+    o1.setExternalMemoryPressure(rt, 50 * 1024);
+    o1.setNativeState(rt, std::make_shared<DummyState>());
+    EXPECT_TRUE(o1.hasNativeState(rt));
+    EXPECT_EQ(externalBytes(), baseline + 50 * 1024);
+    o1.setNativeState(rt, nullptr);
+    EXPECT_EQ(externalBytes(), baseline + 50 * 1024);
+
+    Object o2(rt);
+    o2.setNativeState(rt, std::make_shared<DummyState>());
+    o2.setExternalMemoryPressure(rt, 75 * 1024);
+    EXPECT_EQ(externalBytes(), baseline + 125 * 1024);
+  }
+  rt.instrumentation().collectGarbage("ext-ns");
+  EXPECT_EQ(externalBytes(), baseline);
+
+  // 4. Uint8Array and ArrayBuffer (expo-modules-jsi pattern): accepted, not pinned, debited on GC.
+  {
+    Uint8Array ta = rt.createUint8Array(64);
+    ArrayBuffer ab = ta.buffer(rt);
+    const int64_t afterTaAlloc = externalBytes();
+    ta.setExternalMemoryPressure(rt, 40 * 1024);
+    ab.setExternalMemoryPressure(rt, 60 * 1024);
+    EXPECT_EQ(externalBytes(), afterTaAlloc + 100 * 1024);
+  }
+  rt.instrumentation().collectGarbage("ext-ta");
+  EXPECT_EQ(externalBytes(), baseline);
+
+  // 5. Proxy must throw JSINativeException (matching Hermes).
+  Object proxy = eval("new Proxy({}, {})").getObject(rt);
+  EXPECT_THROW(proxy.setExternalMemoryPressure(rt, 1024), JSINativeException);
+
+  // 6. Automatic GC triggers under repeated unweighted NativeState churn without collectGarbage().
+  {
+    ChJsiRuntimeConfig cfg{};
+    cfg.nurseryBytes = 2 * 1024 * 1024;
+    cfg.maxNurseryBytes = 2 * 1024 * 1024;
+    cfg.oldSemiSpaceBytes = 16 * 1024 * 1024;
+    auto subRt = chamois::jsi::makeChamoisJSIRuntime(cfg);
+    std::atomic<int> autoDestroyed{0};
+    struct CountingState : NativeState {
+      std::atomic<int>& count;
+      explicit CountingState(std::atomic<int>& c) : count(c) {}
+      ~CountingState() override {
+        count.fetch_add(1, std::memory_order_release);
+      }
+    };
+    subRt->global().setProperty(
+        *subRt,
+        "__makeState",
+        Function::createFromHostFunction(
+            *subRt,
+            PropNameID::forAscii(*subRt, "__makeState"),
+            0,
+            [&autoDestroyed](Runtime& r, const Value&, const Value*, size_t) -> Value {
+              Object o(r);
+              o.setNativeState(r, std::make_shared<CountingState>(autoDestroyed));
+              return o;
+            }));
+    subRt->evaluateJavaScript(
+        std::make_shared<StringBuffer>(
+            "var win = new Array(1000).fill(null);"
+            "for (var b = 0; b < 24; b++) {"
+            "  for (var i = 0; i < 500; i++) {"
+            "    var id = b * 500 + i;"
+            "    var o = __makeState();"
+            "    o.label = 'row-' + id;"
+            "    win[id % 1000] = o;"
+            "  }"
+            "  for (var g = 0; g < 6000; g++) { var t = { g: g, a: [g, g + 1, g + 2, g + 3] }; }"
+            "}"),
+        "auto-native-churn.js");
+    auto info = subRt->instrumentation().getHeapInfo(false);
+    EXPECT_TRUE(info.at("chamois_majorGcCount") >= 1);
+    EXPECT_TRUE(autoDestroyed.load(std::memory_order_acquire) > 4000);
+    subRt->instrumentation().collectGarbage("drain-check");
+    EXPECT_EQ(autoDestroyed.load(std::memory_order_acquire), 11000);
+  }
+}
+
 namespace facebook::jsi {
 
 std::vector<RuntimeFactory> runtimeGenerators() {

@@ -23,6 +23,8 @@ typedef struct ChJsiRuntimeConfig {
     size_t maxOldSemiSpaceBytes;    // 0 = default (512 MiB, or oldSemiSpaceBytes when larger)
     size_t launchNurseryBytes;      // Size of the nursery until the first GC, when larger than nurseryBytes
                                     // (0 = nurseryBytes; at most 1/8 of maxOldSemiSpaceBytes)
+    size_t maxNurseryBytes;         // Upper bound for adaptive nursery growth after the first GC
+                                    // (0 = default adaptive limit up to 16 MiB)
 } ChJsiRuntimeConfig;
 
 typedef struct ChJsiHeapInfo {
@@ -137,7 +139,13 @@ typedef struct ChJsiBridgeOps {
     int32_t (*collectMinor)(void* swiftVm);
     int32_t (*collectMajor)(void* swiftVm);
     void (*getHeapInfo)(void* swiftVm, ChJsiHeapInfo* outInfo);
-    void (*setExternalMemoryPressure)(void* swiftVm, size_t bytes);
+    int32_t (*setExternalMemoryPressure)(void* swiftVm, uint64_t objRaw, size_t bytes);
+    void (*setFinalizeCallbacks)(
+        void* swiftVm,
+        void* ctx,
+        void (*willFinalize)(void* ctx),
+        void (*didFinalize)(void* ctx)
+    );
 
     // Compilation, evaluation, microtasks
     int32_t (*compileScript)(

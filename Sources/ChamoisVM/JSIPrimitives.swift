@@ -94,6 +94,7 @@ struct MicrotaskJob {
 extension JSVM {
     @_spi(ChamoisInternal) public static let internalPrefix = "\u{E002}"
     static let nativeStateAtomName = "\u{E002}@@nativeState"
+    static let externalMemoryAtomName = "\u{E002}@@extMem"
     static let collectionIdAtomName = "\u{E002}@@collectionId"
     static let promiseStateAtomName = "\u{E002}@@promiseState"
     static let promiseResultAtomName = "\u{E002}@@promiseResult"
@@ -3488,40 +3489,32 @@ extension JSVM {
             }
             let containerIdx = pushTempRoot(.object(container))
             let atom = internAtom(JSVM.nativeStateAtomName)
+            let extAtom = internAtom(JSVM.externalMemoryAtomName)
 
-            // Release any existing NativeState immediately and zero its cell id so GC finalizer is a no-op
+            // Reuse an existing ChNativeStateCell in place (from either @@nativeState or a prior
+            // @@extMem pressure-only cell) so attached external memory pressure is preserved and
+            // overwritten cells do not linger or double-count in finalizer lists.
+            var existingCellPtr: HeapPtr32? = nil
+            var existingFromExtMem = false
             do {
                 let cPtr = tempRoot(at: containerIdx).asPtr!
                 let raw = heap.rawPtr(cPtr)
                 let hdr = raw.load(as: ChCellHeader.self)
                 if (hdr.flags & UInt8(CH_FLAG_NATIVE_STATE)) != 0,
-                   let slot = shapes.lookupSlot(shapeId: hdr.extra, atomId: atom) {
-                    let oldVal: JSValue
-                    if slot < hdr.aux {
-                        let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
-                        oldVal = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)]))
-                    } else {
-                        let oc = raw.load(as: ChObjectCell.self)
-                        if oc.overflow != 0 {
-                            let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
-                            let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-                            oldVal = heap.unpackSmallValue(SmallValue(raw: slots[(Int(slot) - Int(hdr.aux))]))
-                        } else {
-                            oldVal = .undefined
-                        }
+                   let oldVal = ownSlotValue(cPtr, atomId: atom),
+                   oldVal.isObject, let oldPtr = oldVal.asPtr, !oldPtr.isNull {
+                    let oldCell = heap.rawPtr(oldPtr).assumingMemoryBound(to: ChNativeStateCell.self)
+                    if UInt32(oldCell.pointee.header.kind) == CH_CELL_NATIVE_STATE {
+                        existingCellPtr = oldPtr
                     }
-                    if oldVal.isObject, let oldPtr = oldVal.asPtr, !oldPtr.isNull {
-                        let oldCell = heap.rawPtr(oldPtr).assumingMemoryBound(to: ChNativeStateCell.self)
-                        if UInt32(oldCell.pointee.header.kind) == CH_CELL_NATIVE_STATE {
-                            let oldId = oldCell.pointee.header.extra
-                            oldCell.pointee.header.extra = 0
-                            let idx = Int(oldId)
-                            if idx > 0 && idx < nativeStates.count, let entry = nativeStates[idx] {
-                                nativeStates[idx] = nil
-                                freeNativeStateIds.append(oldId)
-                                entry.release(entry.context)
-                            }
-                        }
+                }
+                if existingCellPtr == nil,
+                   let extVal = ownSlotValue(cPtr, atomId: extAtom),
+                   extVal.isObject, let extPtr = extVal.asPtr, !extPtr.isNull {
+                    let extCell = heap.rawPtr(extPtr).assumingMemoryBound(to: ChNativeStateCell.self)
+                    if UInt32(extCell.pointee.header.kind) == CH_CELL_NATIVE_STATE {
+                        existingCellPtr = extPtr
+                        existingFromExtMem = true
                     }
                 }
             }
@@ -3536,26 +3529,80 @@ extension JSVM {
                     id = UInt32(nativeStates.count)
                     nativeStates.append(entry)
                 }
-                syncFromC()
-                let nsPtr = try heap.alloc(bytes: MemoryLayout<ChNativeStateCell>.stride, roots: self)
-                syncToC()
-                let isOld = !heap.isInNursery(nsPtr.raw)
-                let cell = heap.rawPtr(nsPtr).assumingMemoryBound(to: ChNativeStateCell.self)
-                cell.pointee.header = ChCellHeader(
-                    kind: UInt8(CH_CELL_NATIVE_STATE),
-                    flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
-                    aux: 0,
-                    extra: id
-                )
-                cell.pointee.pad0 = 0
-                cell.pointee.pad1 = 0
-                heap.registerFinalizer(nsPtr)
+                if let existingPtr = existingCellPtr {
+                    let cell = heap.rawPtr(existingPtr).assumingMemoryBound(to: ChNativeStateCell.self)
+                    let oldId = cell.pointee.header.extra
+                    let hadPressure = (cell.pointee.header.aux & UInt16(CH_NS_AUX_HAS_PRESSURE)) != 0
+                    cell.pointee.header.extra = id
+                    if !hadPressure && oldId == 0 {
+                        heap.adjustExternalMemoryPressure(
+                            cellOff: existingPtr.raw,
+                            oldTotal: 0,
+                            newTotal: HeapCage.implicitNativeObjectBytes,
+                            oldExplicit: 0,
+                            newExplicit: 0
+                        )
+                    }
+                    if existingFromExtMem {
+                        let nsIdx = pushTempRoot(.object(existingPtr))
+                        try defineOwnProperty(tempRoot(at: containerIdx), atomId: atom, value: tempRoot(at: nsIdx), attrs: [])
+                        try defineOwnProperty(tempRoot(at: containerIdx), atomId: extAtom, value: .undefined, attrs: [])
+                    }
+                    let idx = Int(oldId)
+                    if idx > 0 && idx < nativeStates.count, let oldEntry = nativeStates[idx] {
+                        nativeStates[idx] = nil
+                        freeNativeStateIds.append(oldId)
+                        oldEntry.release(oldEntry.context)
+                    }
+                } else {
+                    syncFromC()
+                    let nsPtr = try heap.alloc(bytes: MemoryLayout<ChNativeStateCell>.stride, roots: self)
+                    syncToC()
+                    let isOld = !heap.isInNursery(nsPtr.raw)
+                    let cell = heap.rawPtr(nsPtr).assumingMemoryBound(to: ChNativeStateCell.self)
+                    cell.pointee.header = ChCellHeader(
+                        kind: UInt8(CH_CELL_NATIVE_STATE),
+                        flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+                        aux: 0,
+                        extra: id
+                    )
+                    cell.pointee.pad0 = 0
+                    cell.pointee.pad1 = 0
+                    heap.registerFinalizer(nsPtr)
 
-                let nsIdx = pushTempRoot(.object(nsPtr))
-                try defineOwnProperty(tempRoot(at: containerIdx), atomId: atom, value: tempRoot(at: nsIdx), attrs: [])
+                    let nsIdx = pushTempRoot(.object(nsPtr))
+                    try defineOwnProperty(tempRoot(at: containerIdx), atomId: atom, value: tempRoot(at: nsIdx), attrs: [])
+                }
             } else {
                 // JSI spec: even when reset with nullptr, hasNativeState remains true while getNativeState returns nullptr
-                try defineOwnProperty(tempRoot(at: containerIdx), atomId: atom, value: .null, attrs: [])
+                if let existingPtr = existingCellPtr {
+                    let cell = heap.rawPtr(existingPtr).assumingMemoryBound(to: ChNativeStateCell.self)
+                    let oldId = cell.pointee.header.extra
+                    let hadPressure = (cell.pointee.header.aux & UInt16(CH_NS_AUX_HAS_PRESSURE)) != 0
+                    cell.pointee.header.extra = 0
+                    if !hadPressure && oldId != 0 {
+                        heap.adjustExternalMemoryPressure(
+                            cellOff: existingPtr.raw,
+                            oldTotal: HeapCage.implicitNativeObjectBytes,
+                            newTotal: 0,
+                            oldExplicit: 0,
+                            newExplicit: 0
+                        )
+                    }
+                    let idx = Int(oldId)
+                    if idx > 0 && idx < nativeStates.count, let oldEntry = nativeStates[idx] {
+                        nativeStates[idx] = nil
+                        freeNativeStateIds.append(oldId)
+                        oldEntry.release(oldEntry.context)
+                    }
+                    if !hadPressure && !existingFromExtMem {
+                        try defineOwnProperty(tempRoot(at: containerIdx), atomId: atom, value: .null, attrs: [])
+                    } else if existingFromExtMem {
+                        try defineOwnProperty(tempRoot(at: containerIdx), atomId: atom, value: .null, attrs: [])
+                    }
+                } else {
+                    try defineOwnProperty(tempRoot(at: containerIdx), atomId: atom, value: .null, attrs: [])
+                }
             }
             let finalContainer = tempRoot(at: containerIdx).asPtr!
             heap.rawPtr(finalContainer).assumingMemoryBound(to: ChCellHeader.self).pointee.flags |= UInt8(CH_FLAG_NATIVE_STATE)
@@ -3810,6 +3857,134 @@ extension JSVM {
         withBoundary {
             externalMemoryPressureBytes = max(0, bytes)
         }
+    }
+
+    /// Associates an advisory external memory byte count with `objVal`. The charge is debited
+    /// automatically when `objVal` is swept and counts toward GC scheduling.
+    public func setExternalMemoryPressure(on objVal: JSValue, bytes: Int) throws {
+        try withBoundary {
+            guard objVal.isObject || objVal.isClosure, let ptr0 = objVal.asPtr, !ptr0.isNull else {
+                throw VMError.runtimeError("Cannot set external memory on non-object")
+            }
+            let clamped = min(max(0, bytes), Int.max / 4)
+            let hdr0 = heap.rawPtr(ptr0).load(as: ChCellHeader.self)
+            let kind0 = UInt32(hdr0.kind)
+            if kind0 == CH_CELL_PROXY {
+                throw VMError.runtimeError("Cannot set external memory on Proxy")
+            }
+
+            var didIncrease = false
+            if kind0 == CH_CELL_JSI_HOST_OBJ {
+                let cell = heap.rawPtr(ptr0).assumingMemoryBound(to: ChJsiHostObjectCell.self)
+                let hadPressure = (cell.pointee.header.aux & UInt16(CH_NS_AUX_HAS_PRESSURE)) != 0
+                let oldExplicit = hadPressure ? Int(cell.pointee.pad) : 0
+                let oldTotal = hadPressure ? oldExplicit : HeapCage.implicitNativeObjectBytes
+                let newExplicit = Int(min(UInt64(clamped), UInt64(UInt32.max)))
+                if !hadPressure && newExplicit == 0 { return }
+                cell.pointee.header.aux |= UInt16(CH_NS_AUX_HAS_PRESSURE)
+                cell.pointee.pad = UInt32(newExplicit)
+                heap.adjustExternalMemoryPressure(
+                    cellOff: ptr0.raw,
+                    oldTotal: oldTotal,
+                    newTotal: newExplicit,
+                    oldExplicit: oldExplicit,
+                    newExplicit: newExplicit
+                )
+                didIncrease = newExplicit > oldExplicit
+            } else {
+                let mark = pushTempRoot(objVal)
+                defer { popTempRoots(to: mark) }
+
+                let extAtom = internAtom(JSVM.externalMemoryAtomName)
+                let nsAtom = internAtom(JSVM.nativeStateAtomName)
+
+                func findPressureCell(in holder: HeapPtr32) -> HeapPtr32? {
+                    let hFlags = heap.rawPtr(holder).load(as: ChCellHeader.self).flags
+                    if (hFlags & UInt8(CH_FLAG_NATIVE_STATE)) != 0,
+                       let nsVal = ownSlotValue(holder, atomId: nsAtom),
+                       nsVal.isObject, let p = nsVal.asPtr, !p.isNull,
+                       UInt32(heap.rawPtr(p).load(as: ChCellHeader.self).kind) == CH_CELL_NATIVE_STATE {
+                        return p
+                    }
+                    if let extVal = ownSlotValue(holder, atomId: extAtom),
+                       extVal.isObject, let p = extVal.asPtr, !p.isNull,
+                       UInt32(heap.rawPtr(p).load(as: ChCellHeader.self).kind) == CH_CELL_NATIVE_STATE {
+                        return p
+                    }
+                    return nil
+                }
+
+                let existingHolder = propertyHolder(of: ptr0)
+                if let holder = existingHolder, let nsPtr = findPressureCell(in: holder) {
+                    let cell = heap.rawPtr(nsPtr).assumingMemoryBound(to: ChNativeStateCell.self)
+                    let hadPressure = (cell.pointee.header.aux & UInt16(CH_NS_AUX_HAS_PRESSURE)) != 0
+                    let oldExplicit: Int
+                    if hadPressure {
+                        let raw64 = UInt64(cell.pointee.pad0) | (UInt64(cell.pointee.pad1) << 32)
+                        oldExplicit = Int(min(raw64, UInt64(Int.max / 4)))
+                    } else {
+                        oldExplicit = 0
+                    }
+                    let oldTotal = hadPressure
+                        ? oldExplicit
+                        : (cell.pointee.header.extra != 0 ? HeapCage.implicitNativeObjectBytes : 0)
+                    let u64 = UInt64(clamped)
+                    cell.pointee.header.aux |= UInt16(CH_NS_AUX_HAS_PRESSURE)
+                    cell.pointee.pad0 = UInt32(truncatingIfNeeded: u64)
+                    cell.pointee.pad1 = UInt32(truncatingIfNeeded: u64 >> 32)
+                    heap.adjustExternalMemoryPressure(
+                        cellOff: nsPtr.raw,
+                        oldTotal: oldTotal,
+                        newTotal: clamped,
+                        oldExplicit: oldExplicit,
+                        newExplicit: clamped
+                    )
+                    didIncrease = clamped > oldExplicit
+                } else {
+                    if clamped == 0 { return }
+                    let holder = try ensurePropertyHolder(tempRoot(at: mark))
+                    let holderIdx = pushTempRoot(.object(holder))
+                    syncFromC()
+                    let nsPtr = try heap.alloc(bytes: MemoryLayout<ChNativeStateCell>.stride, roots: self)
+                    syncToC()
+                    let isOld = !heap.isInNursery(nsPtr.raw)
+                    let u64 = UInt64(clamped)
+                    let cell = heap.rawPtr(nsPtr).assumingMemoryBound(to: ChNativeStateCell.self)
+                    cell.pointee.header = ChCellHeader(
+                        kind: UInt8(CH_CELL_NATIVE_STATE),
+                        flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+                        aux: UInt16(CH_NS_AUX_HAS_PRESSURE),
+                        extra: 0
+                    )
+                    cell.pointee.pad0 = UInt32(truncatingIfNeeded: u64)
+                    cell.pointee.pad1 = UInt32(truncatingIfNeeded: u64 >> 32)
+                    heap.registerFinalizer(nsPtr)
+
+                    let nsIdx = pushTempRoot(.object(nsPtr))
+                    try defineOwnProperty(tempRoot(at: holderIdx), atomId: extAtom, value: tempRoot(at: nsIdx), attrs: [])
+                    didIncrease = true
+                }
+            }
+
+            if didIncrease {
+                let stepThreshold = min(heap.nurseryCapacityBytes, 2 * 1024 * 1024)
+                let deltaHigh = heap.explicitPressureDeltaSinceGC >= stepThreshold
+                let oldTriggerIdle = heap.incrementalPhase == .idle
+                    && heap.oldNativePressureBytes >= heap.nextNativeMarkTriggerBytes
+                if deltaHigh || oldTriggerIdle {
+                    syncFromC()
+                    try heap.collectMinor(roots: self)
+                    syncToC()
+                }
+            }
+        }
+    }
+
+    public func jsiSetExternalMemoryPressure(_ objVal: JSValue, bytes: Int) -> Int32 {
+        let (st, _) = jsiCapture {
+            try setExternalMemoryPressure(on: objVal, bytes: bytes)
+        }
+        return st
     }
 
     // MARK: - Raw Exception Preservation Helpers (for JSI JSError & Promise)
@@ -5042,7 +5217,7 @@ extension JSVM {
                 nurseryCapacityBytes: Int64(heap.nurseryCapacityBytes),
                 oldUsedBytes: Int64(heap.oldUsedBytes),
                 oldCapacityBytes: Int64(heap.oldCapacityBytes),
-                externalBytes: Int64(heap.externalBytes + externalMemoryPressureBytes),
+                externalBytes: Int64(heap.externalBytes + heap.explicitExternalPressureBytes + externalMemoryPressureBytes),
                 minorGcCount: Int64(heap.minorGCs),
                 majorGcCount: Int64(heap.majorGCs)
             )
