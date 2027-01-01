@@ -300,21 +300,21 @@ final class IntlLocale {
     }
     #else
     fileprivate let locale: Foundation.Locale
-    #if os(Windows)
+    #if os(Windows) || os(Linux)
     private let tag: String
-    private var winCollators: [UnsafeMutableRawPointer?] = Array(repeating: nil, count: 8)
-    private var winCollatorTried: UInt8 = 0
+    private var icuCollators: [UnsafeMutableRawPointer?] = Array(repeating: nil, count: 8)
+    private var icuCollatorTried: UInt8 = 0
 
     deinit {
-        for collator in winCollators {
-            if let collator { ch_win_icu_collator_close(collator) }
+        for collator in icuCollators {
+            if let collator { ch_icu_collator_close(collator) }
         }
     }
     #endif
 
     init(_ tag: String) {
         locale = Foundation.Locale(identifier: tag)
-        #if os(Windows)
+        #if os(Windows) || os(Linux)
         self.tag = tag
         #endif
     }
@@ -387,21 +387,21 @@ final class IntlLocale {
 
     /// -1, 0, or 1.
     func compare(_ a: String, _ b: String, _ options: IntlHost.CompareOptions) -> Int {
-        #if os(Windows)
+        #if os(Windows) || os(Linux)
         let slot = Int(options.rawValue & 7)
         let bit = UInt8(1 << slot)
-        if (winCollatorTried & bit) == 0 {
-            winCollatorTried |= bit
-            winCollators[slot] = tag.withCString { ch_win_icu_collator_open($0, options.rawValue & 7) }
+        if (icuCollatorTried & bit) == 0 {
+            icuCollatorTried |= bit
+            icuCollators[slot] = tag.withCString { ch_icu_collator_open($0, options.rawValue & 7) }
         }
-        if let collator = winCollators[slot] {
+        if let collator = icuCollators[slot] {
             var a = a, b = b
             var order: Int32 = 0
             let ok: Int32 = a.withUTF8 { aBuf in
                 b.withUTF8 { bBuf in
                     aBuf.withMemoryRebound(to: CChar.self) { aPtr in
                         bBuf.withMemoryRebound(to: CChar.self) { bPtr in
-                            ch_win_icu_collator_compare(
+                            ch_icu_collator_compare(
                                 collator, aPtr.baseAddress, aPtr.count, bPtr.baseAddress, bPtr.count, &order)
                         }
                     }
