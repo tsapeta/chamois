@@ -406,6 +406,31 @@ struct CapturedVariableTests {
         }
     }
 
+    @Test("code above the limits of the bytecode gives an error")
+    func limits() throws {
+        func compile(_ js: String) -> String {
+            do {
+                _ = try JSCompiler.compile(js, moduleName: "limits.js")
+                return "ok"
+            } catch {
+                return "\(error)"
+            }
+        }
+        // A function can use 256 variables of the functions around it. A second use of a variable above the limit must not stop the process.
+        func captured(_ count: Int) -> String {
+            let names = (0..<count).map { "v\($0)" }
+            return "(function () { let \(names.joined(separator: " = 0, ")) = 0; return () => { \(names.map { "\($0)++; \($0)++;" }.joined(separator: " ")) }; })"
+        }
+        #expect(compile(captured(256)) == "ok")
+        #expect(compile(captured(257)).contains("too many captured variables"))
+        // Each `finally` block is in the code two times, so the compiler must stop before it emits 2^40 copies.
+        func nestedFinally(_ count: Int) -> String {
+            "function f() { \(String(repeating: "try { g(); } finally { ", count: count)) \(String(repeating: "}", count: count)) }"
+        }
+        #expect(compile(nestedFinally(8)) == "ok")
+        #expect(compile(nestedFinally(40)).contains("too many instructions in one jump"))
+    }
+
     @Test("the lazy mode defers no function that uses variables of the code around it", arguments: [false, true])
     func lazyMode(debugStatements: Bool) throws {
         for lazy in [false, true] {

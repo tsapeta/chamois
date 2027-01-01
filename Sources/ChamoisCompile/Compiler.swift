@@ -891,7 +891,7 @@ public final class JSCompiler {
         func resolveUpvalue(_ name: String) -> (index: UInt8, isBoxed: Bool, withDepthAtDecl: Int, evalVarDepthAtDecl: Int, isConst: Bool, isSelfFnName: Bool)? {
             if let existing = upvalues.firstIndex(where: { $0.name == name }) {
                 let u = upvalues[existing]
-                return (UInt8(existing), u.isBoxed, u.withDepthAtDecl, u.evalVarDepthAtDecl, u.isConst, u.isSelfFnName)
+                return (UInt8(truncatingIfNeeded: existing), u.isBoxed, u.withDepthAtDecl, u.evalVarDepthAtDecl, u.isConst, u.isSelfFnName)
             }
             guard let parent else { return nil }
             if let pl = parent.lookupLocal(name) {
@@ -3737,10 +3737,7 @@ public final class JSCompiler {
         if stepKind != nil, fb.operandOverflow == nil, let parent {
             try finishStep(fb: fb, outer: parent)
         }
-        if let what = fb.operandOverflow {
-            let shownName = stepKind != nil ? parent?.name ?? name : name
-            throw CompileError.codegenError("Function '\(shownName)' has too many \(what) for the bytecode operands")
-        }
+        try checkOperands(fb)
         var encodedDebugLocals: [UInt8] = []
         if fb.trackDebugLocals {
             var dbgUpvals: [DebugScopeTable.UpvalEntry] = []
@@ -4056,7 +4053,17 @@ public final class JSCompiler {
         fb.activeLabels = saved.labels
     }
 
+    /// Throws if the function needs an operand that the bytecode cannot hold.
+    private func checkOperands(_ fb: FuncBuilder) throws {
+        guard let what = fb.operandOverflow else { return }
+        let isStep = fb.isArrow && ResumableFunctions.Kind(stepName: fb.name) != nil
+        throw CompileError.codegenError("Function '\(isStep ? fb.parent?.name ?? fb.name : fb.name)' has too many \(what) for the bytecode operands")
+    }
+
     private func emitFinallyBlock(_ body: [Stmt], completionReg: UInt8?, fb: FuncBuilder) throws {
+        // The code has two or more copies of each `finally` block, so blocks inside each other double the code at each level.
+        // Stop when the function is too large already.
+        try checkOperands(fb)
         fb.scopeDepth += 1
         let localsBefore = fb.locals.count
         var innerCompletion: UInt8? = nil
