@@ -516,9 +516,9 @@ BareExpo, the test app of the Expo repository (5,673 modules, 28,592,576 B of Ja
 | The same bundle, `brotli -q 11` | **4,789,494 B** | 5,846,896 B | 5,668,745 B |
 | Bundle with a separate source map | **16,169,776 B** | 16,967,656 B | - |
 | The same bundle, `brotli -q 11` | **3,996,767 B** | 4,779,019 B | - |
-| Stripped engine with its JSI adapter | 6,497,152 B | **2,501,120 B** | 8,072,664 B |
+| Stripped engine with its JSI adapter | 4,673,656 B | **2,501,120 B** | 8,072,664 B |
 
-The Chamois library includes the JavaScript compiler and the debugger (1,725,246 B). The bundles with a separate source map come from `chamois compile --strip-debug --no-function-hashes --source-map` and from `hermesc -O -output-source-map`, which EAS Update uses. The compiler of Ibex has no such option. The launches use the bundles with positions; the smaller Chamois bundle starts in the same time.
+The Chamois library includes the JavaScript compiler, because `eval` must work. Only debug builds of an app include the debugger (4,839,040 B with it). The bundles with a separate source map come from `chamois compile --strip-debug --no-function-hashes --source-map` and from `hermesc -O -output-source-map`, which EAS Update uses. The compiler of Ibex has no such option. The launches use the bundles with positions; the smaller Chamois bundle starts in the same time.
 
 Benchmarks in the same app, median of 3 runs:
 
