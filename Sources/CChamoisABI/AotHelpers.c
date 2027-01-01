@@ -177,7 +177,7 @@ static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_call_generic_impl(
     return ch_aot_value_call(vm, fp, nregs, callee, thisVal, args, argc, outRet);
 }
 
-static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_construct_generic_impl(
+CH_NOINLINE CH_PRESERVE_MOST int32_t chamois_construct_value(
     ChVmState *vm,
     ChCallFrame *fp,
     uint32_t nregs,
@@ -1022,7 +1022,7 @@ static const ChAotHelpers g_chamois_aot_helpers = {
     .instanceofFast      = ch_instanceof_fast,
     .concatStrFast       = ch_aot_concat_str_fast_impl,
     .callGeneric         = ch_aot_call_generic_impl,
-    .constructGeneric    = ch_aot_construct_generic_impl,
+    .constructGeneric    = chamois_construct_value,
     .getPropSlow         = ch_aot_get_prop_slow_impl,
     .setPropSlow         = ch_aot_set_prop_slow_impl,
     .getGlobalOl         = ch_aot_get_global_ol_impl,
@@ -1078,7 +1078,7 @@ static uint32_t g_static_aot_cap = 0;
 static _Atomic uint32_t g_static_aot_count = 0;
 
 // @ref LLP 0004#static-aot-and-pgo -- Process-wide static AOT registry matched by bytecode contentHash
-void chamois_register_static_aot_module(const ChAotModule *mod) {
+void chamois_static_aot_registry_add(const ChAotModule *mod) {
     if (!mod) return;
     CH_STATIC_AOT_LOCK();
     for (uint32_t i = 0; i < g_static_aot_len; i++) {

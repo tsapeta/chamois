@@ -16236,11 +16236,7 @@ L_construct: {
     uint8_t argc = C_OF(w);
     ch_sync_before_slow(vm, fp, ip);
     uint64_t out = CH_ETAG_UNDEFINED;
-    if (vm->aotHelpers != NULL && vm->aotHelpers->constructGeneric != NULL) {
-        HANDLE_STATUS(vm->aotHelpers->constructGeneric(vm, fp, fm->numRegs, regs[calleeReg], &regs[calleeReg + 1], argc, &out));
-    } else {
-        HANDLE_STATUS(vm->ops.construct(vm, regs[calleeReg], &regs[calleeReg + 1], argc, &out));
-    }
+    HANDLE_STATUS(chamois_construct_value(vm, fp, fm->numRegs, regs[calleeReg], &regs[calleeReg + 1], argc, &out));
     cage = vm->cageBase;
     fm = &vm->funcs[fp->fnId];
     regs[dst] = out;

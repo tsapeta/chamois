@@ -443,6 +443,45 @@ struct LinkedAOTTests {
         }
     }
 
+    @Test("a VM has the table of C functions for compiled code only when it has such code")
+    func helperTable() throws {
+        let module = try JSCompiler.compile("""
+            const sum = (n) => { let s = 0; for (let i = 0; i < n; i++) s += i; return s; };
+            globalThis.use = (n) => [sum(n), new Map([[n, String(n)]]).get(n)].join(); use(10);
+            """, moduleName: "bundle.js")
+        let library = try Self.compile(module), image = try self.image(module)
+        for gcStress in [false, true] {
+            func plainVM() -> JSVM { makeVM(gcStress ? 32_768 : 2 * 1024 * 1024, gcStress: gcStress) }
+            func hasTable(_ vm: JSVM) -> Bool { vm.statePtr.pointee.aotHelpers != nil }
+            func use(_ vm: JSVM) throws -> String? { vm.readString(try vm.evaluate("use(20)")) }
+            let interpreted = plainVM()
+            #expect(interpreted.readString(try interpreted.run(interpreted.loadMappedModule(image, sourceURL: "bundle.js"))) == "45,10")
+            #expect(try use(interpreted.fork()) == "190,20")
+            #expect(!hasTable(interpreted))
+
+            let vm = plainVM(), empty = try vm.checkpoint()
+            let loaded = try vm.loadMappedModule(image, sourceURL: "bundle.js")
+            try vm.registerAOTModule(library.modulePointer, for: loaded)
+            #expect(hasTable(vm))
+            #expect(vm.readString(try vm.run(loaded)) == "45,10")
+            let fork = try vm.fork(), checkpoint = try vm.checkpoint()
+            #expect(hasTable(fork) && fork.aotFunctionCount(for: loaded) == 3)
+            #expect(try use(fork) == "190,20")
+            try vm.rollback(to: empty)
+            try vm.rollback(to: checkpoint)
+            #expect(try use(vm) == "190,20")
+            guard !gcStress else { continue }
+            let restored = try JSVM(snapshotData: interpreted.serializeSnapshot())
+            #expect(try use(restored) == "190,20")
+            #expect(!hasTable(restored))
+        }
+
+        let jit = makeVM()
+        jit.jitEnabled = true
+        #expect((jit.statePtr.pointee.aotHelpers != nil) == jit.jitEnabled)
+        withExtendedLifetime(library) {}
+    }
+
     @Test("a file without function hashes gets only the native code of exactly this module")
     func withoutFunctionHashes() throws {
         let old = "const f = (x) => x * 3 + 1, g = (x) => [f(x), f(x + 1)]; JSON.stringify(g(4));"

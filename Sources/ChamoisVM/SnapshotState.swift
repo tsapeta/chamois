@@ -592,6 +592,7 @@ extension JSVM {
             funcOriginsPtr[i] = orig
             let fm = clones.rebase(cp.funcMetas[i], id: i, origin: orig)
             funcMetaPtr[i] = fm
+            if fm.aotFn != nil { installAOTHelpers() }
             if let regPtr = funcAotRegFnsPtr, i < funcAotRegFnsCap, fm.aotFn == nil {
                 regPtr[i] = nil
             }

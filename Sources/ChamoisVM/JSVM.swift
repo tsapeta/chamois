@@ -1567,6 +1567,7 @@ public final class JSVM: GCRootVisitor {
         get { statePtr.pointee.jitEnabled != 0 }
         set {
             if newValue && chamois_jit_is_supported() != 0 {
+                installAOTHelpers()
                 chamois_jit_init(statePtr)
                 statePtr.pointee.jitEnabled = 1
                 ch_vm_debug_flags_set(statePtr, UInt32(CH_DEBUG_FLAG_JIT))
@@ -1893,7 +1894,6 @@ public final class JSVM: GCRootVisitor {
         self.statePtr.pointee.defaultRegExpReplaceNativeId = UInt32.max
         self.statePtr.pointee.ops = Self.makeSlowOps()
         Self.installIterationOp(self.statePtr)
-        chamois_init_aot_helpers(self.statePtr)
 
         installDictionaryShapeSupport()
 
@@ -3490,7 +3490,7 @@ public final class JSVM: GCRootVisitor {
         try withBoundary {
             let loaded = try loadModuleLocked(module, sourceURL: sourceURL)
             if configuration.autoAttachStaticAOT && chamois_static_aot_module_count() > 0 {
-                try attachStaticAOTIfAvailable(for: loaded)
+                try StaticAOT.attach?(self, loaded)
             }
             return loaded
         }
@@ -3502,7 +3502,7 @@ public final class JSVM: GCRootVisitor {
         try withBoundary {
             let loaded = try loadMappedModuleLocked(image, sourceURL: sourceURL)
             if configuration.autoAttachStaticAOT && chamois_static_aot_module_count() > 0 {
-                try attachStaticAOTIfAvailable(for: loaded)
+                try StaticAOT.attach?(self, loaded)
             }
             return loaded
         }
@@ -4288,6 +4288,7 @@ public final class JSVM: GCRootVisitor {
                 throw VMError.aotMismatch("Function count mismatch")
             }
             guard let fnTable = aotMod.pointee.functions else { return }
+            installAOTHelpers()
             // The tables of an older library for this module: the new one can have other tables at the same address.
             chamois_trees_free(statePtr)
             let regFnTable = aotMod.pointee.regFunctions
@@ -4328,7 +4329,7 @@ public final class JSVM: GCRootVisitor {
     /// (used by iOS / embedded AOT builds). Any `JSVM` with `autoAttachStaticAOT == true`
     /// automatically attaches matching modules when loading `.chbc` bytecode.
     public static func registerStaticAOTModule(_ aotMod: UnsafePointer<ChAotModule>) {
-        chamois_register_static_aot_module(aotMod)
+        StaticAOT.register(aotMod)
     }
 
     /// Remove a previously registered static `ChAotModule` from the process-wide registry.

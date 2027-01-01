@@ -2252,7 +2252,7 @@ struct ChVmState {
     uint32_t mappedBaseFnId;
     uint32_t mappedFuncCount;
     uint32_t mappedRealmPad;
-    /* C-side fast helpers shared with AOT dylibs (initialized by chamois_init_aot_helpers) */
+    /* C-side fast helpers shared with AOT dylibs (initialized by chamois_init_aot_helpers when the VM gets AOT or JIT code) */
     int32_t (*aotCallNative)(ChVmState *vm, ChCallFrame *fp, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet);
     int32_t (*aotConstruct)(ChVmState *vm, ChCallFrame *fp, uint64_t callee, const uint64_t *args, uint32_t argc, uint64_t *outRet);
     int32_t (*aotGetPropSlow)(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint32_t atomId, ChPic4 *ic, uint64_t *outVal);
@@ -2726,7 +2726,9 @@ typedef struct {
 /* Process-wide registry for statically linked AOT modules (zero-dlopen iOS / embedded AOT).
  * Emitted C11 static modules with CH_AOT_STATIC_REGISTER automatically register their
  * ChAotModule descriptor at process startup via __attribute__((constructor)). */
+// @ref LLP 0004#static-aot-and-pgo -- ChamoisVM defines this function, so that only programs with AOT code contain the code for it
 void chamois_register_static_aot_module(const ChAotModule *mod);
+void chamois_static_aot_registry_add(const ChAotModule *mod);
 void chamois_unregister_static_aot_module(const ChAotModule *mod);
 const ChAotModule *chamois_find_static_aot_module(uint64_t moduleHash, uint32_t numFunctions);
 uint32_t chamois_static_aot_module_count(void);
@@ -3108,6 +3110,8 @@ int chamois_coll_size(const ChVmState *vm, uint32_t getterId, uint64_t recv, uin
 uint32_t chamois_aot_prepare_callee(ChVmState *vm, uint32_t *clOff, uint64_t *thisVal);
 int32_t chamois_aot_call_closure(ChVmState *vm, ChCallFrame *fp, uint32_t nregs, uint32_t clOff, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet);
 uint32_t chamois_ecma_number_to_ascii(double d, uint8_t *out);
+/* `new ctor(...args)` for the interpreter, AOT code, and JIT code: constructor functions, and Promise, Map, Set, and Array in C. */
+CH_PRESERVE_MOST_HIDDEN int32_t chamois_construct_value(ChVmState *vm, ChCallFrame *fp, uint32_t nregs, uint64_t ctor, const uint64_t *args, uint32_t argc, uint64_t *outRet);
 CH_PRESERVE_MOST_HIDDEN int chamois_iter_step(ChVmState *vm, uint64_t helper, uint64_t iterVal, uint64_t next, uint64_t *outVal);
 CH_PRESERVE_MOST_HIDDEN uint64_t chamois_for_of_next(ChVmState *vm, uint64_t iterVal, uint64_t how);
 CH_PRESERVE_MOST_HIDDEN int chamois_array_join_ascii(ChVmState *vm, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out);

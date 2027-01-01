@@ -1,6 +1,29 @@
 import CChamoisABI
 import ChamoisCore
 
+/// The AOT modules that are linked into the program. `register` is the only reference to the code that attaches them, so
+/// the linker removes this code, and the C functions for AOT code, from an app that has no AOT module.
+// @ref LLP 0004#static-aot-and-pgo -- why `loadModule` must not call `attachStaticAOTIfAvailable` directly
+enum StaticAOT {
+    private static let lock = ChamoisLock(initialState: ())
+    /// Set before the first module is in the registry, and never changed after that: a thread that sees a module in the
+    /// registry sees this function too.
+    nonisolated(unsafe) private(set) static var attach: ((JSVM, LoadedModule) throws -> Void)?
+
+    static func register(_ module: UnsafePointer<ChAotModule>) {
+        lock.withLock { _ in
+            if attach == nil { attach = { vm, loaded in try vm.attachStaticAOTIfAvailable(for: loaded) } }
+        }
+        chamois_static_aot_registry_add(module)
+    }
+}
+
+/// The initializers of static AOT libraries call this function before `main`.
+@_cdecl("chamois_register_static_aot_module")
+public func chamoisRegisterStaticAOTModule(_ module: UnsafePointer<ChAotModule>?) {
+    if let module { StaticAOT.register(module) }
+}
+
 // Native code that attaches to single functions of a file-mapped module, also when an update changed other
 // functions. The AOT library contains the compiled functions as a small `.chbc` image with tables of its own.
 // A function that gets native code keeps its name, positions, and source text in the module that runs
@@ -17,6 +40,11 @@ extension JSVM {
         return resolveFunctionOrigin(denseId)
     }
 
+    /// Gives AOT and JIT code its table of C functions. The interpreter does not need it.
+    func installAOTHelpers() {
+        if statePtr.pointee.aotHelpers == nil { chamois_init_aot_helpers(statePtr) }
+    }
+
     /// Attaches the native code of a linked AOT module to the functions of `loaded` that have the same code.
     func attachLinkedAOTLocked(_ aotMod: UnsafePointer<ChAotModule>, _ link: ChAotLinkInfo, to loaded: LoadedModule) throws {
         guard case .mapped(let image) = loaded.backing else {
@@ -30,6 +58,7 @@ extension JSVM {
         guard aotImage.functionCount == count else {
             throw VMError.aotMismatch("Function count mismatch")
         }
+        installAOTHelpers()
         let isSameModule = loaded.contentHash == aotMod.pointee.moduleHash && loaded.functionCount == Int(link.sourceFunctionCount)
         let targets = isSameModule
             ? (0..<count).map { Int(link.sourceFunctions[$0]) }
