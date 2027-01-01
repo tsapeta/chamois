@@ -1592,7 +1592,7 @@ extension JSVM {
         try defineBuiltin(dsProtoVal, name: "dispose", value: dsDisposeFn, attrs: .builtinMethod)
         try defineOwnProperty(dsProtoVal, atomId: symDisposeAtom, value: dsDisposeFn, attrs: .builtinMethod)
 
-        try defineBuiltin(dsProtoVal, name: "use", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(dsProtoVal, "use", length: 1) { vm, thisVal, args in
             try requireDS(vm, thisVal, isAsync: false)
             if (vm.getProperty(thisVal, atomId: dsStateAtom).asNumber ?? 0) != 0 {
                 throw VMError.jsException("ReferenceError: DisposableStack is already disposed")
@@ -1603,9 +1603,9 @@ extension JSVM {
             defer { vm.popTempRoots(to: mark) }
             let stack = vm.getProperty(vm.tempRoot(at: mark), atomId: dsStackAtom)
             return try vm.call(vm.getOldIntrinsicRoot(addDispRoot), thisVal: .undefined, args: [stack, vm.tempRoot(at: vIdx), .bool(false)])
-        }, name: "use", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(dsProtoVal, name: "adopt", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(dsProtoVal, "adopt", length: 2) { vm, thisVal, args in
             try requireDS(vm, thisVal, isAsync: false)
             if (vm.getProperty(thisVal, atomId: dsStateAtom).asNumber ?? 0) != 0 {
                 throw VMError.jsException("ReferenceError: DisposableStack is already disposed")
@@ -1630,9 +1630,9 @@ extension JSVM {
             let uIdx = vm.pushTempRoot(.undefined)
             try pushDisposableEntry(vm, stackIdx: sIdx, valIdx: uIdx, methodIdx: wIdx, mode: 0.0)
             return vm.tempRoot(at: vIdx)
-        }, name: "adopt", length: 2), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(dsProtoVal, name: "defer", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(dsProtoVal, "defer", length: 1) { vm, thisVal, args in
             try requireDS(vm, thisVal, isAsync: false)
             if (vm.getProperty(thisVal, atomId: dsStateAtom).asNumber ?? 0) != 0 {
                 throw VMError.jsException("ReferenceError: DisposableStack is already disposed")
@@ -1648,9 +1648,9 @@ extension JSVM {
             let uIdx = vm.pushTempRoot(.undefined)
             try pushDisposableEntry(vm, stackIdx: sIdx, valIdx: uIdx, methodIdx: cbIdx, mode: 0.0)
             return .undefined
-        }, name: "defer", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(dsProtoVal, name: "move", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(dsProtoVal, "move", length: 0) { vm, thisVal, _ in
             try requireDS(vm, thisVal, isAsync: false)
             if (vm.getProperty(thisVal, atomId: dsStateAtom).asNumber ?? 0) != 0 {
                 throw VMError.jsException("ReferenceError: DisposableStack is already disposed")
@@ -1669,7 +1669,7 @@ extension JSVM {
             try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: dsStackAtom, value: vm.tempRoot(at: eaIdx), attrs: [])
             try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: dsStateAtom, value: .number(1), attrs: [.writable])
             return vm.tempRoot(at: noIdx)
-        }, name: "move", length: 0), attrs: .builtinMethod)
+        }
 
         try defineBuiltin(dsProtoVal, name: "constructor", value: dsCtor, attrs: .builtinMethod)
         try defineOwnProperty(dsProtoVal, atomId: symToStringTagAtom, value: try allocString("DisposableStack", oldGen: true), attrs: [.configurable])
@@ -1832,7 +1832,7 @@ extension JSVM {
         try defineBuiltin(adsProtoVal, name: "disposeAsync", value: adsDisposeAsyncFn, attrs: .builtinMethod)
         try defineOwnProperty(adsProtoVal, atomId: symAsyncDisposeAtom, value: adsDisposeAsyncFn, attrs: .builtinMethod)
 
-        try defineBuiltin(adsProtoVal, name: "use", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(adsProtoVal, "use", length: 1) { vm, thisVal, args in
             try requireDS(vm, thisVal, isAsync: true)
             if (vm.getProperty(thisVal, atomId: dsStateAtom).asNumber ?? 0) != 0 {
                 throw VMError.jsException("ReferenceError: AsyncDisposableStack is already disposed")
@@ -1843,9 +1843,9 @@ extension JSVM {
             defer { vm.popTempRoots(to: mark) }
             let stack = vm.getProperty(vm.tempRoot(at: mark), atomId: dsStackAtom)
             return try vm.call(vm.getOldIntrinsicRoot(addDispRoot), thisVal: .undefined, args: [stack, vm.tempRoot(at: vIdx), .bool(true)])
-        }, name: "use", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(adsProtoVal, name: "adopt", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(adsProtoVal, "adopt", length: 2) { vm, thisVal, args in
             try requireDS(vm, thisVal, isAsync: true)
             if (vm.getProperty(thisVal, atomId: dsStateAtom).asNumber ?? 0) != 0 {
                 throw VMError.jsException("ReferenceError: AsyncDisposableStack is already disposed")
@@ -1869,9 +1869,9 @@ extension JSVM {
             let uIdx = vm.pushTempRoot(.undefined)
             try pushDisposableEntry(vm, stackIdx: sIdx, valIdx: uIdx, methodIdx: wIdx, mode: 1.0)
             return vm.tempRoot(at: vIdx)
-        }, name: "adopt", length: 2), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(adsProtoVal, name: "defer", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(adsProtoVal, "defer", length: 1) { vm, thisVal, args in
             try requireDS(vm, thisVal, isAsync: true)
             if (vm.getProperty(thisVal, atomId: dsStateAtom).asNumber ?? 0) != 0 {
                 throw VMError.jsException("ReferenceError: AsyncDisposableStack is already disposed")
@@ -1887,9 +1887,9 @@ extension JSVM {
             let uIdx = vm.pushTempRoot(.undefined)
             try pushDisposableEntry(vm, stackIdx: sIdx, valIdx: uIdx, methodIdx: cbIdx, mode: 1.0)
             return .undefined
-        }, name: "defer", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(adsProtoVal, name: "move", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(adsProtoVal, "move", length: 0) { vm, thisVal, _ in
             try requireDS(vm, thisVal, isAsync: true)
             if (vm.getProperty(thisVal, atomId: dsStateAtom).asNumber ?? 0) != 0 {
                 throw VMError.jsException("ReferenceError: AsyncDisposableStack is already disposed")
@@ -1908,7 +1908,7 @@ extension JSVM {
             try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: dsStackAtom, value: vm.tempRoot(at: eaIdx), attrs: [])
             try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: dsStateAtom, value: .number(1), attrs: [.writable])
             return vm.tempRoot(at: noIdx)
-        }, name: "move", length: 0), attrs: .builtinMethod)
+        }
 
         try defineBuiltin(adsProtoVal, name: "constructor", value: adsCtor, attrs: .builtinMethod)
         try defineOwnProperty(adsProtoVal, atomId: symToStringTagAtom, value: try allocString("AsyncDisposableStack", oldGen: true), attrs: [.configurable])
@@ -2067,29 +2067,29 @@ extension JSVM {
             return out
         }
 
-        try defineBuiltin(.object(globalObject), name: "encodeURI", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(.object(globalObject), "encodeURI", length: 1) { vm, _, args in
             let units = try vm.toJSStringUTF16(args.first ?? .undefined)
             let encoded = try encodeURIStr(units, keepReserved: true)
             return try vm.allocString(encoded)
-        }, name: "encodeURI", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(.object(globalObject), name: "encodeURIComponent", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(.object(globalObject), "encodeURIComponent", length: 1) { vm, _, args in
             let units = try vm.toJSStringUTF16(args.first ?? .undefined)
             let encoded = try encodeURIStr(units, keepReserved: false)
             return try vm.allocString(encoded)
-        }, name: "encodeURIComponent", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(.object(globalObject), name: "decodeURI", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(.object(globalObject), "decodeURI", length: 1) { vm, _, args in
             let units = try vm.toJSStringUTF16(args.first ?? .undefined)
             let decoded = try decodeURIStr(units, preserveReserved: true)
             return try vm.allocStringFromUTF16Slice(decoded, start: 0, end: decoded.count)
-        }, name: "decodeURI", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(.object(globalObject), name: "decodeURIComponent", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(.object(globalObject), "decodeURIComponent", length: 1) { vm, _, args in
             let units = try vm.toJSStringUTF16(args.first ?? .undefined)
             let decoded = try decodeURIStr(units, preserveReserved: false)
             return try vm.allocStringFromUTF16Slice(decoded, start: 0, end: decoded.count)
-        }, name: "decodeURIComponent", length: 1), attrs: .builtinMethod)
+        }
     }
 
     // MARK: - atob, btoa, escape, unescape
@@ -2103,7 +2103,7 @@ extension JSVM {
         for (i, c) in alphabet.enumerated() { decodeTable[Int(c)] = Int8(i) }
         let base64Value = decodeTable
 
-        try defineBuiltin(.object(globalObject), name: "btoa", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(.object(globalObject), "btoa", length: 1) { vm, _, args in
             let units = try vm.toJSStringUTF16(args.first ?? .undefined)
             var out: [UInt8] = []
             out.reserveCapacity((units.count + 2) / 3 * 4)
@@ -2122,9 +2122,9 @@ extension JSVM {
                 i += 3
             }
             return try vm.allocString(String(decoding: out, as: UTF8.self))
-        }, name: "btoa", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(.object(globalObject), name: "atob", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(.object(globalObject), "atob", length: 1) { vm, _, args in
             let invalid = VMError.jsException("Error: Found invalid character when decoding base64 string")
             let units = try vm.toJSStringUTF16(args.first ?? .undefined)
             // Remove ASCII whitespace, then up to two `=` when the length is a multiple of 4.
@@ -2158,7 +2158,7 @@ extension JSVM {
                 }
             }
             return try vm.allocStringFromUTF16Slice(out, start: 0, end: out.count)
-        }, name: "atob", length: 1), attrs: .builtinMethod)
+        }
 
         func hexDigit(_ v: UInt16) -> UInt16 { v < 10 ? 0x30 + v : 0x41 + v - 10 }
         func hexValue(_ u: UInt16) -> UInt16? {
@@ -2170,7 +2170,7 @@ extension JSVM {
             }
         }
 
-        try defineBuiltin(.object(globalObject), name: "escape", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(.object(globalObject), "escape", length: 1) { vm, _, args in
             let units = try vm.toJSStringUTF16(args.first ?? .undefined)
             var out: [UInt16] = []
             out.reserveCapacity(units.count)
@@ -2186,9 +2186,9 @@ extension JSVM {
                 }
             }
             return try vm.allocStringFromUTF16Slice(out, start: 0, end: out.count)
-        }, name: "escape", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(.object(globalObject), name: "unescape", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(.object(globalObject), "unescape", length: 1) { vm, _, args in
             let units = try vm.toJSStringUTF16(args.first ?? .undefined)
             var out: [UInt16] = []
             out.reserveCapacity(units.count)
@@ -2210,7 +2210,7 @@ extension JSVM {
                 k += 1
             }
             return try vm.allocStringFromUTF16Slice(out, start: 0, end: out.count)
-        }, name: "unescape", length: 1), attrs: .builtinMethod)
+        }
     }
 
     // MARK: - 4. WeakRef & FinalizationRegistry (GC-Integrated)
@@ -2255,7 +2255,7 @@ extension JSVM {
             return vm.tempRoot(at: oIdx)
         }, prototype: wrProto)
 
-        try defineBuiltin(wrProtoVal, name: "deref", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(wrProtoVal, "deref", length: 0) { vm, thisVal, _ in
             guard thisVal.isObject,
                   let idNum = vm.getProperty(thisVal, atomId: cidAtom).asNumber,
                   let b = vm.weakRefBackings[UInt32(idNum)] else {
@@ -2265,7 +2265,7 @@ extension JSVM {
             let v = JSValue(raw: b.targetTag | UInt64(b.targetPtr.raw))
             vm.keptAliveValues.append(v)
             return v
-        }, name: "deref", length: 0), attrs: .builtinMethod)
+        }
 
         try defineBuiltin(wrProtoVal, name: "constructor", value: wrCtor, attrs: .builtinMethod)
         try defineOwnProperty(wrProtoVal, atomId: symToStringTagAtom, value: try allocString("WeakRef", oldGen: true), attrs: [.configurable])
@@ -2298,7 +2298,7 @@ extension JSVM {
             return vm.tempRoot(at: oIdx)
         }, prototype: frProto)
 
-        try defineBuiltin(frProtoVal, name: "register", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(frProtoVal, "register", length: 2) { vm, thisVal, args in
             guard thisVal.isObject,
                   let idNum = vm.getProperty(thisVal, atomId: cidAtom).asNumber,
                   var b = vm.finalizationRegistryBackings[UInt32(idNum)] else {
@@ -2324,9 +2324,9 @@ extension JSVM {
             b.cells.append(JSFinalizationCell(targetPtr: tp, targetTag: tt, heldValue: heldValue, unregisterPtr: up, unregisterTag: ut))
             vm.finalizationRegistryBackings[UInt32(idNum)] = b
             return .undefined
-        }, name: "register", length: 2), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(frProtoVal, name: "unregister", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(frProtoVal, "unregister", length: 1) { vm, thisVal, args in
             guard thisVal.isObject,
                   let idNum = vm.getProperty(thisVal, atomId: cidAtom).asNumber,
                   var b = vm.finalizationRegistryBackings[UInt32(idNum)] else {
@@ -2346,7 +2346,7 @@ extension JSVM {
             }
             vm.finalizationRegistryBackings[UInt32(idNum)] = b
             return .bool(removed)
-        }, name: "unregister", length: 1), attrs: .builtinMethod)
+        }
 
         try defineBuiltin(frProtoVal, name: "constructor", value: frCtor, attrs: .builtinMethod)
         try defineOwnProperty(frProtoVal, atomId: symToStringTagAtom, value: try allocString("FinalizationRegistry", oldGen: true), attrs: [.configurable])

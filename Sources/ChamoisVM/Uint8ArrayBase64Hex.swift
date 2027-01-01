@@ -251,7 +251,7 @@ extension JSVM {
         }
 
         // Uint8Array.fromBase64(string, options?)
-        try defineBuiltin(uint8Ctor, name: "fromBase64", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(uint8Ctor, "fromBase64", length: 1) { vm, _, args in
             guard let first = args.first, first.isString, !vm.isSymbolValue(first) else {
                 throw VMError.jsException("TypeError: Uint8Array.fromBase64 requires a string argument")
             }
@@ -277,10 +277,10 @@ extension JSVM {
                 }
             }
             return alloc.typedArray
-        }, name: "fromBase64", length: 1), attrs: .builtinMethod)
+        }
 
         // Uint8Array.prototype.setFromBase64(string, options?)
-        try defineBuiltin(u8ProtoVal, name: "setFromBase64", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(u8ProtoVal, "setFromBase64", length: 1) { vm, thisVal, args in
             try requireUint8ArrayHeaderOnly(vm, thisVal, method: "Uint8Array.prototype.setFromBase64", forWrite: true)
             let mark = vm.pushTempRoot(thisVal)
             let strIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
@@ -310,13 +310,13 @@ extension JSVM {
             try vm.defineOwnProperty(vm.tempRoot(at: resIdx), atomId: vm.internAtom("read"), value: .number(Double(read)), attrs: .defaultData)
             try vm.defineOwnProperty(vm.tempRoot(at: resIdx), atomId: vm.internAtom("written"), value: .number(Double(written)), attrs: .defaultData)
             return vm.tempRoot(at: resIdx)
-        }, name: "setFromBase64", length: 1), attrs: .builtinMethod)
+        }
 
         // Uint8Array.prototype.toBase64(options?)
         let b64StdTable: [UInt8] = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8)
         let b64UrlTable: [UInt8] = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".utf8)
 
-        try defineBuiltin(u8ProtoVal, name: "toBase64", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(u8ProtoVal, "toBase64", length: 0) { vm, thisVal, args in
             try requireUint8ArrayHeaderOnly(vm, thisVal, method: "Uint8Array.prototype.toBase64")
             let mark = vm.pushTempRoot(thisVal)
             let optIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
@@ -382,7 +382,7 @@ extension JSVM {
                 }
             }
             return try out.withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
-        }, name: "toBase64", length: 0), attrs: .builtinMethod)
+        }
 
         @inline(__always)
         func hexNibble(_ u: UInt16) -> UInt8? {
@@ -393,7 +393,7 @@ extension JSVM {
         }
 
         // Uint8Array.fromHex(string)
-        try defineBuiltin(uint8Ctor, name: "fromHex", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(uint8Ctor, "fromHex", length: 1) { vm, _, args in
             guard let first = args.first, first.isString, !vm.isSymbolValue(first) else {
                 throw VMError.jsException("TypeError: Uint8Array.fromHex requires a string argument")
             }
@@ -420,10 +420,10 @@ extension JSVM {
                 }
             }
             return alloc.typedArray
-        }, name: "fromHex", length: 1), attrs: .builtinMethod)
+        }
 
         // Uint8Array.prototype.setFromHex(string)
-        try defineBuiltin(u8ProtoVal, name: "setFromHex", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(u8ProtoVal, "setFromHex", length: 1) { vm, thisVal, args in
             try requireUint8ArrayHeaderOnly(vm, thisVal, method: "Uint8Array.prototype.setFromHex", forWrite: true)
             let mark = vm.pushTempRoot(thisVal)
             let strIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
@@ -455,11 +455,11 @@ extension JSVM {
             try vm.defineOwnProperty(vm.tempRoot(at: resIdx), atomId: vm.internAtom("read"), value: .number(Double(pairs * 2)), attrs: .defaultData)
             try vm.defineOwnProperty(vm.tempRoot(at: resIdx), atomId: vm.internAtom("written"), value: .number(Double(pairs)), attrs: .defaultData)
             return vm.tempRoot(at: resIdx)
-        }, name: "setFromHex", length: 1), attrs: .builtinMethod)
+        }
 
         // Uint8Array.prototype.toHex()
         let hexChars: [UInt8] = Array("0123456789abcdef".utf8)
-        try defineBuiltin(u8ProtoVal, name: "toHex", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(u8ProtoVal, "toHex", length: 0) { vm, thisVal, _ in
             let (_, abPtr, byteOffset, liveLen) = try requireUint8Array(vm, thisVal, method: "Uint8Array.prototype.toHex")
             if liveLen == 0 { return try vm.allocString("") }
             let ab = vm.heap.rawPtr(abPtr).load(as: ChArrayBufferCell.self)
@@ -473,6 +473,6 @@ extension JSVM {
                 out[i * 2 + 1] = hexChars[Int(b & 0x0F)]
             }
             return try out.withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
-        }, name: "toHex", length: 0), attrs: .builtinMethod)
+        }
     }
 }

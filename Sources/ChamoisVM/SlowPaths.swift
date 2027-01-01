@@ -8,7 +8,7 @@ private func recoverVM(_ state: UnsafeMutablePointer<ChVmState>?) -> Unmanaged<J
     Unmanaged.fromOpaque(state!.pointee.swiftVm!)
 }
 
-@inline(__always)
+@inline(never)
 private func handleSlowError(_ error: Error, vm: JSVM, state: UnsafeMutablePointer<ChVmState>?) -> Int32 {
     if case VMError.jsException(let msg) = error {
         if vm.hasPendingJSException {

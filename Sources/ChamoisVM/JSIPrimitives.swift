@@ -254,14 +254,14 @@ extension JSVM {
 
         let symProtoVal = JSValue.object(symbolProto)
         try defineBuiltin(symProtoVal, name: "constructor", value: symbolCtor, attrs: .builtinMethod)
-        try defineBuiltin(symProtoVal, name: "toString", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(symProtoVal, "toString", length: 0) { vm, thisVal, _ in
             let sym = try unwrapSymbol(vm, thisVal, "toString")
             let desc = vm.symbolDescription(sym) ?? ""
             return try vm.allocString("Symbol(\(desc))")
-        }, name: "toString", length: 0), attrs: .builtinMethod)
-        try defineBuiltin(symProtoVal, name: "valueOf", value: try registerNativeFunction({ vm, thisVal, _ in
+        }
+        try defineMethod(symProtoVal, "valueOf", length: 0) { vm, thisVal, _ in
             return try unwrapSymbol(vm, thisVal, "valueOf")
-        }, name: "valueOf", length: 0), attrs: .builtinMethod)
+        }
         let symToPrimFn = try registerNativeFunction({ vm, thisVal, _ in
             return try unwrapSymbol(vm, thisVal, "[Symbol.toPrimitive]")
         }, name: "[Symbol.toPrimitive]", length: 1)
@@ -275,22 +275,22 @@ extension JSVM {
         let symDescGetterVal = try registerNativeFunction(symDescGetterFn, name: "get description", length: 0)
         try defineAccessor(on: symbolProto, name: "description", getter: symDescGetterFn, setter: nil, getterValue: symDescGetterVal, attrs: [.configurable])
 
-        try defineBuiltin(symbolCtor, name: "for", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(symbolCtor, "for", length: 1) { vm, _, args in
             let key = args.isEmpty ? "undefined" : try vm.toJSString(args[0])
             let mark = vm.pushTempRoot(args.isEmpty ? .undefined : args[0])
             defer { vm.popTempRoots(to: mark) }
             let sym = try vm.symbolFor(key)
             vm.noteSymbolFor(key: vm.tempRoot(at: mark), symbol: sym)
             return sym
-        }, name: "for", length: 1), attrs: .builtinMethod)
+        }
         setNativeFastKind(getProperty(symbolCtor, atomId: internAtom("for")), CH_NATIVE_FAST_SYMBOL_FOR)
-        try defineBuiltin(symbolCtor, name: "keyFor", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(symbolCtor, "keyFor", length: 1) { vm, _, args in
             guard let first = args.first, vm.isSymbolValue(first) else {
                 throw VMError.jsException("TypeError: Symbol.keyFor requires a symbol argument")
             }
             guard let key = vm.symbolKeyFor(first) else { return .undefined }
             return try vm.allocString(key)
-        }, name: "keyFor", length: 1), attrs: .builtinMethod)
+        }
 
         let wellKnownPairs: [(String, String)] = [
             ("toStringTag", JSVM.symToStringTag),
@@ -1101,7 +1101,7 @@ extension JSVM {
             return UInt64(intN)
         }
 
-        try defineBuiltin(bigIntCtor, name: "asUintN", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(bigIntCtor, "asUintN", length: 2) { vm, _, args in
             let mark = vm.tempRoots.count
             let biArgIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
@@ -1121,9 +1121,9 @@ extension JSVM {
                 tc[words - 1] &= (UInt64(1) << remBits) - 1
             }
             return try vm.allocBigIntParts(BigIntParts(isNegative: false, limbs: tc))
-        }, name: "asUintN", length: 2), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(bigIntCtor, name: "asIntN", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(bigIntCtor, "asIntN", length: 2) { vm, _, args in
             let mark = vm.tempRoots.count
             let biArgIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
@@ -1152,20 +1152,20 @@ extension JSVM {
                 signBit = (tc[words - 1] >> 63) != 0
             }
             return try vm.allocBigIntParts(Self.fromTwosComplement(tc, isNegative: signBit))
-        }, name: "asIntN", length: 2), attrs: .builtinMethod)
+        }
 
         let biProtoVal = JSValue.object(bigintProto)
         try defineBuiltin(biProtoVal, name: "constructor", value: bigIntCtor, attrs: .builtinMethod)
         try defineBuiltin(biProtoVal, name: JSVM.symToStringTag, value: try allocString("BigInt", oldGen: true), attrs: .builtinMeta)
-        try defineBuiltin(biProtoVal, name: "valueOf", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(biProtoVal, "valueOf", length: 0) { vm, thisVal, _ in
             if vm.isBigIntValue(thisVal) { return thisVal }
             if thisVal.isObject && vm.hasOwnProperty(thisVal, key: JSVM.symPrim) {
                 let pv = vm.getProperty(thisVal, atomId: vm.internAtom(JSVM.symPrim))
                 if vm.isBigIntValue(pv) { return pv }
             }
             throw VMError.jsException("TypeError: BigInt.prototype.valueOf requires a BigInt")
-        }, name: "valueOf", length: 0), attrs: .builtinMethod)
-        try defineBuiltin(biProtoVal, name: "toString", value: try registerNativeFunction({ vm, thisVal, args in
+        }
+        try defineMethod(biProtoVal, "toString", length: 0) { vm, thisVal, args in
             let bi: JSValue
             if vm.isBigIntValue(thisVal) {
                 bi = thisVal
@@ -1191,8 +1191,8 @@ extension JSVM {
                 throw VMError.jsException("RangeError: toString() radix must be between 2 and 36")
             }
             return try vm.allocString(vm.bigIntToString(vm.tempRoot(at: mark), radix: radix))
-        }, name: "toString", length: 0), attrs: .builtinMethod)
-        try defineBuiltin(biProtoVal, name: "toLocaleString", value: try registerNativeFunction({ vm, thisVal, args in
+        }
+        try defineMethod(biProtoVal, "toLocaleString", length: 0) { vm, thisVal, args in
             let bi: JSValue
             if vm.isBigIntValue(thisVal) {
                 bi = thisVal
@@ -1213,7 +1213,7 @@ extension JSVM {
             let optVal = optIdx >= 0 ? vm.tempRoot(at: optIdx) : .undefined
             let formatted = try vm.intlFormatNumber(vm.tempRoot(at: mark), localesVal: locVal, optionsVal: optVal)
             return try vm.allocString(formatted)
-        }, name: "toLocaleString", length: 0), attrs: .builtinMethod)
+        }
 
         try defineBuiltin(.object(globalObject), name: "BigInt", value: bigIntCtor, attrs: .builtinMethod)
         setNativeFastKind(bigIntCtor, CH_NATIVE_FAST_BIGINT_CTOR)
@@ -1394,13 +1394,13 @@ extension JSVM {
 
     func installPromiseBuiltin() throws {
         // globalThis.queueMicrotask
-        try defineBuiltin(.object(globalObject), name: "queueMicrotask", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(.object(globalObject), "queueMicrotask", length: 1) { vm, _, args in
             guard let cb = args.first, cb.isClosure || vm.isNativeFunction(cb) else {
                 throw VMError.jsException("TypeError: queueMicrotask callback must be a function")
             }
             vm.queueMicrotask(cb)
             return .undefined
-        }, name: "queueMicrotask", length: 1), attrs: .builtinMethod)
+        }
 
         let stateAtom = internAtom(JSVM.promiseStateAtomName)
         let resultAtom = internAtom(JSVM.promiseResultAtomName)
@@ -2582,7 +2582,7 @@ extension JSVM {
         if isMainRealm { setNativeFastKind(promiseThenFn, CH_NATIVE_FAST_PROMISE_THEN) }
         try defineBuiltin(pProtoVal, name: "then", value: promiseThenFn, attrs: .builtinMethod)
 
-        try defineBuiltin(pProtoVal, name: "catch", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(pProtoVal, "catch", length: 1) { vm, thisVal, args in
             let onRejected = args.isEmpty ? .undefined : args[0]
             let mark = vm.pushTempRoot(thisVal)
             let rIdx = vm.pushTempRoot(onRejected)
@@ -2594,10 +2594,10 @@ extension JSVM {
             }
             let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: thenAtom)
             return try vm.call(thenFn, thisVal: vm.tempRoot(at: mark), args: [.undefined, vm.tempRoot(at: rIdx)])
-        }, name: "catch", length: 1), attrs: .builtinMethod)
+        }
         if isMainRealm { setNativeFastKind(getProperty(pProtoVal, atomId: internAtom("catch")), CH_NATIVE_FAST_PROMISE_CATCH) }
 
-        try defineBuiltin(pProtoVal, name: "finally", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(pProtoVal, "finally", length: 1) { vm, thisVal, args in
             guard thisVal.isObject || thisVal.isClosure else {
                 throw VMError.jsException("TypeError: Promise.prototype.finally called on non-object")
             }
@@ -2630,18 +2630,18 @@ extension JSVM {
             let onRejIdx = vm.pushTempRoot(onRej)
             let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: thenAtom)
             return try vm.call(thenFn, thisVal: vm.tempRoot(at: mark), args: [vm.tempRoot(at: onFulIdx), vm.tempRoot(at: onRejIdx)])
-        }, name: "finally", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(promiseCtor, name: "resolve", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(promiseCtor, "resolve", length: 1) { vm, thisVal, args in
             guard thisVal.isObject || thisVal.isClosure else {
                 throw VMError.jsException("TypeError: Promise.resolve called on non-object")
             }
             let val = args.isEmpty ? .undefined : args[0]
             return try promiseResolveHelper(vm, ctor: thisVal, value: val)
-        }, name: "resolve", length: 1), attrs: .builtinMethod)
+        }
         setNativeFastKind(getProperty(promiseCtor, atomId: internAtom("resolve")), CH_NATIVE_FAST_PROMISE_RESOLVE)
 
-        try defineBuiltin(promiseCtor, name: "reject", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(promiseCtor, "reject", length: 1) { vm, thisVal, args in
             guard thisVal.isObject || thisVal.isClosure else {
                 throw VMError.jsException("TypeError: Promise.reject called on non-object")
             }
@@ -2652,7 +2652,7 @@ extension JSVM {
             let cap = try newPromiseCapability(vm, ctor: vm.tempRoot(at: mark))
             _ = try vm.call(vm.tempRoot(at: cap.rejIdx), thisVal: .undefined, args: [vm.tempRoot(at: vIdx)])
             return vm.tempRoot(at: cap.pIdx)
-        }, name: "reject", length: 1), attrs: .builtinMethod)
+        }
 
         // Intrinsic Promise helpers for async/await lowering (immune to monkey-patched Promise or Promise.prototype.then)
         try setGlobal("__ch_promise_new", try registerNativeFunction({ vm, _, args in
@@ -2918,7 +2918,7 @@ extension JSVM {
             return try performOrdinaryPromiseThen(vm, promiseIdx: mark, onFIdx: onFIdx, onRIdx: onRIdx)
         }, name: "", length: 3))
 
-        try defineBuiltin(promiseCtor, name: "withResolvers", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(promiseCtor, "withResolvers", length: 0) { vm, thisVal, _ in
             guard thisVal.isObject || thisVal.isClosure else {
                 throw VMError.jsException("TypeError: Promise.withResolvers called on non-object")
             }
@@ -2931,7 +2931,7 @@ extension JSVM {
             try vm.setProperty(vm.tempRoot(at: outIdx), atomId: vm.internAtom("resolve"), value: vm.tempRoot(at: cap.resIdx))
             try vm.setProperty(vm.tempRoot(at: outIdx), atomId: vm.internAtom("reject"), value: vm.tempRoot(at: cap.rejIdx))
             return vm.tempRoot(at: outIdx)
-        }, name: "withResolvers", length: 0), attrs: .builtinMethod)
+        }
 
         let iterSymAtom = internAtom(JSVM.symIterator)
 
@@ -3161,15 +3161,15 @@ extension JSVM {
             return vm.tempRoot(at: comb.promiseIdx)
         }
 
-        try defineBuiltin(promiseCtor, name: "allKeyed", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(promiseCtor, "allKeyed", length: 1) { vm, thisVal, args in
             try runPromiseKeyedCombinator(vm, thisVal: thisVal, promisesArg: args.first ?? .undefined, settled: false)
-        }, name: "allKeyed", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(promiseCtor, name: "allSettledKeyed", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(promiseCtor, "allSettledKeyed", length: 1) { vm, thisVal, args in
             try runPromiseKeyedCombinator(vm, thisVal: thisVal, promisesArg: args.first ?? .undefined, settled: true)
-        }, name: "allSettledKeyed", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(promiseCtor, name: "try", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(promiseCtor, "try", length: 1) { vm, thisVal, args in
             guard thisVal.isObject || thisVal.isClosure else {
                 throw VMError.jsException("TypeError: Promise.try called on non-object")
             }
@@ -3188,7 +3188,7 @@ extension JSVM {
                 _ = try vm.call(vm.tempRoot(at: cap.rejIdx), thisVal: .undefined, args: [vm.tempRoot(at: outIdx)])
                 return vm.tempRoot(at: cap.pIdx)
             }
-        }, name: "try", length: 1), attrs: .builtinMethod)
+        }
 
         try defineBuiltin(.object(globalObject), name: "Promise", value: promiseCtor, attrs: .builtinMethod)
         let finalProtoShape = heap.rawPtr(promiseProto).load(as: ChCellHeader.self).extra

@@ -513,13 +513,13 @@ extension JSVM {
             return ab
         }, prototype: arrayBufferProto)
 
-        try defineBuiltin(abCtor, name: "isView", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(abCtor, "isView", length: 1) { vm, _, args in
             guard let first = args.first, first.isObject, let ptr = first.asPtr, !ptr.isNull else {
                 return .bool(false)
             }
             let k = UInt32(vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).kind)
             return .bool(k == CH_CELL_TYPED_ARRAY || k == CH_CELL_DATA_VIEW)
-        }, name: "isView", length: 1), attrs: .builtinMethod)
+        }
 
         let abSpeciesGetter: NativeFunction = { _, thisVal, _ in thisVal }
         try defineAccessorValue(
@@ -573,7 +573,7 @@ extension JSVM {
         }
         try defineAccessor(on: arrayBufferProto, name: "immutable", getter: abImmutableGetter, setter: nil, getterValue: try registerNativeFunction(abImmutableGetter, name: "get immutable", length: 0), attrs: [.configurable])
 
-        try defineBuiltin(abProtoVal, name: "resize", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(abProtoVal, "resize", length: 1) { vm, thisVal, args in
             let (_, cell0) = try requireArrayBuffer(vm, thisVal, method: "ArrayBuffer.prototype.resize")
             guard (cell0.header.flags & UInt8(CH_FLAG_AB_RESIZABLE)) != 0 else {
                 throw VMError.jsException("TypeError: ArrayBuffer is not resizable")
@@ -583,9 +583,9 @@ extension JSVM {
             let newLen = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid ArrayBuffer resize length")
             try vm.resizeArrayBuffer(vm.tempRoot(at: mark), to: newLen)
             return .undefined
-        }, name: "resize", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(abProtoVal, name: "slice", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(abProtoVal, "slice", length: 2) { vm, thisVal, args in
             let (_, cell0) = try requireArrayBuffer(vm, thisVal, method: "ArrayBuffer.prototype.slice")
             if (cell0.header.flags & UInt8(CH_FLAG_DETACHED)) != 0 {
                 throw VMError.jsException("TypeError: Cannot slice a detached ArrayBuffer")
@@ -640,7 +640,7 @@ extension JSVM {
                 memcpy(dstData, srcData.advanced(by: first), copyCount)
             }
             return vm.tempRoot(at: newBufIdx)
-        }, name: "slice", length: 2), attrs: .builtinMethod)
+        }
 
         enum ABTransferMode { case preserveResizability, fixedLength, immutable }
 
@@ -690,19 +690,19 @@ extension JSVM {
             return vm.tempRoot(at: newIdx)
         }
 
-        try defineBuiltin(abProtoVal, name: "transfer", value: try registerNativeFunction({ vm, tv, args in
+        try defineMethod(abProtoVal, "transfer", length: 0) { vm, tv, args in
             try abTransferImpl(vm, tv, args, mode: .preserveResizability)
-        }, name: "transfer", length: 0), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(abProtoVal, name: "transferToFixedLength", value: try registerNativeFunction({ vm, tv, args in
+        try defineMethod(abProtoVal, "transferToFixedLength", length: 0) { vm, tv, args in
             try abTransferImpl(vm, tv, args, mode: .fixedLength)
-        }, name: "transferToFixedLength", length: 0), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(abProtoVal, name: "transferToImmutable", value: try registerNativeFunction({ vm, tv, args in
+        try defineMethod(abProtoVal, "transferToImmutable", length: 0) { vm, tv, args in
             try abTransferImpl(vm, tv, args, mode: .immutable)
-        }, name: "transferToImmutable", length: 0), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(abProtoVal, name: "sliceToImmutable", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(abProtoVal, "sliceToImmutable", length: 2) { vm, thisVal, args in
             let (_, cell0) = try requireArrayBuffer(vm, thisVal, method: "ArrayBuffer.prototype.sliceToImmutable")
             if (cell0.header.flags & UInt8(CH_FLAG_DETACHED)) != 0 {
                 throw VMError.jsException("TypeError: Cannot slice a detached ArrayBuffer")
@@ -731,7 +731,7 @@ extension JSVM {
                 memcpy(dstData, srcData.advanced(by: first), copyCount)
             }
             return vm.tempRoot(at: newBufIdx)
-        }, name: "sliceToImmutable", length: 2), attrs: .builtinMethod)
+        }
 
         // MARK: SharedArrayBuffer & SharedArrayBuffer.prototype
         let sabCtor = try registerNativeFunction({ _, _, _ in
@@ -810,7 +810,7 @@ extension JSVM {
         }
         try defineAccessor(on: sharedArrayBufferProto, name: "growable", getter: sabGrowableGetter, setter: nil, getterValue: try registerNativeFunction(sabGrowableGetter, name: "get growable", length: 0), attrs: [.configurable])
 
-        try defineBuiltin(sabProtoVal, name: "grow", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(sabProtoVal, "grow", length: 1) { vm, thisVal, args in
             let (_, cell0) = try requireSharedArrayBuffer(vm, thisVal, method: "SharedArrayBuffer.prototype.grow")
             guard (cell0.header.flags & UInt8(CH_FLAG_AB_RESIZABLE)) != 0 else {
                 throw VMError.jsException("TypeError: SharedArrayBuffer is not growable")
@@ -824,9 +824,9 @@ extension JSVM {
             }
             try vm.resizeArrayBuffer(vm.tempRoot(at: mark), to: newLen)
             return .undefined
-        }, name: "grow", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(sabProtoVal, name: "slice", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(sabProtoVal, "slice", length: 2) { vm, thisVal, args in
             let (_, cell0) = try requireSharedArrayBuffer(vm, thisVal, method: "SharedArrayBuffer.prototype.slice")
             let mark = vm.pushTempRoot(thisVal)
             let sIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
@@ -868,7 +868,7 @@ extension JSVM {
                 memcpy(dstData, srcData.advanced(by: first), copyCount)
             }
             return vm.tempRoot(at: newBufIdx)
-        }, name: "slice", length: 2), attrs: .builtinMethod)
+        }
 
         // MARK: TypedArray Helpers & %TypedArray% Super-Constructor
 
@@ -1049,7 +1049,7 @@ extension JSVM {
             attrs: [.configurable]
         )
 
-        try defineBuiltin(taSuperCtor, name: "of", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taSuperCtor, "of", length: 0) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             var argRoots: [Int] = []
             for a in args { argRoots.append(vm.pushTempRoot(a)) }
@@ -1067,7 +1067,7 @@ extension JSVM {
                 try writeTAElem(vm, newIdx, kind: newKind, index: i, value: vm.tempRoot(at: r))
             }
             return vm.tempRoot(at: newIdx)
-        }, name: "of", length: 0), attrs: .builtinMethod)
+        }
 
         /// Calls the map function at the temp root `mapIdx` with (value, index).
         func callMapFn(_ vm: JSVM, _ mapIdx: Int, _ thisArgIdx: Int, _ value: JSValue, _ index: Int) throws -> JSValue {
@@ -1076,7 +1076,7 @@ extension JSVM {
             }
         }
 
-        try defineBuiltin(taSuperCtor, name: "from", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taSuperCtor, "from", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let srcIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let mapIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
@@ -1138,7 +1138,7 @@ extension JSVM {
                 }
                 return vm.tempRoot(at: newIdx)
             }
-        }, name: "from", length: 1), attrs: .builtinMethod)
+        }
 
         func constructTypedArray(_ vm: JSVM, kind: UInt16, args: UnsafeBufferPointer<JSValue>) throws -> JSValue {
             let elemSize = Int(ch_typed_array_elem_size(kind))
@@ -1374,7 +1374,7 @@ extension JSVM {
         )
 
         // %TypedArray%.prototype methods
-        try defineBuiltin(taProtoVal, name: "at", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "at", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let iIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
@@ -1384,9 +1384,9 @@ extension JSVM {
             let k = rel >= 0 ? rel : len + rel
             guard k >= 0 && k < len else { return .undefined }
             return try readTAElem(vm, vm.tempRoot(at: mark), kind: kind, index: k)
-        }, name: "at", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "fill", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "fill", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let vIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let sIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
@@ -1421,9 +1421,9 @@ extension JSVM {
                 for i in start..<actualEnd { writeNumericElem(base, kind: kind, index: i, num: fillNum) }
             }
             return vm.tempRoot(at: mark)
-        }, name: "fill", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "copyWithin", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "copyWithin", length: 2) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let tIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let sIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
@@ -1448,9 +1448,9 @@ extension JSVM {
                 }
             }
             return vm.tempRoot(at: mark)
-        }, name: "copyWithin", length: 2), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "subarray", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "subarray", length: 2) { vm, thisVal, args in
             guard thisVal.isObject, let ptr0 = thisVal.asPtr, !ptr0.isNull,
                   UInt32(vm.heap.rawPtr(ptr0).load(as: ChCellHeader.self).kind) == CH_CELL_TYPED_ARRAY else {
                 throw VMError.jsException("TypeError: TypedArray.prototype.subarray called on incompatible receiver")
@@ -1507,9 +1507,9 @@ extension JSVM {
             dst.pointee.byteOffset = UInt32(newByteOff)
             vm.heap.writeBarrier(container: newPtr.raw, stored: .object(movedBuf))
             return .object(newPtr)
-        }, name: "subarray", length: 2), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "set", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "set", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let srcIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let offIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
@@ -1579,9 +1579,9 @@ extension JSVM {
                 try writeTAElem(vm, mark, kind: kind, index: offset + i, value: elem)
             }
             return .undefined
-        }, name: "set", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "slice", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "slice", length: 2) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let sIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let eIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
@@ -1623,9 +1623,9 @@ extension JSVM {
                 }
             }
             return vm.tempRoot(at: newIdx)
-        }, name: "slice", length: 2), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "forEach", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "forEach", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let cbIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let thisArgIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
@@ -1639,9 +1639,9 @@ extension JSVM {
                 _ = try vm.call(vm.tempRoot(at: cbIdx), thisVal: vm.tempRoot(at: thisArgIdx), args: [elem, .number(Double(i)), vm.tempRoot(at: mark)])
             }
             return .undefined
-        }, name: "forEach", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "map", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "map", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let cbIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let thisArgIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
@@ -1659,9 +1659,9 @@ extension JSVM {
                 try writeTAElem(vm, outIdx, kind: outKind, index: i, value: mapped)
             }
             return vm.tempRoot(at: outIdx)
-        }, name: "map", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "filter", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "filter", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let cbIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let thisArgIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
@@ -1690,9 +1690,9 @@ extension JSVM {
                 try writeTAElem(vm, outIdx, kind: outKind, index: i, value: el)
             }
             return vm.tempRoot(at: outIdx)
-        }, name: "filter", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "every", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "every", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let cbIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let thisArgIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
@@ -1707,9 +1707,9 @@ extension JSVM {
                 if !vm.isTruthy(res) { return .bool(false) }
             }
             return .bool(true)
-        }, name: "every", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "some", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "some", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let cbIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let thisArgIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
@@ -1724,9 +1724,9 @@ extension JSVM {
                 if vm.isTruthy(res) { return .bool(true) }
             }
             return .bool(false)
-        }, name: "some", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "find", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "find", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let cbIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let thisArgIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
@@ -1744,9 +1744,9 @@ extension JSVM {
                 if vm.isTruthy(res) { return saved }
             }
             return .undefined
-        }, name: "find", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "findIndex", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "findIndex", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let cbIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let thisArgIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
@@ -1761,9 +1761,9 @@ extension JSVM {
                 if vm.isTruthy(res) { return .number(Double(i)) }
             }
             return .number(-1)
-        }, name: "findIndex", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "findLast", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "findLast", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let cbIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let thisArgIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
@@ -1781,9 +1781,9 @@ extension JSVM {
                 if vm.isTruthy(res) { return saved }
             }
             return .undefined
-        }, name: "findLast", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "findLastIndex", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "findLastIndex", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let cbIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let thisArgIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
@@ -1798,9 +1798,9 @@ extension JSVM {
                 if vm.isTruthy(res) { return .number(Double(i)) }
             }
             return .number(-1)
-        }, name: "findLastIndex", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "reduce", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "reduce", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let cbIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let initIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
@@ -1827,9 +1827,9 @@ extension JSVM {
                 vm.tempRoots[accIdx] = next
             }
             return vm.tempRoot(at: accIdx)
-        }, name: "reduce", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "reduceRight", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "reduceRight", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let cbIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let initIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
@@ -1858,9 +1858,9 @@ extension JSVM {
                 i -= 1
             }
             return vm.tempRoot(at: accIdx)
-        }, name: "reduceRight", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "indexOf", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "indexOf", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let sIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let fIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
@@ -1878,9 +1878,9 @@ extension JSVM {
                 }
             }
             return .number(-1)
-        }, name: "indexOf", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "lastIndexOf", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "lastIndexOf", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let sIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let fIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
@@ -1908,9 +1908,9 @@ extension JSVM {
                 }
             }
             return .number(-1)
-        }, name: "lastIndexOf", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "includes", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "includes", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let sIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let fIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
@@ -1928,7 +1928,7 @@ extension JSVM {
                 }
             }
             return .bool(false)
-        }, name: "includes", length: 1), attrs: .builtinMethod)
+        }
 
         func reverseTypedArrayInPlace(_ vm: JSVM, ptr: HeapPtr32, kind: UInt16, len: Int) {
             guard len > 1 else { return }
@@ -1949,13 +1949,13 @@ extension JSVM {
             }
         }
 
-        try defineBuiltin(taProtoVal, name: "reverse", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(taProtoVal, "reverse", length: 0) { vm, thisVal, _ in
             let (ptr, kind, len) = try validateTypedArray(vm, thisVal, method: "TypedArray.prototype.reverse", forWrite: true)
             reverseTypedArrayInPlace(vm, ptr: ptr, kind: kind, len: len)
             return thisVal
-        }, name: "reverse", length: 0), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "toReversed", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(taProtoVal, "toReversed", length: 0) { vm, thisVal, _ in
             let mark = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: mark) }
             let (_, kind, len) = try validateTypedArray(vm, vm.tempRoot(at: mark), method: "TypedArray.prototype.toReversed")
@@ -1972,7 +1972,7 @@ extension JSVM {
                 }
             }
             return newTA
-        }, name: "toReversed", length: 0), attrs: .builtinMethod)
+        }
 
         /// True when `a` comes before `b` in the default order of a typed array sort: numbers in
         /// ascending order, -0 before +0, and NaN last.
@@ -2021,7 +2021,7 @@ extension JSVM {
             }
         }
 
-        try defineBuiltin(taProtoVal, name: "sort", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "sort", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let cmpIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
@@ -2042,9 +2042,9 @@ extension JSVM {
                 }
             }
             return vm.tempRoot(at: mark)
-        }, name: "sort", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "toSorted", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "toSorted", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let cmpIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
@@ -2063,9 +2063,9 @@ extension JSVM {
                 }
                 return vm.tempRoot(at: newIdx)
             }
-        }, name: "toSorted", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "with", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "with", length: 2) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let iIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let vIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
@@ -2131,9 +2131,9 @@ extension JSVM {
                 }
             }
             return vm.tempRoot(at: newIdx)
-        }, name: "with", length: 2), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "join", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "join", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let sepIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
@@ -2146,9 +2146,9 @@ extension JSVM {
                 parts.append(el.isUndefined ? "" : vm.toDisplayString(el))
             }
             return try vm.allocString(parts.joined(separator: sep))
-        }, name: "join", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(taProtoVal, name: "toLocaleString", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(taProtoVal, "toLocaleString", length: 0) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let locIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let optIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
@@ -2172,7 +2172,7 @@ extension JSVM {
                 }
             }
             return try vm.allocString(parts.joined(separator: ","))
-        }, name: "toLocaleString", length: 0), attrs: .builtinMethod)
+        }
 
         let taValuesFn = try registerNativeFunction({ vm, thisVal, _ in
             let mark = vm.pushTempRoot(thisVal)
@@ -2413,290 +2413,140 @@ extension JSVM {
             }
         }
 
-        try defineBuiltin(dvProtoVal, name: "getUint8", value: try registerNativeFunction({ vm, tv, args in
-            try requireDVReceiver(vm, tv)
-            let mark = vm.pushTempRoot(tv); defer { vm.popTempRoots(to: mark) }
-            let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            return .number(Double(try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 1)[0]))
-        }, name: "getUint8", length: 1), attrs: .builtinMethod)
-        try defineBuiltin(dvProtoVal, name: "setUint8", value: try registerNativeFunction({ vm, tv, args in
-            try requireMutableDVReceiver(vm, tv)
-            let mark = vm.pushTempRoot(tv)
-            let vIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
-            defer { vm.popTempRoots(to: mark) }
-            let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            let v = vIdx >= 0 ? ch_f64_to_u32(try vm.toNumberThrowing(vm.tempRoot(at: vIdx))) : 0
-            try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 1)[0] = UInt8(truncatingIfNeeded: v)
-            return .undefined
-        }, name: "setUint8", length: 2), attrs: .builtinMethod)
-        try defineBuiltin(dvProtoVal, name: "getInt8", value: try registerNativeFunction({ vm, tv, args in
-            try requireDVReceiver(vm, tv)
-            let mark = vm.pushTempRoot(tv); defer { vm.popTempRoots(to: mark) }
-            let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            return .number(Double(Int8(bitPattern: try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 1)[0])))
-        }, name: "getInt8", length: 1), attrs: .builtinMethod)
-        try defineBuiltin(dvProtoVal, name: "setInt8", value: try registerNativeFunction({ vm, tv, args in
-            try requireMutableDVReceiver(vm, tv)
-            let mark = vm.pushTempRoot(tv)
-            let vIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
-            defer { vm.popTempRoots(to: mark) }
-            let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            let v = vIdx >= 0 ? ch_f64_to_i32(try vm.toNumberThrowing(vm.tempRoot(at: vIdx))) : 0
-            try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 1)[0] = UInt8(bitPattern: Int8(truncatingIfNeeded: v))
-            return .undefined
-        }, name: "setInt8", length: 2), attrs: .builtinMethod)
-        try defineBuiltin(dvProtoVal, name: "getInt16", value: try registerNativeFunction({ vm, tv, args in
+        enum DVKind: UInt8 {
+            case u8, i8, i16, u16, i32, u32, f16, f32, f64, bi64, bu64
+            var width: Int {
+                switch self {
+                case .u8, .i8: return 1
+                case .i16, .u16, .f16: return 2
+                case .i32, .u32, .f32: return 4
+                case .f64, .bi64, .bu64: return 8
+                }
+            }
+        }
+        func dvGet(_ vm: JSVM, _ tv: JSValue, _ args: UnsafeBufferPointer<JSValue>, kind: DVKind) throws -> JSValue {
             try requireDVReceiver(vm, tv)
             let mark = vm.pushTempRoot(tv)
-            let leIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
+            let width = kind.width
+            let leIdx = (width > 1 && args.count > 1) ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
             let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
             let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
-            let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 2)
-            var bits: UInt16 = 0; memcpy(&bits, p, 2)
-            return .number(Double(Int16(bitPattern: le ? UInt16(littleEndian: bits) : UInt16(bigEndian: bits))))
-        }, name: "getInt16", length: 1), attrs: .builtinMethod)
-        try defineBuiltin(dvProtoVal, name: "setInt16", value: try registerNativeFunction({ vm, tv, args in
+            let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: width)
+            switch kind {
+            case .u8: return .number(Double(p[0]))
+            case .i8: return .number(Double(Int8(bitPattern: p[0])))
+            case .i16, .u16, .f16:
+                var bits: UInt16 = 0; memcpy(&bits, p, 2)
+                let v = le ? UInt16(littleEndian: bits) : UInt16(bigEndian: bits)
+                if kind == .i16 { return .number(Double(Int16(bitPattern: v))) }
+                if kind == .u16 { return .number(Double(v)) }
+                return .number(Double(Float16(bitPattern: v)))
+            case .i32, .u32, .f32:
+                var bits: UInt32 = 0; memcpy(&bits, p, 4)
+                let v = le ? UInt32(littleEndian: bits) : UInt32(bigEndian: bits)
+                if kind == .i32 { return .number(Double(Int32(bitPattern: v))) }
+                if kind == .u32 { return .number(Double(v)) }
+                return .number(Double(Float(bitPattern: v)))
+            case .f64, .bi64, .bu64:
+                var bits: UInt64 = 0; memcpy(&bits, p, 8)
+                let v = le ? UInt64(littleEndian: bits) : UInt64(bigEndian: bits)
+                if kind == .f64 { return .number(Double(bitPattern: v)) }
+                if kind == .bi64 { return try vm.allocBigInt(int64: Int64(bitPattern: v)) }
+                return try vm.allocBigInt(uint64: v)
+            }
+        }
+        func dvSet(_ vm: JSVM, _ tv: JSValue, _ args: UnsafeBufferPointer<JSValue>, kind: DVKind) throws -> JSValue {
             try requireMutableDVReceiver(vm, tv)
             let mark = vm.pushTempRoot(tv)
+            let width = kind.width
             let vIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
-            let leIdx = args.count > 2 ? vm.pushTempRoot(args[2]) : -1
+            let leIdx = (width > 1 && args.count > 2) ? vm.pushTempRoot(args[2]) : -1
             defer { vm.popTempRoots(to: mark) }
             let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            let val = vIdx >= 0 ? Int16(truncatingIfNeeded: ch_f64_to_i32(try vm.toNumberThrowing(vm.tempRoot(at: vIdx)))) : 0
-            let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
-            let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 2)
-            var bits = le ? UInt16(bitPattern: val).littleEndian : UInt16(bitPattern: val).bigEndian
-            memcpy(p, &bits, 2)
+            switch kind {
+            case .u8:
+                let v = vIdx >= 0 ? ch_f64_to_u32(try vm.toNumberThrowing(vm.tempRoot(at: vIdx))) : 0
+                try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 1)[0] = UInt8(truncatingIfNeeded: v)
+            case .i8:
+                let v = vIdx >= 0 ? ch_f64_to_i32(try vm.toNumberThrowing(vm.tempRoot(at: vIdx))) : 0
+                try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 1)[0] = UInt8(bitPattern: Int8(truncatingIfNeeded: v))
+            case .i16, .u16, .f16:
+                let rawBits: UInt16
+                if kind == .i16 {
+                    let val = vIdx >= 0 ? Int16(truncatingIfNeeded: ch_f64_to_i32(try vm.toNumberThrowing(vm.tempRoot(at: vIdx)))) : 0
+                    rawBits = UInt16(bitPattern: val)
+                } else if kind == .u16 {
+                    rawBits = vIdx >= 0 ? UInt16(truncatingIfNeeded: ch_f64_to_u32(try vm.toNumberThrowing(vm.tempRoot(at: vIdx)))) : 0
+                } else {
+                    let num = vIdx >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: vIdx)) : Double.nan
+                    let f16 = Float16(num)
+                    rawBits = f16.isNaN ? 0x7E00 : f16.bitPattern
+                }
+                let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
+                let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 2)
+                var bits = le ? rawBits.littleEndian : rawBits.bigEndian
+                memcpy(p, &bits, 2)
+            case .i32, .u32, .f32:
+                let rawBits: UInt32
+                if kind == .i32 {
+                    let val = vIdx >= 0 ? ch_f64_to_i32(try vm.toNumberThrowing(vm.tempRoot(at: vIdx))) : 0
+                    rawBits = UInt32(bitPattern: val)
+                } else if kind == .u32 {
+                    rawBits = vIdx >= 0 ? ch_f64_to_u32(try vm.toNumberThrowing(vm.tempRoot(at: vIdx))) : 0
+                } else {
+                    let val = vIdx >= 0 ? Float(try vm.toNumberThrowing(vm.tempRoot(at: vIdx))) : Float.nan
+                    rawBits = val.bitPattern
+                }
+                let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
+                let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 4)
+                var bits = le ? rawBits.littleEndian : rawBits.bigEndian
+                memcpy(p, &bits, 4)
+            case .f64, .bi64, .bu64:
+                let rawBits: UInt64
+                if kind == .f64 {
+                    let val = vIdx >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: vIdx)) : Double.nan
+                    rawBits = val.bitPattern
+                } else if kind == .bi64 {
+                    let bi = try vm.toBigIntThrowing(vIdx >= 0 ? vm.tempRoot(at: vIdx) : .undefined)
+                    rawBits = UInt64(bitPattern: vm.bigIntToInt64Truncating(bi))
+                } else {
+                    let bi = try vm.toBigIntThrowing(vIdx >= 0 ? vm.tempRoot(at: vIdx) : .undefined)
+                    rawBits = vm.bigIntToUInt64Truncating(bi)
+                }
+                let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
+                let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 8)
+                var bits = le ? rawBits.littleEndian : rawBits.bigEndian
+                memcpy(p, &bits, 8)
+            }
             return .undefined
-        }, name: "setInt16", length: 2), attrs: .builtinMethod)
-        try defineBuiltin(dvProtoVal, name: "getUint16", value: try registerNativeFunction({ vm, tv, args in
-            try requireDVReceiver(vm, tv)
-            let mark = vm.pushTempRoot(tv)
-            let leIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
-            defer { vm.popTempRoots(to: mark) }
-            let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
-            let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 2)
-            var bits: UInt16 = 0; memcpy(&bits, p, 2)
-            return .number(Double(le ? UInt16(littleEndian: bits) : UInt16(bigEndian: bits)))
-        }, name: "getUint16", length: 1), attrs: .builtinMethod)
-        try defineBuiltin(dvProtoVal, name: "setUint16", value: try registerNativeFunction({ vm, tv, args in
-            try requireMutableDVReceiver(vm, tv)
-            let mark = vm.pushTempRoot(tv)
-            let vIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
-            let leIdx = args.count > 2 ? vm.pushTempRoot(args[2]) : -1
-            defer { vm.popTempRoots(to: mark) }
-            let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            let val = vIdx >= 0 ? UInt16(truncatingIfNeeded: ch_f64_to_u32(try vm.toNumberThrowing(vm.tempRoot(at: vIdx)))) : 0
-            let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
-            let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 2)
-            var bits = le ? val.littleEndian : val.bigEndian
-            memcpy(p, &bits, 2)
-            return .undefined
-        }, name: "setUint16", length: 2), attrs: .builtinMethod)
-        try defineBuiltin(dvProtoVal, name: "getInt32", value: try registerNativeFunction({ vm, tv, args in
-            try requireDVReceiver(vm, tv)
-            let mark = vm.pushTempRoot(tv)
-            let leIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
-            defer { vm.popTempRoots(to: mark) }
-            let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
-            let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 4)
-            var bits: UInt32 = 0; memcpy(&bits, p, 4)
-            return .number(Double(Int32(bitPattern: le ? UInt32(littleEndian: bits) : UInt32(bigEndian: bits))))
-        }, name: "getInt32", length: 1), attrs: .builtinMethod)
-        try defineBuiltin(dvProtoVal, name: "setInt32", value: try registerNativeFunction({ vm, tv, args in
-            try requireMutableDVReceiver(vm, tv)
-            let mark = vm.pushTempRoot(tv)
-            let vIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
-            let leIdx = args.count > 2 ? vm.pushTempRoot(args[2]) : -1
-            defer { vm.popTempRoots(to: mark) }
-            let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            let val = vIdx >= 0 ? ch_f64_to_i32(try vm.toNumberThrowing(vm.tempRoot(at: vIdx))) : 0
-            let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
-            let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 4)
-            var bits = le ? UInt32(bitPattern: val).littleEndian : UInt32(bitPattern: val).bigEndian
-            memcpy(p, &bits, 4)
-            return .undefined
-        }, name: "setInt32", length: 2), attrs: .builtinMethod)
-        try defineBuiltin(dvProtoVal, name: "getUint32", value: try registerNativeFunction({ vm, tv, args in
-            try requireDVReceiver(vm, tv)
-            let mark = vm.pushTempRoot(tv)
-            let leIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
-            defer { vm.popTempRoots(to: mark) }
-            let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
-            let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 4)
-            var bits: UInt32 = 0; memcpy(&bits, p, 4)
-            return .number(Double(le ? UInt32(littleEndian: bits) : UInt32(bigEndian: bits)))
-        }, name: "getUint32", length: 1), attrs: .builtinMethod)
-        try defineBuiltin(dvProtoVal, name: "setUint32", value: try registerNativeFunction({ vm, tv, args in
-            try requireMutableDVReceiver(vm, tv)
-            let mark = vm.pushTempRoot(tv)
-            let vIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
-            let leIdx = args.count > 2 ? vm.pushTempRoot(args[2]) : -1
-            defer { vm.popTempRoots(to: mark) }
-            let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            let val = vIdx >= 0 ? ch_f64_to_u32(try vm.toNumberThrowing(vm.tempRoot(at: vIdx))) : 0
-            let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
-            let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 4)
-            var bits = le ? val.littleEndian : val.bigEndian
-            memcpy(p, &bits, 4)
-            return .undefined
-        }, name: "setUint32", length: 2), attrs: .builtinMethod)
-        try defineBuiltin(dvProtoVal, name: "getFloat16", value: try registerNativeFunction({ vm, tv, args in
-            try requireDVReceiver(vm, tv)
-            let mark = vm.pushTempRoot(tv)
-            let leIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
-            defer { vm.popTempRoots(to: mark) }
-            let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
-            let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 2)
-            var bits: UInt16 = 0; memcpy(&bits, p, 2)
-            let f16 = Float16(bitPattern: le ? UInt16(littleEndian: bits) : UInt16(bigEndian: bits))
-            return .number(Double(f16))
-        }, name: "getFloat16", length: 1), attrs: .builtinMethod)
-        try defineBuiltin(dvProtoVal, name: "setFloat16", value: try registerNativeFunction({ vm, tv, args in
-            try requireMutableDVReceiver(vm, tv)
-            let mark = vm.pushTempRoot(tv)
-            let vIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
-            let leIdx = args.count > 2 ? vm.pushTempRoot(args[2]) : -1
-            defer { vm.popTempRoots(to: mark) }
-            let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            let num = vIdx >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: vIdx)) : Double.nan
-            let f16 = Float16(num)
-            let rawBits: UInt16 = f16.isNaN ? 0x7E00 : f16.bitPattern
-            let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
-            let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 2)
-            var bits = le ? rawBits.littleEndian : rawBits.bigEndian
-            memcpy(p, &bits, 2)
-            return .undefined
-        }, name: "setFloat16", length: 2), attrs: .builtinMethod)
-        try defineBuiltin(dvProtoVal, name: "getFloat32", value: try registerNativeFunction({ vm, tv, args in
-            try requireDVReceiver(vm, tv)
-            let mark = vm.pushTempRoot(tv)
-            let leIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
-            defer { vm.popTempRoots(to: mark) }
-            let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
-            let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 4)
-            var bits: UInt32 = 0; memcpy(&bits, p, 4)
-            return .number(Double(Float(bitPattern: le ? UInt32(littleEndian: bits) : UInt32(bigEndian: bits))))
-        }, name: "getFloat32", length: 1), attrs: .builtinMethod)
-        try defineBuiltin(dvProtoVal, name: "setFloat32", value: try registerNativeFunction({ vm, tv, args in
-            try requireMutableDVReceiver(vm, tv)
-            let mark = vm.pushTempRoot(tv)
-            let vIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
-            let leIdx = args.count > 2 ? vm.pushTempRoot(args[2]) : -1
-            defer { vm.popTempRoots(to: mark) }
-            let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            let val = vIdx >= 0 ? Float(try vm.toNumberThrowing(vm.tempRoot(at: vIdx))) : Float.nan
-            let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
-            let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 4)
-            var bits = le ? val.bitPattern.littleEndian : val.bitPattern.bigEndian
-            memcpy(p, &bits, 4)
-            return .undefined
-        }, name: "setFloat32", length: 2), attrs: .builtinMethod)
-        try defineBuiltin(dvProtoVal, name: "getFloat64", value: try registerNativeFunction({ vm, tv, args in
-            try requireDVReceiver(vm, tv)
-            let mark = vm.pushTempRoot(tv)
-            let leIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
-            defer { vm.popTempRoots(to: mark) }
-            let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
-            let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 8)
-            var bits: UInt64 = 0; memcpy(&bits, p, 8)
-            return .number(Double(bitPattern: le ? UInt64(littleEndian: bits) : UInt64(bigEndian: bits)))
-        }, name: "getFloat64", length: 1), attrs: .builtinMethod)
-        try defineBuiltin(dvProtoVal, name: "setFloat64", value: try registerNativeFunction({ vm, tv, args in
-            try requireMutableDVReceiver(vm, tv)
-            let mark = vm.pushTempRoot(tv)
-            let vIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
-            let leIdx = args.count > 2 ? vm.pushTempRoot(args[2]) : -1
-            defer { vm.popTempRoots(to: mark) }
-            let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            let val = vIdx >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: vIdx)) : Double.nan
-            let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
-            let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 8)
-            var bits = le ? val.bitPattern.littleEndian : val.bitPattern.bigEndian
-            memcpy(p, &bits, 8)
-            return .undefined
-        }, name: "setFloat64", length: 2), attrs: .builtinMethod)
-        for (dvName, dvFastKind) in [
-            ("getUint8", CH_NATIVE_FAST_DV_GET_U8),
-            ("setUint8", CH_NATIVE_FAST_DV_SET_U8),
-            ("getInt8", CH_NATIVE_FAST_DV_GET_I8),
-            ("setInt8", CH_NATIVE_FAST_DV_SET_I8),
-            ("getUint16", CH_NATIVE_FAST_DV_GET_U16),
-            ("setUint16", CH_NATIVE_FAST_DV_SET_U16),
-            ("getInt16", CH_NATIVE_FAST_DV_GET_I16),
-            ("setInt16", CH_NATIVE_FAST_DV_SET_I16),
-            ("getUint32", CH_NATIVE_FAST_DV_GET_U32),
-            ("setUint32", CH_NATIVE_FAST_DV_SET_U32),
-            ("getInt32", CH_NATIVE_FAST_DV_GET_I32),
-            ("setInt32", CH_NATIVE_FAST_DV_SET_I32),
-            ("getFloat32", CH_NATIVE_FAST_DV_GET_F32),
-            ("setFloat32", CH_NATIVE_FAST_DV_SET_F32),
-            ("getFloat64", CH_NATIVE_FAST_DV_GET_F64),
-            ("setFloat64", CH_NATIVE_FAST_DV_SET_F64),
-        ] {
-            setNativeFastKind(getProperty(dvProtoVal, atomId: internAtom(dvName)), dvFastKind)
+        }
+        let dvSpecs: [(String, String, DVKind, UInt32, UInt32)] = [
+            ("getUint8", "setUint8", .u8, CH_NATIVE_FAST_DV_GET_U8, CH_NATIVE_FAST_DV_SET_U8),
+            ("getInt8", "setInt8", .i8, CH_NATIVE_FAST_DV_GET_I8, CH_NATIVE_FAST_DV_SET_I8),
+            ("getInt16", "setInt16", .i16, CH_NATIVE_FAST_DV_GET_I16, CH_NATIVE_FAST_DV_SET_I16),
+            ("getUint16", "setUint16", .u16, CH_NATIVE_FAST_DV_GET_U16, CH_NATIVE_FAST_DV_SET_U16),
+            ("getInt32", "setInt32", .i32, CH_NATIVE_FAST_DV_GET_I32, CH_NATIVE_FAST_DV_SET_I32),
+            ("getUint32", "setUint32", .u32, CH_NATIVE_FAST_DV_GET_U32, CH_NATIVE_FAST_DV_SET_U32),
+            ("getFloat16", "setFloat16", .f16, CH_NATIVE_FAST_NONE, CH_NATIVE_FAST_NONE),
+            ("getFloat32", "setFloat32", .f32, CH_NATIVE_FAST_DV_GET_F32, CH_NATIVE_FAST_DV_SET_F32),
+            ("getFloat64", "setFloat64", .f64, CH_NATIVE_FAST_DV_GET_F64, CH_NATIVE_FAST_DV_SET_F64),
+            ("getBigInt64", "setBigInt64", .bi64, CH_NATIVE_FAST_NONE, CH_NATIVE_FAST_NONE),
+            ("getBigUint64", "setBigUint64", .bu64, CH_NATIVE_FAST_NONE, CH_NATIVE_FAST_NONE),
+        ]
+        for (getName, setName, kind, getFast, setFast) in dvSpecs {
+            let getFn = try registerNativeFunction({ vm, tv, args in
+                try dvGet(vm, tv, args, kind: kind)
+            }, name: getName, length: 1)
+            if getFast != CH_NATIVE_FAST_NONE { setNativeFastKind(getFn, getFast) }
+            try defineBuiltin(dvProtoVal, name: getName, value: getFn, attrs: .builtinMethod)
+            let setFn = try registerNativeFunction({ vm, tv, args in
+                try dvSet(vm, tv, args, kind: kind)
+            }, name: setName, length: 2)
+            if setFast != CH_NATIVE_FAST_NONE { setNativeFastKind(setFn, setFast) }
+            try defineBuiltin(dvProtoVal, name: setName, value: setFn, attrs: .builtinMethod)
         }
         cStateDirty = true
-        try defineBuiltin(dvProtoVal, name: "getBigInt64", value: try registerNativeFunction({ vm, tv, args in
-            try requireDVReceiver(vm, tv)
-            let mark = vm.pushTempRoot(tv)
-            let leIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
-            defer { vm.popTempRoots(to: mark) }
-            let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
-            let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 8)
-            var bits: UInt64 = 0; memcpy(&bits, p, 8)
-            let v = Int64(bitPattern: le ? UInt64(littleEndian: bits) : UInt64(bigEndian: bits))
-            return try vm.allocBigInt(int64: v)
-        }, name: "getBigInt64", length: 1), attrs: .builtinMethod)
-        try defineBuiltin(dvProtoVal, name: "setBigInt64", value: try registerNativeFunction({ vm, tv, args in
-            try requireMutableDVReceiver(vm, tv)
-            let mark = vm.pushTempRoot(tv)
-            let vIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
-            let leIdx = args.count > 2 ? vm.pushTempRoot(args[2]) : -1
-            defer { vm.popTempRoots(to: mark) }
-            let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            let bi = try vm.toBigIntThrowing(vIdx >= 0 ? vm.tempRoot(at: vIdx) : .undefined)
-            let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
-            let v = UInt64(bitPattern: vm.bigIntToInt64Truncating(bi))
-            let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 8)
-            var bits = le ? v.littleEndian : v.bigEndian
-            memcpy(p, &bits, 8)
-            return .undefined
-        }, name: "setBigInt64", length: 2), attrs: .builtinMethod)
-        try defineBuiltin(dvProtoVal, name: "getBigUint64", value: try registerNativeFunction({ vm, tv, args in
-            try requireDVReceiver(vm, tv)
-            let mark = vm.pushTempRoot(tv)
-            let leIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
-            defer { vm.popTempRoots(to: mark) }
-            let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
-            let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 8)
-            var bits: UInt64 = 0; memcpy(&bits, p, 8)
-            return try vm.allocBigInt(uint64: le ? UInt64(littleEndian: bits) : UInt64(bigEndian: bits))
-        }, name: "getBigUint64", length: 1), attrs: .builtinMethod)
-        try defineBuiltin(dvProtoVal, name: "setBigUint64", value: try registerNativeFunction({ vm, tv, args in
-            try requireMutableDVReceiver(vm, tv)
-            let mark = vm.pushTempRoot(tv)
-            let vIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
-            let leIdx = args.count > 2 ? vm.pushTempRoot(args[2]) : -1
-            defer { vm.popTempRoots(to: mark) }
-            let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            let bi = try vm.toBigIntThrowing(vIdx >= 0 ? vm.tempRoot(at: vIdx) : .undefined)
-            let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
-            let v = vm.bigIntToUInt64Truncating(bi)
-            let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 8)
-            var bits = le ? v.littleEndian : v.bigEndian
-            memcpy(p, &bits, 8)
-            return .undefined
-        }, name: "setBigUint64", length: 2), attrs: .builtinMethod)
 
         try defineBuiltin(.object(globalObject), name: "DataView", value: dvCtor, attrs: .builtinMethod)
     }
@@ -2922,7 +2772,7 @@ extension JSVM {
             attrs: [.configurable]
         )
 
-        try defineBuiltin(mapCtor, name: "groupBy", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(mapCtor, "groupBy", length: 2) { vm, _, args in
             let itemsArg = args.count > 0 ? args[0] : .undefined
             let cbArg = args.count > 1 ? args[1] : .undefined
             if itemsArg.isNull || itemsArg.isUndefined {
@@ -2981,7 +2831,7 @@ extension JSVM {
                 k += 1
             }
             return vm.tempRoot(at: mapIdx)
-        }, name: "groupBy", length: 2), attrs: .builtinMethod)
+        }
 
         let mapProtoVal = JSValue.object(mapProto)
         try defineBuiltin(mapProtoVal, name: "constructor", value: mapCtor, attrs: .builtinMethod)
@@ -2998,50 +2848,50 @@ extension JSVM {
             statePtr.pointee.mapSizeGetterId = nativeGetterId(of: mapProto, atomId: internAtom("size"))
         }
 
-        try defineBuiltin(mapProtoVal, name: "get", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(mapProtoVal, "get", length: 1) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBacking(id) else {
                 throw VMError.jsException("TypeError: Method Map.prototype.get called on incompatible receiver")
             }
             guard let pos = vm.mapFind(b, args.isEmpty ? .undefined : args[0]) else { return .undefined }
             return b.entries[pos].value
-        }, name: "get", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(mapProtoVal, name: "has", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(mapProtoVal, "has", length: 1) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBacking(id) else {
                 throw VMError.jsException("TypeError: Method Map.prototype.has called on incompatible receiver")
             }
             return .bool(vm.mapFind(b, args.isEmpty ? .undefined : args[0]) != nil)
-        }, name: "has", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(mapProtoVal, name: "set", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(mapProtoVal, "set", length: 2) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBacking(id) else {
                 throw VMError.jsException("TypeError: Method Map.prototype.set called on incompatible receiver")
             }
             vm.mapSet(b, key: args.count > 0 ? args[0] : .undefined, value: args.count > 1 ? args[1] : .undefined)
             return thisVal
-        }, name: "set", length: 2), attrs: .builtinMethod)
+        }
         setNativeFastKind(getProperty(mapProtoVal, atomId: internAtom("get")), CH_NATIVE_FAST_MAP_GET)
         setNativeFastKind(getProperty(mapProtoVal, atomId: internAtom("has")), CH_NATIVE_FAST_MAP_HAS)
         setNativeFastKind(getProperty(mapProtoVal, atomId: internAtom("set")), CH_NATIVE_FAST_MAP_SET)
 
-        try defineBuiltin(mapProtoVal, name: "delete", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(mapProtoVal, "delete", length: 1) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBacking(id) else {
                 throw VMError.jsException("TypeError: Method Map.prototype.delete called on incompatible receiver")
             }
             return .bool(vm.mapDelete(b, key: args.isEmpty ? .undefined : args[0]))
-        }, name: "delete", length: 1), attrs: .builtinMethod)
+        }
         setNativeFastKind(getProperty(mapProtoVal, atomId: internAtom("delete")), CH_NATIVE_FAST_MAP_DELETE)
 
-        try defineBuiltin(mapProtoVal, name: "clear", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(mapProtoVal, "clear", length: 0) { vm, thisVal, _ in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBacking(id) else {
                 throw VMError.jsException("TypeError: Method Map.prototype.clear called on incompatible receiver")
             }
             ch_coll_clear(b.table)
             return .undefined
-        }, name: "clear", length: 0), attrs: .builtinMethod)
+        }
         setNativeFastKind(getProperty(mapProtoVal, atomId: internAtom("clear")), CH_NATIVE_FAST_MAP_CLEAR)
 
-        try defineBuiltin(mapProtoVal, name: "getOrInsert", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(mapProtoVal, "getOrInsert", length: 2) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBacking(id) else {
                 throw VMError.jsException("TypeError: Method Map.prototype.getOrInsert called on incompatible receiver")
             }
@@ -3051,9 +2901,9 @@ extension JSVM {
             if let pos = vm.collectionIndexFind(b, key) { return b.entries[pos].value }
             vm.collectionAppend(b, key: key, value: defaultVal)
             return defaultVal
-        }, name: "getOrInsert", length: 2), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(mapProtoVal, name: "getOrInsertComputed", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(mapProtoVal, "getOrInsertComputed", length: 2) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), vm.mapBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Map.prototype.getOrInsertComputed called on incompatible receiver")
             }
@@ -3076,9 +2926,9 @@ extension JSVM {
                 vm.mapSet(bNow, key: curKey, value: computed)
             }
             return computed
-        }, name: "getOrInsertComputed", length: 2), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(mapProtoVal, name: "forEach", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(mapProtoVal, "forEach", length: 1) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), vm.mapBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Map.prototype.forEach called on incompatible receiver")
             }
@@ -3097,7 +2947,7 @@ extension JSVM {
                 _ = try vm.call(vm.tempRoot(at: cbIdx), thisVal: thisArg, args: args)
             }
             return .undefined
-        }, name: "forEach", length: 1), attrs: .builtinMethod)
+        }
         setNativeFastKind(getProperty(mapProtoVal, atomId: internAtom("forEach")), CH_NATIVE_FAST_MAP_FOR_EACH)
 
         let mapKeysFn = try registerNativeFunction({ vm, thisVal, _ in
@@ -3260,13 +3110,13 @@ extension JSVM {
             statePtr.pointee.setSizeGetterId = nativeGetterId(of: setProto, atomId: internAtom("size"))
         }
 
-        try defineBuiltin(setProtoVal, name: "has", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(setProtoVal, "has", length: 1) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.setBacking(id) else {
                 throw VMError.jsException("TypeError: Method Set.prototype.has called on incompatible receiver")
             }
             let val = args.isEmpty ? .undefined : args[0]
             return .bool(setHasFast(vm, backing: b, rawVal: val))
-        }, name: "has", length: 1), attrs: .builtinMethod)
+        }
 
         let setAddBuiltin = try registerNativeFunction({ vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.setBacking(id) else {
@@ -3280,25 +3130,25 @@ extension JSVM {
         setNativeFastKind(getProperty(setProtoVal, atomId: internAtom("has")), CH_NATIVE_FAST_SET_HAS)
         setNativeFastKind(setAddBuiltin, CH_NATIVE_FAST_SET_ADD)
 
-        try defineBuiltin(setProtoVal, name: "delete", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(setProtoVal, "delete", length: 1) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.setBacking(id) else {
                 throw VMError.jsException("TypeError: Method Set.prototype.delete called on incompatible receiver")
             }
             let val = args.isEmpty ? .undefined : args[0]
             return .bool(setDeleteFast(vm, backing: b, rawVal: val))
-        }, name: "delete", length: 1), attrs: .builtinMethod)
+        }
         setNativeFastKind(getProperty(setProtoVal, atomId: internAtom("delete")), CH_NATIVE_FAST_SET_DELETE)
 
-        try defineBuiltin(setProtoVal, name: "clear", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(setProtoVal, "clear", length: 0) { vm, thisVal, _ in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.setBacking(id) else {
                 throw VMError.jsException("TypeError: Method Set.prototype.clear called on incompatible receiver")
             }
             ch_coll_clear(b.table)
             return .undefined
-        }, name: "clear", length: 0), attrs: .builtinMethod)
+        }
         setNativeFastKind(getProperty(setProtoVal, atomId: internAtom("clear")), CH_NATIVE_FAST_SET_CLEAR)
 
-        try defineBuiltin(setProtoVal, name: "forEach", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(setProtoVal, "forEach", length: 1) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.forEach called on incompatible receiver")
             }
@@ -3317,7 +3167,7 @@ extension JSVM {
                 _ = try vm.call(vm.tempRoot(at: cbIdx), thisVal: thisArg, args: args)
             }
             return .undefined
-        }, name: "forEach", length: 1), attrs: .builtinMethod)
+        }
         setNativeFastKind(getProperty(setProtoVal, atomId: internAtom("forEach")), CH_NATIVE_FAST_SET_FOR_EACH)
 
         let setValuesFn = try registerNativeFunction({ vm, thisVal, _ in
@@ -3342,7 +3192,7 @@ extension JSVM {
 
         // ES2025 Set Methods: union, intersection, difference, symmetricDifference,
         // isSubsetOf, isSupersetOf, isDisjointFrom
-        try defineBuiltin(setProtoVal, name: "union", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(setProtoVal, "union", length: 1) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.union called on incompatible receiver")
             }
@@ -3359,9 +3209,9 @@ extension JSVM {
                 }
             }
             return vm.tempRoot(at: resIdx)
-        }, name: "union", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(setProtoVal, name: "intersection", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(setProtoVal, "intersection", length: 1) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.intersection called on incompatible receiver")
             }
@@ -3393,9 +3243,9 @@ extension JSVM {
                 }
             }
             return vm.tempRoot(at: resIdx)
-        }, name: "intersection", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(setProtoVal, name: "difference", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(setProtoVal, "difference", length: 1) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.difference called on incompatible receiver")
             }
@@ -3426,9 +3276,9 @@ extension JSVM {
                 }
             }
             return vm.tempRoot(at: resIdx)
-        }, name: "difference", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(setProtoVal, name: "symmetricDifference", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(setProtoVal, "symmetricDifference", length: 1) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.symmetricDifference called on incompatible receiver")
             }
@@ -3450,9 +3300,9 @@ extension JSVM {
                 }
             }
             return vm.tempRoot(at: resIdx)
-        }, name: "symmetricDifference", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(setProtoVal, name: "isSubsetOf", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(setProtoVal, "isSubsetOf", length: 1) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.isSubsetOf called on incompatible receiver")
             }
@@ -3469,9 +3319,9 @@ extension JSVM {
                 if !inOther { return .bool(false) }
             }
             return .bool(true)
-        }, name: "isSubsetOf", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(setProtoVal, name: "isSupersetOf", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(setProtoVal, "isSupersetOf", length: 1) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.isSupersetOf called on incompatible receiver")
             }
@@ -3489,9 +3339,9 @@ extension JSVM {
                 }
             }
             return .bool(true)
-        }, name: "isSupersetOf", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(setProtoVal, name: "isDisjointFrom", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(setProtoVal, "isDisjointFrom", length: 1) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.isDisjointFrom called on incompatible receiver")
             }
@@ -3517,7 +3367,7 @@ extension JSVM {
                 }
             }
             return .bool(true)
-        }, name: "isDisjointFrom", length: 1), attrs: .builtinMethod)
+        }
 
         try defineBuiltin(.object(globalObject), name: "Set", value: setCtor, attrs: .builtinMethod)
         if activeRealmId == 0 {
@@ -3554,24 +3404,24 @@ extension JSVM {
         try defineBuiltin(wmProtoVal, name: "constructor", value: wmCtor, attrs: .builtinMethod)
         try defineBuiltin(wmProtoVal, name: JSVM.symToStringTag, value: try allocString("WeakMap", oldGen: true), attrs: .builtinMeta)
 
-        try defineBuiltin(wmProtoVal, name: "get", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(wmProtoVal, "get", length: 1) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.weakMapBacking(id) else {
                 throw VMError.jsException("TypeError: Method WeakMap.prototype.get called on incompatible receiver")
             }
             guard let first = args.first, weakKeyPtr(vm, first) != nil else { return .undefined }
             guard let pos = vm.weakMapFind(b, first) else { return .undefined }
             return JSValue(raw: b.table.pointee.entries[pos].value)
-        }, name: "get", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(wmProtoVal, name: "has", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(wmProtoVal, "has", length: 1) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.weakMapBacking(id) else {
                 throw VMError.jsException("TypeError: Method WeakMap.prototype.has called on incompatible receiver")
             }
             guard let first = args.first, weakKeyPtr(vm, first) != nil else { return .bool(false) }
             return .bool(vm.weakMapFind(b, first) != nil)
-        }, name: "has", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(wmProtoVal, name: "set", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(wmProtoVal, "set", length: 2) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.weakMapBacking(id) else {
                 throw VMError.jsException("TypeError: Method WeakMap.prototype.set called on incompatible receiver")
             }
@@ -3581,15 +3431,15 @@ extension JSVM {
             let val = args.count > 1 ? args[1] : .undefined
             vm.weakMapSet(b, key: first, value: val)
             return thisVal
-        }, name: "set", length: 2), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(wmProtoVal, name: "delete", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(wmProtoVal, "delete", length: 1) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.weakMapBacking(id) else {
                 throw VMError.jsException("TypeError: Method WeakMap.prototype.delete called on incompatible receiver")
             }
             guard let first = args.first, weakKeyPtr(vm, first) != nil else { return .bool(false) }
             return .bool(vm.weakMapDelete(b, key: first))
-        }, name: "delete", length: 1), attrs: .builtinMethod)
+        }
 
         setNativeFastKind(getProperty(wmProtoVal, atomId: internAtom("get")), CH_NATIVE_FAST_WEAKMAP_GET)
         setNativeFastKind(getProperty(wmProtoVal, atomId: internAtom("has")), CH_NATIVE_FAST_WEAKMAP_HAS)
@@ -3597,7 +3447,7 @@ extension JSVM {
         setNativeFastKind(getProperty(wmProtoVal, atomId: internAtom("delete")), CH_NATIVE_FAST_WEAKMAP_DELETE)
 
         // ES2026 WeakMap.prototype.getOrInsert(key, value)
-        try defineBuiltin(wmProtoVal, name: "getOrInsert", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(wmProtoVal, "getOrInsert", length: 2) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.weakMapBacking(id) else {
                 throw VMError.jsException("TypeError: Method WeakMap.prototype.getOrInsert called on incompatible receiver")
             }
@@ -3610,10 +3460,10 @@ extension JSVM {
             let val = args.count > 1 ? args[1] : .undefined
             vm.collectionAppend(b, key: vm.weakMapKey(first), value: val)
             return val
-        }, name: "getOrInsert", length: 2), attrs: .builtinMethod)
+        }
 
         // ES2026 WeakMap.prototype.getOrInsertComputed(key, callbackfn)
-        try defineBuiltin(wmProtoVal, name: "getOrInsertComputed", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(wmProtoVal, "getOrInsertComputed", length: 2) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b0 = vm.weakMapBacking(id) else {
                 throw VMError.jsException("TypeError: Method WeakMap.prototype.getOrInsertComputed called on incompatible receiver")
             }
@@ -3639,7 +3489,7 @@ extension JSVM {
                 vm.weakMapSet(b, key: curKey, value: curVal)
             }
             return curVal
-        }, name: "getOrInsertComputed", length: 2), attrs: .builtinMethod)
+        }
 
         try defineBuiltin(.object(globalObject), name: "WeakMap", value: wmCtor, attrs: .builtinMethod)
 
@@ -3654,15 +3504,15 @@ extension JSVM {
         try defineBuiltin(wsProtoVal, name: "constructor", value: wsCtor, attrs: .builtinMethod)
         try defineBuiltin(wsProtoVal, name: JSVM.symToStringTag, value: try allocString("WeakSet", oldGen: true), attrs: .builtinMeta)
 
-        try defineBuiltin(wsProtoVal, name: "has", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(wsProtoVal, "has", length: 1) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.weakSetBacking(id) else {
                 throw VMError.jsException("TypeError: Method WeakSet.prototype.has called on incompatible receiver")
             }
             guard let first = args.first, weakKeyPtr(vm, first) != nil else { return .bool(false) }
             return .bool(vm.weakSetFind(b, first) != nil)
-        }, name: "has", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(wsProtoVal, name: "add", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(wsProtoVal, "add", length: 1) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.weakSetBacking(id) else {
                 throw VMError.jsException("TypeError: Method WeakSet.prototype.add called on incompatible receiver")
             }
@@ -3671,15 +3521,15 @@ extension JSVM {
             }
             vm.weakSetAdd(b, key: first)
             return thisVal
-        }, name: "add", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(wsProtoVal, name: "delete", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(wsProtoVal, "delete", length: 1) { vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.weakSetBacking(id) else {
                 throw VMError.jsException("TypeError: Method WeakSet.prototype.delete called on incompatible receiver")
             }
             guard let first = args.first, weakKeyPtr(vm, first) != nil else { return .bool(false) }
             return .bool(vm.weakSetDelete(b, key: first))
-        }, name: "delete", length: 1), attrs: .builtinMethod)
+        }
         setNativeFastKind(getProperty(wsProtoVal, atomId: internAtom("has")), CH_NATIVE_FAST_WEAKSET_HAS)
         setNativeFastKind(getProperty(wsProtoVal, atomId: internAtom("add")), CH_NATIVE_FAST_WEAKSET_ADD)
         setNativeFastKind(getProperty(wsProtoVal, atomId: internAtom("delete")), CH_NATIVE_FAST_WEAKSET_DELETE)
@@ -4383,7 +4233,7 @@ extension JSVM {
             let handler = args.count > 1 ? args[1] : .undefined
             return try vm.allocProxy(target: target, handler: handler)
         })
-        try defineBuiltin(proxyCtor, name: "revocable", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(proxyCtor, "revocable", length: 2) { vm, _, args in
             let target = args.count > 0 ? args[0] : .undefined
             let handler = args.count > 1 ? args[1] : .undefined
             let proxy = try vm.allocProxy(target: target, handler: handler)
@@ -4409,7 +4259,7 @@ extension JSVM {
             try vm.setProperty(vm.tempRoot(at: outIdx), atomId: vm.internAtom("proxy"), value: vm.tempRoot(at: mark))
             try vm.setProperty(vm.tempRoot(at: outIdx), atomId: vm.internAtom("revoke"), value: vm.tempRoot(at: revIdx))
             return vm.tempRoot(at: outIdx)
-        }, name: "revocable", length: 2), attrs: .builtinMethod)
+        }
         try defineBuiltin(.object(globalObject), name: "Proxy", value: proxyCtor, attrs: .builtinMethod)
     }
 }

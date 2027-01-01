@@ -248,7 +248,6 @@ extension JSVM {
         let arrIterIndexAtom = internAtom(JSVM.arrIterIndexAtomName)
         let arrIterKindAtom = internAtom(JSVM.arrIterKindAtomName)
 
-        @inline(__always)
         func checkIterFuel(_ vm: JSVM) throws {
             if vm.statePtr.pointee.fuelBudgetLeft > 0 {
                 vm.statePtr.pointee.fuelBudgetLeft -= 1
@@ -258,7 +257,6 @@ extension JSVM {
             }
         }
 
-        @inline(__always)
         func makeResult(_ vm: JSVM, value: JSValue, done: Bool) throws -> JSValue {
             let vIdx = vm.pushTempRoot(value)
             let objPtr = try vm.allocObjectCell(inlineCap: 2, proto: vm.objectProto)
@@ -272,7 +270,7 @@ extension JSVM {
         // 1. %ArrayIteratorPrototype%
         let arrIterProtoVal = JSValue.object(arrayIterProto)
         try defineBuiltin(arrIterProtoVal, name: JSVM.symToStringTag, value: try allocString("Array Iterator", oldGen: true), attrs: .builtinMeta)
-        try defineBuiltin(arrIterProtoVal, name: "next", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(arrIterProtoVal, "next", length: 0) { vm, thisVal, _ in
             guard let targetVal = vm.readOwnInternalSlot(thisVal, atomId: arrIterTargetAtom),
                   let idxVal = vm.readOwnInternalSlot(thisVal, atomId: arrIterIndexAtom),
                   let kindVal = vm.readOwnInternalSlot(thisVal, atomId: arrIterKindAtom) else {
@@ -363,7 +361,7 @@ extension JSVM {
                 }
             }
             return try makeResult(vm, value: outVal, done: false)
-        }, name: "next", length: 0), attrs: .builtinMethod)
+        }
         setNativeFastKind(getProperty(arrIterProtoVal, atomId: nextAtom), CH_NATIVE_FAST_ARRAY_ITER_NEXT)
 
         let iterGroup = try defineLazyGroup(
@@ -426,7 +424,6 @@ extension JSVM {
         let ihAuxAtom = internAtom(JSVM.ihAuxAtomName)
         let ihAux2Atom = internAtom(JSVM.ihAux2AtomName)
 
-        @inline(__always)
         func checkIterFuel(_ vm: JSVM) throws {
             if vm.statePtr.pointee.fuelBudgetLeft > 0 {
                 vm.statePtr.pointee.fuelBudgetLeft -= 1
@@ -436,7 +433,6 @@ extension JSVM {
             }
         }
 
-        @inline(__always)
         func makeResult(_ vm: JSVM, value: JSValue, done: Bool) throws -> JSValue {
             let vIdx = vm.pushTempRoot(value)
             let objPtr = try vm.allocObjectCell(inlineCap: 2, proto: vm.objectProto)
@@ -666,7 +662,7 @@ extension JSVM {
 
         // 4. %WrapForValidIteratorPrototype% & Iterator.from(O)
         let wrapProtoVal = JSValue.object(wrapForValidIteratorProto)
-        try defineBuiltin(wrapProtoVal, name: "next", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(wrapProtoVal, "next", length: 0) { vm, thisVal, _ in
             guard let itVal = vm.readOwnInternalSlot(thisVal, atomId: wrapIterAtom),
                   let nxVal = vm.readOwnInternalSlot(thisVal, atomId: wrapNextAtom) else {
                 throw VMError.jsException("TypeError: Method %WrapForValidIteratorPrototype%.next called on incompatible receiver")
@@ -678,9 +674,9 @@ extension JSVM {
             let nxIdx = vm.pushTempRoot(nxVal)
             defer { vm.popTempRoots(to: mark) }
             return try vm.call(vm.tempRoot(at: nxIdx), thisVal: vm.tempRoot(at: mark), args: [])
-        }, name: "next", length: 0), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(wrapProtoVal, name: "return", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(wrapProtoVal, "return", length: 0) { vm, thisVal, _ in
             guard let itVal = vm.readOwnInternalSlot(thisVal, atomId: wrapIterAtom) else {
                 throw VMError.jsException("TypeError: Method %WrapForValidIteratorPrototype%.return called on incompatible receiver")
             }
@@ -692,9 +688,9 @@ extension JSVM {
             }
             let rIdx = vm.pushTempRoot(retFn)
             return try vm.call(vm.tempRoot(at: rIdx), thisVal: vm.tempRoot(at: mark), args: [])
-        }, name: "return", length: 0), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(iterCtor, name: "from", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(iterCtor, "from", length: 1) { vm, _, args in
             let arg = args.first ?? .undefined
             let mark = vm.pushTempRoot(arg)
             defer { vm.popTempRoots(to: mark) }
@@ -707,7 +703,7 @@ extension JSVM {
             try vm.defineOwnProperty(vm.tempRoot(at: wrapIdx), atomId: wrapIterAtom, value: vm.tempRoot(at: itIdx), attrs: [])
             try vm.defineOwnProperty(vm.tempRoot(at: wrapIdx), atomId: wrapNextAtom, value: vm.tempRoot(at: nxIdx), attrs: [])
             return vm.tempRoot(at: wrapIdx)
-        }, name: "from", length: 1), attrs: .builtinMethod)
+        }
 
         // 5. %IteratorHelperPrototype%
         // ihKind: 0=map, 1=filter, 2=take, 3=drop, 4=flatMap, 5=concat, 6=chunks, 7=windows, 8=zip, 9=zipKeyed
@@ -762,7 +758,7 @@ extension JSVM {
             return vm.tempRoot(at: idx)
         }
 
-        try defineBuiltin(ihProtoVal, name: "next", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(ihProtoVal, "next", length: 0) { vm, thisVal, _ in
             guard let stateVal = vm.readOwnInternalSlot(thisVal, atomId: ihStateAtom),
                   let kindVal = vm.readOwnInternalSlot(thisVal, atomId: ihKindAtom) else {
                 throw VMError.jsException("TypeError: Method %IteratorHelperPrototype%.next called on incompatible receiver")
@@ -1187,9 +1183,9 @@ extension JSVM {
                 try? vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: ihStateAtom, value: .number(3), attrs: [])
                 throw error
             }
-        }, name: "next", length: 0), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(ihProtoVal, name: "return", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(ihProtoVal, "return", length: 0) { vm, thisVal, _ in
             guard let stateVal = vm.readOwnInternalSlot(thisVal, atomId: ihStateAtom),
                   let kindVal = vm.readOwnInternalSlot(thisVal, atomId: ihKindAtom) else {
                 throw VMError.jsException("TypeError: Method %IteratorHelperPrototype%.return called on incompatible receiver")
@@ -1258,10 +1254,10 @@ extension JSVM {
                 try iteratorCloseNormal(vm, iterIdx: outerIdx)
             }
             return try makeResult(vm, value: .undefined, done: true)
-        }, name: "return", length: 0), attrs: .builtinMethod)
+        }
 
         // 6. Iterator.concat(...items)
-        try defineBuiltin(iterCtor, name: "concat", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(iterCtor, "concat", length: 0) { vm, _, args in
             let mark = vm.tempRoots.count
             var argRoots: [Int] = []
             argRoots.reserveCapacity(args.count)
@@ -1288,7 +1284,7 @@ extension JSVM {
                 vm.popTempRoots(to: mIdx)
             }
             return try makeIterHelper(vm, kind: 5, iterIdx: -1, nextIdx: -1, fnIdx: -1, countVal: 0, itemsIdx: itemsIdx, methodsIdx: methodsIdx)
-        }, name: "concat", length: 0), attrs: .builtinMethod)
+        }
 
         // 6b. Iterator.zip(iterables [, options]) & Iterator.zipKeyed(iterables [, options])
         func parseZipOptions(_ vm: JSVM, optIdx: Int) throws -> (mode: Int, padOptIdx: Int) {
@@ -1327,7 +1323,7 @@ extension JSVM {
             return (mode, padOptIdx)
         }
 
-        try defineBuiltin(iterCtor, name: "zip", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(iterCtor, "zip", length: 1) { vm, _, args in
             let iterablesArg = args.first ?? .undefined
             guard iterablesArg.isObject || iterablesArg.isClosure else {
                 throw VMError.jsException("TypeError: Iterator.zip iterables must be an object")
@@ -1449,9 +1445,9 @@ extension JSVM {
             let hIdx = vm.pushTempRoot(helper)
             try vm.defineOwnProperty(vm.tempRoot(at: hIdx), atomId: ihInnerIterAtom, value: vm.tempRoot(at: openIdx), attrs: [])
             return vm.tempRoot(at: hIdx)
-        }, name: "zip", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(iterCtor, name: "zipKeyed", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(iterCtor, "zipKeyed", length: 1) { vm, _, args in
             let iterablesArg = args.first ?? .undefined
             guard iterablesArg.isObject || iterablesArg.isClosure else {
                 throw VMError.jsException("TypeError: Iterator.zipKeyed iterables must be an object")
@@ -1563,10 +1559,10 @@ extension JSVM {
             let hIdx = vm.pushTempRoot(helper)
             try vm.defineOwnProperty(vm.tempRoot(at: hIdx), atomId: ihInnerIterAtom, value: vm.tempRoot(at: openIdx), attrs: [])
             return vm.tempRoot(at: hIdx)
-        }, name: "zipKeyed", length: 1), attrs: .builtinMethod)
+        }
 
         // 7. Lazy Iterator.prototype Helpers: map, filter, take, drop, flatMap, chunks, windows
-        try defineBuiltin(iterProtoVal, name: "map", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(iterProtoVal, "map", length: 1) { vm, thisVal, args in
             try requireIterObject(thisVal, method: "map")
             let mark = vm.pushTempRoot(thisVal)
             let fnIdx = vm.pushTempRoot(args.first ?? .undefined)
@@ -1574,9 +1570,9 @@ extension JSVM {
             try requireCallableClosing(vm, iterIdx: mark, fn: vm.tempRoot(at: fnIdx), method: "map")
             let nxIdx = vm.pushTempRoot(try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: nextAtom))
             return try makeIterHelper(vm, kind: 0, iterIdx: mark, nextIdx: nxIdx, fnIdx: fnIdx)
-        }, name: "map", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(iterProtoVal, name: "filter", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(iterProtoVal, "filter", length: 1) { vm, thisVal, args in
             try requireIterObject(thisVal, method: "filter")
             let mark = vm.pushTempRoot(thisVal)
             let fnIdx = vm.pushTempRoot(args.first ?? .undefined)
@@ -1584,9 +1580,9 @@ extension JSVM {
             try requireCallableClosing(vm, iterIdx: mark, fn: vm.tempRoot(at: fnIdx), method: "filter")
             let nxIdx = vm.pushTempRoot(try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: nextAtom))
             return try makeIterHelper(vm, kind: 1, iterIdx: mark, nextIdx: nxIdx, fnIdx: fnIdx)
-        }, name: "filter", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(iterProtoVal, name: "take", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(iterProtoVal, "take", length: 1) { vm, thisVal, args in
             try requireIterObject(thisVal, method: "take")
             let mark = vm.pushTempRoot(thisVal)
             let limIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
@@ -1594,9 +1590,9 @@ extension JSVM {
             let intLimit = try parseNonNegativeIntegerOrInfinityClosing(vm, iterIdx: mark, argIdx: limIdx, method: "take")
             let nxIdx = vm.pushTempRoot(try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: nextAtom))
             return try makeIterHelper(vm, kind: 2, iterIdx: mark, nextIdx: nxIdx, fnIdx: -1, countVal: intLimit)
-        }, name: "take", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(iterProtoVal, name: "drop", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(iterProtoVal, "drop", length: 1) { vm, thisVal, args in
             try requireIterObject(thisVal, method: "drop")
             let mark = vm.pushTempRoot(thisVal)
             let limIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
@@ -1604,9 +1600,9 @@ extension JSVM {
             let intLimit = try parseNonNegativeIntegerOrInfinityClosing(vm, iterIdx: mark, argIdx: limIdx, method: "drop")
             let nxIdx = vm.pushTempRoot(try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: nextAtom))
             return try makeIterHelper(vm, kind: 3, iterIdx: mark, nextIdx: nxIdx, fnIdx: -1, countVal: intLimit)
-        }, name: "drop", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(iterProtoVal, name: "flatMap", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(iterProtoVal, "flatMap", length: 1) { vm, thisVal, args in
             try requireIterObject(thisVal, method: "flatMap")
             let mark = vm.pushTempRoot(thisVal)
             let fnIdx = vm.pushTempRoot(args.first ?? .undefined)
@@ -1614,18 +1610,18 @@ extension JSVM {
             try requireCallableClosing(vm, iterIdx: mark, fn: vm.tempRoot(at: fnIdx), method: "flatMap")
             let nxIdx = vm.pushTempRoot(try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: nextAtom))
             return try makeIterHelper(vm, kind: 4, iterIdx: mark, nextIdx: nxIdx, fnIdx: fnIdx)
-        }, name: "flatMap", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(iterProtoVal, name: "chunks", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(iterProtoVal, "chunks", length: 1) { vm, thisVal, args in
             try requireIterObject(thisVal, method: "chunks")
             let mark = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: mark) }
             let size = try parsePositiveChunkSizeClosing(vm, iterIdx: mark, sizeVal: args.first ?? .undefined, method: "chunks")
             let nxIdx = vm.pushTempRoot(try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: nextAtom))
             return try makeIterHelper(vm, kind: 6, iterIdx: mark, nextIdx: nxIdx, fnIdx: -1, countVal: Double(size))
-        }, name: "chunks", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(iterProtoVal, name: "windows", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(iterProtoVal, "windows", length: 1) { vm, thisVal, args in
             try requireIterObject(thisVal, method: "windows")
             let mark = vm.pushTempRoot(thisVal)
             let underIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
@@ -1649,10 +1645,10 @@ extension JSVM {
             }
             let nxIdx = vm.pushTempRoot(try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: nextAtom))
             return try makeIterHelper(vm, kind: 7, iterIdx: mark, nextIdx: nxIdx, fnIdx: -1, countVal: Double(size), auxVal: .bool(allowPartial))
-        }, name: "windows", length: 1), attrs: .builtinMethod)
+        }
 
         // 8. Eager Iterator.prototype Consumers: reduce, toArray, forEach, some, every, find, join, includes
-        try defineBuiltin(iterProtoVal, name: "reduce", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(iterProtoVal, "reduce", length: 1) { vm, thisVal, args in
             try requireIterObject(thisVal, method: "reduce")
             let mark = vm.pushTempRoot(thisVal)
             let fnIdx = vm.pushTempRoot(args.first ?? .undefined)
@@ -1687,9 +1683,9 @@ extension JSVM {
                 vm.popTempRoots(to: valIdx)
                 counter += 1
             }
-        }, name: "reduce", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(iterProtoVal, name: "toArray", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(iterProtoVal, "toArray", length: 0) { vm, thisVal, _ in
             try requireIterObject(thisVal, method: "toArray")
             let mark = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: mark) }
@@ -1703,9 +1699,9 @@ extension JSVM {
                 }
                 try vm.arrayPush(arrayVal: vm.tempRoot(at: outIdx), element: val)
             }
-        }, name: "toArray", length: 0), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(iterProtoVal, name: "forEach", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(iterProtoVal, "forEach", length: 1) { vm, thisVal, args in
             try requireIterObject(thisVal, method: "forEach")
             let mark = vm.pushTempRoot(thisVal)
             let fnIdx = vm.pushTempRoot(args.first ?? .undefined)
@@ -1728,9 +1724,9 @@ extension JSVM {
                 vm.popTempRoots(to: valIdx)
                 counter += 1
             }
-        }, name: "forEach", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(iterProtoVal, name: "some", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(iterProtoVal, "some", length: 1) { vm, thisVal, args in
             try requireIterObject(thisVal, method: "some")
             let mark = vm.pushTempRoot(thisVal)
             let fnIdx = vm.pushTempRoot(args.first ?? .undefined)
@@ -1758,9 +1754,9 @@ extension JSVM {
                 }
                 counter += 1
             }
-        }, name: "some", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(iterProtoVal, name: "every", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(iterProtoVal, "every", length: 1) { vm, thisVal, args in
             try requireIterObject(thisVal, method: "every")
             let mark = vm.pushTempRoot(thisVal)
             let fnIdx = vm.pushTempRoot(args.first ?? .undefined)
@@ -1788,9 +1784,9 @@ extension JSVM {
                 }
                 counter += 1
             }
-        }, name: "every", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(iterProtoVal, name: "find", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(iterProtoVal, "find", length: 1) { vm, thisVal, args in
             try requireIterObject(thisVal, method: "find")
             let mark = vm.pushTempRoot(thisVal)
             let fnIdx = vm.pushTempRoot(args.first ?? .undefined)
@@ -1818,10 +1814,10 @@ extension JSVM {
                 vm.popTempRoots(to: valIdx)
                 counter += 1
             }
-        }, name: "find", length: 1), attrs: .builtinMethod)
+        }
 
         // ES2026 Iterator.prototype.join(separator)
-        try defineBuiltin(iterProtoVal, name: "join", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(iterProtoVal, "join", length: 1) { vm, thisVal, args in
             try requireIterObject(thisVal, method: "join")
             let mark = vm.pushTempRoot(thisVal)
             let sepArgIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
@@ -1858,10 +1854,10 @@ extension JSVM {
                     vm.popTempRoots(to: valIdx)
                 }
             }
-        }, name: "join", length: 1), attrs: .builtinMethod)
+        }
 
         // ES2026 Iterator.prototype.includes(searchElement [, skippedElements])
-        try defineBuiltin(iterProtoVal, name: "includes", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(iterProtoVal, "includes", length: 1) { vm, thisVal, args in
             try requireIterObject(thisVal, method: "includes")
             let mark = vm.pushTempRoot(thisVal)
             let searchIdx = vm.pushTempRoot(args.first ?? .undefined)
@@ -1901,7 +1897,7 @@ extension JSVM {
                     return .bool(true)
                 }
             }
-        }, name: "includes", length: 1), attrs: .builtinMethod)
+        }
 
         _ = symDisposeAtom
         try defineBuiltin(.object(globalObject), name: "Iterator", value: iterCtor, attrs: .builtinMethod)

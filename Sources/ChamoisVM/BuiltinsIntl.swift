@@ -1281,13 +1281,7 @@ enum IntlFormatterEngine {
             let localized = locale.name(.currency, code) ?? code
             return (localized, false, true)
         case "narrowSymbol":
-            let narrow: [String: String] = [
-                "USD": "$", "CAD": "$", "AUD": "$", "NZD": "$", "MXN": "$",
-                "EUR": "€", "GBP": "£", "JPY": "¥", "CNY": "¥", "INR": "₹",
-                "KRW": "₩", "PLN": "zł", "CHF": "CHF", "SEK": "kr", "NOK": "kr",
-                "BRL": "R$", "TRY": "₺", "RUB": "₽", "UAH": "₴", "ILS": "₪",
-            ]
-            let sym = narrow[code] ?? sample.symbol ?? code
+            let sym = Self.narrowCurrencySymbols[code] ?? sample.symbol ?? code
             let needsSpace = sym.allSatisfy { $0.isLetter } || !isPrefix
             return (sym, isPrefix, needsSpace)
         default: // symbol
@@ -2088,13 +2082,7 @@ enum IntlFormatterEngine {
             let calendar = code.lowercased()
             resolved = calendar == "dangi" ? "Dangi Calendar" : locale.name(.calendar, calendar)
         case "dateTimeField":
-            let validFields: [String: String] = [
-                "era": "era", "year": "year", "quarter": "quarter", "month": "month",
-                "weekOfYear": "week", "weekday": "day of the week", "day": "day",
-                "dayPeriod": "AM/PM", "hour": "hour", "minute": "minute",
-                "second": "second", "timeZoneName": "time zone",
-            ]
-            guard let label = validFields[code] else {
+            guard let label = Self.validDateTimeFields[code] else {
                 throw VMError.jsException("RangeError: invalid dateTimeField '\(code)'")
             }
             resolved = label
@@ -2107,6 +2095,37 @@ enum IntlFormatterEngine {
         }
         return data.fallback == "none" ? nil : code
     }
+
+    private static let narrowCurrencySymbols: [String: String] = [
+        "USD": "$", "CAD": "$", "AUD": "$", "NZD": "$", "MXN": "$",
+        "EUR": "€", "GBP": "£", "JPY": "¥", "CNY": "¥", "INR": "₹",
+        "KRW": "₩", "PLN": "zł", "CHF": "CHF", "SEK": "kr", "NOK": "kr",
+        "BRL": "R$", "TRY": "₺", "RUB": "₽", "UAH": "₴", "ILS": "₪",
+    ]
+    private static let validDateTimeFields: [String: String] = [
+        "era": "era", "year": "year", "quarter": "quarter", "month": "month",
+        "weekOfYear": "week", "weekday": "day of the week", "day": "day",
+        "dayPeriod": "AM/PM", "hour": "hour", "minute": "minute",
+        "second": "second", "timeZoneName": "time zone",
+    ]
+    fileprivate static let firstDayOfWeekMap: [String: String] = [
+        "0": "sun", "1": "mon", "2": "tue", "3": "wed", "4": "thu", "5": "fri", "6": "sat", "7": "sun",
+        "mon": "mon", "tue": "tue", "wed": "wed", "thu": "thu", "fri": "fri", "sat": "sat", "sun": "sun",
+    ]
+    fileprivate static let regionTimeZoneMap: [String: [String]] = [
+        "US": ["America/Adak", "America/Anchorage", "America/Chicago", "America/Denver", "America/Los_Angeles", "America/New_York", "America/Phoenix", "Pacific/Honolulu"],
+        "GB": ["Europe/London"], "PL": ["Europe/Warsaw"], "DE": ["Europe/Berlin"],
+        "FR": ["Europe/Paris"], "ES": ["Africa/Ceuta", "Atlantic/Canary", "Europe/Madrid"],
+        "IT": ["Europe/Rome"], "NL": ["Europe/Amsterdam"], "JP": ["Asia/Tokyo"],
+        "CN": ["Asia/Shanghai", "Asia/Urumqi"], "KR": ["Asia/Seoul"], "IN": ["Asia/Kolkata"],
+        "AU": ["Australia/Adelaide", "Australia/Brisbane", "Australia/Darwin", "Australia/Hobart", "Australia/Melbourne", "Australia/Perth", "Australia/Sydney"],
+        "CA": ["America/Edmonton", "America/Halifax", "America/St_Johns", "America/Toronto", "America/Vancouver", "America/Winnipeg"],
+        "BR": ["America/Belem", "America/Manaus", "America/Sao_Paulo"],
+        "RU": ["Asia/Kamchatka", "Asia/Novosibirsk", "Asia/Vladivostok", "Asia/Yekaterinburg", "Europe/Moscow"],
+    ]
+    fileprivate static let rtlLangs: Set<String> = ["ar", "arc", "dv", "fa", "ha", "he", "khw", "ks", "ku", "ps", "ur", "yi"]
+    fileprivate static let rtlScripts: Set<String> = ["Arab", "Hebr", "Syrc", "Thaa", "Nkoo", "Adlm"]
+    fileprivate static let firstDayOfWeekNum: [String: Int] = ["mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6, "sun": 7]
 }
 
 // MARK: - JSVM Intl Integration & Builtin Installation
@@ -2815,13 +2834,13 @@ extension JSVM {
         try defineBuiltin(tempRoot(at: intlIdx), name: symToStringTag, value: intlTag, attrs: [.configurable])
 
         // Intl.getCanonicalLocales(locales)
-        try defineBuiltin(tempRoot(at: intlIdx), name: "getCanonicalLocales", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(tempRoot(at: intlIdx), "getCanonicalLocales", length: 1) { vm, _, args in
             let locales = try vm.intlCanonicalizeLocaleList(args.first ?? .undefined)
             return try vm.allocStringArray(locales)
-        }, name: "getCanonicalLocales", length: 1), attrs: .builtinMethod)
+        }
 
         // Intl.supportedValuesOf(key)
-        try defineBuiltin(tempRoot(at: intlIdx), name: "supportedValuesOf", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(tempRoot(at: intlIdx), "supportedValuesOf", length: 1) { vm, _, args in
             let key = try vm.toJSString(args.first ?? .undefined)
             let list: [String]
             switch key {
@@ -2835,7 +2854,7 @@ extension JSVM {
                 throw VMError.jsException("RangeError: Invalid key '\(key)' for Intl.supportedValuesOf")
             }
             return try vm.allocStringArray(list)
-        }, name: "supportedValuesOf", length: 1), attrs: .builtinMethod)
+        }
 
         // Lazily install each of the 9 ECMA-402 Intl constructors on demand so touching one
         // constructor (e.g. `Intl.DateTimeFormat`) does not materialize the other 8.
@@ -2949,11 +2968,7 @@ extension JSVM {
                 parsed.uKeywords["co"] = co.lowercased()
             }
             if let fw = try vm.intlGetOptionString(optIdx, property: "firstDayOfWeek") {
-                let fwMap: [String: String] = [
-                    "0": "sun", "1": "mon", "2": "tue", "3": "wed", "4": "thu", "5": "fri", "6": "sat", "7": "sun",
-                    "mon": "mon", "tue": "tue", "wed": "wed", "thu": "thu", "fri": "fri", "sat": "sat", "sun": "sun",
-                ]
-                if let mapped = fwMap[fw] {
+                if let mapped = IntlFormatterEngine.firstDayOfWeekMap[fw] {
                     parsed.uKeywords["fw"] = mapped
                 } else if IntlTagEngine.isValidUTypeSubtag(fw.lowercased()) {
                     parsed.uKeywords["fw"] = fw.lowercased()
@@ -3019,25 +3034,25 @@ extension JSVM {
             return .bool(v != "false")
         }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "toString", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(tempRoot(at: protoIdx), "toString", length: 0) { vm, thisVal, _ in
             let d = try requireLocale(vm, thisVal)
             return try vm.allocString(d.tag)
-        }, name: "toString", length: 0), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "maximize", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(tempRoot(at: protoIdx), "maximize", length: 0) { vm, thisVal, _ in
             let d = try requireLocale(vm, thisVal)
             let maxed = IntlTagEngine.maximize(d.parsed)
             return try vm.allocIntlObject(proto: vm.intlLocaleProto, backing: .locale(IntlLocaleData(tag: maxed.canonicalString(), parsed: maxed)))
-        }, name: "maximize", length: 0), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "minimize", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(tempRoot(at: protoIdx), "minimize", length: 0) { vm, thisVal, _ in
             let d = try requireLocale(vm, thisVal)
             let mined = IntlTagEngine.minimize(d.parsed)
             return try vm.allocIntlObject(proto: vm.intlLocaleProto, backing: .locale(IntlLocaleData(tag: mined.canonicalString(), parsed: mined)))
-        }, name: "minimize", length: 0), attrs: .builtinMethod)
+        }
 
         // ES2025 Intl Locale Info methods
-        try defineBuiltin(tempRoot(at: protoIdx), name: "getCalendars", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(tempRoot(at: protoIdx), "getCalendars", length: 0) { vm, thisVal, _ in
             let d = try requireLocale(vm, thisVal)
             if let ca = d.parsed.uKeywords["ca"], !ca.isEmpty {
                 return try vm.allocStringArray([ca])
@@ -3056,9 +3071,9 @@ extension JSVM {
             default: cals = ["gregory"]
             }
             return try vm.allocStringArray(cals)
-        }, name: "getCalendars", length: 0), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "getCollations", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(tempRoot(at: protoIdx), "getCollations", length: 0) { vm, thisVal, _ in
             let d = try requireLocale(vm, thisVal)
             if let co = d.parsed.uKeywords["co"], !co.isEmpty {
                 return try vm.allocStringArray([co])
@@ -3071,18 +3086,18 @@ extension JSVM {
             default: list = ["eor"]
             }
             return try vm.allocStringArray(list)
-        }, name: "getCollations", length: 0), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "getHourCycles", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(tempRoot(at: protoIdx), "getHourCycles", length: 0) { vm, thisVal, _ in
             let d = try requireLocale(vm, thisVal)
             if let hc = d.parsed.uKeywords["hc"], !hc.isEmpty {
                 return try vm.allocStringArray([hc])
             }
             let hc = vm.intlCache.usesTwelveHours(d.tag) ? "h12" : "h23"
             return try vm.allocStringArray([hc])
-        }, name: "getHourCycles", length: 0), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "getNumberingSystems", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(tempRoot(at: protoIdx), "getNumberingSystems", length: 0) { vm, thisVal, _ in
             let d = try requireLocale(vm, thisVal)
             if let nu = d.parsed.uKeywords["nu"], !nu.isEmpty {
                 return try vm.allocStringArray([nu])
@@ -3097,48 +3112,34 @@ extension JSVM {
             default: list = ["latn"]
             }
             return try vm.allocStringArray(list)
-        }, name: "getNumberingSystems", length: 0), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "getTimeZones", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(tempRoot(at: protoIdx), "getTimeZones", length: 0) { vm, thisVal, _ in
             let d = try requireLocale(vm, thisVal)
             guard let region = d.parsed.region else { return .undefined }
-            let regionMap: [String: [String]] = [
-                "US": ["America/Adak", "America/Anchorage", "America/Chicago", "America/Denver", "America/Los_Angeles", "America/New_York", "America/Phoenix", "Pacific/Honolulu"],
-                "GB": ["Europe/London"], "PL": ["Europe/Warsaw"], "DE": ["Europe/Berlin"],
-                "FR": ["Europe/Paris"], "ES": ["Africa/Ceuta", "Atlantic/Canary", "Europe/Madrid"],
-                "IT": ["Europe/Rome"], "NL": ["Europe/Amsterdam"], "JP": ["Asia/Tokyo"],
-                "CN": ["Asia/Shanghai", "Asia/Urumqi"], "KR": ["Asia/Seoul"], "IN": ["Asia/Kolkata"],
-                "AU": ["Australia/Adelaide", "Australia/Brisbane", "Australia/Darwin", "Australia/Hobart", "Australia/Melbourne", "Australia/Perth", "Australia/Sydney"],
-                "CA": ["America/Edmonton", "America/Halifax", "America/St_Johns", "America/Toronto", "America/Vancouver", "America/Winnipeg"],
-                "BR": ["America/Belem", "America/Manaus", "America/Sao_Paulo"],
-                "RU": ["Asia/Kamchatka", "Asia/Novosibirsk", "Asia/Vladivostok", "Asia/Yekaterinburg", "Europe/Moscow"],
-            ]
-            if let zones = regionMap[region] {
+            if let zones = IntlFormatterEngine.regionTimeZoneMap[region] {
                 return try vm.allocStringArray(zones)
             }
             return try vm.allocStringArray(["UTC"])
-        }, name: "getTimeZones", length: 0), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "getTextInfo", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(tempRoot(at: protoIdx), "getTextInfo", length: 0) { vm, thisVal, _ in
             let d = try requireLocale(vm, thisVal)
-            let rtlLangs: Set<String> = ["ar", "arc", "dv", "fa", "ha", "he", "khw", "ks", "ku", "ps", "ur", "yi"]
-            let rtlScripts: Set<String> = ["Arab", "Hebr", "Syrc", "Thaa", "Nkoo", "Adlm"]
-            let isRTL = (d.parsed.script.map { rtlScripts.contains($0) }) ?? rtlLangs.contains(d.parsed.language)
+            let isRTL = (d.parsed.script.map { IntlFormatterEngine.rtlScripts.contains($0) }) ?? IntlFormatterEngine.rtlLangs.contains(d.parsed.language)
             let obj = JSValue.object(try vm.allocObjectCell(inlineCap: 2))
             let oIdx = vm.pushTempRoot(obj)
             defer { vm.popTempRoots(to: oIdx) }
             try vm.intlSetDataString(oIdx, "direction", isRTL ? "rtl" : "ltr")
             return vm.tempRoot(at: oIdx)
-        }, name: "getTextInfo", length: 0), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "getWeekInfo", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(tempRoot(at: protoIdx), "getWeekInfo", length: 0) { vm, thisVal, _ in
             let d = try requireLocale(vm, thisVal)
             let week = vm.intlCache.locale(d.tag).week
             // The platform: 1=Sun..7=Sat -> ECMA-402 ISO: 1=Mon..7=Sun
             var firstDay = week.firstWeekday == 1 ? 7 : (week.firstWeekday - 1)
             if let fw = d.parsed.uKeywords["fw"] {
-                let fwNum: [String: Int] = ["mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6, "sun": 7]
-                if let n = fwNum[fw] { firstDay = n }
+                if let n = IntlFormatterEngine.firstDayOfWeekNum[fw] { firstDay = n }
             }
             let minDays = max(1, min(7, week.minimumDays))
             let region = IntlTagEngine.maximize(d.parsed).region ?? "US"
@@ -3163,7 +3164,7 @@ extension JSVM {
             try vm.defineOwnProperty(vm.tempRoot(at: oIdx), atomId: vm.internAtom("weekend"), value: vm.tempRoot(at: wIdx), attrs: [.writable, .enumerable, .configurable])
             try vm.defineOwnProperty(vm.tempRoot(at: oIdx), atomId: vm.internAtom("minimalDays"), value: .number(Double(minDays)), attrs: [.writable, .enumerable, .configurable])
             return vm.tempRoot(at: oIdx)
-        }, name: "getWeekInfo", length: 0), attrs: .builtinMethod)
+        }
 
         try defineBuiltin(tempRoot(at: intlIdx), name: "Locale", value: tempRoot(at: ctorIdx), attrs: .builtinMethod)
     }
@@ -3189,12 +3190,12 @@ extension JSVM {
         let ctorIdx = pushTempRoot(ctor)
 
         try defineBuiltin(tempRoot(at: protoIdx), name: "constructor", value: tempRoot(at: ctorIdx), attrs: .builtinMethod)
-        try defineBuiltin(tempRoot(at: ctorIdx), name: "supportedLocalesOf", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(tempRoot(at: ctorIdx), "supportedLocalesOf", length: 1) { vm, _, args in
             let optArgIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
             defer { vm.popTempRoots(to: optArgIdx) }
             let req = try vm.intlCanonicalizeLocaleList(args.first ?? .undefined)
             return try vm.intlSupportedLocales(req, optionsVal: vm.tempRoot(at: optArgIdx))
-        }, name: "supportedLocalesOf", length: 1), attrs: .builtinMethod)
+        }
 
         func requireNF(_ vm: JSVM, _ thisVal: JSValue) throws -> IntlNumberFormatData {
             if case .numberFormat(let d) = vm.getIntlBacking(thisVal) { return d }
@@ -3219,13 +3220,13 @@ extension JSVM {
         let formatGetterFn = try registerNativeFunction(formatGetterImpl, name: "get format", length: 0)
         try defineAccessorValue(on: tempRoot(at: protoIdx), name: "format", getter: formatGetterImpl, setter: nil, getterValue: formatGetterFn, attrs: [.configurable])
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "formatToParts", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(tempRoot(at: protoIdx), "formatToParts", length: 1) { vm, thisVal, args in
             let data = try requireNF(vm, thisVal)
             let parts = try vm.formatJSNumberValueToParts(data, args.first ?? .undefined)
             return try vm.allocPartsArray(parts)
-        }, name: "formatToParts", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "formatRange", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(tempRoot(at: protoIdx), "formatRange", length: 2) { vm, thisVal, args in
             let data = try requireNF(vm, thisVal)
             guard args.count >= 2 && !args[0].isUndefined && !args[1].isUndefined else {
                 throw VMError.jsException("TypeError: start and end are required for formatRange")
@@ -3235,9 +3236,9 @@ extension JSVM {
             let a = try vm.formatJSNumberValue(data, args[0])
             let b = try vm.formatJSNumberValue(data, vm.tempRoot(at: endIdx))
             return try vm.allocString(a == b ? "~\(a)" : "\(a) \u{2013} \(b)")
-        }, name: "formatRange", length: 2), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "formatRangeToParts", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(tempRoot(at: protoIdx), "formatRangeToParts", length: 2) { vm, thisVal, args in
             let data = try requireNF(vm, thisVal)
             guard args.count >= 2 && !args[0].isUndefined && !args[1].isUndefined else {
                 throw VMError.jsException("TypeError: start and end are required for formatRangeToParts")
@@ -3264,9 +3265,9 @@ extension JSVM {
             try appendPart("literal", " \u{2013} ", "shared")
             for p in p2 { try appendPart(p.type, p.value, "endRange") }
             return vm.tempRoot(at: arrIdx)
-        }, name: "formatRangeToParts", length: 2), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "resolvedOptions", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(tempRoot(at: protoIdx), "resolvedOptions", length: 0) { vm, thisVal, _ in
             let d = try requireNF(vm, thisVal)
             let obj = JSValue.object(try vm.allocObjectCell(inlineCap: 16))
             let oIdx = vm.pushTempRoot(obj)
@@ -3308,7 +3309,7 @@ extension JSVM {
             try setStr("roundingPriority", d.roundingPriority)
             try setStr("trailingZeroDisplay", d.trailingZeroDisplay)
             return vm.tempRoot(at: oIdx)
-        }, name: "resolvedOptions", length: 0), attrs: .builtinMethod)
+        }
 
         try defineBuiltin(tempRoot(at: intlIdx), name: "NumberFormat", value: tempRoot(at: ctorIdx), attrs: .builtinMethod)
     }
@@ -3334,12 +3335,12 @@ extension JSVM {
         let ctorIdx = pushTempRoot(ctor)
 
         try defineBuiltin(tempRoot(at: protoIdx), name: "constructor", value: tempRoot(at: ctorIdx), attrs: .builtinMethod)
-        try defineBuiltin(tempRoot(at: ctorIdx), name: "supportedLocalesOf", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(tempRoot(at: ctorIdx), "supportedLocalesOf", length: 1) { vm, _, args in
             let optArgIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
             defer { vm.popTempRoots(to: optArgIdx) }
             let req = try vm.intlCanonicalizeLocaleList(args.first ?? .undefined)
             return try vm.intlSupportedLocales(req, optionsVal: vm.tempRoot(at: optArgIdx))
-        }, name: "supportedLocalesOf", length: 1), attrs: .builtinMethod)
+        }
 
         func requireDTF(_ vm: JSVM, _ thisVal: JSValue) throws -> IntlDateTimeFormatData {
             if case .dateTimeFormat(let d) = vm.getIntlBacking(thisVal) { return d }
@@ -3372,14 +3373,14 @@ extension JSVM {
         let formatGetterFn = try registerNativeFunction(formatGetterImpl, name: "get format", length: 0)
         try defineAccessorValue(on: tempRoot(at: protoIdx), name: "format", getter: formatGetterImpl, setter: nil, getterValue: formatGetterFn, attrs: [.configurable])
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "formatToParts", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(tempRoot(at: protoIdx), "formatToParts", length: 1) { vm, thisVal, args in
             let data = try requireDTF(vm, thisVal)
             let ms = try extractDateMs(vm, args.first ?? .undefined)
             let parts = try IntlFormatterEngine.formatDateTimeParts(data, ms: ms, cache: vm.intlCache)
             return try vm.allocPartsArray(parts)
-        }, name: "formatToParts", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "formatRange", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(tempRoot(at: protoIdx), "formatRange", length: 2) { vm, thisVal, args in
             let data = try requireDTF(vm, thisVal)
             guard args.count >= 2 && !args[0].isUndefined && !args[1].isUndefined else {
                 throw VMError.jsException("TypeError: startDate and endDate are required for formatRange")
@@ -3391,9 +3392,9 @@ extension JSVM {
             let a = try IntlFormatterEngine.formatDateTime(data, ms: ms1, cache: vm.intlCache)
             let b = try IntlFormatterEngine.formatDateTime(data, ms: ms2, cache: vm.intlCache)
             return try vm.allocString(a == b ? a : "\(a) \u{2013} \(b)")
-        }, name: "formatRange", length: 2), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "formatRangeToParts", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(tempRoot(at: protoIdx), "formatRangeToParts", length: 2) { vm, thisVal, args in
             let data = try requireDTF(vm, thisVal)
             guard args.count >= 2 && !args[0].isUndefined && !args[1].isUndefined else {
                 throw VMError.jsException("TypeError: startDate and endDate are required for formatRangeToParts")
@@ -3425,9 +3426,9 @@ extension JSVM {
             try appendPart("literal", " \u{2013} ", "shared")
             for p in p2 { try appendPart(p.type, p.value, "endRange") }
             return vm.tempRoot(at: arrIdx)
-        }, name: "formatRangeToParts", length: 2), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "resolvedOptions", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(tempRoot(at: protoIdx), "resolvedOptions", length: 0) { vm, thisVal, _ in
             let d = try requireDTF(vm, thisVal)
             let obj = JSValue.object(try vm.allocObjectCell(inlineCap: 16))
             let oIdx = vm.pushTempRoot(obj)
@@ -3459,7 +3460,7 @@ extension JSVM {
             if let v = d.dateStyle { try setStr("dateStyle", v) }
             if let v = d.timeStyle { try setStr("timeStyle", v) }
             return vm.tempRoot(at: oIdx)
-        }, name: "resolvedOptions", length: 0), attrs: .builtinMethod)
+        }
 
         try defineBuiltin(tempRoot(at: intlIdx), name: "DateTimeFormat", value: tempRoot(at: ctorIdx), attrs: .builtinMethod)
     }
@@ -3485,12 +3486,12 @@ extension JSVM {
         let ctorIdx = pushTempRoot(ctor)
 
         try defineBuiltin(tempRoot(at: protoIdx), name: "constructor", value: tempRoot(at: ctorIdx), attrs: .builtinMethod)
-        try defineBuiltin(tempRoot(at: ctorIdx), name: "supportedLocalesOf", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(tempRoot(at: ctorIdx), "supportedLocalesOf", length: 1) { vm, _, args in
             let optArgIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
             defer { vm.popTempRoots(to: optArgIdx) }
             let req = try vm.intlCanonicalizeLocaleList(args.first ?? .undefined)
             return try vm.intlSupportedLocales(req, optionsVal: vm.tempRoot(at: optArgIdx))
-        }, name: "supportedLocalesOf", length: 1), attrs: .builtinMethod)
+        }
 
         func requireCol(_ vm: JSVM, _ thisVal: JSValue) throws -> IntlCollatorData {
             if case .collator(let d) = vm.getIntlBacking(thisVal) { return d }
@@ -3520,7 +3521,7 @@ extension JSVM {
         let compareGetterFn = try registerNativeFunction(compareGetterImpl, name: "get compare", length: 0)
         try defineAccessorValue(on: tempRoot(at: protoIdx), name: "compare", getter: compareGetterImpl, setter: nil, getterValue: compareGetterFn, attrs: [.configurable])
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "resolvedOptions", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(tempRoot(at: protoIdx), "resolvedOptions", length: 0) { vm, thisVal, _ in
             let d = try requireCol(vm, thisVal)
             let obj = JSValue.object(try vm.allocObjectCell(inlineCap: 8))
             let oIdx = vm.pushTempRoot(obj)
@@ -3536,7 +3537,7 @@ extension JSVM {
             try vm.defineOwnProperty(vm.tempRoot(at: oIdx), atomId: vm.internAtom("numeric"), value: .bool(d.numeric), attrs: [.writable, .enumerable, .configurable])
             try setStr("caseFirst", d.caseFirst)
             return vm.tempRoot(at: oIdx)
-        }, name: "resolvedOptions", length: 0), attrs: .builtinMethod)
+        }
 
         try defineBuiltin(tempRoot(at: intlIdx), name: "Collator", value: tempRoot(at: ctorIdx), attrs: .builtinMethod)
     }
@@ -3615,25 +3616,25 @@ extension JSVM {
         let ctorIdx = pushTempRoot(ctor)
 
         try defineBuiltin(tempRoot(at: protoIdx), name: "constructor", value: tempRoot(at: ctorIdx), attrs: .builtinMethod)
-        try defineBuiltin(tempRoot(at: ctorIdx), name: "supportedLocalesOf", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(tempRoot(at: ctorIdx), "supportedLocalesOf", length: 1) { vm, _, args in
             let optArgIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
             defer { vm.popTempRoots(to: optArgIdx) }
             let req = try vm.intlCanonicalizeLocaleList(args.first ?? .undefined)
             return try vm.intlSupportedLocales(req, optionsVal: vm.tempRoot(at: optArgIdx))
-        }, name: "supportedLocalesOf", length: 1), attrs: .builtinMethod)
+        }
 
         func requirePR(_ vm: JSVM, _ thisVal: JSValue) throws -> IntlPluralRulesData {
             if case .pluralRules(let d) = vm.getIntlBacking(thisVal) { return d }
             throw VMError.jsException("TypeError: Intl.PluralRules method called on incompatible receiver")
         }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "select", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(tempRoot(at: protoIdx), "select", length: 1) { vm, thisVal, args in
             let d = try requirePR(vm, thisVal)
             let n = try vm.toNumberThrowing(args.first ?? .undefined)
             return try vm.allocString(IntlFormatterEngine.selectPlural(d, value: n))
-        }, name: "select", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "selectRange", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(tempRoot(at: protoIdx), "selectRange", length: 2) { vm, thisVal, args in
             let d = try requirePR(vm, thisVal)
             guard args.count >= 2 && !args[0].isUndefined && !args[1].isUndefined else {
                 throw VMError.jsException("TypeError: start and end are required for selectRange")
@@ -3644,9 +3645,9 @@ extension JSVM {
                 throw VMError.jsException("RangeError: NaN is not valid for selectRange")
             }
             return try vm.allocString(IntlFormatterEngine.selectPlural(d, value: y))
-        }, name: "selectRange", length: 2), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "resolvedOptions", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(tempRoot(at: protoIdx), "resolvedOptions", length: 0) { vm, thisVal, _ in
             let d = try requirePR(vm, thisVal)
             let obj = JSValue.object(try vm.allocObjectCell(inlineCap: 12))
             let oIdx = vm.pushTempRoot(obj)
@@ -3673,7 +3674,7 @@ extension JSVM {
             try vm.intlSetDataString(oIdx, "roundingPriority", d.roundingPriority)
             try vm.intlSetDataString(oIdx, "trailingZeroDisplay", d.trailingZeroDisplay)
             return vm.tempRoot(at: oIdx)
-        }, name: "resolvedOptions", length: 0), attrs: .builtinMethod)
+        }
 
         try defineBuiltin(tempRoot(at: intlIdx), name: "PluralRules", value: tempRoot(at: ctorIdx), attrs: .builtinMethod)
     }
@@ -3711,7 +3712,7 @@ extension JSVM {
         }
 
         // %SegmentIteratorPrototype%.next()
-        try defineBuiltin(tempRoot(at: iterProtoIdx), name: "next", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(tempRoot(at: iterProtoIdx), "next", length: 0) { vm, thisVal, _ in
             guard case .segmentIterator(let it) = vm.getIntlBacking(thisVal) else {
                 throw VMError.jsException("TypeError: SegmentIterator.prototype.next called on incompatible receiver")
             }
@@ -3724,10 +3725,10 @@ extension JSVM {
             let sIdx = vm.pushTempRoot(segData)
             defer { vm.popTempRoots(to: sIdx) }
             return try vm.makeIterResult(value: vm.tempRoot(at: sIdx), done: false)
-        }, name: "next", length: 0), attrs: .builtinMethod)
+        }
 
         // %SegmentsPrototype%.containing(index)
-        try defineBuiltin(tempRoot(at: segmentsProtoIdx), name: "containing", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(tempRoot(at: segmentsProtoIdx), "containing", length: 1) { vm, thisVal, args in
             guard case .segments(let segs) = vm.getIntlBacking(thisVal) else {
                 throw VMError.jsException("TypeError: Segments.prototype.containing called on incompatible receiver")
             }
@@ -3742,7 +3743,7 @@ extension JSVM {
                 }
             }
             return .undefined
-        }, name: "containing", length: 1), attrs: .builtinMethod)
+        }
 
         // %SegmentsPrototype%[Symbol.iterator]()
         try defineBuiltin(tempRoot(at: segmentsProtoIdx), name: symIterator, value: try registerNativeFunction({ vm, thisVal, _ in
@@ -3769,14 +3770,14 @@ extension JSVM {
         let ctorIdx = pushTempRoot(ctor)
 
         try defineBuiltin(tempRoot(at: segProtoIdx), name: "constructor", value: tempRoot(at: ctorIdx), attrs: .builtinMethod)
-        try defineBuiltin(tempRoot(at: ctorIdx), name: "supportedLocalesOf", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(tempRoot(at: ctorIdx), "supportedLocalesOf", length: 1) { vm, _, args in
             let optArgIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
             defer { vm.popTempRoots(to: optArgIdx) }
             let req = try vm.intlCanonicalizeLocaleList(args.first ?? .undefined)
             return try vm.intlSupportedLocales(req, optionsVal: vm.tempRoot(at: optArgIdx))
-        }, name: "supportedLocalesOf", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: segProtoIdx), name: "segment", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(tempRoot(at: segProtoIdx), "segment", length: 1) { vm, thisVal, args in
             guard case .segmenter(let d) = vm.getIntlBacking(thisVal) else {
                 throw VMError.jsException("TypeError: Intl.Segmenter.prototype.segment called on incompatible receiver")
             }
@@ -3784,9 +3785,9 @@ extension JSVM {
             let entries = IntlFormatterEngine.computeSegments(d, input: input)
             let segs = IntlSegmentsData(locale: d.locale, granularity: d.granularity, input: input, entries: entries)
             return try vm.allocIntlObject(proto: vm.intlSegmentsProto, backing: .segments(segs))
-        }, name: "segment", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: segProtoIdx), name: "resolvedOptions", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(tempRoot(at: segProtoIdx), "resolvedOptions", length: 0) { vm, thisVal, _ in
             guard case .segmenter(let d) = vm.getIntlBacking(thisVal) else {
                 throw VMError.jsException("TypeError: Intl.Segmenter.prototype.resolvedOptions called on incompatible receiver")
             }
@@ -3796,7 +3797,7 @@ extension JSVM {
             try vm.intlSetDataString(oIdx, "locale", d.locale)
             try vm.intlSetDataString(oIdx, "granularity", d.granularity)
             return vm.tempRoot(at: oIdx)
-        }, name: "resolvedOptions", length: 0), attrs: .builtinMethod)
+        }
 
         try defineBuiltin(tempRoot(at: intlIdx), name: "Segmenter", value: tempRoot(at: ctorIdx), attrs: .builtinMethod)
     }
@@ -3828,12 +3829,12 @@ extension JSVM {
         let ctorIdx = pushTempRoot(ctor)
 
         try defineBuiltin(tempRoot(at: protoIdx), name: "constructor", value: tempRoot(at: ctorIdx), attrs: .builtinMethod)
-        try defineBuiltin(tempRoot(at: ctorIdx), name: "supportedLocalesOf", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(tempRoot(at: ctorIdx), "supportedLocalesOf", length: 1) { vm, _, args in
             let optArgIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
             defer { vm.popTempRoots(to: optArgIdx) }
             let req = try vm.intlCanonicalizeLocaleList(args.first ?? .undefined)
             return try vm.intlSupportedLocales(req, optionsVal: vm.tempRoot(at: optArgIdx))
-        }, name: "supportedLocalesOf", length: 1), attrs: .builtinMethod)
+        }
 
         func collectStringList(_ vm: JSVM, _ listVal: JSValue) throws -> [String] {
             if listVal.isUndefined { return [] }
@@ -3869,25 +3870,25 @@ extension JSVM {
             return items
         }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "format", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(tempRoot(at: protoIdx), "format", length: 1) { vm, thisVal, args in
             guard case .listFormat(let d) = vm.getIntlBacking(thisVal) else {
                 throw VMError.jsException("TypeError: Intl.ListFormat.prototype.format called on incompatible receiver")
             }
             let items = try collectStringList(vm, args.first ?? .undefined)
             let parts = IntlFormatterEngine.formatListParts(d, items: items)
             return try vm.allocString(parts.map(\.value).joined())
-        }, name: "format", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "formatToParts", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(tempRoot(at: protoIdx), "formatToParts", length: 1) { vm, thisVal, args in
             guard case .listFormat(let d) = vm.getIntlBacking(thisVal) else {
                 throw VMError.jsException("TypeError: Intl.ListFormat.prototype.formatToParts called on incompatible receiver")
             }
             let items = try collectStringList(vm, args.first ?? .undefined)
             let parts = IntlFormatterEngine.formatListParts(d, items: items)
             return try vm.allocPartsArray(parts)
-        }, name: "formatToParts", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "resolvedOptions", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(tempRoot(at: protoIdx), "resolvedOptions", length: 0) { vm, thisVal, _ in
             guard case .listFormat(let d) = vm.getIntlBacking(thisVal) else {
                 throw VMError.jsException("TypeError: Intl.ListFormat.prototype.resolvedOptions called on incompatible receiver")
             }
@@ -3898,7 +3899,7 @@ extension JSVM {
             try vm.intlSetDataString(oIdx, "type", d.type)
             try vm.intlSetDataString(oIdx, "style", d.style)
             return vm.tempRoot(at: oIdx)
-        }, name: "resolvedOptions", length: 0), attrs: .builtinMethod)
+        }
 
         try defineBuiltin(tempRoot(at: intlIdx), name: "ListFormat", value: tempRoot(at: ctorIdx), attrs: .builtinMethod)
     }
@@ -3941,14 +3942,14 @@ extension JSVM {
         let ctorIdx = pushTempRoot(ctor)
 
         try defineBuiltin(tempRoot(at: protoIdx), name: "constructor", value: tempRoot(at: ctorIdx), attrs: .builtinMethod)
-        try defineBuiltin(tempRoot(at: ctorIdx), name: "supportedLocalesOf", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(tempRoot(at: ctorIdx), "supportedLocalesOf", length: 1) { vm, _, args in
             let optArgIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
             defer { vm.popTempRoots(to: optArgIdx) }
             let req = try vm.intlCanonicalizeLocaleList(args.first ?? .undefined)
             return try vm.intlSupportedLocales(req, optionsVal: vm.tempRoot(at: optArgIdx))
-        }, name: "supportedLocalesOf", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "format", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(tempRoot(at: protoIdx), "format", length: 2) { vm, thisVal, args in
             guard case .relativeTimeFormat(let d) = vm.getIntlBacking(thisVal) else {
                 throw VMError.jsException("TypeError: Intl.RelativeTimeFormat.prototype.format called on incompatible receiver")
             }
@@ -3958,9 +3959,9 @@ extension JSVM {
             let unit = try vm.toJSString(vm.tempRoot(at: unitArgIdx))
             let formatted = try IntlFormatterEngine.formatRelativeTime(d, value: val, unit: unit, cache: vm.intlCache)
             return try vm.allocString(formatted)
-        }, name: "format", length: 2), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "formatToParts", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(tempRoot(at: protoIdx), "formatToParts", length: 2) { vm, thisVal, args in
             guard case .relativeTimeFormat(let d) = vm.getIntlBacking(thisVal) else {
                 throw VMError.jsException("TypeError: Intl.RelativeTimeFormat.prototype.formatToParts called on incompatible receiver")
             }
@@ -4005,9 +4006,9 @@ extension JSVM {
                 vm.popTempRoots(to: oIdx)
             }
             return vm.tempRoot(at: arrIdx)
-        }, name: "formatToParts", length: 2), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "resolvedOptions", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(tempRoot(at: protoIdx), "resolvedOptions", length: 0) { vm, thisVal, _ in
             guard case .relativeTimeFormat(let d) = vm.getIntlBacking(thisVal) else {
                 throw VMError.jsException("TypeError: Intl.RelativeTimeFormat.prototype.resolvedOptions called on incompatible receiver")
             }
@@ -4019,7 +4020,7 @@ extension JSVM {
             try vm.intlSetDataString(oIdx, "numeric", d.numeric)
             try vm.intlSetDataString(oIdx, "numberingSystem", d.numberingSystem)
             return vm.tempRoot(at: oIdx)
-        }, name: "resolvedOptions", length: 0), attrs: .builtinMethod)
+        }
 
         try defineBuiltin(tempRoot(at: intlIdx), name: "RelativeTimeFormat", value: tempRoot(at: ctorIdx), attrs: .builtinMethod)
     }
@@ -4065,14 +4066,14 @@ extension JSVM {
         let ctorIdx = pushTempRoot(ctor)
 
         try defineBuiltin(tempRoot(at: protoIdx), name: "constructor", value: tempRoot(at: ctorIdx), attrs: .builtinMethod)
-        try defineBuiltin(tempRoot(at: ctorIdx), name: "supportedLocalesOf", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(tempRoot(at: ctorIdx), "supportedLocalesOf", length: 1) { vm, _, args in
             let optArgIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
             defer { vm.popTempRoots(to: optArgIdx) }
             let req = try vm.intlCanonicalizeLocaleList(args.first ?? .undefined)
             return try vm.intlSupportedLocales(req, optionsVal: vm.tempRoot(at: optArgIdx))
-        }, name: "supportedLocalesOf", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "of", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(tempRoot(at: protoIdx), "of", length: 1) { vm, thisVal, args in
             guard case .displayNames(let d) = vm.getIntlBacking(thisVal) else {
                 throw VMError.jsException("TypeError: Intl.DisplayNames.prototype.of called on incompatible receiver")
             }
@@ -4081,9 +4082,9 @@ extension JSVM {
                 return try vm.allocString(out)
             }
             return .undefined
-        }, name: "of", length: 1), attrs: .builtinMethod)
+        }
 
-        try defineBuiltin(tempRoot(at: protoIdx), name: "resolvedOptions", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(tempRoot(at: protoIdx), "resolvedOptions", length: 0) { vm, thisVal, _ in
             guard case .displayNames(let d) = vm.getIntlBacking(thisVal) else {
                 throw VMError.jsException("TypeError: Intl.DisplayNames.prototype.resolvedOptions called on incompatible receiver")
             }
@@ -4098,7 +4099,7 @@ extension JSVM {
                 try vm.intlSetDataString(oIdx, "languageDisplay", ld)
             }
             return vm.tempRoot(at: oIdx)
-        }, name: "resolvedOptions", length: 0), attrs: .builtinMethod)
+        }
 
         try defineBuiltin(tempRoot(at: intlIdx), name: "DisplayNames", value: tempRoot(at: ctorIdx), attrs: .builtinMethod)
     }

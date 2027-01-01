@@ -1749,7 +1749,7 @@ extension JSVM {
         setNativeFastKind(regExpTestFnVal, CH_NATIVE_FAST_REGEXP_TEST)
 
         // RegExp.prototype.toString
-        try defineBuiltin(regexpProtoVal, name: "toString", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(regexpProtoVal, "toString", length: 0) { vm, thisVal, _ in
             guard thisVal.isObject || thisVal.isClosure else {
                 throw VMError.jsException("TypeError: RegExp.prototype.toString called on non-object")
             }
@@ -1758,7 +1758,7 @@ extension JSVM {
             let src = try vm.toJSString(try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("source")))
             let flg = try vm.toJSString(try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("flags")))
             return try vm.allocString("/\(src)/\(flg)")
-        }, name: "toString", length: 0), attrs: .builtinMethod)
+        }
 
         // RegExp.prototype[Symbol.match] (ECMA-262 22.2.6.6)
         let regExpMatchFnVal = try registerNativeFunction({ vm, thisVal, args in
@@ -1944,7 +1944,7 @@ extension JSVM {
         let iterUAtom = internAtom(JSVM.reIterUnicodeAtomName)
         let iterDoneAtom = internAtom(JSVM.reIterDoneAtomName)
         try defineBuiltin(reIterProtoVal, name: JSVM.symToStringTag, value: try allocString("RegExp String Iterator", oldGen: true), attrs: .builtinMeta)
-        try defineBuiltin(reIterProtoVal, name: "next", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineMethod(reIterProtoVal, "next", length: 0) { vm, thisVal, _ in
             guard thisVal.isObject,
                   let ptr = thisVal.asPtr, !ptr.isNull,
                   UInt32(vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).kind) == CH_CELL_OBJECT,
@@ -1982,7 +1982,7 @@ extension JSVM {
                 try vm.setProperty(vm.tempRoot(at: rxIdx), atomId: lastIndexAtom, value: .number(Double(nextIndex)), strict: true)
             }
             return try vm.makeIterResult(value: vm.tempRoot(at: mIdx), done: false)
-        }, name: "next", length: 0), attrs: .builtinMethod)
+        }
 
         // RegExp.prototype[Symbol.matchAll] (ECMA-262 22.2.6.7)
         try defineBuiltin(regexpProtoVal, name: JSVM.symMatchAll, value: try registerNativeFunction({ vm, thisVal, args in
@@ -2727,7 +2727,7 @@ extension JSVM {
         }
 
         // RegExp.prototype.compile (Annex B.2.4.1)
-        try defineBuiltin(regexpProtoVal, name: "compile", value: try registerNativeFunction({ vm, thisVal, args in
+        try defineMethod(regexpProtoVal, "compile", length: 2) { vm, thisVal, args in
             guard vm.isRegExpObject(thisVal) else {
                 throw VMError.jsException("TypeError: RegExp.prototype.compile called on incompatible receiver")
             }
@@ -2758,7 +2758,7 @@ extension JSVM {
             try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: reFlgAtom, value: vm.tempRoot(at: fIdx), attrs: [])
             try vm.setProperty(vm.tempRoot(at: mark), atomId: lastIndexAtom, value: .number(0), strict: true)
             return vm.tempRoot(at: mark)
-        }, name: "compile", length: 2), attrs: .builtinMethod)
+        }
 
         // RegExp constructor (ECMA-262 22.2.4.1)
         func runRegExpCtor(_ vm: JSVM, isConstruct: Bool, args: UnsafeBufferPointer<JSValue>) throws -> JSValue {
@@ -2851,7 +2851,7 @@ extension JSVM {
         )
 
         // RegExp.escape(S) (ES2025)
-        try defineBuiltin(regexpCtor, name: "escape", value: try registerNativeFunction({ vm, _, args in
+        try defineMethod(regexpCtor, "escape", length: 1) { vm, _, args in
             guard let first = args.first, first.isString, !vm.isSymbolValue(first) else {
                 throw VMError.jsException("TypeError: RegExp.escape requires a string argument")
             }
@@ -2907,7 +2907,7 @@ extension JSVM {
                 }
             }
             return try vm.allocString(out)
-        }, name: "escape", length: 1), attrs: .builtinMethod)
+        }
 
         try defineBuiltin(regexpProtoVal, name: "constructor", value: regexpCtor, attrs: .builtinMethod)
         try defineBuiltin(.object(globalObject), name: "RegExp", value: regexpCtor, attrs: .builtinMethod)

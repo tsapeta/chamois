@@ -2916,6 +2916,7 @@ public final class JSVM: GCRootVisitor {
         visitRemainingRoots(isMajor: isMajor, ctx: nil, visitValue, visitPtr)
     }
 
+    @inline(never)
     private func visitRemainingRoots(
         isMajor: Bool,
         ctx: UnsafeMutablePointer<ChGcCtx>?,
@@ -5857,6 +5858,18 @@ public final class JSVM: GCRootVisitor {
     }
 
     // MARK: - Host Objects, Swift Classes, Accessors, & Native Functions
+
+    /// Defines a builtin method of `target`. Not inline: the builtins call this more than 300 times.
+    @inline(never)
+    func defineMethod(
+        _ target: JSValue,
+        _ name: String,
+        length: Int,
+        _ fn: @escaping NativeFunction
+    ) throws {
+        let fnVal = try registerNativeFunction(fn, name: name, length: length)
+        try defineBuiltin(target, name: name, value: fnVal, attrs: .builtinMethod)
+    }
 
     public func registerNativeFunction(
         _ fn: @escaping NativeFunction,
