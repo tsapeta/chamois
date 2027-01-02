@@ -138,7 +138,10 @@ struct UncaughtErrorTests {
                     : try vm.loadModule(bytecode, sourceURL: "uncaught.js")
                 if let aotLib { try vm.registerAOTModule(aotLib.modulePointer, for: loaded) }
                 _ = try vm.run(loaded)
-                let error = try finish(vm, loop) { _ = try vm.call(vm.getGlobal("start"), args: [try vm.allocString(name)]) }
+                let error = try finish(vm, loop) {
+                    let arg = try vm.allocString(name)
+                    _ = try vm.call(vm.getGlobal("start"), args: [arg])
+                }
                 result += name + ": " + vm.toDisplayString(try vm.evaluate("log.join('|')"))
                 if let error { result += "|fatal \(error.name):\(error.message.prefix(12))~\(error.message.suffix(12))" }
                 result += "\n"
