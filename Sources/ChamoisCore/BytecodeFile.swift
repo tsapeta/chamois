@@ -239,419 +239,72 @@ public final class MappedBytecodeImage: @unchecked Sendable {
             if !committed { cleanup?() }
         }
 
-        let rawBuf = UnsafeRawBufferPointer(start: base, count: count)
-        guard BytecodeModule.isSerialized(rawBuf) else { throw BytecodeFileError.notBytecode }
-        guard count >= Self.headerSize + 8, (count & 7) == 0 else { throw BytecodeFileError.truncated }
-        guard (UInt(bitPattern: base) & 7) == 0 else {
-            throw BytecodeFileError.invalid("base address is not 8-byte aligned")
-        }
-
-        @inline(__always)
-        func loadU32(_ off: Int) -> UInt32 {
-            UInt32(littleEndian: rawBuf.loadUnaligned(fromByteOffset: off, as: UInt32.self))
-        }
-        @inline(__always)
-        func loadU64(_ off: Int) -> UInt64 {
-            UInt64(littleEndian: rawBuf.loadUnaligned(fromByteOffset: off, as: UInt64.self))
-        }
-
-        let version = loadU32(8)
-        let isCompact: Bool
-        if version == BytecodeModule.fileVersion {
-            isCompact = true
-        } else if version == BytecodeModule.fileVersionV3 {
-            isCompact = false
-        } else {
-            throw BytecodeFileError.unsupportedVersion(version)
-        }
-        guard loadU32(12) == UInt32(CH_OP_COUNT.rawValue) else {
-            throw BytecodeFileError.instructionSetMismatch
-        }
-        let storedHeaderChecksum = loadU64(120)
-        let actualHeaderChecksum = chamois_chbc_checksum(base, 120)
-        guard storedHeaderChecksum == actualHeaderChecksum else {
-            throw BytecodeFileError.checksumMismatch
-        }
-
-        let payloadEnd = UInt64(count - 8)
-        if verifyChecksum {
-            let storedFileChecksum = loadU64(count - 8)
-            let actualFileChecksum = chamois_chbc_checksum(base, count - 8)
-            guard storedFileChecksum == actualFileChecksum else {
+        var parsed = ChChbcImage()
+        try withUnsafeTemporaryAllocation(of: CChar.self, capacity: 160) { errPtr in
+            let status = chamois_chbc_parse_image(base, count, verifyChecksum ? 1 : 0, &parsed, errPtr.baseAddress, errPtr.count)
+            switch status {
+            case CH_CHBC_OK:
+                break
+            case CH_CHBC_ERR_NOT_BYTECODE:
+                throw BytecodeFileError.notBytecode
+            case CH_CHBC_ERR_UNSUPPORTED_VERSION:
+                throw BytecodeFileError.unsupportedVersion(parsed.badVersion)
+            case CH_CHBC_ERR_ISA_MISMATCH:
+                throw BytecodeFileError.instructionSetMismatch
+            case CH_CHBC_ERR_TRUNCATED:
+                throw BytecodeFileError.truncated
+            case CH_CHBC_ERR_CHECKSUM:
                 throw BytecodeFileError.checksumMismatch
+            default:
+                let msg = errPtr.baseAddress.map { String(cString: $0) } ?? "invalid image"
+                throw BytecodeFileError.invalid(msg)
             }
         }
 
-        let contentHash = loadU64(16)
-        let entryFunctionId = loadU32(24)
-        let fnCount = Int(loadU32(28))
-        let strCount = Int(loadU32(32))
-        let atCount = Int(loadU32(36))
-        let doneAtom = loadU32(40)
-        let valueAtom = loadU32(44)
-
-        let funcTableOff = loadU64(48)
-        let codeSecOff = loadU64(56)
-        let totalCodeWordsU64 = loadU64(64)
-        let constSecOff = loadU64(72)
-        let totalConstsU64 = loadU64(80)
-        let strTableOff = loadU64(88)
-        let atomTableOff = loadU64(96)
-        let utf8Off = loadU64(104)
-        let utf8SizeU64 = loadU64(112)
-
-        func validateSection(_ name: String, offset: UInt64, byteLen: UInt64) throws {
-            guard (offset & 7) == 0 else {
-                throw BytecodeFileError.invalid("\(name) offset \(offset) is not 8-byte aligned")
-            }
-            guard offset >= UInt64(Self.headerSize) else {
-                throw BytecodeFileError.invalid("\(name) overlaps header")
-            }
-            let (end, overflow) = offset.addingReportingOverflow(byteLen)
-            guard !overflow && end <= payloadEnd else {
-                throw BytecodeFileError.truncated
-            }
-        }
-
-        let (funcBytes, fOv) = UInt64(fnCount).multipliedReportingOverflow(by: UInt64(Self.funcDescSize))
-        guard !fOv else { throw BytecodeFileError.truncated }
-        try validateSection("funcTable", offset: funcTableOff, byteLen: funcBytes)
-
-        let (strBytes, sOv) = UInt64(strCount).multipliedReportingOverflow(by: UInt64(Self.strEntrySize))
-        guard !sOv else { throw BytecodeFileError.truncated }
-        try validateSection("stringTable", offset: strTableOff, byteLen: strBytes)
-
-        let (atomBytes, aOv) = UInt64(atCount).multipliedReportingOverflow(by: UInt64(Self.strEntrySize))
-        guard !aOv else { throw BytecodeFileError.truncated }
-        try validateSection("atomTable", offset: atomTableOff, byteLen: atomBytes)
-
-        let (constBytes, kOv) = totalConstsU64.multipliedReportingOverflow(by: 8)
-        guard !kOv else { throw BytecodeFileError.truncated }
-        try validateSection("constSection", offset: constSecOff, byteLen: constBytes)
-
-        let codeBytes: UInt64
-        if isCompact {
-            codeBytes = totalCodeWordsU64
-        } else {
-            let (cb, cOv) = totalCodeWordsU64.multipliedReportingOverflow(by: 4)
-            guard !cOv else { throw BytecodeFileError.truncated }
-            codeBytes = cb
-        }
-        try validateSection("codeSection", offset: codeSecOff, byteLen: codeBytes)
-
-        try validateSection("utf8Blob", offset: utf8Off, byteLen: utf8SizeU64)
-
-        guard utf8SizeU64 <= UInt64(UInt32.max) else {
-            throw BytecodeFileError.invalid("UTF-8 blob exceeds 4 GiB")
-        }
-        guard fnCount == 0 || Int(entryFunctionId) < fnCount else {
-            throw BytecodeFileError.invalid("entry function \(entryFunctionId)")
-        }
-        guard doneAtom == UInt32.max || Int(doneAtom) < atCount else {
-            throw BytecodeFileError.invalid("doneLocalAtom \(doneAtom)")
-        }
-        guard valueAtom == UInt32.max || Int(valueAtom) < atCount else {
-            throw BytecodeFileError.invalid("valueLocalAtom \(valueAtom)")
-        }
-
-        let rawBasePtr = UnsafeRawPointer(base)
         self.byteCount = count
-        self.contentHash = contentHash
-        self.entryFunctionId = entryFunctionId
-        self.functionCount = fnCount
-        self.stringCount = strCount
-        self.atomCount = atCount
-        self.doneLocalAtom = doneAtom
-        self.valueLocalAtom = valueAtom
-        self.totalCodeWords = isCompact ? 0 : Int(totalCodeWordsU64)
-        self.totalCodeBytes = Int(codeBytes)
-        self.isCompactCode = isCompact
-        self.totalConsts = Int(totalConstsU64)
-        self.utf8BlobSize = Int(utf8SizeU64)
+        self.contentHash = parsed.contentHash
+        self.entryFunctionId = parsed.entryFunctionId
+        self.functionCount = Int(parsed.functionCount)
+        self.stringCount = Int(parsed.stringCount)
+        self.atomCount = Int(parsed.atomCount)
+        self.doneLocalAtom = parsed.doneLocalAtom
+        self.valueLocalAtom = parsed.valueLocalAtom
+        self.totalCodeWords = Int(parsed.totalCodeWords)
+        self.totalCodeBytes = Int(parsed.totalCodeBytes)
+        self.isCompactCode = parsed.isCompactCode != 0
+        self.totalConsts = Int(parsed.totalConsts)
+        self.utf8BlobSize = Int(parsed.utf8BlobSize)
         self.basePtr = base
-        self.funcTablePtr = rawBasePtr.advanced(by: Int(funcTableOff))
-        self.codeSectionPtr = rawBasePtr.advanced(by: Int(codeSecOff)).assumingMemoryBound(to: UInt32.self)
-        self.compactCodeBytesPtr = isCompact ? base.advanced(by: Int(codeSecOff)) : nil
-        self.constSectionPtr = rawBasePtr.advanced(by: Int(constSecOff)).assumingMemoryBound(to: Double.self)
-        self.stringTablePtr = rawBasePtr.advanced(by: Int(strTableOff))
-        self.atomTablePtr = rawBasePtr.advanced(by: Int(atomTableOff))
-        self.utf8BlobPtr = base.advanced(by: Int(utf8Off))
-
-        // Optional trailing 8-byte-aligned sections after the UTF-8 blob:
-        // 1. Optional FuncExtSection ("CHBCFNX\x01"): 48-byte overflow descriptors + cold function names
-        // 2. Optional DebugSection   ("CHBCDBG\x01"): per-function SourcePositionTables
-        // 3. Optional LitSection     ("CHBCLIT\x02"): compact constant object/array literal templates
-        // 4. Optional LocalsSection  ("CHBCLOC\x01"): per-function DebugScopeTables (locals + upvalues)
-        // 5. Optional HashSection    ("CHBCFNH\x01"): one hash per function
-        var fOverflowPtr: UnsafeRawPointer? = nil
-        var fOverflowCount = 0
-        var uNamesPtr: UnsafeRawPointer? = nil
-        var uNameCount = 0
-        var fNameIdxPtr: UnsafeRawPointer? = nil
-        var fNameIdx32 = false
-
-        var cursor = (utf8Off &+ utf8SizeU64 &+ 7) & ~UInt64(7)
-        if cursor >= utf8Off, cursor &+ 16 <= payloadEnd,
-           loadU64(Int(cursor)) == BytecodeModule.funcExtSectionMagic {
-            let lc = UInt64(loadU32(Int(cursor) + 8))
-            let rawUn = loadU32(Int(cursor) + 12)
-            let idx32 = (rawUn & 0x8000_0000) != 0
-            let unc = UInt64(rawUn & 0x7FFF_FFFF)
-            let (lBytes, lOv) = lc.multipliedReportingOverflow(by: UInt64(Self.largeFuncDescSize))
-            let (unBytes, unOv) = unc.multipliedReportingOverflow(by: 8)
-            let idxStride: UInt64 = idx32 ? 4 : 2
-            let (idxBytes, idxOv) = unc > 0 ? UInt64(fnCount).multipliedReportingOverflow(by: idxStride) : (0, false)
-            guard !lOv && !unOv && !idxOv else { throw BytecodeFileError.truncated }
-            let largeOff = cursor + 16
-            let (namesOff, ov1) = largeOff.addingReportingOverflow(lBytes)
-            let (idxOff, ov2) = namesOff.addingReportingOverflow(unBytes)
-            let (fnxEndRaw, ov3) = idxOff.addingReportingOverflow(idxBytes)
-            let fnxEnd = (fnxEndRaw &+ 7) & ~UInt64(7)
-            guard !ov1 && !ov2 && !ov3 && fnxEnd >= fnxEndRaw && fnxEnd <= payloadEnd else {
-                throw BytecodeFileError.truncated
-            }
-            if lc > 0 {
-                fOverflowPtr = rawBasePtr.advanced(by: Int(largeOff))
-                fOverflowCount = Int(lc)
-            }
-            if unc > 0 {
-                uNamesPtr = rawBasePtr.advanced(by: Int(namesOff))
-                uNameCount = Int(unc)
-                fNameIdxPtr = rawBasePtr.advanced(by: Int(idxOff))
-                fNameIdx32 = idx32
-                if verifyChecksum {
-                    for i in 0..<Int(unc) {
-                        let o = loadU32(Int(namesOff) + i * 8)
-                        let l = loadU32(Int(namesOff) + i * 8 + 4)
-                        guard UInt64(o) + UInt64(l) <= utf8SizeU64 else {
-                            throw BytecodeFileError.invalid("unique function name \(i) out of range")
-                        }
-                    }
-                    for i in 0..<fnCount {
-                        let nIdx: UInt32
-                        if idx32 {
-                            nIdx = loadU32(Int(idxOff) + i * 4)
-                        } else {
-                            nIdx = UInt32(UInt16(littleEndian: rawBuf.loadUnaligned(fromByteOffset: Int(idxOff) + i * 2, as: UInt16.self)))
-                        }
-                        guard UInt64(nIdx) <= unc else {
-                            throw BytecodeFileError.invalid("function name index \(nIdx) out of range")
-                        }
-                    }
-                }
-            }
-            cursor = fnxEnd
-        }
-        if verifyChecksum {
-            for i in 0..<fnCount {
-                let w0 = loadU32(Int(funcTableOff) + i * Self.funcDescSize)
-                if (w0 & 0x8000_0000) != 0 {
-                    let ovIdx = Int(w0 & 0x7FFF_FFFF)
-                    guard ovIdx < fOverflowCount else {
-                        throw BytecodeFileError.invalid("function overflow index \(ovIdx) out of range")
-                    }
-                }
-            }
-        }
-        self.funcOverflowPtr = fOverflowPtr
-        self.funcOverflowCount = fOverflowCount
-        self.uniqueNamesPtr = uNamesPtr
-        self.uniqueNameCount = uNameCount
-        self.fnNameIdxPtr = fNameIdxPtr
-        self.fnNameIdxIs32Bit = fNameIdx32
-
-        var dbgOffsets: UnsafeRawPointer? = nil
-        var dbgBlob: UnsafePointer<UInt8>? = nil
-        var dbgBlobSize = 0
-        if cursor >= utf8Off, cursor &+ 16 <= payloadEnd,
-           loadU64(Int(cursor)) == BytecodeModule.debugSectionMagic,
-           Int(loadU32(Int(cursor) + 8)) == fnCount {
-            let blobSize = UInt64(loadU32(Int(cursor) + 12))
-            let offsetsBytes = (UInt64(fnCount) + 1) * 4
-            let blobOff = cursor + 16 + offsetsBytes
-            if blobOff + blobSize <= payloadEnd {
-                // The offsets must ascend and stay inside the blob. A damaged section is dropped:
-                // the file then loads without positions.
-                var ok = true
-                var prev: UInt32 = 0
-                for i in 0...fnCount {
-                    let o = loadU32(Int(cursor) + 16 + i * 4)
-                    if o < prev || UInt64(o) > blobSize { ok = false; break }
-                    prev = o
-                }
-                if ok {
-                    dbgOffsets = rawBasePtr.advanced(by: Int(cursor) + 16)
-                    dbgBlob = base.advanced(by: Int(blobOff))
-                    dbgBlobSize = Int(blobSize)
-                }
-                cursor = (blobOff &+ blobSize &+ 7) & ~UInt64(7)
-            }
-        }
-        self.debugOffsetsPtr = dbgOffsets
-        self.debugBlobPtr = dbgBlob
-        self.debugBlobSize = dbgBlobSize
-
-        var lObjCount = 0
-        var lArrCount = 0
-        var lObjEntryCount = 0
-        var lArrEntryCount = 0
-        var lDoubleCount = 0
-        var lObjsPtr: UnsafePointer<ChLitObjDesc>? = nil
-        var lArrsPtr: UnsafePointer<ChLitArrDesc>? = nil
-        var lObjEntriesPtr: UnsafePointer<ChLitObjEntry>? = nil
-        var lArrEntriesPtr: UnsafePointer<UInt32>? = nil
-        var lDoublesPtr: UnsafePointer<Double>? = nil
-
-        if cursor >= utf8Off, cursor &+ 32 <= payloadEnd,
-           loadU64(Int(cursor)) == BytecodeModule.litSectionMagic {
-            let oc = UInt64(loadU32(Int(cursor) + 8))
-            let ac = UInt64(loadU32(Int(cursor) + 12))
-            let oec = UInt64(loadU32(Int(cursor) + 16))
-            let aec = UInt64(loadU32(Int(cursor) + 20))
-            let dc = UInt64(loadU32(Int(cursor) + 24))
-            let (oBytes, oOv) = oc.multipliedReportingOverflow(by: 8)
-            let (aBytes, aOv) = ac.multipliedReportingOverflow(by: 8)
-            let (oeBytes, oeOv) = oec.multipliedReportingOverflow(by: 8)
-            let (dBytes, dOv) = dc.multipliedReportingOverflow(by: 8)
-            let (aeBytes, aeOv) = aec.multipliedReportingOverflow(by: 4)
-            guard !oOv && !aOv && !oeOv && !dOv && !aeOv else { throw BytecodeFileError.truncated }
-            let objsOff = cursor + 32
-            let (arrsOff, ov1) = objsOff.addingReportingOverflow(oBytes)
-            let (objEntriesOff, ov2) = arrsOff.addingReportingOverflow(aBytes)
-            let (doublesOff, ov3) = objEntriesOff.addingReportingOverflow(oeBytes)
-            let (arrEntriesOff, ov4) = doublesOff.addingReportingOverflow(dBytes)
-            let (litEndRaw, ov5) = arrEntriesOff.addingReportingOverflow(aeBytes)
-            let litEnd = (litEndRaw &+ 7) & ~UInt64(7)
-            guard !ov1 && !ov2 && !ov3 && !ov4 && !ov5 && litEnd >= litEndRaw && litEnd <= payloadEnd else {
-                throw BytecodeFileError.truncated
-            }
-            let pObjs = rawBasePtr.advanced(by: Int(objsOff)).assumingMemoryBound(to: ChLitObjDesc.self)
-            let pArrs = rawBasePtr.advanced(by: Int(arrsOff)).assumingMemoryBound(to: ChLitArrDesc.self)
-            let pObjEntries = rawBasePtr.advanced(by: Int(objEntriesOff)).assumingMemoryBound(to: ChLitObjEntry.self)
-            let pDoubles = rawBasePtr.advanced(by: Int(doublesOff)).assumingMemoryBound(to: Double.self)
-            let pArrEntries = rawBasePtr.advanced(by: Int(arrEntriesOff)).assumingMemoryBound(to: UInt32.self)
-
-            if verifyChecksum {
-                func validatePacked(_ packed: UInt32, context: String) throws {
-                    let kind = packed & 7
-                    guard kind <= UInt32(CH_LIT_STR_IDX) else {
-                        throw BytecodeFileError.invalid("literal kind \(kind) in \(context)")
-                    }
-                    if kind == UInt32(CH_LIT_STR_IDX) {
-                        let sIdx = Int(packed >> 3)
-                        guard sIdx < strCount else {
-                            throw BytecodeFileError.invalid("literal string index \(sIdx) in \(context)")
-                        }
-                    } else if kind == UInt32(CH_LIT_DOUBLE) {
-                        let dIdx = UInt64(packed >> 3)
-                        guard dIdx < dc else {
-                            throw BytecodeFileError.invalid("literal double index \(dIdx) in \(context)")
-                        }
-                    }
-                }
-                for i in 0..<Int(oc) {
-                    let d = pObjs[i]
-                    guard d.count >= 2 && (UInt16(d.inlineCap) >= d.count || d.inlineCap == 255) else {
-                        throw BytecodeFileError.invalid("literal object descriptor \(i)")
-                    }
-                    guard UInt64(d.entryOffset) + UInt64(d.count) <= oec else {
-                        throw BytecodeFileError.invalid("literal object entry range \(i)")
-                    }
-                    for j in 0..<Int(d.count) {
-                        let e = pObjEntries[Int(d.entryOffset) + j]
-                        guard Int(e.atomIdx) < atCount else {
-                            throw BytecodeFileError.invalid("literal object atom \(e.atomIdx)")
-                        }
-                        try validatePacked(e.packed, context: "obj \(i):\(j)")
-                    }
-                }
-                for i in 0..<Int(ac) {
-                    let d = pArrs[i]
-                    guard d.count <= 4096 else {
-                        throw BytecodeFileError.invalid("literal array descriptor \(i)")
-                    }
-                    if UInt32(d.elemKind) == CH_ELEM_PACKED_DOUBLE {
-                        guard UInt64(d.entryOffset) + UInt64(d.count) <= dc else {
-                            throw BytecodeFileError.invalid("literal double array range \(i)")
-                        }
-                    } else if UInt32(d.elemKind) == CH_ELEM_PACKED_SV {
-                        guard UInt64(d.entryOffset) + UInt64(d.count) <= aec else {
-                            throw BytecodeFileError.invalid("literal sv array range \(i)")
-                        }
-                        for j in 0..<Int(d.count) {
-                            try validatePacked(pArrEntries[Int(d.entryOffset) + j], context: "arr \(i):\(j)")
-                        }
-                    } else {
-                        throw BytecodeFileError.invalid("literal array elemKind \(d.elemKind)")
-                    }
-                }
-                for i in 0..<Int(dc) {
-                    if pDoubles[i].bitPattern >= CH_FIRST_TAG_BITS {
-                        throw BytecodeFileError.invalid("non-canonical NaN in literal doubles")
-                    }
-                }
-            }
-
-            lObjCount = Int(oc)
-            lArrCount = Int(ac)
-            lObjEntryCount = Int(oec)
-            lArrEntryCount = Int(aec)
-            lDoubleCount = Int(dc)
-            if oc > 0 { lObjsPtr = pObjs }
-            if ac > 0 { lArrsPtr = pArrs }
-            if oec > 0 { lObjEntriesPtr = pObjEntries }
-            if aec > 0 { lArrEntriesPtr = pArrEntries }
-            if dc > 0 { lDoublesPtr = pDoubles }
-            cursor = litEnd
-        }
-        self.litObjCount = lObjCount
-        self.litArrCount = lArrCount
-        self.litObjEntryCount = lObjEntryCount
-        self.litArrEntryCount = lArrEntryCount
-        self.litDoubleCount = lDoubleCount
-        self.litObjsPtr = lObjsPtr
-        self.litArrsPtr = lArrsPtr
-        self.litObjEntriesPtr = lObjEntriesPtr
-        self.litArrEntriesPtr = lArrEntriesPtr
-        self.litDoublesPtr = lDoublesPtr
-
-        var locOffsets: UnsafeRawPointer? = nil
-        var locBlob: UnsafePointer<UInt8>? = nil
-        var locBlobSize = 0
-        if cursor >= utf8Off, cursor &+ 16 <= payloadEnd,
-           loadU64(Int(cursor)) == BytecodeModule.debugLocalsSectionMagic,
-           Int(loadU32(Int(cursor) + 8)) == fnCount {
-            let blobSize = UInt64(loadU32(Int(cursor) + 12))
-            let offsetsBytes = (UInt64(fnCount) + 1) * 4
-            let blobOff = cursor + 16 + offsetsBytes
-            if blobOff + blobSize <= payloadEnd {
-                var ok = true
-                var prev: UInt32 = 0
-                for i in 0...fnCount {
-                    let o = loadU32(Int(cursor) + 16 + i * 4)
-                    if o < prev || UInt64(o) > blobSize { ok = false; break }
-                    prev = o
-                }
-                if ok {
-                    locOffsets = rawBasePtr.advanced(by: Int(cursor) + 16)
-                    locBlob = base.advanced(by: Int(blobOff))
-                    locBlobSize = Int(blobSize)
-                }
-                cursor = (blobOff + blobSize + 7) & ~UInt64(7)
-            }
-        }
-        self.debugLocalsOffsetsPtr = locOffsets
-        self.debugLocalsBlobPtr = locBlob
-        self.debugLocalsBlobSize = locBlobSize
-
-        var hashes: UnsafePointer<UInt64>? = nil
-        if cursor >= utf8Off, cursor &+ 16 <= payloadEnd,
-           loadU64(Int(cursor)) == BytecodeModule.functionHashSectionMagic,
-           Int(loadU32(Int(cursor) + 8)) == fnCount, fnCount > 0,
-           cursor + 16 + UInt64(fnCount) * 8 <= payloadEnd {
-            hashes = UnsafeRawPointer(rawBasePtr.advanced(by: Int(cursor) + 16)).assumingMemoryBound(to: UInt64.self)
-        }
-        self.functionHashesPtr = hashes
+        self.funcTablePtr = UnsafeRawPointer(parsed.funcTablePtr!)
+        self.codeSectionPtr = parsed.codeSectionPtr!
+        self.compactCodeBytesPtr = parsed.compactCodeBytesPtr
+        self.constSectionPtr = parsed.constSectionPtr!
+        self.stringTablePtr = UnsafeRawPointer(parsed.stringTablePtr!)
+        self.atomTablePtr = UnsafeRawPointer(parsed.atomTablePtr!)
+        self.utf8BlobPtr = parsed.utf8BlobPtr!
+        self.funcOverflowPtr = parsed.funcOverflowPtr.map { UnsafeRawPointer($0) }
+        self.funcOverflowCount = Int(parsed.funcOverflowCount)
+        self.uniqueNamesPtr = parsed.uniqueNamesPtr.map { UnsafeRawPointer($0) }
+        self.uniqueNameCount = Int(parsed.uniqueNameCount)
+        self.fnNameIdxPtr = parsed.fnNameIdxPtr.map { UnsafeRawPointer($0) }
+        self.fnNameIdxIs32Bit = parsed.fnNameIdxIs32Bit != 0
+        self.debugOffsetsPtr = parsed.debugOffsetsPtr.map { UnsafeRawPointer($0) }
+        self.debugBlobPtr = parsed.debugBlobPtr
+        self.debugBlobSize = Int(parsed.debugBlobSize)
+        self.litObjCount = Int(parsed.litObjCount)
+        self.litArrCount = Int(parsed.litArrCount)
+        self.litObjEntryCount = Int(parsed.litObjEntryCount)
+        self.litArrEntryCount = Int(parsed.litArrEntryCount)
+        self.litDoubleCount = Int(parsed.litDoubleCount)
+        self.litObjsPtr = parsed.litObjsPtr
+        self.litArrsPtr = parsed.litArrsPtr
+        self.litObjEntriesPtr = parsed.litObjEntriesPtr
+        self.litArrEntriesPtr = parsed.litArrEntriesPtr
+        self.litDoublesPtr = parsed.litDoublesPtr
+        self.debugLocalsOffsetsPtr = parsed.debugLocalsOffsetsPtr.map { UnsafeRawPointer($0) }
+        self.debugLocalsBlobPtr = parsed.debugLocalsBlobPtr
+        self.debugLocalsBlobSize = Int(parsed.debugLocalsBlobSize)
+        self.functionHashesPtr = parsed.functionHashesPtr
 
         self.cleanup = cleanup
         committed = true

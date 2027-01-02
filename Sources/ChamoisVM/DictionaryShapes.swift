@@ -19,11 +19,7 @@ extension JSVM {
         shapes.onDictionarySweepWanted = { [unowned(unsafe) self] in
             self.heap.majorGCRequested = true
         }
-        heap.dictionaryShapeSeenContext = Unmanaged.passUnretained(shapes).toOpaque()
-        heap.dictionaryShapeSeen = { ctx, shapeId in
-            guard let ctx else { return }
-            Unmanaged<ShapeTable>.fromOpaque(ctx).takeUnretainedValue().markDictionaryLive(shapeId)
-        }
+        heap.dictShapeStore = shapes.store
         heap.onMajorGCWillScan = { [unowned(unsafe) self] in
             self.shapes.beginDictionarySweep()
         }
@@ -39,8 +35,7 @@ extension JSVM {
     func removeDictionaryShapeSupport() {
         shapes.onDictionaryIdWrap = nil
         shapes.onDictionarySweepWanted = nil
-        heap.dictionaryShapeSeen = nil
-        heap.dictionaryShapeSeenContext = nil
+        heap.dictShapeStore = nil
         heap.onMajorGCWillScan = nil
         heap.onMajorGCDidScan = nil
     }

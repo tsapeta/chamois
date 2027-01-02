@@ -7,7 +7,7 @@
 
 // @ref LLP 0002#moving-gc-model -- Generational copying nursery + incremental mark-sweep and compacting old gen
 // @ref LLP 0001#strict-aliasing-and-ubsan -- All cage memory accesses use memcpy to stay UBSan-clean
-#include "DispatchABI.h"
+#include "include/ShapeStore.h"
 #include <string.h>
 
 static inline __attribute__((always_inline)) uint32_t ch_gc_align8(uint32_t n) {
@@ -791,8 +791,8 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_sv_major(Ch
             case CH_CELL_OBJECT: {                                                             \
                 uint32_t ov = 0, pr = 0;                                                       \
                 if (__builtin_expect(hdr.extra >= CH_SHAPE_DICT_BASE, 0) &&                    \
-                    ctx->dictShapeSeen != NULL && CH_SHAPE_IS_DICT(hdr.extra)) {               \
-                    ctx->dictShapeSeen(ctx->dictShapeSeenCtx, hdr.extra);                      \
+                    ctx->dictShapeStore != NULL && CH_SHAPE_IS_DICT(hdr.extra)) {              \
+                    ch_shape_dict_mark_live(ctx->dictShapeStore, hdr.extra);                   \
                 }                                                                              \
                 memcpy(&ov, raw + offsetof(ChObjectCell, overflow), 4u);                       \
                 memcpy(&pr, raw + offsetof(ChObjectCell, proto), 4u);                          \
@@ -1475,4 +1475,260 @@ uint32_t ch_gc_sweep_slice(
         freeListHeads, freeListMask, freeListBytes,
         oldPtrInOut, sweptLiveBytesInOut, NULL
     );
+}
+
+/* -------------------------------------------------------------------------
+ * Fast C Root & Finalizer Sweep Helpers
+ * ------------------------------------------------------------------------- */
+
+void ch_gc_evacuate_microtasks(ChGcCtx *ctx, ChMicrotaskEntry *buf, uint32_t head, uint32_t tail) {
+    if (buf == NULL || head >= tail) return;
+    if (__builtin_expect(ctx->isMarkOnly != 0u, 0)) {
+        for (uint32_t i = head; i < tail; i++) {
+            (void)ch_gc_evacuate_val(ctx, buf[i].callback);
+            if (buf[i].arg0 != CH_ETAG_EMPTY) {
+                (void)ch_gc_evacuate_val(ctx, buf[i].arg0);
+            }
+        }
+        return;
+    }
+    for (uint32_t i = head; i < tail; i++) {
+        buf[i].callback = ch_gc_evacuate_val(ctx, buf[i].callback);
+        if (buf[i].arg0 != CH_ETAG_EMPTY) {
+            buf[i].arg0 = ch_gc_evacuate_val(ctx, buf[i].arg0);
+        }
+    }
+}
+
+void ch_gc_clear_ephemeral_caches(ChVmState *vm) {
+    ChForInCacheEntry *fi = vm->forInCache;
+    for (uint32_t i = 0u; i < CH_FOR_IN_CACHE_SIZE; i++) {
+        if (fi[i].keys != 0u) {
+            memset(&fi[i], 0, sizeof(ChForInCacheEntry));
+        }
+    }
+    ChObjectKeysCacheEntry *ok = vm->objectKeysCache;
+    for (uint32_t i = 0u; i < CH_OBJECT_KEYS_CACHE_SIZE; i++) {
+        if (ok[i].keys != 0u) {
+            ok[i].shape = 0u;
+            ok[i].keys = 0u;
+        }
+    }
+    ChSymForEntry *sf = vm->symForCache;
+    for (uint32_t i = 0u; i < CH_SYMFOR_CACHE_SIZE; i++) {
+        if (sf[i].sym != 0u) {
+            memset(&sf[i], 0, sizeof(ChSymForEntry));
+        }
+    }
+    vm->utf16CacheKey[0] = 0u;
+    vm->utf16CacheKey[1] = 0u;
+    vm->utf16CacheLen[0] = 0u;
+    vm->utf16CacheLen[1] = 0u;
+}
+
+#define CH_GC_IMPLICIT_NATIVE_OBJECT_BYTES 4096ULL
+#define CH_GC_IMPLICIT_HOST_FUNCTION_BYTES 256ULL
+#define CH_GC_MAX_EXPLICIT_PRESSURE        ((uint64_t)(INT64_MAX / 4))
+
+static inline __attribute__((always_inline)) void ch_gc_cell_native_bytes(
+    const uint8_t *raw,
+    ChCellHeader hdr,
+    uint64_t *outTotal,
+    uint64_t *outExplicit
+) {
+    switch ((uint32_t)hdr.kind) {
+        case CH_CELL_NATIVE_STATE:
+            if ((hdr.aux & CH_NS_AUX_HAS_PRESSURE) != 0u) {
+                ChNativeStateCell ns;
+                memcpy(&ns, raw, sizeof(ns));
+                uint64_t raw64 = (uint64_t)ns.pad0 | ((uint64_t)ns.pad1 << 32);
+                uint64_t bytes = raw64 < CH_GC_MAX_EXPLICIT_PRESSURE ? raw64 : CH_GC_MAX_EXPLICIT_PRESSURE;
+                *outTotal = bytes;
+                *outExplicit = bytes;
+                return;
+            }
+            *outTotal = hdr.extra != 0u ? CH_GC_IMPLICIT_NATIVE_OBJECT_BYTES : 0ULL;
+            *outExplicit = 0ULL;
+            return;
+        case CH_CELL_JSI_HOST_OBJ:
+            if ((hdr.aux & CH_NS_AUX_HAS_PRESSURE) != 0u) {
+                ChJsiHostObjectCell ho;
+                memcpy(&ho, raw, sizeof(ho));
+                *outTotal = (uint64_t)ho.pad;
+                *outExplicit = (uint64_t)ho.pad;
+                return;
+            }
+            *outTotal = CH_GC_IMPLICIT_NATIVE_OBJECT_BYTES;
+            *outExplicit = 0ULL;
+            return;
+        case CH_CELL_HOST_OBJECT:
+            *outTotal = CH_GC_IMPLICIT_NATIVE_OBJECT_BYTES;
+            *outExplicit = 0ULL;
+            return;
+        case CH_CELL_NATIVE_FN:
+            *outTotal = (hdr.flags & CH_FLAG_JSI_HOST_FN) != 0u ? CH_GC_IMPLICIT_HOST_FUNCTION_BYTES : 0ULL;
+            *outExplicit = 0ULL;
+            return;
+        default:
+            *outTotal = 0ULL;
+            *outExplicit = 0ULL;
+            return;
+    }
+}
+
+ChGcFinalizerSweepResult ch_gc_sweep_nursery_finalizers(
+    const uint8_t *base,
+    const uint32_t *nurseryBuf,
+    uint32_t nurseryCount,
+    uint32_t *outSurvivingOld,
+    uint32_t *outDead
+) {
+    ChGcFinalizerSweepResult res = {0};
+    uint32_t surv = 0u, dead = 0u;
+    for (uint32_t i = 0u; i < nurseryCount; i++) {
+        const uint32_t off = nurseryBuf[i];
+        const uint8_t *raw = base + off;
+        ChCellHeader hdr;
+        memcpy(&hdr, raw, sizeof(hdr));
+        if ((hdr.flags & CH_FLAG_FORWARDED) != 0u) {
+            const uint32_t newOff = hdr.extra;
+            outSurvivingOld[surv++] = newOff;
+            const uint8_t *dstRaw = base + newOff;
+            ChCellHeader dstHdr;
+            memcpy(&dstHdr, dstRaw, sizeof(dstHdr));
+            uint64_t wTot = 0ULL, wExp = 0ULL;
+            ch_gc_cell_native_bytes(dstRaw, dstHdr, &wTot, &wExp);
+            res.survivingTotalNative += wTot;
+            res.survivingExplicit += wExp;
+        } else {
+            outDead[dead++] = off;
+            uint64_t wTot = 0ULL, wExp = 0ULL;
+            ch_gc_cell_native_bytes(raw, hdr, &wTot, &wExp);
+            res.deadExplicit += wExp;
+        }
+    }
+    res.survivingCount = surv;
+    res.deadCount = dead;
+    return res;
+}
+
+ChGcFinalizerSweepResult ch_gc_sweep_old_finalizers_mark(
+    const uint8_t *base,
+    uint32_t *oldBuf,
+    uint32_t oldCount,
+    uint32_t preMarkCutoff,
+    const uint64_t *markBitmap,
+    uint32_t markBase,
+    uint32_t markCeiling,
+    uint32_t oldPtr,
+    uint32_t *outDead
+) {
+    ChGcFinalizerSweepResult res = {0};
+    uint32_t surv = 0u, dead = 0u;
+    for (uint32_t i = 0u; i < oldCount; i++) {
+        const uint32_t off = oldBuf[i];
+        int alive;
+        if (off >= markCeiling) {
+            alive = off < oldPtr;
+        } else if (off >= markBase && markBitmap != NULL) {
+            const uint32_t gran = (off - markBase) >> 3;
+            alive = (int)((markBitmap[gran >> 6] >> (gran & 63u)) & 1ULL);
+        } else {
+            alive = 0;
+        }
+        if (alive) {
+            oldBuf[surv++] = off;
+            const uint8_t *raw = base + off;
+            ChCellHeader hdr;
+            memcpy(&hdr, raw, sizeof(hdr));
+            uint64_t wTot = 0ULL, wExp = 0ULL;
+            ch_gc_cell_native_bytes(raw, hdr, &wTot, &wExp);
+            res.survivingTotalNative += wTot;
+            res.survivingExplicit += wExp;
+            if (i < preMarkCutoff) {
+                res.survivingPreMarkNative += wTot;
+            }
+        } else {
+            outDead[dead++] = off;
+        }
+    }
+    res.survivingCount = surv;
+    res.deadCount = dead;
+    return res;
+}
+
+ChGcFinalizerSweepResult ch_gc_sweep_finalizers_major(
+    const uint8_t *base,
+    const uint32_t *nurseryBuf,
+    uint32_t nurseryCount,
+    uint32_t *oldBufInOut,
+    uint32_t oldCount,
+    uint32_t *outDead
+) {
+    ChGcFinalizerSweepResult res = {0};
+    uint32_t surv = 0u, dead = 0u;
+    /* Compact surviving old finalizers in-place first (surv <= i always holds), then append
+     * surviving nursery finalizers into the reserved tail of oldBufInOut. */
+    for (uint32_t i = 0u; i < oldCount; i++) {
+        const uint32_t off = oldBufInOut[i];
+        const uint8_t *raw = base + off;
+        ChCellHeader hdr;
+        memcpy(&hdr, raw, sizeof(hdr));
+        if ((hdr.flags & CH_FLAG_FORWARDED) != 0u) {
+            const uint32_t newOff = hdr.extra;
+            oldBufInOut[surv++] = newOff;
+            const uint8_t *dstRaw = base + newOff;
+            ChCellHeader dstHdr;
+            memcpy(&dstHdr, dstRaw, sizeof(dstHdr));
+            uint64_t wTot = 0ULL, wExp = 0ULL;
+            ch_gc_cell_native_bytes(dstRaw, dstHdr, &wTot, &wExp);
+            res.survivingTotalNative += wTot;
+            res.survivingExplicit += wExp;
+        } else {
+            outDead[dead++] = off;
+        }
+    }
+    for (uint32_t i = 0u; i < nurseryCount; i++) {
+        const uint32_t off = nurseryBuf[i];
+        const uint8_t *raw = base + off;
+        ChCellHeader hdr;
+        memcpy(&hdr, raw, sizeof(hdr));
+        if ((hdr.flags & CH_FLAG_FORWARDED) != 0u) {
+            const uint32_t newOff = hdr.extra;
+            oldBufInOut[surv++] = newOff;
+            const uint8_t *dstRaw = base + newOff;
+            ChCellHeader dstHdr;
+            memcpy(&dstHdr, dstRaw, sizeof(dstHdr));
+            uint64_t wTot = 0ULL, wExp = 0ULL;
+            ch_gc_cell_native_bytes(dstRaw, dstHdr, &wTot, &wExp);
+            res.survivingTotalNative += wTot;
+            res.survivingExplicit += wExp;
+        } else {
+            outDead[dead++] = off;
+        }
+    }
+    res.survivingCount = surv;
+    res.deadCount = dead;
+    return res;
+}
+
+void ch_gc_sum_native_pressure(
+    const uint8_t *base,
+    const uint32_t *buf,
+    uint32_t count,
+    uint64_t *outTotal,
+    uint64_t *outExplicit
+) {
+    uint64_t total = 0ULL, expl = 0ULL;
+    for (uint32_t i = 0u; i < count; i++) {
+        const uint8_t *raw = base + buf[i];
+        ChCellHeader hdr;
+        memcpy(&hdr, raw, sizeof(hdr));
+        uint64_t wTot = 0ULL, wExp = 0ULL;
+        ch_gc_cell_native_bytes(raw, hdr, &wTot, &wExp);
+        total += wTot;
+        expl += wExp;
+    }
+    *outTotal = total;
+    *outExplicit = expl;
 }

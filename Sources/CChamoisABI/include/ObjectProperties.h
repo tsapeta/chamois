@@ -9,6 +9,7 @@
 #define CHAMOIS_OBJECT_PROPERTIES_H
 
 #include "DispatchABI.h"
+#include "ChamoisJSIBridge.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -105,6 +106,31 @@ int ch_string_utf16_cached(ChVmState *vm, uint64_t strVal, const uint16_t **outP
 int ch_string_char_code_at_c(ChVmState *vm, uint64_t strVal, uint64_t posVal, uint64_t *outVal);
 int ch_string_char_at_c(ChVmState *vm, uint64_t strVal, uint64_t posVal, int exactIndexOnly, uint64_t *outVal);
 int ch_string_at_c(ChVmState *vm, uint64_t strVal, uint64_t posVal, uint64_t *outVal);
+
+/* Single-shot C batch shape transition reading ChJsiPropSpec directly (avoids Swift temp copy). */
+uint32_t ch_shape_add_batch_jsi(
+    ChShapeStore *store,
+    uint32_t startShape,
+    uint16_t inlineCap,
+    const ChJsiPropSpec *specs,
+    uint32_t specCount,
+    uint32_t *outFirstSlot
+);
+
+/* Zero-GC pure-C fast paths for pure-value JSI createObjectWithProperties and defineProperties. */
+int ch_jsi_create_object_with_values(
+    ChVmState *vm,
+    uint64_t protoRaw,
+    const ChJsiPropSpec *specs,
+    uint32_t count,
+    uint64_t *outObj
+);
+int ch_jsi_define_value_properties(
+    ChVmState *vm,
+    uint64_t objRaw,
+    const ChJsiPropSpec *specs,
+    uint32_t count
+);
 
 #ifdef __cplusplus
 }

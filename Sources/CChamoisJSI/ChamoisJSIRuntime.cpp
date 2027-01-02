@@ -1580,7 +1580,9 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       size_t count,
       LazyPropertyResolver& lazyResolver,
       ChJsiPropSpec* outSpecs,
-      LazyResolverBox*& outLazyBox) {
+      LazyResolverBox*& outLazyBox,
+      bool& outHasCallable) {
+    outHasCallable = false;
     bool anyLazy = false;
     for (size_t i = 0; i < count; ++i) {
       const auto& d = descriptors[i];
@@ -1629,7 +1631,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       old.getter = nullptr;
       old.setter = nullptr;
     };
-    if (count <= 24) {
+    if (count <= 8) {
       for (size_t i = 0; i < count; ++i) {
         uint32_t a = atoms[i];
         size_t pos = outCount;
@@ -1643,6 +1645,31 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
           releaseSuperseded(outSrcIdx[pos]);
           outSrcIdx[pos] = static_cast<uint32_t>(i);
         } else {
+          outSrcIdx[outCount++] = static_cast<uint32_t>(i);
+        }
+      }
+    } else if (count <= 32) {
+      // 64-slot stack open-addressing hash map (0 = empty; atomIds are always >= 1).
+      uint32_t seenAtom[64] = {};
+      uint8_t seenPos[64];
+      for (size_t i = 0; i < count; ++i) {
+        uint32_t a = atoms[i];
+        uint32_t slot = (a * 2654435761u) & 63u;
+        bool found = false;
+        while (seenAtom[slot] != 0) {
+          if (seenAtom[slot] == a) {
+            found = true;
+            break;
+          }
+          slot = (slot + 1u) & 63u;
+        }
+        if (found) {
+          size_t pos = seenPos[slot];
+          releaseSuperseded(outSrcIdx[pos]);
+          outSrcIdx[pos] = static_cast<uint32_t>(i);
+        } else {
+          seenAtom[slot] = a;
+          seenPos[slot] = static_cast<uint8_t>(outCount);
           outSrcIdx[outCount++] = static_cast<uint32_t>(i);
         }
       }
@@ -1703,10 +1730,12 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
           sp.valueRaw = rawFromValue(d.value);
           break;
         case PropertyDescriptor::Kind::HostFunction:
+          outHasCallable = true;
           sp.fnCtx = new HostFunctionBox{this, std::move(d.hostFunction)};
           d.hostFunction = nullptr;
           break;
         case PropertyDescriptor::Kind::Accessor:
+          outHasCallable = true;
           if (d.getter) {
             sp.fnCtx = new HostFunctionBox{this, std::move(d.getter)};
             d.getter = nullptr;
@@ -1748,8 +1777,9 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       specPtr = heapSpecs.data();
     }
     LazyResolverBox* lazyBox = nullptr;
-    size_t outCount =
-        prepareBatchSpecs(descriptors, count, lazyResolver, specPtr, lazyBox);
+    bool hasCallable = false;
+    size_t outCount = prepareBatchSpecs(
+        descriptors, count, lazyResolver, specPtr, lazyBox, hasCallable);
 
     uint8_t ok = 0;
     int32_t st = ops_.defineProperties(
@@ -1757,8 +1787,8 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
         rawOf(object),
         specPtr,
         outCount,
-        &hostFunctionCallTrampoline,
-        &hostFunctionReleaseTrampoline,
+        hasCallable ? &hostFunctionCallTrampoline : nullptr,
+        hasCallable ? &hostFunctionReleaseTrampoline : nullptr,
         lazyBox,
         lazyBox ? &lazyResolveTrampoline : nullptr,
         lazyBox ? &lazyReleaseTrampoline : nullptr,
@@ -1777,14 +1807,15 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     std::vector<ChJsiPropSpec> heapSpecs;
     ChJsiPropSpec* specPtr = stackSpecs;
     LazyResolverBox* lazyBox = nullptr;
+    bool hasCallable = false;
     size_t outCount = 0;
     if (descriptors != nullptr && count > 0) {
       if (count > kInlineSpecs) {
         heapSpecs.resize(count);
         specPtr = heapSpecs.data();
       }
-      outCount =
-          prepareBatchSpecs(descriptors, count, lazyResolver, specPtr, lazyBox);
+      outCount = prepareBatchSpecs(
+          descriptors, count, lazyResolver, specPtr, lazyBox, hasCallable);
     } else {
       specPtr = nullptr;
     }
@@ -1795,8 +1826,8 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
         rawFromValue(prototype),
         specPtr,
         outCount,
-        &hostFunctionCallTrampoline,
-        &hostFunctionReleaseTrampoline,
+        hasCallable ? &hostFunctionCallTrampoline : nullptr,
+        hasCallable ? &hostFunctionReleaseTrampoline : nullptr,
         lazyBox,
         lazyBox ? &lazyResolveTrampoline : nullptr,
         lazyBox ? &lazyReleaseTrampoline : nullptr,

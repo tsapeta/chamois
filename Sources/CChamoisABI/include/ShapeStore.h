@@ -1,6 +1,7 @@
 /*
- * The shared shapes of a VM and their properties (ChShapeStore in DispatchABI.h). `ShapeTable` in Swift uses
- * these functions, and C code can read and add shapes without a call into Swift.
+ * The shared and dictionary shapes of a VM and their properties (ChShapeStore in DispatchABI.h).
+ * `ShapeTable` in Swift uses these functions, and C code can read and mutate shapes without a call
+ * into Swift.
  */
 #ifndef CHAMOIS_SHAPE_STORE_H
 #define CHAMOIS_SHAPE_STORE_H
@@ -21,6 +22,8 @@ void ch_shape_store_set_count(ChShapeStore *store, uint32_t count);
 void ch_shape_store_set_properties(ChShapeStore *store, const uint8_t *words, uint64_t wordCount,
                                    const ChPropTable *tables, uint32_t tableCount, const uint32_t *freeRanges);
 void ch_shape_store_set_edges(ChShapeStore *store, const ChExtraEdgeEntry *edges, uint32_t cap, uint32_t count);
+/* Clears the lazy batch shape transition cache (called on checkpoint rollback / snapshot restore). */
+void ch_shape_store_clear_batch_cache(ChShapeStore *store);
 
 /* ---- Tables of properties ---- */
 
@@ -57,7 +60,7 @@ static inline int32_t ch_prop_find(const ChShapeStore *store, uint32_t table, ui
     }
 }
 
-/* ---- Shapes ---- */
+/* ---- Shared shapes ---- */
 
 static inline ChShapeDesc *ch_shape_at(const ChShapeStore *store, uint32_t shapeId) {
     return &store->slabs[shapeId >> CH_SHAPE_SLAB_SHIFT][shapeId & (CH_SHAPE_SLAB_SIZE - 1u)];
@@ -73,6 +76,58 @@ static inline const ChShapeDesc *ch_shape_desc(const ChShapeStore *store, uint32
 static inline const ChPropEntry *ch_shape_find(const ChShapeStore *store, const ChShapeDesc *shape, uint32_t atom) {
     const int32_t i = ch_prop_find(store, shape->table, shape->tableCount, atom);
     return i < 0 ? NULL : ch_prop_entries(store, shape->table) + i;
+}
+
+/* ---- Dictionary shapes ---- */
+
+/* Returns the live dictionary shape for `shapeId`, or NULL. */
+static inline ChDictShape *ch_shape_dict(const ChShapeStore *store, uint32_t shapeId) {
+    if (__builtin_expect(store->dictSlots == NULL || !CH_SHAPE_IS_DICT(shapeId), 0)) return NULL;
+    ChDictShape *d = store->dictSlots[shapeId & (store->dictSlotCap - 1u)];
+    if (__builtin_expect(d != NULL && (d->id == shapeId || d->prevId == shapeId), 1)) return d;
+    return NULL;
+}
+
+/* Finds `atom` in a dictionary shape, or NULL. */
+static inline const ChDictEntry *ch_dict_find(const ChDictShape *d, uint32_t atom) {
+    const uint32_t mask = d->bucketCap - 1u;
+    const uint32_t *b = d->buckets;
+    const ChDictEntry *e = d->entries;
+    for (uint32_t h = (atom * CH_PROP_HASH) & mask;; h = (h + 1u) & mask) {
+        const uint32_t v = b[h];
+        if (v == 0u) return NULL;
+        if (e[v - 1u].atom == atom) return &e[v - 1u];
+    }
+}
+
+/* Marks a dictionary shape live during major GC / incremental marking (zero Swift callback). */
+static inline void ch_shape_dict_mark_live(ChShapeStore *store, uint32_t shapeId) {
+    if (__builtin_expect(store == NULL || store->dictSlots == NULL, 0)) return;
+    ChDictShape *d = store->dictSlots[shapeId & (store->dictSlotCap - 1u)];
+    if (__builtin_expect(d != NULL && (d->id == shapeId || d->prevId == shapeId), 1)) {
+        d->marked = 1u;
+    }
+}
+
+/* Unified own-property lookup across shared and dictionary shapes (returns 1 if found, 0 if absent). */
+static inline int ch_shape_find_any(
+    const ChShapeStore *store, uint32_t shapeId, uint32_t atom, uint32_t *outSlot, uint8_t *outAttrs
+) {
+    const ChShapeDesc *s = ch_shape_desc(store, shapeId);
+    if (__builtin_expect(s != NULL, 1)) {
+        const ChPropEntry *e = ch_shape_find(store, s, atom);
+        if (e == NULL) return 0;
+        *outSlot = e->slot;
+        *outAttrs = e->attrs;
+        return 1;
+    }
+    const ChDictShape *d = ch_shape_dict(store, shapeId);
+    if (d == NULL) return 0;
+    const ChDictEntry *de = ch_dict_find(d, atom);
+    if (de == NULL) return 0;
+    *outSlot = de->slot;
+    *outAttrs = de->attrs;
+    return 1;
 }
 
 /* Adds a shape. Returns its id. */
@@ -132,6 +187,55 @@ static inline uint32_t ch_shape_with_property(ChShapeStore *store, uint32_t shap
  * names get the same shape. Returns CH_SHAPE_NONE when an atom occurs two times or `count` is too large. */
 // @ref LLP 0003#shapes-of-large-literals -- literals of the same names must share the shape
 uint32_t ch_shape_of_literal(ChShapeStore *store, const uint32_t *atoms, uint32_t count, uint32_t inlineCap);
+
+/* Single-shot batch shape transition with lazy 512-slot cache (`LLP 0003#batch-shape-transitions`).
+ * Returns target shape id and sets `*outFirstSlot`, or returns CH_SHAPE_NONE on fallback (dictionary shape,
+ * deleted holes, slot limit exceeded, or duplicate/existing atom). */
+uint32_t ch_shape_add_batch(
+    ChShapeStore *store,
+    uint32_t startShape,
+    uint16_t inlineCap,
+    const ChBatchShapeEntry *entries,
+    uint32_t addCount,
+    uint32_t *outFirstSlot
+);
+
+/* Updates attribute flags of an existing property (shared or dictionary shape). */
+uint32_t ch_shape_set_attrs(
+    ChShapeStore *store,
+    uint32_t shapeId,
+    uint32_t atom,
+    uint32_t attrs,
+    int accessor,
+    int kindChanged
+);
+
+/* Deletes an existing property (shared or dictionary shape), keeping remaining slots valid. */
+uint32_t ch_shape_delete_property(ChShapeStore *store, uint32_t shapeId, uint32_t atom);
+
+/* ---- Dictionary shape lifecycle & mutations ---- */
+
+uint32_t ch_shape_make_dict(ChShapeStore *store, uint32_t shapeId);
+uint32_t ch_shape_dict_add(ChShapeStore *store, uint32_t shapeId, uint32_t atom, uint32_t attrs, uint32_t *outSlot);
+uint32_t ch_shape_dict_add_from_shared(ChShapeStore *store, uint32_t sharedShapeId, uint32_t atom, uint32_t attrs, uint32_t *outSlot);
+void ch_shape_dict_begin_sweep(ChShapeStore *store);
+void ch_shape_dict_cancel_sweep(ChShapeStore *store);
+uint32_t ch_shape_dict_sweep_unmarked(ChShapeStore *store);
+void ch_shape_dict_pin(ChShapeStore *store, uint32_t shapeId);
+void ch_shape_dict_unpin(ChShapeStore *store, uint32_t toCount);
+void ch_shape_dict_foreach(const ChShapeStore *store, void (*fn)(void *ctx, const ChDictShape *d), void *ctx);
+void ch_shape_dict_restore_begin(ChShapeStore *store, uint32_t slotCap, uint32_t nextId, uint32_t countAfterSweep, uint32_t wraps, uint32_t dictCount);
+void ch_shape_dict_restore_add(
+    ChShapeStore *store,
+    uint32_t id,
+    uint32_t prevId,
+    uint32_t slotCount,
+    uint8_t special,
+    const ChDictEntry *entries,
+    uint32_t entryCount,
+    const uint32_t *freeSlots,
+    uint32_t freeSlotCount
+);
 
 #ifdef __cplusplus
 }

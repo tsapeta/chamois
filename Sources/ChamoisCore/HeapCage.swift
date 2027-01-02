@@ -514,8 +514,67 @@ public final class HeapCage {
     public var cRemStatePtr: UnsafeMutablePointer<ChVmState>?
 
     /// Tracked cells requiring Swift-side cleanup on sweep (HostObject / ArrayBuffer / JSI).
-    private var nurseryFinalizers: [UInt32] = []
-    private var oldFinalizers: [UInt32] = []
+    /// Lazily allocated raw buffers swept in-place in `GC.c` with zero per-GC array allocations.
+    private var nurseryFinBuf: UnsafeMutablePointer<UInt32>? = nil
+    private var nurseryFinCount: Int = 0
+    private var nurseryFinCap: Int = 0
+    private var oldFinBuf: UnsafeMutablePointer<UInt32>? = nil
+    private var oldFinCount: Int = 0
+    private var oldFinCap: Int = 0
+    private var deadFinScratch: UnsafeMutablePointer<UInt32>? = nil
+    private var deadFinScratchCap: Int = 0
+
+    @inline(__always)
+    private func ensureNurseryFinCapacity(_ needed: Int) {
+        if needed <= nurseryFinCap { return }
+        growU32Buf(&nurseryFinBuf, cap: &nurseryFinCap, count: nurseryFinCount, needed: needed)
+    }
+
+    @inline(__always)
+    private func ensureOldFinCapacity(_ needed: Int) {
+        if needed <= oldFinCap { return }
+        growU32Buf(&oldFinBuf, cap: &oldFinCap, count: oldFinCount, needed: needed)
+    }
+
+    @inline(__always)
+    private func ensureDeadFinScratch(_ needed: Int) {
+        if needed <= deadFinScratchCap { return }
+        growU32Buf(&deadFinScratch, cap: &deadFinScratchCap, count: 0, needed: needed)
+    }
+
+    @inline(never)
+    private func growU32Buf(
+        _ buf: inout UnsafeMutablePointer<UInt32>?,
+        cap: inout Int,
+        count: Int,
+        needed: Int
+    ) {
+        var newCap = cap == 0 ? 256 : cap * 2
+        while newCap < needed { newCap *= 2 }
+        let next = UnsafeMutablePointer<UInt32>.allocate(capacity: newCap)
+        if let old = buf {
+            if count > 0 { next.update(from: old, count: count) }
+            old.deallocate()
+        }
+        buf = next
+        cap = newCap
+    }
+
+    private func copyOldFinalizersArray() -> [UInt32] {
+        guard oldFinCount > 0, let buf = oldFinBuf else { return [] }
+        return Array(UnsafeBufferPointer(start: buf, count: oldFinCount))
+    }
+
+    private func replaceOldFinalizers(with list: [UInt32]) {
+        oldFinCount = list.count
+        if list.isEmpty { return }
+        ensureOldFinCapacity(list.count)
+        list.withUnsafeBufferPointer { src in
+            if let base = src.baseAddress {
+                oldFinBuf!.update(from: base, count: list.count)
+            }
+        }
+    }
 
     /// Implicit native memory weight assigned to unweighted NativeState / HostObject / JSI
     /// HostObject cells so dead native subtrees (such as React Native Fabric ShadowNodes)
@@ -539,7 +598,7 @@ public final class HeapCage {
     /// Next `oldNativePressureBytes` threshold that triggers an incremental old-gen mark cycle.
     public private(set) var nextNativeMarkTriggerBytes: Int = minNativeMarkTriggerBytes
     /// Number of tracked old-gen finalizer cells.
-    public var oldFinalizerCount: Int { oldFinalizers.count }
+    public var oldFinalizerCount: Int { oldFinCount }
     /// Snapshot of `oldFinalizers.count` taken at `startIncrementalMark` so floating garbage
     /// promoted during marking (allocate-black) never ratchets `nextNativeMarkTriggerBytes`.
     private var markStartOldFinalizerCount: Int = 0
@@ -703,10 +762,9 @@ public final class HeapCage {
     public var onMajorGCWillScan: (() -> Void)?
     /// Called after the scan of a major GC. `complete` is false when the scan stopped early.
     public var onMajorGCDidScan: ((_ complete: Bool) -> Void)?
-    /// Called in the scan of a major GC with the shape id of each live object that has a
-    /// dictionary shape (`ChGcCtx.dictShapeSeen`). It must not allocate in the cage.
-    public var dictionaryShapeSeen: (@convention(c) (UnsafeMutableRawPointer?, UInt32) -> Void)?
-    public var dictionaryShapeSeenContext: UnsafeMutableRawPointer?
+    /// Shape store passed directly to `ChGcCtx.dictShapeStore` during major GC / incremental mark
+    /// so `GC.c` marks live dictionary shapes in C with zero Swift callbacks.
+    public var dictShapeStore: UnsafeMutablePointer<ChShapeStore>?
     public var oldGenStart: UInt32 { oldFromStart }
     /// True when the live old generation is in the first semi-space (the lower offsets).
     public var oldGenIsFirstSpace: Bool { oldFromStart == spaceAStart }
@@ -1793,7 +1851,7 @@ public final class HeapCage {
                 bytes: data
             ))
         }
-        return (nextExternalId, externalBytes, oldFinalizers, entries)
+        return (nextExternalId, externalBytes, copyOldFinalizersArray(), entries)
     }
 
     /// Restores old-gen directly from either a disk `.chsnap` file via OS Copy-on-Write
@@ -1833,7 +1891,7 @@ public final class HeapCage {
         externalBuffers.removeAll(keepingCapacity: true)
         hostArena.clear()
         clearRememberedSet()
-        nurseryFinalizers.removeAll(keepingCapacity: true)
+        nurseryFinCount = 0
         isPoisoned = false
 
         if nurseryPtr > nurseryDirtyHighWater && nurseryPtr <= spaceAStart {
@@ -1899,7 +1957,7 @@ public final class HeapCage {
                 )
             }
         }
-        oldFinalizers = newOldFinalizers
+        replaceOldFinalizers(with: newOldFinalizers)
         recomputeOldNativePressureAfterRestore()
         nextExternalId = newNextExternalId
         externalBytes = newExternalBytes
@@ -2018,7 +2076,7 @@ public final class HeapCage {
             maxExternalBytes: maxExternalBytes,
             oldReservedBytes: oldReservedBytes,
             initialOldBytes: initialOldBytes,
-            oldFinalizers: oldFinalizers,
+            oldFinalizers: copyOldFinalizersArray(),
             arrayBufferOffsets: abOffsets,
             externalBuffers: extEntries,
             nextExternalId: nextExternalId,
@@ -2072,7 +2130,7 @@ public final class HeapCage {
         externalBuffers.removeAll(keepingCapacity: true)
         hostArena.clear()
         clearRememberedSet()
-        nurseryFinalizers.removeAll(keepingCapacity: true)
+        nurseryFinCount = 0
         isPoisoned = false
 
         // Match semi-space orientation identically so every 32-bit old-gen offset stays valid.
@@ -2125,7 +2183,7 @@ public final class HeapCage {
                 )
             }
         }
-        oldFinalizers = snapshot.oldFinalizers
+        replaceOldFinalizers(with: snapshot.oldFinalizers)
         recomputeOldNativePressureAfterRestore()
         nextExternalId = snapshot.nextExternalId
         externalBytes = snapshot.externalBytes
@@ -2157,6 +2215,9 @@ public final class HeapCage {
         freeListHeads.deallocate()
         evacStack.deallocate()
         remBuf.deallocate()
+        nurseryFinBuf?.deallocate()
+        oldFinBuf?.deallocate()
+        deadFinScratch?.deallocate()
         if isMmapBacked {
             ch_vm_free(base, totalBytes)
         } else {
@@ -2282,20 +2343,22 @@ public final class HeapCage {
     }
 
     private func recomputeOldNativePressureAfterRestore() {
-        var totalNative = 0
-        var totalExplicit = 0
-        for off in oldFinalizers {
-            let raw = base.advanced(by: Int(off))
-            let hdr = raw.load(as: ChCellHeader.self)
-            let w = Self.cellNativeBytes(at: raw, header: hdr)
-            totalNative &+= w.total
-            totalExplicit &+= w.explicit
+        var totalNative: UInt64 = 0
+        var totalExplicit: UInt64 = 0
+        if oldFinCount > 0, let buf = oldFinBuf {
+            ch_gc_sum_native_pressure(
+                base.assumingMemoryBound(to: UInt8.self),
+                buf,
+                UInt32(oldFinCount),
+                &totalNative,
+                &totalExplicit
+            )
         }
-        oldNativePressureBytes = totalNative
-        explicitExternalPressureBytes = totalExplicit
+        oldNativePressureBytes = Int(truncatingIfNeeded: totalNative)
+        explicitExternalPressureBytes = Int(truncatingIfNeeded: totalExplicit)
         nurseryExplicitPressureBytes = 0
         explicitPressureDeltaSinceGC = 0
-        updateNextNativeMarkTrigger(liveNativeBytes: totalNative)
+        updateNextNativeMarkTrigger(liveNativeBytes: oldNativePressureBytes)
     }
 
     /// Updates tracked native pressure when `setExternalMemoryPressure` mutates an existing
@@ -2331,12 +2394,16 @@ public final class HeapCage {
             explicitPressureDeltaSinceGC &+= w.explicit
         }
         if isInNursery(ptr.raw) {
-            nurseryFinalizers.append(ptr.raw)
+            ensureNurseryFinCapacity(nurseryFinCount + 1)
+            nurseryFinBuf![nurseryFinCount] = ptr.raw
+            nurseryFinCount += 1
             if w.explicit > 0 {
                 nurseryExplicitPressureBytes &+= w.explicit
             }
         } else {
-            oldFinalizers.append(ptr.raw)
+            ensureOldFinCapacity(oldFinCount + 1)
+            oldFinBuf![oldFinCount] = ptr.raw
+            oldFinCount += 1
             if w.total > 0 {
                 oldNativePressureBytes &+= w.total
             }
@@ -2368,6 +2435,9 @@ public final class HeapCage {
         let newBuf = UnsafeMutablePointer<UInt32>.allocate(capacity: Int(newCap))
         newBuf.initialize(from: remBuf, count: Int(remCount))
         remBuf.deallocate()
+        nurseryFinBuf?.deallocate()
+        oldFinBuf?.deallocate()
+        deadFinScratch?.deallocate()
         remBuf = newBuf
         remCap = newCap
         if let st = cRemStatePtr {
@@ -2815,8 +2885,7 @@ public final class HeapCage {
         ctx.markStackCount = markStackCount
         ctx.markStackCap = markStackCap
         ctx.markedBytes = markedBytes
-        ctx.dictShapeSeen = dictionaryShapeSeen
-        ctx.dictShapeSeenCtx = dictionaryShapeSeenContext
+        ctx.dictShapeStore = dictShapeStore
         ctx.growMarkStack = HeapCage.growMarkStackCallback
         ctx.growMarkStackCtx = Unmanaged.passUnretained(self).toOpaque()
         return ctx
@@ -2919,7 +2988,7 @@ public final class HeapCage {
         ensureMarkStack(minCap: 4096)
         markStackCount = 0
         markedBytes = 0
-        markStartOldFinalizerCount = oldFinalizers.count
+        markStartOldFinalizerCount = oldFinCount
         markCycleForNativePressure = oldNativePressureBytes >= nextNativeMarkTriggerBytes
         oldAllocDuringMark.removeAll(keepingCapacity: true)
         majorGCRequested = false
@@ -3005,35 +3074,35 @@ public final class HeapCage {
         var survivingPreMarkNative = 0
         var survivingTotalNative = 0
         var survivingExplicit = 0
-        if !oldFinalizers.isEmpty {
-            let preMarkCutoff = min(markStartOldFinalizerCount, oldFinalizers.count)
-            var surviving: [UInt32] = []
-            surviving.reserveCapacity(oldFinalizers.count)
-            var didFinalizeAny = false
-            for i in 0..<oldFinalizers.count {
-                let off = oldFinalizers[i]
-                let raw = base.advanced(by: Int(off))
-                let hdr = raw.load(as: ChCellHeader.self)
-                if isAliveInOld(off) {
-                    surviving.append(off)
-                    let w = Self.cellNativeBytes(at: raw, header: hdr)
-                    survivingTotalNative &+= w.total
-                    survivingExplicit &+= w.explicit
-                    if i < preMarkCutoff {
-                        survivingPreMarkNative &+= w.total
-                    }
-                } else {
-                    if !didFinalizeAny {
-                        didFinalizeAny = true
-                        onWillFinalize?()
-                    }
+        if oldFinCount > 0, let buf = oldFinBuf {
+            let preMarkCutoff = min(markStartOldFinalizerCount, oldFinCount)
+            ensureDeadFinScratch(oldFinCount)
+            let res = ch_gc_sweep_old_finalizers_mark(
+                base.assumingMemoryBound(to: UInt8.self),
+                buf,
+                UInt32(oldFinCount),
+                UInt32(preMarkCutoff),
+                markBitmap,
+                markBase,
+                markCeiling,
+                oldPtr,
+                deadFinScratch!
+            )
+            oldFinCount = Int(res.survivingCount)
+            survivingTotalNative = Int(truncatingIfNeeded: res.survivingTotalNative)
+            survivingPreMarkNative = Int(truncatingIfNeeded: res.survivingPreMarkNative)
+            survivingExplicit = Int(truncatingIfNeeded: res.survivingExplicit)
+            let deadCount = Int(res.deadCount)
+            if deadCount > 0 {
+                let deadBuf = deadFinScratch!
+                onWillFinalize?()
+                for i in 0..<deadCount {
+                    let raw = base.advanced(by: Int(deadBuf[i]))
+                    let hdr = raw.load(as: ChCellHeader.self)
                     finalizeCell(at: raw, header: hdr)
                 }
-            }
-            if didFinalizeAny {
                 onDidFinalize?()
             }
-            oldFinalizers = surviving
         }
         oldNativePressureBytes = survivingTotalNative
         explicitExternalPressureBytes = survivingExplicit
@@ -3376,8 +3445,7 @@ public final class HeapCage {
         ctx.dstStart = oldFromStart
         ctx.isMajor = 0
         ctx.poisoned = 0
-        ctx.dictShapeSeen = incMarking ? dictionaryShapeSeen : nil
-        ctx.dictShapeSeenCtx = incMarking ? dictionaryShapeSeenContext : nil
+        ctx.dictShapeStore = incMarking ? dictShapeStore : nil
         ctx.growDst = HeapCage.growGCDestination
         ctx.growDstCtx = Unmanaged.passUnretained(self).toOpaque()
         ctx.frontierStart = oldFromStart
@@ -3505,38 +3573,39 @@ public final class HeapCage {
         }
         if ctx.poisoned != 0 { isPoisoned = true }
 
-        // 4. Sweep nursery finalizers (promote surviving ones, finalize dead ones)
+        // 4. Sweep nursery finalizers in C (promote surviving ones directly into oldFinBuf, finalize dead ones)
         var promotedNativeBytes = 0
-        if !nurseryFinalizers.isEmpty {
-            let pendingFinalizers = nurseryFinalizers
-            nurseryFinalizers.removeAll(keepingCapacity: true)
-            var didFinalizeAny = false
-            for off in pendingFinalizers {
-                let raw = base.advanced(by: Int(off))
-                let hdr = raw.load(as: ChCellHeader.self)
-                if (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 {
-                    let newOff = hdr.extra
-                    oldFinalizers.append(newOff)
-                    let dstRaw = base.advanced(by: Int(newOff))
-                    let dstHdr = dstRaw.load(as: ChCellHeader.self)
-                    let w = Self.cellNativeBytes(at: dstRaw, header: dstHdr)
-                    if w.total > 0 {
-                        oldNativePressureBytes &+= w.total
-                        promotedNativeBytes &+= w.total
-                    }
-                } else {
-                    let w = Self.cellNativeBytes(at: raw, header: hdr)
-                    if w.explicit > 0 {
-                        explicitExternalPressureBytes = max(0, explicitExternalPressureBytes - w.explicit)
-                    }
-                    if !didFinalizeAny {
-                        didFinalizeAny = true
-                        onWillFinalize?()
-                    }
+        if nurseryFinCount > 0, let nBuf = nurseryFinBuf {
+            let count = nurseryFinCount
+            nurseryFinCount = 0
+            ensureOldFinCapacity(oldFinCount + count)
+            ensureDeadFinScratch(count)
+            let res = ch_gc_sweep_nursery_finalizers(
+                base.assumingMemoryBound(to: UInt8.self),
+                nBuf,
+                UInt32(count),
+                oldFinBuf!.advanced(by: oldFinCount),
+                deadFinScratch!
+            )
+            oldFinCount += Int(res.survivingCount)
+            let promNat = Int(truncatingIfNeeded: res.survivingTotalNative)
+            if promNat > 0 {
+                oldNativePressureBytes &+= promNat
+                promotedNativeBytes = promNat
+            }
+            let deadExp = Int(truncatingIfNeeded: res.deadExplicit)
+            if deadExp > 0 {
+                explicitExternalPressureBytes = max(0, explicitExternalPressureBytes - deadExp)
+            }
+            let deadCount = Int(res.deadCount)
+            if deadCount > 0 {
+                let deadBuf = deadFinScratch!
+                onWillFinalize?()
+                for i in 0..<deadCount {
+                    let raw = base.advanced(by: Int(deadBuf[i]))
+                    let hdr = raw.load(as: ChCellHeader.self)
                     finalizeCell(at: raw, header: hdr)
                 }
-            }
-            if didFinalizeAny {
                 onDidFinalize?()
             }
         }
@@ -3775,8 +3844,7 @@ public final class HeapCage {
         ctx.dstEnd = oldToEnd
         ctx.isMajor = 1
         ctx.poisoned = 0
-        ctx.dictShapeSeen = dictionaryShapeSeen
-        ctx.dictShapeSeenCtx = dictionaryShapeSeenContext
+        ctx.dictShapeStore = dictShapeStore
         ctx.growDst = HeapCage.growGCDestination
         ctx.growDstCtx = Unmanaged.passUnretained(self).toOpaque()
 
@@ -3808,54 +3876,39 @@ public final class HeapCage {
         // A poisoned scan did not visit all live cells, so it must not release anything.
         onMajorGCDidScan?(ctx.poisoned == 0)
 
-        // Sweep all finalizers (both nursery and old-gen)
-        var survivingOldFinalizers: [UInt32] = []
+        // Sweep all finalizers (both nursery and old-gen) in-place in C.
         var survivingTotalNative = 0
         var survivingExplicit = 0
-        var didFinalizeAny = false
-        for off in nurseryFinalizers {
-            let raw = base.advanced(by: Int(off))
-            let hdr = raw.load(as: ChCellHeader.self)
-            if (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 {
-                let newOff = hdr.extra
-                survivingOldFinalizers.append(newOff)
-                let dstRaw = base.advanced(by: Int(newOff))
-                let dstHdr = dstRaw.load(as: ChCellHeader.self)
-                let w = Self.cellNativeBytes(at: dstRaw, header: dstHdr)
-                survivingTotalNative &+= w.total
-                survivingExplicit &+= w.explicit
-            } else {
-                if !didFinalizeAny {
-                    didFinalizeAny = true
-                    onWillFinalize?()
+        let totalFin = nurseryFinCount + oldFinCount
+        if totalFin > 0 {
+            let nCount = nurseryFinCount
+            let oCount = oldFinCount
+            nurseryFinCount = 0
+            ensureOldFinCapacity(totalFin)
+            ensureDeadFinScratch(totalFin)
+            let res = ch_gc_sweep_finalizers_major(
+                base.assumingMemoryBound(to: UInt8.self),
+                nurseryFinBuf,
+                UInt32(nCount),
+                oldFinBuf!,
+                UInt32(oCount),
+                deadFinScratch!
+            )
+            oldFinCount = Int(res.survivingCount)
+            survivingTotalNative = Int(truncatingIfNeeded: res.survivingTotalNative)
+            survivingExplicit = Int(truncatingIfNeeded: res.survivingExplicit)
+            let deadCount = Int(res.deadCount)
+            if deadCount > 0 {
+                let deadBuf = deadFinScratch!
+                onWillFinalize?()
+                for i in 0..<deadCount {
+                    let raw = base.advanced(by: Int(deadBuf[i]))
+                    let hdr = raw.load(as: ChCellHeader.self)
+                    finalizeCell(at: raw, header: hdr)
                 }
-                finalizeCell(at: raw, header: hdr)
+                onDidFinalize?()
             }
         }
-        for off in oldFinalizers {
-            let raw = base.advanced(by: Int(off))
-            let hdr = raw.load(as: ChCellHeader.self)
-            if (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 {
-                let newOff = hdr.extra
-                survivingOldFinalizers.append(newOff)
-                let dstRaw = base.advanced(by: Int(newOff))
-                let dstHdr = dstRaw.load(as: ChCellHeader.self)
-                let w = Self.cellNativeBytes(at: dstRaw, header: dstHdr)
-                survivingTotalNative &+= w.total
-                survivingExplicit &+= w.explicit
-            } else {
-                if !didFinalizeAny {
-                    didFinalizeAny = true
-                    onWillFinalize?()
-                }
-                finalizeCell(at: raw, header: hdr)
-            }
-        }
-        if didFinalizeAny {
-            onDidFinalize?()
-        }
-        nurseryFinalizers.removeAll(keepingCapacity: true)
-        oldFinalizers = survivingOldFinalizers
         oldNativePressureBytes = survivingTotalNative
         explicitExternalPressureBytes = survivingExplicit
         nurseryExplicitPressureBytes = 0

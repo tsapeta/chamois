@@ -145,6 +145,58 @@ static inline int ch_plain_object(const ChVmState *vm, uint64_t val, ChPlainObje
     return ch_is_object(val) && ch_plain_object_at(vm, ch_as_ptr(val), o);
 }
 
+/* Plain object with either a shared shape (o->shape != NULL, *outDict == NULL) or a dictionary
+ * shape (o->shape == NULL, *outDict != NULL). Rejects arguments objects, symPrim wrappers, and
+ * objects with pending lazy properties. */
+static inline int ch_plain_or_dict_object_at(
+    const ChVmState *vm, uint32_t off, ChPlainObject *o, const ChDictShape **outDict
+) {
+    const uint8_t *const cage = vm->cageBase;
+    if (off == 0u) return 0;
+    memcpy(&o->cell, cage + off, sizeof(o->cell));
+    if (o->cell.header.kind != CH_CELL_OBJECT || (o->cell.header.flags & CH_FLAG_ARGUMENTS) != 0u) return 0;
+    const uint32_t shapeId = o->cell.header.extra;
+    o->shape = ch_shape_desc(vm->shapeStore, shapeId);
+    if (__builtin_expect(o->shape != NULL, 1)) {
+        if (o->shape->special != 0u) return 0;
+        *outDict = NULL;
+    } else {
+        const ChDictShape *d = ch_shape_dict(vm->shapeStore, shapeId);
+        if (d == NULL || d->special != 0u) return 0;
+        *outDict = d;
+    }
+    o->off = off;
+    o->overflowLen = 0u;
+    if (o->cell.overflow != 0u) {
+        memcpy(&o->overflowLen, cage + o->cell.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+    }
+    return 1;
+}
+
+static inline int ch_plain_or_dict_object(
+    const ChVmState *vm, uint64_t val, ChPlainObject *o, const ChDictShape **outDict
+) {
+    return ch_is_object(val) && ch_plain_or_dict_object_at(vm, ch_as_ptr(val), o, outDict);
+}
+
+static inline int ch_plain_or_dict_find(
+    const ChVmState *vm, const ChPlainObject *o, const ChDictShape *dict, uint32_t atom,
+    uint32_t *outSlot, uint8_t *outAttrs
+) {
+    if (__builtin_expect(dict == NULL, 1)) {
+        const ChPropEntry *e = ch_shape_find(vm->shapeStore, o->shape, atom);
+        if (e == NULL) return 0;
+        *outSlot = e->slot;
+        *outAttrs = e->attrs;
+        return 1;
+    }
+    const ChDictEntry *de = ch_dict_find(dict, atom);
+    if (de == NULL) return 0;
+    *outSlot = de->slot;
+    *outAttrs = de->attrs;
+    return 1;
+}
+
 /* A plain object that can get new properties here: no cache knows the object as a prototype, and it is not one of the
  * objects with a state that depends on its properties. */
 static int ch_open_object_at(const ChVmState *vm, uint32_t off, ChPlainObject *o) {
@@ -609,11 +661,12 @@ int ch_plain_get_prop_cached(
     const uint32_t recvOff = ch_as_ptr(objVal);
     if (recvOff == 0u) return 0;
     ChPlainObject recv;
-    if (!ch_plain_object_at(vm, recvOff, &recv)) return 0;
+    const ChDictShape *recvDict = NULL;
+    if (!ch_plain_or_dict_object_at(vm, recvOff, &recv, &recvDict)) return 0;
     const uint32_t recvShape = recv.cell.header.extra;
-    const ChPropEntry *prop = ch_shape_find(vm->shapeStore, recv.shape, globalAtom);
-    if (prop != NULL) {
-        const uint32_t slot = prop->slot;
+    uint32_t slot = 0u;
+    uint8_t attrs = 0u;
+    if (ch_plain_or_dict_find(vm, &recv, recvDict, globalAtom, &slot, &attrs)) {
         const uint32_t inlineCap = recv.cell.header.aux;
         if (slot >= inlineCap && slot - inlineCap >= recv.overflowLen) return 0;
         const uint32_t sv = ch_plain_slot(cage, &recv, slot);
@@ -633,7 +686,7 @@ int ch_plain_get_prop_cached(
         memcpy(&acc, cage + (sv & ~7u), sizeof(acc));
         if (acc.fastGetterId != CH_NO_ACCESSOR_FN) return 0;
         if ((acc.header.aux & CH_ACC_AUX_JS_GETTER) != 0u) {
-            if (recordCache) {
+            if (recordCache && recvDict == NULL) {
                 ch_record_mega_get(vm, recvShape, globalAtom, CH_PIC_OWN_ACCESSOR, slot, 0u, 0u);
                 if (ic != NULL) ch_record_pic(vm, ic, recvShape, CH_PIC_OWN_ACCESSOR, slot, 0u);
             }
@@ -641,7 +694,7 @@ int ch_plain_get_prop_cached(
             return acc.getterFnId == CH_SV_UNDEFINED ? 1 : 3;
         }
         if (acc.getterFnId == CH_NO_ACCESSOR_FN) {
-            if (recordCache) {
+            if (recordCache && recvDict == NULL) {
                 ch_record_mega_get(vm, recvShape, globalAtom, CH_PIC_OWN_ACCESSOR, slot, 0u, 0u);
                 if (ic != NULL) ch_record_pic(vm, ic, recvShape, CH_PIC_OWN_ACCESSOR, slot, 0u);
             }
@@ -661,30 +714,31 @@ int ch_plain_get_prop_cached(
     int allChainPlainForCache = 1;
     for (uint32_t hop = 1u; hop <= 15u; hop++) {
         ChPlainObject p;
-        if (!ch_plain_object_at(vm, cur, &p)) return 0;
+        const ChDictShape *pDict = NULL;
+        if (!ch_plain_or_dict_object_at(vm, cur, &p, &pDict)) return 0;
         if (hop == 1u) firstProtoShape = p.cell.header.extra;
-        if ((p.cell.header.flags & CH_FLAG_NATIVE_STATE) != 0u) allChainPlainForCache = 0;
-        const ChPropEntry *pProp = ch_shape_find(vm->shapeStore, p.shape, globalAtom);
-        if (pProp != NULL) {
-            const uint32_t slot = pProp->slot;
+        if (pDict != NULL || (p.cell.header.flags & CH_FLAG_NATIVE_STATE) != 0u) allChainPlainForCache = 0;
+        uint32_t pSlot = 0u;
+        uint8_t pAttrs = 0u;
+        if (ch_plain_or_dict_find(vm, &p, pDict, globalAtom, &pSlot, &pAttrs)) {
             const uint32_t inlineCap = p.cell.header.aux;
-            if (slot >= inlineCap && slot - inlineCap >= p.overflowLen) return 0;
-            const uint32_t sv = ch_plain_slot(cage, &p, slot);
+            if (pSlot >= inlineCap && pSlot - inlineCap >= p.overflowLen) return 0;
+            const uint32_t sv = ch_plain_slot(cage, &p, pSlot);
             if (sv == CH_SV_EMPTY) return 0;
             const uint32_t holderShape = p.cell.header.extra;
             if (ch_sv_object_kind(cage, sv) != CH_CELL_ACCESSOR) {
-                if (recordCache) {
-                    if (slot < inlineCap) {
+                if (recordCache && pDict == NULL) {
+                    if (pSlot < inlineCap) {
                         if (hop == 1u) {
-                            ch_record_mega_get(vm, recvShape, globalAtom, CH_PIC_PROTO_INLINE, slot, firstProto, holderShape);
-                            if (ic != NULL) ch_record_pic(vm, ic, recvShape, CH_PIC_PROTO_INLINE, slot, firstProto);
-                        } else if (allChainPlainForCache && slot < 65535u) {
-                            const uint32_t packed = ((hop - 1u) << 16) | slot;
+                            ch_record_mega_get(vm, recvShape, globalAtom, CH_PIC_PROTO_INLINE, pSlot, firstProto, holderShape);
+                            if (ic != NULL) ch_record_pic(vm, ic, recvShape, CH_PIC_PROTO_INLINE, pSlot, firstProto);
+                        } else if (allChainPlainForCache && pSlot < 65535u) {
+                            const uint32_t packed = ((hop - 1u) << 16) | pSlot;
                             ch_record_mega_get(vm, recvShape, globalAtom, CH_PIC_PROTO_DEEP_INLINE, packed, firstProto, holderShape);
                             if (ic != NULL) ch_record_pic(vm, ic, recvShape, CH_PIC_PROTO_DEEP_INLINE, packed, firstProto);
                         }
                     } else if (allChainPlainForCache) {
-                        const uint32_t ovfIdx = slot - inlineCap;
+                        const uint32_t ovfIdx = pSlot - inlineCap;
                         if (ovfIdx < 65535u) {
                             const uint32_t packed = ((hop - 1u) << 16) | ovfIdx;
                             ch_record_mega_get(vm, recvShape, globalAtom, CH_PIC_PROTO_OVERFLOW, packed, firstProto, holderShape);
@@ -699,12 +753,12 @@ int ch_plain_get_prop_cached(
             memcpy(&acc, cage + (sv & ~7u), sizeof(acc));
             if (acc.fastGetterId != CH_NO_ACCESSOR_FN) return 0;
             if ((acc.header.aux & CH_ACC_AUX_JS_GETTER) != 0u) {
-                if (recordCache) {
-                    if (hop == 1u && slot < inlineCap) {
-                        ch_record_mega_get(vm, recvShape, globalAtom, CH_PIC_PROTO_SLOT_ACCESSOR, slot, firstProto, holderShape);
-                        if (ic != NULL) ch_record_pic(vm, ic, recvShape, CH_PIC_PROTO_SLOT_ACCESSOR, slot, firstProto);
-                    } else if (allChainPlainForCache && slot < 65535u) {
-                        const uint32_t packed = ((hop - 1u) << 16) | slot;
+                if (recordCache && pDict == NULL && recvDict == NULL) {
+                    if (hop == 1u && pSlot < inlineCap) {
+                        ch_record_mega_get(vm, recvShape, globalAtom, CH_PIC_PROTO_SLOT_ACCESSOR, pSlot, firstProto, holderShape);
+                        if (ic != NULL) ch_record_pic(vm, ic, recvShape, CH_PIC_PROTO_SLOT_ACCESSOR, pSlot, firstProto);
+                    } else if (allChainPlainForCache && pSlot < 65535u) {
+                        const uint32_t packed = ((hop - 1u) << 16) | pSlot;
                         ch_record_mega_get(vm, recvShape, globalAtom, CH_PIC_PROTO_DEEP_ACCESSOR, packed, firstProto, holderShape);
                     }
                 }
@@ -954,14 +1008,15 @@ int ch_plain_set_prop_cached(
     }
     uint8_t *const cage = vm->cageBase;
     ChPlainObject o;
-    if (!ch_plain_object_at(vm, off, &o) || (o.cell.header.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)) != 0u) return 0;
+    const ChDictShape *dict = NULL;
+    if (!ch_plain_or_dict_object_at(vm, off, &o, &dict) || (o.cell.header.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)) != 0u) return 0;
     const uint32_t oldShape = o.cell.header.extra;
     const uint32_t inlineCap = o.cell.header.aux;
     uint32_t sv;
-    const ChPropEntry *prop = ch_shape_find(vm->shapeStore, o.shape, globalAtom);
-    if (prop != NULL) {
-        const uint32_t slot = prop->slot;
-        if ((prop->attrs & CH_PROP_WRITABLE) == 0u || (isDefine && prop->attrs != CH_PROP_DEFAULT_ATTRS)) return 0;
+    uint32_t slot = 0u;
+    uint8_t attrs = 0u;
+    if (ch_plain_or_dict_find(vm, &o, dict, globalAtom, &slot, &attrs)) {
+        if ((attrs & CH_PROP_WRITABLE) == 0u || (isDefine && attrs != CH_PROP_DEFAULT_ATTRS)) return 0;
         if (slot >= inlineCap && slot - inlineCap >= o.overflowLen) return 0;
         if (ch_sv_object_kind(cage, ch_plain_slot(cage, &o, slot)) == CH_CELL_ACCESSOR) return 0;
         if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
@@ -971,7 +1026,7 @@ int ch_plain_set_prop_cached(
         memcpy(cage + holder + at, &sv, 4);
         ch_check_write_barrier(vm, holder, sv);
         if (recordCache) {
-            const int defaultAttrs = prop->attrs == CH_PROP_DEFAULT_ATTRS;
+            const int defaultAttrs = attrs == CH_PROP_DEFAULT_ATTRS;
             const int isInline = slot < inlineCap;
             const uint32_t kind = isInline ? CH_PIC_OWN_INLINE : CH_PIC_OWN_OVERFLOW;
             const uint32_t cacheSlot = isInline ? slot : slot - inlineCap;
@@ -980,31 +1035,33 @@ int ch_plain_set_prop_cached(
         }
         return 1;
     }
+    /* Adding a new property to a dictionary shape renews its id and may wrap/sweep: handle in Swift. */
+    if (dict != NULL) return 0;
     if ((o.cell.header.flags & CH_FLAG_NON_EXTENSIBLE) != 0u) return 0;
     if (!isDefine && !ch_chain_allows_add(vm, o.cell.proto, globalAtom)) return 0;
-    const uint32_t slot = o.shape->propCount;
+    const uint32_t newSlot = o.shape->propCount;
     const uint32_t newShape = ch_shape_with_property(vm->shapeStore, oldShape, globalAtom, CH_PROP_DEFAULT_ATTRS, 0, inlineCap);
     if (newShape == CH_SHAPE_NONE) return 0;
     const uint32_t savedNursery = vm->nurseryPtr;
     if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
-    if (!ch_add_slot(vm, &o, newShape, slot, sv)) {
+    if (!ch_add_slot(vm, &o, newShape, newSlot, sv)) {
         vm->nurseryPtr = savedNursery;
         return 0;
     }
     if (recordCache) {
         if (isDefine) {
-            if (slot < inlineCap) {
-                ch_record_mega_set(vm, oldShape, globalAtom, CH_PIC_ADD_INLINE, slot, newShape, 1, 0u);
-                if (ic != NULL) ch_record_pic(vm, ic, oldShape, CH_PIC_ADD_INLINE, slot, newShape);
+            if (newSlot < inlineCap) {
+                ch_record_mega_set(vm, oldShape, globalAtom, CH_PIC_ADD_INLINE, newSlot, newShape, 1, 0u);
+                if (ic != NULL) ch_record_pic(vm, ic, oldShape, CH_PIC_ADD_INLINE, newSlot, newShape);
             }
         } else {
-            if (slot < inlineCap && slot < 256u && newShape < (1u << 24)) {
-                const uint32_t packed = (newShape << 8) | slot;
+            if (newSlot < inlineCap && newSlot < 256u && newShape < (1u << 24)) {
+                const uint32_t packed = (newShape << 8) | newSlot;
                 if (o.cell.proto != 0u) ch_mark_proto_chain_in_pic(vm, o.cell.proto);
                 ch_record_mega_set(vm, oldShape, globalAtom, CH_PIC_ADD_INLINE_PROTO, packed, o.cell.proto, 1, 0u);
                 if (ic != NULL) ch_record_pic(vm, ic, oldShape, CH_PIC_ADD_INLINE_PROTO, packed, o.cell.proto);
-            } else if (slot >= inlineCap && (slot - inlineCap) < 0x10000u) {
-                const uint32_t ovfIdx = slot - inlineCap;
+            } else if (newSlot >= inlineCap && (newSlot - inlineCap) < 0x10000u) {
+                const uint32_t ovfIdx = newSlot - inlineCap;
                 if (o.cell.proto != 0u) ch_mark_proto_chain_in_pic(vm, o.cell.proto);
                 ch_record_mega_set(vm, oldShape, globalAtom, CH_PIC_ADD_OVERFLOW, (inlineCap << 16) | ovfIdx, newShape, 0, o.cell.proto);
             }
@@ -1021,14 +1078,16 @@ void ch_record_byval_get(ChVmState *vm, uint64_t objVal, uint64_t keyVal, uint32
     if (atom == 0u || !ch_is_string(keyVal)) return;
     ch_cache_ascii_inline_atom(vm->cageBase, keyVal, atom);
     ChPlainObject o;
-    if (!ch_plain_object(vm, objVal, &o)) return;
+    const ChDictShape *dict = NULL;
+    if (!ch_plain_or_dict_object(vm, objVal, &o, &dict)) return;
     const uint8_t *const cage = vm->cageBase;
     const uint32_t shapeId = o.cell.header.extra;
     uint64_t lo, hi, hi2, hi3;
     uint32_t len, cIdx;
     if (!ch_byval_pack_key(cage, keyVal, &lo, &hi, &hi2, &hi3, &len, &cIdx, shapeId)) return;
-    const ChPropEntry *prop = ch_shape_find(vm->shapeStore, o.shape, atom);
-    if (prop == NULL) {
+    uint32_t slot = 0u;
+    uint8_t attrs = 0u;
+    if (!ch_plain_or_dict_find(vm, &o, dict, atom, &slot, &attrs)) {
         uint32_t protoShape = 0u;
         if (o.cell.proto != 0u) {
             ChPlainObject p;
@@ -1043,7 +1102,6 @@ void ch_record_byval_get(ChVmState *vm, uint64_t objVal, uint64_t keyVal, uint32
         ch_byval_store(ch_ensure_byval_get(vm), cIdx, &entry);
         return;
     }
-    const uint32_t slot = prop->slot;
     const uint32_t inlineCap = o.cell.header.aux;
     if (slot >= inlineCap && slot - inlineCap >= o.overflowLen) return;
     const uint32_t sv = ch_plain_slot(cage, &o, slot);
@@ -1066,18 +1124,20 @@ void ch_record_byval_set(ChVmState *vm, uint32_t oldShape, uint64_t objVal, uint
         return;
     }
     ChPlainObject o;
-    if (!ch_plain_object_at(vm, off, &o) || (o.cell.header.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)) != 0u) return;
+    const ChDictShape *dict = NULL;
+    if (!ch_plain_or_dict_object_at(vm, off, &o, &dict) || (o.cell.header.flags & (CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)) != 0u) return;
     const uint32_t newShape = o.cell.header.extra;
     const int isNew = newShape != oldShape;
     if (isNew) {
+        if (dict != NULL || CH_SHAPE_IS_DICT(oldShape)) return;
         const ChShapeDesc *oldDesc = ch_shape_desc(vm->shapeStore, oldShape);
         if (oldDesc == NULL || oldDesc->special != 0u) return;
         if ((o.cell.header.flags & CH_FLAG_NON_EXTENSIBLE) != 0u) return;
         if (!ch_chain_allows_add(vm, o.cell.proto, atom)) return;
     }
-    const ChPropEntry *prop = ch_shape_find(vm->shapeStore, o.shape, atom);
-    if (prop == NULL || (prop->attrs & CH_PROP_WRITABLE) == 0u) return;
-    const uint32_t slot = prop->slot;
+    uint32_t slot = 0u;
+    uint8_t attrs = 0u;
+    if (!ch_plain_or_dict_find(vm, &o, dict, atom, &slot, &attrs) || (attrs & CH_PROP_WRITABLE) == 0u) return;
     const uint32_t inlineCap = o.cell.header.aux;
     if (slot >= inlineCap && slot - inlineCap >= o.overflowLen) return;
     const uint32_t sv = ch_plain_slot(vm->cageBase, &o, slot);
@@ -1125,10 +1185,13 @@ static void ch_ownkey_store(ChVmState *vm, uint32_t shapeId, uint64_t lo, uint64
 
 int ch_object_has_own_cold(ChVmState *vm, uint64_t objVal, uint64_t keyVal, uint64_t *out) {
     ChPlainObject o;
-    if (!ch_plain_object(vm, objVal, &o)) return 0;
+    const ChDictShape *dict = NULL;
+    if (!ch_plain_or_dict_object(vm, objVal, &o, &dict)) return 0;
     const uint32_t atom = ch_key_atom(vm, keyVal, 0);
     if (atom == 0u) return 0;
-    const int present = ch_shape_find(vm->shapeStore, o.shape, atom) != NULL;
+    uint32_t slot = 0u;
+    uint8_t attrs = 0u;
+    const int present = ch_plain_or_dict_find(vm, &o, dict, atom, &slot, &attrs);
     uint64_t lo, hi;
     uint32_t len;
     if (ch_ownkey_pack(vm->cageBase, keyVal, &lo, &hi, &len)) ch_ownkey_store(vm, o.cell.header.extra, lo, hi, len, present);
@@ -1138,20 +1201,23 @@ int ch_object_has_own_cold(ChVmState *vm, uint64_t objVal, uint64_t keyVal, uint
 
 int ch_object_has_property_cold(ChVmState *vm, uint64_t keyVal, uint64_t objVal, uint64_t *out) {
     ChPlainObject o;
-    if (!ch_plain_object(vm, objVal, &o)) return 0;
+    const ChDictShape *dict = NULL;
+    if (!ch_plain_or_dict_object(vm, objVal, &o, &dict)) return 0;
     const uint32_t atom = ch_key_atom(vm, keyVal, 0);
     if (atom == 0u) return 0;
     uint64_t lo, hi;
     uint32_t len;
     const int cacheable = ch_ownkey_pack(vm->cageBase, keyVal, &lo, &hi, &len);
     for (int depth = 0; depth < 16; depth++) {
-        const int present = ch_shape_find(vm->shapeStore, o.shape, atom) != NULL;
+        uint32_t slot = 0u;
+        uint8_t attrs = 0u;
+        const int present = ch_plain_or_dict_find(vm, &o, dict, atom, &slot, &attrs);
         if (cacheable) ch_ownkey_store(vm, o.cell.header.extra, lo, hi, len, present);
         if (present || o.cell.proto == 0u) {
             *out = present ? CH_ETAG_TRUE : CH_ETAG_FALSE;
             return 1;
         }
-        if (!ch_plain_object_at(vm, o.cell.proto, &o)) return 0;
+        if (!ch_plain_or_dict_object_at(vm, o.cell.proto, &o, &dict)) return 0;
     }
     return 0;
 }
@@ -1849,13 +1915,54 @@ static inline uint32_t ch_cached_keys(const ChVmState *vm, uint32_t shapeId) {
     return e->shape == shapeId ? e->keys : 0u;
 }
 
+static CH_NOINLINE int ch_list_keys_dict(const ChVmState *vm, const ChDictShape *dict, ChKeyList *list) {
+    if (dict->liveCount > CH_KEYS_MAX || dict->entryCount > 65535u) return 0;
+    const ChDictEntry *entries = dict->entries;
+    uint32_t index[CH_KEYS_MAX];
+    uint32_t indexes = 0u, count = 0u;
+    for (uint32_t i = 0u; i < dict->entryCount; i++) {
+        const uint32_t atom = entries[i].atom;
+        if (atom == CH_DICT_DEAD_ATOM || (entries[i].attrs & CH_PROP_ENUMERABLE) == 0u) continue;
+        const uint32_t kind = ch_name_kind(vm->atomStore, atom);
+        if (kind == CH_NAME_HELPER) return 0;
+        if (kind != CH_NAME_INDEX) continue;
+        const ChAtomMeta *m = &vm->atomStore->metas[atom];
+        const uint32_t value = ch_name_index(vm->atomStore->bytes + m->off, CH_ATOM_LEN(m));
+        uint32_t at = indexes++;
+        for (; at > 0u && index[at - 1u] > value; at--) {
+            index[at] = index[at - 1u];
+            list->entry[at] = list->entry[at - 1u];
+        }
+        index[at] = value;
+        list->entry[at] = (uint16_t)i;
+    }
+    count = indexes;
+    for (uint32_t i = 0u; i < dict->entryCount; i++) {
+        const uint32_t atom = entries[i].atom;
+        if (atom == CH_DICT_DEAD_ATOM || (entries[i].attrs & CH_PROP_ENUMERABLE) == 0u) continue;
+        const uint32_t kind = ch_name_kind(vm->atomStore, atom);
+        if (kind == CH_NAME_PLAIN || kind == CH_NAME_PROTO) list->entry[count++] = (uint16_t)i;
+    }
+    list->count = count;
+    list->inOrder = 0;
+    return 1;
+}
+
+static inline int ch_list_keys_any(const ChVmState *vm, uint32_t shapeId, const ChDictShape *dict, ChKeyList *list) {
+    if (dict != NULL) return ch_list_keys_dict(vm, dict, list);
+    return ch_list_keys(vm, shapeId, list);
+}
+
 /* Makes the array of the keys of a shape, and keeps it in objectKeysCache. Returns 0 when Swift must do it. */
-static CH_NOINLINE uint32_t ch_make_keys(ChVmState *vm, uint32_t shapeId) {
-    const ChShapeDesc *shape = ch_shape_at(vm->shapeStore, shapeId);
+static CH_NOINLINE uint32_t ch_make_keys(ChVmState *vm, uint32_t shapeId, const ChDictShape *dict) {
     ChKeyList list;
-    if (!ch_list_keys(vm, shapeId, &list)) return 0u;
+    if (!ch_list_keys_any(vm, shapeId, dict, &list)) return 0u;
+    const ChShapeDesc *shape = dict == NULL ? ch_shape_at(vm->shapeStore, shapeId) : NULL;
     size_t bytes = ch_list_bytes(list.count);
-    for (uint32_t k = 0; k < list.count; k++) bytes += ch_name_bytes(vm->atomStore, ch_key_entry(vm, shape, &list, k).atom);
+    for (uint32_t k = 0; k < list.count; k++) {
+        const uint32_t atom = dict != NULL ? dict->entries[list.entry[k]].atom : ch_key_entry(vm, shape, &list, k).atom;
+        bytes += ch_name_bytes(vm->atomStore, atom);
+    }
     uint32_t at = ch_take(vm, bytes);
     if (at == 0u) return 0u;
     uint32_t *slots;
@@ -1863,8 +1970,9 @@ static CH_NOINLINE uint32_t ch_make_keys(ChVmState *vm, uint32_t shapeId) {
     vm->cageBase[keys + offsetof(ChCellHeader, flags)] |= CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE;
     at += (uint32_t)ch_list_bytes(list.count);
     for (uint32_t k = 0; k < list.count; k++) {
+        const uint32_t atom = dict != NULL ? dict->entries[list.entry[k]].atom : ch_key_entry(vm, shape, &list, k).atom;
         slots[k] = at | CH_STAG_STRING;
-        at += (uint32_t)ch_put_name(vm, at, ch_key_entry(vm, shape, &list, k).atom);
+        at += (uint32_t)ch_put_name(vm, at, atom);
     }
     vm->objectKeysCache[CH_OBJECT_KEYS_INDEX(shapeId)] = (ChObjectKeysCacheEntry){shapeId, keys};
     return keys;
@@ -1879,9 +1987,10 @@ static inline const uint32_t *ch_list_slots(const ChVmState *vm, uint32_t array,
 
 int ch_object_keys(ChVmState *vm, uint64_t obj, uint64_t *out) {
     ChPlainObject o;
-    if (vm->gcStress != 0u || vm->arrayProto == 0u || !ch_plain_object(vm, obj, &o) || o.off == vm->globalObj) return 0;
+    const ChDictShape *dict = NULL;
+    if (vm->gcStress != 0u || vm->arrayProto == 0u || !ch_plain_or_dict_object(vm, obj, &o, &dict) || o.off == vm->globalObj) return 0;
     uint32_t keys = ch_cached_keys(vm, o.cell.header.extra);
-    if (keys == 0u) keys = ch_make_keys(vm, o.cell.header.extra);
+    if (keys == 0u) keys = ch_make_keys(vm, o.cell.header.extra, dict);
     if (keys == 0u) return 0;
     uint32_t count, *slots;
     const uint32_t *from = ch_list_slots(vm, keys, &count);
@@ -1894,9 +2003,10 @@ int ch_object_keys(ChVmState *vm, uint64_t obj, uint64_t *out) {
 
 int ch_object_values(ChVmState *vm, uint64_t obj, uint64_t *out) {
     ChPlainObject o;
+    const ChDictShape *dict = NULL;
     ChKeyList list;
-    if (vm->gcStress != 0u || vm->arrayProto == 0u || !ch_plain_object(vm, obj, &o) || o.off == vm->globalObj ||
-        !ch_list_keys(vm, o.cell.header.extra, &list)) {
+    if (vm->gcStress != 0u || vm->arrayProto == 0u || !ch_plain_or_dict_object(vm, obj, &o, &dict) || o.off == vm->globalObj ||
+        !ch_list_keys_any(vm, o.cell.header.extra, dict, &list)) {
         return 0;
     }
     uint8_t *const cage = vm->cageBase;
@@ -1907,7 +2017,8 @@ int ch_object_values(ChVmState *vm, uint64_t obj, uint64_t *out) {
     const uint32_t array = ch_put_list(vm, off, list.count, &slots);
     int copied = !list.inOrder || ch_copy_slots(cage, slots, &o, list.count);
     for (uint32_t k = 0; copied && !list.inOrder && k < list.count; k++) {
-        slots[k] = ch_plain_slot(cage, &o, ch_key_entry(vm, o.shape, &list, k).slot);
+        const uint32_t slot = dict != NULL ? dict->entries[list.entry[k]].slot : ch_key_entry(vm, o.shape, &list, k).slot;
+        slots[k] = ch_plain_slot(cage, &o, slot);
         copied = !ch_sv_is_special(cage, slots[k]);
         ch_unshare_boxed_double(cage, slots[k]);
     }
@@ -1931,14 +2042,15 @@ _Static_assert(sizeof(ChKeyValuePair) == 40u && offsetof(ChKeyValuePair, key) ==
 
 int ch_object_entries(ChVmState *vm, uint64_t obj, uint64_t *out) {
     ChPlainObject o;
+    const ChDictShape *dict = NULL;
     ChKeyList list;
-    if (vm->gcStress != 0u || vm->arrayProto == 0u || !ch_plain_object(vm, obj, &o) || o.off == vm->globalObj ||
-        !ch_list_keys(vm, o.cell.header.extra, &list)) {
+    if (vm->gcStress != 0u || vm->arrayProto == 0u || !ch_plain_or_dict_object(vm, obj, &o, &dict) || o.off == vm->globalObj ||
+        !ch_list_keys_any(vm, o.cell.header.extra, dict, &list)) {
         return 0;
     }
     uint8_t *const cage = vm->cageBase;
     uint32_t keys = ch_cached_keys(vm, o.cell.header.extra);
-    if (keys == 0u) keys = ch_make_keys(vm, o.cell.header.extra);
+    if (keys == 0u) keys = ch_make_keys(vm, o.cell.header.extra, dict);
     if (keys == 0u) return 0;
     const uint32_t n = list.count, savedNursery = vm->nurseryPtr;
     uint32_t count, *slots;
@@ -1956,7 +2068,8 @@ int ch_object_entries(ChVmState *vm, uint64_t obj, uint64_t *out) {
     int copied = !list.inOrder || ch_copy_slots(cage, slots, &o, n);
     for (uint32_t k = 0; copied && k < n; k++) {
         if (!list.inOrder) {
-            slots[k] = ch_plain_slot(cage, &o, ch_key_entry(vm, o.shape, &list, k).slot);
+            const uint32_t slot = dict != NULL ? dict->entries[list.entry[k]].slot : ch_key_entry(vm, o.shape, &list, k).slot;
+            slots[k] = ch_plain_slot(cage, &o, slot);
             copied = !ch_sv_is_special(cage, slots[k]);
             ch_unshare_boxed_double(cage, slots[k]);
         }
@@ -2001,7 +2114,7 @@ int ch_object_for_in_keys_cold(ChVmState *vm, uint64_t obj, uint64_t *out) {
         e.protoShapes[e.depth++] = p.cell.header.extra;
     }
     e.keys = ch_cached_keys(vm, e.shape);
-    if (e.keys == 0u) e.keys = ch_make_keys(vm, e.shape);
+    if (e.keys == 0u) e.keys = ch_make_keys(vm, e.shape, NULL);
     if (e.keys == 0u) return 0;
     if ((e.shape & CH_FOR_IN_ARRAY_LEN_BIT) == 0u) vm->forInCache[CH_FOR_IN_CACHE_INDEX(e.shape, o.cell.proto)] = e;
     *out = CH_PTAG_OBJECT | (uint64_t)e.keys;
@@ -2314,4 +2427,331 @@ int ch_string_at_c(ChVmState *vm, uint64_t strVal, uint64_t posVal, uint64_t *ou
         return 1;
     }
     return ch_alloc_utf16_unit_str(vm, units[k], outVal);
+}
+
+/* ---- JSI batched object creation and property installation fast paths ---- */
+
+#define CH_BATCH_STACK_MAX 128u
+#define CH_BATCH_MAX_INLINE_CAP 64u
+
+uint32_t ch_shape_add_batch_jsi(
+    ChShapeStore *store,
+    uint32_t startShape,
+    uint16_t inlineCap,
+    const ChJsiPropSpec *specs,
+    uint32_t specCount,
+    uint32_t *outFirstSlot
+) {
+    if (specs == NULL || specCount == 0u) {
+        return ch_shape_add_batch(store, startShape, inlineCap, NULL, 0u, outFirstSlot);
+    }
+    ChBatchShapeEntry stackBuf[CH_BATCH_STACK_MAX];
+    ChBatchShapeEntry *entries = stackBuf;
+    uint32_t eagerCount = 0u;
+    if (specCount > CH_BATCH_STACK_MAX) {
+        entries = (ChBatchShapeEntry *)malloc((size_t)specCount * sizeof(ChBatchShapeEntry));
+        if (entries == NULL) return CH_SHAPE_NONE;
+    }
+    for (uint32_t i = 0u; i < specCount; i++) {
+        const uint8_t kind = specs[i].kind;
+        if (kind == (uint8_t)CH_JSI_PROP_LAZY) continue;
+        const uint8_t isAcc = (kind == (uint8_t)CH_JSI_PROP_ACCESSOR) ? 1u : 0u;
+        const uint8_t attrBits = isAcc ? (uint8_t)(specs[i].attrs & 0x06u) : (uint8_t)(specs[i].attrs & 0x07u);
+        entries[eagerCount++] = (ChBatchShapeEntry){ specs[i].atomId, attrBits, isAcc, 0u };
+    }
+    const uint32_t target = ch_shape_add_batch(store, startShape, inlineCap, entries, eagerCount, outFirstSlot);
+    if (entries != stackBuf) free(entries);
+    return target;
+}
+
+int ch_jsi_create_object_with_values(
+    ChVmState *vm,
+    uint64_t protoRaw,
+    const ChJsiPropSpec *specs,
+    uint32_t count,
+    uint64_t *outObj
+) {
+    if (__builtin_expect(vm->hostCallFastEnabled == 0u || vm->gcStress != 0u || vm->padFast != 1u ||
+                         count > CH_BATCH_STACK_MAX, 0)) {
+        return 0;
+    }
+    uint32_t protoOff = 0u;
+    int protoIsClosure = 0;
+    if (protoRaw == CH_ETAG_UNDEFINED) {
+        protoOff = vm->objectProto;
+        if (__builtin_expect(protoOff == 0u, 0)) return 0;
+    } else if (protoRaw == CH_ETAG_NULL) {
+        protoOff = 0u;
+    } else if (ch_is_object(protoRaw)) {
+        protoOff = ch_as_ptr(protoRaw);
+        if (__builtin_expect(protoOff == 0u, 0)) return 0;
+    } else if (ch_is_closure(protoRaw)) {
+        protoOff = ch_as_ptr(protoRaw);
+        if (__builtin_expect(protoOff == 0u, 0)) return 0;
+        protoIsClosure = 1;
+    } else {
+        return 0;
+    }
+
+    ChBatchShapeEntry entries[CH_BATCH_STACK_MAX];
+    uint32_t packedSv[CH_BATCH_STACK_MAX];
+    uint32_t boxedNeeded = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        if (__builtin_expect(specs[i].kind != (uint8_t)CH_JSI_PROP_VALUE, 0)) return 0;
+        entries[i] = (ChBatchShapeEntry){ specs[i].atomId, (uint8_t)(specs[i].attrs & 0x07u), 0u, 0u };
+        uint32_t sv = 0u;
+        if (ch_try_pack_sv_noalloc(specs[i].valueRaw, &sv)) {
+            packedSv[i] = sv;
+        } else if (specs[i].valueRaw < CH_FIRST_TAG_BITS) {
+            packedSv[i] = CH_SV_EMPTY;
+            boxedNeeded++;
+        } else {
+            return 0;
+        }
+    }
+
+    const uint32_t inlineCap = count < 4u ? 4u : (count > CH_BATCH_MAX_INLINE_CAP ? CH_BATCH_MAX_INLINE_CAP : count);
+    const uint32_t objBytes = (uint32_t)((sizeof(ChObjectCell) + (size_t)inlineCap * 4u + 7u) & ~(size_t)7u);
+    const uint32_t ovfLen = count > inlineCap ? (count - inlineCap) : 0u;
+    const uint32_t ovfCap = ovfLen > 0u ? (ovfLen < 8u ? 8u : ovfLen) : 0u;
+    const uint32_t ovfBytes = ovfCap > 0u
+        ? (uint32_t)((sizeof(ChSmallValueArrayCell) + (size_t)ovfCap * 4u + 7u) & ~(size_t)7u)
+        : 0u;
+    const uint32_t boxBytes = boxedNeeded * (uint32_t)((sizeof(ChBoxedDoubleCell) + 7u) & ~(size_t)7u);
+    const uint32_t totalBytes = objBytes + ovfBytes + boxBytes;
+    const uint32_t cur = vm->nurseryPtr;
+    const uint32_t next = cur + totalBytes;
+    if (__builtin_expect(next > vm->nurseryEnd || next < cur, 0)) return 0;
+
+    uint32_t firstSlot = 0u;
+    const uint32_t targetShape = count > 0u
+        ? ch_shape_add_batch(vm->shapeStore, 0u, (uint16_t)inlineCap, entries, count, &firstSlot)
+        : 0u;
+    if (__builtin_expect(count > 0u && targetShape == CH_SHAPE_NONE, 0)) return 0;
+
+    vm->nurseryPtr = next;
+    uint8_t *const cage = vm->cageBase;
+    const uint8_t allocFlags = vm->allocFlags;
+    const uint32_t objOff = cur;
+    const uint32_t ovfOff = ovfCap > 0u ? (cur + objBytes) : 0u;
+    uint32_t boxCur = cur + objBytes + ovfBytes;
+
+    ChObjectCell oc = {
+        { CH_CELL_OBJECT, allocFlags, (uint16_t)inlineCap, targetShape },
+        ovfOff,
+        protoOff
+    };
+    memcpy(cage + objOff, &oc, sizeof(oc));
+
+    if (ovfOff != 0u) {
+        ChSmallValueArrayCell sa = {
+            { CH_CELL_SV_ARRAY, allocFlags, 0u, ovfCap },
+            ovfLen,
+            0u
+        };
+        memcpy(cage + ovfOff, &sa, sizeof(sa));
+    }
+
+    const uint32_t inlineWrite = count < inlineCap ? count : inlineCap;
+    uint8_t *const inlineSlots = cage + objOff + sizeof(ChObjectCell);
+    for (uint32_t i = 0u; i < inlineWrite; i++) {
+        uint32_t sv = packedSv[i];
+        if (sv == CH_SV_EMPTY) {
+            ChCellHeader bh = { CH_CELL_BOXED_DOUBLE, (uint8_t)(CH_FLAG_BOXED_OWNED | allocFlags), 0u, 0u };
+            memcpy(cage + boxCur, &bh, sizeof(bh));
+            memcpy(cage + boxCur + 8u, &specs[i].valueRaw, 8u);
+            sv = boxCur | CH_STAG_BOXED_DOUBLE;
+            boxCur += 16u;
+        }
+        memcpy(inlineSlots + (size_t)i * 4u, &sv, 4u);
+    }
+    for (uint32_t i = inlineWrite; i < inlineCap; i++) {
+        const uint32_t undef = CH_SV_UNDEFINED;
+        memcpy(inlineSlots + (size_t)i * 4u, &undef, 4u);
+    }
+
+    if (ovfOff != 0u) {
+        uint8_t *const ovfSlots = cage + ovfOff + sizeof(ChSmallValueArrayCell);
+        for (uint32_t i = 0u; i < ovfLen; i++) {
+            const uint32_t si = inlineCap + i;
+            uint32_t sv = packedSv[si];
+            if (sv == CH_SV_EMPTY) {
+                ChCellHeader bh = { CH_CELL_BOXED_DOUBLE, (uint8_t)(CH_FLAG_BOXED_OWNED | allocFlags), 0u, 0u };
+                memcpy(cage + boxCur, &bh, sizeof(bh));
+                memcpy(cage + boxCur + 8u, &specs[si].valueRaw, 8u);
+                sv = boxCur | CH_STAG_BOXED_DOUBLE;
+                boxCur += 16u;
+            }
+            memcpy(ovfSlots + (size_t)i * 4u, &sv, 4u);
+        }
+        for (uint32_t i = ovfLen; i < ovfCap; i++) {
+            const uint32_t undef = CH_SV_UNDEFINED;
+            memcpy(ovfSlots + (size_t)i * 4u, &undef, 4u);
+        }
+    }
+
+    if (__builtin_expect((allocFlags & CH_FLAG_OLD_GEN) != 0u, 0)) {
+        if (protoOff != 0u) {
+            ch_check_write_barrier(vm, objOff, protoOff | (protoIsClosure ? CH_STAG_CLOSURE : CH_STAG_OBJECT));
+        }
+        if (ovfOff != 0u) {
+            ch_check_write_barrier(vm, objOff, ovfOff | CH_STAG_OBJECT);
+        }
+        for (uint32_t i = 0u; i < inlineWrite; i++) {
+            uint32_t sv = 0u;
+            memcpy(&sv, inlineSlots + (size_t)i * 4u, 4u);
+            ch_check_write_barrier(vm, objOff, sv);
+        }
+        if (ovfOff != 0u) {
+            uint8_t *const ovfSlots = cage + ovfOff + sizeof(ChSmallValueArrayCell);
+            for (uint32_t i = 0u; i < ovfLen; i++) {
+                uint32_t sv = 0u;
+                memcpy(&sv, ovfSlots + (size_t)i * 4u, 4u);
+                ch_check_write_barrier(vm, ovfOff, sv);
+            }
+        }
+    }
+
+    *outObj = CH_PTAG_OBJECT | (uint64_t)objOff;
+    return 1;
+}
+
+int ch_jsi_define_value_properties(
+    ChVmState *vm,
+    uint64_t objRaw,
+    const ChJsiPropSpec *specs,
+    uint32_t count
+) {
+    if (__builtin_expect(vm->hostCallFastEnabled == 0u || vm->gcStress != 0u || vm->padFast != 1u ||
+                         count > CH_BATCH_STACK_MAX || !ch_is_object(objRaw), 0)) {
+        return 0;
+    }
+    const uint32_t objOff = ch_as_ptr(objRaw);
+    if (__builtin_expect(objOff == 0u || objOff == vm->regexpProto, 0)) return 0;
+
+    uint8_t *const cage = vm->cageBase;
+    ChObjectCell oc;
+    memcpy(&oc, cage + objOff, sizeof(oc));
+    if (__builtin_expect(oc.header.kind != CH_CELL_OBJECT ||
+                         (oc.header.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_FROZEN | CH_FLAG_PROTO_HOLDER)) != 0u, 0)) {
+        return 0;
+    }
+    if (count == 0u) return 1;
+
+    const uint32_t startShape = oc.header.extra;
+    const uint32_t inlineCap = oc.header.aux;
+    const ChShapeDesc *startDesc = ch_shape_desc(vm->shapeStore, startShape);
+    if (__builtin_expect(startDesc == NULL || startDesc->special != 0u ||
+                         startDesc->propCount != startDesc->tableCount, 0)) {
+        return 0;
+    }
+
+    ChBatchShapeEntry entries[CH_BATCH_STACK_MAX];
+    uint32_t packedSv[CH_BATCH_STACK_MAX];
+    uint32_t boxedNeeded = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        if (__builtin_expect(specs[i].kind != (uint8_t)CH_JSI_PROP_VALUE, 0)) return 0;
+        entries[i] = (ChBatchShapeEntry){ specs[i].atomId, (uint8_t)(specs[i].attrs & 0x07u), 0u, 0u };
+        uint32_t sv = 0u;
+        if (ch_try_pack_sv_noalloc(specs[i].valueRaw, &sv)) {
+            packedSv[i] = sv;
+        } else if (specs[i].valueRaw < CH_FIRST_TAG_BITS) {
+            packedSv[i] = CH_SV_EMPTY;
+            boxedNeeded++;
+        } else {
+            return 0;
+        }
+    }
+
+    const uint32_t existingCount = startDesc->propCount;
+    const uint32_t totalCount = existingCount + count;
+    const uint32_t neededOvf = totalCount > inlineCap ? (totalCount - inlineCap) : 0u;
+    uint32_t ovfOff = oc.overflow;
+    uint32_t oldOvfCap = 0u;
+    uint32_t oldOvfLen = 0u;
+    if (ovfOff != 0u) {
+        ChSmallValueArrayCell oldSa;
+        memcpy(&oldSa, cage + ovfOff, sizeof(oldSa));
+        oldOvfCap = oldSa.header.extra;
+        oldOvfLen = oldSa.len;
+    }
+    const int needGrowOvf = neededOvf > oldOvfCap;
+    const uint32_t newOvfCap = needGrowOvf
+        ? ((oldOvfCap * 2u > neededOvf ? oldOvfCap * 2u : neededOvf) < 8u
+            ? 8u
+            : (oldOvfCap * 2u > neededOvf ? oldOvfCap * 2u : neededOvf))
+        : oldOvfCap;
+    const uint32_t ovfBytes = needGrowOvf
+        ? (uint32_t)((sizeof(ChSmallValueArrayCell) + (size_t)newOvfCap * 4u + 7u) & ~(size_t)7u)
+        : 0u;
+    const uint32_t boxBytes = boxedNeeded * (uint32_t)((sizeof(ChBoxedDoubleCell) + 7u) & ~(size_t)7u);
+    const uint32_t totalBytes = ovfBytes + boxBytes;
+    const uint32_t cur = vm->nurseryPtr;
+    const uint32_t next = cur + totalBytes;
+    if (__builtin_expect(next > vm->nurseryEnd || next < cur, 0)) return 0;
+
+    uint32_t firstSlot = 0u;
+    const uint32_t targetShape = ch_shape_add_batch(
+        vm->shapeStore, startShape, (uint16_t)inlineCap, entries, count, &firstSlot
+    );
+    if (__builtin_expect(targetShape == CH_SHAPE_NONE, 0)) return 0;
+
+    vm->nurseryPtr = next;
+    const uint8_t allocFlags = vm->allocFlags;
+    uint32_t boxCur = cur + ovfBytes;
+
+    if (needGrowOvf) {
+        const uint32_t newOvfOff = cur;
+        ChSmallValueArrayCell newSa = {
+            { CH_CELL_SV_ARRAY, allocFlags, 0u, newOvfCap },
+            neededOvf,
+            0u
+        };
+        memcpy(cage + newOvfOff, &newSa, sizeof(newSa));
+        uint8_t *const dstSlots = cage + newOvfOff + sizeof(ChSmallValueArrayCell);
+        if (oldOvfLen > 0u) {
+            memcpy(dstSlots, cage + ovfOff + sizeof(ChSmallValueArrayCell), (size_t)oldOvfLen * 4u);
+            if (__builtin_expect((allocFlags & CH_FLAG_OLD_GEN) != 0u, 0)) {
+                for (uint32_t i = 0u; i < oldOvfLen; i++) {
+                    uint32_t sv = 0u;
+                    memcpy(&sv, dstSlots + (size_t)i * 4u, 4u);
+                    ch_check_write_barrier(vm, newOvfOff, sv);
+                }
+            }
+        }
+        for (uint32_t i = oldOvfLen; i < newOvfCap; i++) {
+            const uint32_t undef = CH_SV_UNDEFINED;
+            memcpy(dstSlots + (size_t)i * 4u, &undef, 4u);
+        }
+        ovfOff = newOvfOff;
+        memcpy(cage + objOff + offsetof(ChObjectCell, overflow), &ovfOff, 4u);
+        ch_check_write_barrier(vm, objOff, ovfOff | CH_STAG_OBJECT);
+    } else if (neededOvf > oldOvfLen && ovfOff != 0u) {
+        memcpy(cage + ovfOff + offsetof(ChSmallValueArrayCell, len), &neededOvf, 4u);
+    }
+
+    uint8_t *const inlineSlots = cage + objOff + sizeof(ChObjectCell);
+    uint8_t *const ovfSlots = ovfOff != 0u ? (cage + ovfOff + sizeof(ChSmallValueArrayCell)) : NULL;
+    for (uint32_t i = 0u; i < count; i++) {
+        uint32_t sv = packedSv[i];
+        if (sv == CH_SV_EMPTY) {
+            ChCellHeader bh = { CH_CELL_BOXED_DOUBLE, (uint8_t)(CH_FLAG_BOXED_OWNED | allocFlags), 0u, 0u };
+            memcpy(cage + boxCur, &bh, sizeof(bh));
+            memcpy(cage + boxCur + 8u, &specs[i].valueRaw, 8u);
+            sv = boxCur | CH_STAG_BOXED_DOUBLE;
+            boxCur += 16u;
+        }
+        const uint32_t slot = firstSlot + i;
+        if (slot < inlineCap) {
+            memcpy(inlineSlots + (size_t)slot * 4u, &sv, 4u);
+            ch_check_write_barrier(vm, objOff, sv);
+        } else {
+            const uint32_t ovfIdx = slot - inlineCap;
+            memcpy(ovfSlots + (size_t)ovfIdx * 4u, &sv, 4u);
+            ch_check_write_barrier(vm, ovfOff, sv);
+        }
+    }
+
+    memcpy(cage + objOff + offsetof(ChCellHeader, extra), &targetShape, 4u);
+    return 1;
 }

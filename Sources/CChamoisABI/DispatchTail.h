@@ -1276,9 +1276,18 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
             CH_TC_DISPATCH();
         }
         const uint32_t globalAtom = ch_module_atom(vm, fm, atomId);
-        const int wasFull = (ic != NULL && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0 &&
-                             (ic->entries[3].kindEpoch & 0xffu) != CH_PIC_EMPTY &&
-                             (ic->entries[3].kindEpoch >> 8) == vm->picEpoch);
+        int wasFull = (ic != NULL && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0 &&
+                       (ic->entries[3].kindEpoch & 0xffu) != CH_PIC_EMPTY &&
+                       (ic->entries[3].kindEpoch >> 8) == vm->picEpoch);
+        if (!wasFull && ic != NULL && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0 &&
+            ic->entries[0].shapeId == 0u && ch_is_object(obj)) {
+            const uint32_t _off = ch_as_ptr(obj);
+            if (_off != 0u && cage[_off] == CH_CELL_OBJECT) {
+                uint32_t _sh = 0u;
+                memcpy(&_sh, cage + _off + offsetof(ChCellHeader, extra), 4);
+                if (CH_SHAPE_IS_DICT(_sh)) wasFull = 1;
+            }
+        }
         const int mhit = ch_mega_get_fast(vm, cage, obj, globalAtom, &out, ic);
         if (mhit == 1) {
             if (wasFull && ch_is_object(obj) && globalAtom != 0u) {

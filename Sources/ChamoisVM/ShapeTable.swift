@@ -328,6 +328,13 @@ public struct PropAttrs: OptionSet, Hashable, Sendable {
     public static let builtinMeta: PropAttrs   = [.configurable]
 }
 
+extension ChBatchShapeEntry {
+    @inline(__always)
+    public init(atom: UInt32, attrs: UInt8, isAccessor: Bool) {
+        self.init(atom: atom, attrs: attrs, isAccessor: isAccessor ? 1 : 0, pad: 0)
+    }
+}
+
 /// Hidden-class shape descriptor for O(1) inline slot indexing and 4-entry PIC caching.
 public final class ShapeTable {
     /// One shape: 32 bytes without references. The C struct has the comments of the fields.
@@ -402,223 +409,43 @@ public final class ShapeTable {
         shapeId &- dictionaryBase < dictionaryEnd &- dictionaryBase
     }
 
-    fileprivate struct DictEntry {
-        var atom: UInt32
-        var slot: UInt32
-        var attrs: UInt8
-    }
-
-    /// The properties of one dictionary object. Entries stay in insertion order. A deleted entry
-    /// stays in place with `atom == deadAtom` until the next compaction, and its slot goes to
-    /// `freeSlots` for the next add.
-    fileprivate final class DictionaryShape {
-        static let deadAtom = UInt32.max
-        var entries: [DictEntry] = []
-        /// Open-addressed index: `entryIdx + 1`, 0 = empty. A power of two.
-        var buckets: [UInt32] = [UInt32](repeating: 0, count: 16)
-        var liveCount = 0
-        /// The number of slots that the object has (used and free).
-        var slotCount: UInt32 = 0
-        var freeSlots: [UInt32] = []
-        var nonDefaultAttrCount = 0
-        var hasSymPrim = false
-        var hasLazyProps = false
-        /// The shape id now. 0 while the table gives it a new id.
-        var id: UInt32 = 0
-        /// The id before the last change, or 0. It stays valid until the next change, because
-        /// the object header gets the new id some time after the change.
-        var prevId: UInt32 = 0
-        /// Set by `markDictionaryLive` during a sweep.
-        var marked = false
-        /// In `pinnedDictionaries`: a sweep keeps the shape.
-        var pinned = false
-        /// Cached compacted entry lists (invalidated on any add/delete/attr change).
-        var cachedAllEntries: [(atomId: UInt32, slot: UInt32)]? = nil
-        var cachedEnumEntries: [(atomId: UInt32, slot: UInt32)]? = nil
-        var cachedEnumAttrs: [UInt8]? = nil
-
-        init() {}
-
-        @inline(__always)
-        func invalidateEntryCache() {
-            cachedAllEntries = nil
-            cachedEnumEntries = nil
-            cachedEnumAttrs = nil
-        }
-
-        func allEntries() -> [(atomId: UInt32, slot: UInt32)] {
-            if let cached = cachedAllEntries { return cached }
-            var out: [(atomId: UInt32, slot: UInt32)] = []
-            out.reserveCapacity(liveCount)
-            for e in entries where e.atom != Self.deadAtom {
-                out.append((e.atom, e.slot))
-            }
-            cachedAllEntries = out
-            return out
-        }
-
-        func enumerableEntries() -> [(atomId: UInt32, slot: UInt32)] {
-            if let cached = cachedEnumEntries { return cached }
-            var out: [(atomId: UInt32, slot: UInt32)] = []
-            var attrs: [UInt8] = []
-            out.reserveCapacity(liveCount)
-            attrs.reserveCapacity(liveCount)
-            for e in entries where e.atom != Self.deadAtom && (e.attrs & PropAttrs.enumerable.rawValue) != 0 {
-                out.append((e.atom, e.slot))
-                attrs.append(e.attrs)
-            }
-            cachedEnumEntries = out
-            cachedEnumAttrs = attrs
-            return out
-        }
-
-        func copy() -> DictionaryShape {
-            let c = DictionaryShape()
-            c.entries = entries
-            c.buckets = buckets
-            c.liveCount = liveCount
-            c.slotCount = slotCount
-            c.freeSlots = freeSlots
-            c.nonDefaultAttrCount = nonDefaultAttrCount
-            c.hasSymPrim = hasSymPrim
-            c.hasLazyProps = hasLazyProps
-            c.id = id
-            c.prevId = prevId
-            return c
-        }
-
-        @inline(__always)
-        private static func hashAtom(_ atom: UInt32) -> Int {
-            Int(atom &* 2654435761)
-        }
-
-        @inline(__always)
-        func find(_ atom: UInt32) -> Int? {
-            let mask = buckets.count - 1
-            var h = Self.hashAtom(atom) & mask
-            while true {
-                let b = buckets[h]
-                if b == 0 { return nil }
-                if entries[Int(b - 1)].atom == atom { return Int(b - 1) }
-                h = (h + 1) & mask
-            }
-        }
-
-        func rebuildIndex(minBuckets: Int) {
-            var cap = 16
-            while cap < minBuckets { cap <<= 1 }
-            buckets = [UInt32](repeating: 0, count: cap)
-            let mask = cap - 1
-            for i in 0..<entries.count where entries[i].atom != Self.deadAtom {
-                var h = Self.hashAtom(entries[i].atom) & mask
-                while buckets[h] != 0 { h = (h + 1) & mask }
-                buckets[h] = UInt32(i + 1)
-            }
-        }
-
-        /// Appends a live entry. A dead entry keeps its bucket until the index is built again,
-        /// so the load counts the dead entries too.
-        func append(_ e: DictEntry) {
-            invalidateEntryCache()
-            entries.append(e)
-            liveCount += 1
-            if e.attrs != PropAttrs.defaultData.rawValue { nonDefaultAttrCount += 1 }
-            if entries.count * 10 >= buckets.count * 7 {
-                let dead = entries.count - liveCount
-                if dead * 2 > entries.count {
-                    entries.removeAll { $0.atom == Self.deadAtom }
-                }
-                rebuildIndex(minBuckets: max(entries.count * 2, 16))
-            } else {
-                let mask = buckets.count - 1
-                var h = Self.hashAtom(e.atom) & mask
-                while buckets[h] != 0 { h = (h + 1) & mask }
-                buckets[h] = UInt32(entries.count)
-            }
-        }
-
-        func remove(at i: Int) {
-            invalidateEntryCache()
-            let e = entries[i]
-            if e.attrs != PropAttrs.defaultData.rawValue { nonDefaultAttrCount -= 1 }
-            entries[i].atom = Self.deadAtom
-            liveCount -= 1
-            freeSlots.append(e.slot)
-            let dead = entries.count - liveCount
-            if dead > 32 && dead > liveCount {
-                entries.removeAll { $0.atom == Self.deadAtom }
-                rebuildIndex(minBuckets: max(entries.count * 2, 16))
-            }
-        }
-
-        /// Adds `atomId`, in a free slot when there is one. The caller makes sure that the shape
-        /// does not have `atomId`.
-        func insert(atom: UInt32, attrs: UInt8) -> UInt32 {
-            let slot: UInt32
-            if let free = freeSlots.popLast() {
-                slot = free
-            } else {
-                slot = slotCount
-                slotCount += 1
-            }
-            append(DictEntry(atom: atom, slot: slot, attrs: attrs))
-            return slot
-        }
-    }
-
     /// Cached shape transitions for `Object.freeze` on plain accessor-free shared shapes.
     private var freezeTransitions: [UInt32: UInt32] = [:]
 
-    /// The dictionary shapes, at index `id & (count - 1)`. The table gives out only ids whose
-    /// index is free, so a lookup is one load. A shape is in the table one time for `id` and one
-    /// time for `prevId`. The count is a power of two.
-    private var dictSlots: [DictionaryShape?] = [DictionaryShape?](repeating: nil, count: 64)
-    /// The number of ids in `dictSlots` (`id` and `prevId` of each shape).
-    private var dictIdsInUse = 0
-    private var nextDictId: UInt32 = ShapeTable.dictionaryBase
-
     /// The number of dictionary shapes that objects can have now.
-    public private(set) var dictionaryCount = 0
+    public var dictionaryCount: Int { Int(store.pointee.dictCount) }
     /// The value of `dictionaryCount` after the last sweep.
-    public private(set) var dictionaryCountAfterSweep = 0
+    public var dictionaryCountAfterSweep: Int { Int(store.pointee.dictCountAfterSweep) }
     /// One past the last id that the table gives out. Tests make the range small.
-    public var dictionaryIdLimit: UInt32 = ShapeTable.dictionaryEnd
+    public var dictionaryIdLimit: UInt32 {
+        get { store.pointee.dictIdLimit }
+        set { store.pointee.dictIdLimit = newValue }
+    }
     /// The number of times that the ids started again at `dictionaryBase`.
-    public private(set) var dictionaryIdWraps = 0
+    public var dictionaryIdWraps: Int { Int(store.pointee.dictIdWraps) }
     /// Called before the table gives out an id for a second time. The receiver must remove all
     /// the dictionary shape ids from its caches: an old cache entry must not match the new owner
     /// of an id.
     // @ref LLP 0003#dictionary-shapes -- all caches drop dictionary ids before an id is used again
     public var onDictionaryIdWrap: (() -> Void)?
-    /// The dictionary shape that the table made or changed last. Its object possibly does not
-    /// have the id yet (the caller writes the header after it grows the slot storage, and that
-    /// allocation can run a GC), so a sweep keeps the shape.
-    private var lastTouchedDictionary: DictionaryShape?
-    /// Dictionary shapes that a sweep keeps: the shapes of objects that JSON.parse has not
-    /// completed yet. The parser keeps their ids in C locals.
-    private var pinnedDictionaries: [DictionaryShape] = []
-    /// True while a major or incremental GC sweep of dictionary shapes is in progress.
-    /// Any dictionary shape created or mutated during the sweep is marked live immediately.
-    private var dictionarySweepActive = false
     /// Called when the table has many more dictionary shapes than after the last sweep. The
     /// receiver starts a major GC soon: only a sweep releases the shapes of dead objects.
     public var onDictionarySweepWanted: (() -> Void)?
-    private var dictionarySweepWanted = false
     /// The table asks for a sweep when it has more dictionary shapes than this, and more than
     /// two times the number after the last sweep.
-    public var dictionarySweepMinimum = 4096
-
-    @inline(__always)
-    private func dictionaryOrNil(_ shapeId: UInt32) -> DictionaryShape? {
-        guard let d = dictSlots[Int(shapeId) & (dictSlots.count - 1)], d.id == shapeId || d.prevId == shapeId else {
-            return nil
-        }
-        return d
+    public var dictionarySweepMinimum: Int {
+        get { Int(store.pointee.dictSweepMinimum) }
+        set { store.pointee.dictSweepMinimum = UInt32(max(0, newValue)) }
     }
 
     @inline(__always)
-    private func dictionary(_ shapeId: UInt32) -> DictionaryShape {
-        guard let d = dictionaryOrNil(shapeId) else {
+    private func dictionaryOrNil(_ shapeId: UInt32) -> UnsafeMutablePointer<ChDictShape>? {
+        ch_shape_dict(store, shapeId)
+    }
+
+    @inline(__always)
+    private func dictionary(_ shapeId: UInt32) -> UnsafeMutablePointer<ChDictShape> {
+        guard let d = ch_shape_dict(store, shapeId) else {
             preconditionFailure("no object has the dictionary shape \(shapeId)")
         }
         return d
@@ -628,103 +455,6 @@ public final class ShapeTable {
     public func isValidShapeId(_ shapeId: UInt32) -> Bool {
         if Self.isDictionary(shapeId) { return dictionaryOrNil(shapeId) != nil }
         return Int(shapeId) < shapes.count
-    }
-
-    private func growDictSlots() {
-        let old = dictSlots
-        let oldMask = old.count - 1
-        precondition(old.count < Int(dictionaryIdLimit &- Self.dictionaryBase), "too many dictionary objects")
-        let newMask = old.count * 2 - 1
-        dictSlots = [DictionaryShape?](repeating: nil, count: old.count * 2)
-        for i in 0..<old.count {
-            guard let d = old[i] else { continue }
-            if d.id != 0 && Int(d.id) & oldMask == i { dictSlots[Int(d.id) & newMask] = d }
-            if d.prevId != 0 && Int(d.prevId) & oldMask == i { dictSlots[Int(d.prevId) & newMask] = d }
-        }
-    }
-
-    /// Gives `d` an id that no cache can have: the ids go up, and `onDictionaryIdWrap` clears
-    /// the caches before the ids start again.
-    private func assignDictionaryId(_ d: DictionaryShape) {
-        if (dictIdsInUse + 1) * 2 > dictSlots.count { growDictSlots() }
-        let mask = dictSlots.count - 1
-        while true {
-            if nextDictId >= dictionaryIdLimit {
-                nextDictId = Self.dictionaryBase
-                dictionaryIdWraps += 1
-                memset(slotKeys, 0, Self.cacheSize * MemoryLayout<UInt64>.stride)
-                onDictionaryIdWrap?()
-            }
-            let id = nextDictId
-            nextDictId &+= 1
-            if dictSlots[Int(id) & mask] == nil {
-                dictSlots[Int(id) & mask] = d
-                dictIdsInUse += 1
-                d.id = id
-                return
-            }
-        }
-    }
-
-    private func releaseDictionaryId(_ id: UInt32) {
-        guard id != 0 else { return }
-        dictSlots[Int(id) & (dictSlots.count - 1)] = nil
-        dictIdsInUse -= 1
-    }
-
-    /// Gives a changed dictionary shape its new id. `shapeId` is the id that the object has
-    /// now. It stays valid as `prevId`, because the caller writes the new id to the object
-    /// header later, possibly after a GC.
-    private func renewDictionaryId(_ d: DictionaryShape, from shapeId: UInt32) -> UInt32 {
-        // Usually `shapeId` is `d.id`. It is `d.prevId` when the object did not get the id of
-        // the change before (an allocation failed between the change and the header write).
-        releaseDictionaryId(shapeId == d.id ? d.prevId : d.id)
-        d.prevId = shapeId
-        d.id = 0
-        assignDictionaryId(d)
-        if dictionarySweepActive { d.marked = true }
-        lastTouchedDictionary = d
-        return d.id
-    }
-
-    private func registerDictionary(_ d: DictionaryShape) -> UInt32 {
-        d.prevId = 0
-        assignDictionaryId(d)
-        if dictionarySweepActive { d.marked = true }
-        lastTouchedDictionary = d
-        dictionaryCount += 1
-        if !dictionarySweepWanted && dictionaryCount > max(dictionarySweepMinimum, 2 * dictionaryCountAfterSweep) {
-            dictionarySweepWanted = true
-            onDictionarySweepWanted?()
-        }
-        return d.id
-    }
-
-    private func dictionaryCopy(ofShared shapeId: UInt32) -> DictionaryShape {
-        let s = shapes[Int(shapeId)]
-        let d = DictionaryShape()
-        let count = Int(s.tableCount)
-        d.entries.reserveCapacity(count + 8)
-        var bucketCap = 16
-        while bucketCap < count * 2 { bucketCap <<= 1 }
-        d.buckets = [UInt32](repeating: 0, count: bucketCap)
-        d.slotCount = UInt32(s.propCount)
-        d.hasSymPrim = s.special & UInt8(CH_SHAPE_HAS_SYM_PRIM) != 0
-        d.hasLazyProps = s.special & UInt8(CH_SHAPE_HAS_LAZY_PROPS) != 0
-        var used = [Bool](repeating: false, count: Int(s.propCount))
-        for i in 0..<count {
-            let e = properties.entry(s.table, i)
-            d.append(DictEntry(atom: e.atom, slot: UInt32(e.slot), attrs: e.attrs))
-            used[Int(e.slot)] = true
-        }
-        if count < Int(s.propCount) {
-            var slot = Int(s.propCount) - 1
-            while slot >= 0 {
-                if !used[slot] { d.freeSlots.append(UInt32(slot)) }
-                slot -= 1
-            }
-        }
-        return d
     }
 
     /// Makes a dictionary shape with the properties of `shapeId` in the same slots, for one
@@ -737,8 +467,7 @@ public final class ShapeTable {
     /// no object.
     // @ref LLP 0003#dictionary-shapes -- give the result to exactly one object
     public func makeDictionary(from shapeId: UInt32) -> UInt32 {
-        let d = Self.isDictionary(shapeId) ? dictionary(shapeId).copy() : dictionaryCopy(ofShared: shapeId)
-        return registerDictionary(d)
+        ch_shape_make_dict(store, shapeId)
     }
 
     /// The shape for a new object that gets the layout of `shapeId`: `shapeId` when it is a
@@ -750,52 +479,40 @@ public final class ShapeTable {
 
     /// The number of slots of the shape that have no property (deletes left them).
     public func deadSlotCount(of shapeId: UInt32) -> Int {
-        if Self.isDictionary(shapeId) { return dictionary(shapeId).freeSlots.count }
+        if Self.isDictionary(shapeId) { return Int(dictionary(shapeId).pointee.freeSlotCount) }
         let s = shapes[Int(shapeId)]
         return Int(s.propCount) - Int(s.tableCount)
-    }
-
-    private func forEachDictionary(_ body: (DictionaryShape) -> Void) {
-        let mask = dictSlots.count - 1
-        for i in 0..<dictSlots.count {
-            if let d = dictSlots[i], Int(d.id) & mask == i { body(d) }
-        }
     }
 
     /// Starts a sweep of the dictionary shapes: after it, `markDictionaryLive` marks the shape
     /// of each object that is alive, and `sweepUnmarkedDictionaries` releases the others.
     public func beginDictionarySweep() {
-        dictionarySweepActive = true
-        forEachDictionary { $0.marked = false }
+        ch_shape_dict_begin_sweep(store)
     }
 
     /// Cancels an active dictionary sweep without releasing any shapes (used if an incremental
     /// cycle is aborted before completion).
     public func cancelDictionarySweep() {
-        dictionarySweepActive = false
+        ch_shape_dict_cancel_sweep(store)
     }
 
     @inline(__always)
     public func markDictionaryLive(_ shapeId: UInt32) {
-        dictionaryOrNil(shapeId)?.marked = true
+        ch_shape_dict_mark_live(store, shapeId)
     }
 
     /// Keeps the dictionary shape `shapeId` through sweeps until `unpinDictionaries`. Use it
     /// for a shape whose id is only in a C local for more than one allocation.
     public func pinDictionary(_ shapeId: UInt32) {
-        guard let d = dictionaryOrNil(shapeId), !d.pinned else { return }
-        d.pinned = true
-        pinnedDictionaries.append(d)
+        ch_shape_dict_pin(store, shapeId)
     }
 
     /// The number of pinned shapes: the argument for `unpinDictionaries(to:)` at the end of a scope.
-    public var dictionaryPinCount: Int { pinnedDictionaries.count }
+    public var dictionaryPinCount: Int { Int(store.pointee.pinnedDictCount) }
 
     /// Removes the pins that were added after the pin count was `count`.
     public func unpinDictionaries(to count: Int) {
-        while pinnedDictionaries.count > count {
-            pinnedDictionaries.removeLast().pinned = false
-        }
+        ch_shape_dict_unpin(store, UInt32(max(0, count)))
     }
 
     /// Releases the dictionary shapes that no live object has. The shape that the table changed
@@ -803,21 +520,7 @@ public final class ShapeTable {
     /// Returns the number of released shapes.
     @discardableResult
     public func sweepUnmarkedDictionaries() -> Int {
-        var dead: [DictionaryShape] = []
-        forEachDictionary { d in
-            if !d.marked && !d.pinned && d !== lastTouchedDictionary { dead.append(d) }
-        }
-        for d in dead {
-            releaseDictionaryId(d.id)
-            releaseDictionaryId(d.prevId)
-            d.id = 0
-            d.prevId = 0
-        }
-        dictionarySweepActive = false
-        dictionaryCount -= dead.count
-        dictionaryCountAfterSweep = dictionaryCount
-        dictionarySweepWanted = false
-        return dead.count
+        Int(ch_shape_dict_sweep_unmarked(store))
     }
 
     @inline(__always)
@@ -833,19 +536,15 @@ public final class ShapeTable {
         properties.storedEntryCount
     }
 
-    private func allDefaultAttrs(_ table: UInt32) -> Bool {
-        (0..<properties.count(of: table)).allSatisfy { properties.entry(table, $0).attrs == PropAttrs.defaultData.rawValue }
-    }
-
     /// The number of live properties of the shape.
     public func liveCount(of shapeId: UInt32) -> Int {
-        if Self.isDictionary(shapeId) { return dictionary(shapeId).liveCount }
+        if Self.isDictionary(shapeId) { return Int(dictionary(shapeId).pointee.liveCount) }
         return Int(shapes[Int(shapeId)].tableCount)
     }
 
     /// No property of the shape has non-default attributes.
     public func hasDefaultAttrsOnly(_ shapeId: UInt32) -> Bool {
-        if Self.isDictionary(shapeId) { return dictionary(shapeId).nonDefaultAttrCount == 0 }
+        if Self.isDictionary(shapeId) { return dictionary(shapeId).pointee.nonDefaultAttrCount == 0 }
         return shapes[Int(shapeId)].defaultAttrsOnly != 0
     }
 
@@ -891,34 +590,8 @@ public final class ShapeTable {
     /// `inlineCap` for objects that keep every slot of the shape inline.
     public static let allInline: UInt16 = .max
 
-    /// Direct-mapped caches in front of the per-shape tables. A shape's slot map never changes and
-    /// its transition edges are never removed, so an entry never goes stale. Keys are
     /// Descriptor for one unique new property added via `transitionAddBatch`.
-    public struct BatchEntry {
-        public var atom: UInt32
-        public var attrs: UInt8
-        public var isAccessor: Bool
-
-        @inline(__always)
-        public init(atom: UInt32, attrs: UInt8, isAccessor: Bool) {
-            self.atom = atom
-            self.attrs = attrs
-            self.isAccessor = isAccessor
-        }
-    }
-
-    private struct BatchCacheSlot {
-        var hash: UInt64 = 0
-        var startShape: UInt32 = UInt32.max
-        var targetShape: UInt32 = 0
-        var inlineKey: UInt16 = 0
-        var addedCount: UInt16 = 0
-        var accMask: UInt64 = 0
-    }
-
-    private static let batchCacheSize = 512
-    private static let batchCacheMask = batchCacheSize - 1
-    private var batchCache: UnsafeMutablePointer<BatchCacheSlot>? = nil
+    public typealias BatchEntry = ChBatchShapeEntry
 
     /// `(shape << 32) | atom`; `0` marks an empty entry (atom 0 is reserved, so every real key is non-zero).
     private static let cacheBits: UInt64 = 11
@@ -963,6 +636,17 @@ public final class ShapeTable {
         addKeys = calloc(Self.cacheSize, MemoryLayout<UInt64>.stride)!.assumingMemoryBound(to: UInt64.self)
         addVals = calloc(Self.cacheSize, MemoryLayout<UInt64>.stride)!.assumingMemoryBound(to: UInt64.self)
         store = ch_shape_store_new()
+        store.pointee.dictCallbackCtx = Unmanaged.passUnretained(self).toOpaque()
+        store.pointee.onDictIdWrap = { rawCtx in
+            guard let rawCtx else { return }
+            let st = Unmanaged<ShapeTable>.fromOpaque(rawCtx).takeUnretainedValue()
+            memset(st.slotKeys, 0, ShapeTable.cacheSize * MemoryLayout<UInt64>.stride)
+            st.onDictionaryIdWrap?()
+        }
+        store.pointee.onDictSweepWanted = { rawCtx in
+            guard let rawCtx else { return }
+            Unmanaged<ShapeTable>.fromOpaque(rawCtx).takeUnretainedValue().onDictionarySweepWanted?()
+        }
         // The root shape: no properties, and no property changed the default attributes.
         _ = properties.addTable(capacity: 0)
         _ = appendShape(
@@ -975,19 +659,19 @@ public final class ShapeTable {
     /// slots that deletes left.
     @inline(__always)
     public func propCount(of shapeId: UInt32) -> UInt32 {
-        if Self.isDictionary(shapeId) { return dictionary(shapeId).slotCount }
+        if Self.isDictionary(shapeId) { return dictionary(shapeId).pointee.slotCount }
         return UInt32(shapes[Int(shapeId)].propCount)
     }
 
     @inline(__always)
     public func hasSymPrim(_ shapeId: UInt32) -> Bool {
-        if Self.isDictionary(shapeId) { return dictionary(shapeId).hasSymPrim }
+        if Self.isDictionary(shapeId) { return dictionary(shapeId).pointee.special & UInt8(CH_SHAPE_HAS_SYM_PRIM) != 0 }
         return shapes[Int(shapeId)].special & UInt8(CH_SHAPE_HAS_SYM_PRIM) != 0
     }
 
     @inline(__always)
     public func hasLazyProps(_ shapeId: UInt32) -> Bool {
-        if Self.isDictionary(shapeId) { return dictionary(shapeId).hasLazyProps }
+        if Self.isDictionary(shapeId) { return dictionary(shapeId).pointee.special & UInt8(CH_SHAPE_HAS_LAZY_PROPS) != 0 }
         return shapes[Int(shapeId)].special & UInt8(CH_SHAPE_HAS_LAZY_PROPS) != 0
     }
 
@@ -996,7 +680,9 @@ public final class ShapeTable {
         free(slotVals)
         free(addKeys)
         free(addVals)
-        batchCache?.deallocate()
+        store.pointee.onDictIdWrap = nil
+        store.pointee.onDictSweepWanted = nil
+        store.pointee.dictCallbackCtx = nil
         ch_shape_store_free(store)
     }
 
@@ -1019,8 +705,8 @@ public final class ShapeTable {
         if Self.isDictionary(shapeId) {
             // The lookup in a dictionary shape is one hash probe, so the cache does not hold it.
             let d = dictionary(shapeId)
-            guard let i = d.find(atomId) else { return nil }
-            return d.entries[i].slot
+            guard let de = ch_dict_find(d, atomId) else { return nil }
+            return de.pointee.slot
         }
         let slot = entry(of: shapeId, atomId: atomId)?.slot
         slotKeys[h] = key
@@ -1032,9 +718,9 @@ public final class ShapeTable {
     public func attrs(of shapeId: UInt32, atomId: UInt32) -> PropAttrs {
         if Self.isDictionary(shapeId) {
             let d = dictionary(shapeId)
-            if d.nonDefaultAttrCount == 0 { return .defaultData }
-            guard let i = d.find(atomId) else { return .defaultData }
-            return PropAttrs(rawValue: d.entries[i].attrs)
+            if d.pointee.nonDefaultAttrCount == 0 { return .defaultData }
+            guard let de = ch_dict_find(d, atomId) else { return .defaultData }
+            return PropAttrs(rawValue: de.pointee.attrs)
         }
         if shapes[Int(shapeId)].defaultAttrsOnly != 0 { return .defaultData }
         return PropAttrs(rawValue: entry(of: shapeId, atomId: atomId)?.attrs ?? PropAttrs.defaultData.rawValue)
@@ -1042,13 +728,10 @@ public final class ShapeTable {
 
     @inline(__always)
     public func lookupSlotAndAttrs(shapeId: UInt32, atomId: UInt32) -> (slot: UInt32, attrs: PropAttrs)? {
-        if Self.isDictionary(shapeId) {
-            let d = dictionary(shapeId)
-            guard let i = d.find(atomId) else { return nil }
-            return (d.entries[i].slot, PropAttrs(rawValue: d.entries[i].attrs))
-        }
-        guard let e = entry(of: shapeId, atomId: atomId) else { return nil }
-        return (UInt32(e.slot), PropAttrs(rawValue: e.attrs))
+        var slot: UInt32 = 0
+        var rawAttrs: UInt8 = 0
+        guard ch_shape_find_any(store, shapeId, atomId, &slot, &rawAttrs) != 0 else { return nil }
+        return (slot, PropAttrs(rawValue: rawAttrs))
     }
 
     /// The shape of a large object literal with the names `atoms`. `nil` when a name occurs two times.
@@ -1064,129 +747,17 @@ public final class ShapeTable {
     /// shared slot limit, or already contains any atom in `entries` (caller falls back to
     /// per-property transitions).
     // @ref LLP 0003#batch-shape-transitions -- Single-shot batch shape resolution with lazy 512-slot cache
+    @inline(__always)
     public func transitionAddBatch(
         from startShape: UInt32,
         inlineCap: UInt16,
         entries: UnsafeBufferPointer<BatchEntry>
     ) -> (nextShape: UInt32, firstSlot: UInt32)? {
-        let addCount = entries.count
-        if addCount == 0 {
-            return (startShape, propCount(of: startShape))
-        }
-        if Self.isDictionary(startShape) { return nil }
-        let parentIdx = Int(startShape)
-        let parent = shapes[parentIdx]
-        if parent.propCount != parent.tableCount { return nil }
-        let existingCount = Int(parent.propCount)
-        let totalCount = existingCount + addCount
-        if totalCount > Int(Self.sharedSlotLimit) { return nil }
-
-        // If the object already has properties, reject if any incoming atom overwrites an existing slot.
-        if existingCount > 0 {
-            for k in 0..<addCount {
-                if properties.find(entries[k].atom, in: parent.table, count: existingCount) != nil { return nil }
-            }
-        }
-
-        // @ref LLP 0003#inline-slot-invariance -- Preserve exact inline/overflow split across shared shapes
-        let effectiveInlineKey: UInt16 = (totalCount <= Int(inlineCap)) ? Self.allInline : inlineCap
-
-        var h: UInt64 = 14695981039346656037
-        h ^= UInt64(startShape)
-        h &*= 1099511628211
-        h ^= UInt64(effectiveInlineKey) | (UInt64(addCount) << 16)
-        h &*= 1099511628211
-
-        var accMask: UInt64 = 0
-        var hasHighAccessor = false
-        var allDefaultAttrs = true
-        var batchHasSymPrim = false
-        var batchHasLazy = false
-        let watch = watchedAtom
-        let symAtom = symPrimAtom
-        let lazyAtom = lazyPropsAtom
-        let parentHasLazy = parent.special & UInt8(CH_SHAPE_HAS_LAZY_PROPS) != 0
-
-        for k in 0..<addCount {
-            let e = entries[k]
-            let a = e.atom
-            let at = e.attrs
-            let isAcc = e.isAccessor
-            if at != PropAttrs.defaultData.rawValue { allDefaultAttrs = false }
-            if isAcc {
-                if k < 64 { accMask |= (1 &<< k) } else { hasHighAccessor = true }
-            }
-            if a == watch { watchedAtomFlag?.pointee = 1 }
-            if a == symAtom { batchHasSymPrim = true }
-            if a == lazyAtom { batchHasLazy = true }
-            let packed = UInt64(a) | (UInt64(at) << 32) | (isAcc ? (1 << 40) : 0)
-            h ^= packed
-            h &*= 1099511628211
-        }
-
-        let cacheable = !parentHasLazy && !batchHasLazy && !hasHighAccessor && addCount <= Int(UInt16.max)
-        let cacheSlotIdx = Int(truncatingIfNeeded: (h ^ (h >> 32))) & Self.batchCacheMask
-        if cacheable, let cache = batchCache {
-            let c = cache[cacheSlotIdx]
-            if c.hash == h &&
-               c.startShape == startShape &&
-               c.inlineKey == effectiveInlineKey &&
-               Int(c.addedCount) == addCount &&
-               c.accMask == accMask {
-                let targetShape = shapes[Int(c.targetShape)]
-                var matched = true
-                for k in 0..<addCount {
-                    let existingE = properties.entry(targetShape.table, existingCount + k)
-                    let wantE = entries[k]
-                    if existingE.atom != wantE.atom || existingE.attrs != wantE.attrs {
-                        matched = false
-                        break
-                    }
-                }
-                if matched {
-                    return (c.targetShape, UInt32(existingCount))
-                }
-            }
-        }
-
-        let tableId = properties.addTable(copying: parent.table, count: existingCount, extra: addCount)
-        for k in 0..<addCount {
-            let e = entries[k]
-            properties.appendUnindexed(Entry(atom: e.atom, slot: UInt16(existingCount + k), attrs: e.attrs), to: tableId)
-        }
-        properties.buildIndexIfNeeded(tableId)
-        let newId = appendShape(
-            parent: startShape,
-            atomId: entries[addCount - 1].atom,
-            slot: UInt16(totalCount - 1),
-            propCount: UInt16(totalCount),
-            table: tableId,
-            tableCount: UInt32(totalCount),
-            defaultAttrsOnly: parent.defaultAttrsOnly != 0 && allDefaultAttrs,
-            special: parent.special | (batchHasSymPrim ? UInt8(CH_SHAPE_HAS_SYM_PRIM) : 0) | (batchHasLazy ? UInt8(CH_SHAPE_HAS_LAZY_PROPS) : 0)
+        var firstSlot: UInt32 = 0
+        let next = ch_shape_add_batch(
+            store, startShape, inlineCap, entries.baseAddress, UInt32(entries.count), &firstSlot
         )
-
-        if cacheable {
-            let cache: UnsafeMutablePointer<BatchCacheSlot>
-            if let existing = batchCache {
-                cache = existing
-            } else {
-                let allocated = UnsafeMutablePointer<BatchCacheSlot>.allocate(capacity: Self.batchCacheSize)
-                allocated.initialize(repeating: BatchCacheSlot(), count: Self.batchCacheSize)
-                batchCache = allocated
-                cache = allocated
-            }
-            cache[cacheSlotIdx] = BatchCacheSlot(
-                hash: h,
-                startShape: startShape,
-                targetShape: newId,
-                inlineKey: effectiveInlineKey,
-                addedCount: UInt16(addCount),
-                accMask: accMask
-            )
-        }
-
-        return (newId, UInt32(existingCount))
+        return next == CH_SHAPE_NONE ? nil : (next, firstSlot)
     }
 
     /// Follow or create a transition edge adding `atomId` to `shapeId`.
@@ -1214,10 +785,9 @@ public final class ShapeTable {
         unique: Bool = false
     ) -> (nextShape: UInt32, slot: UInt32) {
         if Self.isDictionary(shapeId) {
-            let d = dictionary(shapeId)
-            if let i = d.find(atomId) { return (shapeId, d.entries[i].slot) }
-            let slot = dictionaryInsert(d, atomId: atomId, attrs: attrs)
-            return (renewDictionaryId(d, from: shapeId), slot)
+            var slot: UInt32 = 0
+            let next = ch_shape_dict_add(store, shapeId, atomId, UInt32(attrs.rawValue), &slot)
+            return (next, slot)
         }
         let idx = Int(shapeId)
         if let existing = lookupSlot(shapeId: shapeId, atomId: atomId) {
@@ -1226,9 +796,9 @@ public final class ShapeTable {
         if shapes[idx].propCount >= Self.sharedSlotLimit {
             // All the slots of a shared shape are in use: the object gets a dictionary shape. No
             // edge leads to it, so each call gives a new one.
-            let d = dictionaryCopy(ofShared: shapeId)
-            let slot = dictionaryInsert(d, atomId: atomId, attrs: attrs)
-            return (registerDictionary(d), slot)
+            var slot: UInt32 = 0
+            let next = ch_shape_dict_add_from_shared(store, shapeId, atomId, UInt32(attrs.rawValue), &slot)
+            return (next, slot)
         }
         let newSlot = shapes[idx].propCount
         let overflow = newSlot >= inlineCap
@@ -1256,17 +826,6 @@ public final class ShapeTable {
         return (newId, UInt32(newSlot))
     }
 
-    /// Adds `atomId` to a dictionary shape that does not have it. Returns the slot.
-    private func dictionaryInsert(_ d: DictionaryShape, atomId: UInt32, attrs: PropAttrs) -> UInt32 {
-        let slot = d.insert(atom: atomId, attrs: attrs.rawValue)
-        if atomId == symPrimAtom { d.hasSymPrim = true }
-        if atomId == lazyPropsAtom { d.hasLazyProps = true }
-        if atomId == watchedAtom {
-            watchedAtomFlag?.pointee = 1
-        }
-        return slot
-    }
-
     /// The shape that `transitionAdd` gives when it adds `atomId` as a data property with `attrs` to
     /// an object of `shapeId` with `inlineCap` inline slots, or nil when that edge does not exist
     /// yet. It never makes a shape.
@@ -1284,6 +843,7 @@ public final class ShapeTable {
     ///   - accessor: The slot holds an accessor cell after the change.
     ///   - kindChanged: The slot changes between a data value and an accessor cell. The object then
     ///     gets a new shape even if the attributes stay the same.
+    @inline(__always)
     public func transitionSetAttrs(
         from shapeId: UInt32,
         atomId: UInt32,
@@ -1291,34 +851,7 @@ public final class ShapeTable {
         accessor: Bool = false,
         kindChanged: Bool = false
     ) -> UInt32 {
-        if Self.isDictionary(shapeId) {
-            let d = dictionary(shapeId)
-            guard let i = d.find(atomId) else { return shapeId }
-            let old = d.entries[i].attrs
-            if old == attrs.rawValue && !kindChanged { return shapeId }
-            if old != attrs.rawValue {
-                if old != PropAttrs.defaultData.rawValue { d.nonDefaultAttrCount -= 1 }
-                if attrs != .defaultData { d.nonDefaultAttrCount += 1 }
-                d.entries[i].attrs = attrs.rawValue
-                d.invalidateEntryCache()
-            }
-            return renewDictionaryId(d, from: shapeId)
-        }
-        let idx = Int(shapeId)
-        let s = shapes[idx]
-        guard let i = properties.find(atomId, in: s.table, count: Int(s.tableCount)) else { return shapeId }
-        if !kindChanged && self.attrs(of: shapeId, atomId: atomId) == attrs { return shapeId }
-        let tag = ch_shape_edge_tag(CH_SHAPE_SET_ATTRS, UInt32(attrs.rawValue), accessor ? 1 : 0, 0)
-        if let next = lookupEdge(from: shapeId, atomId: atomId, tag: tag) { return next }
-        let table = properties.addTable(copying: s.table, count: Int(s.tableCount))
-        properties.updateAttrs(table, i, attrs.rawValue)
-        properties.buildIndexIfNeeded(table)
-        let newId = appendShape(
-            parent: shapeId, propCount: s.propCount, table: table, tableCount: s.tableCount,
-            defaultAttrsOnly: allDefaultAttrs(table), special: s.special
-        )
-        ch_shape_record_edge(store, shapeId, atomId, tag, newId)
-        return newId
+        ch_shape_set_attrs(store, shapeId, atomId, UInt32(attrs.rawValue), accessor ? 1 : 0, kindChanged ? 1 : 0)
     }
 
     /// Transitions a plain shared shape (no lazy properties, not a dictionary) to an identical-layout
@@ -1354,38 +887,13 @@ public final class ShapeTable {
     }
 
     /// Create a shape with `atomId` removed (keeps existing slot indices valid).
+    @inline(__always)
     public func transitionDelete(from shapeId: UInt32, atomId: UInt32) -> UInt32 {
-        if Self.isDictionary(shapeId) {
-            let d = dictionary(shapeId)
-            guard let i = d.find(atomId) else { return shapeId }
-            d.remove(at: i)
-            if atomId == symPrimAtom { d.hasSymPrim = false }
-            if atomId == lazyPropsAtom { d.hasLazyProps = false }
-            return renewDictionaryId(d, from: shapeId)
-        }
-        let idx = Int(shapeId)
-        let s = shapes[idx]
-        guard let i = properties.find(atomId, in: s.table, count: Int(s.tableCount)) else { return shapeId }
-        let tag = ch_shape_edge_tag(CH_SHAPE_DELETE, 0, 0, 0)
-        if let next = lookupEdge(from: shapeId, atomId: atomId, tag: tag) { return next }
-        let table = properties.addTable(copying: s.table, count: Int(s.tableCount))
-        properties.removeEntry(table, i)
-        properties.buildIndexIfNeeded(table)
-        var special = s.special
-        if atomId == symPrimAtom { special &= ~UInt8(CH_SHAPE_HAS_SYM_PRIM) }
-        if atomId == lazyPropsAtom { special &= ~UInt8(CH_SHAPE_HAS_LAZY_PROPS) }
-        let newId = appendShape(
-            parent: shapeId, propCount: s.propCount, table: table, tableCount: s.tableCount - 1,
-            defaultAttrsOnly: allDefaultAttrs(table), special: special
-        )
-        ch_shape_record_edge(store, shapeId, atomId, tag, newId)
-        return newId
+        ch_shape_delete_property(store, shapeId, atomId)
     }
 
-    /// Visits every property of `shapeId` in insertion order without allocating a temporary array.
-    /// Safe across shape creation and re-entrant JS execution because the prefix `0..<tableCount`
-    /// of a table does not change. Each step reads the entry through `properties`, because `body`
-    /// can add shapes, and then the entries can move.
+    /// Visits every property of `shapeId` in insertion order without allocating a temporary array
+    /// for shared shapes. Safe across shape creation and re-entrant JS execution.
     @inline(__always)
     public func forEachEntry(
         of shapeId: UInt32,
@@ -1394,16 +902,18 @@ public final class ShapeTable {
     ) rethrows {
         if Self.isDictionary(shapeId) {
             let d = dictionary(shapeId)
-            // `body` can run JS that changes the dictionary: Swift Array COW keeps the snapshot safe.
-            if enumerableOnly {
-                let list = d.enumerableEntries()
-                let attrsList = d.cachedEnumAttrs!
-                for i in 0..<list.count {
-                    try body(list[i].atomId, list[i].slot, PropAttrs(rawValue: attrsList[i]))
-                }
+            let count = Int(d.pointee.entryCount)
+            if count == 0 { return }
+            // `body` can run JS that mutates the dictionary and reallocates `d->entries`, so copy
+            // a compact value snapshot first.
+            let snapshot: [ChDictEntry]
+            if let ptr = d.pointee.entries {
+                snapshot = Array(UnsafeBufferPointer(start: ptr, count: count))
             } else {
-                let snapshot = d.entries
-                for e in snapshot where e.atom != DictionaryShape.deadAtom {
+                return
+            }
+            for e in snapshot where e.atom != CH_DICT_DEAD_ATOM {
+                if !enumerableOnly || (e.attrs & PropAttrs.enumerable.rawValue) != 0 {
                     try body(e.atom, e.slot, PropAttrs(rawValue: e.attrs))
                 }
             }
@@ -1425,7 +935,17 @@ public final class ShapeTable {
         var result: [(atomId: UInt32, slot: UInt32)] = []
         if Self.isDictionary(shapeId) {
             let d = dictionary(shapeId)
-            return enumerableOnly ? d.enumerableEntries() : d.allEntries()
+            let count = Int(d.pointee.entryCount)
+            guard count > 0, let ptr = d.pointee.entries else { return [] }
+            result.reserveCapacity(Int(d.pointee.liveCount))
+            for i in 0..<count {
+                let e = ptr[i]
+                if e.atom == CH_DICT_DEAD_ATOM { continue }
+                if !enumerableOnly || (e.attrs & PropAttrs.enumerable.rawValue) != 0 {
+                    result.append((e.atom, e.slot))
+                }
+            }
+            return result
         }
         let s = shapes[Int(shapeId)]
         let count = Int(s.tableCount)
@@ -1440,12 +960,21 @@ public final class ShapeTable {
         return result
     }
 
+    fileprivate struct DictSnapshot {
+        var id: UInt32
+        var prevId: UInt32
+        var slotCount: UInt32
+        var special: UInt8
+        var entries: [ChDictEntry]
+        var freeSlots: [UInt32]
+    }
+
     struct Snapshot {
         fileprivate let shapes: [Shape]
         fileprivate let properties: PropertyStore.Snapshot
         fileprivate let extraEdges: [ChExtraEdgeEntry]
         fileprivate let extraEdgeCount: Int
-        fileprivate let dictionaries: [DictionaryShape]
+        fileprivate let dictionaries: [DictSnapshot]
         /// The size of the id table. The ids of the dictionaries have different indexes in a
         /// table of this size (and in each larger table), but not always in a smaller one.
         let dictSlotCount: Int
@@ -1521,8 +1050,8 @@ public final class ShapeTable {
                 putU32(d.id)
                 putU32(d.prevId)
                 putU32(d.slotCount)
-                putU8(d.hasSymPrim ? 1 : 0)
-                putU8(d.hasLazyProps ? 1 : 0)
+                putU8((d.special & UInt8(CH_SHAPE_HAS_SYM_PRIM)) != 0 ? 1 : 0)
+                putU8((d.special & UInt8(CH_SHAPE_HAS_LAZY_PROPS)) != 0 ? 1 : 0)
                 putU16(0)
                 putU32(UInt32(d.entries.count))
                 for e in d.entries {
@@ -1641,7 +1170,7 @@ public final class ShapeTable {
                 extraEdges.append(ChExtraEdgeEntry(shape: s, atom: a, target: t, tag: tag, pad0: p0, pad1: p1))
             }
             guard usedEdges == extraCnt else { return nil }
-            var dictionaries: [DictionaryShape] = []
+            var dictionaries: [DictSnapshot] = []
             var dictSlotCount = 64
             var nextDictId = ShapeTable.dictionaryBase
             var countAfterSweep = 0
@@ -1677,37 +1206,39 @@ public final class ShapeTable {
                     else { return nil }
                     let entryCount = Int(entryCountU32)
                     guard off + entryCount * 12 <= data.count else { return nil }
-                    let d = DictionaryShape()
-                    d.id = id
-                    d.prevId = prevId
-                    d.slotCount = slotCount
-                    d.hasSymPrim = hasSymPrim != 0
-                    d.hasLazyProps = hasLazyProps != 0
-                    d.entries.reserveCapacity(entryCount)
+                    var entries: [ChDictEntry] = []
+                    entries.reserveCapacity(entryCount)
                     var usedSlots = Set<UInt32>()
                     var usedAtoms = Set<UInt32>()
                     for _ in 0..<entryCount {
                         guard let atom = readU32(), let slot = readU32(), let attrs = readU8(),
                               readU8() != nil, readU16() != nil else { return nil }
-                        if atom != DictionaryShape.deadAtom {
+                        if atom != CH_DICT_DEAD_ATOM {
                             // Each live property has its own slot below `slotCount`.
                             guard slot < slotCount, usedSlots.insert(slot).inserted,
                                   usedAtoms.insert(atom).inserted else { return nil }
-                            d.liveCount += 1
-                            if attrs != PropAttrs.defaultData.rawValue { d.nonDefaultAttrCount += 1 }
                         }
-                        d.entries.append(DictEntry(atom: atom, slot: slot, attrs: attrs))
+                        entries.append(ChDictEntry(atom: atom, slot: slot, attrs: attrs, pad0: 0, pad1: 0))
                     }
                     guard let freeCountU32 = readU32() else { return nil }
                     let freeCount = Int(freeCountU32)
                     guard off + freeCount * 4 <= data.count else { return nil }
-                    d.freeSlots.reserveCapacity(freeCount)
+                    var freeSlots: [UInt32] = []
+                    freeSlots.reserveCapacity(freeCount)
                     for _ in 0..<freeCount {
                         guard let f = readU32(), f < slotCount, usedSlots.insert(f).inserted else { return nil }
-                        d.freeSlots.append(f)
+                        freeSlots.append(f)
                     }
-                    d.rebuildIndex(minBuckets: max(d.entries.count * 2, 16))
-                    dictionaries.append(d)
+                    let special: UInt8 = (hasSymPrim != 0 ? UInt8(CH_SHAPE_HAS_SYM_PRIM) : 0) |
+                                         (hasLazyProps != 0 ? UInt8(CH_SHAPE_HAS_LAZY_PROPS) : 0)
+                    dictionaries.append(DictSnapshot(
+                        id: id,
+                        prevId: prevId,
+                        slotCount: slotCount,
+                        special: special,
+                        entries: entries,
+                        freeSlots: freeSlots
+                    ))
                 }
             }
             return Snapshot(
@@ -1727,26 +1258,42 @@ public final class ShapeTable {
     }
 
     func captureSnapshot() -> Snapshot {
-        Snapshot(
+        var dicts: [DictSnapshot] = []
+        dicts.reserveCapacity(dictionaryCount)
+        withUnsafeMutablePointer(to: &dicts) { dictsPtr in
+            ch_shape_dict_foreach(store, { rawCtx, dPtr in
+                guard let rawCtx, let dPtr else { return }
+                let d = dPtr.pointee
+                let entries: [ChDictEntry] = d.entryCount > 0 && d.entries != nil
+                    ? Array(UnsafeBufferPointer(start: d.entries, count: Int(d.entryCount)))
+                    : []
+                let freeSlots: [UInt32] = d.freeSlotCount > 0 && d.freeSlots != nil
+                    ? Array(UnsafeBufferPointer(start: d.freeSlots, count: Int(d.freeSlotCount)))
+                    : []
+                rawCtx.assumingMemoryBound(to: [DictSnapshot].self).pointee.append(DictSnapshot(
+                    id: d.id,
+                    prevId: d.prevId,
+                    slotCount: d.slotCount,
+                    special: d.special,
+                    entries: entries,
+                    freeSlots: freeSlots
+                ))
+            }, dictsPtr)
+        }
+        let slotCap = store.pointee.dictSlotCap > 0 ? Int(store.pointee.dictSlotCap) : 64
+        return Snapshot(
             shapes: shapes.copyAll(),
             properties: properties.captureSnapshot(),
             extraEdges: Array(UnsafeBufferPointer(start: store.pointee.extraEdges, count: Int(store.pointee.extraEdgeCap))),
             extraEdgeCount: Int(store.pointee.extraEdgeCount),
-            dictionaries: dictionaryCopies(),
-            dictSlotCount: dictSlots.count,
-            nextDictId: nextDictId,
+            dictionaries: dicts,
+            dictSlotCount: slotCap,
+            nextDictId: store.pointee.nextDictId,
             dictionaryCountAfterSweep: dictionaryCountAfterSweep,
             dictionaryIdWraps: dictionaryIdWraps,
             watchedAtom: watchedAtom,
             symPrimAtom: symPrimAtom
         )
-    }
-
-    private func dictionaryCopies() -> [DictionaryShape] {
-        var out: [DictionaryShape] = []
-        out.reserveCapacity(dictionaryCount)
-        forEachDictionary { out.append($0.copy()) }
-        return out
     }
 
     func restore(from snapshot: Snapshot) {
@@ -1755,43 +1302,49 @@ public final class ShapeTable {
         ch_shape_store_set_edges(
             store, snapshot.extraEdges, UInt32(snapshot.extraEdges.count), UInt32(snapshot.extraEdgeCount)
         )
-        // A snapshot can be restored more than one time, so the dictionaries are copied again.
-        // The restore makes all caches empty (JSVM.resetEphemeralCachesForSnapshot), so the ids
-        // that the table gave out after the snapshot can be given out again.
-        let cap = max(64, snapshot.dictSlotCount)
-        dictSlots = [DictionaryShape?](repeating: nil, count: cap)
-        dictIdsInUse = 0
-        for original in snapshot.dictionaries {
-            let d = original.copy()
-            dictSlots[Int(d.id) & (cap - 1)] = d
-            dictIdsInUse += 1
-            if d.prevId != 0 {
-                dictSlots[Int(d.prevId) & (cap - 1)] = d
-                dictIdsInUse += 1
+        ch_shape_dict_restore_begin(
+            store,
+            UInt32(max(64, snapshot.dictSlotCount)),
+            snapshot.nextDictId,
+            UInt32(snapshot.dictionaryCountAfterSweep),
+            UInt32(snapshot.dictionaryIdWraps),
+            UInt32(snapshot.dictionaries.count)
+        )
+        for d in snapshot.dictionaries {
+            d.entries.withUnsafeBufferPointer { eBuf in
+                d.freeSlots.withUnsafeBufferPointer { fBuf in
+                    ch_shape_dict_restore_add(
+                        store,
+                        d.id,
+                        d.prevId,
+                        d.slotCount,
+                        d.special,
+                        eBuf.baseAddress,
+                        UInt32(eBuf.count),
+                        fBuf.baseAddress,
+                        UInt32(fBuf.count)
+                    )
+                }
             }
         }
-        dictionaryCount = snapshot.dictionaries.count
-        dictionaryCountAfterSweep = snapshot.dictionaryCountAfterSweep
-        nextDictId = snapshot.nextDictId
-        dictionaryIdWraps = snapshot.dictionaryIdWraps
-        dictionarySweepWanted = false
-        lastTouchedDictionary = nil
-        for d in pinnedDictionaries { d.pinned = false }
-        pinnedDictionaries.removeAll()
         watchedAtom = snapshot.watchedAtom
         symPrimAtom = snapshot.symPrimAtom
-        // Invalidate direct-mapped lookup/add caches so no post-checkpoint shape edges leak across rollback.
+        // Invalidate direct-mapped lookup/add/batch caches so no post-checkpoint shape edges leak across rollback.
         memset(slotKeys, 0, Self.cacheSize * MemoryLayout<UInt64>.stride)
         memset(addKeys, 0, Self.cacheSize * MemoryLayout<UInt64>.stride)
-        batchCache?.initialize(repeating: BatchCacheSlot(), count: Self.batchCacheSize)
+        ch_shape_store_clear_batch_cache(store)
     }
 
     /// True if a finite number key can name an own property of `shapeId`: the name starts with a
     /// digit or `-` (array indices, `-1`, `1.5`, and also some names that no number key has).
     public func shapeHasNumberLikeKey(_ shapeId: UInt32, atoms: AtomTable) -> Bool {
         if Self.isDictionary(shapeId) {
-            for e in dictionary(shapeId).entries where e.atom != DictionaryShape.deadAtom {
-                if atoms.startsLikeNumber(e.atom) { return true }
+            let d = dictionary(shapeId)
+            let count = Int(d.pointee.entryCount)
+            guard count > 0, let ptr = d.pointee.entries else { return false }
+            for i in 0..<count {
+                let a = ptr[i].atom
+                if a != CH_DICT_DEAD_ATOM && atoms.startsLikeNumber(a) { return true }
             }
             return false
         }

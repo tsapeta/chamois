@@ -829,7 +829,58 @@ _Static_assert(sizeof(ChExtraEdgeEntry) == 16u, "ChExtraEdgeEntry must be 16 byt
 #define CH_PROP_HASH            2654435761u
 #define CH_PROP_RANGE_CLASSES   32u
 
-/* All shared shapes of a VM. Dictionary shapes are not in it, and their ids are never below `count`. */
+typedef struct {
+    uint32_t atom;
+    uint8_t attrs;
+    uint8_t isAccessor;
+    uint16_t pad;
+} ChBatchShapeEntry;
+_Static_assert(sizeof(ChBatchShapeEntry) == 8u, "ChBatchShapeEntry must be 8 bytes");
+
+#define CH_BATCH_SHAPE_CACHE_SIZE 512u
+#define CH_BATCH_SHAPE_CACHE_MASK (CH_BATCH_SHAPE_CACHE_SIZE - 1u)
+typedef struct {
+    uint64_t hash;
+    uint32_t startShape;
+    uint32_t targetShape;
+    uint16_t inlineKey;
+    uint16_t addedCount;
+    uint32_t pad;
+    uint64_t accMask;
+} ChBatchShapeSlot;
+
+#define CH_DICT_DEAD_ATOM       0xFFFFFFFFu
+
+typedef struct {
+    uint32_t atom;
+    uint32_t slot;
+    uint8_t attrs;
+    uint8_t pad0;
+    uint16_t pad1;
+} ChDictEntry;
+_Static_assert(sizeof(ChDictEntry) == 12u, "ChDictEntry must be 12 bytes");
+
+typedef struct ChDictShape {
+    ChDictEntry *entries;
+    uint32_t entryCount;
+    uint32_t entryCap;
+    uint32_t *buckets;     /* entryIdx + 1, 0 = empty; bucketCap is power of two */
+    uint32_t bucketCap;
+    uint32_t liveCount;
+    uint32_t slotCount;
+    uint32_t *freeSlots;
+    uint32_t freeSlotCount;
+    uint32_t freeSlotCap;
+    uint32_t nonDefaultAttrCount;
+    uint32_t id;           /* current dictionary shape id, or 0 while assigning */
+    uint32_t prevId;       /* previous id kept valid until next mutation, or 0 */
+    uint8_t special;       /* CH_SHAPE_HAS_SYM_PRIM | CH_SHAPE_HAS_LAZY_PROPS */
+    uint8_t marked;
+    uint8_t pinned;
+    uint8_t pad;
+} ChDictShape;
+
+/* All shapes of a VM (shared slabs + lazily allocated dictionary shapes table). */
 typedef struct ChShapeStore {
     ChShapeDesc **slabs; /* they never move, but this list does */
     uint32_t slabCount;
@@ -850,6 +901,28 @@ typedef struct ChShapeStore {
     uint32_t lazyPropsAtom;
     /* The first free range of 1 << i words, or 0. The first word of a free range has the offset of the next one. */
     uint32_t freeRanges[CH_PROP_RANGE_CLASSES];
+    /* Lazy 512-slot batch shape transition cache (NULL until first cacheable batch). */
+    ChBatchShapeSlot *batchCache;
+    /* Dictionary shapes table (NULL until first dictionary shape is created). */
+    ChDictShape **dictSlots;
+    uint32_t dictSlotCap;
+    uint32_t dictIdsInUse;
+    uint32_t nextDictId;
+    uint32_t dictIdLimit;
+    uint32_t dictCount;
+    uint32_t dictCountAfterSweep;
+    uint32_t dictIdWraps;
+    uint32_t dictSweepMinimum;
+    ChDictShape *lastTouchedDict;
+    ChDictShape **pinnedDicts;
+    uint32_t pinnedDictCount;
+    uint32_t pinnedDictCap;
+    uint8_t dictSweepActive;
+    uint8_t dictSweepWanted;
+    uint16_t dictPad;
+    void (*onDictIdWrap)(void *ctx);
+    void (*onDictSweepWanted)(void *ctx);
+    void *dictCallbackCtx;
 } ChShapeStore;
 
 #define CH_FREEZE_CACHE_SIZE                 256u
@@ -2903,6 +2976,99 @@ int chamois_chbc_decode_func(
     size_t inBytes,
     uint32_t *outWords,
     uint32_t expectedWords
+);
+
+typedef enum {
+    CH_CHBC_OK = 0,
+    CH_CHBC_ERR_NOT_BYTECODE = 1,
+    CH_CHBC_ERR_UNSUPPORTED_VERSION = 2,
+    CH_CHBC_ERR_ISA_MISMATCH = 3,
+    CH_CHBC_ERR_TRUNCATED = 4,
+    CH_CHBC_ERR_CHECKSUM = 5,
+    CH_CHBC_ERR_INVALID = 6
+} ChChbcParseStatus;
+
+typedef struct {
+    uint64_t contentHash;
+    uint32_t entryFunctionId;
+    uint32_t functionCount;
+    uint32_t stringCount;
+    uint32_t atomCount;
+    uint32_t doneLocalAtom;
+    uint32_t valueLocalAtom;
+    uint32_t totalCodeWords;
+    uint32_t totalCodeBytes;
+    uint32_t totalConsts;
+    uint32_t utf8BlobSize;
+    uint32_t funcOverflowCount;
+    uint32_t uniqueNameCount;
+    uint32_t debugBlobSize;
+    uint32_t debugLocalsBlobSize;
+    uint32_t litObjCount;
+    uint32_t litArrCount;
+    uint32_t litObjEntryCount;
+    uint32_t litArrEntryCount;
+    uint32_t litDoubleCount;
+    uint32_t badVersion;
+    uint8_t  isCompactCode;
+    uint8_t  fnNameIdxIs32Bit;
+    uint16_t pad;
+    const uint8_t *funcTablePtr;
+    const uint8_t *funcOverflowPtr;
+    const uint8_t *uniqueNamesPtr;
+    const uint8_t *fnNameIdxPtr;
+    const uint32_t *codeSectionPtr;
+    const uint8_t *compactCodeBytesPtr;
+    const double *constSectionPtr;
+    const uint8_t *stringTablePtr;
+    const uint8_t *atomTablePtr;
+    const uint8_t *utf8BlobPtr;
+    const uint8_t *debugOffsetsPtr;
+    const uint8_t *debugBlobPtr;
+    const uint8_t *debugLocalsOffsetsPtr;
+    const uint8_t *debugLocalsBlobPtr;
+    const ChLitObjDesc *litObjsPtr;
+    const ChLitArrDesc *litArrsPtr;
+    const ChLitObjEntry *litObjEntriesPtr;
+    const uint32_t *litArrEntriesPtr;
+    const double *litDoublesPtr;
+    const uint64_t *functionHashesPtr;
+} ChChbcImage;
+
+/* Parses and validates a .chbc v4/v3 mapped bytecode buffer in one C pass. */
+ChChbcParseStatus chamois_chbc_parse_image(
+    const uint8_t *base,
+    size_t count,
+    int verifyChecksum,
+    ChChbcImage *out,
+    char *errMsg,
+    size_t errMsgCap
+);
+
+/* Interns an array of local module atom IDs from a mapped .chbc image directly in C.
+ * Returns the number of newly interned atoms written into atomMap. */
+uint32_t chamois_chbc_intern_atoms(
+    ChAtomStore *atomStore,
+    uint32_t *atomMap,
+    const uint8_t *atomTablePtr,
+    uint32_t atomCount,
+    const uint8_t *utf8BlobPtr,
+    uint32_t utf8BlobSize,
+    const uint32_t *localAtoms,
+    uint32_t localCount
+);
+
+/* Scans raw decoded bytecode for any un-interned IC local atoms (>64 overflow path) and interns them in C.
+ * Returns the number of newly interned atoms written into atomMap. */
+uint32_t chamois_chbc_intern_code_atoms(
+    ChAtomStore *atomStore,
+    uint32_t *atomMap,
+    const uint8_t *atomTablePtr,
+    uint32_t atomCount,
+    const uint8_t *utf8BlobPtr,
+    uint32_t utf8BlobSize,
+    const uint32_t *rawCode,
+    uint32_t codeLen
 );
 
 /* Single-pass C11 bytecode verifier + un-interned local atom scanner.
@@ -7371,11 +7537,9 @@ typedef struct {
     uint32_t dstEnd;
     uint32_t isMajor;
     uint32_t poisoned;
-    /* Called for the shape id of each CH_CELL_OBJECT with a dictionary shape that the scan visits
-     * (major GC / incremental mark only; NULL in a plain minor GC). The shape table releases the
-     * dictionary shapes that get no call. The function must not allocate in the cage. */
-    void (*dictShapeSeen)(void *ctx, uint32_t shapeId);
-    void *dictShapeSeenCtx;
+    /* When non-NULL (major GC / incremental mark), GC marks each visited live dictionary shape
+     * directly in C without a Swift callback. NULL in a plain minor GC. */
+    ChShapeStore *dictShapeStore;
     /* Called when the inline copy of a host arena string does not fit below dstEnd / frontierEnd.
      * The cell is 24 bytes in the nursery, so the worst case of the GC does not include its bytes.
      * The function makes `needed` more bytes usable at the destination frontier and moves dstEnd /
@@ -7470,6 +7634,58 @@ void ch_gc_free_list_return_span(
     uint64_t *freeListBytes
 );
 void ch_gc_stamp_old_gen(uint8_t *base, uint32_t start, uint32_t end);
+
+/* Evacuate/mark active microtasks queue entries [head ..< tail) directly in C. */
+void ch_gc_evacuate_microtasks(ChGcCtx *ctx, ChMicrotaskEntry *buf, uint32_t head, uint32_t tail);
+
+/* Clear ephemeral cage-offset caches (forInCache, objectKeysCache, symForCache, utf16Cache) in one C pass. */
+void ch_gc_clear_ephemeral_caches(ChVmState *vm);
+
+typedef struct {
+    uint32_t survivingCount;
+    uint32_t deadCount;
+    uint64_t survivingTotalNative;
+    uint64_t survivingPreMarkNative;
+    uint64_t survivingExplicit;
+    uint64_t deadExplicit;
+} ChGcFinalizerSweepResult;
+
+ChGcFinalizerSweepResult ch_gc_sweep_nursery_finalizers(
+    const uint8_t *base,
+    const uint32_t *nurseryBuf,
+    uint32_t nurseryCount,
+    uint32_t *outSurvivingOld,
+    uint32_t *outDead
+);
+
+ChGcFinalizerSweepResult ch_gc_sweep_old_finalizers_mark(
+    const uint8_t *base,
+    uint32_t *oldBuf,
+    uint32_t oldCount,
+    uint32_t preMarkCutoff,
+    const uint64_t *markBitmap,
+    uint32_t markBase,
+    uint32_t markCeiling,
+    uint32_t oldPtr,
+    uint32_t *outDead
+);
+
+ChGcFinalizerSweepResult ch_gc_sweep_finalizers_major(
+    const uint8_t *base,
+    const uint32_t *nurseryBuf,
+    uint32_t nurseryCount,
+    uint32_t *oldBufInOut,
+    uint32_t oldCount,
+    uint32_t *outDead
+);
+
+void ch_gc_sum_native_pressure(
+    const uint8_t *base,
+    const uint32_t *buf,
+    uint32_t count,
+    uint64_t *outTotal,
+    uint64_t *outExplicit
+);
 
 /* The CH_SYMBOL_PRIVATE* bits of a key, or 0 for all keys that script code can have. */
 static inline CH_UNUSED uint32_t ch_private_key_bits(const uint8_t *cage, uint64_t key) {

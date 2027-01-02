@@ -790,10 +790,16 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
     }
 
     ops.defineProperties = { swiftVm, objRaw, specsPtr, count, hostFnCall, hostFnRelease, lazyCtx, lazyResolve, lazyRelease, outOk in
+        let vm = unwrapVM(swiftVm)
+        if hostFnCall == nil && lazyCtx == nil &&
+           ch_jsi_define_value_properties(vm.statePtr, objRaw, specsPtr, UInt32(count)) != 0 {
+            outOk?.pointee = 1
+            return CH_DISPATCH_OK
+        }
         let specsBuf = UnsafeMutableBufferPointer(start: specsPtr, count: Int(count))
         let callCb: JsiHostFunctionCallFn? = hostFnCall.map { unsafeBitCast($0, to: JsiHostFunctionCallFn.self) }
         let releaseCb: JsiHostFunctionReleaseFn? = hostFnRelease.map { unsafeBitCast($0, to: JsiHostFunctionReleaseFn.self) }
-        let (st, ok) = unwrapVM(swiftVm).jsiDefineProperties(
+        let (st, ok) = vm.jsiDefineProperties(
             JSValue(raw: objRaw),
             specs: specsBuf,
             hostFnCall: callCb,
@@ -807,10 +813,15 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
     }
 
     ops.createObjectWithProperties = { swiftVm, protoRaw, specsPtr, count, hostFnCall, hostFnRelease, lazyCtx, lazyResolve, lazyRelease, outObjRaw in
+        let vm = unwrapVM(swiftVm)
+        if hostFnCall == nil && lazyCtx == nil &&
+           ch_jsi_create_object_with_values(vm.statePtr, protoRaw, specsPtr, UInt32(count), outObjRaw) != 0 {
+            return CH_DISPATCH_OK
+        }
         let specsBuf = UnsafeMutableBufferPointer(start: specsPtr, count: Int(count))
         let callCb: JsiHostFunctionCallFn? = hostFnCall.map { unsafeBitCast($0, to: JsiHostFunctionCallFn.self) }
         let releaseCb: JsiHostFunctionReleaseFn? = hostFnRelease.map { unsafeBitCast($0, to: JsiHostFunctionReleaseFn.self) }
-        let (st, res) = unwrapVM(swiftVm).jsiCreateObjectWithProperties(
+        let (st, res) = vm.jsiCreateObjectWithProperties(
             prototype: JSValue(raw: protoRaw),
             specs: specsBuf,
             hostFnCall: callCb,

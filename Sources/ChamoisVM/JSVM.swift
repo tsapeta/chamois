@@ -2693,18 +2693,15 @@ public final class JSVM: GCRootVisitor {
     public func visitRootsFast(ctx: UnsafeMutablePointer<ChGcCtx>) {
         let isMajor = ctx.pointee.isMajor != 0
         let skipPicInvalidate = ctx.pointee.skipPicInvalidate != 0
-        clearForInCache()
+        ch_gc_clear_ephemeral_caches(statePtr)
         if (!skipPicInvalidate && isMajor) || statePtr.pointee.hasNurseryProtoInPIC != 0 || statePtr.pointee.hasNurseryMethodInPIC != 0 { invalidatePICs() }
-        clearObjectKeysCache()
-        clearSymbolForCache()
-        clearUTF16DecodeCache()
 
         // 1. Active call frames & live register stack (100% in C, zero closure calls)
         if let topFp = statePtr.pointee.fp {
             ch_gc_evacuate_frames(ctx, frameStack, topFp, funcMetaPtr)
         }
 
-        // 2. Exception register, tempRoots, cTempRoots, cRootChain, and JSI handles in C
+        // 2. Exception register, tempRoots, cTempRoots, cRootChain, microtasks, rejectedPromises, and JSI handles in C
         statePtr.pointee.exception = ch_gc_evacuate_val(ctx, statePtr.pointee.exception)
 
         if tempRoots.count > 0 {
@@ -2724,6 +2721,17 @@ public final class JSVM: GCRootVisitor {
                 ch_gc_evacuate_val_slice(ctx, vals, b.pointee.count)
             }
             block = b.pointee.prev
+        }
+        if let mBuf = statePtr.pointee.microtasks {
+            let head = statePtr.pointee.microtaskHead
+            let tail = statePtr.pointee.microtaskTail
+            if head < tail {
+                ch_gc_evacuate_microtasks(ctx, mBuf, head, tail)
+            }
+        }
+        let rejCount = statePtr.pointee.rejectedCount
+        if rejCount > 0, let rej = statePtr.pointee.rejectedPromises {
+            ch_gc_evacuate_val_slice(ctx, rej, rejCount)
         }
         if let visitHandles = statePtr.pointee.visitJsiHandles, let pool = statePtr.pointee.jsiHandlePool {
             visitHandles(pool, ctx, isMajor ? 1 : 0) { rawCtx, slotPtr in
@@ -2846,7 +2854,7 @@ public final class JSVM: GCRootVisitor {
         visitRemainingRoots(isMajor: isMajor, ctx: nil, visitValue, visitPtr)
     }
 
-    @inline(never)
+    @inline(__always)
     private func visitRemainingRoots(
         isMajor: Bool,
         ctx: UnsafeMutablePointer<ChGcCtx>?,
@@ -2869,31 +2877,51 @@ public final class JSVM: GCRootVisitor {
             }
             nurseryAccessorKeys.removeAll(keepingCapacity: true)
         }
-        if let mBuf = statePtr.pointee.microtasks {
-            let head = Int(statePtr.pointee.microtaskHead)
-            let tail = Int(statePtr.pointee.microtaskTail)
-            if head < tail {
-                for i in head..<tail {
-                    var cb = JSValue(raw: mBuf[i].callback)
-                    visitValue(&cb)
-                    mBuf[i].callback = cb.raw
-                    if mBuf[i].arg0 != CH_ETAG_EMPTY {
-                        var a0 = JSValue(raw: mBuf[i].arg0)
-                        visitValue(&a0)
-                        mBuf[i].arg0 = a0.raw
+        if ctx == nil {
+            if let mBuf = statePtr.pointee.microtasks {
+                let head = Int(statePtr.pointee.microtaskHead)
+                let tail = Int(statePtr.pointee.microtaskTail)
+                if head < tail {
+                    for i in head..<tail {
+                        var cb = JSValue(raw: mBuf[i].callback)
+                        visitValue(&cb)
+                        mBuf[i].callback = cb.raw
+                        if mBuf[i].arg0 != CH_ETAG_EMPTY {
+                            var a0 = JSValue(raw: mBuf[i].arg0)
+                            visitValue(&a0)
+                            mBuf[i].arg0 = a0.raw
+                        }
                     }
                 }
             }
+            for i in 0..<Int(statePtr.pointee.rejectedCount) {
+                var promise = JSValue(raw: statePtr.pointee.rejectedPromises![i])
+                visitValue(&promise)
+                statePtr.pointee.rejectedPromises![i] = promise.raw
+            }
         }
-        for i in lateHandledPromises.indices { visitValue(&lateHandledPromises[i]) }
-        for i in 0..<Int(statePtr.pointee.rejectedCount) {
-            var promise = JSValue(raw: statePtr.pointee.rejectedPromises![i])
-            visitValue(&promise)
-            statePtr.pointee.rejectedPromises![i] = promise.raw
+        if !lateHandledPromises.isEmpty {
+            if let ctx {
+                lateHandledPromises.withUnsafeMutableBufferPointer { buf in
+                    buf.baseAddress?.withMemoryRebound(to: UInt64.self, capacity: buf.count) {
+                        ch_gc_evacuate_val_slice(ctx, $0, UInt32(buf.count))
+                    }
+                }
+            } else {
+                for i in lateHandledPromises.indices { visitValue(&lateHandledPromises[i]) }
+            }
         }
         if !keptAliveValues.isEmpty {
-            for i in 0..<keptAliveValues.count {
-                visitValue(&keptAliveValues[i])
+            if let ctx {
+                keptAliveValues.withUnsafeMutableBufferPointer { buf in
+                    buf.baseAddress?.withMemoryRebound(to: UInt64.self, capacity: buf.count) {
+                        ch_gc_evacuate_val_slice(ctx, $0, UInt32(buf.count))
+                    }
+                }
+            } else {
+                for i in 0..<keptAliveValues.count {
+                    visitValue(&keptAliveValues[i])
+                }
             }
         }
         if !pendingFinalizerJobs.isEmpty {
@@ -2957,8 +2985,18 @@ public final class JSVM: GCRootVisitor {
         }
 
         // 2b. Major GC: visit all old-gen intrinsic roots, accessors, cached fn names, and native-fn custom prototypes
-        for i in 0..<oldIntrinsicRoots.count {
-            visitValue(&oldIntrinsicRoots[i])
+        if !oldIntrinsicRoots.isEmpty {
+            if let ctx {
+                oldIntrinsicRoots.withUnsafeMutableBufferPointer { buf in
+                    buf.baseAddress?.withMemoryRebound(to: UInt64.self, capacity: buf.count) {
+                        ch_gc_evacuate_val_slice(ctx, $0, UInt32(buf.count))
+                    }
+                }
+            } else {
+                for i in 0..<oldIntrinsicRoots.count {
+                    visitValue(&oldIntrinsicRoots[i])
+                }
+            }
         }
         for denseId in cachedFuncNameIds {
             if denseId < funcCount && funcMetaPtr[denseId].nameVal != 0 {
@@ -3133,8 +3171,12 @@ public final class JSVM: GCRootVisitor {
             s = JSValue(raw: statePtr.pointee.typeofSymbol); visitValue(&s); statePtr.pointee.typeofSymbol = s.raw
             s = JSValue(raw: statePtr.pointee.typeofBigInt); visitValue(&s); statePtr.pointee.typeofBigInt = s.raw
             s = JSValue(raw: statePtr.pointee.doneStr); visitValue(&s); statePtr.pointee.doneStr = s.raw
-            for c in 0..<128 where asciiCharStringsBuf[c] != 0 {
-                s = JSValue(raw: asciiCharStringsBuf[c]); visitValue(&s); asciiCharStringsBuf[c] = s.raw
+            if let ctx {
+                ch_gc_evacuate_val_slice(ctx, asciiCharStringsBuf, 128)
+            } else {
+                for c in 0..<128 where asciiCharStringsBuf[c] != 0 {
+                    s = JSValue(raw: asciiCharStringsBuf[c]); visitValue(&s); asciiCharStringsBuf[c] = s.raw
+                }
             }
         }
 
@@ -3153,14 +3195,28 @@ public final class JSVM: GCRootVisitor {
                 statePtr.pointee.mappedStrMaxIdx = 0
             }
         }
-        for modules in [loadedModules, linkedModules] {
-            for mod in modules where mod.minMaterializedStr <= mod.maxMaterializedStr {
-                if let ctx {
-                    let start = mod.minMaterializedStr
-                    let count = mod.maxMaterializedStr - start + 1
-                    ch_gc_evacuate_val_slice(ctx, mod.strPoolBuf.advanced(by: start), UInt32(count))
-                    continue
+        for mod in loadedModules where mod.minMaterializedStr <= mod.maxMaterializedStr {
+            if let ctx {
+                let start = mod.minMaterializedStr
+                let count = mod.maxMaterializedStr - start + 1
+                ch_gc_evacuate_val_slice(ctx, mod.strPoolBuf.advanced(by: start), UInt32(count))
+            } else {
+                for i in mod.minMaterializedStr...mod.maxMaterializedStr {
+                    let raw = mod.strPoolBuf[i]
+                    if raw != 0 {
+                        var s = JSValue(raw: raw)
+                        visitValue(&s)
+                        mod.strPoolBuf[i] = s.raw
+                    }
                 }
+            }
+        }
+        for mod in linkedModules where mod.minMaterializedStr <= mod.maxMaterializedStr {
+            if let ctx {
+                let start = mod.minMaterializedStr
+                let count = mod.maxMaterializedStr - start + 1
+                ch_gc_evacuate_val_slice(ctx, mod.strPoolBuf.advanced(by: start), UInt32(count))
+            } else {
                 for i in mod.minMaterializedStr...mod.maxMaterializedStr {
                     let raw = mod.strPoolBuf[i]
                     if raw != 0 {
@@ -3824,28 +3880,60 @@ public final class JSVM: GCRootVisitor {
             throw BytecodeVerifyError.invalidOpcode(mod.functionName(localId: localId), 0, 0)
         }
         if missingCount > 0 {
-            withUnsafeBytes(of: &missingBuf) { raw in
-                let ptr = raw.baseAddress!.assumingMemoryBound(to: UInt32.self)
-                for i in 0..<Int(missingCount) {
-                    _ = resolveModuleAtomLocked(mod, localAtomId: Int(ptr[i]))
+            switch mod.backing {
+            case .mapped(let img):
+                let added = withUnsafeBytes(of: &missingBuf) { raw in
+                    chamois_chbc_intern_atoms(
+                        atomTable.store,
+                        mod.atomMapBuf,
+                        img.atomTableBytesPtr,
+                        UInt32(img.atomCount),
+                        img.utf8BlobBytesPtr,
+                        UInt32(img.utf8BlobSize),
+                        raw.baseAddress!.assumingMemoryBound(to: UInt32.self),
+                        missingCount
+                    )
+                }
+                mod.internedAtomCount += Int(added)
+            case .bytecode:
+                withUnsafeBytes(of: &missingBuf) { raw in
+                    let ptr = raw.baseAddress!.assumingMemoryBound(to: UInt32.self)
+                    for i in 0..<Int(missingCount) {
+                        _ = resolveModuleAtomLocked(mod, localAtomId: Int(ptr[i]))
+                    }
                 }
             }
         }
         if hasMore != 0, let rawCode {
-            // Single O(codeLen) scan for giant functions with > 64 newly-seen atoms.
-            var pc = 0
-            while pc < codeLen {
-                let w = rawCode[pc]
-                let op = w & 0xff
-                if op == UInt32(CH_OP_GET_PROP.rawValue) || op == UInt32(CH_OP_SET_PROP.rawValue) ||
-                    op == UInt32(CH_OP_CALL_METHOD.rawValue) || op == UInt32(CH_OP_GET_GLOBAL.rawValue) ||
-                    op == UInt32(CH_OP_SET_GLOBAL.rawValue) {
-                    let atomIdx = Int(rawCode[pc + 1] & 0xffff)
-                    if mod.atomMapBuf[atomIdx] == 0 {
-                        _ = resolveModuleAtomLocked(mod, localAtomId: atomIdx)
+            switch mod.backing {
+            case .mapped(let img):
+                let added = chamois_chbc_intern_code_atoms(
+                    atomTable.store,
+                    mod.atomMapBuf,
+                    img.atomTableBytesPtr,
+                    UInt32(img.atomCount),
+                    img.utf8BlobBytesPtr,
+                    UInt32(img.utf8BlobSize),
+                    rawCode,
+                    UInt32(codeLen)
+                )
+                mod.internedAtomCount += Int(added)
+            case .bytecode:
+                // Single O(codeLen) scan for giant functions with > 64 newly-seen atoms.
+                var pc = 0
+                while pc < codeLen {
+                    let w = rawCode[pc]
+                    let op = w & 0xff
+                    if op == UInt32(CH_OP_GET_PROP.rawValue) || op == UInt32(CH_OP_SET_PROP.rawValue) ||
+                        op == UInt32(CH_OP_CALL_METHOD.rawValue) || op == UInt32(CH_OP_GET_GLOBAL.rawValue) ||
+                        op == UInt32(CH_OP_SET_GLOBAL.rawValue) {
+                        let atomIdx = Int(rawCode[pc + 1] & 0xffff)
+                        if mod.atomMapBuf[atomIdx] == 0 {
+                            _ = resolveModuleAtomLocked(mod, localAtomId: atomIdx)
+                        }
                     }
+                    pc += Int(ch_insn_word_count(w))
                 }
-                pc += Int(ch_insn_word_count(w))
             }
         }
         return endsWithTerm != 0

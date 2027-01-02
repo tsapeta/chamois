@@ -1021,25 +1021,15 @@ extension JSVM {
         var mutatedObject = false
         var mustInvalidateAllPICs = false
 
-        // Fast path: single-shot batch shape creation / cache hit (zero intermediate shapes or edges).
+        // Fast path: single-shot batch shape creation / cache hit directly in C (zero intermediate shapes or temp copies).
         var batchShapeResult: (nextShape: UInt32, firstSlot: UInt32)? = nil
         if eagerCount > 0 {
-            batchShapeResult = withUnsafeTemporaryAllocation(of: ShapeTable.BatchEntry.self, capacity: eagerCount) { buf in
-                var k = 0
-                for i in 0..<count {
-                    let s = specs[i]
-                    let kind = UInt32(s.kind)
-                    if kind == UInt32(CH_JSI_PROP_LAZY.rawValue) { continue }
-                    let isAcc = (kind == UInt32(CH_JSI_PROP_ACCESSOR.rawValue))
-                    let attrBits = isAcc ? (s.attrs & 0x06) : (s.attrs & 0x07)
-                    buf[k] = ShapeTable.BatchEntry(atom: s.atomId, attrs: attrBits, isAccessor: isAcc)
-                    k += 1
-                }
-                return shapes.transitionAddBatch(
-                    from: startShape,
-                    inlineCap: inlineCap,
-                    entries: UnsafeBufferPointer(buf)
-                )
+            var firstSlot: UInt32 = 0
+            let next = ch_shape_add_batch_jsi(
+                shapes.store, startShape, inlineCap, specs.baseAddress, UInt32(count), &firstSlot
+            )
+            if next != CH_SHAPE_NONE {
+                batchShapeResult = (next, firstSlot)
             }
         }
 
