@@ -702,7 +702,7 @@ extension JSVM {
             let f = try registerNativeFunction({ vm, _, args in
                 .number(ch_math_unary(opCode, args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
             }, name: name, length: 1)
-            setNativeFastKind(f, mathFastKinds[name] ?? (CH_NATIVE_FAST_MATH_UNARY | (op.rawValue << 8)))
+            setNativeFastKind(f, mathFastKinds[name] ?? (CH_NATIVE_FAST_MATH_UNARY | (UInt32(op.rawValue) << 8)))
             try defineBuiltin(mathObj, name: name, value: f, attrs: .builtinMethod)
         }
         try addMathFn("atan2", length: 2) { vm, _, args in
@@ -725,7 +725,7 @@ extension JSVM {
             }
             return .number(vals.withUnsafeBufferPointer { ch_math_hypot_arr($0.baseAddress, $0.count) })
         }, name: "hypot", length: 2)
-        setNativeFastKind(hypotFn, CH_NATIVE_FAST_MATH_UNARY | (CH_MATH_OP_HYPOT.rawValue << 8))
+        setNativeFastKind(hypotFn, CH_NATIVE_FAST_MATH_UNARY | (UInt32(CH_MATH_OP_HYPOT.rawValue) << 8))
         try defineBuiltin(mathObj, name: "hypot", value: hypotFn, attrs: .builtinMethod)
         try addMathFn("imul", length: 2) { vm, _, args in
             let a = args.count > 0 ? ch_f64_to_i32(try vm.toNumberThrowing(args[0])) : 0

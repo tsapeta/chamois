@@ -2901,7 +2901,7 @@ extension JSVM {
             let fn = try registerNativeFunction({ vm, tv, args in
                 try runSetOp(vm, tv, args, name: name, op: op)
             }, name: name, length: 1)
-            setNativeFastKind(fn, CH_NATIVE_FAST_SET_OP | (op.rawValue << 8))
+            setNativeFastKind(fn, CH_NATIVE_FAST_SET_OP | (UInt32(op.rawValue) << 8))
             try defineBuiltin(setProtoVal, name: name, value: fn, attrs: .builtinMethod)
         }
 

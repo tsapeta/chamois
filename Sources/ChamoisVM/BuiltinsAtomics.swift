@@ -157,7 +157,7 @@ extension JSVM {
         func addAtomicsMethod(_ name: String, length: Int, fastOp: ChAtomicsFastOp? = nil, _ body: @escaping NativeFunction) throws {
             let fn = try registerNativeFunction(body, name: name, length: length)
             if let fastOp {
-                setNativeFastKind(fn, CH_NATIVE_FAST_ATOMICS | (fastOp.rawValue << 8))
+                setNativeFastKind(fn, CH_NATIVE_FAST_ATOMICS | (UInt32(fastOp.rawValue) << 8))
             }
             try defineBuiltin(tempRoot(at: aIdx), name: name, value: fn, attrs: .builtinMethod)
         }

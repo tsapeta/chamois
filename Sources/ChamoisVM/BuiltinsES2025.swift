@@ -1957,7 +1957,7 @@ extension JSVM {
                     }
                 }
             }, name: name, length: 1)
-            setNativeFastKind(fn, CH_NATIVE_FAST_CODEC | (op.rawValue << 8))
+            setNativeFastKind(fn, CH_NATIVE_FAST_CODEC | (UInt32(op.rawValue) << 8))
             try defineBuiltin(.object(globalObject), name: name, value: fn, attrs: .builtinMethod)
         }
     }
@@ -1985,7 +1985,7 @@ extension JSVM {
                     }
                 }
             }, name: name, length: 1)
-            setNativeFastKind(fn, CH_NATIVE_FAST_CODEC | (op.rawValue << 8))
+            setNativeFastKind(fn, CH_NATIVE_FAST_CODEC | (UInt32(op.rawValue) << 8))
             try defineBuiltin(.object(globalObject), name: name, value: fn, attrs: .builtinMethod)
         }
     }
