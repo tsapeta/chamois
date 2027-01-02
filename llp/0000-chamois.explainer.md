@@ -23,7 +23,7 @@ It combines four layers:
 Modules form a strict DAG with zero circular dependencies:
 
 ```text
-CChamoisABI (C11 ABI, interpreter, opt-in ARM64 JIT, GC, JSON, RegExp, locks, OS/crypto)
+CChamoisABI (C11 ABI, interpreter, opt-in ARM64 JIT, GC, shapes/atoms, collections, built-ins, JSON, RegExp, locks, OS/crypto)
   -> ChamoisCore (JSValue, HeapCage, Bytecode, MappedBytecodeImage, PlatformLock)
     -> ChamoisVM (JSVM, ShapeTable, SlowPaths, Builtins, Intl, TextCoding, EventLoop, Profiler)
       -> ChamoisWeb (opt-in Web/WinterCG globals: WebGlobals, WebClasses, WebEvents, WebBlob, WebCompression, WebStreams, WebFetch, WebSocket; excluded from ChamoisRuntime/ChamoisJSI)
@@ -45,6 +45,15 @@ Optional React Native / Expo JSI integration (`ChamoisJSI` / `CChamoisJSI`) is g
 iOS App Store binaries cannot allocate writable+executable JIT pages. Chamois is designed to reach near-JIT and above-JIT throughput without a JIT: a tight C11 interpreter paired with ahead-of-time C11 compilation (`chamois compile-aot --target ios-arm64`), so hot functions compile to native machine code at build time with zero runtime code generation. This is the default on every platform, and the only mode on iOS and Windows.
 
 An ARM64 runtime JIT (`Sources/CChamoisABI/JIT.c`) is an opt-in variant for hosts that can map executable memory. It is compiled only on macOS and Linux `arm64` (`CH_ENABLE_JIT=1` in `Package.swift`); on iOS, tvOS, visionOS, watchOS, and Windows, `JIT.c` compiles to zero-byte stubs. It is off at run time unless the host sets `JSVM.jitEnabled = true` (CLI: `--jit`, `--jit-threshold <n>`). It compiles warm functions from bytecode and live inline caches to machine code with the `ChAotFn` ABI, so JIT code, AOT code, and the interpreter call each other through the same frames. Its soundness and lifecycle invariants live in `LLP 0004`. No design decision may depend on the JIT: every feature must work, and must be tested, with the JIT off.
+
+### C11 engine core with idiomatic host facades
+
+Performance-critical and size-sensitive engine internals belong in C11 (`CChamoisABI`), while every public embedding API stays idiomatic and object-oriented in its host language:
+
+- **One small, fast C11 engine core:** VM execution, GC, shapes, atoms, collections, built-in routines, and core JS runtime semantics live in `CChamoisABI` so Swift, C++/JSI, and a future Kotlin/JNI host share one implementation with minimal binary size and no Swift runtime dependency on non-Apple platforms.
+- **Idiomatic OO public APIs per host language:** C headers are an internal ABI, never the user-facing API. Swift callers use `ChamoisSeam` (`JSVM`, `JSHandle`, `JSClass`, `JSModuleBuilder`, `~Copyable` zero-copy views, `async`/`await`; [LLP 0005](./0005-swift-seam-and-concurrency.decision.md#thin-oo-facade-over-the-c-core)), React Native uses C++ `facebook::jsi::Runtime` ([LLP 0008](./0008-jsi-runtime-and-extensions.spec.md)), and Android can expose a thin Kotlin wrapper over JNI.
+- **Narrow, opaque embedding boundary:** Internal cell and VM layouts (`DispatchABI.h`) stay internal to the engine. External host wrappers interact through opaque VM/root handles, zero-copy slice borrows, and host callbacks so wrappers remain thin and stable as engine internals move into C.
+- **Safety in the wrapper, JS semantics in C:** Host wrappers enforce memory safety, GC rooting, handle lifetimes, and language ergonomics (`deinit`, `~Copyable`, C++ RAII, Kotlin `AutoCloseable`, coroutines/`async`). JavaScript and runtime behavior (built-ins, timers, promise rejection tracking, structured clone) lives once in C rather than being duplicated per host wrapper.
 
 ### Dynamic code is a configuration switch
 

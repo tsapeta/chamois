@@ -5,7 +5,14 @@
 **Systems:** ChamoisSeam, ChamoisVM, ChamoisCore
 **Author:** Tomasz Sapeta
 **Date:** 2026-12-14
-**Related:** LLP 0000, LLP 0002, LLP 0003
+**Related:** LLP 0000, LLP 0002, LLP 0003, LLP 0008
+
+## Thin OO Facade over the C Core
+
+As VM execution and built-ins migrate from `ChamoisVM` into `CChamoisABI` ([LLP 0000](./0000-chamois.explainer.md#c11-engine-core-with-idiomatic-host-facades)), `ChamoisSeam` and `Chamois` remain the stable, object-oriented Swift public API:
+- Public Swift entry points (`JSVM`, `JSHandle`, `JSRecord`, `JSClass`, `JSModuleBuilder`, `JSReadView`, `RootScope`, `LockedJSVM`) must not leak raw `CChamoisABI` cell structs or require callers to manage manual C roots or error codes.
+- Internal C migrations must preserve public Swift ergonomics and signatures; Swift-specific language features (`~Copyable` borrow scopes, `KeyPath` bindings, `@dynamicMemberLookup`, `@dynamicCallable`, `throws`, `async`/`await`) stay in Swift as thin, inlinable wrappers over opaque C handles and callbacks.
+- JavaScript semantics and runtime behavior should live in `CChamoisABI` rather than `ChamoisSeam` so Swift, C++/JSI, and future Kotlin/JNI facades stay thin and behaviorally identical.
 
 ## No Actor for JSVM
 
