@@ -1116,6 +1116,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: outIdx)
         }
+        setNativeFastKind(getProperty(arrCtor, atomId: internAtom("of")), CH_NATIVE_FAST_ARRAY_OF)
 
         try defineMethod(arrCtor, "from", length: 1) { vm, thisVal, args in
             guard let itemsArg = args.first, !itemsArg.isUndefined && !itemsArg.isNull else {
@@ -1310,6 +1311,7 @@ extension JSVM {
             }
             return .undefined
         }
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("findLast")), CH_NATIVE_FAST_ARRAY_FIND_LAST)
 
         try defineMethod(arrProtoVal, "findLastIndex", length: 1) { vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
@@ -1330,6 +1332,7 @@ extension JSVM {
             }
             return .number(-1)
         }
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("findLastIndex")), CH_NATIVE_FAST_ARRAY_FIND_LAST_INDEX)
 
         try defineMethod(arrProtoVal, "lastIndexOf", length: 1) { vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
@@ -1425,6 +1428,7 @@ extension JSVM {
             if !hasAcc { throw VMError.jsException("TypeError: Reduce of empty array with no initial value") }
             return vm.tempRoot(at: accIdx)
         }
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("reduceRight")), CH_NATIVE_FAST_ARRAY_REDUCE_RIGHT)
 
         try defineMethod(arrProtoVal, "flat", length: 0) { vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
@@ -1468,6 +1472,7 @@ extension JSVM {
             try flattenInto(mark, srcLen: srcLen, depth: depth)
             return vm.tempRoot(at: outIdx)
         }
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("flat")), CH_NATIVE_FAST_ARRAY_FLAT)
 
         try defineMethod(arrProtoVal, "flatMap", length: 1) { vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
@@ -1581,6 +1586,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: mark)
         }
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("copyWithin")), CH_NATIVE_FAST_ARRAY_COPY_WITHIN)
 
         try defineMethod(arrProtoVal, "shift", length: 0) { vm, thisVal, _ in
             let obj = try vm.toObjectThrowing(thisVal)
@@ -2049,51 +2055,48 @@ extension JSVM {
         let strProtoVal = JSValue.object(stringProto)
 
         try defineMethod(strCtor, "fromCodePoint", length: 1) { vm, _, args in
-            // Fast path: all arguments are numbers (zero temp-root stack traffic)
+            if args.isEmpty { return try vm.allocString("") }
+            var cps: [UInt32] = []
+            cps.reserveCapacity(args.count)
             var allNumbers = true
-            for a in args {
-                if !a.isNumber { allNumbers = false; break }
-            }
-            var units: [UInt16] = []
-            units.reserveCapacity(args.count)
+            for a in args { if !a.isNumber { allNumbers = false; break } }
             if allNumbers {
                 for a in args {
                     let d = a.asNumber ?? .nan
                     guard d.isFinite && trunc(d) == d && d >= 0.0 && d <= 0x10FFFF else {
                         throw VMError.jsException("RangeError: Invalid code point")
                     }
-                    let cp = UInt32(d)
-                    if cp <= 0xFFFF {
-                        units.append(UInt16(cp))
-                    } else {
-                        let v = cp - 0x10000
-                        units.append(UInt16(0xD800 + (v >> 10)))
-                        units.append(UInt16(0xDC00 + (v & 0x3FF)))
+                    cps.append(UInt32(d))
+                }
+            } else {
+                let mark = vm.tempRoots.count
+                var roots: [Int] = []
+                roots.reserveCapacity(args.count)
+                for a in args { roots.append(vm.pushTempRoot(a)) }
+                defer { vm.popTempRoots(to: mark) }
+                for r in roots {
+                    let d = try vm.toNumberThrowing(vm.tempRoot(at: r))
+                    guard d.isFinite && trunc(d) == d && d >= 0.0 && d <= 0x10FFFF else {
+                        throw VMError.jsException("RangeError: Invalid code point")
                     }
-                }
-                return try vm.allocStringFromUTF16Slice(units, start: 0, end: units.count)
-            }
-            let mark = vm.tempRoots.count
-            var roots: [Int] = []
-            roots.reserveCapacity(args.count)
-            for a in args { roots.append(vm.pushTempRoot(a)) }
-            defer { vm.popTempRoots(to: mark) }
-            for r in roots {
-                let d = try vm.toNumberThrowing(vm.tempRoot(at: r))
-                guard d.isFinite && trunc(d) == d && d >= 0.0 && d <= 0x10FFFF else {
-                    throw VMError.jsException("RangeError: Invalid code point")
-                }
-                let cp = UInt32(d)
-                if cp <= 0xFFFF {
-                    units.append(UInt16(cp))
-                } else {
-                    let v = cp - 0x10000
-                    units.append(UInt16(0xD800 + (v >> 10)))
-                    units.append(UInt16(0xDC00 + (v & 0x3FF)))
+                    cps.append(UInt32(d))
                 }
             }
-            return try vm.allocStringFromUTF16Slice(units, start: 0, end: units.count)
+            return try cps.withUnsafeBufferPointer { cpBuf in
+                try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 512) { stackBuf in
+                    var heapBuf: UnsafeMutablePointer<UInt8>? = nil
+                    var outPtr: UnsafePointer<UInt8>? = nil
+                    var outLen = 0
+                    var isAscii: Int32 = 0
+                    if ch_str_from_code_points_wtf8(cpBuf.baseAddress, cpBuf.count, stackBuf.baseAddress!, stackBuf.count, &heapBuf, &outPtr, &outLen, &isAscii) == 0 {
+                        throw VMError.outOfMemory
+                    }
+                    defer { if let h = heapBuf { free(h) } }
+                    return try vm.allocStringInline(bytes: UnsafeBufferPointer(start: outPtr, count: outLen))
+                }
+            }
         }
+        setNativeFastKind(getProperty(strCtor, atomId: internAtom("fromCodePoint")), CH_NATIVE_FAST_STR_FROM_CODE_POINT)
 
         try defineMethod(strCtor, "raw", length: 1) { vm, _, args in
             guard let template = args.first, !template.isUndefined && !template.isNull else {
@@ -2157,44 +2160,17 @@ extension JSVM {
             let mark = vm.pushTempRoot(thisVal)
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
-            if vm.isAsciiString(vm.tempRoot(at: mark)) {
-                // ASCII strings have no surrogates and index by byte (see charCodeAt).
-                let idxD = a0 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
-                guard let bytes = vm.readStringBytes(vm.tempRoot(at: mark)) else { return .undefined }
-                let idx = extraBoundedInt(idxD, min: -1, max: bytes.count)
-                guard idx >= 0 && idx < bytes.count else { return .undefined }
-                return .number(Double(bytes[idx]))
-            }
-            if vm.tempRoot(at: mark).isString {
-                let idxD = a0 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
-                return vm.withStringUTF16(vm.tempRoot(at: mark)) { units -> JSValue in
-                    let idx = extraBoundedInt(idxD, min: -1, max: units.count)
-                    guard idx >= 0 && idx < units.count else { return .undefined }
-                    let first = units[idx]
-                    if first >= 0xD800 && first <= 0xDBFF && idx + 1 < units.count {
-                        let second = units[idx + 1]
-                        if second >= 0xDC00 && second <= 0xDFFF {
-                            let cp = ((UInt32(first) - 0xD800) << 10) + (UInt32(second) - 0xDC00) + 0x10000
-                            return .number(Double(cp))
-                        }
-                    }
-                    return .number(Double(first))
-                }
-            }
-            let units = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
+            let sIdx = vm.pushTempRoot(try vm.toJSStringValue(vm.tempRoot(at: mark)))
             let idxD = a0 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
-            let idx = extraBoundedInt(idxD, min: -1, max: units.count)
-            guard idx >= 0 && idx < units.count else { return .undefined }
-            let first = units[idx]
-            if first >= 0xD800 && first <= 0xDBFF && idx + 1 < units.count {
-                let second = units[idx + 1]
-                if second >= 0xDC00 && second <= 0xDFFF {
-                    let cp = ((UInt32(first) - 0xD800) << 10) + (UInt32(second) - 0xDC00) + 0x10000
-                    return .number(Double(cp))
-                }
-            }
-            return .number(Double(first))
+            let sVal = vm.tempRoot(at: sIdx)
+            guard let bytes = vm.readStringBytes(sVal) else { return .undefined }
+            let idx = extraBoundedInt(idxD, min: -1, max: bytes.count)
+            guard idx >= 0 && idx < bytes.count else { return .undefined }
+            if vm.isAsciiString(sVal) { return .number(Double(bytes[idx])) }
+            let cp = ch_str_code_point_at_wtf8(bytes.baseAddress, bytes.count, UInt32(idx))
+            return cp < 0 ? .undefined : .number(Double(cp))
         }
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("codePointAt")), CH_NATIVE_FAST_STR_CODE_POINT_AT)
 
         func padString(_ vm: JSVM, _ thisVal: JSValue, _ args: UnsafeBufferPointer<JSValue>, isStart: Bool) throws -> JSValue {
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.pad called on null or undefined") }
@@ -2202,31 +2178,37 @@ extension JSVM {
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let sVal = try vm.toJSStringValue(vm.tempRoot(at: mark))
-            let sIdx = vm.pushTempRoot(sVal)
-            let sUnits = vm.readStringUTF16(vm.tempRoot(at: sIdx))
-            let sLen = sUnits.count
+            let sIdx = vm.pushTempRoot(try vm.toJSStringValue(vm.tempRoot(at: mark)))
+            let sLen = vm.stringUTF16Length(vm.tempRoot(at: sIdx))
             let maxLenD = a0 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
             let maxLen = extraBoundedInt(maxLenD, min: 0, max: 1 << 22)
             if maxLen <= sLen { return vm.tempRoot(at: sIdx) }
-            let fUnits: [UInt16]
+            let fIdx: Int
             if a1 < 0 || vm.tempRoot(at: a1).isUndefined {
-                fUnits = [0x20]
+                fIdx = vm.pushTempRoot(try vm.allocString(" "))
             } else {
-                fUnits = try vm.toJSStringUTF16(vm.tempRoot(at: a1))
+                fIdx = vm.pushTempRoot(try vm.toJSStringValue(vm.tempRoot(at: a1)))
             }
-            if fUnits.isEmpty { return vm.tempRoot(at: sIdx) }
-            let padNeeded = maxLen - sLen
-            var out: [UInt16] = []
-            out.reserveCapacity(maxLen)
-            if isStart {
-                for i in 0..<padNeeded { out.append(fUnits[i % fUnits.count]) }
-                out.append(contentsOf: sUnits)
-            } else {
-                out.append(contentsOf: sUnits)
-                for i in 0..<padNeeded { out.append(fUnits[i % fUnits.count]) }
+            let fLen = vm.stringUTF16Length(vm.tempRoot(at: fIdx))
+            if fLen == 0 { return vm.tempRoot(at: sIdx) }
+            let sBytes = vm.readStringBytes(vm.tempRoot(at: sIdx))
+            let fBytes = vm.readStringBytes(vm.tempRoot(at: fIdx))
+            return try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 512) { stackBuf in
+                var heapBuf: UnsafeMutablePointer<UInt8>? = nil
+                var outPtr: UnsafePointer<UInt8>? = nil
+                var outLen = 0
+                var isAscii: Int32 = 0
+                let ok = ch_str_pad_wtf8(
+                    sBytes?.baseAddress, sBytes?.count ?? 0, UInt32(sLen),
+                    fBytes?.baseAddress, fBytes?.count ?? 0, UInt32(fLen),
+                    UInt32(maxLen), isStart ? 1 : 0,
+                    stackBuf.baseAddress!, stackBuf.count,
+                    &heapBuf, &outPtr, &outLen, &isAscii
+                )
+                defer { if let h = heapBuf { free(h) } }
+                if ok == 0 { throw VMError.outOfMemory }
+                return try vm.allocStringInline(bytes: UnsafeBufferPointer(start: outPtr, count: outLen))
             }
-            return try vm.allocStringFromUTF16Slice(out, start: 0, end: out.count)
         }
 
         let padStartFn = try registerNativeFunction({ vm, thisVal, args in
@@ -2461,14 +2443,14 @@ extension JSVM {
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let units = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
-            let size = units.count
+            let sIdx = vm.pushTempRoot(try vm.toJSStringValue(vm.tempRoot(at: mark)))
+            let size = vm.stringUTF16Length(vm.tempRoot(at: sIdx))
             let startD = a0 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
             let start = extraResolveRelativeIndex(startD, length: size)
             let lenD = a1 >= 0 && !vm.tempRoot(at: a1).isUndefined ? try vm.toNumberThrowing(vm.tempRoot(at: a1)) : Double(size)
             let count = min(extraBoundedInt(lenD, min: 0, max: size), size - start)
             if count <= 0 || start >= size { return try vm.allocString("") }
-            return try vm.allocStringFromUTF16Slice(units, start: start, end: start + count)
+            return try vm.sliceJSString(rootIdx: sIdx, start: start, end: start + count)
         }
         setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("substr")), CH_NATIVE_FAST_STR_SUBSTR)
 
@@ -2521,44 +2503,28 @@ extension JSVM {
 
         try defineMethod(strProtoVal, "isWellFormed", length: 0) { vm, thisVal, _ in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.isWellFormed called on null or undefined") }
-            let units = try vm.toJSStringUTF16(thisVal)
-            var i = 0
-            while i < units.count {
-                let u = units[i]
-                if u >= 0xD800 && u <= 0xDBFF {
-                    if i + 1 >= units.count || units[i + 1] < 0xDC00 || units[i + 1] > 0xDFFF { return .bool(false) }
-                    i += 2
-                } else if u >= 0xDC00 && u <= 0xDFFF {
-                    return .bool(false)
-                } else {
-                    i += 1
-                }
-            }
-            return .bool(true)
+            let sVal = try vm.toJSStringValue(thisVal)
+            if vm.isAsciiString(sVal) { return .bool(true) }
+            guard let bytes = vm.readStringBytes(sVal) else { return .bool(true) }
+            return .bool(ch_str_is_well_formed(bytes.baseAddress, bytes.count) != 0)
         }
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("isWellFormed")), CH_NATIVE_FAST_STR_IS_WELL_FORMED)
 
         try defineMethod(strProtoVal, "toWellFormed", length: 0) { vm, thisVal, _ in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.toWellFormed called on null or undefined") }
-            var units = try vm.toJSStringUTF16(thisVal)
-            var i = 0
-            while i < units.count {
-                let u = units[i]
-                if u >= 0xD800 && u <= 0xDBFF {
-                    if i + 1 < units.count && units[i + 1] >= 0xDC00 && units[i + 1] <= 0xDFFF {
-                        i += 2
-                    } else {
-                        units[i] = 0xFFFD
-                        i += 1
-                    }
-                } else if u >= 0xDC00 && u <= 0xDFFF {
-                    units[i] = 0xFFFD
-                    i += 1
-                } else {
-                    i += 1
-                }
+            let mark = vm.pushTempRoot(try vm.toJSStringValue(thisVal))
+            defer { vm.popTempRoots(to: mark) }
+            let sVal = vm.tempRoot(at: mark)
+            if vm.isAsciiString(sVal) { return sVal }
+            guard let bytes = vm.readStringBytes(sVal), bytes.count > 0 else { return sVal }
+            if ch_str_is_well_formed(bytes.baseAddress, bytes.count) != 0 { return sVal }
+            var out = [UInt8](repeating: 0, count: bytes.count)
+            out.withUnsafeMutableBufferPointer { dst in
+                ch_str_to_well_formed(bytes.baseAddress, bytes.count, dst.baseAddress!)
             }
-            return try vm.allocStringFromUTF16Slice(units, start: 0, end: units.count)
+            return try out.withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
         }
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("toWellFormed")), CH_NATIVE_FAST_STR_TO_WELL_FORMED)
     }
 
     // MARK: - Extended Number.prototype Methods

@@ -142,4 +142,75 @@ extension JSVM {
         }
         return bytes.count
     }
+
+    func stringUTF16Length(_ strVal: JSValue) -> Int {
+        guard strVal.isString, let ptr = strVal.asPtr, !ptr.isNull else { return 0 }
+        return Int(ch_string_utf16_len(statePtr.pointee.cageBase, ptr.raw))
+    }
+
+    /// Slices the rooted JS string at `rootIdx` over UTF-16 code unit range `[start, end)`.
+    func sliceJSString(rootIdx: Int, start: Int, end: Int) throws -> JSValue {
+        if start >= end { return try allocString("") }
+        let sVal = tempRoot(at: rootIdx)
+        if isAsciiString(sVal) {
+            guard let bytes = readStringBytes(sVal) else { return try allocString("") }
+            if start == 0 && end == bytes.count { return sVal }
+            if end - start == 1, let cached = asciiCharString(bytes[start]) { return cached }
+            return try allocAsciiSubstring(rootIdx: rootIdx, start: start, len: end - start)
+        }
+        let uLen = stringUTF16Length(sVal)
+        if start == 0 && end == uLen { return sVal }
+        guard let bytes = readStringBytes(sVal) else { return try allocString("") }
+        return try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 512) { stackBuf in
+            var heapBuf: UnsafeMutablePointer<UInt8>? = nil
+            var outPtr: UnsafePointer<UInt8>? = nil
+            var outLen = 0
+            var isAscii: Int32 = 0
+            let ok = ch_str_slice_wtf8(
+                bytes.baseAddress,
+                bytes.count,
+                UInt32(start),
+                UInt32(end),
+                stackBuf.baseAddress!,
+                stackBuf.count,
+                &heapBuf,
+                &outPtr,
+                &outLen,
+                &isAscii
+            )
+            defer { if let h = heapBuf { free(h) } }
+            if ok == 0 { throw VMError.outOfMemory }
+            guard let p = outPtr, outLen > 0 else { return try allocString("") }
+            // `outPtr` may point directly into the cage; copy out before allocating in the cage.
+            if heapBuf != nil || p == UnsafePointer(stackBuf.baseAddress!) {
+                return try allocStringInline(bytes: UnsafeBufferPointer(start: p, count: outLen))
+            }
+            if outLen <= stackBuf.count {
+                memcpy(stackBuf.baseAddress!, p, outLen)
+                return try allocStringInline(bytes: UnsafeBufferPointer(start: stackBuf.baseAddress!, count: outLen))
+            }
+            let copy = Array(UnsafeBufferPointer(start: p, count: outLen))
+            return try copy.withUnsafeBufferPointer { try allocStringInline(bytes: $0) }
+        }
+    }
+
+    /// Searches/matches rooted JS strings `hayIdx` and `needleIdx` via `ch_str_match_wtf8`.
+    func matchJSString(hayIdx: Int, needleIdx: Int, pos: Int, mode: ChStrMatchMode) -> Int64 {
+        let hayVal = tempRoot(at: hayIdx)
+        let needleVal = tempRoot(at: needleIdx)
+        let hayBytes = readStringBytes(hayVal)
+        let needleBytes = readStringBytes(needleVal)
+        let hayULen = UInt32(stringUTF16Length(hayVal))
+        let needleULen = UInt32(stringUTF16Length(needleVal))
+        return ch_str_match_wtf8(
+            hayBytes?.baseAddress,
+            hayBytes?.count ?? 0,
+            hayULen,
+            needleBytes?.baseAddress,
+            needleBytes?.count ?? 0,
+            needleULen,
+            UInt32(max(0, pos)),
+            Int32(mode.rawValue)
+        )
+    }
 }

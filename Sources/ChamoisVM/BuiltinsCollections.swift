@@ -377,6 +377,7 @@ extension JSVM {
             let k = UInt32(vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).kind)
             return .bool(k == CH_CELL_TYPED_ARRAY || k == CH_CELL_DATA_VIEW)
         }
+        setNativeFastKind(getProperty(abCtor, atomId: internAtom("isView")), CH_NATIVE_FAST_AB_IS_VIEW)
 
         let abSpeciesGetter: NativeFunction = { _, thisVal, _ in thisVal }
         try defineAccessorValue(
@@ -1242,6 +1243,7 @@ extension JSVM {
             guard k >= 0 && k < len else { return .undefined }
             return try readTAElem(vm, vm.tempRoot(at: mark), kind: kind, index: k)
         }
+        setNativeFastKind(getProperty(taProtoVal, atomId: internAtom("at")), CH_NATIVE_FAST_TA_AT)
 
         try defineMethod(taProtoVal, "fill", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
@@ -1259,26 +1261,21 @@ extension JSVM {
             let (_, _, curLen) = try validateTypedArray(vm, vm.tempRoot(at: mark), method: "TypedArray.prototype.fill")
             let actualEnd = min(end, curLen)
             if start >= actualEnd { return vm.tempRoot(at: mark) }
-            if isBigInt {
-                let bi = vm.tempRoot(at: biIdx)
-                for i in start..<actualEnd {
-                    try vm.writeBigIntTypedArrayElement(vm.tempRoot(at: mark), index: i, value: bi)
-                }
-                return vm.tempRoot(at: mark)
-            }
             let ta = vm.heap.rawPtr(vm.tempRoot(at: mark).asPtr!).load(as: ChTypedArrayCell.self)
             let ab = vm.heap.rawPtr(HeapPtr32(unchecked: ta.buffer)).load(as: ChArrayBufferCell.self)
             guard (ab.header.flags & UInt8(CH_FLAG_DETACHED)) == 0, let data = ab.data else {
                 throw VMError.jsException("TypeError: Cannot perform TypedArray.prototype.fill on a detached ArrayBuffer")
             }
             let base = data.advanced(by: Int(ta.byteOffset))
-            if UInt32(kind) == CH_TA_UINT8 {
-                memset(base.advanced(by: start), Int32(ch_f64_to_u32(fillNum) & 0xff), actualEnd - start)
+            if isBigInt {
+                let bits = vm.bigIntToUInt64Truncating(vm.tempRoot(at: biIdx))
+                ch_ta_fill_i64(base, kind, start, actualEnd, bits)
             } else {
-                for i in start..<actualEnd { writeNumericElem(base, kind: kind, index: i, num: fillNum) }
+                ch_ta_fill_numeric(base, kind, start, actualEnd, fillNum)
             }
             return vm.tempRoot(at: mark)
         }
+        setNativeFastKind(getProperty(taProtoVal, atomId: internAtom("fill")), CH_NATIVE_FAST_TA_FILL)
 
         try defineMethod(taProtoVal, "copyWithin", length: 2) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
@@ -1306,6 +1303,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: mark)
         }
+        setNativeFastKind(getProperty(taProtoVal, atomId: internAtom("copyWithin")), CH_NATIVE_FAST_TA_COPY_WITHIN)
 
         try defineMethod(taProtoVal, "subarray", length: 2) { vm, thisVal, args in
             guard thisVal.isObject, let ptr0 = thisVal.asPtr, !ptr0.isNull,
@@ -1402,27 +1400,20 @@ extension JSVM {
                 let dstTa = vm.heap.rawPtr(vm.tempRoot(at: mark).asPtr!).load(as: ChTypedArrayCell.self)
                 let srcTa = vm.heap.rawPtr(vm.tempRoot(at: srcIdx).asPtr!).load(as: ChTypedArrayCell.self)
                 let elemSize = Int(ch_typed_array_elem_size(kind))
-                if srcKind == kind {
-                    let dstAb = vm.heap.rawPtr(HeapPtr32(unchecked: dstTa.buffer)).load(as: ChArrayBufferCell.self)
-                    let srcAb = vm.heap.rawPtr(HeapPtr32(unchecked: srcTa.buffer)).load(as: ChArrayBufferCell.self)
-                    if let dp = dstAb.data, let sp = srcAb.data {
-                        memmove(dp.advanced(by: Int(dstTa.byteOffset) + offset * elemSize), sp.advanced(by: Int(srcTa.byteOffset)), srcLen * elemSize)
+                let dstAb = vm.heap.rawPtr(HeapPtr32(unchecked: dstTa.buffer)).load(as: ChArrayBufferCell.self)
+                let srcAb = vm.heap.rawPtr(HeapPtr32(unchecked: srcTa.buffer)).load(as: ChArrayBufferCell.self)
+                if let dp = dstAb.data, let sp = srcAb.data {
+                    if ch_ta_convert_copy(
+                        dp.advanced(by: Int(dstTa.byteOffset) + offset * elemSize),
+                        kind,
+                        sp.advanced(by: Int(srcTa.byteOffset)),
+                        srcKind,
+                        srcLen,
+                        dstTa.buffer == srcTa.buffer ? 1 : 0
+                    ) == 0 {
+                        throw VMError.outOfMemory
                     }
-                    return .undefined
                 }
-                // Snapshot source elements first to handle overlapping buffers cleanly
-                var vals: [JSValue] = []
-                vals.reserveCapacity(srcLen)
-                let snapMark = vm.tempRoots.count
-                for i in 0..<srcLen {
-                    let el = try readTAElem(vm, vm.tempRoot(at: srcIdx), kind: srcKind, index: i)
-                    _ = vm.pushTempRoot(el)
-                    vals.append(el)
-                }
-                for i in 0..<srcLen {
-                    try writeTAElem(vm, mark, kind: kind, index: offset + i, value: vm.tempRoot(at: snapMark + i))
-                }
-                vm.popTempRoots(to: snapMark)
                 return .undefined
             }
             let srcLen64 = try vm.getArrayLikeLength64Throwing(srcVal)
@@ -1437,6 +1428,7 @@ extension JSVM {
             }
             return .undefined
         }
+        setNativeFastKind(getProperty(taProtoVal, atomId: internAtom("set")), CH_NATIVE_FAST_TA_SET)
 
         try defineMethod(taProtoVal, "slice", length: 2) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
@@ -1472,10 +1464,21 @@ extension JSVM {
                             memmove(dp.advanced(by: dstOff), sp.advanced(by: srcOff), byteCount)
                         }
                     }
-                } else {
-                    for i in 0..<copyCount {
-                        let el = try readTAElem(vm, vm.tempRoot(at: mark), kind: kind, index: begin + i)
-                        try writeTAElem(vm, newIdx, kind: dstKind, index: i, value: el)
+                } else if copyCount > 0 {
+                    let srcElemSize = Int(ch_typed_array_elem_size(kind))
+                    let srcAb = vm.heap.rawPtr(HeapPtr32(unchecked: srcTa.buffer)).load(as: ChArrayBufferCell.self)
+                    let dstAb = vm.heap.rawPtr(HeapPtr32(unchecked: dstTa.buffer)).load(as: ChArrayBufferCell.self)
+                    if let sp = srcAb.data, let dp = dstAb.data {
+                        if ch_ta_convert_copy(
+                            dp.advanced(by: Int(dstTa.byteOffset)),
+                            dstKind,
+                            sp.advanced(by: Int(srcTa.byteOffset) + begin * srcElemSize),
+                            kind,
+                            copyCount,
+                            dstTa.buffer == srcTa.buffer ? 1 : 0
+                        ) == 0 {
+                            throw VMError.outOfMemory
+                        }
                     }
                 }
             }
@@ -1717,6 +1720,24 @@ extension JSVM {
             return vm.tempRoot(at: accIdx)
         }
 
+        func searchTypedArray(_ vm: JSVM, taIdx: Int, kind: UInt16, len: Int, from: Int, backwards: Bool, isIncludes: Bool, search: JSValue) -> Int64 {
+            let ptr = vm.tempRoot(at: taIdx).asPtr!
+            let curLiveLen = Int(ch_typed_array_live_len(vm.statePtr.pointee.cageBase, ptr.raw))
+            if isIncludes && curLiveLen < len && search.isUndefined {
+                return from < len ? Int64(max(from, curLiveLen)) : -1
+            }
+            let effectiveLen = min(len, curLiveLen)
+            if effectiveLen == 0 { return -1 }
+            let ta = vm.heap.rawPtr(ptr).load(as: ChTypedArrayCell.self)
+            let ab = vm.heap.rawPtr(HeapPtr32(unchecked: ta.buffer)).load(as: ChArrayBufferCell.self)
+            guard (ab.header.flags & UInt8(CH_FLAG_DETACHED)) == 0, let data = ab.data else { return -1 }
+            let base = data.advanced(by: Int(ta.byteOffset))
+            if isBigIntTAKind(kind) {
+                return ch_ta_search_bigint(vm.statePtr.pointee.cageBase, base, kind, effectiveLen, from, backwards ? 1 : 0, search.raw)
+            }
+            return ch_ta_search_numeric(base, kind, effectiveLen, from, backwards ? 1 : 0, isIncludes ? 1 : 0, search.raw)
+        }
+
         try defineMethod(taProtoVal, "indexOf", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let sIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
@@ -1728,14 +1749,9 @@ extension JSVM {
             let from = clampRelative(fromD, len: len)
             if from >= len { return .number(-1) }
             let search = sIdx >= 0 ? vm.tempRoot(at: sIdx) : .undefined
-            for i in from..<len {
-                let el = try readTAElem(vm, vm.tempRoot(at: mark), kind: kind, index: i)
-                if !el.isUndefined && vm.strictEqual(el, sIdx >= 0 ? vm.tempRoot(at: sIdx) : search) {
-                    return .number(Double(i))
-                }
-            }
-            return .number(-1)
+            return .number(Double(searchTypedArray(vm, taIdx: mark, kind: kind, len: len, from: from, backwards: false, isIncludes: false, search: search)))
         }
+        setNativeFastKind(getProperty(taProtoVal, atomId: internAtom("indexOf")), CH_NATIVE_FAST_TA_INDEX_OF)
 
         try defineMethod(taProtoVal, "lastIndexOf", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
@@ -1758,14 +1774,9 @@ extension JSVM {
             }
             if from < 0 { return .number(-1) }
             let search = sIdx >= 0 ? vm.tempRoot(at: sIdx) : .undefined
-            for i in stride(from: from, through: 0, by: -1) {
-                let el = try readTAElem(vm, vm.tempRoot(at: mark), kind: kind, index: i)
-                if !el.isUndefined && vm.strictEqual(el, sIdx >= 0 ? vm.tempRoot(at: sIdx) : search) {
-                    return .number(Double(i))
-                }
-            }
-            return .number(-1)
+            return .number(Double(searchTypedArray(vm, taIdx: mark, kind: kind, len: len, from: from, backwards: true, isIncludes: false, search: search)))
         }
+        setNativeFastKind(getProperty(taProtoVal, atomId: internAtom("lastIndexOf")), CH_NATIVE_FAST_TA_LAST_INDEX_OF)
 
         try defineMethod(taProtoVal, "includes", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
@@ -1778,39 +1789,22 @@ extension JSVM {
             let from = clampRelative(fromD, len: len)
             if from >= len { return .bool(false) }
             let search = sIdx >= 0 ? vm.tempRoot(at: sIdx) : .undefined
-            for i in from..<len {
-                let el = try readTAElem(vm, vm.tempRoot(at: mark), kind: kind, index: i)
-                if vm.sameValueZero(el, sIdx >= 0 ? vm.tempRoot(at: sIdx) : search) {
-                    return .bool(true)
-                }
-            }
-            return .bool(false)
+            return .bool(searchTypedArray(vm, taIdx: mark, kind: kind, len: len, from: from, backwards: false, isIncludes: true, search: search) >= 0)
         }
-
-        func reverseTypedArrayInPlace(_ vm: JSVM, ptr: HeapPtr32, kind: UInt16, len: Int) {
-            guard len > 1 else { return }
-            let ta = vm.heap.rawPtr(ptr).load(as: ChTypedArrayCell.self)
-            let ab = vm.heap.rawPtr(HeapPtr32(unchecked: ta.buffer)).load(as: ChArrayBufferCell.self)
-            guard (ab.header.flags & UInt8(CH_FLAG_DETACHED)) == 0, let data = ab.data else { return }
-            let elemSize = Int(ch_typed_array_elem_size(kind))
-            let base = data.advanced(by: Int(ta.byteOffset))
-            var tmp: UInt64 = 0
-            var lo = 0, hi = len - 1
-            while lo < hi {
-                let pLo = base.advanced(by: lo * elemSize)
-                let pHi = base.advanced(by: hi * elemSize)
-                memcpy(&tmp, pLo, elemSize)
-                memcpy(pLo, pHi, elemSize)
-                memcpy(pHi, &tmp, elemSize)
-                lo += 1; hi -= 1
-            }
-        }
+        setNativeFastKind(getProperty(taProtoVal, atomId: internAtom("includes")), CH_NATIVE_FAST_TA_INCLUDES)
 
         try defineMethod(taProtoVal, "reverse", length: 0) { vm, thisVal, _ in
             let (ptr, kind, len) = try validateTypedArray(vm, thisVal, method: "TypedArray.prototype.reverse", forWrite: true)
-            reverseTypedArrayInPlace(vm, ptr: ptr, kind: kind, len: len)
+            if len > 1 {
+                let ta = vm.heap.rawPtr(ptr).load(as: ChTypedArrayCell.self)
+                let ab = vm.heap.rawPtr(HeapPtr32(unchecked: ta.buffer)).load(as: ChArrayBufferCell.self)
+                if (ab.header.flags & UInt8(CH_FLAG_DETACHED)) == 0, let data = ab.data {
+                    ch_ta_reverse(data.advanced(by: Int(ta.byteOffset)), kind, len)
+                }
+            }
             return thisVal
         }
+        setNativeFastKind(getProperty(taProtoVal, atomId: internAtom("reverse")), CH_NATIVE_FAST_TA_REVERSE)
 
         try defineMethod(taProtoVal, "toReversed", length: 0) { vm, thisVal, _ in
             let mark = vm.pushTempRoot(thisVal)
@@ -1818,61 +1812,25 @@ extension JSVM {
             let (_, kind, len) = try validateTypedArray(vm, vm.tempRoot(at: mark), method: "TypedArray.prototype.toReversed")
             let (newTA, newAb) = try vm.allocTypedArray(kind: kind, length: len)
             if len > 0 {
-                let elemSize = Int(ch_typed_array_elem_size(kind))
                 let srcTa = vm.heap.rawPtr(vm.tempRoot(at: mark).asPtr!).load(as: ChTypedArrayCell.self)
                 let srcAb = vm.heap.rawPtr(HeapPtr32(unchecked: srcTa.buffer)).load(as: ChArrayBufferCell.self)
                 let dstAb = vm.heap.rawPtr(newAb.asPtr!).load(as: ChArrayBufferCell.self)
                 if let sp = srcAb.data, let dp = dstAb.data {
-                    for i in 0..<len {
-                        memcpy(dp.advanced(by: i * elemSize), sp.advanced(by: Int(srcTa.byteOffset) + (len - 1 - i) * elemSize), elemSize)
-                    }
+                    ch_ta_copy_reversed(dp, sp.advanced(by: Int(srcTa.byteOffset)), kind, len)
                 }
             }
             return newTA
         }
 
-        /// True when `a` comes before `b` in the default order of a typed array sort: numbers in
-        /// ascending order, -0 before +0, and NaN last.
-        @inline(__always)
-        func typedArrayDefaultLess(_ a: Double, _ b: Double) -> Bool {
-            if a < b { return true }
-            if a > b { return false }
-            if a == b { return a == 0.0 && a.sign == .minus && b.sign == .plus }
-            return !a.isNaN && b.isNaN
-        }
-
-        /// Reads the `len` elements of the typed array in temp root `taIdx`, sorts them (with the
-        /// comparator in temp root `cmpIdx` when `cmpIdx >= 0` and that value is not `undefined`),
-        /// and gives the sorted values to `body` in a buffer that the GC traces.
-        func withSortedTypedArrayValues<R>(_ vm: JSVM, taIdx: Int, kind: UInt16, len: Int, cmpIdx: Int, _ body: (RootedValueBuffer) throws -> R) throws -> R {
+        /// Reads the `len` elements of the typed array in temp root `taIdx`, sorts them with the
+        /// comparator in temp root `cmpIdx`, and gives the sorted values to `body` in a rooted buffer.
+        func withComparatorSortedTypedArrayValues<R>(_ vm: JSVM, taIdx: Int, kind: UInt16, len: Int, cmpIdx: Int, _ body: (RootedValueBuffer) throws -> R) throws -> R {
             try vm.withRootedValueBuffer(capacity: len) { items in
                 for i in 0..<len {
                     try items.append(try readTAElem(vm, vm.tempRoot(at: taIdx), kind: kind, index: i))
                 }
-                if len < 2 { return try body(items) }
-                if cmpIdx >= 0 && !vm.tempRoot(at: cmpIdx).isUndefined {
+                if len >= 2 {
                     try vm.sortValuesWithComparator(items, comparatorRoot: cmpIdx)
-                } else if isBigIntTAKind(kind) {
-                    // The comparison allocates nothing, so the merge area needs no GC root.
-                    let tmp = UnsafeMutablePointer<UInt64>.allocate(capacity: len / 2 + 1)
-                    defer { tmp.deallocate() }
-                    if UInt32(kind) == CH_TA_BIGINT64 {
-                        StableSort.sort(items.base, count: len, tmp: tmp, tmpLive: { _ in }) { x, y in
-                            vm.bigIntToInt64Truncating(JSValue(raw: x.pointee)) > vm.bigIntToInt64Truncating(JSValue(raw: y.pointee))
-                        }
-                    } else {
-                        StableSort.sort(items.base, count: len, tmp: tmp, tmpLive: { _ in }) { x, y in
-                            vm.bigIntToUInt64Truncating(JSValue(raw: x.pointee)) > vm.bigIntToUInt64Truncating(JSValue(raw: y.pointee))
-                        }
-                    }
-                } else {
-                    // Numbers that compare equal are the same value, so the sort need not be stable.
-                    var nums = [Double](unsafeUninitializedCapacity: len) { buf, count in
-                        for i in 0..<len { buf[i] = items[i].asNumber ?? 0.0 }
-                        count = len
-                    }
-                    nums.sort(by: typedArrayDefaultLess)
-                    for i in 0..<len { items.base[i] = JSValue.number(nums[i]).raw }
                 }
                 return try body(items)
             }
@@ -1882,37 +1840,62 @@ extension JSVM {
             let mark = vm.pushTempRoot(thisVal)
             let cmpIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
-            if cmpIdx >= 0 && !vm.tempRoot(at: cmpIdx).isUndefined {
+            let hasCmp = cmpIdx >= 0 && !vm.tempRoot(at: cmpIdx).isUndefined
+            if hasCmp {
                 let c = vm.tempRoot(at: cmpIdx)
                 guard c.isClosure || vm.isNativeFunction(c) else {
                     throw VMError.jsException("TypeError: TypedArray.prototype.sort comparefn must be undefined or a function")
                 }
             }
-            let (_, kind, len) = try validateTypedArray(vm, vm.tempRoot(at: mark), method: "TypedArray.prototype.sort", forWrite: true)
+            let (ptr, kind, len) = try validateTypedArray(vm, vm.tempRoot(at: mark), method: "TypedArray.prototype.sort", forWrite: true)
             if len > 1 {
-                try withSortedTypedArrayValues(vm, taIdx: mark, kind: kind, len: len, cmpIdx: cmpIdx) { sorted in
-                    let curLen = Int(ch_typed_array_live_len(vm.statePtr.pointee.cageBase, vm.tempRoot(at: mark).asPtr!.raw))
-                    let writeCount = min(len, curLen)
-                    for i in 0..<writeCount {
-                        try writeTAElem(vm, mark, kind: kind, index: i, value: sorted[i])
+                if !hasCmp {
+                    let ta = vm.heap.rawPtr(ptr).load(as: ChTypedArrayCell.self)
+                    let ab = vm.heap.rawPtr(HeapPtr32(unchecked: ta.buffer)).load(as: ChArrayBufferCell.self)
+                    if (ab.header.flags & UInt8(CH_FLAG_DETACHED)) == 0, let data = ab.data {
+                        ch_ta_sort_default(data.advanced(by: Int(ta.byteOffset)), kind, len)
+                    }
+                } else {
+                    try withComparatorSortedTypedArrayValues(vm, taIdx: mark, kind: kind, len: len, cmpIdx: cmpIdx) { sorted in
+                        let curLen = Int(ch_typed_array_live_len(vm.statePtr.pointee.cageBase, vm.tempRoot(at: mark).asPtr!.raw))
+                        let writeCount = min(len, curLen)
+                        for i in 0..<writeCount {
+                            try writeTAElem(vm, mark, kind: kind, index: i, value: sorted[i])
+                        }
                     }
                 }
             }
             return vm.tempRoot(at: mark)
         }
+        setNativeFastKind(getProperty(taProtoVal, atomId: internAtom("sort")), CH_NATIVE_FAST_TA_SORT)
 
         try defineMethod(taProtoVal, "toSorted", length: 1) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
             let cmpIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
-            if cmpIdx >= 0 && !vm.tempRoot(at: cmpIdx).isUndefined {
+            let hasCmp = cmpIdx >= 0 && !vm.tempRoot(at: cmpIdx).isUndefined
+            if hasCmp {
                 let c = vm.tempRoot(at: cmpIdx)
                 guard c.isClosure || vm.isNativeFunction(c) else {
                     throw VMError.jsException("TypeError: TypedArray.prototype.toSorted comparefn must be undefined or a function")
                 }
             }
             let (_, kind, len) = try validateTypedArray(vm, vm.tempRoot(at: mark), method: "TypedArray.prototype.toSorted")
-            return try withSortedTypedArrayValues(vm, taIdx: mark, kind: kind, len: len, cmpIdx: cmpIdx) { sorted in
+            if !hasCmp {
+                let (newTA, newAb) = try vm.allocTypedArray(kind: kind, length: len)
+                if len > 0 {
+                    let elemSize = Int(ch_typed_array_elem_size(kind))
+                    let srcTa = vm.heap.rawPtr(vm.tempRoot(at: mark).asPtr!).load(as: ChTypedArrayCell.self)
+                    let srcAb = vm.heap.rawPtr(HeapPtr32(unchecked: srcTa.buffer)).load(as: ChArrayBufferCell.self)
+                    let dstAb = vm.heap.rawPtr(newAb.asPtr!).load(as: ChArrayBufferCell.self)
+                    if let sp = srcAb.data, let dp = dstAb.data {
+                        memcpy(dp, sp.advanced(by: Int(srcTa.byteOffset)), len * elemSize)
+                        if len > 1 { ch_ta_sort_default(dp, kind, len) }
+                    }
+                }
+                return newTA
+            }
+            return try withComparatorSortedTypedArrayValues(vm, taIdx: mark, kind: kind, len: len, cmpIdx: cmpIdx) { sorted in
                 let (newTA, _) = try vm.allocTypedArray(kind: kind, length: len)
                 let newIdx = vm.pushTempRoot(newTA)
                 for i in 0..<len {
@@ -1995,15 +1978,69 @@ extension JSVM {
             let sepIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
             let (_, kind, len) = try validateTypedArray(vm, vm.tempRoot(at: mark), method: "TypedArray.prototype.join")
-            let sep = (sepIdx < 0 || vm.tempRoot(at: sepIdx).isUndefined) ? "," : try vm.toJSString(vm.tempRoot(at: sepIdx))
-            var parts: [String] = []
-            parts.reserveCapacity(len)
-            for i in 0..<len {
-                let el = try readTAElem(vm, vm.tempRoot(at: mark), kind: kind, index: i)
-                parts.append(el.isUndefined ? "" : vm.toDisplayString(el))
+            let sepStrVal: JSValue = (sepIdx < 0 || vm.tempRoot(at: sepIdx).isUndefined)
+                ? try vm.allocString(",")
+                : try vm.toJSStringValue(vm.tempRoot(at: sepIdx))
+            let sepRootIdx = vm.pushTempRoot(sepStrVal)
+            if len == 0 { return try vm.allocString("") }
+            let taPtr = vm.tempRoot(at: mark).asPtr!
+            let curLiveLen = Int(ch_typed_array_live_len(vm.statePtr.pointee.cageBase, taPtr.raw))
+            let sepBuf = vm.readStringBytes(vm.tempRoot(at: sepRootIdx))
+            let sepPtr = sepBuf?.baseAddress
+            let sepLen = sepBuf?.count ?? 0
+            if curLiveLen >= len {
+                let ta = vm.heap.rawPtr(taPtr).load(as: ChTypedArrayCell.self)
+                let ab = vm.heap.rawPtr(HeapPtr32(unchecked: ta.buffer)).load(as: ChArrayBufferCell.self)
+                if (ab.header.flags & UInt8(CH_FLAG_DETACHED)) == 0, let data = ab.data {
+                    return try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 512) { stackBuf in
+                        var heapBuf: UnsafeMutablePointer<UInt8>? = nil
+                        var outPtr: UnsafePointer<UInt8>? = nil
+                        var outLen = 0
+                        let ok = ch_ta_join_to_buf(
+                            data.advanced(by: Int(ta.byteOffset)),
+                            kind,
+                            len,
+                            sepPtr,
+                            sepLen,
+                            stackBuf.baseAddress!,
+                            stackBuf.count,
+                            &heapBuf,
+                            &outPtr,
+                            &outLen
+                        )
+                        defer { if let h = heapBuf { free(h) } }
+                        if ok == 0 { throw VMError.outOfMemory }
+                        return try vm.allocStringInline(bytes: UnsafeBufferPointer(start: outPtr, count: outLen))
+                    }
+                }
             }
-            return try vm.allocString(parts.joined(separator: sep))
+            // Buffer detached or shrunk during separator coercion: format live prefix, empty strings for tail.
+            var out = WTF8Builder()
+            let livePrefix = min(len, curLiveLen)
+            if livePrefix > 0 {
+                let ta = vm.heap.rawPtr(taPtr).load(as: ChTypedArrayCell.self)
+                let ab = vm.heap.rawPtr(HeapPtr32(unchecked: ta.buffer)).load(as: ChArrayBufferCell.self)
+                if (ab.header.flags & UInt8(CH_FLAG_DETACHED)) == 0, let data = ab.data {
+                    try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 256) { stackBuf in
+                        var heapBuf: UnsafeMutablePointer<UInt8>? = nil
+                        var outPtr: UnsafePointer<UInt8>? = nil
+                        var outLen = 0
+                        if ch_ta_join_to_buf(data.advanced(by: Int(ta.byteOffset)), kind, livePrefix, sepPtr, sepLen, stackBuf.baseAddress!, stackBuf.count, &heapBuf, &outPtr, &outLen) == 0 {
+                            throw VMError.outOfMemory
+                        }
+                        defer { if let h = heapBuf { free(h) } }
+                        if let p = outPtr, outLen > 0 { out.append(UnsafeBufferPointer(start: p, count: outLen)) }
+                    }
+                }
+            }
+            if let sp = sepPtr, sepLen > 0 {
+                let tailSeps = livePrefix > 0 ? (len - livePrefix) : (len - 1)
+                let sepSpan = UnsafeBufferPointer(start: sp, count: sepLen)
+                for _ in 0..<tailSeps { out.append(sepSpan) }
+            }
+            return try vm.allocString(out)
         }
+        setNativeFastKind(getProperty(taProtoVal, atomId: internAtom("join")), CH_NATIVE_FAST_TA_JOIN)
 
         try defineMethod(taProtoVal, "toLocaleString", length: 0) { vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)

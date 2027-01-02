@@ -1883,32 +1883,13 @@ extension JSVM {
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let curThis = vm.tempRoot(at: mark)
-            if curThis.isString, let ptr = curThis.asPtr, !ptr.isNull {
-                let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
-                if (hdr.flags & UInt8(CH_FLAG_ASCII)) != 0 {
-                    let n = Int(hdr.extra)
-                    let startD = a0 >= 0 && !vm.tempRoot(at: a0).isUndefined ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
-                    let endD = a1 >= 0 && !vm.tempRoot(at: a1).isUndefined ? try vm.toNumberThrowing(vm.tempRoot(at: a1)) : Double(n)
-                    let start = resolveRelativeIndex(startD, length: n)
-                    let end = resolveRelativeIndex(endD, length: n)
-                    if start >= end { return try vm.allocString("") }
-                    if start == 0 && end == n { return vm.tempRoot(at: mark) }
-                    if let buf = vm.readStringBytes(vm.tempRoot(at: mark)) {
-                        if end - start == 1, let cached = vm.asciiCharString(buf[start]) { return cached }
-                        let slice = Array(buf[start..<end])
-                        return try slice.withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
-                    }
-                }
-            }
-            let units = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
-            let n = units.count
+            let sIdx = vm.pushTempRoot(try vm.toJSStringValue(vm.tempRoot(at: mark)))
+            let n = vm.stringUTF16Length(vm.tempRoot(at: sIdx))
             let startD = a0 >= 0 && !vm.tempRoot(at: a0).isUndefined ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
             let endD = a1 >= 0 && !vm.tempRoot(at: a1).isUndefined ? try vm.toNumberThrowing(vm.tempRoot(at: a1)) : Double(n)
             let start = resolveRelativeIndex(startD, length: n)
             let end = resolveRelativeIndex(endD, length: n)
-            if start >= end { return try vm.allocString("") }
-            return try vm.allocStringFromUTF16Slice(units, start: start, end: end)
+            return try vm.sliceJSString(rootIdx: sIdx, start: start, end: end)
         }
         setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("slice")), CH_NATIVE_FAST_STR_SLICE)
         try defineMethod(strProtoVal, "substring", length: 2) { vm, thisVal, args in
@@ -1917,34 +1898,14 @@ extension JSVM {
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let curThis = vm.tempRoot(at: mark)
-            if curThis.isString, let ptr = curThis.asPtr, !ptr.isNull {
-                let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
-                if (hdr.flags & UInt8(CH_FLAG_ASCII)) != 0 {
-                    let n = Int(hdr.extra)
-                    let startD = a0 >= 0 && !vm.tempRoot(at: a0).isUndefined ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
-                    let endD = a1 >= 0 && !vm.tempRoot(at: a1).isUndefined ? try vm.toNumberThrowing(vm.tempRoot(at: a1)) : Double(n)
-                    var start = clampIndex(startD, limit: n)
-                    var end = clampIndex(endD, limit: n)
-                    if start > end { swap(&start, &end) }
-                    if start == end { return try vm.allocString("") }
-                    if start == 0 && end == n { return vm.tempRoot(at: mark) }
-                    if let buf = vm.readStringBytes(vm.tempRoot(at: mark)) {
-                        if end - start == 1, let cached = vm.asciiCharString(buf[start]) { return cached }
-                        let slice = Array(buf[start..<end])
-                        return try slice.withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
-                    }
-                }
-            }
-            let units = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
-            let n = units.count
+            let sIdx = vm.pushTempRoot(try vm.toJSStringValue(vm.tempRoot(at: mark)))
+            let n = vm.stringUTF16Length(vm.tempRoot(at: sIdx))
             let startD = a0 >= 0 && !vm.tempRoot(at: a0).isUndefined ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
             let endD = a1 >= 0 && !vm.tempRoot(at: a1).isUndefined ? try vm.toNumberThrowing(vm.tempRoot(at: a1)) : Double(n)
             var start = clampIndex(startD, limit: n)
             var end = clampIndex(endD, limit: n)
             if start > end { swap(&start, &end) }
-            if start == end { return try vm.allocString("") }
-            return try vm.allocStringFromUTF16Slice(units, start: start, end: end)
+            return try vm.sliceJSString(rootIdx: sIdx, start: start, end: end)
         }
         setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("substring")), CH_NATIVE_FAST_STR_SUBSTRING)
         try defineMethod(strProtoVal, "indexOf", length: 1) { vm, thisVal, args in
@@ -1953,22 +1914,12 @@ extension JSVM {
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let sUnits = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
-            let nUnits = a0 >= 0 ? try vm.toJSStringUTF16(vm.tempRoot(at: a0)) : Array("undefined".utf16)
+            let sIdx = vm.pushTempRoot(try vm.toJSStringValue(vm.tempRoot(at: mark)))
+            let nIdx = vm.pushTempRoot(a0 >= 0 ? try vm.toJSStringValue(vm.tempRoot(at: a0)) : try vm.allocString("undefined"))
+            let sLen = vm.stringUTF16Length(vm.tempRoot(at: sIdx))
             let posD = a1 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a1)) : 0.0
-            let start = clampIndex(posD, limit: sUnits.count)
-            if nUnits.isEmpty { return .number(Double(start)) }
-            if nUnits.count > sUnits.count { return .number(-1) }
-            let limit = sUnits.count - nUnits.count
-            if start > limit { return .number(-1) }
-            for i in start...limit {
-                var match = true
-                for j in 0..<nUnits.count {
-                    if sUnits[i + j] != nUnits[j] { match = false; break }
-                }
-                if match { return .number(Double(i)) }
-            }
-            return .number(-1)
+            let start = clampIndex(posD, limit: sLen)
+            return .number(Double(vm.matchJSString(hayIdx: sIdx, needleIdx: nIdx, pos: start, mode: CH_STR_MATCH_INDEX_OF)))
         }
         setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("indexOf")), CH_NATIVE_FAST_STR_INDEX_OF)
         try defineMethod(strProtoVal, "lastIndexOf", length: 1) { vm, thisVal, args in
@@ -1977,21 +1928,12 @@ extension JSVM {
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let sUnits = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
-            let nUnits = a0 >= 0 ? try vm.toJSStringUTF16(vm.tempRoot(at: a0)) : Array("undefined".utf16)
+            let sIdx = vm.pushTempRoot(try vm.toJSStringValue(vm.tempRoot(at: mark)))
+            let nIdx = vm.pushTempRoot(a0 >= 0 ? try vm.toJSStringValue(vm.tempRoot(at: a0)) : try vm.allocString("undefined"))
+            let sLen = vm.stringUTF16Length(vm.tempRoot(at: sIdx))
             let posD = a1 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a1)) : Double.infinity
-            let maxStart = sUnits.count - nUnits.count
-            if maxStart < 0 { return .number(-1) }
-            let start = posD.isNaN ? maxStart : clampIndex(posD, limit: maxStart)
-            if nUnits.isEmpty { return .number(Double(start)) }
-            for i in stride(from: start, through: 0, by: -1) {
-                var match = true
-                for j in 0..<nUnits.count {
-                    if sUnits[i + j] != nUnits[j] { match = false; break }
-                }
-                if match { return .number(Double(i)) }
-            }
-            return .number(-1)
+            let maxPos = posD.isNaN ? sLen : clampIndex(posD, limit: sLen)
+            return .number(Double(vm.matchJSString(hayIdx: sIdx, needleIdx: nIdx, pos: maxPos, mode: CH_STR_MATCH_LAST_INDEX_OF)))
         }
         setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("lastIndexOf")), CH_NATIVE_FAST_STR_LAST_INDEX_OF)
         try defineMethod(strProtoVal, "includes", length: 1) { vm, thisVal, args in
@@ -2000,22 +1942,14 @@ extension JSVM {
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let sUnits = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
+            let sIdx = vm.pushTempRoot(try vm.toJSStringValue(vm.tempRoot(at: mark)))
             if a0 >= 0, try vm.isRegExpThrowing(vm.tempRoot(at: a0)) {
                 throw VMError.jsException("TypeError: First argument to String.prototype.includes must not be a regular expression")
             }
-            let nUnits = a0 >= 0 ? try vm.toJSStringUTF16(vm.tempRoot(at: a0)) : Array("undefined".utf16)
-            let pos = a1 >= 0 ? clampIndex(try vm.toNumberThrowing(vm.tempRoot(at: a1)), limit: sUnits.count) : 0
-            if nUnits.isEmpty { return .bool(true) }
-            if pos + nUnits.count > sUnits.count { return .bool(false) }
-            for i in pos...(sUnits.count - nUnits.count) {
-                var match = true
-                for j in 0..<nUnits.count {
-                    if sUnits[i + j] != nUnits[j] { match = false; break }
-                }
-                if match { return .bool(true) }
-            }
-            return .bool(false)
+            let nIdx = vm.pushTempRoot(a0 >= 0 ? try vm.toJSStringValue(vm.tempRoot(at: a0)) : try vm.allocString("undefined"))
+            let sLen = vm.stringUTF16Length(vm.tempRoot(at: sIdx))
+            let pos = a1 >= 0 ? clampIndex(try vm.toNumberThrowing(vm.tempRoot(at: a1)), limit: sLen) : 0
+            return .bool(vm.matchJSString(hayIdx: sIdx, needleIdx: nIdx, pos: pos, mode: CH_STR_MATCH_INCLUDES) != 0)
         }
         setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("includes")), CH_NATIVE_FAST_STR_INCLUDES)
         try defineMethod(strProtoVal, "startsWith", length: 1) { vm, thisVal, args in
@@ -2024,17 +1958,14 @@ extension JSVM {
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let sUnits = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
+            let sIdx = vm.pushTempRoot(try vm.toJSStringValue(vm.tempRoot(at: mark)))
             if a0 >= 0, try vm.isRegExpThrowing(vm.tempRoot(at: a0)) {
                 throw VMError.jsException("TypeError: First argument to String.prototype.startsWith must not be a regular expression")
             }
-            let nUnits = a0 >= 0 ? try vm.toJSStringUTF16(vm.tempRoot(at: a0)) : Array("undefined".utf16)
-            let pos = a1 >= 0 ? clampIndex(try vm.toNumberThrowing(vm.tempRoot(at: a1)), limit: sUnits.count) : 0
-            if pos + nUnits.count > sUnits.count { return .bool(false) }
-            for j in 0..<nUnits.count {
-                if sUnits[pos + j] != nUnits[j] { return .bool(false) }
-            }
-            return .bool(true)
+            let nIdx = vm.pushTempRoot(a0 >= 0 ? try vm.toJSStringValue(vm.tempRoot(at: a0)) : try vm.allocString("undefined"))
+            let sLen = vm.stringUTF16Length(vm.tempRoot(at: sIdx))
+            let pos = a1 >= 0 ? clampIndex(try vm.toNumberThrowing(vm.tempRoot(at: a1)), limit: sLen) : 0
+            return .bool(vm.matchJSString(hayIdx: sIdx, needleIdx: nIdx, pos: pos, mode: CH_STR_MATCH_STARTS_WITH) != 0)
         }
         setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("startsWith")), CH_NATIVE_FAST_STR_STARTS_WITH)
         try defineMethod(strProtoVal, "endsWith", length: 1) { vm, thisVal, args in
@@ -2043,20 +1974,16 @@ extension JSVM {
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let sUnits = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
+            let sIdx = vm.pushTempRoot(try vm.toJSStringValue(vm.tempRoot(at: mark)))
             if a0 >= 0, try vm.isRegExpThrowing(vm.tempRoot(at: a0)) {
                 throw VMError.jsException("TypeError: First argument to String.prototype.endsWith must not be a regular expression")
             }
-            let nUnits = a0 >= 0 ? try vm.toJSStringUTF16(vm.tempRoot(at: a0)) : Array("undefined".utf16)
+            let nIdx = vm.pushTempRoot(a0 >= 0 ? try vm.toJSStringValue(vm.tempRoot(at: a0)) : try vm.allocString("undefined"))
+            let sLen = vm.stringUTF16Length(vm.tempRoot(at: sIdx))
             let endPos = a1 >= 0 && !vm.tempRoot(at: a1).isUndefined
-                ? clampIndex(try vm.toNumberThrowing(vm.tempRoot(at: a1)), limit: sUnits.count)
-                : sUnits.count
-            let start = endPos - nUnits.count
-            if start < 0 { return .bool(false) }
-            for j in 0..<nUnits.count {
-                if sUnits[start + j] != nUnits[j] { return .bool(false) }
-            }
-            return .bool(true)
+                ? clampIndex(try vm.toNumberThrowing(vm.tempRoot(at: a1)), limit: sLen)
+                : sLen
+            return .bool(vm.matchJSString(hayIdx: sIdx, needleIdx: nIdx, pos: endPos, mode: CH_STR_MATCH_ENDS_WITH) != 0)
         }
         setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("endsWith")), CH_NATIVE_FAST_STR_ENDS_WITH)
         try defineMethod(strProtoVal, "split", length: 2) { vm, thisVal, args in

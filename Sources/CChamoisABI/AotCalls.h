@@ -61,7 +61,7 @@ static int32_t ch_an_iteration(CH_AN_PARAMS) {
         return __builtin_expect(ok, 1) ? CH_DISPATCH_OK : ch_an_swift(CH_AN_ARGS); \
     }
 CH_AN_CALL(ch_an_str_slice, ch_interp_string_slice_ascii(vm, ch_an_kind(vm, fnOff), thisVal, args, argc, out))
-CH_AN_CALL(ch_an_str_match, ch_interp_string_match_ascii(cage, ch_an_kind(vm, fnOff), thisVal, args, argc, out))
+CH_AN_CALL(ch_an_str_match, ch_interp_string_match_ascii(vm, ch_an_kind(vm, fnOff), thisVal, args, argc, out))
 CH_AN_CALL(ch_an_str_trim, ch_interp_string_trim_ascii(vm, thisVal, 3u, out))
 CH_AN_CALL(ch_an_str_case, ch_interp_string_case(vm, thisVal, ch_an_kind(vm, fnOff) == CH_NATIVE_FAST_STR_TO_UPPER, out))
 CH_AN_CALL(ch_an_array_pop, ch_interp_array_pop(vm, thisVal, out))
@@ -331,7 +331,7 @@ CH_AN_RUN(ch_an_json, 0, ch_interp_json_builtin(vm, fp, vm->curIp, ch_an_kind(vm
 #define L ch_an_leaf
 #define L8 L, L, L, L, L, L, L, L
 #define L64 L8, L8, L8, L8, L8, L8, L8, L8
-_Static_assert(CH_NATIVE_FAST_OBJECT_GET_OWN_PROP_DESC < 256u, "chamois_aot_native_table has one entry for each kind");
+_Static_assert(CH_NATIVE_FAST_ARRAY_REDUCE_RIGHT < 256u, "chamois_aot_native_table has one entry for each kind");
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Winitializer-overrides"
 const ChAotNativeFn chamois_aot_native_table[256] = {
@@ -351,7 +351,10 @@ const ChAotNativeFn chamois_aot_native_table[256] = {
     [CH_NATIVE_FAST_ARRAY_EVERY] = ch_an_array_iter,
     [CH_NATIVE_FAST_ARRAY_FIND] = ch_an_array_iter,
     [CH_NATIVE_FAST_ARRAY_FIND_INDEX] = ch_an_array_iter,
+    [CH_NATIVE_FAST_ARRAY_FIND_LAST] = ch_an_array_iter,
+    [CH_NATIVE_FAST_ARRAY_FIND_LAST_INDEX] = ch_an_array_iter,
     [CH_NATIVE_FAST_ARRAY_REDUCE] = ch_an_array_iter,
+    [CH_NATIVE_FAST_ARRAY_REDUCE_RIGHT] = ch_an_array_iter,
     [CH_NATIVE_FAST_ARRAY_FLAT_MAP] = ch_an_array_iter,
     [CH_NATIVE_FAST_ARRAY_SORT] = ch_an_array_sort,
     [CH_NATIVE_FAST_ARRAY_TO_SORTED] = ch_an_array_sort,

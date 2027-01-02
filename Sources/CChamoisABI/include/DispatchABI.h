@@ -746,6 +746,30 @@ typedef struct {
 #define CH_NATIVE_FAST_PROMISE_ALL_SETTLED 217u
 #define CH_NATIVE_FAST_PROMISE_ANY       218u
 #define CH_NATIVE_FAST_PROMISE_RACE      219u
+/* TypedArray and ArrayBuffer C fast paths (TypedArrays.c) */
+#define CH_NATIVE_FAST_TA_AT             220u
+#define CH_NATIVE_FAST_TA_FILL           221u
+#define CH_NATIVE_FAST_TA_COPY_WITHIN    222u
+#define CH_NATIVE_FAST_TA_SET            223u
+#define CH_NATIVE_FAST_TA_REVERSE        224u
+#define CH_NATIVE_FAST_TA_INDEX_OF       225u
+#define CH_NATIVE_FAST_TA_LAST_INDEX_OF  226u
+#define CH_NATIVE_FAST_TA_INCLUDES       227u
+#define CH_NATIVE_FAST_TA_SORT           228u
+#define CH_NATIVE_FAST_TA_JOIN           229u
+#define CH_NATIVE_FAST_AB_IS_VIEW        230u
+/* Additional String C fast paths (Strings.c) */
+#define CH_NATIVE_FAST_STR_IS_WELL_FORMED 231u
+#define CH_NATIVE_FAST_STR_TO_WELL_FORMED 232u
+#define CH_NATIVE_FAST_STR_CODE_POINT_AT 233u
+#define CH_NATIVE_FAST_STR_FROM_CODE_POINT 234u
+/* Remaining Array C fast paths (Dispatch.c) */
+#define CH_NATIVE_FAST_ARRAY_COPY_WITHIN 235u
+#define CH_NATIVE_FAST_ARRAY_FLAT        236u
+#define CH_NATIVE_FAST_ARRAY_OF          237u
+#define CH_NATIVE_FAST_ARRAY_FIND_LAST   238u
+#define CH_NATIVE_FAST_ARRAY_FIND_LAST_INDEX 239u
+#define CH_NATIVE_FAST_ARRAY_REDUCE_RIGHT 240u
 
 /* The atoms: one number for each property name. AtomStore.h has the functions. */
 typedef struct {

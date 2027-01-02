@@ -245,7 +245,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_bm_leaf(CH_TC_PARAMS) {
     }
 /* Strings: a receiver that is not a string has no fast path. */
 CH_TC_BM_CALL(ch_tc_bm_str_slice, ch_interp_string_slice_ascii(vm, CH_TC_BM_KIND, CH_TC_BM_THIS, args, argc, &out))
-CH_TC_BM_CALL(ch_tc_bm_str_match, ch_interp_string_match_ascii(cage, CH_TC_BM_KIND, CH_TC_BM_THIS, args, argc, &out))
+CH_TC_BM_CALL(ch_tc_bm_str_match, ch_interp_string_match_ascii(vm, CH_TC_BM_KIND, CH_TC_BM_THIS, args, argc, &out))
 /* Arrays: a receiver that is not an array has no fast path. */
 CH_TC_BM_CALL(ch_tc_bm_array_pop, ch_interp_array_pop(vm, CH_TC_BM_THIS, &out))
 CH_TC_BM_CALL(ch_tc_bm_array_slice, ch_interp_array_slice(vm, CH_TC_BM_THIS, args, argc, &out))
@@ -582,7 +582,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_bm_str_replace(CH_TC_PARAMS) {
 #define N ch_tc_bm_native
 #define L8 L, L, L, L, L, L, L, L
 #define L64 L8, L8, L8, L8, L8, L8, L8, L8
-_Static_assert(CH_NATIVE_FAST_OBJECT_GET_OWN_PROP_DESC < 256u, "ch_tc_bm_table has one entry for each kind");
+_Static_assert(CH_NATIVE_FAST_ARRAY_REDUCE_RIGHT < 256u, "ch_tc_bm_table has one entry for each kind");
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Winitializer-overrides"
 static const ChTcHandler ch_tc_bm_table[256] = {
@@ -605,7 +605,10 @@ static const ChTcHandler ch_tc_bm_table[256] = {
     [CH_NATIVE_FAST_ARRAY_EVERY] = N,
     [CH_NATIVE_FAST_ARRAY_FIND] = N,
     [CH_NATIVE_FAST_ARRAY_FIND_INDEX] = N,
+    [CH_NATIVE_FAST_ARRAY_FIND_LAST] = N,
+    [CH_NATIVE_FAST_ARRAY_FIND_LAST_INDEX] = N,
     [CH_NATIVE_FAST_ARRAY_REDUCE] = N,
+    [CH_NATIVE_FAST_ARRAY_REDUCE_RIGHT] = N,
     [CH_NATIVE_FAST_ARRAY_FLAT_MAP] = N,
     [CH_NATIVE_FAST_MAP_FOR_EACH] = N,
     [CH_NATIVE_FAST_SET_FOR_EACH] = N,
