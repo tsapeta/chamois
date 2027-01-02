@@ -8,6 +8,7 @@
 // @ref LLP 0002#moving-gc-model -- Generational copying nursery + incremental mark-sweep and compacting old gen
 // @ref LLP 0001#strict-aliasing-and-ubsan -- All cage memory accesses use memcpy to stay UBSan-clean
 #include "include/ShapeStore.h"
+#include <stdlib.h>
 #include <string.h>
 
 static inline __attribute__((always_inline)) uint32_t ch_gc_align8(uint32_t n) {
@@ -1731,4 +1732,207 @@ void ch_gc_sum_native_pressure(
     }
     *outTotal = total;
     *outExplicit = expl;
+}
+
+static int ch_gc_visit_one_collection(
+    ChGcCtx *ctx,
+    const ChGcResolveInfo *info,
+    ChCollTable *t,
+    uint32_t from,
+    uint32_t gcId
+) {
+    const uint32_t n = t->count;
+    if (from >= n || t->visitedGC == gcId || t->entries == NULL) return 0;
+    if (ch_gc_resolve_alive(info, t->owner) == 0u) return 0;
+
+    int visitedAny = 0;
+    ChCollEntry *ents = t->entries;
+    if (t->isSet == CH_COLL_KIND_MAP || t->isSet == CH_COLL_KIND_SET) {
+        t->visitedGC = gcId;
+        const int hasValues = t->isSet == CH_COLL_KIND_MAP;
+        if (ctx->isMarkOnly != 0u) {
+            for (uint32_t i = from; i < n; i++) {
+                if (ents[i].alive == 0u) continue;
+                if (ents[i].key >= CH_FIRST_PTR_BITS) (void)ch_gc_evacuate_val(ctx, ents[i].key);
+                if (hasValues && ents[i].value >= CH_FIRST_PTR_BITS) (void)ch_gc_evacuate_val(ctx, ents[i].value);
+                visitedAny = 1;
+            }
+        } else {
+            for (uint32_t i = from; i < n; i++) {
+                if (ents[i].alive == 0u) continue;
+                if (ents[i].key >= CH_FIRST_PTR_BITS) ents[i].key = ch_gc_evacuate_val(ctx, ents[i].key);
+                if (hasValues && ents[i].value >= CH_FIRST_PTR_BITS) ents[i].value = ch_gc_evacuate_val(ctx, ents[i].value);
+                visitedAny = 1;
+            }
+        }
+    } else if (t->isSet == CH_COLL_KIND_WEAKMAP) {
+        if (ctx->isMarkOnly != 0u) {
+            for (uint32_t i = from; i < n; i++) {
+                if (ents[i].alive == 0u) continue;
+                if (ch_gc_resolve_alive(info, (uint32_t)ents[i].key) != 0u) {
+                    (void)ch_gc_evacuate_val(ctx, ents[i].value);
+                    visitedAny = 1;
+                }
+            }
+        } else {
+            for (uint32_t i = from; i < n; i++) {
+                if (ents[i].alive == 0u) continue;
+                if (ch_gc_resolve_alive(info, (uint32_t)ents[i].key) != 0u) {
+                    ents[i].value = ch_gc_evacuate_val(ctx, ents[i].value);
+                    visitedAny = 1;
+                }
+            }
+        }
+    }
+    return visitedAny;
+}
+
+int ch_gc_visit_collections(
+    ChGcCtx *ctx,
+    ChVmState *vm,
+    const ChGcResolveInfo *info,
+    uint32_t gcId,
+    int youngOnly
+) {
+    int visitedAny = 0;
+    if (youngOnly != 0) {
+        ChCollTable *t = vm->collYoungHead;
+        while (t != NULL) {
+            ChCollTable *next = t->nextYoung;
+            if (t->youngFrom != 0u &&
+                ch_gc_visit_one_collection(ctx, info, t, t->youngFrom - 1u, gcId)) {
+                visitedAny = 1;
+            }
+            t = next;
+        }
+    } else if (vm->collCache != NULL) {
+        const uint32_t mask = vm->collCacheMask;
+        for (uint32_t i = 1u; i <= mask; i++) {
+            if (vm->collCache[i].id == 0u) continue;
+            ChCollTable *t = vm->collCache[i].table;
+            if (t != NULL && ch_gc_visit_one_collection(ctx, info, t, 0u, gcId)) {
+                visitedAny = 1;
+            }
+        }
+    }
+    return visitedAny;
+}
+
+static inline void ch_gc_note_collection_survived(
+    ChCollTable *t,
+    uint32_t owner,
+    int64_t *liveBytesInOut
+) {
+    t->owner = owner;
+    t->inYoungList = 0u;
+    t->youngFrom = 0u;
+    t->nextYoung = NULL;
+    if (t->isSet <= CH_COLL_KIND_SET) {
+        *liveBytesInOut += ((int64_t)t->cap - (int64_t)t->countedCap) * (int64_t)CH_COLL_BYTES_PER_ENTRY;
+        t->countedCap = t->cap;
+    }
+}
+
+static void ch_gc_update_weak_keys(
+    ChCollTable *t,
+    uint32_t from,
+    const ChGcResolveInfo *info
+) {
+    const uint32_t n = t->count;
+    if (n == 0u || t->entries == NULL) return;
+    ChCollEntry *ents = t->entries;
+    const uint32_t start = (t->liveCount == n) ? (from < n ? from : n) : 0u;
+    uint32_t w = start;
+    int anyChanged = 0;
+    for (uint32_t i = start; i < n; i++) {
+        if (ents[i].alive == 0u) {
+            anyChanged = 1;
+            continue;
+        }
+        const uint64_t oldRaw = ents[i].key;
+        const uint32_t oldOff = (uint32_t)oldRaw;
+        const uint32_t newOff = ch_gc_resolve_alive(info, oldOff);
+        if (newOff == 0u) {
+            anyChanged = 1;
+            continue;
+        }
+        if (newOff != oldOff) {
+            ents[i].key = (oldRaw & CH_PTAG_MASK) | (uint64_t)newOff;
+            anyChanged = 1;
+        }
+        if (w != i) ents[w] = ents[i];
+        w++;
+    }
+    t->count = w;
+    t->liveCount = w;
+    t->firstLive = 0u;
+    t->addressKeys = w;
+    t->youngAddressKeys = 0u;
+    if (w == 0u) {
+        free(t->slots);
+        t->slots = NULL;
+        t->slotCount = 0u;
+        t->used = 0u;
+        t->minorGCs = 0u;
+        t->majorGCs = 0u;
+        t->validEpoch = 0u;
+    } else if (anyChanged) {
+        free(t->slots);
+        t->slots = NULL;
+        t->slotCount = 0u;
+        t->used = 0u;
+        t->minorGCs = UINT32_MAX;
+        t->majorGCs = UINT32_MAX;
+        t->validEpoch = 0u;
+    }
+}
+
+void ch_gc_update_collections(
+    ChVmState *vm,
+    const ChGcResolveInfo *info,
+    int isMinor,
+    int64_t *liveBytesInOut
+) {
+    vm->collYoungBytes = 0u;
+    if (isMinor != 0) {
+        ChCollTable *t = vm->collYoungHead;
+        vm->collYoungHead = NULL;
+        while (t != NULL) {
+            ChCollTable *next = t->nextYoung;
+            const uint32_t newOwner = ch_gc_resolve_alive(info, t->owner);
+            if (newOwner == 0u) {
+                ch_coll_release(vm, t);
+            } else {
+                const uint32_t yf = t->youngFrom;
+                ch_gc_note_collection_survived(t, newOwner, liveBytesInOut);
+                if (yf != 0u && t->isSet >= CH_COLL_KIND_WEAKMAP) {
+                    ch_gc_update_weak_keys(t, yf - 1u, info);
+                }
+            }
+            t = next;
+        }
+    } else {
+        vm->collYoungHead = NULL;
+        *liveBytesInOut = 0;
+        if (vm->collCache != NULL) {
+            const uint32_t mask = vm->collCacheMask;
+            for (uint32_t i = 1u; i <= mask; i++) {
+                if (vm->collCache[i].id == 0u) continue;
+                ChCollTable *t = vm->collCache[i].table;
+                if (t == NULL) continue;
+                const uint32_t newOwner = ch_gc_resolve_alive(info, t->owner);
+                if (newOwner == 0u) {
+                    ch_coll_release(vm, t);
+                    continue;
+                }
+                t->countedCap = 0u;
+                ch_gc_note_collection_survived(t, newOwner, liveBytesInOut);
+                if (t->isSet >= CH_COLL_KIND_WEAKMAP) {
+                    ch_gc_update_weak_keys(t, 0u, info);
+                }
+            }
+        }
+        ch_coll_rebuild_free_ids(vm);
+        ch_coll_trim_pool(vm);
+    }
 }

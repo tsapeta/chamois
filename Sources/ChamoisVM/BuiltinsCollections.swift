@@ -47,46 +47,36 @@ struct JSFinalizationRegistryBacking {
 
 extension JSVM {
     func visitCollectionEphemerons(
-        resolveAlive: (UInt32) -> UInt32?,
-        visitValue: (inout JSValue) -> Void
+        ctx: UnsafeMutablePointer<ChGcCtx>,
+        resolveInfo: UnsafePointer<ChGcResolveInfo>
     ) -> Bool {
         if !hasEphemeronCollections && arrayExpandos.isEmpty && finalizationRegistryBackings.isEmpty {
             return false
         }
+        let isMarkOnly = ctx.pointee.isMarkOnly != 0
         var visitedAny = false
         if !arrayExpandos.isEmpty {
             for arrOff in arrayExpandos.keys {
-                guard var expVal = arrayExpandos[arrOff], resolveAlive(arrOff) != nil else { continue }
-                visitValue(&expVal)
-                arrayExpandos[arrOff] = expVal
+                guard let expVal = arrayExpandos[arrOff], ch_gc_resolve_alive(resolveInfo, arrOff) != 0 else { continue }
+                let updated = ch_gc_evacuate_val(ctx, expVal.raw)
+                if !isMarkOnly { arrayExpandos[arrOff] = JSValue(raw: updated) }
                 visitedAny = true
             }
         }
-        let gc = currentCollectionGC
-        if heap.isMinorGCCallback && !heap.minorGCVisitsAllCollections {
-            var next = statePtr.pointee.collYoungHead
-            while let t = next {
-                next = t.pointee.nextYoung
-                if t.pointee.youngFrom != 0,
-                   visitCollectionTable(t, from: Int(t.pointee.youngFrom) - 1, gc: gc, resolveAlive: resolveAlive, visitValue: visitValue) {
-                    visitedAny = true
-                }
-            }
-        } else {
-            forEachCollectionTable { t in
-                if visitCollectionTable(t, from: 0, gc: gc, resolveAlive: resolveAlive, visitValue: visitValue) {
-                    visitedAny = true
-                }
-            }
+        let youngOnly: Int32 = (heap.isMinorGCCallback && !heap.minorGCVisitsAllCollections) ? 1 : 0
+        if ch_gc_visit_collections(ctx, statePtr, resolveInfo, currentCollectionGC, youngOnly) != 0 {
+            visitedAny = true
         }
         if !finalizationRegistryBackings.isEmpty {
             for id in finalizationRegistryBackings.keys {
-                guard var backing = finalizationRegistryBackings[id], resolveAlive(backing.ownerPtr.raw) != nil else { continue }
-                visitValue(&backing.cleanupCallback)
+                guard var backing = finalizationRegistryBackings[id], ch_gc_resolve_alive(resolveInfo, backing.ownerPtr.raw) != 0 else { continue }
+                let cb = ch_gc_evacuate_val(ctx, backing.cleanupCallback.raw)
+                if !isMarkOnly { backing.cleanupCallback = JSValue(raw: cb) }
                 for i in 0..<backing.cells.count {
-                    visitValue(&backing.cells[i].heldValue)
+                    let hv = ch_gc_evacuate_val(ctx, backing.cells[i].heldValue.raw)
+                    if !isMarkOnly { backing.cells[i].heldValue = JSValue(raw: hv) }
                 }
-                finalizationRegistryBackings[id] = backing
+                if !isMarkOnly { finalizationRegistryBackings[id] = backing }
                 visitedAny = true
             }
         }
@@ -96,54 +86,6 @@ extension JSVM {
     /// A number that is different for each GC. It is not 0, the value in a new table.
     private var currentCollectionGC: UInt32 {
         UInt32(truncatingIfNeeded: heap.minorGCs &+ heap.majorGCs) | 0x8000_0000
-    }
-
-    /// Visits the keys and values that the collection of `t` keeps alive, in the entries at
-    /// positions >= `from`. Returns false when there was nothing to visit: the collection is dead,
-    /// or this GC visited the table before. A WeakMap needs a new visit in each round, because more
-    /// of its keys can be alive then.
-    private func visitCollectionTable(
-        _ t: UnsafeMutablePointer<ChCollTable>,
-        from: Int,
-        gc: UInt32,
-        resolveAlive: (UInt32) -> UInt32?,
-        visitValue: (inout JSValue) -> Void
-    ) -> Bool {
-        let n = Int(t.pointee.count)
-        guard from < n, t.pointee.visitedGC != gc, let ents = t.pointee.entries, resolveAlive(t.pointee.owner) != nil else {
-            return false
-        }
-        var visitedAny = false
-        switch t.pointee.isSet {
-        case CH_COLL_KIND_MAP, CH_COLL_KIND_SET:
-            t.pointee.visitedGC = gc
-            let hasValues = t.pointee.isSet == CH_COLL_KIND_MAP
-            for i in from..<n where ents[i].alive != 0 {
-                if ents[i].key >= CH_FIRST_PTR_BITS {
-                    var k = JSValue(raw: ents[i].key)
-                    visitValue(&k)
-                    ents[i].key = k.raw
-                }
-                if hasValues && ents[i].value >= CH_FIRST_PTR_BITS {
-                    var v = JSValue(raw: ents[i].value)
-                    visitValue(&v)
-                    ents[i].value = v.raw
-                }
-                visitedAny = true
-            }
-        case CH_COLL_KIND_WEAKMAP:
-            for i in from..<n where ents[i].alive != 0 {
-                if resolveAlive(UInt32(truncatingIfNeeded: ents[i].key)) != nil {
-                    var v = JSValue(raw: ents[i].value)
-                    visitValue(&v)
-                    ents[i].value = v.raw
-                    visitedAny = true
-                }
-            }
-        default:
-            break // the keys of a WeakSet keep nothing alive
-        }
-        return visitedAny
     }
 
     /// Starts a GC when the Map and Set tables got more C heap memory since the last GC than the
@@ -168,114 +110,28 @@ extension JSVM {
         statePtr.pointee.collYoungBytes = 0
     }
 
-    /// After a GC no entry points into the nursery, so the table leaves the list of the minor GC.
-    private func noteCollectionSurvived(_ t: UnsafeMutablePointer<ChCollTable>, owner: UInt32) {
-        t.pointee.owner = owner
-        t.pointee.inYoungList = 0
-        t.pointee.youngFrom = 0
-        t.pointee.nextYoung = nil
-        if t.pointee.isSet <= CH_COLL_KIND_SET {
-            collectionTableLiveBytes += (Int(t.pointee.cap) - Int(t.pointee.countedCap)) * Int(CH_COLL_BYTES_PER_ENTRY)
-            t.pointee.countedCap = t.pointee.cap
-        }
-    }
-
-    /// Removes the entries of a WeakMap or WeakSet whose keys are dead, and moves the other keys, in
-    /// the entries at positions >= `from`. The keys before `from` must be alive and in place.
-    private func updateWeakCollectionKeys(_ t: UnsafeMutablePointer<ChCollTable>, from: Int, resolveAlive: (UInt32) -> UInt32?) {
-        let n = Int(t.pointee.count)
-        guard n > 0, let ents = t.pointee.entries else { return }
-        // With deleted entries in the table, all entries move together.
-        let start = Int(t.pointee.liveCount) == n ? min(from, n) : 0
-        var w = start
-        var anyChanged = false
-        for i in start..<n {
-            if ents[i].alive == 0 {
-                anyChanged = true
-                continue
-            }
-            let oldRaw = ents[i].key
-            let oldOff = UInt32(truncatingIfNeeded: oldRaw)
-            guard let newOff = resolveAlive(oldOff) else {
-                anyChanged = true
-                continue
-            }
-            if newOff != oldOff {
-                ents[i].key = (oldRaw & CH_PTAG_MASK) | UInt64(newOff)
-                anyChanged = true
-            }
-            if w != i { ents[w] = ents[i] }
-            w += 1
-        }
-        t.pointee.count = UInt32(w)
-        t.pointee.liveCount = UInt32(w)
-        t.pointee.firstLive = 0
-        t.pointee.addressKeys = UInt32(w)
-        t.pointee.youngAddressKeys = 0
-        if w == 0 {
-            JSCollTables.resetSlots(t, count: 0)
-            t.pointee.minorGCs = 0
-            t.pointee.majorGCs = 0
-            t.pointee.validEpoch = 0
-        } else if anyChanged {
-            JSCollTables.resetSlots(t, count: 0)
-            t.pointee.minorGCs = UInt32.max
-            t.pointee.majorGCs = UInt32.max
-            t.pointee.validEpoch = 0
-        }
-    }
-
-    func updateCollectionWeakRefs(resolveAlive: (UInt32) -> UInt32?) {
-        // Each GC frees the tables of the dead Maps and Sets here, so the count starts again.
-        statePtr.pointee.collYoungBytes = 0
+    func updateCollectionWeakRefs(resolveInfo: UnsafePointer<ChGcResolveInfo>) {
         if !arrayExpandos.isEmpty {
             var next: [UInt32: JSValue] = [:]
             next.reserveCapacity(arrayExpandos.count)
             for (arrOff, expVal) in arrayExpandos {
-                if let newArrOff = resolveAlive(arrOff) {
+                let newArrOff = ch_gc_resolve_alive(resolveInfo, arrOff)
+                if newArrOff != 0 {
                     next[newArrOff] = expVal
                 }
             }
             arrayExpandos = next
         }
-        if heap.isMinorGCCallback {
-            // Old collections stay, and their old keys too. Look only at the tables of the list.
-            var next = statePtr.pointee.collYoungHead
-            while let t = next {
-                next = t.pointee.nextYoung
-                guard let newOwner = resolveAlive(t.pointee.owner) else {
-                    ch_coll_release(statePtr, t)
-                    continue
-                }
-                let youngFrom = Int(t.pointee.youngFrom)
-                noteCollectionSurvived(t, owner: newOwner)
-                if youngFrom != 0 && t.pointee.isSet >= CH_COLL_KIND_WEAKMAP {
-                    updateWeakCollectionKeys(t, from: youngFrom - 1, resolveAlive: resolveAlive)
-                }
-            }
-            statePtr.pointee.collYoungHead = nil
-        } else {
-            statePtr.pointee.collYoungHead = nil
-            collectionTableLiveBytes = 0
-            forEachCollectionTable { t in
-                guard let newOwner = resolveAlive(t.pointee.owner) else {
-                    ch_coll_release(statePtr, t)
-                    return
-                }
-                t.pointee.countedCap = 0
-                noteCollectionSurvived(t, owner: newOwner)
-                if t.pointee.isSet >= CH_COLL_KIND_WEAKMAP {
-                    updateWeakCollectionKeys(t, from: 0, resolveAlive: resolveAlive)
-                }
-            }
-            ch_coll_rebuild_free_ids(statePtr)
-            ch_coll_trim_pool(statePtr)
-        }
+        var liveBytes64 = Int64(collectionTableLiveBytes)
+        ch_gc_update_collections(statePtr, resolveInfo, heap.isMinorGCCallback ? 1 : 0, &liveBytes64)
+        collectionTableLiveBytes = Int(truncatingIfNeeded: liveBytes64)
+
         if !lazyErrorStacks.isEmpty {
             var next: [UInt32: LazyErrorStack] = [:]
             next.reserveCapacity(lazyErrorStacks.count)
             for (id, var entry) in lazyErrorStacks {
-                if let newOwner = resolveAlive(entry.ownerPtr.raw) {
+                let newOwner = ch_gc_resolve_alive(resolveInfo, entry.ownerPtr.raw)
+                if newOwner != 0 {
                     entry.ownerPtr = HeapPtr32(unchecked: newOwner)
                     next[id] = entry
                 }
@@ -286,10 +142,12 @@ extension JSVM {
             var next: [UInt32: JSWeakRefBacking] = [:]
             next.reserveCapacity(weakRefBackings.count)
             for (id, var b) in weakRefBackings {
-                if let newOwner = resolveAlive(b.ownerPtr.raw) {
+                let newOwner = ch_gc_resolve_alive(resolveInfo, b.ownerPtr.raw)
+                if newOwner != 0 {
                     b.ownerPtr = HeapPtr32(unchecked: newOwner)
                     if !b.isCleared {
-                        if let newTarget = resolveAlive(b.targetPtr.raw) {
+                        let newTarget = ch_gc_resolve_alive(resolveInfo, b.targetPtr.raw)
+                        if newTarget != 0 {
                             b.targetPtr = HeapPtr32(unchecked: newTarget)
                         } else {
                             b.targetPtr = .null
@@ -305,19 +163,18 @@ extension JSVM {
             var next: [UInt32: JSFinalizationRegistryBacking] = [:]
             next.reserveCapacity(finalizationRegistryBackings.count)
             for (id, var b) in finalizationRegistryBackings {
-                if let newOwner = resolveAlive(b.ownerPtr.raw) {
+                let newOwner = ch_gc_resolve_alive(resolveInfo, b.ownerPtr.raw)
+                if newOwner != 0 {
                     b.ownerPtr = HeapPtr32(unchecked: newOwner)
                     var liveCells: [JSFinalizationCell] = []
                     liveCells.reserveCapacity(b.cells.count)
                     for var c in b.cells {
-                        if let newTarget = resolveAlive(c.targetPtr.raw) {
+                        let newTarget = ch_gc_resolve_alive(resolveInfo, c.targetPtr.raw)
+                        if newTarget != 0 {
                             c.targetPtr = HeapPtr32(unchecked: newTarget)
                             if let uPtr = c.unregisterPtr {
-                                if let newUnreg = resolveAlive(uPtr.raw) {
-                                    c.unregisterPtr = HeapPtr32(unchecked: newUnreg)
-                                } else {
-                                    c.unregisterPtr = nil
-                                }
+                                let newUnreg = ch_gc_resolve_alive(resolveInfo, uPtr.raw)
+                                c.unregisterPtr = newUnreg != 0 ? HeapPtr32(unchecked: newUnreg) : nil
                             }
                             liveCells.append(c)
                         } else {
@@ -3382,8 +3239,6 @@ extension JSVM {
     // MARK: - WeakMap & WeakSet (Ephemeron GC-Safe)
 
     private func installWeakCollectionsBuiltins() throws {
-        let cidAtom = internAtom(JSVM.collectionIdAtomName)
-
         func weakKeyPtr(_ vm: JSVM, _ val: JSValue) -> (HeapPtr32, UInt64)? {
             if val.isObject, let p = val.asPtr, !p.isNull { return (p, CH_PTAG_OBJECT) }
             if val.isClosure, let p = val.asPtr, !p.isNull { return (p, CH_PTAG_CLOSURE) }

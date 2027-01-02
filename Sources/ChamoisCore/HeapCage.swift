@@ -635,10 +635,10 @@ public final class HeapCage {
 
     /// Callback invoked right before nursery/from-space is reclaimed so weak identity maps
     /// and WeakObject tables can update forwarded offsets or prune dead entries.
-    public var onUpdateWeakRefs: ((_ resolveAlive: (UInt32) -> UInt32?) -> Void)?
+    public var onUpdateWeakRefs: ((UnsafePointer<ChGcResolveInfo>) -> Void)?
 
     /// Optional ephemeron fixpoint hook invoked after Cheney BFS scan for WeakMap value tracing.
-    public var onVisitEphemerons: ((_ resolveAlive: (UInt32) -> UInt32?, _ visitValue: (inout JSValue) -> Void) -> Bool)?
+    public var onVisitEphemerons: ((UnsafeMutablePointer<ChGcCtx>, UnsafePointer<ChGcResolveInfo>) -> Bool)?
 
     /// Fast flags toggled by JSVM so minor/major GC skips closure allocation and weak/ephemeron passes when empty.
     public var hasActiveEphemerons: Bool = false
@@ -3049,21 +3049,25 @@ public final class HeapCage {
                 _ = ch_gc_mark_slice(ctxPtr, UInt32.max)
             }
             if hasActiveEphemerons, let traceEphemerons = onVisitEphemerons {
-                let resolveMark: (UInt32) -> UInt32? = { [self] off in
-                    isAliveInOld(off) ? off : nil
-                }
-                let visitEphemeronVal: (inout JSValue) -> Void = { v in
-                    _ = ch_gc_evacuate_val(ctxPtr, v.raw)
-                }
-                while true {
-                    let prevMarked = ctxPtr.pointee.markedBytes
-                    let prevStack = ctxPtr.pointee.markStackCount
-                    let tracedAny = traceEphemerons(resolveMark, visitEphemeronVal)
-                    let newlyMarked = (ctxPtr.pointee.markedBytes != prevMarked || ctxPtr.pointee.markStackCount != prevStack)
-                    if ctxPtr.pointee.markStackCount > 0 {
-                        _ = ch_gc_mark_slice(ctxPtr, UInt32.max)
+                var resolveInfo = ChGcResolveInfo(
+                    base: base.assumingMemoryBound(to: UInt8.self),
+                    markBitmap: markBitmap,
+                    mode: UInt32(CH_GC_RESOLVE_OLD_MARK.rawValue),
+                    rangeStart: markBase,
+                    rangeEnd: markCeiling,
+                    oldPtr: oldPtr
+                )
+                withUnsafePointer(to: &resolveInfo) { rPtr in
+                    while true {
+                        let prevMarked = ctxPtr.pointee.markedBytes
+                        let prevStack = ctxPtr.pointee.markStackCount
+                        let tracedAny = traceEphemerons(ctxPtr, rPtr)
+                        let newlyMarked = (ctxPtr.pointee.markedBytes != prevMarked || ctxPtr.pointee.markStackCount != prevStack)
+                        if ctxPtr.pointee.markStackCount > 0 {
+                            _ = ch_gc_mark_slice(ctxPtr, UInt32.max)
+                        }
+                        if !tracedAny || !newlyMarked { break }
                     }
-                    if !tracedAny || !newlyMarked { break }
                 }
             }
         }
@@ -3115,9 +3119,15 @@ public final class HeapCage {
 
         // Prune dead weak references and collection backings before sweep reclaims memory.
         if hasActiveWeakRefs, let updateWeak = onUpdateWeakRefs {
-            updateWeak { [self] off in
-                isAliveInOld(off) ? off : nil
-            }
+            var resolveInfo = ChGcResolveInfo(
+                base: base.assumingMemoryBound(to: UInt8.self),
+                markBitmap: markBitmap,
+                mode: UInt32(CH_GC_RESOLVE_OLD_MARK.rawValue),
+                rangeStart: markBase,
+                rangeEnd: markCeiling,
+                oldPtr: oldPtr
+            )
+            withUnsafePointer(to: &resolveInfo) { updateWeak($0) }
         }
 
         // Compute live old-gen bytes and grow soft limit in place (zero copying) when live + reserve
@@ -3533,21 +3543,23 @@ public final class HeapCage {
 
             // 3b. Ephemeron fixpoint pass (WeakMap values whose keys survived)
             if hasActiveEphemerons, let traceEphemerons = onVisitEphemerons {
-                let resolveMinor: (UInt32) -> UInt32? = { [self] off in
-                    if !isInNursery(off) { return off }
-                    let hdr = base.advanced(by: Int(off)).load(as: ChCellHeader.self)
-                    return (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 ? hdr.extra : nil
-                }
-                let visitEphemeronVal: (inout JSValue) -> Void = { v in
-                    v = JSValue(raw: ch_gc_evacuate_val(ctxPtr, v.raw))
-                }
-                while true {
-                    let prevPromoted = ctxPtr.pointee.promotedBytes
-                    let tracedAny = traceEphemerons(resolveMinor, visitEphemeronVal)
-                    if ctxPtr.pointee.evacStackCount > 0 {
-                        ch_gc_dfs_scan_evac(ctxPtr)
+                var resolveInfo = ChGcResolveInfo(
+                    base: base.assumingMemoryBound(to: UInt8.self),
+                    markBitmap: nil,
+                    mode: UInt32(CH_GC_RESOLVE_MINOR.rawValue),
+                    rangeStart: nurseryStart,
+                    rangeEnd: spaceAStart,
+                    oldPtr: 0
+                )
+                withUnsafePointer(to: &resolveInfo) { rPtr in
+                    while true {
+                        let prevPromoted = ctxPtr.pointee.promotedBytes
+                        let tracedAny = traceEphemerons(ctxPtr, rPtr)
+                        if ctxPtr.pointee.evacStackCount > 0 {
+                            ch_gc_dfs_scan_evac(ctxPtr)
+                        }
+                        if !tracedAny || ctxPtr.pointee.promotedBytes == prevPromoted { break }
                     }
-                    if !tracedAny || ctxPtr.pointee.promotedBytes == prevPromoted { break }
                 }
             }
 
@@ -3614,11 +3626,15 @@ public final class HeapCage {
 
         // 4b. Update weak identity references before resetting nursery
         if hasActiveWeakRefs, let updateWeak = onUpdateWeakRefs {
-            updateWeak { [self] off in
-                if !isInNursery(off) { return off }
-                let hdr = base.advanced(by: Int(off)).load(as: ChCellHeader.self)
-                return (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 ? hdr.extra : nil
-            }
+            var resolveInfo = ChGcResolveInfo(
+                base: base.assumingMemoryBound(to: UInt8.self),
+                markBitmap: nil,
+                mode: UInt32(CH_GC_RESOLVE_MINOR.rawValue),
+                rangeStart: nurseryStart,
+                rangeEnd: spaceAStart,
+                oldPtr: 0
+            )
+            withUnsafePointer(to: &resolveInfo) { updateWeak($0) }
         }
         isMinorGCCallback = false
         minorGCVisitsAllCollections = false
@@ -3854,19 +3870,21 @@ public final class HeapCage {
 
             // Ephemeron fixpoint pass (WeakMap values whose keys survived)
             if hasActiveEphemerons, let traceEphemerons = onVisitEphemerons {
-                let resolveMajor: (UInt32) -> UInt32? = { [self] off in
-                    if off >= oldToStart && off < oldToEnd { return off }
-                    let hdr = base.advanced(by: Int(off)).load(as: ChCellHeader.self)
-                    return (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 ? hdr.extra : nil
-                }
-                let visitEphemeronVal: (inout JSValue) -> Void = { v in
-                    v = JSValue(raw: ch_gc_evacuate_val(ctxPtr, v.raw))
-                }
-                while true {
-                    let prevTo = ctxPtr.pointee.dstPtr
-                    let tracedAny = traceEphemerons(resolveMajor, visitEphemeronVal)
-                    scanPtr = ch_gc_cheney_scan(ctxPtr, scanPtr)
-                    if !tracedAny || ctxPtr.pointee.dstPtr == prevTo { break }
+                var resolveInfo = ChGcResolveInfo(
+                    base: base.assumingMemoryBound(to: UInt8.self),
+                    markBitmap: nil,
+                    mode: UInt32(CH_GC_RESOLVE_MAJOR_COPY.rawValue),
+                    rangeStart: oldToStart,
+                    rangeEnd: oldToEnd,
+                    oldPtr: 0
+                )
+                withUnsafePointer(to: &resolveInfo) { rPtr in
+                    while true {
+                        let prevTo = ctxPtr.pointee.dstPtr
+                        let tracedAny = traceEphemerons(ctxPtr, rPtr)
+                        scanPtr = ch_gc_cheney_scan(ctxPtr, scanPtr)
+                        if !tracedAny || ctxPtr.pointee.dstPtr == prevTo { break }
+                    }
                 }
             }
         }
@@ -3917,11 +3935,15 @@ public final class HeapCage {
 
         // Update weak identity references before swapping semi-spaces
         if hasActiveWeakRefs, let updateWeak = onUpdateWeakRefs {
-            updateWeak { [self] off in
-                if off >= oldToStart && off < oldToEnd { return off }
-                let hdr = base.advanced(by: Int(off)).load(as: ChCellHeader.self)
-                return (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 ? hdr.extra : nil
-            }
+            var resolveInfo = ChGcResolveInfo(
+                base: base.assumingMemoryBound(to: UInt8.self),
+                markBitmap: nil,
+                mode: UInt32(CH_GC_RESOLVE_MAJOR_COPY.rawValue),
+                rangeStart: oldToStart,
+                rangeEnd: oldToEnd,
+                oldPtr: 0
+            )
+            withUnsafePointer(to: &resolveInfo) { updateWeak($0) }
         }
 
         // Swap old semi-spaces and return vacated physical pages to the OS so compacting GCs do

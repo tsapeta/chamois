@@ -14,7 +14,9 @@
 #define CH_INTERP_FORCE_INLINE 1
 #include "include/DispatchABI.h"
 #include "include/AtomStore.h"
+#include "include/BigInt.h"
 #include "include/ChamoisPlatform.h"
+#include "include/Codecs.h"
 #include "include/ObjectProperties.h"
 #include "include/RegExpABI.h"
 #include "include/ShapeStore.h"
@@ -3202,7 +3204,6 @@ static int ch_interp_bigint_from_str(ChVmState *vm, uint64_t arg0, uint64_t *out
     uint8_t *cage = vm->cageBase;
     ChCellHeader hdr;
     memcpy(&hdr, cage + off, sizeof(hdr));
-    if ((hdr.flags & CH_FLAG_ASCII) == 0) return 0;
     const uint8_t *p = NULL;
     if (hdr.kind == CH_CELL_STRING_INLINE) {
         p = cage + off + sizeof(ChStringInlineCell);
@@ -3214,48 +3215,7 @@ static int ch_interp_bigint_from_str(ChVmState *vm, uint64_t arg0, uint64_t *out
         return 0;
     }
     if (p == NULL) return 0;
-    uint32_t len = hdr.extra;
-    while (len > 0 && (*p == ' ' || (*p >= 0x09 && *p <= 0x0D))) { p++; len--; }
-    while (len > 0 && (p[len - 1] == ' ' || (p[len - 1] >= 0x09 && p[len - 1] <= 0x0D))) { len--; }
-    int neg = 0;
-    uint64_t mag = 0;
-    if (len > 0) {
-        uint32_t idx = 0;
-        if (p[0] == '-' || p[0] == '+') {
-            neg = (p[0] == '-');
-            idx = 1u;
-            if (idx >= len) return 0;
-        }
-        if (p[idx] < '0' || p[idx] > '9') return 0;
-        /* Skip leading zeros; reject hex/bin/oct prefixes so Swift parses them. */
-        if (p[idx] == '0' && idx + 1u < len && (p[idx + 1u] < '0' || p[idx + 1u] > '9')) {
-            return 0;
-        }
-        while (idx < len && p[idx] == '0') idx++;
-        uint32_t sigDigits = len - idx;
-        if (sigDigits > 18u) return 0;
-        for (; idx < len; idx++) {
-            uint8_t b = p[idx];
-            if (b < '0' || b > '9') return 0;
-            mag = mag * 10u + (uint64_t)(b - '0');
-        }
-    }
-    uint32_t limbs = (mag == 0) ? 0u : 1u;
-    uint32_t totalBytes = (uint32_t)(sizeof(ChBigIntCell) + (size_t)limbs * sizeof(uint64_t));
-    uint32_t ptr = vm->nurseryPtr;
-    if ((uint64_t)ptr + totalBytes > vm->nurseryEnd) return 0;
-    vm->nurseryPtr = ptr + totalBytes;
-    ChBigIntCell cell;
-    cell.header.kind = CH_CELL_BIGINT;
-    cell.header.flags = 0;
-    cell.header.aux = (neg && limbs > 0) ? 1u : 0u;
-    cell.header.extra = limbs;
-    memcpy(cage + ptr, &cell, sizeof(cell));
-    if (limbs > 0) {
-        memcpy(cage + ptr + sizeof(ChBigIntCell), &mag, sizeof(mag));
-    }
-    *out = CH_PTAG_CELL | (uint64_t)ptr;
-    return 1;
+    return ch_bigint_parse_fast(vm, p, (size_t)hdr.extra, out);
 }
 
 /* ToString for CH_NATIVE_FAST_TO_STRING: a string as is, and an integral number of magnitude below
@@ -4678,34 +4638,73 @@ static __attribute__((always_inline)) inline const ChRegExpFastEntry *ch_regexp_
 /* Interpreter-only String.prototype.trim() on an ASCII string: returns the receiver unchanged when
  * neither end has ASCII whitespace (0x09..0x0D, 0x20), else bump-allocates a trimmed ASCII string
  * in the nursery. Non-ASCII strings fall back to Swift for full Unicode whitespace semantics. */
-/* mode: 1 = trimStart, 2 = trimEnd, 3 = trim (both). */
+/* Reads WTF-8 bytes and flags for any inline or external string cell. */
+static inline int ch_interp_any_str_bytes(const uint8_t *cage, uint64_t val, const uint8_t **outPtr, uint32_t *outLen, uint8_t *outFlags) {
+    if (!ch_is_string(val)) return 0;
+    const uint32_t off = ch_as_ptr(val);
+    if (off == 0u) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if (hdr.kind == CH_CELL_STRING_INLINE) {
+        *outPtr = cage + off + sizeof(ChStringInlineCell);
+    } else if (hdr.kind == CH_CELL_STRING_EXT) {
+        ChStringExternalCell ext;
+        memcpy(&ext, cage + off, sizeof(ext));
+        if (ext.ptr == NULL) return 0;
+        *outPtr = ext.ptr;
+    } else {
+        return 0;
+    }
+    *outLen = hdr.extra;
+    if (outFlags != NULL) *outFlags = hdr.flags;
+    return 1;
+}
+
+#if CH_HAVE_TAIL_DISPATCH
+static inline int ch_interp_prim_or_str_to_number(const uint8_t *cage, uint64_t v, double *out) {
+    if (ch_try_prim_to_number(v, out)) return 1;
+    const uint8_t *p;
+    uint32_t len;
+    if (ch_interp_any_str_bytes(cage, v, &p, &len, NULL)) {
+        *out = ch_str_to_number(p, (size_t)len);
+        return 1;
+    }
+    return 0;
+}
+#endif
+
+/* mode: 1 = trimStart, 2 = trimEnd, 3 = trim (both). Handles ASCII and Unicode whitespace in C. */
 static __attribute__((noinline)) int ch_interp_string_trim_ascii(ChVmState *vm, uint64_t thisVal, uint32_t mode, uint64_t *out) {
     if (vm->gcStress != 0) return 0;
     uint8_t *cage = vm->cageBase;
     const uint8_t *src;
     uint32_t len;
-    if (!ch_interp_ascii_bytes(cage, thisVal, &src, &len)) return 0;
-    uint32_t start = 0u;
-    if ((mode & 1u) != 0u) {
-        while (start < len) {
-            const uint8_t c = src[start];
-            if (c != ' ' && (c < 0x09u || c > 0x0Du)) break;
-            start++;
+    uint8_t srcFlags = 0u;
+    if (!ch_interp_any_str_bytes(cage, thisVal, &src, &len, &srcFlags)) return 0;
+    size_t start = 0u, end = len;
+    if ((srcFlags & CH_FLAG_ASCII) != 0u) {
+        if ((mode & 1u) != 0u) {
+            while (start < end) {
+                const uint8_t c = src[start];
+                if (c != ' ' && (c < 0x09u || c > 0x0Du)) break;
+                start++;
+            }
         }
-    }
-    uint32_t end = len;
-    if ((mode & 2u) != 0u) {
-        while (end > start) {
-            const uint8_t c = src[end - 1u];
-            if (c != ' ' && (c < 0x09u || c > 0x0Du)) break;
-            end--;
+        if ((mode & 2u) != 0u) {
+            while (end > start) {
+                const uint8_t c = src[end - 1u];
+                if (c != ' ' && (c < 0x09u || c > 0x0Du)) break;
+                end--;
+            }
         }
+    } else {
+        ch_str_trim_bounds(src, (size_t)len, (mode & 1u) != 0u, (mode & 2u) != 0u, &start, &end);
     }
-    if (start == 0u && end == len) {
+    if (start == 0u && end == (size_t)len) {
         *out = thisVal;
         return 1;
     }
-    const uint32_t n = end - start;
+    const uint32_t n = (uint32_t)(end - start);
     if (n == 0u) {
         if (vm->regExpEmptyStrOff != 0u) {
             *out = CH_PTAG_STRING | (uint64_t)vm->regExpEmptyStrOff;
@@ -4713,7 +4712,13 @@ static __attribute__((noinline)) int ch_interp_string_trim_ascii(ChVmState *vm, 
         }
         return ch_alloc_empty_ascii_str(vm, cage, out);
     }
-    if (n == 1u && vm->asciiCharStrings != NULL && vm->asciiCharStrings[src[start]] != 0u) {
+    uint8_t isAscii = (srcFlags & CH_FLAG_ASCII) != 0u ? CH_FLAG_ASCII : 0u;
+    if (isAscii == 0u) {
+        uint8_t acc = 0u;
+        for (uint32_t i = 0u; i < n; i++) acc |= src[start + i];
+        if ((acc & 0x80u) == 0u) isAscii = CH_FLAG_ASCII;
+    }
+    if (isAscii != 0u && n == 1u && vm->asciiCharStrings != NULL && vm->asciiCharStrings[src[start]] != 0u) {
         *out = vm->asciiCharStrings[src[start]];
         return 1;
     }
@@ -4721,7 +4726,7 @@ static __attribute__((noinline)) int ch_interp_string_trim_ascii(ChVmState *vm, 
     const uint32_t off = vm->nurseryPtr;
     if (off + sz > vm->nurseryEnd || off + sz < off) return 0;
     vm->nurseryPtr = off + sz;
-    ChStringInlineCell hdr = { { CH_CELL_STRING_INLINE, CH_FLAG_ASCII, 0, n }, 0, 0 };
+    ChStringInlineCell hdr = { { CH_CELL_STRING_INLINE, (uint8_t)(vm->allocFlags | isAscii), 0, n }, 0, 0 };
     memcpy(cage + off, &hdr, sizeof(hdr));
     memcpy(cage + off + sizeof(ChStringInlineCell), src + start, (size_t)n);
     *out = CH_PTAG_STRING | (uint64_t)off;
@@ -5592,110 +5597,6 @@ static __attribute__((noinline)) int ch_interp_array_splice(
     return 1;
 }
 
-/* Exact IEEE-754 binary64 powers of 10 (5^22 < 2^53, so every entry 1e0..1e22 is bit-exact). */
-static const double ch_pow10_exact[23] = {
-    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
-    1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
-    1e20, 1e21, 1e22
-};
-
-/* Exact ASCII decimal parser shared by parseFloat (fullString = 0) and Number(str) (fullString = 1).
- * Handles <= 15 significant digits and <= 22 fractional places with a single correctly-rounded
- * IEEE-754 division; falls back to Swift (returns 0) for exponents, hex/bin/oct, or long mantissas. */
-static int ch_interp_parse_decimal_ascii(const uint8_t *p, uint32_t len, int fullString, uint64_t *out) {
-    /* The usual form: an optional minus sign, then 1 to 15 characters that are digits and at most one point. */
-    const uint32_t sign = len != 0u && p[0] == '-';
-    if (len - sign - 1u < 15u) {
-        uint64_t m = 0u;
-        uint32_t k = sign, point = 0u;
-        do {
-            const uint32_t d = (uint32_t)p[k++] - '0';
-            if (d <= 9u) {
-                m = m * 10u + d;
-            } else if (d == (uint32_t)'.' - '0' && point == 0u) {
-                point = k;
-            } else {
-                k = 0u;
-                break;
-            }
-        } while (k < len);
-        if (k != 0u && (point == 0u || len - sign > 1u)) {
-            const double v = point == 0u ? (double)m : (double)m / ch_pow10_exact[len - point];
-            *out = ch_f64_to_u64_nonan(sign ? -v : v);
-            return 1;
-        }
-    }
-    uint32_t i = 0u;
-    while (i < len && (p[i] == ' ' || (p[i] >= 0x09u && p[i] <= 0x0Du))) i++;
-    uint32_t end = len;
-    if (fullString) {
-        while (end > i && (p[end - 1u] == ' ' || (p[end - 1u] >= 0x09u && p[end - 1u] <= 0x0Du))) end--;
-        if (i == end) {
-            *out = ch_f64_to_u64_nonan(0.0);
-            return 1;
-        }
-    } else if (i == end) {
-        *out = ch_f64_to_u64(NAN);
-        return 1;
-    }
-    int neg = 0;
-    if (p[i] == '-') {
-        neg = 1;
-        i++;
-    } else if (p[i] == '+') {
-        i++;
-    }
-    if (fullString && i + 1u < end && p[i] == '0') {
-        const uint8_t c1 = p[i + 1u];
-        if (c1 == 'x' || c1 == 'X' || c1 == 'b' || c1 == 'B' || c1 == 'o' || c1 == 'O') return 0;
-    }
-    uint64_t mantissa = 0u;
-    uint32_t sigDigits = 0u;
-    uint32_t fracDigits = 0u;
-    int sawDigit = 0;
-    while (i < end && p[i] == '0') {
-        sawDigit = 1;
-        i++;
-    }
-    while (i < end && p[i] >= '0' && p[i] <= '9') {
-        sawDigit = 1;
-        if (sigDigits >= 15u) return 0;
-        mantissa = mantissa * 10u + (uint64_t)(p[i++] - '0');
-        sigDigits++;
-    }
-    if (i < end && p[i] == '.') {
-        i++;
-        while (i < end && p[i] >= '0' && p[i] <= '9') {
-            sawDigit = 1;
-            const uint8_t d = (uint8_t)(p[i++] - '0');
-            if (sigDigits == 0u && d == 0u) {
-                fracDigits++;
-            } else {
-                if (sigDigits >= 15u) return 0;
-                mantissa = mantissa * 10u + (uint64_t)d;
-                sigDigits++;
-                fracDigits++;
-            }
-            if (fracDigits > 22u) return 0;
-        }
-    }
-    if (i < end && (p[i] == 'e' || p[i] == 'E')) return 0;
-    if (!sawDigit) {
-        if (!fullString && i + 8u <= end && memcmp(p + i, "Infinity", 8u) == 0) {
-            *out = ch_f64_to_u64_nonan(neg ? -INFINITY : INFINITY);
-            return 1;
-        }
-        if (fullString) return 0;
-        *out = ch_f64_to_u64(NAN);
-        return 1;
-    }
-    if (fullString && i != end) return 0;
-    double res = (fracDigits == 0u) ? (double)mantissa : ((double)mantissa / ch_pow10_exact[fracDigits]);
-    if (neg) res = -res;
-    *out = ch_f64_to_u64_nonan(res);
-    return 1;
-}
-
 static int ch_interp_parse_int(const uint8_t *cage, const uint64_t *args, uint32_t argc, uint64_t *out) {
     if (argc == 0u) {
         *out = ch_f64_to_u64(NAN);
@@ -5721,56 +5622,8 @@ static int ch_interp_parse_int(const uint8_t *cage, const uint64_t *args, uint32
     }
     const uint8_t *p;
     uint32_t len;
-    if (!ch_interp_ascii_bytes(cage, args[0], &p, &len)) return 0;
-    uint32_t i = 0u;
-    while (i < len && (p[i] == ' ' || (p[i] >= 0x09u && p[i] <= 0x0Du))) i++;
-    if (i == len) {
-        *out = ch_f64_to_u64(NAN);
-        return 1;
-    }
-    int neg = 0;
-    if (p[i] == '-') {
-        neg = 1;
-        i++;
-    } else if (p[i] == '+') {
-        i++;
-    }
-    int stripPrefix = 1;
-    if (radix != 0) {
-        if (radix < 2 || radix > 36) {
-            *out = ch_f64_to_u64(NAN);
-            return 1;
-        }
-        if (radix != 16) stripPrefix = 0;
-    } else {
-        radix = 10;
-    }
-    if (stripPrefix && i + 1u < len && p[i] == '0' && (p[i + 1u] == 'x' || p[i + 1u] == 'X')) {
-        radix = 16;
-        i += 2u;
-    }
-    const uint64_t limit = (UINT64_C(1) << 53) - 1u;
-    uint64_t acc = 0u;
-    int sawDigit = 0;
-    for (; i < len; i++) {
-        const uint8_t c = p[i];
-        int32_t digit;
-        if (c >= '0' && c <= '9') digit = (int32_t)(c - '0');
-        else if (c >= 'a' && c <= 'z') digit = (int32_t)(c - 'a') + 10;
-        else if (c >= 'A' && c <= 'Z') digit = (int32_t)(c - 'A') + 10;
-        else break;
-        if (digit >= radix) break;
-        sawDigit = 1;
-        if (acc > (limit - (uint64_t)digit) / (uint64_t)radix) return 0;
-        acc = acc * (uint64_t)radix + (uint64_t)digit;
-    }
-    if (!sawDigit) {
-        *out = ch_f64_to_u64(NAN);
-        return 1;
-    }
-    double res = (double)acc;
-    if (neg) res = -res;
-    *out = ch_f64_to_u64_nonan(res);
+    if (!ch_interp_any_str_bytes(cage, args[0], &p, &len, NULL)) return 0;
+    *out = ch_f64_to_u64(ch_str_parse_int(p, (size_t)len, radix));
     return 1;
 }
 
@@ -5786,8 +5639,9 @@ static int ch_interp_parse_float(const uint8_t *cage, const uint64_t *args, uint
     }
     const uint8_t *p;
     uint32_t len;
-    if (!ch_interp_ascii_bytes(cage, args[0], &p, &len)) return 0;
-    return ch_interp_parse_decimal_ascii(p, len, 0, out);
+    if (!ch_interp_any_str_bytes(cage, args[0], &p, &len, NULL)) return 0;
+    *out = ch_f64_to_u64(ch_str_parse_float(p, (size_t)len));
+    return 1;
 }
 
 static int ch_interp_number_ctor(const uint8_t *cage, const uint64_t *args, uint32_t argc, uint64_t *out) {
@@ -5812,11 +5666,15 @@ static int ch_interp_number_ctor(const uint8_t *cage, const uint64_t *args, uint
         *out = ch_f64_to_u64_nonan(1.0);
         return 1;
     }
-    if (ch_is_string(v)) {
-        const uint8_t *p;
-        uint32_t len;
-        if (!ch_interp_ascii_bytes(cage, v, &p, &len)) return 0;
-        return ch_interp_parse_decimal_ascii(p, len, 1, out);
+    const uint8_t *p;
+    uint32_t len;
+    if (ch_interp_any_str_bytes(cage, v, &p, &len, NULL)) {
+        *out = ch_f64_to_u64(ch_str_to_number(p, (size_t)len));
+        return 1;
+    }
+    if (ch_bigint_is_cell(cage, v)) {
+        *out = ch_f64_to_u64(ch_bigint_to_double(cage, v));
+        return 1;
     }
     return 0;
 }

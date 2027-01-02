@@ -237,39 +237,13 @@ extension JSVM {
 
 private extension JSVM {
     func installBase64Globals() throws {
-        let b64Table: [UInt8] = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8)
-
         let btoaFn = try registerNativeFunction({ vm, _, args in
             guard let first = args.first else {
                 throw VMError.jsException("TypeError: btoa requires 1 argument")
             }
-            let units = try vm.toJSStringUTF16(first)
-            var bytes = [UInt8]()
-            bytes.reserveCapacity(units.count)
-            for u in units {
-                if u > 0xFF {
-                    throw VMError.jsException("InvalidCharacterError: String contains characters outside the Latin1 range")
-                }
-                bytes.append(UInt8(u))
+            return try vm.runStringCodec(first, errMsg: "InvalidCharacterError: String contains characters outside the Latin1 range") { s, n, sb, sc, hb, op, ol in
+                ch_codec_btoa(s, n, sb, sc, hb, op, ol)
             }
-            if bytes.isEmpty { return try vm.allocString("") }
-            var out = [UInt8]()
-            out.reserveCapacity(((bytes.count + 2) / 3) * 4)
-            var i = 0
-            while i < bytes.count {
-                let b0 = UInt32(bytes[i])
-                let has1 = i + 1 < bytes.count
-                let has2 = i + 2 < bytes.count
-                let b1 = has1 ? UInt32(bytes[i + 1]) : 0
-                let b2 = has2 ? UInt32(bytes[i + 2]) : 0
-                let triple = (b0 << 16) | (b1 << 8) | b2
-                out.append(b64Table[Int((triple >> 18) & 0x3F)])
-                out.append(b64Table[Int((triple >> 12) & 0x3F)])
-                out.append(has1 ? b64Table[Int((triple >> 6) & 0x3F)] : UInt8(ascii: "="))
-                out.append(has2 ? b64Table[Int(triple & 0x3F)] : UInt8(ascii: "="))
-                i += 3
-            }
-            return try vm.allocString(String(decoding: out, as: UTF8.self))
         }, name: "btoa", length: 1)
         let btoaPin = pinRoot(btoaFn)
         defer { unpinRoot(btoaPin) }
@@ -279,54 +253,8 @@ private extension JSVM {
             guard let first = args.first else {
                 throw VMError.jsException("TypeError: atob requires 1 argument")
             }
-            let units = try vm.toJSStringUTF16(first)
-            var cleaned = [UInt8]()
-            cleaned.reserveCapacity(units.count)
-            for u in units {
-                // Strip WHATWG ASCII whitespace: \t \n \f \r space
-                if u == 0x09 || u == 0x0A || u == 0x0C || u == 0x0D || u == 0x20 { continue }
-                if u > 0x7F {
-                    throw VMError.jsException("InvalidCharacterError: The string to be decoded is not correctly encoded")
-                }
-                cleaned.append(UInt8(u))
-            }
-            if cleaned.count % 4 == 0 {
-                if cleaned.last == UInt8(ascii: "=") {
-                    cleaned.removeLast()
-                    if cleaned.last == UInt8(ascii: "=") {
-                        cleaned.removeLast()
-                    }
-                }
-            }
-            if cleaned.count % 4 == 1 {
-                throw VMError.jsException("InvalidCharacterError: The string to be decoded is not correctly encoded")
-            }
-            func decodeChar(_ b: UInt8) -> UInt32? {
-                if b >= 0x41 && b <= 0x5A { return UInt32(b - 0x41) }
-                if b >= 0x61 && b <= 0x7A { return UInt32(b - 0x61 + 26) }
-                if b >= 0x30 && b <= 0x39 { return UInt32(b - 0x30 + 52) }
-                if b == 0x2B { return 62 }
-                if b == 0x2F { return 63 }
-                return nil
-            }
-            var outUnits = [UInt16]()
-            outUnits.reserveCapacity((cleaned.count * 3) / 4)
-            var buffer: UInt32 = 0
-            var bits: Int = 0
-            for b in cleaned {
-                guard let v = decodeChar(b) else {
-                    throw VMError.jsException("InvalidCharacterError: The string to be decoded is not correctly encoded")
-                }
-                buffer = (buffer << 6) | v
-                bits += 6
-                if bits >= 8 {
-                    bits -= 8
-                    outUnits.append(UInt16((buffer >> bits) & 0xFF))
-                }
-            }
-            if outUnits.isEmpty { return try vm.allocString("") }
-            return try outUnits.withUnsafeBufferPointer { buf in
-                try vm.allocStringFromUTF16(buf.baseAddress, count: buf.count)
+            return try vm.runStringCodec(first, errMsg: "InvalidCharacterError: The string to be decoded is not correctly encoded") { s, n, sb, sc, hb, op, ol in
+                ch_codec_atob(s, n, sb, sc, hb, op, ol)
             }
         }, name: "atob", length: 1)
         let atobPin = pinRoot(atobFn)

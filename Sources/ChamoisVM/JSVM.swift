@@ -1880,17 +1880,18 @@ public final class JSVM: GCRootVisitor {
         }
 
         // Ephemeron tracing for Map/Set/WeakMap/WeakSet values whose containers/keys survive GC
-        self.heap.onVisitEphemerons = { [unowned(unsafe) self] resolveAlive, visitValue in
-            self.visitCollectionEphemerons(resolveAlive: resolveAlive, visitValue: visitValue)
+        self.heap.onVisitEphemerons = { [unowned(unsafe) self] ctx, resolveInfo in
+            self.visitCollectionEphemerons(ctx: ctx, resolveInfo: resolveInfo)
         }
 
         // Wire GC weak-reference compaction callback using `unowned(unsafe)` with empty fast exits.
-        self.heap.onUpdateWeakRefs = { [unowned(unsafe) self] resolveAlive in
+        self.heap.onUpdateWeakRefs = { [unowned(unsafe) self] resolveInfo in
             if !self.hostIdentityMap.isEmpty {
                 var updated: [ObjectIdentifier: HeapPtr32] = [:]
                 updated.reserveCapacity(self.hostIdentityMap.count)
                 for (objId, ptr) in self.hostIdentityMap {
-                    if let newOff = resolveAlive(ptr.raw) {
+                    let newOff = ch_gc_resolve_alive(resolveInfo, ptr.raw)
+                    if newOff != 0 {
                         updated[objId] = HeapPtr32(unchecked: newOff)
                     }
                 }
@@ -1899,7 +1900,8 @@ public final class JSVM: GCRootVisitor {
             if self.activeWeakObjectCount > 0 {
                 for i in 0..<self.weakObjectSlots.count {
                     if self.weakObjectSlots[i].occupied && !self.weakObjectSlots[i].target.isNull {
-                        if let newOff = resolveAlive(self.weakObjectSlots[i].target.raw) {
+                        let newOff = ch_gc_resolve_alive(resolveInfo, self.weakObjectSlots[i].target.raw)
+                        if newOff != 0 {
                             self.weakObjectSlots[i].target = HeapPtr32(unchecked: newOff)
                         } else {
                             self.weakObjectSlots[i].target = .null
@@ -1907,8 +1909,8 @@ public final class JSVM: GCRootVisitor {
                     }
                 }
             }
-            self.updateCollectionWeakRefs(resolveAlive: resolveAlive)
-            self.updateLazyPropertyWeakRefs(resolveAlive: resolveAlive)
+            self.updateCollectionWeakRefs(resolveInfo: resolveInfo)
+            self.updateLazyPropertyWeakRefs(resolveInfo: resolveInfo)
             let hasEph = self.hasEphemeronCollections || !self.arrayExpandos.isEmpty || !self.finalizationRegistryBackings.isEmpty
             self.heap.hasActiveEphemerons = hasEph
             self.heap.hasActiveWeakRefs = hasEph || self.hasWeakSets || !self.weakRefBackings.isEmpty || !self.lazyErrorStacks.isEmpty || !self.hostIdentityMap.isEmpty || self.activeWeakObjectCount > 0 || self.activeLazyTableCount > 0
@@ -11164,69 +11166,9 @@ public final class JSVM: GCRootVisitor {
         if val.isUndefined { return .nan }
         if val.isNull { return 0.0 }
         if let b = val.asBool { return b ? 1.0 : 0.0 }
-        if let s = readString(val) {
-            let trimmed = Self.trimJSWhitespace(s)
-            if trimmed.isEmpty { return 0.0 }
-            if trimmed == "Infinity" || trimmed == "+Infinity" { return .infinity }
-            if trimmed == "-Infinity" { return -.infinity }
-            if trimmed.hasPrefix("0x") || trimmed.hasPrefix("0X") {
-                let digits = trimmed.dropFirst(2)
-                if digits.isEmpty { return .nan }
-                if let u = UInt64(digits, radix: 16) { return Double(u) }
-                // Support hex integers larger than UInt64
-                var acc = 0.0
-                for b in digits.utf8 {
-                    let d: Double
-                    if b >= 0x30 && b <= 0x39 { d = Double(b - 0x30) }
-                    else if b >= 0x41 && b <= 0x46 { d = Double(b - 0x41 + 10) }
-                    else if b >= 0x61 && b <= 0x66 { d = Double(b - 0x61 + 10) }
-                    else { return .nan }
-                    acc = acc * 16.0 + d
-                }
-                return acc
-            }
-            if trimmed.hasPrefix("0b") || trimmed.hasPrefix("0B") {
-                let digits = trimmed.dropFirst(2)
-                if digits.isEmpty { return .nan }
-                var acc = 0.0
-                for b in digits.utf8 {
-                    if b == 0x30 { acc *= 2.0 }
-                    else if b == 0x31 { acc = acc * 2.0 + 1.0 }
-                    else { return .nan }
-                }
-                return acc
-            }
-            if trimmed.hasPrefix("0o") || trimmed.hasPrefix("0O") {
-                let digits = trimmed.dropFirst(2)
-                if digits.isEmpty { return .nan }
-                var acc = 0.0
-                for b in digits.utf8 {
-                    if b >= 0x30 && b <= 0x37 { acc = acc * 8.0 + Double(b - 0x30) }
-                    else { return .nan }
-                }
-                return acc
-            }
-            // Reject Swift Double forms that JS forbids (e.g. "+0x1", "inf", "nan", hex floats)
-            let bytes = Array(trimmed.utf8)
-            var idx = 0
-            if bytes[idx] == 0x2B || bytes[idx] == 0x2D { idx += 1 }
-            if idx >= bytes.count { return .nan }
-            var sawDigit = false
-            while idx < bytes.count && bytes[idx] >= 0x30 && bytes[idx] <= 0x39 { sawDigit = true; idx += 1 }
-            if idx < bytes.count && bytes[idx] == 0x2E {
-                idx += 1
-                while idx < bytes.count && bytes[idx] >= 0x30 && bytes[idx] <= 0x39 { sawDigit = true; idx += 1 }
-            }
-            guard sawDigit else { return .nan }
-            if idx < bytes.count && (bytes[idx] == 0x65 || bytes[idx] == 0x45) {
-                idx += 1
-                if idx < bytes.count && (bytes[idx] == 0x2B || bytes[idx] == 0x2D) { idx += 1 }
-                var sawExp = false
-                while idx < bytes.count && bytes[idx] >= 0x30 && bytes[idx] <= 0x39 { sawExp = true; idx += 1 }
-                guard sawExp else { return .nan }
-            }
-            guard idx == bytes.count else { return .nan }
-            return Double(trimmed) ?? .nan
+        if val.isString && !isSymbolValue(val) {
+            guard let bytes = readStringBytes(val) else { return 0.0 }
+            return ch_str_to_number(bytes.baseAddress, bytes.count)
         }
         return .nan
     }

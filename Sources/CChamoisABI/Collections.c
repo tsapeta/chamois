@@ -637,3 +637,53 @@ int ch_coll_construct(ChVmState *vm, uint32_t kind, uint32_t ctorOff, const uint
     *outRet = CH_PTAG_OBJECT | (uint64_t)off;
     return 1;
 }
+
+ChCollTable *ch_coll_table_clone(const ChCollTable *src) {
+    ChCollTable *dst = ch_coll_table_new(src->isSet);
+    if (dst == NULL) return NULL;
+    if (src->count > 0u && src->entries != NULL) {
+        uint32_t cap = src->count < 8u ? 8u : src->count;
+        ChCollEntry *ents = (ChCollEntry *)malloc((size_t)cap * sizeof(ChCollEntry));
+        if (ents == NULL) {
+            ch_coll_table_free(dst);
+            return NULL;
+        }
+        memcpy(ents, src->entries, (size_t)src->count * sizeof(ChCollEntry));
+        dst->entries = ents;
+        dst->cap = cap;
+    }
+    if (src->slotCount > 0u && src->slots != NULL) {
+        uint32_t *slots = (uint32_t *)malloc((size_t)src->slotCount * sizeof(uint32_t));
+        if (slots == NULL) {
+            ch_coll_table_free(dst);
+            return NULL;
+        }
+        memcpy(slots, src->slots, (size_t)src->slotCount * sizeof(uint32_t));
+        dst->slots = slots;
+        dst->slotCount = src->slotCount;
+    }
+    dst->count = src->count;
+    dst->used = src->used;
+    dst->liveCount = src->liveCount;
+    dst->addressKeys = src->addressKeys;
+    dst->youngAddressKeys = 0u;
+    dst->minorGCs = UINT32_MAX;
+    dst->majorGCs = UINT32_MAX;
+    dst->validEpoch = 0u;
+    dst->isSet = src->isSet;
+    dst->id = src->id;
+    dst->owner = src->owner;
+    dst->firstLive = src->firstLive;
+    dst->openWalks = src->openWalks;
+    if (src->orders != NULL) {
+        const uint32_t packed = src->orders->packed;
+        if (!ch_coll_set_orders(dst, packed, src->orders->tail)) {
+            ch_coll_table_free(dst);
+            return NULL;
+        }
+        if (packed > 0u && dst->orders != NULL) {
+            memcpy((uint8_t *)(dst->orders + 1), (const uint8_t *)(src->orders + 1), (size_t)packed * sizeof(uint64_t));
+        }
+    }
+    return dst;
+}

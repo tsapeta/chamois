@@ -328,53 +328,43 @@ extension JSVM {
         try defineBuiltin(.object(globalObject), name: "Symbol", value: symbolCtor, attrs: .builtinMethod)
     }
 
-    // MARK: - Arbitrary-Precision BigInt (CH_CELL_BIGINT)
-
-    struct BigIntParts {
-        var isNegative: Bool
-        var limbs: [UInt64] // normalized: no trailing zero limbs; 0n is (false, [])
-
-        static let zero = BigIntParts(isNegative: false, limbs: [])
-
-        mutating func normalize() {
-            while let last = limbs.last, last == 0 {
-                limbs.removeLast()
-            }
-            if limbs.isEmpty {
-                isNegative = false
-            }
-        }
-
-        var isZero: Bool { limbs.isEmpty }
-    }
+    // MARK: - Arbitrary-Precision BigInt (CH_CELL_BIGINT, backed by BigInt.c)
 
     public func allocBigInt(int64 value: Int64) throws -> JSValue {
         try withBoundary {
             if value == 0 {
-                return try allocBigIntParts(.zero)
+                return try allocBigIntRaw(isNegative: false, limbs: nil, count: 0)
             }
-            if value < 0 {
-                let mag: UInt64 = value == Int64.min ? (UInt64(1) << 63) : UInt64(-value)
-                return try allocBigIntParts(BigIntParts(isNegative: true, limbs: [mag]))
+            var mag: UInt64 = value < 0
+                ? (value == Int64.min ? (UInt64(1) << 63) : UInt64(-value))
+                : UInt64(value)
+            return try withUnsafePointer(to: &mag) { ptr in
+                try allocBigIntRaw(isNegative: value < 0, limbs: ptr, count: 1)
             }
-            return try allocBigIntParts(BigIntParts(isNegative: false, limbs: [UInt64(value)]))
         }
     }
 
     public func allocBigInt(uint64 value: UInt64) throws -> JSValue {
         try withBoundary {
             if value == 0 {
-                return try allocBigIntParts(.zero)
+                return try allocBigIntRaw(isNegative: false, limbs: nil, count: 0)
             }
-            return try allocBigIntParts(BigIntParts(isNegative: false, limbs: [value]))
+            var v = value
+            return try withUnsafePointer(to: &v) { ptr in
+                try allocBigIntRaw(isNegative: false, limbs: ptr, count: 1)
+            }
         }
     }
 
-    func allocBigIntParts(_ rawParts: BigIntParts) throws -> JSValue {
-        var parts = rawParts
-        parts.normalize()
-        let limbCount = parts.limbs.count
-        let bytes = MemoryLayout<ChBigIntCell>.stride + limbCount * 8
+    func allocBigIntRaw(isNegative: Bool, limbs: UnsafePointer<UInt64>?, count: Int) throws -> JSValue {
+        var n = count
+        if let limbs {
+            while n > 0 && limbs[n - 1] == 0 { n -= 1 }
+        } else {
+            n = 0
+        }
+        let neg = isNegative && n > 0
+        let bytes = MemoryLayout<ChBigIntCell>.stride + n * 8
         syncFromC()
         let ptr = try heap.alloc(bytes: bytes, roots: self)
         syncToC()
@@ -385,31 +375,39 @@ extension JSVM {
         cell.pointee.header = ChCellHeader(
             kind: UInt8(CH_CELL_BIGINT),
             flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
-            aux: parts.isNegative ? 1 : 0,
-            extra: UInt32(limbCount)
+            aux: neg ? 1 : 0,
+            extra: UInt32(n)
         )
-        if limbCount > 0 {
-            let dst = raw.advanced(by: MemoryLayout<ChBigIntCell>.stride).assumingMemoryBound(to: UInt64.self)
-            for i in 0..<limbCount {
-                dst[i] = parts.limbs[i]
-            }
+        if n > 0, let limbs {
+            memcpy(raw.advanced(by: MemoryLayout<ChBigIntCell>.stride), limbs, n * 8)
         }
         return .cell(ptr)
     }
 
-    func readBigIntParts(_ val: JSValue) -> BigIntParts? {
-        guard val.isCell, let ptr = val.asPtr, !ptr.isNull else { return nil }
-        let raw = heap.rawPtr(ptr)
-        let hdr = raw.load(as: ChCellHeader.self)
-        guard UInt32(hdr.kind) == CH_CELL_BIGINT else { return nil }
-        let count = Int(hdr.extra)
-        var limbs: [UInt64] = []
-        limbs.reserveCapacity(count)
-        if count > 0 {
-            let src = raw.advanced(by: MemoryLayout<ChBigIntCell>.stride).assumingMemoryBound(to: UInt64.self)
-            for i in 0..<count { limbs.append(src[i]) }
+    func allocBigIntBuf(_ buf: UnsafePointer<ChBigIntBuf>) throws -> JSValue {
+        try allocBigIntRaw(
+            isNegative: buf.pointee.isNeg != 0,
+            limbs: buf.pointee.limbs,
+            count: Int(buf.pointee.count)
+        )
+    }
+
+    func allocBigIntCopy(from source: JSVM, _ val: JSValue) throws -> JSValue {
+        guard val.isCell, let ptr = val.asPtr, !ptr.isNull else {
+            throw VMError.foreignValue("Cell value cannot be cloned across runtimes")
         }
-        return BigIntParts(isNegative: (hdr.aux & 1) != 0 && count > 0, limbs: limbs)
+        let raw = source.heap.rawPtr(ptr)
+        let hdr = raw.load(as: ChCellHeader.self)
+        guard UInt32(hdr.kind) == CH_CELL_BIGINT else {
+            throw VMError.foreignValue("Cell value cannot be cloned across runtimes")
+        }
+        let count = Int(hdr.extra)
+        if count == 0 { return try allocBigIntRaw(isNegative: false, limbs: nil, count: 0) }
+        var copy = [UInt64](repeating: 0, count: count)
+        memcpy(&copy, raw.advanced(by: MemoryLayout<ChBigIntCell>.stride), count * 8)
+        return try copy.withUnsafeBufferPointer { buf in
+            try allocBigIntRaw(isNegative: (hdr.aux & 1) != 0, limbs: buf.baseAddress, count: count)
+        }
     }
 
     public func bigIntIsInt64(_ val: JSValue) -> Bool {
@@ -422,37 +420,21 @@ extension JSVM {
 
     public func bigIntToInt64(_ val: JSValue) -> Int64? {
         withBoundary {
-            guard let p = readBigIntParts(val) else { return nil }
-            if p.limbs.isEmpty { return 0 }
-            if p.limbs.count > 1 { return nil }
-            let mag = p.limbs[0]
-            if p.isNegative {
-                let minMag: UInt64 = 1 << 63
-                if mag > minMag { return nil }
-                if mag == minMag { return Int64.min }
-                return -Int64(mag)
-            } else {
-                if mag > UInt64(Int64.max) { return nil }
-                return Int64(mag)
-            }
+            var out: Int64 = 0
+            return ch_bigint_to_int64(statePtr.pointee.cageBase, val.raw, &out) != 0 ? out : nil
         }
     }
 
     public func bigIntToUInt64(_ val: JSValue) -> UInt64? {
         withBoundary {
-            guard let p = readBigIntParts(val) else { return nil }
-            if p.isNegative { return nil }
-            if p.limbs.isEmpty { return 0 }
-            if p.limbs.count > 1 { return nil }
-            return p.limbs[0]
+            var out: UInt64 = 0
+            return ch_bigint_to_uint64(statePtr.pointee.cageBase, val.raw, &out) != 0 ? out : nil
         }
     }
 
     public func bigIntToUInt64Truncating(_ val: JSValue) -> UInt64 {
         withBoundary {
-            guard let p = readBigIntParts(val), !p.limbs.isEmpty else { return 0 }
-            let low = p.limbs[0]
-            return p.isNegative ? (0 &- low) : low
+            ch_bigint_to_uint64_trunc(statePtr.pointee.cageBase, val.raw)
         }
     }
 
@@ -462,224 +444,24 @@ extension JSVM {
 
     public func bigIntEquals(_ a: JSValue, _ b: JSValue) -> Bool {
         withBoundary {
-            if a == b { return isBigIntValue(a) }
-            guard let pa = readBigIntParts(a), let pb = readBigIntParts(b) else { return false }
-            return pa.isNegative == pb.isNegative && pa.limbs == pb.limbs
+            ch_bigint_equals(statePtr.pointee.cageBase, a.raw, b.raw) != 0
         }
     }
 
-    static func compareMag(_ a: [UInt64], _ b: [UInt64]) -> Int {
-        if a.count != b.count { return a.count < b.count ? -1 : 1 }
-        for i in stride(from: a.count - 1, through: 0, by: -1) {
-            if a[i] != b[i] { return a[i] < b[i] ? -1 : 1 }
-        }
-        return 0
-    }
-
-    static func addMag(_ a: [UInt64], _ b: [UInt64]) -> [UInt64] {
-        let n = max(a.count, b.count)
-        var out: [UInt64] = []
-        out.reserveCapacity(n + 1)
-        var carry: UInt64 = 0
-        for i in 0..<n {
-            let av = i < a.count ? a[i] : 0
-            let bv = i < b.count ? b[i] : 0
-            let (s1, c1) = av.addingReportingOverflow(bv)
-            let (s2, c2) = s1.addingReportingOverflow(carry)
-            out.append(s2)
-            carry = (c1 ? 1 : 0) + (c2 ? 1 : 0)
-        }
-        if carry != 0 { out.append(carry) }
-        return out
-    }
-
-    /// Precondition: `compareMag(a, b) >= 0`.
-    static func subMag(_ a: [UInt64], _ b: [UInt64]) -> [UInt64] {
-        var out: [UInt64] = []
-        out.reserveCapacity(a.count)
-        var borrow: UInt64 = 0
-        for i in 0..<a.count {
-            let av = a[i]
-            let bv = i < b.count ? b[i] : 0
-            let (d1, b1) = av.subtractingReportingOverflow(bv)
-            let (d2, b2) = d1.subtractingReportingOverflow(borrow)
-            out.append(d2)
-            borrow = (b1 ? 1 : 0) + (b2 ? 1 : 0)
-        }
-        while let last = out.last, last == 0 { out.removeLast() }
-        return out
-    }
-
-    static func mulMag(_ a: [UInt64], _ b: [UInt64]) -> [UInt64] {
-        if a.isEmpty || b.isEmpty { return [] }
-        var out = Array<UInt64>(repeating: 0, count: a.count + b.count)
-        for i in 0..<a.count {
-            var carry: UInt64 = 0
-            let ai = a[i]
-            for j in 0..<b.count {
-                let prod = ai.multipliedFullWidth(by: b[j])
-                let (s1, c1) = out[i + j].addingReportingOverflow(prod.low)
-                let (s2, c2) = s1.addingReportingOverflow(carry)
-                out[i + j] = s2
-                carry = prod.high &+ (c1 ? 1 : 0) &+ (c2 ? 1 : 0)
+    private func throwBigIntStatus(_ st: ChBigIntStatus, op: UInt32 = 0) throws -> Never {
+        switch st {
+        case CH_BI_ERR_DIV_ZERO:
+            throw VMError.jsException("RangeError: Division by zero")
+        case CH_BI_ERR_RANGE:
+            throw VMError.jsException("RangeError: Maximum BigInt size exceeded")
+        case CH_BI_ERR_OOM:
+            throw VMError.outOfMemory
+        default:
+            if op == UInt32(CH_OP_USHR.rawValue) {
+                throw VMError.jsException("TypeError: BigInts have no unsigned right shift, use >> instead")
             }
-            out[i + b.count] &+= carry
+            throw VMError.jsException("TypeError: Cannot mix BigInt and other types, use explicit conversions")
         }
-        while let last = out.last, last == 0 { out.removeLast() }
-        return out
-    }
-
-    static func divModMag(_ a: [UInt64], _ b: [UInt64]) -> (q: [UInt64], r: [UInt64]) {
-        let cmp = compareMag(a, b)
-        if cmp < 0 { return ([], a) }
-        if cmp == 0 { return ([1], []) }
-        if b.count == 1 {
-            let divisor = b[0]
-            var q = Array<UInt64>(repeating: 0, count: a.count)
-            var rem: UInt64 = 0
-            for i in stride(from: a.count - 1, through: 0, by: -1) {
-                let (quo, r) = divisor.dividingFullWidth((high: rem, low: a[i]))
-                q[i] = quo
-                rem = r
-            }
-            while let last = q.last, last == 0 { q.removeLast() }
-            return (q, rem == 0 ? [] : [rem])
-        }
-        // Binary long division on magnitudes (exact for any limb count)
-        let totalBits = a.count * 64
-        var q = Array<UInt64>(repeating: 0, count: a.count)
-        var r: [UInt64] = []
-        for bitIdx in stride(from: totalBits - 1, through: 0, by: -1) {
-            // r = (r << 1) | bit(a, bitIdx)
-            let wordIdx = bitIdx >> 6
-            let bitOff = bitIdx & 63
-            let inBit: UInt64 = (a[wordIdx] >> bitOff) & 1
-            var carry = inBit
-            for k in 0..<r.count {
-                let nextCarry = r[k] >> 63
-                r[k] = (r[k] << 1) | carry
-                carry = nextCarry
-            }
-            if carry != 0 { r.append(carry) }
-            if compareMag(r, b) >= 0 {
-                r = subMag(r, b)
-                q[wordIdx] |= (UInt64(1) << bitOff)
-            }
-        }
-        while let last = q.last, last == 0 { q.removeLast() }
-        while let last = r.last, last == 0 { r.removeLast() }
-        return (q, r)
-    }
-
-    static func addParts(_ a: BigIntParts, _ b: BigIntParts) -> BigIntParts {
-        if a.isNegative == b.isNegative {
-            var res = BigIntParts(isNegative: a.isNegative, limbs: addMag(a.limbs, b.limbs))
-            res.normalize()
-            return res
-        }
-        let cmp = compareMag(a.limbs, b.limbs)
-        if cmp == 0 { return .zero }
-        if cmp > 0 {
-            return BigIntParts(isNegative: a.isNegative, limbs: subMag(a.limbs, b.limbs))
-        }
-        return BigIntParts(isNegative: b.isNegative, limbs: subMag(b.limbs, a.limbs))
-    }
-
-    static func subParts(_ a: BigIntParts, _ b: BigIntParts) -> BigIntParts {
-        var negB = b
-        if !negB.isZero { negB.isNegative.toggle() }
-        return addParts(a, negB)
-    }
-
-    static func toTwosComplement(_ p: BigIntParts, wordCount: Int) -> [UInt64] {
-        var words = Array<UInt64>(repeating: 0, count: wordCount)
-        for i in 0..<min(wordCount, p.limbs.count) {
-            words[i] = p.limbs[i]
-        }
-        if p.isNegative {
-            var carry: UInt64 = 1
-            for i in 0..<wordCount {
-                let inv = ~words[i]
-                let (s, c) = inv.addingReportingOverflow(carry)
-                words[i] = s
-                carry = c ? 1 : 0
-            }
-        }
-        return words
-    }
-
-    static func fromTwosComplement(_ words: [UInt64], isNegative: Bool) -> BigIntParts {
-        if !isNegative {
-            var p = BigIntParts(isNegative: false, limbs: words)
-            p.normalize()
-            return p
-        }
-        var mag = words
-        var carry: UInt64 = 1
-        for i in 0..<mag.count {
-            let inv = ~mag[i]
-            let (s, c) = inv.addingReportingOverflow(carry)
-            mag[i] = s
-            carry = c ? 1 : 0
-        }
-        if carry != 0 { mag.append(carry) }
-        var p = BigIntParts(isNegative: true, limbs: mag)
-        p.normalize()
-        return p
-    }
-
-    static func shiftLeftParts(_ a: BigIntParts, by bits: Int) -> BigIntParts {
-        if a.isZero || bits == 0 { return a }
-        let wordShift = bits >> 6
-        let bitShift = bits & 63
-        var out = Array<UInt64>(repeating: 0, count: a.limbs.count + wordShift + 1)
-        if bitShift == 0 {
-            for i in 0..<a.limbs.count { out[i + wordShift] = a.limbs[i] }
-        } else {
-            var carry: UInt64 = 0
-            for i in 0..<a.limbs.count {
-                out[i + wordShift] = (a.limbs[i] << bitShift) | carry
-                carry = a.limbs[i] >> (64 - bitShift)
-            }
-            out[a.limbs.count + wordShift] = carry
-        }
-        var p = BigIntParts(isNegative: a.isNegative, limbs: out)
-        p.normalize()
-        return p
-    }
-
-    static func shiftRightParts(_ a: BigIntParts, by bits: Int) -> BigIntParts {
-        if a.isZero || bits == 0 { return a }
-        let wordShift = bits >> 6
-        let bitShift = bits & 63
-        if wordShift >= a.limbs.count {
-            return a.isNegative ? BigIntParts(isNegative: true, limbs: [1]) : .zero
-        }
-        var shiftedLowRemainder = false
-        if a.isNegative {
-            for i in 0..<wordShift where a.limbs[i] != 0 { shiftedLowRemainder = true; break }
-            if !shiftedLowRemainder && bitShift > 0 {
-                let mask = (UInt64(1) << bitShift) - 1
-                if (a.limbs[wordShift] & mask) != 0 { shiftedLowRemainder = true }
-            }
-        }
-        let newCount = a.limbs.count - wordShift
-        var out = Array<UInt64>(repeating: 0, count: newCount)
-        if bitShift == 0 {
-            for i in 0..<newCount { out[i] = a.limbs[i + wordShift] }
-        } else {
-            for i in 0..<newCount {
-                let lo = a.limbs[i + wordShift] >> bitShift
-                let hi = (i + wordShift + 1 < a.limbs.count) ? (a.limbs[i + wordShift + 1] << (64 - bitShift)) : 0
-                out[i] = lo | hi
-            }
-        }
-        var p = BigIntParts(isNegative: a.isNegative, limbs: out)
-        p.normalize()
-        if a.isNegative && shiftedLowRemainder {
-            p = addParts(p, BigIntParts(isNegative: true, limbs: [1]))
-        }
-        return p
     }
 
     func bigIntBinaryOp(op: UInt32, lhs: JSValue, rhs: JSValue) throws -> JSValue {
@@ -688,8 +470,6 @@ extension JSVM {
         let rIdx = pushTempRoot(rhs)
         defer { popTempRoots(to: mark) }
 
-        // Unary BigInt ops (apply ToPrimitive(hint: number) first for wrapped BigInt objects).
-        // CH_OP_MOVE is ToNumeric (`ch_slow_to_numeric`).
         if op == UInt32(CH_OP_NEG.rawValue) || op == UInt32(CH_OP_BIT_NOT.rawValue) ||
            op == UInt32(CH_OP_MOVE.rawValue) ||
            op == UInt32(CH_OP_INC_REG.rawValue) || op == UInt32(CH_OP_DEC_REG.rawValue) {
@@ -701,35 +481,21 @@ extension JSVM {
             if op == UInt32(CH_OP_MOVE.rawValue) {
                 return isBigIntValue(v) ? v : .number(try toNumberThrowing(v))
             }
-            if op == UInt32(CH_OP_NEG.rawValue) {
-                guard var p = readBigIntParts(v) else {
-                    let n = try toNumberThrowing(v)
-                    return .number(-n)
-                }
-                if !p.isZero { p.isNegative.toggle() }
-                return try allocBigIntParts(p)
-            }
-            if op == UInt32(CH_OP_BIT_NOT.rawValue) {
-                guard let p = readBigIntParts(v) else {
-                    let n = try toNumberThrowing(v)
-                    return .number(Double(~ch_f64_to_i32(n)))
-                }
-                var plusOne = Self.addParts(p, BigIntParts(isNegative: false, limbs: [1]))
-                if !plusOne.isZero { plusOne.isNegative.toggle() }
-                return try allocBigIntParts(plusOne)
-            }
-            if op == UInt32(CH_OP_INC_REG.rawValue) {
-                guard let p = readBigIntParts(v) else {
-                    let n = try toNumberThrowing(v)
-                    return .number(n + 1.0)
-                }
-                return try allocBigIntParts(Self.addParts(p, BigIntParts(isNegative: false, limbs: [1])))
-            }
-            guard let p = readBigIntParts(v) else {
+            if !isBigIntValue(v) {
                 let n = try toNumberThrowing(v)
-                return .number(n - 1.0)
+                switch op {
+                case UInt32(CH_OP_NEG.rawValue): return .number(-n)
+                case UInt32(CH_OP_BIT_NOT.rawValue): return .number(Double(~ch_f64_to_i32(n)))
+                case UInt32(CH_OP_INC_REG.rawValue): return .number(n + 1.0)
+                default: return .number(n - 1.0)
+                }
             }
-            return try allocBigIntParts(Self.subParts(p, BigIntParts(isNegative: false, limbs: [1])))
+            var out = ChBigIntBuf()
+            ch_bigint_buf_init(&out)
+            defer { ch_bigint_buf_free(&out) }
+            let st = ch_bigint_unary_op_buf(statePtr.pointee.cageBase, op, v.raw, &out)
+            if st != CH_BI_OK { try throwBigIntStatus(st, op: op) }
+            return try allocBigIntBuf(&out)
         }
 
         // Binary ops: ES ApplyStringOrNumericBinaryOperator evaluates ToNumeric(lhs) BEFORE ToNumeric(rhs)
@@ -771,158 +537,38 @@ extension JSVM {
         if !rIsBI {
             _ = try toNumberThrowing(rv)
         }
-        guard lIsBI && rIsBI, let a = readBigIntParts(lv), let b = readBigIntParts(rv) else {
+        guard lIsBI && rIsBI else {
             throw VMError.jsException("TypeError: Cannot mix BigInt and other types, use explicit conversions")
         }
 
-        switch op {
-        case UInt32(CH_OP_ADD.rawValue):
-            return try allocBigIntParts(Self.addParts(a, b))
-        case UInt32(CH_OP_SUB.rawValue):
-            return try allocBigIntParts(Self.subParts(a, b))
-        case UInt32(CH_OP_MUL.rawValue):
-            let prod = Self.mulMag(a.limbs, b.limbs)
-            return try allocBigIntParts(BigIntParts(isNegative: (a.isNegative != b.isNegative) && !prod.isEmpty, limbs: prod))
-        case UInt32(CH_OP_DIV.rawValue):
-            if b.isZero { throw VMError.jsException("RangeError: Division by zero") }
-            let (q, _) = Self.divModMag(a.limbs, b.limbs)
-            return try allocBigIntParts(BigIntParts(isNegative: (a.isNegative != b.isNegative) && !q.isEmpty, limbs: q))
-        case UInt32(CH_OP_MOD.rawValue):
-            if b.isZero { throw VMError.jsException("RangeError: Division by zero") }
-            let (_, r) = Self.divModMag(a.limbs, b.limbs)
-            return try allocBigIntParts(BigIntParts(isNegative: a.isNegative && !r.isEmpty, limbs: r))
-        case UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue), UInt32(CH_OP_BIT_XOR.rawValue):
-            let words = max(a.limbs.count, b.limbs.count) + 1
-            let wa = Self.toTwosComplement(a, wordCount: words)
-            let wb = Self.toTwosComplement(b, wordCount: words)
-            var out = Array<UInt64>(repeating: 0, count: words)
-            let negRes: Bool
-            if op == UInt32(CH_OP_BIT_AND.rawValue) {
-                for i in 0..<words { out[i] = wa[i] & wb[i] }
-                negRes = a.isNegative && b.isNegative
-            } else if op == UInt32(CH_OP_BIT_OR.rawValue) {
-                for i in 0..<words { out[i] = wa[i] | wb[i] }
-                negRes = a.isNegative || b.isNegative
-            } else {
-                for i in 0..<words { out[i] = wa[i] ^ wb[i] }
-                negRes = a.isNegative != b.isNegative
-            }
-            return try allocBigIntParts(Self.fromTwosComplement(out, isNegative: negRes))
-        case UInt32(CH_OP_SHL.rawValue):
-            guard let shift64 = bigIntToInt64(rv), abs(shift64) <= 1_000_000 else {
-                throw VMError.jsException("RangeError: Maximum BigInt size exceeded")
-            }
-            if shift64 >= 0 {
-                return try allocBigIntParts(Self.shiftLeftParts(a, by: Int(shift64)))
-            } else {
-                return try allocBigIntParts(Self.shiftRightParts(a, by: Int(-shift64)))
-            }
-        case UInt32(CH_OP_SHR.rawValue):
-            guard let shift64 = bigIntToInt64(rv), abs(shift64) <= 1_000_000 else {
-                throw VMError.jsException("RangeError: Maximum BigInt size exceeded")
-            }
-            if shift64 >= 0 {
-                return try allocBigIntParts(Self.shiftRightParts(a, by: Int(shift64)))
-            } else {
-                return try allocBigIntParts(Self.shiftLeftParts(a, by: Int(-shift64)))
-            }
-        case UInt32(CH_OP_USHR.rawValue):
-            throw VMError.jsException("TypeError: BigInts have no unsigned right shift, use >> instead")
-        default:
-            throw VMError.jsException("TypeError: Unsupported BigInt operation")
-        }
+        var out = ChBigIntBuf()
+        ch_bigint_buf_init(&out)
+        defer { ch_bigint_buf_free(&out) }
+        let st = ch_bigint_binary_op_buf(statePtr.pointee.cageBase, op, lv.raw, rv.raw, &out)
+        if st != CH_BI_OK { try throwBigIntStatus(st, op: op) }
+        return try allocBigIntBuf(&out)
     }
 
     func bigIntPow(_ baseVal: JSValue, _ expVal: JSValue) throws -> JSValue {
-        guard let base = readBigIntParts(baseVal), let exp = readBigIntParts(expVal) else {
-            throw VMError.jsException("TypeError: Cannot mix BigInt and other types, use explicit conversions")
-        }
-        if exp.isNegative {
-            throw VMError.jsException("RangeError: Exponent must be positive")
-        }
-        if exp.isZero { return try allocBigInt(int64: 1) }
-        if base.isZero { return try allocBigInt(int64: 0) }
-        if base.limbs == [1] {
-            let odd = (exp.limbs[0] & 1) != 0
-            return try allocBigInt(int64: (base.isNegative && odd) ? -1 : 1)
-        }
-        guard let e = bigIntToUInt64(expVal), e <= 1_000_000 else {
-            throw VMError.jsException("RangeError: Maximum BigInt size exceeded")
-        }
-        var result = BigIntParts(isNegative: false, limbs: [1])
-        var cur = base
-        var n = e
-        while n > 0 {
-            if (n & 1) != 0 {
-                let prod = Self.mulMag(result.limbs, cur.limbs)
-                result = BigIntParts(isNegative: (result.isNegative != cur.isNegative) && !prod.isEmpty, limbs: prod)
+        var out = ChBigIntBuf()
+        ch_bigint_buf_init(&out)
+        defer { ch_bigint_buf_free(&out) }
+        let st = ch_bigint_pow_buf(statePtr.pointee.cageBase, baseVal.raw, expVal.raw, &out)
+        if st != CH_BI_OK {
+            if st == CH_BI_ERR_RANGE {
+                throw VMError.jsException("RangeError: Exponent must be positive or within BigInt size limit")
             }
-            n >>= 1
-            if n > 0 {
-                let sq = Self.mulMag(cur.limbs, cur.limbs)
-                cur = BigIntParts(isNegative: false, limbs: sq)
-                if cur.limbs.count > 16_384 {
-                    throw VMError.jsException("RangeError: Maximum BigInt size exceeded")
-                }
-            }
+            try throwBigIntStatus(st)
         }
-        return try allocBigIntParts(result)
-    }
-
-    func bigIntToDouble(_ p: BigIntParts) -> Double {
-        if p.isZero { return 0.0 }
-        var acc = 0.0
-        let scale = 18446744073709551616.0 // 2^64
-        for i in stride(from: p.limbs.count - 1, through: 0, by: -1) {
-            acc = acc * scale + Double(p.limbs[i])
-        }
-        return p.isNegative ? -acc : acc
-    }
-
-    func bigIntCompareToNumber(_ p: BigIntParts, _ d: Double) -> Int? {
-        if d.isNaN { return nil }
-        if d.isInfinite { return d > 0 ? -1 : 1 }
-        if d == 0.0 {
-            if p.isZero { return 0 }
-            return p.isNegative ? -1 : 1
-        }
-        let dNeg = d < 0
-        if p.isZero { return dNeg ? 1 : -1 }
-        if p.isNegative != dNeg { return p.isNegative ? -1 : 1 }
-        let absD = fabs(d)
-        let floorD = floor(absD)
-        let hasFrac = absD != floorD
-        // Decompose exact integer magnitude of floorD (IEEE 754 binary float)
-        let bits = floorD.bitPattern
-        let exp = Int((bits >> 52) & 0x7FF) - 1023
-        let mant = (bits & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000
-        var dParts: BigIntParts
-        if floorD == 0.0 {
-            dParts = .zero
-        } else if exp >= 52 {
-            dParts = Self.shiftLeftParts(BigIntParts(isNegative: false, limbs: [mant]), by: exp - 52)
-        } else {
-            let shifted = mant >> (52 - exp)
-            dParts = BigIntParts(isNegative: false, limbs: shifted == 0 ? [] : [shifted])
-        }
-        var magCmp = Self.compareMag(p.limbs, dParts.limbs)
-        if magCmp == 0 && hasFrac {
-            // |p| == floor(|d|) < |d|
-            magCmp = -1
-        }
-        return p.isNegative ? -magCmp : magCmp
+        return try allocBigIntBuf(&out)
     }
 
     func bigIntEqualsNumber(_ biVal: JSValue, _ d: Double) -> Bool {
-        guard d.isFinite && trunc(d) == d, let p = readBigIntParts(biVal) else { return false }
-        return bigIntCompareToNumber(p, d) == 0
+        ch_bigint_equals_double(statePtr.pointee.cageBase, biVal.raw, d) != 0
     }
 
     func compareBigInt(_ a: JSValue, _ b: JSValue) -> Int {
-        guard let pa = readBigIntParts(a), let pb = readBigIntParts(b) else { return 0 }
-        if pa.isNegative != pb.isNegative { return pa.isNegative ? -1 : 1 }
-        let mag = Self.compareMag(pa.limbs, pb.limbs)
-        return pa.isNegative ? -mag : mag
+        Int(ch_bigint_compare(statePtr.pointee.cageBase, a.raw, b.raw))
     }
 
     func compareBigIntLessThan(_ lhs: JSValue, _ rhs: JSValue) throws -> Bool? {
@@ -934,26 +580,28 @@ extension JSVM {
         var a = tempRoot(at: lIdx)
         var b = tempRoot(at: rIdx)
         if a.isString {
-            guard let parsed = try? parseBigIntFromString(readString(a) ?? "") else { return nil }
+            guard let parsed = try? parseBigIntFromStringValue(a) else { return nil }
             tempRoots[lIdx] = parsed
             a = parsed
         }
         if b.isString {
-            guard let parsed = try? parseBigIntFromString(readString(b) ?? "") else { return nil }
+            guard let parsed = try? parseBigIntFromStringValue(b) else { return nil }
             tempRoots[rIdx] = parsed
             b = parsed
         }
         if isBigIntValue(a) && isBigIntValue(b) {
-            return compareBigInt(a, b) < 0
+            return ch_bigint_compare(statePtr.pointee.cageBase, a.raw, b.raw) < 0
         }
-        if isBigIntValue(a), let pa = readBigIntParts(a) {
+        if isBigIntValue(a) {
             let nb = try toNumberThrowing(b)
-            guard let cmp = bigIntCompareToNumber(pa, nb) else { return nil }
+            var cmp: Int32 = 0
+            guard ch_bigint_compare_double(statePtr.pointee.cageBase, tempRoot(at: lIdx).raw, nb, &cmp) != 0 else { return nil }
             return cmp < 0
         }
-        if isBigIntValue(b), let pb = readBigIntParts(b) {
+        if isBigIntValue(b) {
             let na = try toNumberThrowing(a)
-            guard let cmp = bigIntCompareToNumber(pb, na) else { return nil }
+            var cmp: Int32 = 0
+            guard ch_bigint_compare_double(statePtr.pointee.cageBase, tempRoot(at: rIdx).raw, na, &cmp) != 0 else { return nil }
             return cmp > 0
         }
         return nil
@@ -961,76 +609,65 @@ extension JSVM {
 
     public func bigIntToString(_ val: JSValue, radix: Int = 10) -> String {
         withBoundary {
-            guard let p = readBigIntParts(val) else { return "0" }
-            if p.isZero { return "0" }
-            let digits: [UInt8] = Array("0123456789abcdefghijklmnopqrstuvwxyz".utf8)
-            let r = UInt64(max(2, min(36, radix)))
-            if p.limbs.count == 1 {
-                let s = String(p.limbs[0], radix: Int(r))
-                return p.isNegative ? "-" + s : s
-            }
-            var cur = p.limbs
-            var chars: [UInt8] = []
-            while !cur.isEmpty {
-                var rem: UInt64 = 0
-                for i in stride(from: cur.count - 1, through: 0, by: -1) {
-                    let (q, r2) = r.dividingFullWidth((high: rem, low: cur[i]))
-                    cur[i] = q
-                    rem = r2
+            withUnsafeTemporaryAllocation(of: CChar.self, capacity: 256) { stackBuf in
+                var heapBuf: UnsafeMutablePointer<CChar>? = nil
+                var outLen: Int = 0
+                guard let ptr = ch_bigint_to_string(
+                    statePtr.pointee.cageBase, val.raw, Int32(radix),
+                    stackBuf.baseAddress, stackBuf.count, &heapBuf, &outLen
+                ) else { return "0" }
+                defer { if let h = heapBuf { free(h) } }
+                return ptr.withMemoryRebound(to: UInt8.self, capacity: outLen) { u8 in
+                    String(decoding: UnsafeBufferPointer(start: u8, count: outLen), as: UTF8.self)
                 }
-                while let last = cur.last, last == 0 { cur.removeLast() }
-                chars.append(digits[Int(rem)])
             }
-            if p.isNegative { chars.append(UInt8(ascii: "-")) }
-            chars.reverse()
-            return String(decoding: chars, as: UTF8.self)
         }
+    }
+
+    func allocBigIntString(_ val: JSValue, radix: Int = 10) throws -> JSValue {
+        try withUnsafeTemporaryAllocation(of: CChar.self, capacity: 256) { stackBuf in
+            var heapBuf: UnsafeMutablePointer<CChar>? = nil
+            var outLen: Int = 0
+            guard let ptr = ch_bigint_to_string(
+                statePtr.pointee.cageBase, val.raw, Int32(radix),
+                stackBuf.baseAddress, stackBuf.count, &heapBuf, &outLen
+            ) else { throw VMError.outOfMemory }
+            defer { if let h = heapBuf { free(h) } }
+            return try ptr.withMemoryRebound(to: UInt8.self, capacity: outLen) { u8 in
+                try allocStringInline(bytes: UnsafeBufferPointer(start: u8, count: outLen))
+            }
+        }
+    }
+
+    func parseBigIntFromStringValue(_ strVal: JSValue) throws -> JSValue {
+        guard let bytes = readStringBytes(strVal) else {
+            return try allocBigIntRaw(isNegative: false, limbs: nil, count: 0)
+        }
+        var out = ChBigIntBuf()
+        ch_bigint_buf_init(&out)
+        defer { ch_bigint_buf_free(&out) }
+        let st = ch_bigint_parse_bytes_buf(bytes.baseAddress, bytes.count, &out)
+        if st != CH_BI_OK {
+            if st == CH_BI_ERR_OOM { throw VMError.outOfMemory }
+            throw VMError.jsException("SyntaxError: Cannot convert \(readString(strVal) ?? "") to a BigInt")
+        }
+        return try allocBigIntBuf(&out)
     }
 
     public func parseBigIntFromString(_ raw: String) throws -> JSValue {
         try withBoundary {
-            let trimmed = Self.trimJSWhitespace(raw)
-            if trimmed.isEmpty { return try allocBigIntParts(.zero) }
-            let bytes = Array(trimmed.utf8)
-            var idx = 0
-            var isNeg = false
-            var hasSign = false
-            if bytes[0] == UInt8(ascii: "-") { isNeg = true; hasSign = true; idx = 1 }
-            else if bytes[0] == UInt8(ascii: "+") { hasSign = true; idx = 1 }
-
-            var radix: UInt64 = 10
-            if !hasSign && idx + 1 < bytes.count && bytes[idx] == UInt8(ascii: "0") {
-                let c1 = bytes[idx + 1]
-                if c1 == UInt8(ascii: "x") || c1 == UInt8(ascii: "X") { radix = 16; idx += 2 }
-                else if c1 == UInt8(ascii: "b") || c1 == UInt8(ascii: "B") { radix = 2; idx += 2 }
-                else if c1 == UInt8(ascii: "o") || c1 == UInt8(ascii: "O") { radix = 8; idx += 2 }
+            var s = raw
+            var out = ChBigIntBuf()
+            ch_bigint_buf_init(&out)
+            defer { ch_bigint_buf_free(&out) }
+            let st = s.withUTF8 { buf in
+                ch_bigint_parse_bytes_buf(buf.baseAddress, buf.count, &out)
             }
-            guard idx < bytes.count else {
+            if st != CH_BI_OK {
+                if st == CH_BI_ERR_OOM { throw VMError.outOfMemory }
                 throw VMError.jsException("SyntaxError: Cannot convert \(raw) to a BigInt")
             }
-            var limbs: [UInt64] = []
-            for i in idx..<bytes.count {
-                let b = bytes[i]
-                let d: UInt64
-                if b >= 0x30 && b <= 0x39 { d = UInt64(b - 0x30) }
-                else if b >= 0x41 && b <= 0x46 { d = UInt64(b - 0x41 + 10) }
-                else if b >= 0x61 && b <= 0x66 { d = UInt64(b - 0x61 + 10) }
-                else {
-                    throw VMError.jsException("SyntaxError: Cannot convert \(raw) to a BigInt")
-                }
-                guard d < radix else {
-                    throw VMError.jsException("SyntaxError: Cannot convert \(raw) to a BigInt")
-                }
-                var carry = d
-                for k in 0..<limbs.count {
-                    let prod = limbs[k].multipliedFullWidth(by: radix)
-                    let (lo, c1) = prod.low.addingReportingOverflow(carry)
-                    limbs[k] = lo
-                    carry = prod.high &+ (c1 ? 1 : 0)
-                }
-                if carry != 0 { limbs.append(carry) }
-            }
-            return try allocBigIntParts(BigIntParts(isNegative: isNeg && !limbs.isEmpty, limbs: limbs))
+            return try allocBigIntBuf(&out)
         }
     }
 
@@ -1040,50 +677,36 @@ extension JSVM {
             throw VMError.jsException("TypeError: Cannot convert \(toDisplayString(val)) to a BigInt")
         }
         if let b = val.asBool { return try allocBigInt(int64: b ? 1 : 0) }
-        if val.isString { return try parseBigIntFromString(readString(val) ?? "") }
+        if val.isString { return try parseBigIntFromStringValue(val) }
         let prim = try toPrimitiveThrowing(val, hint: .number)
         return try toBigIntThrowing(prim)
     }
 
     func installBigIntBuiltin() throws {
+        func allocFromDouble(_ vm: JSVM, _ n: Double, errMsg: String) throws -> JSValue {
+            var out = ChBigIntBuf()
+            ch_bigint_buf_init(&out)
+            defer { ch_bigint_buf_free(&out) }
+            let st = ch_bigint_from_double_buf(n, &out)
+            if st != CH_BI_OK {
+                if st == CH_BI_ERR_OOM { throw VMError.outOfMemory }
+                throw VMError.jsException(errMsg)
+            }
+            return try vm.allocBigIntBuf(&out)
+        }
+
         let bigIntCtor = try registerNativeFunction({ vm, _, args in
             let arg = args.isEmpty ? .undefined : args[0]
             if vm.isBigIntValue(arg) { return arg }
             if let n = arg.asNumber {
-                guard n.isFinite && trunc(n) == n else {
-                    throw VMError.jsException("RangeError: The number \(vm.toDisplayString(arg)) cannot be converted to a BigInt because it is not an integer")
-                }
-                if n == 0.0 { return try vm.allocBigInt(int64: 0) }
-                let neg = n < 0
-                let absN = fabs(n)
-                let bits = absN.bitPattern
-                let exp = Int((bits >> 52) & 0x7FF) - 1023
-                let mant = (bits & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000
-                let parts: BigIntParts
-                if exp >= 52 {
-                    parts = Self.shiftLeftParts(BigIntParts(isNegative: neg, limbs: [mant]), by: exp - 52)
-                } else {
-                    parts = BigIntParts(isNegative: neg, limbs: [mant >> (52 - exp)])
-                }
-                return try vm.allocBigIntParts(parts)
+                return try allocFromDouble(vm, n, errMsg: "RangeError: The number \(vm.toDisplayString(arg)) cannot be converted to a BigInt because it is not an integer")
             }
             if let b = arg.asBool { return try vm.allocBigInt(int64: b ? 1 : 0) }
-            if arg.isString { return try vm.parseBigIntFromString(vm.readString(arg) ?? "") }
+            if arg.isString { return try vm.parseBigIntFromStringValue(arg) }
             if arg.isObject || arg.isClosure {
                 let prim = try vm.toPrimitiveThrowing(arg, hint: .number)
                 if let n = prim.asNumber {
-                    guard n.isFinite && trunc(n) == n else {
-                        throw VMError.jsException("RangeError: Cannot convert non-integer number to BigInt")
-                    }
-                    if n == 0.0 { return try vm.allocBigInt(int64: 0) }
-                    let neg = n < 0
-                    let bits = fabs(n).bitPattern
-                    let exp = Int((bits >> 52) & 0x7FF) - 1023
-                    let mant = (bits & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000
-                    let parts = exp >= 52
-                        ? Self.shiftLeftParts(BigIntParts(isNegative: neg, limbs: [mant]), by: exp - 52)
-                        : BigIntParts(isNegative: neg, limbs: [mant >> (52 - exp)])
-                    return try vm.allocBigIntParts(parts)
+                    return try allocFromDouble(vm, n, errMsg: "RangeError: Cannot convert non-integer number to BigInt")
                 }
                 return try vm.toBigIntThrowing(prim)
             }
@@ -1108,20 +731,16 @@ extension JSVM {
             defer { vm.popTempRoots(to: mark) }
             let bitsU64 = try toBigIntBitsIndex(vm, args.count > 0 ? args[0] : .undefined)
             let bi = try vm.toBigIntThrowing(biArgIdx >= 0 ? vm.tempRoot(at: biArgIdx) : .undefined)
-            guard let p = vm.readBigIntParts(bi) else { return try vm.allocBigInt(int64: 0) }
             if bitsU64 == 0 { return try vm.allocBigInt(int64: 0) }
-            if !p.isNegative && bitsU64 >= UInt64(p.limbs.count) * 64 { return bi }
-            if bitsU64 > 1_000_000 {
-                throw VMError.jsException("RangeError: BigInt size exceeds implementation limit")
+            var out = ChBigIntBuf()
+            ch_bigint_buf_init(&out)
+            defer { ch_bigint_buf_free(&out) }
+            let st = ch_bigint_as_int_n_buf(vm.statePtr.pointee.cageBase, bi.raw, bitsU64, 0, &out)
+            if st != CH_BI_OK {
+                if st == CH_BI_ERR_RANGE { throw VMError.jsException("RangeError: BigInt size exceeds implementation limit") }
+                try vm.throwBigIntStatus(st)
             }
-            let bits = Int(bitsU64)
-            let words = (bits + 63) >> 6
-            var tc = Self.toTwosComplement(p, wordCount: words)
-            let remBits = bits & 63
-            if remBits != 0 {
-                tc[words - 1] &= (UInt64(1) << remBits) - 1
-            }
-            return try vm.allocBigIntParts(BigIntParts(isNegative: false, limbs: tc))
+            return try vm.allocBigIntBuf(&out)
         }
 
         try defineMethod(bigIntCtor, "asIntN", length: 2) { vm, _, args in
@@ -1130,29 +749,16 @@ extension JSVM {
             defer { vm.popTempRoots(to: mark) }
             let bitsU64 = try toBigIntBitsIndex(vm, args.count > 0 ? args[0] : .undefined)
             let bi = try vm.toBigIntThrowing(biArgIdx >= 0 ? vm.tempRoot(at: biArgIdx) : .undefined)
-            guard let p = vm.readBigIntParts(bi) else { return try vm.allocBigInt(int64: 0) }
             if bitsU64 == 0 { return try vm.allocBigInt(int64: 0) }
-            if bitsU64 > UInt64(p.limbs.count) * 64 { return bi }
-            if bitsU64 > 1_000_000 {
-                throw VMError.jsException("RangeError: BigInt size exceeds implementation limit")
+            var out = ChBigIntBuf()
+            ch_bigint_buf_init(&out)
+            defer { ch_bigint_buf_free(&out) }
+            let st = ch_bigint_as_int_n_buf(vm.statePtr.pointee.cageBase, bi.raw, bitsU64, 1, &out)
+            if st != CH_BI_OK {
+                if st == CH_BI_ERR_RANGE { throw VMError.jsException("RangeError: BigInt size exceeds implementation limit") }
+                try vm.throwBigIntStatus(st)
             }
-            let bits = Int(bitsU64)
-            let words = (bits + 63) >> 6
-            var tc = Self.toTwosComplement(p, wordCount: words)
-            let remBits = bits & 63
-            let signBit: Bool
-            if remBits != 0 {
-                signBit = (tc[words - 1] & (UInt64(1) << (remBits - 1))) != 0
-                let mask = (UInt64(1) << remBits) - 1
-                if signBit {
-                    tc[words - 1] |= ~mask
-                } else {
-                    tc[words - 1] &= mask
-                }
-            } else {
-                signBit = (tc[words - 1] >> 63) != 0
-            }
-            return try vm.allocBigIntParts(Self.fromTwosComplement(tc, isNegative: signBit))
+            return try vm.allocBigIntBuf(&out)
         }
 
         let biProtoVal = JSValue.object(bigintProto)
@@ -1191,7 +797,7 @@ extension JSVM {
             guard radix >= 2 && radix <= 36 else {
                 throw VMError.jsException("RangeError: toString() radix must be between 2 and 36")
             }
-            return try vm.allocString(vm.bigIntToString(vm.tempRoot(at: mark), radix: radix))
+            return try vm.allocBigIntString(vm.tempRoot(at: mark), radix: radix)
         }
         try defineMethod(biProtoVal, "toLocaleString", length: 0) { vm, thisVal, args in
             let bi: JSValue
@@ -1221,10 +827,10 @@ extension JSVM {
 
         // Compiler runtime helpers for BigInt literals and `**`
         try setGlobal("__ch_bigint", try registerNativeFunction { vm, _, args in
-            guard let first = args.first, let s = vm.readString(first) else {
+            guard let first = args.first, first.isString else {
                 return try vm.allocBigInt(int64: 0)
             }
-            return try vm.parseBigIntFromString(s)
+            return try vm.parseBigIntFromStringValue(first)
         })
         try setGlobal("__ch_pow", try registerNativeFunction { vm, _, args in
             let a = args.count > 0 ? args[0] : .undefined

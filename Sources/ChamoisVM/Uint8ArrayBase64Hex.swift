@@ -56,24 +56,21 @@ extension JSVM {
             }
         }
 
-        enum Base64Alphabet { case standard, url }
-        enum LastChunkHandling { case loose, strict, stopBeforePartial }
-
-        func parseBase64DecodeOptions(_ vm: JSVM, optVal: JSValue) throws -> (Base64Alphabet, LastChunkHandling) {
-            if optVal.isUndefined { return (.standard, .loose) }
+        func parseBase64DecodeOptions(_ vm: JSVM, optVal: JSValue) throws -> (isUrl: Int32, handling: Int32) {
+            if optVal.isUndefined { return (0, Int32(CH_B64_LOOSE.rawValue)) }
             guard optVal.isObject || optVal.isClosure else {
                 throw VMError.jsException("TypeError: Options must be an object")
             }
             let mark = vm.pushTempRoot(optVal)
             defer { vm.popTempRoots(to: mark) }
             let alphaVal = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("alphabet"))
-            let alphabet: Base64Alphabet
+            let isUrl: Int32
             if alphaVal.isUndefined {
-                alphabet = .standard
+                isUrl = 0
             } else if alphaVal.isString && !vm.isSymbolValue(alphaVal), let s = vm.readString(alphaVal) {
                 switch s {
-                case "base64": alphabet = .standard
-                case "base64url": alphabet = .url
+                case "base64": isUrl = 0
+                case "base64url": isUrl = 1
                 default: throw VMError.jsException("TypeError: Invalid alphabet '\(s)'")
                 }
             } else {
@@ -81,173 +78,20 @@ extension JSVM {
             }
 
             let lchVal = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("lastChunkHandling"))
-            let handling: LastChunkHandling
+            let handling: Int32
             if lchVal.isUndefined {
-                handling = .loose
+                handling = Int32(CH_B64_LOOSE.rawValue)
             } else if lchVal.isString && !vm.isSymbolValue(lchVal), let s = vm.readString(lchVal) {
                 switch s {
-                case "loose": handling = .loose
-                case "strict": handling = .strict
-                case "stop-before-partial": handling = .stopBeforePartial
+                case "loose": handling = Int32(CH_B64_LOOSE.rawValue)
+                case "strict": handling = Int32(CH_B64_STRICT.rawValue)
+                case "stop-before-partial": handling = Int32(CH_B64_STOP_BEFORE_PARTIAL.rawValue)
                 default: throw VMError.jsException("TypeError: Invalid lastChunkHandling '\(s)'")
                 }
             } else {
                 throw VMError.jsException("TypeError: lastChunkHandling option must be 'loose', 'strict', or 'stop-before-partial'")
             }
-            return (alphabet, handling)
-        }
-
-        @inline(__always)
-        func isAsciiWhitespace(_ u: UInt16) -> Bool {
-            u == 0x09 || u == 0x0A || u == 0x0C || u == 0x0D || u == 0x20
-        }
-
-        @inline(__always)
-        func base64CharValue(_ u: UInt16, alphabet: Base64Alphabet) -> UInt8? {
-            if u >= 0x41 && u <= 0x5A { return UInt8(u - 0x41) }      // A-Z -> 0..25
-            if u >= 0x61 && u <= 0x7A { return UInt8(u - 0x61 + 26) } // a-z -> 26..51
-            if u >= 0x30 && u <= 0x39 { return UInt8(u - 0x30 + 52) } // 0-9 -> 52..61
-            if alphabet == .standard {
-                if u == 0x2B { return 62 } // '+'
-                if u == 0x2F { return 63 } // '/'
-            } else {
-                if u == 0x2D { return 62 } // '-'
-                if u == 0x5F { return 63 } // '_'
-            }
-            return nil
-        }
-
-        func decodeBase64(
-            units: [UInt16],
-            alphabet: Base64Alphabet,
-            handling: LastChunkHandling,
-            maxLength: Int,
-            emitByte: (UInt8) -> Void
-        ) throws -> (read: Int, written: Int) {
-            if maxLength == 0 { return (0, 0) }
-            let n = units.count
-            var read = 0
-            var written = 0
-            var idx = 0
-            var chunkVals: (UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0)
-            var chunkLen = 0
-
-            func skipWhitespace(_ i: inout Int) {
-                while i < n && isAsciiWhitespace(units[i]) { i += 1 }
-            }
-
-            while true {
-                skipWhitespace(&idx)
-                if idx >= n {
-                    // End of input
-                    if chunkLen == 0 {
-                        return (n, written)
-                    }
-                    if handling == .stopBeforePartial {
-                        return (read, written)
-                    }
-                    if handling == .strict {
-                        throw VMError.jsException("SyntaxError: Incomplete base64 chunk in strict mode")
-                    }
-                    // loose mode
-                    if chunkLen == 1 {
-                        throw VMError.jsException("SyntaxError: Invalid trailing single base64 character")
-                    }
-                    if chunkLen == 2 {
-                        let b0 = (chunkVals.0 << 2) | (chunkVals.1 >> 4)
-                        emitByte(b0)
-                        written += 1
-                        return (n, written)
-                    } else {
-                        // chunkLen == 3
-                        let b0 = (chunkVals.0 << 2) | (chunkVals.1 >> 4)
-                        let b1 = ((chunkVals.1 & 0x0F) << 4) | (chunkVals.2 >> 2)
-                        emitByte(b0)
-                        emitByte(b1)
-                        written += 2
-                        return (n, written)
-                    }
-                }
-
-                let ch = units[idx]
-                idx += 1
-
-                if ch == 0x3D { // '='
-                    if chunkLen < 2 {
-                        throw VMError.jsException("SyntaxError: Unexpected '=' in base64 input")
-                    }
-                    skipWhitespace(&idx)
-                    if chunkLen == 2 {
-                        if idx >= n {
-                            if handling == .stopBeforePartial {
-                                return (read, written)
-                            }
-                            throw VMError.jsException("SyntaxError: Incomplete base64 padding")
-                        }
-                        if units[idx] != 0x3D {
-                            throw VMError.jsException("SyntaxError: Expected second '=' in base64 padding")
-                        }
-                        idx += 1
-                        skipWhitespace(&idx)
-                    }
-                    if idx < n {
-                        throw VMError.jsException("SyntaxError: Trailing data after base64 padding")
-                    }
-                    if chunkLen == 2 {
-                        if handling == .strict && (chunkVals.1 & 0x0F) != 0 {
-                            throw VMError.jsException("SyntaxError: Non-zero trailing bits in strict base64")
-                        }
-                        let b0 = (chunkVals.0 << 2) | (chunkVals.1 >> 4)
-                        emitByte(b0)
-                        written += 1
-                        return (n, written)
-                    } else {
-                        // chunkLen == 3
-                        if handling == .strict && (chunkVals.2 & 0x03) != 0 {
-                            throw VMError.jsException("SyntaxError: Non-zero trailing bits in strict base64")
-                        }
-                        let b0 = (chunkVals.0 << 2) | (chunkVals.1 >> 4)
-                        let b1 = ((chunkVals.1 & 0x0F) << 4) | (chunkVals.2 >> 2)
-                        emitByte(b0)
-                        emitByte(b1)
-                        written += 2
-                        return (n, written)
-                    }
-                }
-
-                guard let v = base64CharValue(ch, alphabet: alphabet) else {
-                    throw VMError.jsException("SyntaxError: Invalid base64 character")
-                }
-
-                let remaining = maxLength - written
-                // Check if the chunk we're about to accumulate can even fit in remaining capacity
-                if (remaining == 1 && chunkLen == 2) || (remaining == 2 && chunkLen == 3) {
-                    return (read, written)
-                }
-
-                switch chunkLen {
-                case 0: chunkVals.0 = v
-                case 1: chunkVals.1 = v
-                case 2: chunkVals.2 = v
-                default: chunkVals.3 = v
-                }
-                chunkLen += 1
-
-                if chunkLen == 4 {
-                    let b0 = (chunkVals.0 << 2) | (chunkVals.1 >> 4)
-                    let b1 = ((chunkVals.1 & 0x0F) << 4) | (chunkVals.2 >> 2)
-                    let b2 = ((chunkVals.2 & 0x03) << 6) | chunkVals.3
-                    emitByte(b0)
-                    emitByte(b1)
-                    emitByte(b2)
-                    written += 3
-                    read = idx
-                    chunkLen = 0
-                    if written == maxLength {
-                        return (read, written)
-                    }
-                }
-            }
+            return (isUrl, handling)
         }
 
         // Uint8Array.fromBase64(string, options?)
@@ -259,21 +103,28 @@ extension JSVM {
             let optIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
             let optVal = optIdx >= 0 ? vm.tempRoot(at: optIdx) : .undefined
-            let (alphabet, handling) = try parseBase64DecodeOptions(vm, optVal: optVal)
-            let units = vm.readStringUTF16(vm.tempRoot(at: mark))
-            var outBytes: [UInt8] = []
-            outBytes.reserveCapacity((units.count * 3) / 4 + 3)
-            _ = try decodeBase64(units: units, alphabet: alphabet, handling: handling, maxLength: Int.max) { b in
-                outBytes.append(b)
+            let (isUrl, handling) = try parseBase64DecodeOptions(vm, optVal: optVal)
+            guard let srcBytes = vm.readStringBytes(vm.tempRoot(at: mark)) else {
+                return (try vm.allocTypedArray(kind: UInt16(CH_TA_UINT8), length: 0)).typedArray
             }
-            let alloc = try vm.allocTypedArray(kind: UInt16(CH_TA_UINT8), length: outBytes.count)
-            if !outBytes.isEmpty, let taPtr = alloc.typedArray.asPtr {
+            let maxOut = ((srcBytes.count + 3) / 4) * 3 + 3
+            let tmpBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: max(maxOut, 1))
+            defer { tmpBuf.deallocate() }
+            var readUnits = 0
+            var written = 0
+            let status = ch_codec_base64_decode(
+                srcBytes.baseAddress, srcBytes.count, isUrl, handling,
+                tmpBuf, maxOut, &readUnits, &written
+            )
+            if status != CH_CODEC_OK {
+                throw VMError.jsException("SyntaxError: Invalid base64 input")
+            }
+            let alloc = try vm.allocTypedArray(kind: UInt16(CH_TA_UINT8), length: written)
+            if written > 0, let taPtr = alloc.typedArray.asPtr {
                 let ta = vm.heap.rawPtr(taPtr).load(as: ChTypedArrayCell.self)
                 let ab = vm.heap.rawPtr(HeapPtr32(unchecked: ta.buffer)).load(as: ChArrayBufferCell.self)
                 if let dst = ab.data {
-                    _ = outBytes.withUnsafeBufferPointer { src in
-                        memcpy(dst, src.baseAddress!, outBytes.count)
-                    }
+                    memcpy(dst, tmpBuf, written)
                 }
             }
             return alloc.typedArray
@@ -294,36 +145,37 @@ extension JSVM {
                 throw VMError.jsException("TypeError: Uint8Array.prototype.setFromBase64 requires a string argument")
             }
             let optVal = optIdx >= 0 ? vm.tempRoot(at: optIdx) : .undefined
-            let (alphabet, handling) = try parseBase64DecodeOptions(vm, optVal: optVal)
+            let (isUrl, handling) = try parseBase64DecodeOptions(vm, optVal: optVal)
             let (_, abPtr, byteOffset, liveLen) = try requireUint8Array(vm, vm.tempRoot(at: mark), method: "Uint8Array.prototype.setFromBase64", forWrite: true)
-            let units = vm.readStringUTF16(vm.tempRoot(at: strIdx))
             let ab = vm.heap.rawPtr(abPtr).load(as: ChArrayBufferCell.self)
-            var writePos = 0
-            let (read, written) = try decodeBase64(units: units, alphabet: alphabet, handling: handling, maxLength: liveLen) { b in
-                if let base = ab.data {
-                    base[byteOffset + writePos] = b
+            var readUnits = 0
+            var written = 0
+            if let srcBytes = vm.readStringBytes(vm.tempRoot(at: strIdx)) {
+                let dst = ab.data?.advanced(by: byteOffset)
+                let status = ch_codec_base64_decode(
+                    srcBytes.baseAddress, srcBytes.count, isUrl, handling,
+                    dst, dst != nil ? liveLen : 0, &readUnits, &written
+                )
+                if status != CH_CODEC_OK {
+                    throw VMError.jsException("SyntaxError: Invalid base64 input")
                 }
-                writePos += 1
             }
             let resPtr = try vm.allocObjectCell(inlineCap: 2, proto: vm.objectProto)
             let resIdx = vm.pushTempRoot(.object(resPtr))
-            try vm.defineOwnProperty(vm.tempRoot(at: resIdx), atomId: vm.internAtom("read"), value: .number(Double(read)), attrs: .defaultData)
+            try vm.defineOwnProperty(vm.tempRoot(at: resIdx), atomId: vm.internAtom("read"), value: .number(Double(readUnits)), attrs: .defaultData)
             try vm.defineOwnProperty(vm.tempRoot(at: resIdx), atomId: vm.internAtom("written"), value: .number(Double(written)), attrs: .defaultData)
             return vm.tempRoot(at: resIdx)
         }
 
         // Uint8Array.prototype.toBase64(options?)
-        let b64StdTable: [UInt8] = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8)
-        let b64UrlTable: [UInt8] = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".utf8)
-
         try defineMethod(u8ProtoVal, "toBase64", length: 0) { vm, thisVal, args in
             try requireUint8ArrayHeaderOnly(vm, thisVal, method: "Uint8Array.prototype.toBase64")
             let mark = vm.pushTempRoot(thisVal)
             let optIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
             let optVal = optIdx >= 0 ? vm.tempRoot(at: optIdx) : .undefined
-            var alphabet: Base64Alphabet = .standard
-            var omitPadding = false
+            var isUrl: Int32 = 0
+            var omitPadding: Int32 = 0
             if !optVal.isUndefined {
                 guard optVal.isObject || optVal.isClosure else {
                     throw VMError.jsException("TypeError: Options must be an object")
@@ -334,13 +186,13 @@ extension JSVM {
                         throw VMError.jsException("TypeError: alphabet option must be 'base64' or 'base64url'")
                     }
                     switch s {
-                    case "base64": alphabet = .standard
-                    case "base64url": alphabet = .url
+                    case "base64": isUrl = 0
+                    case "base64url": isUrl = 1
                     default: throw VMError.jsException("TypeError: Invalid alphabet '\(s)'")
                     }
                 }
                 let omitVal = try vm.getPropertyThrowing(vm.tempRoot(at: optIdx), atomId: vm.internAtom("omitPadding"))
-                omitPadding = vm.isTruthy(omitVal)
+                omitPadding = vm.isTruthy(omitVal) ? 1 : 0
             }
             let (_, abPtr, byteOffset, liveLen) = try requireUint8Array(vm, vm.tempRoot(at: mark), method: "Uint8Array.prototype.toBase64")
             if liveLen == 0 { return try vm.allocString("") }
@@ -348,75 +200,43 @@ extension JSVM {
             guard let data = ab.data else {
                 throw VMError.jsException("TypeError: Uint8Array has a detached ArrayBuffer")
             }
-            let table = (alphabet == .standard) ? b64StdTable : b64UrlTable
-            var out: [UInt8] = []
-            out.reserveCapacity(((liveLen + 2) / 3) * 4)
-            var i = 0
-            while i + 3 <= liveLen {
-                let b0 = data[byteOffset + i]
-                let b1 = data[byteOffset + i + 1]
-                let b2 = data[byteOffset + i + 2]
-                out.append(table[Int(b0 >> 2)])
-                out.append(table[Int(((b0 & 0x03) << 4) | (b1 >> 4))])
-                out.append(table[Int(((b1 & 0x0F) << 2) | (b2 >> 6))])
-                out.append(table[Int(b2 & 0x3F)])
-                i += 3
+            let maxOut = ((liveLen + 2) / 3) * 4
+            return try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: maxOut) { outBuf in
+                let outLen = ch_codec_base64_encode(data.advanced(by: byteOffset), liveLen, isUrl, omitPadding, outBuf.baseAddress!)
+                return try vm.allocStringInline(bytes: UnsafeBufferPointer(start: outBuf.baseAddress, count: outLen))
             }
-            let rem = liveLen - i
-            if rem == 1 {
-                let b0 = data[byteOffset + i]
-                out.append(table[Int(b0 >> 2)])
-                out.append(table[Int((b0 & 0x03) << 4)])
-                if !omitPadding {
-                    out.append(0x3D)
-                    out.append(0x3D)
-                }
-            } else if rem == 2 {
-                let b0 = data[byteOffset + i]
-                let b1 = data[byteOffset + i + 1]
-                out.append(table[Int(b0 >> 2)])
-                out.append(table[Int(((b0 & 0x03) << 4) | (b1 >> 4))])
-                out.append(table[Int((b1 & 0x0F) << 2)])
-                if !omitPadding {
-                    out.append(0x3D)
-                }
-            }
-            return try out.withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
-        }
-
-        @inline(__always)
-        func hexNibble(_ u: UInt16) -> UInt8? {
-            if u >= 0x30 && u <= 0x39 { return UInt8(u - 0x30) }
-            if u >= 0x41 && u <= 0x46 { return UInt8(u - 0x41 + 10) }
-            if u >= 0x61 && u <= 0x66 { return UInt8(u - 0x61 + 10) }
-            return nil
         }
 
         // Uint8Array.fromHex(string)
         try defineMethod(uint8Ctor, "fromHex", length: 1) { vm, _, args in
-            guard let first = args.first, first.isString, !vm.isSymbolValue(first) else {
+            guard let first = args.first, first.isString, !vm.isSymbolValue(first), let sPtr = first.asPtr else {
                 throw VMError.jsException("TypeError: Uint8Array.fromHex requires a string argument")
             }
-            let units = vm.readStringUTF16(first)
-            if (units.count & 1) != 0 {
+            let utf16Len = Int(ch_string_utf16_len(vm.statePtr.pointee.cageBase, sPtr.raw))
+            if (utf16Len & 1) != 0 {
                 throw VMError.jsException("SyntaxError: Hex string must have an even length")
             }
-            let outLen = units.count >> 1
-            var outBytes = [UInt8](repeating: 0, count: outLen)
-            for i in 0..<outLen {
-                guard let hi = hexNibble(units[i * 2]), let lo = hexNibble(units[i * 2 + 1]) else {
-                    throw VMError.jsException("SyntaxError: Invalid hex character")
-                }
-                outBytes[i] = (hi << 4) | lo
+            let outLen = utf16Len >> 1
+            if outLen == 0 {
+                return (try vm.allocTypedArray(kind: UInt16(CH_TA_UINT8), length: 0)).typedArray
             }
-            let alloc = try vm.allocTypedArray(kind: UInt16(CH_TA_UINT8), length: outLen)
-            if outLen > 0, let taPtr = alloc.typedArray.asPtr {
+            guard let srcBytes = vm.readStringBytes(first) else {
+                throw VMError.jsException("SyntaxError: Invalid hex character")
+            }
+            let tmpBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: outLen)
+            defer { tmpBuf.deallocate() }
+            var readUnits = 0
+            var written = 0
+            let status = ch_codec_hex_decode(srcBytes.baseAddress, srcBytes.count, utf16Len, tmpBuf, outLen, &readUnits, &written)
+            if status != CH_CODEC_OK {
+                throw VMError.jsException("SyntaxError: Invalid hex character")
+            }
+            let alloc = try vm.allocTypedArray(kind: UInt16(CH_TA_UINT8), length: written)
+            if written > 0, let taPtr = alloc.typedArray.asPtr {
                 let ta = vm.heap.rawPtr(taPtr).load(as: ChTypedArrayCell.self)
                 let ab = vm.heap.rawPtr(HeapPtr32(unchecked: ta.buffer)).load(as: ChArrayBufferCell.self)
                 if let dst = ab.data {
-                    _ = outBytes.withUnsafeBufferPointer { src in
-                        memcpy(dst, src.baseAddress!, outLen)
-                    }
+                    memcpy(dst, tmpBuf, written)
                 }
             }
             return alloc.typedArray
@@ -436,29 +256,33 @@ extension JSVM {
                 throw VMError.jsException("TypeError: Uint8Array.prototype.setFromHex requires a string argument")
             }
             let (_, abPtr, byteOffset, liveLen) = try requireUint8Array(vm, vm.tempRoot(at: mark), method: "Uint8Array.prototype.setFromHex", forWrite: true)
-            let units = vm.readStringUTF16(vm.tempRoot(at: strIdx))
-            if (units.count & 1) != 0 {
-                throw VMError.jsException("SyntaxError: Hex string must have an even length")
-            }
+            let curStr = vm.tempRoot(at: strIdx)
+            let utf16Len = curStr.asPtr.map { Int(ch_string_utf16_len(vm.statePtr.pointee.cageBase, $0.raw)) } ?? 0
             let ab = vm.heap.rawPtr(abPtr).load(as: ChArrayBufferCell.self)
-            let pairs = min(units.count >> 1, liveLen)
-            if pairs > 0, let base = ab.data {
-                for i in 0..<pairs {
-                    guard let hi = hexNibble(units[i * 2]), let lo = hexNibble(units[i * 2 + 1]) else {
-                        throw VMError.jsException("SyntaxError: Invalid hex character")
-                    }
-                    base[byteOffset + i] = (hi << 4) | lo
+            var readUnits = 0
+            var written = 0
+            if let srcBytes = vm.readStringBytes(curStr) {
+                let dst = ab.data?.advanced(by: byteOffset)
+                let status = ch_codec_hex_decode(
+                    srcBytes.baseAddress, srcBytes.count, utf16Len,
+                    dst, dst != nil ? liveLen : 0, &readUnits, &written
+                )
+                if status == CH_CODEC_ERR_ODD_HEX {
+                    throw VMError.jsException("SyntaxError: Hex string must have an even length")
+                } else if status != CH_CODEC_OK {
+                    throw VMError.jsException("SyntaxError: Invalid hex character")
                 }
+            } else if (utf16Len & 1) != 0 {
+                throw VMError.jsException("SyntaxError: Hex string must have an even length")
             }
             let resPtr = try vm.allocObjectCell(inlineCap: 2, proto: vm.objectProto)
             let resIdx = vm.pushTempRoot(.object(resPtr))
-            try vm.defineOwnProperty(vm.tempRoot(at: resIdx), atomId: vm.internAtom("read"), value: .number(Double(pairs * 2)), attrs: .defaultData)
-            try vm.defineOwnProperty(vm.tempRoot(at: resIdx), atomId: vm.internAtom("written"), value: .number(Double(pairs)), attrs: .defaultData)
+            try vm.defineOwnProperty(vm.tempRoot(at: resIdx), atomId: vm.internAtom("read"), value: .number(Double(readUnits)), attrs: .defaultData)
+            try vm.defineOwnProperty(vm.tempRoot(at: resIdx), atomId: vm.internAtom("written"), value: .number(Double(written)), attrs: .defaultData)
             return vm.tempRoot(at: resIdx)
         }
 
         // Uint8Array.prototype.toHex()
-        let hexChars: [UInt8] = Array("0123456789abcdef".utf8)
         try defineMethod(u8ProtoVal, "toHex", length: 0) { vm, thisVal, _ in
             let (_, abPtr, byteOffset, liveLen) = try requireUint8Array(vm, thisVal, method: "Uint8Array.prototype.toHex")
             if liveLen == 0 { return try vm.allocString("") }
@@ -466,13 +290,10 @@ extension JSVM {
             guard let data = ab.data else {
                 throw VMError.jsException("TypeError: Uint8Array has a detached ArrayBuffer")
             }
-            var out = [UInt8](repeating: 0, count: liveLen * 2)
-            for i in 0..<liveLen {
-                let b = data[byteOffset + i]
-                out[i * 2] = hexChars[Int(b >> 4)]
-                out[i * 2 + 1] = hexChars[Int(b & 0x0F)]
+            return try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: liveLen * 2) { outBuf in
+                let outLen = ch_codec_hex_encode(data.advanced(by: byteOffset), liveLen, outBuf.baseAddress!)
+                return try vm.allocStringInline(bytes: UnsafeBufferPointer(start: outBuf.baseAddress, count: outLen))
             }
-            return try out.withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
         }
     }
 }

@@ -24,38 +24,7 @@ enum JSCollTables {
     }
 
     static func clone(_ src: UnsafeMutablePointer<ChCollTable>) -> UnsafeMutablePointer<ChCollTable> {
-        let dst = make(kind: src.pointee.isSet)
-        let count = Int(src.pointee.count)
-        if count > 0, let srcEntries = src.pointee.entries {
-            reserve(dst, count)
-            memcpy(dst.pointee.entries!, srcEntries, count * MemoryLayout<ChCollEntry>.stride)
-        }
-        let slotCount = Int(src.pointee.slotCount)
-        if slotCount > 0, let srcSlots = src.pointee.slots {
-            resetSlots(dst, count: slotCount)
-            memcpy(dst.pointee.slots!, srcSlots, slotCount * MemoryLayout<UInt32>.stride)
-        }
-        dst.pointee.count = src.pointee.count
-        dst.pointee.used = src.pointee.used
-        dst.pointee.liveCount = src.pointee.liveCount
-        dst.pointee.addressKeys = src.pointee.addressKeys
-        dst.pointee.youngAddressKeys = 0
-        // Mark address-key hashes as needing refresh against the restored VM's gcEpoch.
-        dst.pointee.minorGCs = UInt32.max
-        dst.pointee.majorGCs = UInt32.max
-        dst.pointee.validEpoch = 0
-        dst.pointee.isSet = src.pointee.isSet
-        dst.pointee.id = src.pointee.id
-        dst.pointee.owner = src.pointee.owner
-        dst.pointee.firstLive = src.pointee.firstLive
-        // The iterators of the copy have the order numbers of `src`.
-        dst.pointee.openWalks = src.pointee.openWalks
-        if let orders = src.pointee.orders {
-            setOrders(dst, count: orders.pointee.packed, tail: orders.pointee.tail)
-            if let numbers = orderNumbers(src), let copy = orderNumbers(dst) {
-                copy.update(from: numbers, count: Int(orders.pointee.packed))
-            }
-        }
+        guard let dst = ch_coll_table_clone(src) else { fatalError("Map or Set clone allocation failed") }
         return dst
     }
 
@@ -199,11 +168,14 @@ extension JSVM {
             let h = readStringBytes(raw).map { fnv1a32($0) } ?? 0
             return JSCollectionKey(value: raw, hash: h, byAddress: false)
         }
-        if raw.isCell && isBigIntValue(raw) {
-            var h: UInt64 = 0x42
-            if let parts = readBigIntParts(raw) {
-                h = parts.isNegative ? 0x43 : 0x42
-                for limb in parts.limbs { h = (h &* 0x0000_0100_0000_01B3) ^ limb }
+        if raw.isCell && isBigIntValue(raw), let ptr = raw.asPtr, !ptr.isNull {
+            let cellRaw = heap.rawPtr(ptr)
+            let hdr = cellRaw.load(as: ChCellHeader.self)
+            let count = Int(hdr.extra)
+            var h: UInt64 = ((hdr.aux & 1) != 0 && count > 0) ? 0x43 : 0x42
+            if count > 0 {
+                let limbs = cellRaw.advanced(by: MemoryLayout<ChBigIntCell>.stride).assumingMemoryBound(to: UInt64.self)
+                for i in 0..<count { h = (h &* 0x0000_0100_0000_01B3) ^ limbs[i] }
             }
             return JSCollectionKey(value: raw, hash: Self.collectionMix(h), byAddress: false)
         }

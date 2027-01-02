@@ -872,11 +872,12 @@ extension JSVM {
     }
 
     /// Update weak owner pointers of all live `LazyPropertyTable`s after GC and release dead ones.
-    func updateLazyPropertyWeakRefs(resolveAlive: (UInt32) -> UInt32?) {
+    func updateLazyPropertyWeakRefs(resolveInfo: UnsafePointer<ChGcResolveInfo>) {
         guard activeLazyTableCount > 0 else { return }
         for i in 1..<lazyPropertyTables.count {
             guard let table = lazyPropertyTables[i] else { continue }
-            if let newOff = resolveAlive(table.owner.raw) {
+            let newOff = ch_gc_resolve_alive(resolveInfo, table.owner.raw)
+            if newOff != 0 {
                 table.owner = HeapPtr32(unchecked: newOff)
             } else {
                 table.releaseAll()

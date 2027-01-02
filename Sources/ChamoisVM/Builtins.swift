@@ -425,16 +425,20 @@ extension JSVM {
             let mark = vm.tempRoots.count
             let rIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let rawStr = try vm.toJSString(args[0])
+            let strVal = try vm.toJSStringValue(args[0])
+            let sIdx = vm.pushTempRoot(strVal)
             let radixArg = rIdx >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: rIdx)) : 0.0
-            return .number(jsParseInt(rawStr, radixArg: radixArg))
+            let radix = ch_f64_to_i32(radixArg)
+            guard let bytes = vm.readStringBytes(vm.tempRoot(at: sIdx)) else { return .nan }
+            return .number(ch_str_parse_int(bytes.baseAddress, bytes.count, radix))
         }, name: "parseInt", length: 2)
         setNativeFastKind(parseIntFn, CH_NATIVE_FAST_PARSE_INT)
         try defineBuiltin(.object(globalObject), name: "parseInt", value: parseIntFn, attrs: .builtinMethod)
         let parseFloatFn = try registerNativeFunction({ vm, _, args in
             guard !args.isEmpty else { return .nan }
-            let rawStr = try vm.toJSString(args[0])
-            return .number(jsParseFloat(rawStr))
+            let strVal = try vm.toJSStringValue(args[0])
+            guard let bytes = vm.readStringBytes(strVal) else { return .nan }
+            return .number(ch_str_parse_float(bytes.baseAddress, bytes.count))
         }, name: "parseFloat", length: 1)
         setNativeFastKind(parseFloatFn, CH_NATIVE_FAST_PARSE_FLOAT)
         try defineBuiltin(.object(globalObject), name: "parseFloat", value: parseFloatFn, attrs: .builtinMethod)
@@ -2410,8 +2414,8 @@ extension JSVM {
             if cur.isObject || cur.isClosure {
                 cur = try vm.toPrimitiveThrowing(cur, hint: .number)
             }
-            if vm.isBigIntValue(cur), let parts = vm.readBigIntParts(cur) {
-                return vm.bigIntToDouble(parts)
+            if vm.isBigIntValue(cur) {
+                return ch_bigint_to_double(vm.statePtr.pointee.cageBase, cur.raw)
             }
             return try vm.toNumberThrowing(cur)
         }
@@ -6527,74 +6531,14 @@ private func resolveRelativeIndex(_ d: Double, length: Int) -> Int {
 }
 
 func jsParseInt(_ input: String, radixArg: Double) -> Double {
-    let trimmed = JSVM.trimJSWhitespaceStart(input)
-    if trimmed.isEmpty { return .nan }
-    let scalars = Array(trimmed.unicodeScalars)
-    var idx = 0
-    var sign = 1.0
-    if scalars[idx] == "-" { sign = -1.0; idx += 1 }
-    else if scalars[idx] == "+" { idx += 1 }
-
-    var radix = Int(ch_f64_to_i32(radixArg))
-    var stripPrefix = true
-    if radix != 0 {
-        if radix < 2 || radix > 36 { return .nan }
-        if radix != 16 { stripPrefix = false }
-    } else {
-        radix = 10
-    }
-    if stripPrefix && idx + 1 < scalars.count && scalars[idx] == "0" && (scalars[idx + 1] == "x" || scalars[idx + 1] == "X") {
-        radix = 16
-        idx += 2
-    }
-    var result = 0.0
-    var sawDigit = false
-    while idx < scalars.count {
-        let v = scalars[idx].value
-        let digit: Int
-        if v >= 48 && v <= 57 { digit = Int(v - 48) }
-        else if v >= 97 && v <= 122 { digit = Int(v - 97) + 10 }
-        else if v >= 65 && v <= 90 { digit = Int(v - 65) + 10 }
-        else { break }
-        if digit >= radix { break }
-        sawDigit = true
-        result = result * Double(radix) + Double(digit)
-        idx += 1
-    }
-    return sawDigit ? sign * result : .nan
+    var s = input
+    let radix = ch_f64_to_i32(radixArg)
+    return s.withUTF8 { buf in ch_str_parse_int(buf.baseAddress, buf.count, radix) }
 }
 
 func jsParseFloat(_ input: String) -> Double {
-    let trimmed = JSVM.trimJSWhitespaceStart(input)
-    if trimmed.isEmpty { return .nan }
-    if trimmed.hasPrefix("Infinity") || trimmed.hasPrefix("+Infinity") { return .infinity }
-    if trimmed.hasPrefix("-Infinity") { return -.infinity }
-    let bytes = Array(trimmed.utf8)
-    var i = 0
-    if i < bytes.count && (bytes[i] == UInt8(ascii: "+") || bytes[i] == UInt8(ascii: "-")) { i += 1 }
-    var sawDigit = false
-    while i < bytes.count && bytes[i] >= UInt8(ascii: "0") && bytes[i] <= UInt8(ascii: "9") {
-        sawDigit = true; i += 1
-    }
-    if i < bytes.count && bytes[i] == UInt8(ascii: ".") {
-        i += 1
-        while i < bytes.count && bytes[i] >= UInt8(ascii: "0") && bytes[i] <= UInt8(ascii: "9") {
-            sawDigit = true; i += 1
-        }
-    }
-    guard sawDigit else { return .nan }
-    let beforeExp = i
-    if i < bytes.count && (bytes[i] == UInt8(ascii: "e") || bytes[i] == UInt8(ascii: "E")) {
-        i += 1
-        if i < bytes.count && (bytes[i] == UInt8(ascii: "+") || bytes[i] == UInt8(ascii: "-")) { i += 1 }
-        var sawExpDigit = false
-        while i < bytes.count && bytes[i] >= UInt8(ascii: "0") && bytes[i] <= UInt8(ascii: "9") {
-            sawExpDigit = true; i += 1
-        }
-        if !sawExpDigit { i = beforeExp }
-    }
-    let slice = String(decoding: bytes[0..<i], as: UTF8.self)
-    return Double(slice) ?? .nan
+    var s = input
+    return s.withUTF8 { buf in ch_str_parse_float(buf.baseAddress, buf.count) }
 }
 
 extension JSVM {

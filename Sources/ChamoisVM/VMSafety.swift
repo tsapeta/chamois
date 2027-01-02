@@ -669,8 +669,8 @@ public extension JSVM {
             if source.isSymbolValue(val) {
                 throw VMError.foreignValue("Symbols cannot be cloned across runtimes")
             }
-            if source.isBigIntValue(val), let parts = source.readBigIntParts(val) {
-                return try allocBigIntParts(parts)
+            if source.isBigIntValue(val) {
+                return try allocBigIntCopy(from: source, val)
             }
             throw VMError.foreignValue("Cell value cannot be cloned across runtimes")
         }

@@ -2851,6 +2851,7 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
 /* Collections.c: the storage of Maps, Sets, WeakMaps, and WeakSets. */
 /* A new table that no VM owns, or NULL when there is no memory. */
 ChCollTable *ch_coll_table_new(uint32_t kind);
+ChCollTable *ch_coll_table_clone(const ChCollTable *src);
 void ch_coll_table_free(ChCollTable *t);
 /* Gives a new collection an id and an empty table, and puts it in the list of the next minor GC.
  * `owner` is the cage offset of its object. NULL when there is no memory or no id. */
@@ -7685,6 +7686,57 @@ void ch_gc_sum_native_pressure(
     uint32_t count,
     uint64_t *outTotal,
     uint64_t *outExplicit
+);
+
+typedef enum {
+    CH_GC_RESOLVE_MINOR = 0,
+    CH_GC_RESOLVE_MAJOR_COPY = 1,
+    CH_GC_RESOLVE_OLD_MARK = 2
+} ChGcResolveMode;
+
+typedef struct {
+    const uint8_t *base;
+    const uint64_t *markBitmap;
+    uint32_t mode;
+    uint32_t rangeStart;
+    uint32_t rangeEnd;
+    uint32_t oldPtr;
+} ChGcResolveInfo;
+
+/* Resolves a live cell offset under the active GC phase, returning the new offset or 0 if dead. */
+static inline uint32_t ch_gc_resolve_alive(const ChGcResolveInfo *info, uint32_t off) {
+    if (off == 0u) return 0u;
+    if (info->mode == (uint32_t)CH_GC_RESOLVE_MINOR) {
+        if (off < info->rangeStart || off >= info->rangeEnd) return off;
+        ChCellHeader hdr;
+        memcpy(&hdr, info->base + off, sizeof(hdr));
+        return (hdr.flags & CH_FLAG_FORWARDED) != 0u ? hdr.extra : 0u;
+    }
+    if (info->mode == (uint32_t)CH_GC_RESOLVE_MAJOR_COPY) {
+        if (off >= info->rangeStart && off < info->rangeEnd) return off;
+        ChCellHeader hdr;
+        memcpy(&hdr, info->base + off, sizeof(hdr));
+        return (hdr.flags & CH_FLAG_FORWARDED) != 0u ? hdr.extra : 0u;
+    }
+    if (off >= info->rangeEnd) return off < info->oldPtr ? off : 0u;
+    if (off < info->rangeStart || info->markBitmap == NULL) return 0u;
+    uint32_t gran = (off - info->rangeStart) >> 3;
+    return ((info->markBitmap[gran >> 6] >> (gran & 63u)) & 1ULL) != 0ULL ? off : 0u;
+}
+
+int ch_gc_visit_collections(
+    ChGcCtx *ctx,
+    ChVmState *vm,
+    const ChGcResolveInfo *info,
+    uint32_t gcId,
+    int youngOnly
+);
+
+void ch_gc_update_collections(
+    ChVmState *vm,
+    const ChGcResolveInfo *info,
+    int isMinor,
+    int64_t *liveBytesInOut
 );
 
 /* The CH_SYMBOL_PRIVATE* bits of a key, or 0 for all keys that script code can have. */

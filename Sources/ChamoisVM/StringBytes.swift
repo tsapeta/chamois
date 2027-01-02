@@ -105,40 +105,10 @@ extension JSVM {
         let mark = pushTempRoot(try toJSStringValue(val))
         defer { popTempRoots(to: mark) }
         guard let bytes = readStringBytes(tempRoot(at: mark)) else { return try allocString("") }
-        var low = 0, high = bytes.count
-        while start, low < high {
-            let size = Self.whitespaceSize(in: bytes, at: low)
-            if size == 0 { break }
-            low += size
-        }
-        while end, low < high {
-            // No byte of a code point of two or three bytes is the first byte of a different one.
-            if Self.whitespaceSize(in: bytes, at: high - 1) == 1 {
-                high -= 1
-            } else if high - low >= 2, Self.whitespaceSize(in: bytes, at: high - 2) == 2 {
-                high -= 2
-            } else if high - low >= 3, Self.whitespaceSize(in: bytes, at: high - 3) == 3 {
-                high -= 3
-            } else {
-                break
-            }
-        }
+        var low = 0, high = 0
+        ch_str_trim_bounds(bytes.baseAddress, bytes.count, start ? 1 : 0, end ? 1 : 0, &low, &high)
         if low == 0 && high == bytes.count { return tempRoot(at: mark) }
         return try allocSubstring(rootIdx: mark, range: low..<high)
-    }
-
-    /// The number of bytes of the white space or line terminator (`isJSWhitespace`) that starts at
-    /// `pos`, or 0 when a different code point starts there.
-    private static func whitespaceSize(in bytes: UnsafeBufferPointer<UInt8>, at pos: Int) -> Int {
-        let b0 = bytes[pos]
-        if b0 < 0x80 { return b0 == 0x20 || (b0 >= 0x09 && b0 <= 0x0D) ? 1 : 0 }
-        guard pos + 1 < bytes.count else { return 0 }
-        let b1 = bytes[pos + 1]
-        if b0 == 0xC2 { return b1 == 0xA0 ? 2 : 0 }
-        guard b0 >= 0xE1, b0 <= 0xEF, pos + 2 < bytes.count else { return 0 }
-        let codePoint = (UInt32(b0 & 0x0F) << 12) | (UInt32(b1 & 0x3F) << 6) | UInt32(bytes[pos + 2] & 0x3F)
-        guard let scalar = Unicode.Scalar(codePoint) else { return 0 }
-        return isJSWhitespace(scalar) ? 3 : 0
     }
 
     /// ToString(`val`) with `transform` applied. When the string has lone surrogates, `transform`

@@ -447,6 +447,10 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_add_slow(CH_TC_PARAMS) {
         regs[A_OF(w)] = ch_f64_to_u64(l + r);
         CH_TC_DISPATCH();
     }
+    if (ch_is_cell(lb) && ch_is_cell(rb) && ch_bigint_op_fast(vm, CH_OP_ADD, lb, rb, &out)) {
+        regs[A_OF(w)] = out;
+        CH_TC_DISPATCH();
+    }
     ch_sync_before_slow(vm, fp, ip);
     CH_TC_HANDLE_STATUS(vm->ops.add(vm, lb, rb, &out));
     CH_TC_RELOAD_SLOW();
@@ -469,18 +473,23 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_##NAME##_slow(CH_TC_PARAMS) { 
     uint64_t lb = regs[B_OF(w)]; \
     uint64_t rb = regs[C_OF(w)]; \
     double l, r; \
-    if (__builtin_expect(ch_try_prim_to_number(lb, &l) && ch_try_prim_to_number(rb, &r), 1)) { \
+    if (__builtin_expect(ch_interp_prim_or_str_to_number(cage, lb, &l) && ch_interp_prim_or_str_to_number(cage, rb, &r), 1)) { \
         regs[A_OF(w)] = ch_f64_to_u64(l OPER r); \
         CH_TC_DISPATCH(); \
     } \
-    ch_sync_before_slow(vm, fp, ip); \
     if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) { \
         uint64_t out = CH_ETAG_UNDEFINED; \
+        if (ch_is_cell(lb) && ch_is_cell(rb) && ch_bigint_op_fast(vm, (OP_CODE), lb, rb, &out)) { \
+            regs[A_OF(w)] = out; \
+            CH_TC_DISPATCH(); \
+        } \
+        ch_sync_before_slow(vm, fp, ip); \
         CH_TC_HANDLE_STATUS(vm->ops.binaryOp(vm, (OP_CODE), lb, rb, &out)); \
         CH_TC_RELOAD_SLOW(); \
         regs[A_OF(w)] = out; \
         CH_TC_DISPATCH(); \
     } \
+    ch_sync_before_slow(vm, fp, ip); \
     CH_TC_HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l)); \
     CH_TC_HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r)); \
     CH_TC_RELOAD_SLOW(); \
@@ -506,18 +515,23 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_mod_slow(CH_TC_PARAMS) {
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
     double l, r;
-    if (__builtin_expect(ch_try_prim_to_number(lb, &l) && ch_try_prim_to_number(rb, &r), 1)) {
+    if (__builtin_expect(ch_interp_prim_or_str_to_number(cage, lb, &l) && ch_interp_prim_or_str_to_number(cage, rb, &r), 1)) {
         regs[A_OF(w)] = ch_f64_to_u64(fmod(l, r));
         CH_TC_DISPATCH();
     }
-    ch_sync_before_slow(vm, fp, ip);
     if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
+        if (ch_is_cell(lb) && ch_is_cell(rb) && ch_bigint_op_fast(vm, CH_OP_MOD, lb, rb, &out)) {
+            regs[A_OF(w)] = out;
+            CH_TC_DISPATCH();
+        }
+        ch_sync_before_slow(vm, fp, ip);
         CH_TC_HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_MOD, lb, rb, &out));
         CH_TC_RELOAD_SLOW();
         regs[A_OF(w)] = out;
         CH_TC_DISPATCH();
     }
+    ch_sync_before_slow(vm, fp, ip);
     CH_TC_HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
     CH_TC_HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     CH_TC_RELOAD_SLOW();
@@ -544,18 +558,23 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_mod(CH_TC_PARAMS) {
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_neg_slow(CH_TC_PARAMS) {
     uint64_t lb = regs[B_OF(w)];
     double l;
-    if (__builtin_expect(ch_try_prim_to_number(lb, &l), 1)) {
+    if (__builtin_expect(ch_interp_prim_or_str_to_number(cage, lb, &l), 1)) {
         regs[A_OF(w)] = ch_f64_to_u64(-l);
         CH_TC_DISPATCH();
     }
-    ch_sync_before_slow(vm, fp, ip);
     if (__builtin_expect(ch_may_be_bigint(lb), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
+        if (ch_is_cell(lb) && ch_bigint_op_fast(vm, CH_OP_NEG, lb, CH_ETAG_UNDEFINED, &out)) {
+            regs[A_OF(w)] = out;
+            CH_TC_DISPATCH();
+        }
+        ch_sync_before_slow(vm, fp, ip);
         CH_TC_HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_NEG, lb, CH_ETAG_UNDEFINED, &out));
         CH_TC_RELOAD_SLOW();
         regs[A_OF(w)] = out;
         CH_TC_DISPATCH();
     }
+    ch_sync_before_slow(vm, fp, ip);
     CH_TC_HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
     CH_TC_RELOAD_SLOW();
     regs[A_OF(w)] = ch_f64_to_u64(-l);
@@ -592,18 +611,23 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_##NAME##_slow(CH_TC_PARAMS) { 
     uint64_t lb = regs[B_OF(w)]; \
     uint64_t rb = regs[C_OF(w)]; \
     double l, r; \
-    if (__builtin_expect(ch_try_prim_to_number(lb, &l) && ch_try_prim_to_number(rb, &r), 1)) { \
+    if (__builtin_expect(ch_interp_prim_or_str_to_number(cage, lb, &l) && ch_interp_prim_or_str_to_number(cage, rb, &r), 1)) { \
         regs[A_OF(w)] = ch_f64_to_u64_nonan((double)(SLOW_EXPR)); \
         CH_TC_DISPATCH(); \
     } \
-    ch_sync_before_slow(vm, fp, ip); \
     if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) { \
         uint64_t out = CH_ETAG_UNDEFINED; \
+        if (ch_is_cell(lb) && ch_is_cell(rb) && ch_bigint_op_fast(vm, (OP_CODE), lb, rb, &out)) { \
+            regs[A_OF(w)] = out; \
+            CH_TC_DISPATCH(); \
+        } \
+        ch_sync_before_slow(vm, fp, ip); \
         CH_TC_HANDLE_STATUS(vm->ops.binaryOp(vm, (OP_CODE), lb, rb, &out)); \
         CH_TC_RELOAD_SLOW(); \
         regs[A_OF(w)] = out; \
         CH_TC_DISPATCH(); \
     } \
+    ch_sync_before_slow(vm, fp, ip); \
     CH_TC_HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l)); \
     CH_TC_HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r)); \
     CH_TC_RELOAD_SLOW(); \
@@ -633,18 +657,23 @@ CH_TC_BITOP(ushr,    CH_OP_USHR,    (uint32_t)li >> ((uint32_t)ri & 31u), ch_f64
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_bit_not_slow(CH_TC_PARAMS) {
     uint64_t lb = regs[B_OF(w)];
     double ln;
-    if (__builtin_expect(ch_try_prim_to_number(lb, &ln), 1)) {
+    if (__builtin_expect(ch_interp_prim_or_str_to_number(cage, lb, &ln), 1)) {
         regs[A_OF(w)] = ch_f64_to_u64_nonan((double)(~ch_f64_to_i32(ln)));
         CH_TC_DISPATCH();
     }
-    ch_sync_before_slow(vm, fp, ip);
     if (ch_may_be_bigint(lb)) {
         uint64_t out = CH_ETAG_UNDEFINED;
+        if (ch_is_cell(lb) && ch_bigint_op_fast(vm, CH_OP_BIT_NOT, lb, CH_ETAG_UNDEFINED, &out)) {
+            regs[A_OF(w)] = out;
+            CH_TC_DISPATCH();
+        }
+        ch_sync_before_slow(vm, fp, ip);
         CH_TC_HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_BIT_NOT, lb, CH_ETAG_UNDEFINED, &out));
         CH_TC_RELOAD_SLOW();
         regs[A_OF(w)] = out;
         CH_TC_DISPATCH();
     }
+    ch_sync_before_slow(vm, fp, ip);
     CH_TC_HANDLE_STATUS(vm->ops.toNumber(vm, lb, &ln));
     CH_TC_RELOAD_SLOW();
     regs[A_OF(w)] = ch_f64_to_u64_nonan((double)(~ch_f64_to_i32(ln)));
@@ -663,13 +692,18 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_bit_not(CH_TC_PARAMS) {
 /* ---- Relational & equality comparisons ---- */
 
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_lt_slow(CH_TC_PARAMS) {
+    uint64_t lb = regs[B_OF(w)], rb = regs[C_OF(w)], out;
     int32_t order;
-    if (chamois_string_compare(vm, regs[B_OF(w)], regs[C_OF(w)], &order)) {
+    if (chamois_string_compare(vm, lb, rb, &order)) {
         regs[A_OF(w)] = order < 0 ? CH_ETAG_TRUE : CH_ETAG_FALSE;
         CH_TC_DISPATCH();
     }
+    if (ch_is_cell(lb) && ch_is_cell(rb) && ch_bigint_op_fast(vm, CH_OP_LT, lb, rb, &out)) {
+        regs[A_OF(w)] = out;
+        CH_TC_DISPATCH();
+    }
     ch_sync_before_slow(vm, fp, ip);
-    int32_t cr = vm->ops.compareLt(vm, regs[B_OF(w)], regs[C_OF(w)]);
+    int32_t cr = vm->ops.compareLt(vm, lb, rb);
     CH_TC_RELOAD_SLOW();
     if (__builtin_expect(cr < 0, 0)) CH_TC_TAIL(ch_tc_unwind_throw);
     regs[A_OF(w)] = cr ? CH_ETAG_TRUE : CH_ETAG_FALSE;
@@ -687,13 +721,18 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_lt(CH_TC_PARAMS) {
 }
 
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_le_slow(CH_TC_PARAMS) {
+    uint64_t lb = regs[B_OF(w)], rb = regs[C_OF(w)], out;
     int32_t order;
-    if (chamois_string_compare(vm, regs[B_OF(w)], regs[C_OF(w)], &order)) {
+    if (chamois_string_compare(vm, lb, rb, &order)) {
         regs[A_OF(w)] = order <= 0 ? CH_ETAG_TRUE : CH_ETAG_FALSE;
         CH_TC_DISPATCH();
     }
+    if (ch_is_cell(lb) && ch_is_cell(rb) && ch_bigint_op_fast(vm, CH_OP_LE, lb, rb, &out)) {
+        regs[A_OF(w)] = out;
+        CH_TC_DISPATCH();
+    }
     ch_sync_before_slow(vm, fp, ip);
-    int32_t cr = vm->ops.compareLe(vm, regs[B_OF(w)], regs[C_OF(w)]);
+    int32_t cr = vm->ops.compareLe(vm, lb, rb);
     CH_TC_RELOAD_SLOW();
     if (__builtin_expect(cr < 0, 0)) CH_TC_TAIL(ch_tc_unwind_throw);
     regs[A_OF(w)] = cr ? CH_ETAG_TRUE : CH_ETAG_FALSE;
@@ -711,14 +750,18 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_le(CH_TC_PARAMS) {
 }
 
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_gt_slow(CH_TC_PARAMS) {
+    uint64_t lb = regs[B_OF(w)], rb = regs[C_OF(w)], out = CH_ETAG_FALSE;
     int32_t order;
-    if (chamois_string_compare(vm, regs[B_OF(w)], regs[C_OF(w)], &order)) {
+    if (chamois_string_compare(vm, lb, rb, &order)) {
         regs[A_OF(w)] = order > 0 ? CH_ETAG_TRUE : CH_ETAG_FALSE;
         CH_TC_DISPATCH();
     }
+    if (ch_is_cell(lb) && ch_is_cell(rb) && ch_bigint_op_fast(vm, CH_OP_GT, lb, rb, &out)) {
+        regs[A_OF(w)] = out;
+        CH_TC_DISPATCH();
+    }
     ch_sync_before_slow(vm, fp, ip);
-    uint64_t out = CH_ETAG_FALSE;
-    CH_TC_HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_GT, regs[B_OF(w)], regs[C_OF(w)], &out));
+    CH_TC_HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_GT, lb, rb, &out));
     CH_TC_RELOAD_SLOW();
     regs[A_OF(w)] = out;
     CH_TC_DISPATCH();
@@ -735,14 +778,18 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_gt(CH_TC_PARAMS) {
 }
 
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_ge_slow(CH_TC_PARAMS) {
+    uint64_t lb = regs[B_OF(w)], rb = regs[C_OF(w)], out = CH_ETAG_FALSE;
     int32_t order;
-    if (chamois_string_compare(vm, regs[B_OF(w)], regs[C_OF(w)], &order)) {
+    if (chamois_string_compare(vm, lb, rb, &order)) {
         regs[A_OF(w)] = order >= 0 ? CH_ETAG_TRUE : CH_ETAG_FALSE;
         CH_TC_DISPATCH();
     }
+    if (ch_is_cell(lb) && ch_is_cell(rb) && ch_bigint_op_fast(vm, CH_OP_GE, lb, rb, &out)) {
+        regs[A_OF(w)] = out;
+        CH_TC_DISPATCH();
+    }
     ch_sync_before_slow(vm, fp, ip);
-    uint64_t out = CH_ETAG_FALSE;
-    CH_TC_HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_GE, regs[B_OF(w)], regs[C_OF(w)], &out));
+    CH_TC_HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_GE, lb, rb, &out));
     CH_TC_RELOAD_SLOW();
     regs[A_OF(w)] = out;
     CH_TC_DISPATCH();
@@ -5482,6 +5529,10 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_inc_reg_slow(CH_TC_PARAMS) {
     }
     if (__builtin_expect(ch_may_be_bigint(v), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
+        if (ch_is_cell(v) && ch_bigint_op_fast(vm, CH_OP_INC_REG, v, CH_ETAG_UNDEFINED, &out)) {
+            regs[a] = out;
+            CH_TC_DISPATCH();
+        }
         ch_sync_before_slow(vm, fp, ip);
         CH_TC_HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_INC_REG, v, CH_ETAG_UNDEFINED, &out));
         CH_TC_RELOAD_SLOW();
@@ -5519,6 +5570,10 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_dec_reg_slow(CH_TC_PARAMS) {
     }
     if (__builtin_expect(ch_may_be_bigint(v), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
+        if (ch_is_cell(v) && ch_bigint_op_fast(vm, CH_OP_DEC_REG, v, CH_ETAG_UNDEFINED, &out)) {
+            regs[a] = out;
+            CH_TC_DISPATCH();
+        }
         ch_sync_before_slow(vm, fp, ip);
         CH_TC_HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_DEC_REG, v, CH_ETAG_UNDEFINED, &out));
         CH_TC_RELOAD_SLOW();

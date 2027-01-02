@@ -1917,178 +1917,51 @@ extension JSVM {
 
     // MARK: - 3. URI Encoding & Decoding (ECMA-262 19.2.6)
 
+    @_spi(ChamoisInternal)
+    public func runStringCodec(
+        _ arg: JSValue,
+        errMsg: String,
+        _ invoke: (UnsafePointer<UInt8>?, Int, UnsafeMutablePointer<UInt8>, Int, UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>, UnsafeMutablePointer<UnsafePointer<UInt8>?>, UnsafeMutablePointer<Int>) -> ChCodecStatus
+    ) throws -> JSValue {
+        let strVal = try toJSStringValue(arg)
+        guard let bytes = readStringBytes(strVal) else { return try allocString("") }
+        return try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 512) { stackBuf in
+            var heapBuf: UnsafeMutablePointer<UInt8>? = nil
+            var outPtr: UnsafePointer<UInt8>? = nil
+            var outLen = 0
+            let status = invoke(bytes.baseAddress, bytes.count, stackBuf.baseAddress!, stackBuf.count, &heapBuf, &outPtr, &outLen)
+            defer { if let h = heapBuf { free(h) } }
+            if status != CH_CODEC_OK {
+                if status == CH_CODEC_ERR_OOM { throw VMError.outOfMemory }
+                throw VMError.jsException(errMsg)
+            }
+            return try allocStringInline(bytes: UnsafeBufferPointer(start: outPtr, count: outLen))
+        }
+    }
+
     private func installURIFunctions() throws {
-        func isURIUnescaped(_ c: UInt16, keepReserved: Bool) -> Bool {
-            if (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) {
-                return true
-            }
-            switch c {
-            case 0x2D, 0x5F, 0x2E, 0x21, 0x7E, 0x2A, 0x27, 0x28, 0x29: // - _ . ! ~ * ' ( )
-                return true
-            case 0x3B, 0x2F, 0x3F, 0x3A, 0x40, 0x26, 0x3D, 0x2B, 0x24, 0x2C, 0x23: // ; / ? : @ & = + $ , #
-                return keepReserved
-            default:
-                return false
-            }
-        }
-
-        let hexDigits: [UInt8] = Array("0123456789ABCDEF".utf8)
-
-        func encodeURIStr(_ units: [UInt16], keepReserved: Bool) throws -> String {
-            var out: [UInt8] = []
-            out.reserveCapacity(units.count)
-            var k = 0
-            let len = units.count
-            while k < len {
-                let c = units[k]
-                if isURIUnescaped(c, keepReserved: keepReserved) {
-                    out.append(UInt8(c))
-                    k += 1
-                    continue
-                }
-                if c >= 0xDC00 && c <= 0xDFFF {
-                    throw VMError.jsException("URIError: URI malformed")
-                }
-                var cp: UInt32 = UInt32(c)
-                if c >= 0xD800 && c <= 0xDBFF {
-                    k += 1
-                    if k >= len { throw VMError.jsException("URIError: URI malformed") }
-                    let lo = units[k]
-                    if lo < 0xDC00 || lo > 0xDFFF {
-                        throw VMError.jsException("URIError: URI malformed")
-                    }
-                    cp = 0x10000 + ((UInt32(c) - 0xD800) << 10) + (UInt32(lo) - 0xDC00)
-                }
-                // Encode cp to UTF-8 bytes and percent-escape each byte
-                var utf8Bytes: [UInt8] = []
-                if cp < 0x80 {
-                    utf8Bytes.append(UInt8(cp))
-                } else if cp < 0x800 {
-                    utf8Bytes.append(UInt8(0xC0 | (cp >> 6)))
-                    utf8Bytes.append(UInt8(0x80 | (cp & 0x3F)))
-                } else if cp < 0x10000 {
-                    utf8Bytes.append(UInt8(0xE0 | (cp >> 12)))
-                    utf8Bytes.append(UInt8(0x80 | ((cp >> 6) & 0x3F)))
-                    utf8Bytes.append(UInt8(0x80 | (cp & 0x3F)))
-                } else {
-                    utf8Bytes.append(UInt8(0xF0 | (cp >> 18)))
-                    utf8Bytes.append(UInt8(0x80 | ((cp >> 12) & 0x3F)))
-                    utf8Bytes.append(UInt8(0x80 | ((cp >> 6) & 0x3F)))
-                    utf8Bytes.append(UInt8(0x80 | (cp & 0x3F)))
-                }
-                for b in utf8Bytes {
-                    out.append(0x25) // '%'
-                    out.append(hexDigits[Int(b >> 4)])
-                    out.append(hexDigits[Int(b & 0xF)])
-                }
-                k += 1
-            }
-            return String(decoding: out, as: UTF8.self)
-        }
-
-        func hexVal(_ u: UInt16) -> UInt8? {
-            if u >= 0x30 && u <= 0x39 { return UInt8(u - 0x30) }
-            if u >= 0x41 && u <= 0x46 { return UInt8(u - 0x41 + 10) }
-            if u >= 0x61 && u <= 0x66 { return UInt8(u - 0x61 + 10) }
-            return nil
-        }
-
-        func isURIReservedOrHash(_ c: UInt8) -> Bool {
-            switch c {
-            case 0x3B, 0x2F, 0x3F, 0x3A, 0x40, 0x26, 0x3D, 0x2B, 0x24, 0x2C, 0x23:
-                return true
-            default:
-                return false
-            }
-        }
-
-        func decodeURIStr(_ units: [UInt16], preserveReserved: Bool) throws -> [UInt16] {
-            var out: [UInt16] = []
-            out.reserveCapacity(units.count)
-            var k = 0
-            let len = units.count
-            while k < len {
-                let c = units[k]
-                if c != 0x25 { // '%'
-                    out.append(c)
-                    k += 1
-                    continue
-                }
-                let start = k
-                if k + 2 >= len { throw VMError.jsException("URIError: URI malformed") }
-                guard let h1 = hexVal(units[k + 1]), let h2 = hexVal(units[k + 2]) else {
-                    throw VMError.jsException("URIError: URI malformed")
-                }
-                let b0 = (h1 << 4) | h2
-                k += 3
-                if (b0 & 0x80) == 0 {
-                    if preserveReserved && isURIReservedOrHash(b0) {
-                        for j in start..<k { out.append(units[j]) }
-                    } else {
-                        out.append(UInt16(b0))
-                    }
-                    continue
-                }
-                let n: Int
-                var cp: UInt32
-                if (b0 & 0xE0) == 0xC0 {
-                    n = 2; cp = UInt32(b0 & 0x1F)
-                } else if (b0 & 0xF0) == 0xE0 {
-                    n = 3; cp = UInt32(b0 & 0x0F)
-                } else if (b0 & 0xF8) == 0xF0 {
-                    n = 4; cp = UInt32(b0 & 0x07)
-                } else {
-                    throw VMError.jsException("URIError: URI malformed")
-                }
-                if k + 3 * (n - 1) > len { throw VMError.jsException("URIError: URI malformed") }
-                for _ in 1..<n {
-                    if units[k] != 0x25 { throw VMError.jsException("URIError: URI malformed") }
-                    guard let ch1 = hexVal(units[k + 1]), let ch2 = hexVal(units[k + 2]) else {
-                        throw VMError.jsException("URIError: URI malformed")
-                    }
-                    let bx = (ch1 << 4) | ch2
-                    if (bx & 0xC0) != 0x80 { throw VMError.jsException("URIError: URI malformed") }
-                    cp = (cp << 6) | UInt32(bx & 0x3F)
-                    k += 3
-                }
-                // Reject overlong encodings, UTF-16 surrogates, and > U+10FFFF
-                if (n == 2 && cp < 0x80) || (n == 3 && cp < 0x800) || (n == 4 && cp < 0x10000) ||
-                   (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF {
-                    throw VMError.jsException("URIError: URI malformed")
-                }
-                if cp < 0x10000 {
-                    out.append(UInt16(cp))
-                } else {
-                    let u = cp - 0x10000
-                    out.append(UInt16(0xD800 + (u >> 10)))
-                    out.append(UInt16(0xDC00 + (u & 0x3FF)))
-                }
-            }
-            return out
-        }
-
         try defineMethod(.object(globalObject), "encodeURI", length: 1) { vm, _, args in
-            let units = try vm.toJSStringUTF16(args.first ?? .undefined)
-            let encoded = try encodeURIStr(units, keepReserved: true)
-            return try vm.allocString(encoded)
+            try vm.runStringCodec(args.first ?? .undefined, errMsg: "URIError: URI malformed") { s, n, sb, sc, hb, op, ol in
+                ch_codec_uri_encode(s, n, 1, sb, sc, hb, op, ol)
+            }
         }
 
         try defineMethod(.object(globalObject), "encodeURIComponent", length: 1) { vm, _, args in
-            let units = try vm.toJSStringUTF16(args.first ?? .undefined)
-            let encoded = try encodeURIStr(units, keepReserved: false)
-            return try vm.allocString(encoded)
+            try vm.runStringCodec(args.first ?? .undefined, errMsg: "URIError: URI malformed") { s, n, sb, sc, hb, op, ol in
+                ch_codec_uri_encode(s, n, 0, sb, sc, hb, op, ol)
+            }
         }
 
         try defineMethod(.object(globalObject), "decodeURI", length: 1) { vm, _, args in
-            let units = try vm.toJSStringUTF16(args.first ?? .undefined)
-            let decoded = try decodeURIStr(units, preserveReserved: true)
-            return try vm.allocStringFromUTF16Slice(decoded, start: 0, end: decoded.count)
+            try vm.runStringCodec(args.first ?? .undefined, errMsg: "URIError: URI malformed") { s, n, sb, sc, hb, op, ol in
+                ch_codec_uri_decode(s, n, 1, sb, sc, hb, op, ol)
+            }
         }
 
         try defineMethod(.object(globalObject), "decodeURIComponent", length: 1) { vm, _, args in
-            let units = try vm.toJSStringUTF16(args.first ?? .undefined)
-            let decoded = try decodeURIStr(units, preserveReserved: false)
-            return try vm.allocStringFromUTF16Slice(decoded, start: 0, end: decoded.count)
+            try vm.runStringCodec(args.first ?? .undefined, errMsg: "URIError: URI malformed") { s, n, sb, sc, hb, op, ol in
+                ch_codec_uri_decode(s, n, 0, sb, sc, hb, op, ol)
+            }
         }
     }
 
@@ -2098,118 +1971,28 @@ extension JSVM {
     /// and `btoa` (HTML, forgiving-base64) and `escape` and `unescape` (ECMA-262 Annex B). The
     /// errors are plain `Error`s with the Hermes messages, as Hermes has no `DOMException`.
     private func installBase64AndEscapeFunctions() throws {
-        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8)
-        var decodeTable = [Int8](repeating: -1, count: 128)
-        for (i, c) in alphabet.enumerated() { decodeTable[Int(c)] = Int8(i) }
-        let base64Value = decodeTable
-
         try defineMethod(.object(globalObject), "btoa", length: 1) { vm, _, args in
-            let units = try vm.toJSStringUTF16(args.first ?? .undefined)
-            var out: [UInt8] = []
-            out.reserveCapacity((units.count + 2) / 3 * 4)
-            var i = 0
-            while i < units.count {
-                let n = min(3, units.count - i)
-                var chunk: UInt32 = 0
-                for k in 0..<3 {
-                    let u = k < n ? units[i + k] : 0
-                    if u > 0xFF { throw VMError.jsException("Error: Found invalid character when converting to base64") }
-                    chunk = (chunk << 8) | UInt32(u)
-                }
-                for k in 0..<4 {
-                    out.append(k <= n ? alphabet[Int((chunk >> (18 - 6 * UInt32(k))) & 0x3F)] : UInt8(ascii: "="))
-                }
-                i += 3
+            try vm.runStringCodec(args.first ?? .undefined, errMsg: "Error: Found invalid character when converting to base64") { s, n, sb, sc, hb, op, ol in
+                ch_codec_btoa(s, n, sb, sc, hb, op, ol)
             }
-            return try vm.allocString(String(decoding: out, as: UTF8.self))
         }
 
         try defineMethod(.object(globalObject), "atob", length: 1) { vm, _, args in
-            let invalid = VMError.jsException("Error: Found invalid character when decoding base64 string")
-            let units = try vm.toJSStringUTF16(args.first ?? .undefined)
-            // Remove ASCII whitespace, then up to two `=` when the length is a multiple of 4.
-            var data: [UInt8] = []
-            data.reserveCapacity(units.count)
-            for u in units {
-                switch u {
-                case 0x09, 0x0A, 0x0C, 0x0D, 0x20: continue
-                default:
-                    if u > 0x7F { throw invalid }
-                    data.append(UInt8(u))
-                }
-            }
-            if data.count % 4 == 0 {
-                if data.last == UInt8(ascii: "=") { data.removeLast() }
-                if data.last == UInt8(ascii: "=") { data.removeLast() }
-            }
-            if data.count % 4 == 1 { throw invalid }
-            var out: [UInt16] = []
-            out.reserveCapacity(data.count * 3 / 4)
-            var buffer: UInt32 = 0
-            var bits = 0
-            for c in data {
-                let v = base64Value[Int(c)]
-                if v < 0 { throw invalid }
-                buffer = (buffer << 6) | UInt32(v)
-                bits += 6
-                if bits >= 8 {
-                    bits -= 8
-                    out.append(UInt16((buffer >> UInt32(bits)) & 0xFF))
-                }
-            }
-            return try vm.allocStringFromUTF16Slice(out, start: 0, end: out.count)
-        }
-
-        func hexDigit(_ v: UInt16) -> UInt16 { v < 10 ? 0x30 + v : 0x41 + v - 10 }
-        func hexValue(_ u: UInt16) -> UInt16? {
-            switch u {
-            case 0x30...0x39: return u - 0x30
-            case 0x41...0x46: return u - 0x41 + 10
-            case 0x61...0x66: return u - 0x61 + 10
-            default: return nil
+            try vm.runStringCodec(args.first ?? .undefined, errMsg: "Error: Found invalid character when decoding base64 string") { s, n, sb, sc, hb, op, ol in
+                ch_codec_atob(s, n, sb, sc, hb, op, ol)
             }
         }
 
         try defineMethod(.object(globalObject), "escape", length: 1) { vm, _, args in
-            let units = try vm.toJSStringUTF16(args.first ?? .undefined)
-            var out: [UInt16] = []
-            out.reserveCapacity(units.count)
-            for u in units {
-                switch u {
-                case 0x41...0x5A, 0x61...0x7A, 0x30...0x39, 0x40, 0x2A, 0x5F, 0x2B, 0x2D, 0x2E, 0x2F:
-                    out.append(u)
-                case 0..<0x100:
-                    out.append(contentsOf: [0x25, hexDigit(u >> 4), hexDigit(u & 0xF)])
-                default:
-                    out.append(contentsOf: [0x25, 0x75, hexDigit(u >> 12), hexDigit((u >> 8) & 0xF),
-                                            hexDigit((u >> 4) & 0xF), hexDigit(u & 0xF)])
-                }
+            try vm.runStringCodec(args.first ?? .undefined, errMsg: "Error: escape failed") { s, n, sb, sc, hb, op, ol in
+                ch_codec_escape(s, n, sb, sc, hb, op, ol)
             }
-            return try vm.allocStringFromUTF16Slice(out, start: 0, end: out.count)
         }
 
         try defineMethod(.object(globalObject), "unescape", length: 1) { vm, _, args in
-            let units = try vm.toJSStringUTF16(args.first ?? .undefined)
-            var out: [UInt16] = []
-            out.reserveCapacity(units.count)
-            var k = 0
-            while k < units.count {
-                var c = units[k]
-                if c == 0x25 {
-                    if k + 6 <= units.count, units[k + 1] == 0x75,
-                       let a = hexValue(units[k + 2]), let b = hexValue(units[k + 3]),
-                       let d = hexValue(units[k + 4]), let e = hexValue(units[k + 5]) {
-                        c = (a << 12) | (b << 8) | (d << 4) | e
-                        k += 5
-                    } else if k + 3 <= units.count, let a = hexValue(units[k + 1]), let b = hexValue(units[k + 2]) {
-                        c = (a << 4) | b
-                        k += 2
-                    }
-                }
-                out.append(c)
-                k += 1
+            try vm.runStringCodec(args.first ?? .undefined, errMsg: "Error: unescape failed") { s, n, sb, sc, hb, op, ol in
+                ch_codec_unescape(s, n, sb, sc, hb, op, ol)
             }
-            return try vm.allocStringFromUTF16Slice(out, start: 0, end: out.count)
         }
     }
 
