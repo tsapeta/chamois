@@ -87,6 +87,43 @@ typedef int32_t (*ChTcHandler)(
     CH_TC_DISPATCH_OWN(); \
 } while (0)
 
+/* Same as CH_TC_SET_SV_DISPATCH, with straight-line exits for closures and cells (symbols/BigInts)
+ * while keeping CH_STAG_OBJECT (tag 0) as the zero-branch fall-through path. */
+#define CH_TC_SET_UPVAL_SV_DISPATCH(DST, SV, ADV) do { \
+    const uint32_t _sv = (SV); \
+    uint64_t *const _rd = &regs[(DST)]; \
+    const uint32_t _tag = _sv & CH_STAG_MASK; \
+    if (__builtin_expect(_tag == CH_STAG_OBJECT, 1)) { \
+        *_rd = CH_PTAG_OBJECT | (uint64_t)_sv; \
+        ip += (ADV); \
+        CH_TC_DISPATCH_OWN(); \
+    } \
+    if (_tag == CH_STAG_CLOSURE) { \
+        *_rd = CH_PTAG_CLOSURE | (uint64_t)(_sv ^ CH_STAG_CLOSURE); \
+        ip += (ADV); \
+        CH_TC_DISPATCH_OWN(); \
+    } \
+    if (_tag == CH_STAG_STRING) { \
+        *_rd = CH_PTAG_STRING | (uint64_t)(_sv ^ CH_STAG_STRING); \
+        ip += (ADV); \
+        CH_TC_DISPATCH_OWN(); \
+    } \
+    if (_tag == CH_STAG_SMI) { \
+        const double _d = (double)((int32_t)_sv >> 3); \
+        memcpy(_rd, &_d, 8); \
+        ip += (ADV); \
+        CH_TC_DISPATCH_OWN(); \
+    } \
+    if (_tag == CH_STAG_CELL) { \
+        *_rd = CH_PTAG_CELL | (uint64_t)(_sv ^ CH_STAG_CELL); \
+        ip += (ADV); \
+        CH_TC_DISPATCH_OWN(); \
+    } \
+    *_rd = ch_unpack_sv_hot(cage, _sv); \
+    ip += (ADV); \
+    CH_TC_DISPATCH_OWN(); \
+} while (0)
+
 /* Sets `OFF` to the cage offset of the object value `V`. Runs `ELSE` when `V` is not an object. (The
  * `asm` keeps two short branches instead of one long comparison.) */
 #define CH_TC_OBJECT_OFF(OFF, V, ELSE) \
@@ -2168,7 +2205,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_set_cl_upval(CH_TC_PARAMS) {
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_get_upval(CH_TC_PARAMS) {
     uint32_t sv;
     memcpy(&sv, cage + fp->closure + sizeof(ChClosureCell) + (size_t)B_OF(w) * 4u, 4);
-    CH_TC_SET_SV_DISPATCH(A_OF(w), sv, 0);
+    CH_TC_SET_UPVAL_SV_DISPATCH(A_OF(w), sv, 0);
 }
 
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_new_cell_slow(CH_TC_PARAMS) {
@@ -2747,7 +2784,8 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_method_slow(CH_TC_PARAMS)
                     OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_WEAKMAP_HAS ||
                     OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_WEAKMAP_SET ||
                     OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_STATIC ||
-                    OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_LEAF || OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_POLY) {
+                    OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_LEAF || OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_LEAF_PROP ||
+                    OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_POLY) {
                     ch_interp_quicken(fm, ip - 2, CH_XOP_CALL_METHOD_MEGA);
                 }
             }
@@ -3383,7 +3421,12 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_upgrade_leaf_method(CH
                     if (newKind != 0u) {
                         me->slot = newSlot;
                         me->kindEpoch = (epoch << 8) | newKind;
-                        if (OP_OF(ip[-1]) == CH_OP_CALL_METHOD || OP_OF(ip[-1]) == CH_XOP_CALL_METHOD_POLY) {
+                        const uint32_t curOp = OP_OF(ip[-1]);
+                        if (newKind == CH_PIC_PROTO_LEAF_PROP && curOp == CH_OP_CALL_METHOD &&
+                            me == &ic->entries[0] && (ic->entries[1].kindEpoch & 0xffu) == CH_PIC_EMPTY) {
+                            ch_interp_quicken(fm, ip - 1, CH_XOP_CALL_METHOD_LEAF_PROP);
+                        } else if (curOp == CH_OP_CALL_METHOD || curOp == CH_XOP_CALL_METHOD_POLY ||
+                                   curOp == CH_XOP_CALL_METHOD_LEAF_PROP) {
                             ch_interp_quicken(fm, ip - 1, CH_XOP_CALL_METHOD_LEAF);
                         }
                     }
@@ -3403,7 +3446,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_leaf_method(CH_TC_PARAMS)
     if (__builtin_expect((raw & (uintptr_t)1u) == 0u && vm->jitEnabled == 0u &&
             ics != NULL && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0u &&
             (OP_OF(ip[-1]) == CH_OP_CALL_METHOD || OP_OF(ip[-1]) == CH_XOP_CALL_METHOD_LEAF ||
-             OP_OF(ip[-1]) == CH_XOP_CALL_METHOD_POLY), 0)) {
+             OP_OF(ip[-1]) == CH_XOP_CALL_METHOD_LEAF_PROP || OP_OF(ip[-1]) == CH_XOP_CALL_METHOD_POLY), 0)) {
         CH_TC_TAIL(ch_tc_upgrade_leaf_method);
     }
     fp = vm->fp;
@@ -4488,15 +4531,13 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_static(CH_TC_PAR
  * load, ChFuncMeta lookup, and ch_tc_call_leaf_method bounce for own-prop/const/set-imm/len/elem
  * methods across up to 4 polymorphic (shapeId, protoOff) entries. */
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_leaf(CH_TC_PARAMS) {
-    if (__builtin_expect((vm->hasFuelLimit | vm->debugFlags) != 0u || ics == NULL || fp + 1 >= vm->frameEnd, 0)) {
+    if (__builtin_expect((vm->hasFuelLimit | vm->debugFlags) != 0u || ics == NULL, 0)) {
         CH_TC_TAIL(ch_tc_call_method_slow);
     }
     const uint8_t dst = A_OF(w);
     const uint8_t reg = B_OF(w);
     const uint64_t thisVal = regs[reg];
-    if (__builtin_expect(!ch_is_object(thisVal), 0)) CH_TC_TAIL(ch_tc_call_method_slow);
-    const uint32_t off = ch_as_ptr(thisVal);
-    if (__builtin_expect(off == 0u, 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+    CH_TC_OBJECT_OFF(off, thisVal, CH_TC_TAIL(ch_tc_call_method_slow))
     ChObjectCell oc;
     memcpy(&oc, cage + off, sizeof(oc));
     if (__builtin_expect(oc.header.kind != CH_CELL_OBJECT, 0)) CH_TC_TAIL(ch_tc_call_method_slow);
@@ -4833,6 +4874,26 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_leaf(CH_TC_PARAM
         default:
             CH_TC_TAIL(ch_tc_call_method_slow);
     }
+}
+
+/* Monomorphic direct leaf getter (`return this.x`) without the 15-way switch in ch_tc_x_call_method_leaf. */
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_leaf_prop(CH_TC_PARAMS) {
+    if (__builtin_expect((vm->hasFuelLimit | vm->debugFlags) != 0u || ics == NULL, 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    const uint64_t thisVal = regs[B_OF(w)];
+    CH_TC_OBJECT_OFF(off, thisVal, CH_TC_TAIL(ch_tc_call_method_slow))
+    const ChPicEntry *const e = &ics[ip[0] >> 16].entries[0];
+    ChObjectCell oc;
+    memcpy(&oc, cage + off, sizeof(oc));
+    if (__builtin_expect(!((oc.header.kind == CH_CELL_OBJECT) & (e->shapeId == oc.header.extra) &
+                           (e->aux == oc.proto) &
+                           (e->kindEpoch == ((vm->picEpoch << 8) | CH_PIC_PROTO_LEAF_PROP))), 0)) {
+        CH_TC_TAIL(ch_tc_x_call_method_leaf);
+    }
+    uint32_t sv;
+    memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, 4);
+    CH_TC_SET_SV_DISPATCH(A_OF(w), sv, 1);
 }
 
 /* Spill-free quickened async helper calls (__ch_await_then / __ch_async_promise / __ch_async_resolve). */
@@ -6058,17 +6119,133 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_upval_load_cell(CH_TC_PARAMS
     memcpy(&sv, cage + fp->closure + sizeof(ChClosureCell) + (size_t)B_OF(w) * 4u, 4);
     if (__builtin_expect((sv & CH_STAG_MASK) == CH_STAG_CELL, 1)) {
         const uint32_t cellOff = sv ^ CH_STAG_CELL;
-        regs[A_OF(w)] = CH_PTAG_CELL | (uint64_t)cellOff;
         uint32_t csv;
         memcpy(&csv, cage + cellOff + offsetof(ChUpvalCell, slot), 4);
         if (__builtin_expect(csv != CH_SV_EMPTY, 1)) {
-            w = ip[0];
-            CH_TC_SET_SV_DISPATCH(A_OF(w), csv, 1);
+            const uint32_t w2 = ip[0];
+            if (__builtin_expect(A_OF(w) != A_OF(w2), 0)) regs[A_OF(w)] = CH_PTAG_CELL | (uint64_t)cellOff;
+            CH_TC_SET_UPVAL_SV_DISPATCH(A_OF(w2), csv, 1);
         }
+        regs[A_OF(w)] = CH_PTAG_CELL | (uint64_t)cellOff;
         CH_TC_DISPATCH();
     }
-    regs[A_OF(w)] = ch_unpack_sv(cage, sv);
-    CH_TC_DISPATCH();
+    CH_TC_SET_UPVAL_SV_DISPATCH(A_OF(w), sv, 0);
+}
+
+/* Cold tail-callee for ch_tc_x_upval[_cell]_strict_jmp when both operands are equal-length/first-byte
+ * strings or BigInt cells, keeping the hot handlers 100% leaf / spill-free. */
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_x_upval_strict_jmp_slow(CH_TC_PARAMS) {
+    const uint32_t w2 = ip[0];
+    const uint32_t w3 = ip[1];
+    const uint64_t lb = regs[B_OF(w2)];
+    const uint64_t rb = regs[C_OF(w2)];
+    int eq = 0;
+    if (ch_is_string(lb) && ch_is_string(rb)) eq = ch_str_eq_fast(cage, lb, rb);
+    else if (ch_is_cell(lb) && ch_is_cell(rb)) eq = ch_bigint_eq_fast(cage, lb, rb);
+    const int cond = eq ^ (OP_OF(w2) == CH_OP_STRICT_NEQ);
+    regs[A_OF(w2)] = CH_ETAG_FALSE + (uint64_t)cond;
+    if (cond == (OP_OF(w3) == CH_OP_JMP_TRUE)) {
+        const int16_t off = SBX_OF(w3);
+        if (__builtin_expect(off < 0 && (vm->hasFuelLimit | vm->debugFlags), 0)) {
+            ip++;
+            CH_TC_DISPATCH();
+        }
+        ip += off + 2;
+        CH_TC_DISPATCH_OWN();
+    }
+    ip += 2;
+    CH_TC_DISPATCH_OWN();
+}
+
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_upval_strict_jmp(CH_TC_PARAMS) {
+    uint32_t sv;
+    memcpy(&sv, cage + fp->closure + sizeof(ChClosureCell) + (size_t)B_OF(w) * 4u, 4);
+    const uint64_t kv = ch_unpack_sv_hot(cage, sv);
+    regs[A_OF(w)] = kv;
+    const uint32_t w2 = ip[0];
+    const uint32_t w3 = ip[1];
+    const uint32_t xr = (B_OF(w2) == A_OF(w)) ? C_OF(w2) : B_OF(w2);
+    const uint64_t xv = regs[xr];
+    int eq;
+    if (__builtin_expect(kv >= CH_FIRST_TAG_BITS, 1)) {
+        if (xv == kv) {
+            eq = 1;
+        } else if (ch_tc_strings_differ(cage, xv, kv)) {
+            eq = 0;
+        } else if (__builtin_expect((ch_is_string(xv) && ch_is_string(kv)) ||
+                                    (ch_is_cell(xv) && ch_is_cell(kv) && ch_as_ptr(kv) != 0u &&
+                                     cage[ch_as_ptr(kv)] == CH_CELL_BIGINT), 0)) {
+            CH_TC_TAIL(ch_tc_x_upval_strict_jmp_slow);
+        } else {
+            eq = 0;
+        }
+    } else {
+        eq = ch_is_number(xv) && (ch_u64_to_f64(xv) == ch_u64_to_f64(kv));
+    }
+    const int cond = eq ^ (OP_OF(w2) == CH_OP_STRICT_NEQ);
+    regs[A_OF(w2)] = CH_ETAG_FALSE + (uint64_t)cond;
+    if (cond == (OP_OF(w3) == CH_OP_JMP_TRUE)) {
+        const int16_t off = SBX_OF(w3);
+        if (__builtin_expect(off < 0 && (vm->hasFuelLimit | vm->debugFlags), 0)) {
+            ip++;
+            CH_TC_DISPATCH();
+        }
+        ip += off + 2;
+        CH_TC_DISPATCH_OWN();
+    }
+    ip += 2;
+    CH_TC_DISPATCH_OWN();
+}
+
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_upval_cell_strict_jmp(CH_TC_PARAMS) {
+    uint32_t sv;
+    memcpy(&sv, cage + fp->closure + sizeof(ChClosureCell) + (size_t)B_OF(w) * 4u, 4);
+    if (__builtin_expect((sv & CH_STAG_MASK) != CH_STAG_CELL, 0)) CH_TC_TAIL(ch_tc_x_upval_load_cell);
+    const uint32_t cellOff = sv ^ CH_STAG_CELL;
+    uint32_t csv;
+    memcpy(&csv, cage + cellOff + offsetof(ChUpvalCell, slot), 4);
+    if (__builtin_expect(csv == CH_SV_EMPTY, 0)) {
+        regs[A_OF(w)] = CH_PTAG_CELL | (uint64_t)cellOff;
+        CH_TC_DISPATCH();
+    }
+    const uint32_t wlc = ip[0];
+    const uint64_t kv = ch_unpack_sv_hot(cage, csv);
+    if (A_OF(w) != A_OF(wlc)) regs[A_OF(w)] = CH_PTAG_CELL | (uint64_t)cellOff;
+    regs[A_OF(wlc)] = kv;
+    const uint32_t w2 = ip[1];
+    const uint32_t w3 = ip[2];
+    const uint32_t xr = (B_OF(w2) == A_OF(wlc)) ? C_OF(w2) : B_OF(w2);
+    const uint64_t xv = regs[xr];
+    int eq;
+    if (__builtin_expect(kv >= CH_FIRST_TAG_BITS, 1)) {
+        if (xv == kv) {
+            eq = 1;
+        } else if (ch_tc_strings_differ(cage, xv, kv)) {
+            eq = 0;
+        } else if (__builtin_expect((ch_is_string(xv) && ch_is_string(kv)) ||
+                                    (ch_is_cell(xv) && ch_is_cell(kv) && ch_as_ptr(kv) != 0u &&
+                                     cage[ch_as_ptr(kv)] == CH_CELL_BIGINT), 0)) {
+            ip++;
+            CH_TC_TAIL(ch_tc_x_upval_strict_jmp_slow);
+        } else {
+            eq = 0;
+        }
+    } else {
+        eq = ch_is_number(xv) && (ch_u64_to_f64(xv) == ch_u64_to_f64(kv));
+    }
+    const int cond = eq ^ (OP_OF(w2) == CH_OP_STRICT_NEQ);
+    regs[A_OF(w2)] = CH_ETAG_FALSE + (uint64_t)cond;
+    if (cond == (OP_OF(w3) == CH_OP_JMP_TRUE)) {
+        const int16_t off = SBX_OF(w3);
+        if (__builtin_expect(off < 0 && (vm->hasFuelLimit | vm->debugFlags), 0)) {
+            ip += 2;
+            CH_TC_DISPATCH();
+        }
+        ip += off + 3;
+        CH_TC_DISPATCH_OWN();
+    }
+    ip += 3;
+    CH_TC_DISPATCH_OWN();
 }
 
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_upval_get_elem(CH_TC_PARAMS) {
@@ -8056,6 +8233,9 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_this_call_method(CH_TC_PARAM
     if (__builtin_expect(OP_OF(w) == CH_XOP_CALL_METHOD_LEAF, 1)) {
         CH_TC_TAIL(ch_tc_x_call_method_leaf);
     }
+    if (OP_OF(w) == CH_XOP_CALL_METHOD_LEAF_PROP) {
+        CH_TC_TAIL(ch_tc_x_call_method_leaf_prop);
+    }
     if (__builtin_expect(OP_OF(w) == CH_OP_CALL_METHOD, 1)) {
         CH_TC_TAIL(ch_tc_call_method);
     }
@@ -8276,6 +8456,8 @@ static const ChTcHandler ch_tc_dispatch[CH_XOP_COUNT] = {
     [CH_XOP_KI_STRICT_EQ_JT] = ch_tc_x_ki_strict_eq_jt,
     [CH_XOP_UPVAL_LOAD_CELL] = ch_tc_x_upval_load_cell,
     [CH_XOP_UPVAL_STORE_CELL] = ch_tc_x_upval_store_cell,
+    [CH_XOP_UPVAL_STRICT_JMP] = ch_tc_x_upval_strict_jmp,
+    [CH_XOP_UPVAL_CELL_STRICT_JMP] = ch_tc_x_upval_cell_strict_jmp,
     [CH_XOP_UPVAL_GET_ELEM] = ch_tc_x_upval_get_elem,
     [CH_XOP_UPVAL_SET_ELEM] = ch_tc_x_upval_set_elem,
     [CH_XOP_IMM_STRICT_JMP] = ch_tc_x_imm_strict_jmp,
@@ -8313,6 +8495,7 @@ static const ChTcHandler ch_tc_dispatch[CH_XOP_COUNT] = {
     [CH_XOP_CALL_METHOD_WEAKMAP_SET] = ch_tc_x_call_method_weakmap_set,
     [CH_XOP_CALL_METHOD_STATIC] = ch_tc_x_call_method_static,
     [CH_XOP_CALL_METHOD_LEAF] = ch_tc_x_call_method_leaf,
+    [CH_XOP_CALL_METHOD_LEAF_PROP] = ch_tc_x_call_method_leaf_prop,
     [CH_XOP_CALL_METHOD_POLY] = ch_tc_x_call_method_poly,
     [CH_XOP_CALL_BUILTIN] = ch_tc_x_call_builtin,
     [CH_XOP_CALL_ASYNC] = ch_tc_x_call_async,

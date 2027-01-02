@@ -633,11 +633,17 @@ public final class JSCompiler {
             return spillSlots[local.name]
         }
 
+        /// True when `local` lives directly in its own register `local.reg` (neither boxed nor spilled).
+        func isDirectReg(_ local: Local) -> Bool {
+            !local.isBoxed && spillSlot(of: local) == nil
+        }
+
         /// Declares `name` as a spilled binding if `planSpill` chose it, and returns whether it did.
         @inline(never)
         func addSpilledLocal(_ name: String) -> Bool {
             guard let envReg, spillSlots[name] != nil, lookupLocal(name) == nil else { return false }
-            addLocal(.init(name: name, reg: envReg, isBoxed: true, isConst: false, declKind: .varKind, depth: 0))
+            let boxed = shouldBox(name) || trackDebugLocals
+            addLocal(.init(name: name, reg: envReg, isBoxed: boxed, isConst: false, declKind: .varKind, depth: 0))
             return true
         }
         var loopStack: [LoopPatch] = []
@@ -1371,6 +1377,7 @@ public final class JSCompiler {
         paramNames: Set<String> = [],
         selfBoundVars: Set<String> = [],
         allowAfterLastWriteUnboxing: Bool = false,
+        allowTwoPhaseHoistFuncs: Bool = false,
         summaries: NestedNameSummaries, usesSummaries: Bool
     ) -> (captured: Set<String>, nested: Set<String>) {
         var nestedIdents: Set<String> = []
@@ -1780,16 +1787,17 @@ public final class JSCompiler {
         }
         var seenTopFuncDecls: Set<String> = []
         // 1. Pre-scan direct top-level hoisted function declarations in exact hoisting order.
-        // A top-level `funcDecl` that is declared once, does not shadow a parameter, and is not
-        // referenced by itself or any earlier hoisted function (nor reassigned anywhere) is
-        // already initialized before every closure that captures it, so it needs no UpvalCell.
+        // With two-phase hoisting (all direct `funcDecl` closures allocated before any upvalues
+        // are populated), a top-level `funcDecl` that is declared once, does not shadow a parameter,
+        // and is not reassigned elsewhere is initialized before every closure captures it, even for
+        // self-recursive or mutually recursive functions, so it needs no UpvalCell.
         for s in stmts {
             if case .funcDecl(let fname, let params, _, let restParam, let body, _, _, _, _, _) = s {
                 scanNestedFunction(params: params, restParam: restParam, body: body, skipSelfBoundName: nil)
                 let canUnbox = !hasParamSplit
                     && !paramNames.contains(fname)
                     && seenTopFuncDecls.insert(fname).inserted
-                    && !nestedIdents.contains(fname)
+                    && (allowTwoPhaseHoistFuncs || !nestedIdents.contains(fname))
                 if !canUnbox {
                     mutatedIdents.insert(fname)
                 }
@@ -3324,6 +3332,7 @@ public final class JSCompiler {
         }
         let canUnboxCaptures = !isTopLevel && evalContext == nil && !hasDescendantEval
             && !debugEvalWriteback && !emitDebugLocals && !hasNonSimpleParams
+        let canTwoPhaseHoistFuncs = canUnboxCaptures && stepKind == nil
         let selfBoundVars: Set<String> = canUnboxCaptures
             ? Self.findSelfBoundVarFuncs(in: body, paramNames: allParamNames)
             : []
@@ -3333,6 +3342,7 @@ public final class JSCompiler {
             paramNames: allParamNames,
             selfBoundVars: selfBoundVars,
             allowAfterLastWriteUnboxing: canUnboxCaptures,
+            allowTwoPhaseHoistFuncs: canTwoPhaseHoistFuncs,
             summaries: nestedNameSummaries, usesSummaries: depth >= Self.summaryDepth
         )
         let fb = FuncBuilder(
@@ -3737,11 +3747,7 @@ public final class JSCompiler {
         }
 
         // Emit hoisted function declarations before executable statements
-        for stmt in body {
-            if case .funcDecl = stmt {
-                try emitStmt(stmt, fb: fb)
-            }
-        }
+        try emitHoistedFuncDecls(in: body, twoPhase: canTwoPhaseHoistFuncs, fb: fb)
 
         if !isTopLevel, evalContext == nil, !isArrow || stepKind != nil, !isDerivedCtor,
            fb.cachedThisReg == nil, !fb.isEvalDerivedCtorInScope(),
@@ -3875,6 +3881,86 @@ public final class JSCompiler {
         return fnId
     }
 
+    /// Emits direct body `funcDecl` statements. When `twoPhase` is true, allocates every closure
+    /// cell and binds its local first, then populates all closure upvalues so self-recursive and
+    /// mutually recursive hoisted functions capture each other by value without `ChUpvalCell`s.
+    @inline(never)
+    private func emitHoistedFuncDecls(in body: [Stmt], twoPhase: Bool, fb: FuncBuilder) throws {
+        guard twoPhase else {
+            for stmt in body {
+                if case .funcDecl = stmt {
+                    try emitStmt(stmt, fb: fb)
+                }
+            }
+            return
+        }
+        var lastIdxByName: [String: Int] = [:]
+        for (idx, stmt) in body.enumerated() {
+            if case .funcDecl(let name, _, _, _, _, _, _, _, _, _) = stmt {
+                lastIdxByName[name] = idx
+            }
+        }
+        guard !lastIdxByName.isEmpty else { return }
+
+        var pending: [(fnId: Int, local: FuncBuilder.Local)] = []
+        pending.reserveCapacity(lastIdxByName.count)
+        for (idx, stmt) in body.enumerated() {
+            guard case .funcDecl(let name, let params, let formalLength, let restParam, let fbody, let isNonConstructor, let hasNonSimpleParams, let generatorKind, let typeHints, let source) = stmt else {
+                continue
+            }
+            if fb.isStrict && (name == "eval" || name == "arguments") {
+                throw CompileError.codegenError("SyntaxError: Unexpected eval or arguments in strict mode")
+            }
+            let fnDisplayName = name.hasPrefix("__ch_def") ? "default" : name
+            let fnId = try compileFunction(
+                name: fnDisplayName,
+                params: params,
+                formalLength: formalLength,
+                restParam: restParam,
+                body: fbody,
+                parent: fb,
+                isTopLevel: false,
+                isNonConstructor: isNonConstructor,
+                hasNonSimpleParams: hasNonSimpleParams,
+                generatorKind: generatorKind,
+                homeObjectExpr: name.hasPrefix("$ch_") ? fb.homeObjectExpr : nil,
+                source: source,
+                typeHints: typeHints
+            )
+            let savedReg = fb.nextReg
+            if lastIdxByName[name] == idx, let local = fb.lookupLocal(name) {
+                if fb.isDirectReg(local) {
+                    try emitClosureCell(fnId: fnId, into: local.reg, fb: fb)
+                } else {
+                    let clReg = try fb.allocReg()
+                    try emitClosureCell(fnId: fnId, into: clReg, fb: fb)
+                    try emitStoreLocal(local, from: clReg, fb: fb)
+                    fb.nextReg = savedReg
+                }
+                pending.append((fnId: fnId, local: local))
+            } else {
+                let clReg = try fb.allocReg()
+                try emitNewClosure(fnId: fnId, into: clReg, fb: fb)
+                if let local = fb.lookupLocal(name) {
+                    try emitStoreLocal(local, from: clReg, fb: fb)
+                }
+                fb.nextReg = savedReg
+            }
+        }
+        for (fnId, local) in pending {
+            guard let upvals = upvalueTables[fnId], !upvals.isEmpty else { continue }
+            if fb.isDirectReg(local) {
+                try emitClosureUpvalues(fnId: fnId, closure: local.reg, fb: fb)
+            } else {
+                let savedReg = fb.nextReg
+                let clReg = try fb.allocReg()
+                try emitLoadLocal(local, into: clReg, fb: fb)
+                try emitClosureUpvalues(fnId: fnId, closure: clReg, fb: fb)
+                fb.nextReg = savedReg
+            }
+        }
+    }
+
     /// Declares the bindings of a function body's own function declarations, before any statement
     /// runs. It is out of line to keep the frame of `compileFunction`, which recurses through nested
     /// functions, small.
@@ -3949,8 +4035,13 @@ public final class JSCompiler {
         fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: undefReg, b: 0))
         fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: emptyReg, b: 4))
         for (slot, name) in spilled.enumerated() {
-            fb.emit(Insn.abc(CH_OP_NEW_CELL, a: cellReg, b: uninitialized.contains(name) ? emptyReg : undefReg))
-            fb.emit(Insn.abc(CH_OP_ARRAY_PUSH, a: envReg, b: cellReg))
+            if fb.shouldBox(name) || fb.trackDebugLocals {
+                fb.emit(Insn.abc(CH_OP_NEW_CELL, a: cellReg, b: uninitialized.contains(name) ? emptyReg : undefReg))
+                fb.emit(Insn.abc(CH_OP_ARRAY_PUSH, a: envReg, b: cellReg))
+            } else {
+                // Keep the environment array hole-free PACKED_SV; unboxed TDZ reads are caught at compile time.
+                fb.emit(Insn.abc(CH_OP_ARRAY_PUSH, a: envReg, b: undefReg))
+            }
             fb.spillSlots[name] = slot
         }
         fb.nextReg = undefReg
@@ -3991,7 +4082,8 @@ public final class JSCompiler {
         for (name, kind) in decls {
             if fb.lookupLocalIndexAtCurrentDepth(name) != nil { continue }
             if let envReg = fb.envReg, fb.scopeDepth == 0, fb.spillSlots[name] != nil {
-                fb.addLocal(.init(name: name, reg: envReg, isBoxed: true, isConst: kind.isConstLike, declKind: kind, depth: 0, isUninitialized: true))
+                let boxed = boxesAll || fb.shouldBox(name) || fb.trackDebugLocals
+                fb.addLocal(.init(name: name, reg: envReg, isBoxed: boxed, isConst: kind.isConstLike, declKind: kind, depth: 0, isUninitialized: true))
                 continue
             }
             let r = try fb.allocReg()
@@ -4217,7 +4309,7 @@ public final class JSCompiler {
         }
         if case .update(_, let isInc, .identifier(let name)) = e,
            !fb.needsWithLookup(name), !fb.needsEvarLookup(name),
-           let local = fb.lookupLocal(name), !local.isBoxed, !local.isConst, !local.isUninitialized,
+           let local = fb.lookupLocal(name), fb.isDirectReg(local), !local.isConst, !local.isUninitialized,
            !(fb.isStrict && (name == "eval" || name == "arguments")) {
             fb.emit(Insn.abc(isInc ? CH_OP_INC_REG : CH_OP_DEC_REG, a: local.reg))
             fb.nextReg = savedReg
@@ -4231,7 +4323,7 @@ public final class JSCompiler {
         }
         if case .assign(.identifier(let name), let op, let rhs) = e,
            !fb.needsWithLookup(name), !fb.needsEvarLookup(name),
-           let local = fb.lookupLocal(name), !local.isBoxed, !local.isConst, !local.isUninitialized,
+           let local = fb.lookupLocal(name), fb.isDirectReg(local), !local.isConst, !local.isUninitialized,
            !(fb.isStrict && (name == "eval" || name == "arguments")),
            op != .andAssign && op != .orAssign && op != .nullishAssign {
             if op == .assign && canEmitIntoLocal(name, rhs, fb: fb) {
@@ -4678,11 +4770,7 @@ public final class JSCompiler {
                 fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 3, b: clReg))
                 fb.emit(Insn.abc(CH_OP_CALL, a: tmp, b: base, c: 3))
             } else if let local = fb.lookupLocal(name) {
-                if local.isBoxed {
-                    try emitStoreBoxedLocal(local, from: clReg, fb: fb)
-                } else {
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: local.reg, b: clReg))
-                }
+                try emitStoreLocal(local, from: clReg, fb: fb)
             } else if fb.sharedParams.contains(name) {
                 try emitStore(target: .identifier(name), valueReg: clReg, fb: fb)
             }
@@ -4706,11 +4794,7 @@ public final class JSCompiler {
                 fb.nextReg = savedReg
             } else if let idx = fb.lookupLocalIndexAtCurrentDepth(name), fb.locals[idx].isUninitialized {
                 let local = fb.locals[idx]
-                if local.isBoxed {
-                    try emitStoreBoxedLocal(local, from: ctorReg, fb: fb)
-                } else if local.reg != ctorReg {
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: local.reg, b: ctorReg))
-                }
+                try emitStoreLocal(local, from: ctorReg, fb: fb)
                 fb.locals[idx].isUninitialized = false
                 fb.nextReg = savedReg
             } else {
@@ -5281,17 +5365,15 @@ public final class JSCompiler {
         if let local = fb.lookupLocal(name) {
             if local.isUninitialized {
                 try emitExpr(.call(.identifier("__ch_tdz_err"), [.string(name)]), into: dst, fb: fb)
-            } else if local.isBoxed {
-                try emitLoadBoxedLocal(local, into: dst, fb: fb)
-            } else if local.reg != dst {
-                fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: local.reg))
+            } else {
+                try emitLoadLocal(local, into: dst, fb: fb)
             }
         } else if let uv = fb.resolveUpvalue(name) {
             // Each new name goes through all functions around this one, so stop at the first name that does not fit.
             // @ref LLP 0007#time-for-nested-code -- a function with too many captured variables must end early
             try checkOperands(fb)
             if uv.isBoxed {
-                let cellReg = try fb.allocReg()
+                let cellReg = (fb.tryStack.isEmpty && !fb.trackDebugLocals) ? dst : try fb.allocReg()
                 fb.emit(Insn.abc(CH_OP_GET_UPVAL, a: cellReg, b: uv.index))
                 fb.emit(Insn.abc(CH_OP_LOAD_CELL, a: dst, b: cellReg))
                 fb.nextReg = savedReg
@@ -5377,6 +5459,44 @@ public final class JSCompiler {
     // The boxed local accessors below stay out of line: the emitters that call them recurse deeply,
     // and in debug builds every statement they contain makes each recursion level's frame bigger.
 
+    /// Loads a spilled binding slot from the function's environment array into `dst`.
+    @inline(never)
+    private func emitLoadEnvSlot(slot: Int, into dst: UInt8, fb: FuncBuilder) throws {
+        guard let envReg = fb.envReg, slot <= Int(Int16.max) else {
+            throw CompileError.codegenError("Register overflow in function '\(fb.name)'")
+        }
+        let mark = fb.nextReg
+        let idx = try fb.allocReg()
+        fb.emit(Insn.asbx(CH_OP_LOAD_INT, a: idx, sbx: Int16(slot)))
+        fb.emit(Insn.abc(CH_OP_GET_ELEM, a: dst, b: envReg, c: idx))
+        fb.nextReg = mark
+    }
+
+    /// Stores `src` into an unboxed spilled binding slot of the function's environment array.
+    @inline(never)
+    private func emitStoreEnvSlot(slot: Int, from src: UInt8, fb: FuncBuilder) throws {
+        guard let envReg = fb.envReg, slot <= Int(Int16.max) else {
+            throw CompileError.codegenError("Register overflow in function '\(fb.name)'")
+        }
+        let mark = fb.nextReg
+        let idx = try fb.allocReg()
+        fb.emit(Insn.asbx(CH_OP_LOAD_INT, a: idx, sbx: Int16(slot)))
+        fb.emit(Insn.abc(CH_OP_SET_ELEM, a: envReg, b: idx, c: src))
+        fb.nextReg = mark
+    }
+
+    /// Copies the local `local` into `dst`, whether direct, spilled, or boxed.
+    @inline(never)
+    private func emitLoadLocal(_ local: FuncBuilder.Local, into dst: UInt8, fb: FuncBuilder) throws {
+        if local.isBoxed {
+            try emitLoadBoxedLocal(local, into: dst, fb: fb)
+        } else if let slot = fb.spillSlot(of: local) {
+            try emitLoadEnvSlot(slot: slot, into: dst, fb: fb)
+        } else if local.reg != dst {
+            fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: local.reg))
+        }
+    }
+
     /// Emits `LOAD_CELL dst` from the cell of the boxed local `local`.
     @inline(never)
     private func emitLoadBoxedLocal(_ local: FuncBuilder.Local, into dst: UInt8, fb: FuncBuilder) throws {
@@ -5385,11 +5505,13 @@ public final class JSCompiler {
         fb.nextReg = mark
     }
 
-    /// Copies `src` into the local `local`, boxed or not.
+    /// Copies `src` into the local `local`, whether direct, spilled, or boxed.
     @inline(never)
-    private func emitStoreLocal(_ local: FuncBuilder.Local, from src: UInt8, fb: FuncBuilder) throws {
+    private func emitStoreLocal(_ local: FuncBuilder.Local, from src: UInt8, checkTdz: Bool = false, fb: FuncBuilder) throws {
         if local.isBoxed {
-            try emitStoreBoxedLocal(local, from: src, fb: fb)
+            try emitStoreBoxedLocal(local, from: src, checkTdz: checkTdz, fb: fb)
+        } else if let slot = fb.spillSlot(of: local) {
+            try emitStoreEnvSlot(slot: slot, from: src, fb: fb)
         } else if local.reg != src {
             fb.emit(Insn.abc(CH_OP_MOVE, a: local.reg, b: src))
         }
@@ -6339,13 +6461,13 @@ public final class JSCompiler {
         }
         if allowDirectLocal, case .identifier(let name) = expr,
            !fb.needsWithLookup(name), !fb.needsEvarLookup(name),
-           let local = fb.lookupLocal(name), !local.isBoxed, !local.isUninitialized {
+           let local = fb.lookupLocal(name), fb.isDirectReg(local), !local.isUninitialized {
             return local.reg
         }
         if allowDirectLocal, case .update(true, let isIncrement, .identifier(let name)) = expr,
            !fb.needsWithLookup(name), !fb.needsEvarLookup(name),
            !(fb.isStrict && (name == "eval" || name == "arguments")),
-           let local = fb.lookupLocal(name), !local.isBoxed, !local.isConst, !local.isUninitialized {
+           let local = fb.lookupLocal(name), fb.isDirectReg(local), !local.isConst, !local.isUninitialized {
             fb.emit(Insn.abc(isIncrement ? CH_OP_INC_REG : CH_OP_DEC_REG, a: local.reg))
             return local.reg
         }
@@ -6483,11 +6605,7 @@ public final class JSCompiler {
 
         case .undefined:
             if let local = fb.lookupLocal("undefined") {
-                if local.isBoxed {
-                    try emitLoadBoxedLocal(local, into: dst, fb: fb)
-                } else if local.reg != dst {
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: local.reg))
-                }
+                try emitLoadLocal(local, into: dst, fb: fb)
             } else if let uv = fb.resolveUpvalue("undefined") {
                 if uv.isBoxed {
                     let cellReg = try fb.allocReg()
@@ -6862,7 +6980,7 @@ public final class JSCompiler {
                 }
             } else if let local = fb.lookupLocal(name) {
                 if let initExpr {
-                    if local.isBoxed || !canEmitIntoLocal(name, initExpr, fb: fb) {
+                    if !fb.isDirectReg(local) || !canEmitIntoLocal(name, initExpr, fb: fb) {
                         let tmp = try fb.allocReg()
                         try emitExprForLocalBinding(name: name, expr: initExpr, into: tmp, fb: fb)
                         try emitStoreLocal(local, from: tmp, fb: fb)
@@ -6911,17 +7029,18 @@ public final class JSCompiler {
             fb.nextReg = savedReg
         } else if let idx = fb.lookupLocalIndexAtCurrentDepth(name), fb.locals[idx].isUninitialized {
             let local = fb.locals[idx]
-            let valReg = local.isBoxed ? try fb.allocReg() : local.reg
+            let direct = fb.isDirectReg(local)
+            let valReg = direct ? local.reg : try fb.allocReg()
             if let initExpr {
                 try emitExprForLocalBinding(name: name, expr: initExpr, into: valReg, fb: fb)
             } else {
                 fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: valReg, b: 0))
             }
-            if local.isBoxed {
-                try emitStoreBoxedLocal(local, from: valReg, fb: fb)
+            if !direct {
+                try emitStoreLocal(local, from: valReg, fb: fb)
             }
             fb.locals[idx].isUninitialized = false
-            if kind == .constKind && !local.isBoxed {
+            if kind == .constKind && direct {
                 if let initExpr {
                     fb.locals[idx].isKnownPrimitive = Self.isGuaranteedPrimitiveExpr(initExpr, fb: fb)
                 } else {
@@ -7671,7 +7790,7 @@ public final class JSCompiler {
                         try emitExpr(.call(.identifier("__ch_typeof_global"), [.string(name)]), into: dst, fb: fb)
                     }
                     fb.patchJump(at: jDone, target: fb.code.count)
-                } else if let local = fb.lookupLocal(name), !local.isBoxed, !local.isUninitialized {
+                } else if let local = fb.lookupLocal(name), fb.isDirectReg(local), !local.isUninitialized {
                     fb.emit(Insn.abc(CH_OP_TYPEOF, a: dst, b: local.reg))
                 } else if fb.lookupLocal(name) != nil || fb.resolveUpvalue(name) != nil {
                     let valReg = try fb.allocReg()
@@ -9043,7 +9162,7 @@ public final class JSCompiler {
         // Fast path for an unboxed non-const local register.
         if case .identifier(let name) = target,
            !fb.needsWithLookup(name), !fb.needsEvarLookup(name),
-           let local = fb.lookupLocal(name), !local.isBoxed, !local.isConst, !local.isUninitialized {
+           let local = fb.lookupLocal(name), fb.isDirectReg(local), !local.isConst, !local.isUninitialized {
             if isPrefix || resultUnused {
                 fb.emit(Insn.abc(op, a: local.reg))
                 if !resultUnused && dst != local.reg {
@@ -9195,11 +9314,7 @@ public final class JSCompiler {
                         fb.emit(Insn.abc(CH_OP_THROW, a: errReg))
                         return
                     }
-                    if local.isBoxed {
-                        try emitStoreBoxedLocal(local, from: valueReg, checkTdz: !allowConstInit && local.declKind.isLexical, fb: fb)
-                    } else if local.reg != valueReg {
-                        fb.emit(Insn.abc(CH_OP_MOVE, a: local.reg, b: valueReg))
-                    }
+                    try emitStoreLocal(local, from: valueReg, checkTdz: !allowConstInit && local.declKind.isLexical, fb: fb)
                 } else if let uv = fb.resolveUpvalue(name) {
                     try checkOperands(fb)
                     if uv.isConst && !allowConstInit {

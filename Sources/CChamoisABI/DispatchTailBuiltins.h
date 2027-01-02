@@ -43,24 +43,31 @@ static const ChTcHandler ch_tc_bm_table[256];
     CH_MUSTTAIL return ch_tc_bm_table[(_fh >> 16) & 0xffu](CH_TC_ARGS); \
 } while (0)
 
-/* ch_interp_get_builtin_method_off for all entries of the cache. An entry that has the method becomes
- * the first one: `Math` and other built-in objects can get a new shape after the site filled its first
- * entry, and only the first entry has the fast path.
- * An own inline entry is correct in all epochs, because its shape has the slot. So the slow path would
- * never fill it again after a new epoch: it gets the current epoch here. */
+/* Probes all 4 entries of the cache for a builtin method without swapping live polymorphic entries.
+ * Only promotes a hit to entries[0] when entries[0] is stale (different epoch) or when both entries
+ * are CH_PIC_OWN_INLINE (e.g. `Math` after a lazy property transition, where the old shape is dead).
+ * An own inline entry is correct in all epochs, because its shape has the slot, so it gets the
+ * current epoch here. */
 static CH_NOINLINE int ch_tc_builtin_method_off_any(const ChVmState *vm, const uint8_t *cage, uint64_t recv, ChPic4 *ic, uint32_t *outFnOff) {
-    const uint32_t own = (vm->picEpoch << 8) | CH_PIC_OWN_INLINE;
+    const uint32_t epoch = vm->picEpoch;
+    const uint32_t own = (epoch << 8) | CH_PIC_OWN_INLINE;
     if ((ic->entries[0].kindEpoch & 0xffu) == CH_PIC_OWN_INLINE) ic->entries[0].kindEpoch = own;
-    if (ch_interp_get_builtin_method_off(vm, cage, vm->picEpoch, recv, ic, outFnOff)) return 1;
+    if (ch_interp_get_builtin_method_off_entry(vm, cage, epoch, recv, &ic->entries[0], outFnOff)) return 1;
+    const uint32_t ke0 = ic->entries[0].kindEpoch;
+    const int e0Stale = ((ke0 >> 8) != epoch);
+    const int e0Own = ((ke0 & 0xffu) == CH_PIC_OWN_INLINE);
     for (uint32_t i = 1u; i < 4u; i++) {
-        const ChPicEntry first = ic->entries[0];
-        if ((ic->entries[i].kindEpoch & 0xffu) == CH_PIC_EMPTY) return 0;
-        ic->entries[0] = ic->entries[i];
-        ic->entries[i] = first;
-        if ((ic->entries[0].kindEpoch & 0xffu) == CH_PIC_OWN_INLINE) ic->entries[0].kindEpoch = own;
-        if (ch_interp_get_builtin_method_off(vm, cage, vm->picEpoch, recv, ic, outFnOff)) return 1;
-        ic->entries[i] = ic->entries[0];
-        ic->entries[0] = first;
+        const uint32_t ki = ic->entries[i].kindEpoch & 0xffu;
+        if (ki == CH_PIC_EMPTY) return 0;
+        if (ki == CH_PIC_OWN_INLINE) ic->entries[i].kindEpoch = own;
+        if (ch_interp_get_builtin_method_off_entry(vm, cage, epoch, recv, &ic->entries[i], outFnOff)) {
+            if (e0Stale || (e0Own && ki == CH_PIC_OWN_INLINE)) {
+                const ChPicEntry tmp = ic->entries[0];
+                ic->entries[0] = ic->entries[i];
+                ic->entries[i] = tmp;
+            }
+            return 1;
+        }
     }
     return 0;
 }
@@ -72,6 +79,61 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_x_call_method_builtin_general(
         CH_TC_TAIL(ch_tc_call_method_slow);
     }
     CH_TC_BM_ENTER(fnOff);
+}
+
+/* Function.prototype methods (call, apply, bind) on closures and native functions, out-of-line from
+ * ch_tc_x_call_method_builtin so the common Array/String/Object/RegExp dispatch tree stays compact. */
+static CH_NOINLINE CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_builtin_fn_proto(CH_TC_PARAMS) {
+    const uint64_t recv = CH_TC_BM_THIS;
+    const ChPicEntry *const e0 = &ics[ip[0] >> 16].entries[0];
+    const uint32_t kind = e0->kindEpoch & 0xffu;
+    const uint32_t holder = vm->functionProto;
+    if (__builtin_expect(holder == 0u, 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+    if (kind == CH_PIC_CLOSURE_PROTO_INLINE) {
+        const uint32_t off = ch_as_ptr(recv);
+        if (__builtin_expect(!ch_is_closure(recv) || off == 0u || holder != e0->aux, 0)) {
+            CH_TC_TAIL(ch_tc_x_call_method_builtin_general);
+        }
+        ChClosureCell cl;
+        memcpy(&cl, cage + off, sizeof(cl));
+        if (__builtin_expect(cl.pad != 0u || (cl.header.extra & CH_UNMAT_FN_BIT) != 0u, 0)) {
+            CH_TC_TAIL(ch_tc_x_call_method_builtin_general);
+        }
+        const ChFuncMeta *const cfm = &vm->funcs[cl.header.extra];
+        if (__builtin_expect((cfm->pad0 & CH_FUNC_FLAG_PLAIN_FN_PROTO) == 0u ||
+                (cfm->pad1 & CH_FUNC_PAD1_REALM_MASK) != (uint16_t)vm->padFast, 0)) {
+            CH_TC_TAIL(ch_tc_x_call_method_builtin_general);
+        }
+    } else {
+        const uint32_t off = ch_as_ptr(recv);
+        if (__builtin_expect(!ch_is_object(recv) || off == 0u, 0)) {
+            CH_TC_TAIL(ch_tc_x_call_method_builtin_general);
+        }
+        ChNativeFnCell nf;
+        memcpy(&nf, cage + off, sizeof(nf));
+        if (__builtin_expect(nf.header.kind != CH_CELL_NATIVE_FN ||
+                (nf.header.flags & CH_FLAG_JSI_HOST_FN) != 0u ||
+                nf.hostId != 0u || nf.header.extra != e0->aux, 0)) {
+            CH_TC_TAIL(ch_tc_x_call_method_builtin_general);
+        }
+    }
+    ChObjectCell ho;
+    memcpy(&ho, cage + holder, sizeof(ho));
+    if (__builtin_expect(ho.header.kind != CH_CELL_OBJECT || ho.header.extra != e0->shapeId, 0)) {
+        CH_TC_TAIL(ch_tc_x_call_method_builtin_general);
+    }
+    uint32_t idx = e0->slot, sv;
+    if (__builtin_expect(idx < ho.header.aux, 1)) {
+        memcpy(&sv, cage + holder + sizeof(ChObjectCell) + (size_t)idx * 4u, 4);
+        CH_TC_BM_ENTER(sv);
+    }
+    idx -= ho.header.aux;
+    if (__builtin_expect(ho.overflow == 0u, 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+    uint32_t olen;
+    memcpy(&olen, cage + ho.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+    if (__builtin_expect(idx >= olen, 0)) CH_TC_TAIL(ch_tc_call_method_slow);
+    memcpy(&sv, cage + ho.overflow + sizeof(ChSmallValueArrayCell) + (size_t)idx * 4u, 4);
+    CH_TC_BM_ENTER(sv);
 }
 
 /* A method that is not on the first prototype: `next` of a generator, methods of typed arrays, methods of a
@@ -141,6 +203,8 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_builtin(CH_TC_PA
             }
             memcpy(&sv, cage + oc.proto + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, 4);
             CH_TC_BM_ENTER(sv);
+        } else if (kind == CH_PIC_CLOSURE_PROTO_INLINE || kind == CH_PIC_NATIVE_PROTO_INLINE) {
+            CH_TC_TAIL(ch_tc_x_call_method_builtin_fn_proto);
         } else if (kind == CH_PIC_PROTO_DEEP_INLINE && (e0->slot >> 16) != 0u) {
             CH_TC_TAIL(ch_tc_x_call_method_builtin_deep);
         } else {

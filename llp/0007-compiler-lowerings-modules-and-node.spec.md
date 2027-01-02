@@ -48,6 +48,7 @@ A closure keeps the value of a variable, or the `ChUpvalCell` of the variable. A
 - **Variables with one name in one function share the result.** When a closure uses one of two variables with the name `x` in different blocks of a function, both get a cell.
 - **A function can use 256 variables of the functions around it**, because the operands have 8 bits. The compiler reports an error for a function with more (`checkOperands`).
 - **Constants in cells.** An assignment to a constant in a nested function first reads the cell. Thus an assignment before the declaration throws `ReferenceError`, and a later one throws `TypeError`.
+- **Two-phase hoisted functions and spilled locals.** In non-top-level functions without `eval`, parameter-body splits, debug scope tables, or resumable step bodies, direct body `function` declarations are emitted in two phases (`emitHoistedFuncDecls`): every closure cell is allocated and bound first, then closure upvalues are populated. Unreassigned hoisted functions (including self-recursive and mutually recursive declarations) therefore need no `ChUpvalCell`. When `planSpill` spills declarations of a large function body into an environment array (`envReg`), only bindings that require a cell (`shouldBox` or `trackDebugLocals`) allocate a `ChUpvalCell`; unboxed spilled bindings store raw values directly in the hole-free `PACKED_SV` array and are captured by value into nested closures.
 
 ## Time for Nested Code
 

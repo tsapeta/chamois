@@ -1952,4 +1952,178 @@ struct InterpreterQuickeningTests {
             #expect(out == expected)
         }
     }
+
+    @Test("Two-phase hoisted function unboxing, spilled unboxed locals, upval strict-jmp, leaf prop, and polymorphic builtins")
+    func testUpvalUnboxingStrictJmpLeafPropAndPolyBuiltins() throws {
+        // Generate >210 declarations in a single IIFE to exercise planSpill with both
+        // unboxed spilled vars/consts/functions and boxed mutated/captured bindings.
+        var decls: [String] = []
+        for i in 0..<215 {
+            decls.append("var padVar\(i) = \(i);")
+        }
+        let js = """
+        (function() {
+            \(decls.joined(separator: "\n"))
+            const CONST_STR = "alpha_tag";
+            const CONST_SYM = Symbol("sym_a");
+            const OTHER_SYM = Symbol("sym_b");
+            const CONST_BI = 1234567890123456789012345n;
+            const CONST_ZERO = -0;
+            const CONST_NAN = NaN;
+
+            // Self-recursive and mutually recursive hoisted functions (unboxed via 2-phase hoisting).
+            function fact(n) { return n <= 1 ? 1 : n * fact(n - 1); }
+            function isEven(n) { return n === 0 ? true : isOdd(n - 1); }
+            function isOdd(n) { return n === 0 ? false : isEven(n - 1); }
+
+            // Reassigned hoisted function and duplicate hoisted function must remain boxed.
+            function mutableFn() { return 1; }
+            function readMutable() { return mutableFn(); }
+            function dupFn() { return 10; }
+            function dupFn() { return 20; }
+            function readDup() { return dupFn(); }
+
+            // Boxed module-level vars referenced by hoisted functions (triggers UPVAL_CELL_STRICT_JMP).
+            var TAG_STR = "alpha_tag";
+            var TAG_SAME_PREFIX = "alpha_tog";
+            var TAG_SYM = Symbol("cell_sym");
+            var TAG_SYM2 = Symbol("cell_sym2");
+            var TAG_BI = 9876543210987654321098765n;
+            var TAG_ZERO = 0;
+            var TAG_NAN = NaN;
+            var TAG_OBJ = {};
+            var mutatedSpilled = 100;
+            function bumpSpilled(d) { mutatedSpilled += d; return mutatedSpilled; }
+
+            function classifyCell(v) {
+                switch (v) {
+                    case TAG_STR: return "str";
+                    case TAG_SAME_PREFIX: return "pref";
+                    case TAG_SYM: return "sym";
+                    case TAG_SYM2: return "sym2";
+                    case TAG_BI: return "bi";
+                    case TAG_OBJ: return "obj";
+                    default: break;
+                }
+                if (v === TAG_ZERO) return "zero";
+                if (v !== TAG_NAN) return "other";
+                return "impossible";
+            }
+
+            function classifyUnboxed(v) {
+                if (v === CONST_STR) return "ustr";
+                if (v === CONST_SYM) return "usym";
+                if (v === OTHER_SYM) return "usym2";
+                if (v === CONST_BI) return "ubi";
+                if (v === CONST_ZERO) return "uzero";
+                if (v === CONST_NAN) return "impossible";
+                return "uother";
+            }
+
+            // Monomorphic CH_XOP_CALL_METHOD_LEAF_PROP -> polymorphic -> prototype mutation invalidation.
+            function Box(v) { this.x = v; }
+            Box.prototype.getX = function() { return this.x; };
+            function Box2(a, v) { this.a = a; this.x = v; }
+            Box2.prototype.getX = Box.prototype.getX;
+            var b1 = new Box(42), b2 = new Box2("k", 99);
+            function readBox(o) { return o.getX(); }
+            var leafSum = 0;
+            for (var i = 0; i < 30; i++) leafSum += readBox(b1);
+            for (var i = 0; i < 30; i++) leafSum += readBox((i & 1) === 0 ? b1 : b2);
+            Box.prototype.getX = function() { return this.x + 1; };
+            var afterMut = readBox(b1);
+
+            // Polymorphic builtin method (Array + String slice) and Function.prototype.call/apply on closure + native.
+            function polySlice(x) { return x.slice(1, 3); }
+            var ps = "";
+            for (var i = 0; i < 20; i++) {
+                var r = polySlice((i & 1) === 0 ? "abcdef" : [10, 20, 30, 40]);
+                if (i === 18) ps += r + ",";
+                if (i === 19) ps += r.join("-");
+            }
+            var hasOwn = Object.prototype.hasOwnProperty;
+            function addTo(k) { return this.base + k; }
+            var fnProtoOk = true;
+            for (var i = 0; i < 25; i++) {
+                if (!hasOwn.call({ a: 1 }, "a") || hasOwn.call({ a: 1 }, "b")) fnProtoOk = false;
+                if (addTo.call({ base: 10 }, i) !== 10 + i) fnProtoOk = false;
+                if (addTo.apply({ base: 20 }, [i]) !== 20 + i) fnProtoOk = false;
+            }
+
+            // Boxed TDZ read inside switch/if must still throw ReferenceError without corrupting local.
+            var tdzCaught = false;
+            var preserved = 777;
+            (function() {
+                function checkTdz(v) {
+                    var localKeep = 777;
+                    try {
+                        if (v === lateConst) return 1;
+                    } catch (e) {
+                        if (e instanceof ReferenceError) { tdzCaught = true; preserved = localKeep; }
+                    }
+                    return 0;
+                }
+                checkTdz("x");
+                const lateConst = "x";
+                return lateConst;
+            })();
+
+            var m1 = readMutable();
+            mutableFn = function() { return 2; };
+            var m2 = readMutable();
+
+            // Dynamic non-interned string with same contents + same-length same-prefix mismatch.
+            var dynSame = ["alpha", "tag"].join("_");
+            var dynDiff = ["alpha", "tug"].join("_");
+
+            var cellRes = [
+                classifyCell(dynSame),
+                classifyCell(dynDiff),
+                classifyCell(TAG_SAME_PREFIX),
+                classifyCell(TAG_SYM),
+                classifyCell(TAG_SYM2),
+                classifyCell(9876543210987654321098765n),
+                classifyCell(9876543210987654321098764n),
+                classifyCell(TAG_OBJ),
+                classifyCell(-0),
+                classifyCell(NaN)
+            ].join(",");
+
+            var unboxedRes = [
+                classifyUnboxed(dynSame),
+                classifyUnboxed(dynDiff),
+                classifyUnboxed(CONST_SYM),
+                classifyUnboxed(OTHER_SYM),
+                classifyUnboxed(1234567890123456789012345n),
+                classifyUnboxed(0),
+                classifyUnboxed(NaN)
+            ].join(",");
+
+            return [
+                padVar0, padVar214,
+                fact(6), isEven(12), isOdd(11),
+                m1, m2, readDup(),
+                bumpSpilled(5), bumpSpilled(7),
+                leafSum, afterMut,
+                ps, fnProtoOk,
+                tdzCaught, preserved,
+                cellRes, unboxedRes
+            ].join(" | ");
+        })();
+        """
+        let expected = [
+            "0", "214",
+            "720", "true", "true",
+            "1", "2", "20",
+            "105", "112",
+            "3375", "43",
+            "bc,20-30", "true",
+            "true", "777",
+            "str,other,pref,sym,sym2,bi,other,obj,zero,other",
+            "ustr,uother,usym,usym2,ubi,uzero,uother",
+        ].joined(separator: " | ")
+        for out in try runModes(js) {
+            #expect(out == expected)
+        }
+    }
 }
