@@ -27,6 +27,7 @@ struct MemoryFootprintTests {
         #expect(st.megaSetCache == nil)
         #expect(st.byValGet == nil)
         #expect(st.byValSet == nil)
+        #expect(st.picProtoHolders == nil)
         #expect(st.objRestCache == nil)
         #expect(st.assignMergeCache == nil)
         #expect(st.collCache == nil)

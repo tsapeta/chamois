@@ -1237,9 +1237,21 @@ static inline __attribute__((always_inline)) int ch_interp_byval_set_fast(
 /* A write with a computed key that has the atom `atom`. `isCold`: the function runs for the first time and has no
  * caches, so the write uses the shape. */
 static int ch_interp_set_elem_atom(ChVmState *vm, uint64_t obj, uint64_t key, uint32_t atom, uint64_t val, int isCold) {
-    if (ch_mega_set_fast(vm, obj, atom, val, 0, NULL)) return 1;
+    uint32_t oldShape = 0u;
+    const int wantByVal = !isCold && ch_is_string(key) && ch_is_object(obj) && ch_as_ptr(obj) != 0u;
+    if (wantByVal) {
+        memcpy(&oldShape, vm->cageBase + ch_as_ptr(obj) + offsetof(ChCellHeader, extra), 4);
+    }
+    if (ch_mega_set_fast(vm, obj, atom, val, 0, NULL)) {
+        if (wantByVal) ch_record_byval_set(vm, oldShape, obj, key, atom);
+        return 1;
+    }
     if (ch_private_key_bits(vm->cageBase, key) != 0u) return ch_private_set(vm, obj, key, val);
-    return isCold && ch_shape_set_prop_cold(vm, obj, atom, val, 0);
+    if (ch_plain_set_prop_cached(vm, obj, atom, val, 0, NULL, !isCold)) {
+        if (wantByVal) ch_record_byval_set(vm, oldShape, obj, key, atom);
+        return 1;
+    }
+    return 0;
 }
 
 /* Predicate for the functions that CH_XOP_CALL_METHOD_BUILTIN calls: all native functions (the
@@ -8973,40 +8985,11 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
         return 1;
     }
     case CH_NATIVE_FAST_STR_CHAR_CODE_AT: {
-        if (!ch_is_string(thisVal)) return 0;
-        const uint32_t off = ch_as_ptr(thisVal);
-        if (off == 0) return 0;
-        ChCellHeader hdr;
-        memcpy(&hdr, cage + off, sizeof(hdr));
-        if ((hdr.flags & CH_FLAG_ASCII) == 0) return 0;
-        double d = 0.0;
-        if (argc > 0) {
-            if (!ch_is_number(args[0])) return 0;
-            d = ch_u64_to_f64(args[0]);
-        }
-        const uint32_t len = hdr.extra;
-        /* safeBoundedInt(d, min: -1, max: len) followed by the range check */
-        const double t = isnan(d) ? 0.0 : trunc(d);
-        if (!(t >= 0.0 && t < (double)len)) {
-            *out = ch_f64_to_u64(NAN);
-            return 1;
-        }
-        const uint32_t idx = (uint32_t)t;
-        const uint8_t *bytes;
-        if (hdr.kind == CH_CELL_STRING_INLINE) {
-            bytes = cage + off + sizeof(ChStringInlineCell);
-        } else if (hdr.kind == CH_CELL_STRING_EXT) {
-            memcpy(&bytes, cage + off + offsetof(ChStringExternalCell, ptr), sizeof(bytes));
-            if (bytes == NULL) return 0;
-        } else {
-            return 0;
-        }
-        *out = ch_f64_to_u64_nonan((double)bytes[idx]);
-        return 1;
+        return ch_string_char_code_at_c(vm, thisVal, argc > 0u ? args[0] : CH_ETAG_UNDEFINED, out);
     }
     case CH_NATIVE_FAST_STR_CHAR_AT:
-        /* In-range integral positions only: other positions need ToIntegerOrInfinity or give "". */
-        return argc >= 1 && ch_ascii_string_index(vm, thisVal, args[0], out);
+        if (argc >= 1u && ch_ascii_string_index(vm, thisVal, args[0], out)) return 1;
+        return ch_string_char_at_c(vm, thisVal, argc > 0u ? args[0] : CH_ETAG_UNDEFINED, 0, out);
     case CH_NATIVE_FAST_BOOLEAN:
         *out = (argc > 0u && ch_inline_truthy_cage(cage, args[0])) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
         return 1;
@@ -9196,7 +9179,8 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
     case CH_NATIVE_FAST_STR_LAST_INDEX_OF:
         return ch_interp_string_last_index_of(vm, thisVal, args, argc, out);
     case CH_NATIVE_FAST_STR_AT:
-        return ch_interp_string_at(vm, thisVal, args, argc, out);
+        return ch_interp_string_at(vm, thisVal, args, argc, out) ||
+               ch_string_at_c(vm, thisVal, argc > 0u ? args[0] : CH_ETAG_UNDEFINED, out);
     case CH_NATIVE_FAST_ARRAY_AT:
         return ch_interp_array_at(vm, thisVal, args, argc, out);
     case CH_NATIVE_FAST_ARRAY_REVERSE:
@@ -11402,7 +11386,10 @@ static __attribute__((noinline)) int32_t ch_interp_call_method_lookup_slow(ChVmS
         if (mhit == 3) {
             hit = 3;
         } else {
-            const int found = ch_get_prop_uncached(vm, vm->cageBase, recv, globalAtom, ic != NULL, outCallee);
+            int found = ch_plain_get_prop_cached(vm, vm->cageBase, recv, globalAtom, ic, ic != NULL, outCallee);
+            if (found == 0) {
+                found = ch_get_prop_uncached(vm, vm->cageBase, recv, globalAtom, ic != NULL, outCallee);
+            }
             if (found == 1) {
                 return CH_DISPATCH_OK;
             }
@@ -13523,6 +13510,14 @@ static CH_NOINLINE int ch_get_elem_by_atom(const ChVmState *vm, const uint8_t *c
         return CH_ELEM_CACHED;
     }
     if (ch_private_key_bits(cage, key) != 0u) return ch_private_get(vm, obj, key, outVal);
+    const int plainHit = ch_plain_get_prop_cached((ChVmState *)vm, cage, obj, atom, NULL, cached, outVal);
+    if (plainHit != 0) {
+        if (plainHit == 1 && cached && ch_is_string(key)) {
+            ch_record_byval_get((ChVmState *)vm, obj, key, atom);
+            return CH_ELEM_CACHED;
+        }
+        return plainHit;
+    }
     return ch_get_prop_uncached(vm, cage, obj, atom, cached, outVal);
 }
 
@@ -15384,7 +15379,10 @@ L_get_prop: {
             DISPATCH();
         }
         {
-            const int found = ch_get_prop_uncached(vm, cage, obj, globalAtom, ic != NULL, &out);
+            int found = ch_plain_get_prop_cached(vm, cage, obj, globalAtom, ic, ic != NULL, &out);
+            if (found == 0) {
+                found = ch_get_prop_uncached(vm, cage, obj, globalAtom, ic != NULL, &out);
+            }
             if (found == 1) {
                 regs[A_OF(w)] = out;
                 DISPATCH();
@@ -15484,7 +15482,7 @@ L_set_prop: {
         }
         const uint32_t globalAtom = ch_module_atom(vm, fm, atomId);
         if (ch_mega_set_fast(vm, obj, globalAtom, val, C_OF(w) != 0, ic) ||
-            (ic == NULL && ch_shape_set_prop_cold(vm, obj, globalAtom, val, C_OF(w) != 0))) {
+            ch_plain_set_prop_cached(vm, obj, globalAtom, val, C_OF(w) != 0, ic, ic != NULL)) {
             DISPATCH();
         }
         ch_sync_before_slow(vm, fp, ip);
@@ -15512,7 +15510,8 @@ L_get_elem: {
             regs[A_OF(w)] = hitVal;
             DISPATCH();
         }
-        if (ch_interp_args_read(vm, obj, 0, key, &hitVal) || ch_ascii_string_index(vm, obj, key, &hitVal)) {
+        if (ch_interp_args_read(vm, obj, 0, key, &hitVal) || ch_ascii_string_index(vm, obj, key, &hitVal) ||
+            ch_string_char_at_c(vm, obj, key, 1, &hitVal)) {
             regs[A_OF(w)] = hitVal;
             DISPATCH();
         }
@@ -20579,7 +20578,10 @@ static int32_t chamois_aot_get_prop_slow_c(ChVmState *vm, ChCallFrame *fp, uint6
         *outVal = CH_ETAG_UNDEFINED;
         return CH_DISPATCH_OK;
     }
-    const int found = ch_get_prop_uncached(vm, cage, obj, globalAtom, ic != NULL, outVal);
+    int found = ch_plain_get_prop_cached(vm, cage, obj, globalAtom, ic, ic != NULL, outVal);
+    if (found == 0) {
+        found = ch_get_prop_uncached(vm, cage, obj, globalAtom, ic != NULL, outVal);
+    }
     if (found == 1) return CH_DISPATCH_OK;
     if (found == 3) return chamois_aot_call_getter(vm, fp, *outVal, obj, outVal);
     return vm->ops.getProp(vm, obj, atomId, ic, outVal);
@@ -20603,14 +20605,16 @@ static int32_t chamois_aot_set_prop_slow_c(ChVmState *vm, ChCallFrame *fp, uint6
             }
         }
     }
-    if (ch_mega_set_fast(vm, obj, globalAtom, val, isDefine, ic)) {
+    if (ch_mega_set_fast(vm, obj, globalAtom, val, isDefine, ic) ||
+        ch_plain_set_prop_cached(vm, obj, globalAtom, val, isDefine, ic, ic != NULL)) {
         return CH_DISPATCH_OK;
     }
     return vm->ops.setProp(vm, obj, rawAtom, val, ic);
 }
 
-/* The reads after ch_aot_get_elem: getters, and properties that no cache keeps. */
+/* The reads after ch_aot_get_elem: non-ASCII string indices, getters, and properties that no cache keeps. */
 static int32_t chamois_aot_get_elem_slow_c(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint64_t key, uint64_t *outVal) {
+    if (ch_string_char_at_c(vm, obj, key, 1, outVal)) return CH_DISPATCH_OK;
     const int hit = ch_get_elem_by_atom(vm, vm->cageBase, obj, key, 1, outVal);
     if (hit == 1 || hit == CH_ELEM_CACHED) return CH_DISPATCH_OK;
     if (hit == 3) return chamois_aot_call_getter(vm, fp, *outVal, obj, outVal);

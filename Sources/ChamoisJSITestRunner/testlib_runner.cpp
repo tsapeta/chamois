@@ -727,6 +727,67 @@ TEST_P(JSITest, ChamoisFastPathParityAndGC) {
   checkUtf16RoundTrip("'za\\u017c\\u00f3\\u0142\\u0107 g\\u0119\\u015bl\\u0105 ja\\u017a\\u0144 '.repeat(16).slice(0, 256)", 256);
   checkUtf16RoundTrip("'\\u{1F389}'.repeat(128)", 256);
   checkUtf16RoundTrip("'\\u4e2d\\u6587abc'.repeat(600)", 3000);
+  // Pure 2-byte (vld2_u8 NEON), pure 3-byte (vld3_u8 NEON), and lone surrogates
+  checkUtf16RoundTrip("'\\u00e9\\u0105\\u017c\\u0142\\u00fc\\u00f6\\u00df\\u00e4'.repeat(32)", 256);
+  checkUtf16RoundTrip("'\\u4e2d\\u6587\\u65e5\\u672c\\u8a9e\\ud55c\\uad6d\\uc5b4'.repeat(32)", 256);
+  checkUtf16RoundTrip("'\\ud800\\udc00a\\ud800b\\udfffc\\u00e9\\u4e2d'.repeat(16)", 144);
+
+  // 6b. C++ fast paths for createStringFromUtf16, createPropNameIDFromUtf16, createPropNameIDFromString,
+  // and non-ASCII getProperty(obj, String), including lone surrogates and repeated cache hits.
+  {
+    const std::u16string ascii16 = u"hello_world_0123456789_ascii_fast";
+    String sAscii = String::createFromUtf16(rt, ascii16);
+    EXPECT_EQ(sAscii.utf16(rt), ascii16);
+    EXPECT_EQ(sAscii.utf8(rt), "hello_world_0123456789_ascii_fast");
+
+    const std::u16string polish16 = u"za\u017c\u00f3\u0142\u0107 g\u0119\u015bl\u0105 ja\u017a\u0144";
+    String sPolish = String::createFromUtf16(rt, polish16);
+    EXPECT_EQ(sPolish.utf16(rt), polish16);
+
+    const std::u16string cjkEmoji16 = u"\u4e2d\u6587\U0001F600\u65e5\u672c\u8a9e";
+    String sCjk = String::createFromUtf16(rt, cjkEmoji16);
+    EXPECT_EQ(sCjk.utf16(rt), cjkEmoji16);
+
+    // Lone high and lone low surrogates must round-trip losslessly in String::createFromUtf16
+    const char16_t loneRaw[] = { u'A', static_cast<char16_t>(0xD800), u'B', static_cast<char16_t>(0xDC00), static_cast<char16_t>(0xDBFF) };
+    std::u16string lone16(loneRaw, 5);
+    String sLone = String::createFromUtf16(rt, lone16);
+    EXPECT_EQ(sLone.utf16(rt), lone16);
+
+    // Empty UTF-16 string
+    String sEmpty = String::createFromUtf16(rt, u"", 0);
+    EXPECT_EQ(sEmpty.utf8(rt), "");
+    EXPECT_EQ(sEmpty.utf16(rt), u"");
+
+    // Non-ASCII PropNameID from UTF-16 and String + object property get/set
+    PropNameID pPolish1 = PropNameID::forUtf16(rt, u"klucz_\u017c\u00f3\u0142\u0107");
+    PropNameID pPolish2 = PropNameID::forString(rt, String::createFromUtf16(rt, u"klucz_\u017c\u00f3\u0142\u0107"));
+    EXPECT_TRUE(PropNameID::compare(rt, pPolish1, pPolish2));
+    PropNameID pCjk = PropNameID::forUtf16(rt, u"\u4e2d\u6587\u952e");
+    String sCjkKey = String::createFromUtf16(rt, u"\u4e2d\u6587\u952e");
+
+    Object obj(rt);
+    obj.setProperty(rt, pPolish1, 42);
+    obj.setProperty(rt, pCjk, 99);
+    EXPECT_EQ(obj.getProperty(rt, pPolish2).getNumber(), 42.0);
+    EXPECT_EQ(obj.getProperty(rt, sCjkKey).getNumber(), 99.0);
+    // Repeat getProperty to exercise C++ PropGetCache + non-ASCII utf8AtomCache_ hit path
+    EXPECT_EQ(obj.getProperty(rt, sCjkKey).getNumber(), 99.0);
+
+    // Non-ASCII PropNameID parity between forUtf16, forString, and forUtf8 across 2-byte, 3-byte, and 4-byte emoji
+    PropNameID pEmoji1 = PropNameID::forUtf16(rt, u"e_\U0001F600_k");
+    PropNameID pEmoji2 = PropNameID::forString(rt, String::createFromUtf16(rt, u"e_\U0001F600_k"));
+    EXPECT_TRUE(PropNameID::compare(rt, pEmoji1, pEmoji2));
+
+    // Lone surrogate in PropNameID::forUtf16 replaces each lone UTF-16 unit with one U+FFFD (matching Swift String(decoding:as:UTF16.self))
+    PropNameID pLone1 = PropNameID::forUtf16(rt, loneRaw, 5);
+    PropNameID pLoneExpected = PropNameID::forUtf8(rt, "A\xEF\xBF\xBD" "B\xEF\xBF\xBD\xEF\xBF\xBD");
+    EXPECT_TRUE(PropNameID::compare(rt, pLone1, pLoneExpected));
+    // PropNameID::forString on a lone-surrogate string matches JS computed property access obj[sLone]
+    PropNameID pLoneStr = PropNameID::forString(rt, sLone);
+    obj.setProperty(rt, pLoneStr, 123);
+    EXPECT_EQ(obj.getProperty(rt, sLone).getNumber(), 123.0);
+  }
 
   // 7. Young-handle minor-GC root tracking with many old-gen handles
   {

@@ -115,6 +115,12 @@ size_t ch_utf8_complete_length(const uint8_t *p, size_t n);
 /* Copies the string src (WTF-8) to dst as UTF-8, with U+FFFD for each lone surrogate. Stops before the
  * first code point that does not fit. Returns the bytes written, and the UTF-16 code units read. */
 size_t ch_wtf8_encode_into(const uint8_t *src, size_t srcLen, uint8_t *dst, size_t dstCap, size_t *unitsRead);
+/* Exact WTF-8 byte length of `len` UTF-16 code units (preserving lone surrogates). Sets *outIsAscii to 1 or 0 if non-NULL. */
+size_t ch_utf16_to_wtf8_len(const uint16_t *src, size_t len, int32_t *outIsAscii);
+/* Encodes `len` UTF-16 code units into WTF-8 bytes (preserving lone surrogates). `dst` must hold ch_utf16_to_wtf8_len bytes. */
+size_t ch_utf16_to_wtf8(const uint16_t *src, size_t len, uint8_t *dst);
+/* Decodes `len` WTF-8 bytes into UTF-16 code units (preserving lone surrogates). `dst` must hold at least `len` uint16_t units. */
+size_t ch_wtf8_to_utf16(const uint8_t *src, size_t len, uint16_t *dst);
 
 /* Portable OS info & filesystem metadata (backing opt-in ChamoisNode) */
 size_t ch_hostname(char *buf, size_t cap);

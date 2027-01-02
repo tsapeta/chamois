@@ -2128,6 +2128,21 @@ extension JSVM {
             let mark = vm.pushTempRoot(thisVal)
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
+            if vm.tempRoot(at: mark).isString {
+                let idxD = a0 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
+                var picked: UInt16 = 0
+                let found = vm.withStringUTF16(vm.tempRoot(at: mark)) { units -> Bool in
+                    let rel = extraBoundedInt(idxD, min: -units.count - 1, max: units.count)
+                    let k = rel >= 0 ? rel : units.count + rel
+                    guard k >= 0 && k < units.count else { return false }
+                    picked = units[k]
+                    return true
+                }
+                guard found else { return .undefined }
+                return try withUnsafePointer(to: &picked) { ptr in
+                    try vm.allocStringFromUTF16(ptr, count: 1)
+                }
+            }
             let units = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
             let idxD = a0 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
             let rel = extraBoundedInt(idxD, min: -units.count - 1, max: units.count)
@@ -2149,6 +2164,22 @@ extension JSVM {
                 let idx = extraBoundedInt(idxD, min: -1, max: bytes.count)
                 guard idx >= 0 && idx < bytes.count else { return .undefined }
                 return .number(Double(bytes[idx]))
+            }
+            if vm.tempRoot(at: mark).isString {
+                let idxD = a0 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
+                return vm.withStringUTF16(vm.tempRoot(at: mark)) { units -> JSValue in
+                    let idx = extraBoundedInt(idxD, min: -1, max: units.count)
+                    guard idx >= 0 && idx < units.count else { return .undefined }
+                    let first = units[idx]
+                    if first >= 0xD800 && first <= 0xDBFF && idx + 1 < units.count {
+                        let second = units[idx + 1]
+                        if second >= 0xDC00 && second <= 0xDFFF {
+                            let cp = ((UInt32(first) - 0xD800) << 10) + (UInt32(second) - 0xDC00) + 0x10000
+                            return .number(Double(cp))
+                        }
+                    }
+                    return .number(Double(first))
+                }
             }
             let units = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
             let idxD = a0 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0

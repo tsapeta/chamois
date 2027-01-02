@@ -1325,8 +1325,26 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
             CH_TC_DISPATCH();
         }
         {
-            const int found = ch_get_prop_uncached(vm, cage, obj, globalAtom, ic != NULL, &out);
+            int found = ch_plain_get_prop_cached(vm, cage, obj, globalAtom, ic, ic != NULL, &out);
+            if (found == 0) {
+                found = ch_get_prop_uncached(vm, cage, obj, globalAtom, ic != NULL, &out);
+            }
             if (found == 1) {
+                if (wasFull && ch_is_object(obj) && globalAtom != 0u) {
+                    if (ic->entries[0].shapeId != CH_PIC_MEGA_SENTINEL) {
+                        ic->entries[0].shapeId = CH_PIC_MEGA_SENTINEL;
+                        ic->entries[0].slot = globalAtom;
+                        ic->entries[0].kindEpoch = (vm->picEpoch << 8) | CH_PIC_OWN_INLINE;
+                    }
+                    const uint32_t prevOp = OP_OF(ip[-2]);
+                    if (prevOp == CH_OP_GET_PROP || prevOp == CH_XOP_GET_PROP2 ||
+                        prevOp == CH_XOP_GET_PROP2_ADD || prevOp == CH_XOP_GET_PROP2_SUB ||
+                        prevOp == CH_XOP_GET_PROP2_MUL || prevOp == CH_XOP_GET_PROP_MUL ||
+                        prevOp == CH_XOP_GET_PROP_PROTO ||
+                        prevOp == CH_XOP_GET_PROP_NULLISH_JMP) {
+                        ch_interp_quicken(fm, ip - 2, CH_XOP_GET_PROP_MEGA);
+                    }
+                }
                 regs[A_OF(w)] = out;
                 CH_TC_DISPATCH();
             }
@@ -1538,7 +1556,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_set_prop_slow(CH_TC_PARAMS) {
     } else {
         const uint32_t globalAtom = ch_module_atom(vm, fm, atomId);
         if (ch_mega_set_fast(vm, obj, globalAtom, val, C_OF(w) != 0, ic) ||
-            (ic == NULL && ch_shape_set_prop_cold(vm, obj, globalAtom, val, C_OF(w) != 0))) {
+            ch_plain_set_prop_cached(vm, obj, globalAtom, val, C_OF(w) != 0, ic, ic != NULL)) {
             CH_TC_DISPATCH();
         }
         ch_sync_before_slow(vm, fp, ip);
@@ -1578,7 +1596,8 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_elem_slow(CH_TC_PARAMS) {
         regs[A_OF(w)] = hitVal;
         CH_TC_DISPATCH();
     }
-    if (ch_interp_args_read(vm, obj, 0, key, &hitVal) || ch_ascii_string_index(vm, obj, key, &hitVal)) {
+    if (ch_interp_args_read(vm, obj, 0, key, &hitVal) || ch_ascii_string_index(vm, obj, key, &hitVal) ||
+        ch_string_char_at_c(vm, obj, key, 1, &hitVal)) {
         regs[A_OF(w)] = hitVal;
         CH_TC_DISPATCH();
     }
@@ -1690,14 +1709,64 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_elem_other(CH_TC_PARAMS) {
     CH_TC_DISPATCH_OWN(); \
 } while (0)
 
-/* The one-character string at a number index of an ASCII string. */
+/* Spill-free inline UTF-16 code unit -> 1-char string helper for tail-call handlers. */
+static inline __attribute__((always_inline)) uint64_t ch_tc_utf16_unit_to_str(ChVmState *vm, uint8_t *cage, uint32_t u) {
+    if (u < 128u) {
+        return vm->asciiCharStrings != NULL ? vm->asciiCharStrings[u] : 0u;
+    }
+    const uint32_t off = vm->nurseryPtr;
+    if (__builtin_expect(vm->gcStress != 0u || (size_t)(vm->nurseryEnd - off) < 24u, 0)) return 0u;
+    vm->nurseryPtr = off + 24u;
+    uint8_t tmp[8] = { 0 };
+    uint32_t bLen;
+    if (u < 0x800u) {
+        tmp[0] = (uint8_t)(0xC0u | (u >> 6));
+        tmp[1] = (uint8_t)(0x80u | (u & 0x3Fu));
+        bLen = 2u;
+    } else {
+        tmp[0] = (uint8_t)(0xE0u | (u >> 12));
+        tmp[1] = (uint8_t)(0x80u | ((u >> 6) & 0x3Fu));
+        tmp[2] = (uint8_t)(0x80u | (u & 0x3Fu));
+        bLen = 3u;
+    }
+    const ChStringInlineCell cell = { { CH_CELL_STRING_INLINE, vm->allocFlags, 0u, bLen }, 0u, 1u };
+    uint8_t *const dst = cage + off;
+    memcpy(dst, &cell, sizeof(cell));
+    memcpy(dst + sizeof(cell), tmp, 8u);
+    return CH_PTAG_STRING | (uint64_t)off;
+}
+
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_get_elem_str_utf16(CH_TC_PARAMS) {
+    const uint64_t s = regs[B_OF(w)];
+    CH_TC_ELEM_INDEX(idx, regs[C_OF(w)], CH_TC_TAIL(ch_tc_get_elem_slow))
+    const uint16_t *units = NULL;
+    uint32_t uLen = 0u;
+    if (__builtin_expect(vm->utf16CacheKey[0] == s && vm->utf16CacheBuf[0] != NULL, 1)) {
+        units = vm->utf16CacheBuf[0];
+        uLen = vm->utf16CacheLen[0];
+    } else if (vm->utf16CacheKey[1] == s && vm->utf16CacheBuf[1] != NULL) {
+        units = vm->utf16CacheBuf[1];
+        uLen = vm->utf16CacheLen[1];
+    }
+    if (__builtin_expect(units != NULL && idx < uLen, 1)) {
+        const uint64_t v = ch_tc_utf16_unit_to_str(vm, cage, units[idx]);
+        if (__builtin_expect(v != 0u, 1)) {
+            regs[A_OF(w)] = v;
+            CH_TC_DISPATCH_OWN();
+        }
+    }
+    CH_TC_TAIL(ch_tc_get_elem_slow);
+}
+
+/* The one-character string at a number index of a string. */
 #define CH_TC_GET_ELEM_STR_BODY(MISS, ELSE) do { \
     const uint64_t _s = regs[B_OF(w)]; \
     if (__builtin_expect(!ch_is_string(_s) || ch_as_ptr(_s) == 0u, 0)) { MISS; } \
     ChCellHeader _h; \
     memcpy(&_h, cage + ch_as_ptr(_s), sizeof(_h)); \
+    if (__builtin_expect((_h.flags & CH_FLAG_ASCII) == 0u, 0)) { CH_TC_TAIL(ch_tc_x_get_elem_str_utf16); } \
     CH_TC_ELEM_INDEX(_idx, regs[C_OF(w)], ELSE) \
-    if (__builtin_expect(((_h.flags & CH_FLAG_ASCII) == 0u) | (_idx >= _h.extra) | (vm->asciiCharStrings == NULL), 0)) { ELSE; } \
+    if (__builtin_expect((_idx >= _h.extra) | (vm->asciiCharStrings == NULL), 0)) { ELSE; } \
     const uint8_t *_bytes = cage + ch_as_ptr(_s) + sizeof(ChStringInlineCell); \
     if (_h.kind != CH_CELL_STRING_INLINE) { \
         if (__builtin_expect(_h.kind != CH_CELL_STRING_EXT, 0)) { ELSE; } \

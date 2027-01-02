@@ -2528,6 +2528,18 @@ struct ChVmState {
     uint32_t *mappedColdCodeEnd;
     /* The tables of the call trees of AOT code (CallTrees.c), or NULL. */
     struct ChTrees *callTrees;
+    /* Open-addressing set of CH_CELL_OBJECT offsets referenced by a live prototype-dependent
+     * PIC or cache entry for the current picEpoch (0 = empty slot; cleared on invalidatePICs()).
+     * hasNurseryProtoInPIC is 1 when any marked holder resides in the nursery so minor GC bumps picEpoch. */
+    uint32_t *picProtoHolders;
+    uint32_t picProtoHolderCap;
+    uint32_t picProtoHolderCount;
+    uint32_t hasNurseryProtoInPIC;
+    /* 2-entry UTF-16 decode cache for non-ASCII strings (keyed by raw JSValue; cleared on every GC). */
+    uint64_t utf16CacheKey[2];
+    uint16_t *utf16CacheBuf[2];
+    uint32_t utf16CacheLen[2];
+    uint32_t utf16CacheCap[2];
 };
 
 /* ---- Call trees: the constants for the tables in the generated code (see the end of this file) ---- */

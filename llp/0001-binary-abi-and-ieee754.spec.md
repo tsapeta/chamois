@@ -32,12 +32,12 @@ Every binary layout shared across Swift, the C bytecode interpreter (`Dispatch.c
 
 ## String UTF-16 Decode Cache
 
-A string is WTF-8 bytes. An ASCII string indexes by byte, but a read of one UTF-16 code unit of a non-ASCII string (`s.charCodeAt(i)`, `s[i]`, `codePointAt`, `at`) has no direct path: `JSVM.readStringUTF16` decodes the full string. A loop over a string of n code units then does n decodes, and the time is quadratic.
+A string is WTF-8 bytes. An ASCII string indexes by byte, while a read of one UTF-16 code unit of a non-ASCII string (`s.charCodeAt(i)`, `s[i]`, `s.charAt(i)`, `s.at(i)`, `codePointAt`) decodes WTF-8 to UTF-16 (`ch_wtf8_to_utf16` in `UTF8.c`, with ARM64 NEON fast paths for 16/8-byte ASCII, 16-byte pure 2-byte `vld2_u8`, 16-byte mixed ASCII+2-byte `vqtbl1q_u8`, and 24-byte 3-byte `vld3_u8` runs). Decoding the full string on every step of a loop over n code units would be quadratic.
 
-- `JSVM.utf16DecodeCache` holds the code units of the two strings that `readStringUTF16` decoded last, so such a loop decodes the string one time. Two entries permit a loop that reads two strings.
+- `ChVmState.utf16CacheKey[2]` / `utf16CacheBuf[2]` (`ObjectProperties.c`) hold the decoded UTF-16 code units of the two strings (`>= 64` bytes) that C or Swift decoded last, so such a loop decodes the string once and stays in C without calling Swift (`ch_string_char_code_at_c`, `ch_string_char_at_c`, `ch_string_at_c`, `ch_string_utf16_cached`). Two entries permit a loop that reads two strings; eviction swaps and reuses the evicted buffer to avoid allocation churn.
 - The key of an entry is the raw value of the string (its cage offset). A string cell never changes its bytes (`LLP 0002#string-append-buffers`), so an entry is correct while the cell is alive and does not move.
-- A GC can move or free the cell and give the offset to a different string. So `visitRoots` and `visitRootsFast` drop the entries in each minor and major GC (`clearUTF16DecodeCache`), as they drop the for-in and `Object.keys` caches. `resetEphemeralCachesForSnapshot` drops them before a checkpoint, a rollback, or a snapshot.
-- Strings of less than `utf16DecodeCacheMinBytes` (64) bytes get no entry. The C fast paths read only ASCII strings and do not use the cache.
+- A GC can move or free the cell and give the offset to a different string. So `visitRoots` and `visitRootsFast` call `clearUTF16DecodeCache()` (`ch_utf16_cache_clear`) in each minor and major GC, and `resetEphemeralCachesForSnapshot` calls it before a checkpoint, rollback, or snapshot. `JSVM.deinit` frees the backing buffers via `ch_utf16_cache_free`.
+- Strings shorter than `CH_UTF16_CACHE_MIN_BYTES` (64 bytes) decode directly on the stack with no cache entry or heap allocation. C++ JSI `utf16` and `getStringData` read `utf16CacheBuf` read-only (copying out before invoking callbacks for re-entrancy and CRT safety) and fall back to a NEON-vectorized `decodeWtf8ToUtf16Buf`.
 
 ## String Keys
 

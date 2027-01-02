@@ -396,17 +396,66 @@ static inline __attribute__((always_inline)) int32_t ch_tc_ascii_byte_at(const u
     return bytes[(uint32_t)d];
 }
 
+static inline __attribute__((always_inline)) int32_t ch_tc_utf16_cached_unit_at(const ChVmState *vm, uint64_t recv, uint32_t argc, uint64_t pos) {
+    if (__builtin_expect(argc == 0u || !ch_is_number(pos), 0)) return -1;
+    const uint16_t *units = NULL;
+    uint32_t uLen = 0u;
+    if (__builtin_expect(vm->utf16CacheKey[0] == recv && vm->utf16CacheBuf[0] != NULL, 1)) {
+        units = vm->utf16CacheBuf[0];
+        uLen = vm->utf16CacheLen[0];
+    } else if (vm->utf16CacheKey[1] == recv && vm->utf16CacheBuf[1] != NULL) {
+        units = vm->utf16CacheBuf[1];
+        uLen = vm->utf16CacheLen[1];
+    } else {
+        return -1;
+    }
+    const double d = ch_u64_to_f64(pos);
+    if (__builtin_expect(!(d >= 0.0 && d < (double)uLen), 0)) return -1;
+    return (int32_t)units[(uint32_t)d];
+}
+
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_bm_char_code_at_slow(CH_TC_PARAMS) {
+    uint64_t out;
+    if (ch_string_char_code_at_c(vm, CH_TC_BM_THIS, C_OF(w) > 0u ? CH_TC_BM_ARGS[0] : CH_ETAG_UNDEFINED, &out)) {
+        CH_TC_BM_RET(out);
+    }
+    CH_TC_TAIL(ch_tc_bm_leaf);
+}
+
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_bm_char_code_at_utf16(CH_TC_PARAMS) {
+    const int32_t c = ch_tc_utf16_cached_unit_at(vm, CH_TC_BM_THIS, C_OF(w), CH_TC_BM_ARGS[0]);
+    if (__builtin_expect(c < 0, 0)) CH_TC_TAIL(ch_tc_bm_char_code_at_slow);
+    CH_TC_BM_RET(ch_f64_to_u64_nonan((double)c));
+}
+
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_bm_char_at_slow(CH_TC_PARAMS) {
+    uint64_t out;
+    if (ch_string_char_at_c(vm, CH_TC_BM_THIS, C_OF(w) > 0u ? CH_TC_BM_ARGS[0] : CH_ETAG_UNDEFINED, 0, &out)) {
+        CH_TC_BM_RET(out);
+    }
+    CH_TC_TAIL(ch_tc_bm_leaf);
+}
+
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_bm_char_at_utf16(CH_TC_PARAMS) {
+    const int32_t c = ch_tc_utf16_cached_unit_at(vm, CH_TC_BM_THIS, C_OF(w), CH_TC_BM_ARGS[0]);
+    if (__builtin_expect(c >= 0, 1)) {
+        const uint64_t v = ch_tc_utf16_unit_to_str(vm, cage, (uint32_t)c);
+        if (__builtin_expect(v != 0u, 1)) CH_TC_BM_RET(v);
+    }
+    CH_TC_TAIL(ch_tc_bm_char_at_slow);
+}
+
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_bm_char_code_at(CH_TC_PARAMS) {
     const int32_t c = ch_tc_ascii_byte_at(cage, CH_TC_BM_THIS, C_OF(w), CH_TC_BM_ARGS[0]);
-    if (__builtin_expect(c < 0, 0)) CH_TC_TAIL(ch_tc_bm_leaf);
+    if (__builtin_expect(c < 0, 0)) CH_TC_TAIL(ch_tc_bm_char_code_at_utf16);
     CH_TC_BM_RET(ch_f64_to_u64_nonan((double)c));
 }
 
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_bm_char_at(CH_TC_PARAMS) {
     const int32_t c = ch_tc_ascii_byte_at(cage, CH_TC_BM_THIS, C_OF(w), CH_TC_BM_ARGS[0]);
-    if (__builtin_expect(c < 0 || c >= 128 || vm->asciiCharStrings == NULL, 0)) CH_TC_TAIL(ch_tc_bm_leaf);
+    if (__builtin_expect(c < 0 || c >= 128 || vm->asciiCharStrings == NULL, 0)) CH_TC_TAIL(ch_tc_bm_char_at_utf16);
     const uint64_t v = vm->asciiCharStrings[c];
-    if (__builtin_expect(v == 0u, 0)) CH_TC_TAIL(ch_tc_bm_leaf);
+    if (__builtin_expect(v == 0u, 0)) CH_TC_TAIL(ch_tc_bm_char_at_slow);
     CH_TC_BM_RET(v);
 }
 

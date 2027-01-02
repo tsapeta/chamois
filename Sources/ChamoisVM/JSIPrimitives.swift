@@ -1944,7 +1944,7 @@ extension JSVM {
                 }
                 if curVal.isObject || curVal.isClosure {
                     var skipThenLookup = false
-                    if curVal.isObject, let ptr = curVal.asPtr, !ptr.isNull, let buf = vm.absentCacheBuf {
+                    if curVal.isObject, let ptr = curVal.asPtr, !ptr.isNull, let buf = vm.statePtr.pointee.absentCache {
                         let oc = vm.heap.rawPtr(ptr).load(as: ChObjectCell.self)
                         if UInt32(oc.header.kind) == CH_CELL_OBJECT,
                            (oc.header.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0,
@@ -4168,80 +4168,19 @@ extension JSVM {
 
     /// Encode UTF-16 code units into WTF-8 bytes (standard UTF-8 for valid scalars + 3-byte CESU-8 for lone surrogates).
     public static func encodeUTF16ToWTF8(_ units: UnsafeBufferPointer<UInt16>) -> [UInt8] {
-        var out: [UInt8] = []
-        out.reserveCapacity(units.count)
-        var i = 0
-        let n = units.count
-        while i < n {
-            let u = UInt32(units[i])
-            if u < 0x80 {
-                out.append(UInt8(u))
-                i += 1
-            } else if u < 0x800 {
-                out.append(UInt8(0xC0 | (u >> 6)))
-                out.append(UInt8(0x80 | (u & 0x3F)))
-                i += 1
-            } else if u >= 0xD800 && u <= 0xDBFF && i + 1 < n {
-                let low = UInt32(units[i + 1])
-                if low >= 0xDC00 && low <= 0xDFFF {
-                    let cp = 0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00)
-                    out.append(UInt8(0xF0 | (cp >> 18)))
-                    out.append(UInt8(0x80 | ((cp >> 12) & 0x3F)))
-                    out.append(UInt8(0x80 | ((cp >> 6) & 0x3F)))
-                    out.append(UInt8(0x80 | (cp & 0x3F)))
-                    i += 2
-                    continue
-                }
-                // Lone high surrogate: 3-byte WTF-8
-                out.append(UInt8(0xE0 | (u >> 12)))
-                out.append(UInt8(0x80 | ((u >> 6) & 0x3F)))
-                out.append(UInt8(0x80 | (u & 0x3F)))
-                i += 1
-            } else {
-                out.append(UInt8(0xE0 | (u >> 12)))
-                out.append(UInt8(0x80 | ((u >> 6) & 0x3F)))
-                out.append(UInt8(0x80 | (u & 0x3F)))
-                i += 1
-            }
+        guard !units.isEmpty, let base = units.baseAddress else { return [] }
+        let byteLen = ch_utf16_to_wtf8_len(base, units.count, nil)
+        return Array(unsafeUninitializedCapacity: byteLen) { buf, initializedCount in
+            initializedCount = ch_utf16_to_wtf8(base, units.count, buf.baseAddress!)
         }
-        return out
     }
 
     /// Decode WTF-8 bytes back into exact UTF-16 code units (preserving lone surrogates).
     public static func decodeWTF8ToUTF16(_ bytes: UnsafeBufferPointer<UInt8>) -> [UInt16] {
-        var out: [UInt16] = []
-        out.reserveCapacity(bytes.count)
-        var i = 0
-        let n = bytes.count
-        while i < n {
-            let b0 = bytes[i]
-            if b0 < 0x80 {
-                out.append(UInt16(b0))
-                i += 1
-            } else if (b0 & 0xE0) == 0xC0 && i + 1 < n {
-                let cp = (UInt32(b0 & 0x1F) << 6) | UInt32(bytes[i + 1] & 0x3F)
-                out.append(UInt16(cp))
-                i += 2
-            } else if (b0 & 0xF0) == 0xE0 && i + 2 < n {
-                let cp = (UInt32(b0 & 0x0F) << 12) | (UInt32(bytes[i + 1] & 0x3F) << 6) | UInt32(bytes[i + 2] & 0x3F)
-                out.append(UInt16(cp))
-                i += 3
-            } else if (b0 & 0xF8) == 0xF0 && i + 3 < n {
-                let cp = (UInt32(b0 & 0x07) << 18) | (UInt32(bytes[i + 1] & 0x3F) << 12) | (UInt32(bytes[i + 2] & 0x3F) << 6) | UInt32(bytes[i + 3] & 0x3F)
-                if cp >= 0x10000 && cp <= 0x10FFFF {
-                    let v = cp - 0x10000
-                    out.append(UInt16(0xD800 + (v >> 10)))
-                    out.append(UInt16(0xDC00 + (v & 0x3FF)))
-                } else {
-                    out.append(0xFFFD)
-                }
-                i += 4
-            } else {
-                out.append(0xFFFD)
-                i += 1
-            }
+        guard !bytes.isEmpty, let base = bytes.baseAddress else { return [] }
+        return Array(unsafeUninitializedCapacity: bytes.count) { buf, initializedCount in
+            initializedCount = ch_wtf8_to_utf16(base, bytes.count, buf.baseAddress!)
         }
-        return out
     }
 
     public func allocStringFromUTF16(_ ptr: UnsafePointer<UInt16>?, count: Int, oldGen: Bool = false) throws -> JSValue {
@@ -4249,43 +4188,53 @@ extension JSVM {
             guard count > 0, let ptr else {
                 return try allocStringInline(bytes: UnsafeBufferPointer(start: nil, count: 0), oldGen: oldGen)
             }
-            let wtf8 = Self.encodeUTF16ToWTF8(UnsafeBufferPointer(start: ptr, count: count))
-            return try wtf8.withUnsafeBufferPointer { buf in
-                try allocStringInline(bytes: buf, oldGen: oldGen)
+            var isAscii: Int32 = 0
+            let byteLen = ch_utf16_to_wtf8_len(ptr, count, &isAscii)
+            return try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: byteLen) { tmp in
+                let written = ch_utf16_to_wtf8(ptr, count, tmp.baseAddress!)
+                return try allocStringInline(bytes: UnsafeBufferPointer(start: tmp.baseAddress, count: written), oldGen: oldGen)
             }
+        }
+    }
+
+    /// Provides zero-copy temporary access to the UTF-16 code units of `val` using the C 2-entry
+    /// decode cache on `ChVmState` for strings >= 64 bytes and a stack buffer for shorter strings.
+    /// `body` must not trigger a GC or overwrite the decode cache while reading the buffer.
+    // @ref LLP 0001#string-utf-16-decode-cache -- the key is a cage offset, so each GC must drop the entries
+    @inline(__always)
+    func withStringUTF16<R>(_ val: JSValue, _ body: (UnsafeBufferPointer<UInt16>) throws -> R) rethrows -> R {
+        var cachedPtr: UnsafePointer<UInt16>? = nil
+        var cachedLen: UInt32 = 0
+        if ch_string_utf16_cached(statePtr, val.raw, &cachedPtr, &cachedLen) != 0 {
+            return try body(UnsafeBufferPointer(start: cachedPtr, count: Int(cachedLen)))
+        }
+        guard let bytes = readStringBytes(val), !bytes.isEmpty, let base = bytes.baseAddress else {
+            return try body(UnsafeBufferPointer(start: nil, count: 0))
+        }
+        return try withUnsafeTemporaryAllocation(of: UInt16.self, capacity: bytes.count) { tmp in
+            let written = ch_wtf8_to_utf16(base, bytes.count, tmp.baseAddress!)
+            return try body(UnsafeBufferPointer(start: tmp.baseAddress, count: written))
         }
     }
 
     /// The UTF-16 code units of the string `val`, or an empty array for a value that is not a string.
     ///
     /// A string is WTF-8 bytes, so this decodes all of it. The two strings that were decoded last
-    /// stay in `utf16DecodeCache`, by the raw value of the string (its cage offset): a loop that
-    /// reads one code unit of a non-ASCII string in each step (`s.charCodeAt(i)`, `s[i]`) then
-    /// decodes the string one time, not one time for each step.
+    /// stay in `ChVmState.utf16CacheKey`/`utf16CacheBuf`, by the raw value of the string (its cage
+    /// offset): a loop that reads one code unit of a non-ASCII string in each step (`s.charCodeAt(i)`,
+    /// `s[i]`, `s.at(i)`, `s.codePointAt(i)`) then decodes the string one time.
     // @ref LLP 0001#string-utf-16-decode-cache -- the key is a cage offset, so each GC must drop the entries
     public func readStringUTF16(_ val: JSValue) -> [UInt16] {
         withBoundary {
-            let raw = val.raw
-            if raw == utf16DecodeCache.0.key { return utf16DecodeCache.0.units }
-            if raw == utf16DecodeCache.1.key { return utf16DecodeCache.1.units }
-            guard let bytes = readStringBytes(val) else { return [] }
-            let units = Self.decodeWTF8ToUTF16(bytes)
-            // A short string costs less to decode again than to keep.
-            if bytes.count >= JSVM.utf16DecodeCacheMinBytes {
-                utf16DecodeCache.1 = utf16DecodeCache.0
-                utf16DecodeCache.0 = (raw, units)
-            }
-            return units
+            withStringUTF16(val) { Array($0) }
         }
     }
 
-    /// Drops the entries of `utf16DecodeCache`. Each GC calls this, because a GC can move or free
-    /// the string of an entry and give its cage offset to a different string.
+    /// Drops the entries of the C UTF-16 decode cache. Each GC calls this, because a GC can move or
+    /// free the string of an entry and give its cage offset to a different string.
     @inline(__always)
     func clearUTF16DecodeCache() {
-        if utf16DecodeCache.0.key != 0 {
-            utf16DecodeCache = ((0, []), (0, []))
-        }
+        ch_utf16_cache_clear(statePtr)
     }
 
     // MARK: - JSI Bridge Helpers
@@ -4487,6 +4436,13 @@ extension JSVM {
     }
 
     public func jsiGetProperty(_ objVal: JSValue, atomId: UInt32) -> (status: Int32, result: JSValue) {
+        if threadSafetyMode == .unchecked && !validateForeignValues && !cStateDirty && atomId != 0 {
+            var out: UInt64 = CH_ETAG_UNDEFINED
+            if ch_plain_get_prop_cached(statePtr, statePtr.pointee.cageBase, objVal.raw, atomId, nil, 1, &out) == 1 {
+                hasPendingJSException = false
+                return (CH_DISPATCH_OK, JSValue(raw: out))
+            }
+        }
         let (st, val) = jsiCapture {
             try getPropertyThrowing(objVal, atomId: atomId)
         }
@@ -4494,6 +4450,17 @@ extension JSVM {
     }
 
     public func jsiGetProperty(_ objVal: JSValue, nameVal: JSValue) -> (status: Int32, result: JSValue) {
+        if threadSafetyMode == .unchecked && !validateForeignValues && !cStateDirty {
+            let atom = ch_key_atom(statePtr, nameVal.raw, 0)
+            if atom != 0 {
+                var out: UInt64 = CH_ETAG_UNDEFINED
+                let recordCache: Int32 = atom == CH_SHAPE_NONE ? 0 : 1
+                if ch_plain_get_prop_cached(statePtr, statePtr.pointee.cageBase, objVal.raw, atom, nil, recordCache, &out) == 1 {
+                    hasPendingJSException = false
+                    return (CH_DISPATCH_OK, JSValue(raw: out))
+                }
+            }
+        }
         let (st, val) = jsiCapture {
             let mark = tempRoots.count
             let objIdx = pushTempRoot(objVal)
@@ -4538,6 +4505,12 @@ extension JSVM {
     }
 
     public func jsiSetProperty(_ objVal: JSValue, atomId: UInt32, value: JSValue) -> Int32 {
+        if threadSafetyMode == .unchecked && !validateForeignValues && !cStateDirty && atomId != 0 {
+            if ch_plain_set_prop_cached(statePtr, objVal.raw, atomId, value.raw, 0, nil, 1) != 0 {
+                hasPendingJSException = false
+                return CH_DISPATCH_OK
+            }
+        }
         let (st, _) = jsiCapture {
             try setProperty(objVal, atomId: atomId, value: value, strict: true)
         }
@@ -4545,6 +4518,15 @@ extension JSVM {
     }
 
     public func jsiSetProperty(_ objVal: JSValue, nameVal: JSValue, value: JSValue) -> Int32 {
+        if threadSafetyMode == .unchecked && !validateForeignValues && !cStateDirty {
+            let atom = ch_key_atom(statePtr, nameVal.raw, 1)
+            if atom != 0 {
+                if ch_plain_set_prop_cached(statePtr, objVal.raw, atom, value.raw, 0, nil, 1) != 0 {
+                    hasPendingJSException = false
+                    return CH_DISPATCH_OK
+                }
+            }
+        }
         let (st, _) = jsiCapture {
             let mark = tempRoots.count
             let objIdx = pushTempRoot(objVal)

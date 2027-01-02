@@ -292,6 +292,7 @@ struct SnapshotTests {
                 "vmId", "hostRootCount", "activeHostRootCount", "activeLazyTableCount", "vmStartUptimeNs",
                 "lastSyncedMinorGCs", "lastSyncedMajorGCs", "cStateDirty", "regCapacity", "frameCapacity",
                 "picEpoch", "gcEpoch", "minorGCs", "majorGCs", "collCacheMask", "collYoungLimit",
+                "picProtoHolderCap", "picProtoHolderCount", "hasNurseryProtoInPIC",
                 "nurseryStart", "nurseryPtr", "nurseryEnd", "barrierLimit", "oldPtr", "oldEnd",
                 "hasFuelLimit", "fuelBudgetLeft", "fuelSpent",
             ]

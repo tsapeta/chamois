@@ -56,6 +56,160 @@ inline bool isHeapPtrRaw(uint64_t v) noexcept {
   return v >= CH_FIRST_PTR_BITS;
 }
 
+#if defined(__aarch64__)
+static const uint8_t kUtf8MixCompact[128][16] = {
+    {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}, {0,1,4,5,6,7,8,9,10,11,12,13,14,15,255,255},
+    {0,1,2,3,6,7,8,9,10,11,12,13,14,15,255,255}, {0,1,6,7,8,9,10,11,12,13,14,15,255,255,255,255},
+    {0,1,2,3,4,5,8,9,10,11,12,13,14,15,255,255}, {0,1,4,5,8,9,10,11,12,13,14,15,255,255,255,255},
+    {0,1,2,3,8,9,10,11,12,13,14,15,255,255,255,255}, {0,1,8,9,10,11,12,13,14,15,255,255,255,255,255,255},
+    {0,1,2,3,4,5,6,7,10,11,12,13,14,15,255,255}, {0,1,4,5,6,7,10,11,12,13,14,15,255,255,255,255},
+    {0,1,2,3,6,7,10,11,12,13,14,15,255,255,255,255}, {0,1,6,7,10,11,12,13,14,15,255,255,255,255,255,255},
+    {0,1,2,3,4,5,10,11,12,13,14,15,255,255,255,255}, {0,1,4,5,10,11,12,13,14,15,255,255,255,255,255,255},
+    {0,1,2,3,10,11,12,13,14,15,255,255,255,255,255,255}, {0,1,10,11,12,13,14,15,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,6,7,8,9,12,13,14,15,255,255}, {0,1,4,5,6,7,8,9,12,13,14,15,255,255,255,255},
+    {0,1,2,3,6,7,8,9,12,13,14,15,255,255,255,255}, {0,1,6,7,8,9,12,13,14,15,255,255,255,255,255,255},
+    {0,1,2,3,4,5,8,9,12,13,14,15,255,255,255,255}, {0,1,4,5,8,9,12,13,14,15,255,255,255,255,255,255},
+    {0,1,2,3,8,9,12,13,14,15,255,255,255,255,255,255}, {0,1,8,9,12,13,14,15,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,6,7,12,13,14,15,255,255,255,255}, {0,1,4,5,6,7,12,13,14,15,255,255,255,255,255,255},
+    {0,1,2,3,6,7,12,13,14,15,255,255,255,255,255,255}, {0,1,6,7,12,13,14,15,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,12,13,14,15,255,255,255,255,255,255}, {0,1,4,5,12,13,14,15,255,255,255,255,255,255,255,255},
+    {0,1,2,3,12,13,14,15,255,255,255,255,255,255,255,255}, {0,1,12,13,14,15,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,6,7,8,9,10,11,14,15,255,255}, {0,1,4,5,6,7,8,9,10,11,14,15,255,255,255,255},
+    {0,1,2,3,6,7,8,9,10,11,14,15,255,255,255,255}, {0,1,6,7,8,9,10,11,14,15,255,255,255,255,255,255},
+    {0,1,2,3,4,5,8,9,10,11,14,15,255,255,255,255}, {0,1,4,5,8,9,10,11,14,15,255,255,255,255,255,255},
+    {0,1,2,3,8,9,10,11,14,15,255,255,255,255,255,255}, {0,1,8,9,10,11,14,15,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,6,7,10,11,14,15,255,255,255,255}, {0,1,4,5,6,7,10,11,14,15,255,255,255,255,255,255},
+    {0,1,2,3,6,7,10,11,14,15,255,255,255,255,255,255}, {0,1,6,7,10,11,14,15,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,10,11,14,15,255,255,255,255,255,255}, {0,1,4,5,10,11,14,15,255,255,255,255,255,255,255,255},
+    {0,1,2,3,10,11,14,15,255,255,255,255,255,255,255,255}, {0,1,10,11,14,15,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,6,7,8,9,14,15,255,255,255,255}, {0,1,4,5,6,7,8,9,14,15,255,255,255,255,255,255},
+    {0,1,2,3,6,7,8,9,14,15,255,255,255,255,255,255}, {0,1,6,7,8,9,14,15,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,8,9,14,15,255,255,255,255,255,255}, {0,1,4,5,8,9,14,15,255,255,255,255,255,255,255,255},
+    {0,1,2,3,8,9,14,15,255,255,255,255,255,255,255,255}, {0,1,8,9,14,15,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,6,7,14,15,255,255,255,255,255,255}, {0,1,4,5,6,7,14,15,255,255,255,255,255,255,255,255},
+    {0,1,2,3,6,7,14,15,255,255,255,255,255,255,255,255}, {0,1,6,7,14,15,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,14,15,255,255,255,255,255,255,255,255}, {0,1,4,5,14,15,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,14,15,255,255,255,255,255,255,255,255,255,255}, {0,1,14,15,255,255,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,6,7,8,9,10,11,12,13,255,255}, {0,1,4,5,6,7,8,9,10,11,12,13,255,255,255,255},
+    {0,1,2,3,6,7,8,9,10,11,12,13,255,255,255,255}, {0,1,6,7,8,9,10,11,12,13,255,255,255,255,255,255},
+    {0,1,2,3,4,5,8,9,10,11,12,13,255,255,255,255}, {0,1,4,5,8,9,10,11,12,13,255,255,255,255,255,255},
+    {0,1,2,3,8,9,10,11,12,13,255,255,255,255,255,255}, {0,1,8,9,10,11,12,13,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,6,7,10,11,12,13,255,255,255,255}, {0,1,4,5,6,7,10,11,12,13,255,255,255,255,255,255},
+    {0,1,2,3,6,7,10,11,12,13,255,255,255,255,255,255}, {0,1,6,7,10,11,12,13,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,10,11,12,13,255,255,255,255,255,255}, {0,1,4,5,10,11,12,13,255,255,255,255,255,255,255,255},
+    {0,1,2,3,10,11,12,13,255,255,255,255,255,255,255,255}, {0,1,10,11,12,13,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,6,7,8,9,12,13,255,255,255,255}, {0,1,4,5,6,7,8,9,12,13,255,255,255,255,255,255},
+    {0,1,2,3,6,7,8,9,12,13,255,255,255,255,255,255}, {0,1,6,7,8,9,12,13,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,8,9,12,13,255,255,255,255,255,255}, {0,1,4,5,8,9,12,13,255,255,255,255,255,255,255,255},
+    {0,1,2,3,8,9,12,13,255,255,255,255,255,255,255,255}, {0,1,8,9,12,13,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,6,7,12,13,255,255,255,255,255,255}, {0,1,4,5,6,7,12,13,255,255,255,255,255,255,255,255},
+    {0,1,2,3,6,7,12,13,255,255,255,255,255,255,255,255}, {0,1,6,7,12,13,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,12,13,255,255,255,255,255,255,255,255}, {0,1,4,5,12,13,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,12,13,255,255,255,255,255,255,255,255,255,255}, {0,1,12,13,255,255,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,6,7,8,9,10,11,255,255,255,255}, {0,1,4,5,6,7,8,9,10,11,255,255,255,255,255,255},
+    {0,1,2,3,6,7,8,9,10,11,255,255,255,255,255,255}, {0,1,6,7,8,9,10,11,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,8,9,10,11,255,255,255,255,255,255}, {0,1,4,5,8,9,10,11,255,255,255,255,255,255,255,255},
+    {0,1,2,3,8,9,10,11,255,255,255,255,255,255,255,255}, {0,1,8,9,10,11,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,6,7,10,11,255,255,255,255,255,255}, {0,1,4,5,6,7,10,11,255,255,255,255,255,255,255,255},
+    {0,1,2,3,6,7,10,11,255,255,255,255,255,255,255,255}, {0,1,6,7,10,11,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,10,11,255,255,255,255,255,255,255,255}, {0,1,4,5,10,11,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,10,11,255,255,255,255,255,255,255,255,255,255}, {0,1,10,11,255,255,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,6,7,8,9,255,255,255,255,255,255}, {0,1,4,5,6,7,8,9,255,255,255,255,255,255,255,255},
+    {0,1,2,3,6,7,8,9,255,255,255,255,255,255,255,255}, {0,1,6,7,8,9,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,8,9,255,255,255,255,255,255,255,255}, {0,1,4,5,8,9,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,8,9,255,255,255,255,255,255,255,255,255,255}, {0,1,8,9,255,255,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,6,7,255,255,255,255,255,255,255,255}, {0,1,4,5,6,7,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,6,7,255,255,255,255,255,255,255,255,255,255}, {0,1,6,7,255,255,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,4,5,255,255,255,255,255,255,255,255,255,255}, {0,1,4,5,255,255,255,255,255,255,255,255,255,255,255,255},
+    {0,1,2,3,255,255,255,255,255,255,255,255,255,255,255,255}, {0,1,255,255,255,255,255,255,255,255,255,255,255,255,255,255},
+};
+
+static const uint8_t kUtf16MixPack[16][8] = {
+    {0,2,4,6,255,255,255,255}, {0,1,2,4,6,255,255,255},
+    {0,2,3,4,6,255,255,255},   {0,1,2,3,4,6,255,255},
+    {0,2,4,5,6,255,255,255},   {0,1,2,4,5,6,255,255},
+    {0,2,3,4,5,6,255,255},     {0,1,2,3,4,5,6,255},
+    {0,2,4,6,7,255,255,255},   {0,1,2,4,6,7,255,255},
+    {0,2,3,4,6,7,255,255},     {0,1,2,3,4,6,7,255},
+    {0,2,4,5,6,7,255,255},     {0,1,2,4,5,6,7,255},
+    {0,2,3,4,5,6,7,255},       {0,1,2,3,4,5,6,7},
+};
+
+inline void neonDecodeMixAscii2Byte(
+    const uint8_t* data,
+    size_t len,
+    char16_t* out,
+    size_t& i,
+    size_t& outLen) noexcept {
+  static constexpr uint8_t kBits[16] = {
+      1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+  const uint8x16_t vC0 = vdupq_n_u8(0xC0);
+  const uint8x16_t v1F = vdupq_n_u8(0x1F);
+  const uint8x16_t v3F = vdupq_n_u8(0x3F);
+  const int8x16_t vNeg64 = vdupq_n_s8(-64);
+  const uint8x16_t vBits = vld1q_u8(kBits);
+  const uint8x16_t vZero = vdupq_n_u8(0);
+  while (i + 17 <= len) {
+    const uint32_t extra = data[i + 15] >= 0xC0 ? 1u : 0u;
+    const size_t nextI = i + 16u + extra;
+    uint8x16_t v = vld1q_u8(data + i);
+    if (vmaxvq_u8(v) >= 0xE0) {
+      break;
+    }
+    if (extra != 0 && (data[i + 16] & 0xC0) != 0x80) {
+      break;
+    }
+    uint8x16_t isLead = vcgeq_u8(v, vC0);
+    uint8x16_t isCont = vcltq_s8(vreinterpretq_s8_u8(v), vNeg64);
+    uint8x16_t leadBits = vandq_u8(isLead, vBits);
+    uint8x16_t contBits = vandq_u8(isCont, vBits);
+    uint32_t leadLo = vaddv_u8(vget_low_u8(leadBits));
+    uint32_t leadHi = vaddv_u8(vget_high_u8(leadBits));
+    uint32_t contLo = vaddv_u8(vget_low_u8(contBits));
+    uint32_t contHi = vaddv_u8(vget_high_u8(contBits));
+    uint32_t leadMask = leadLo | (leadHi << 8);
+    uint32_t contMask = contLo | (contHi << 8);
+    if (((leadMask << 1) & 0xFFFFu) != contMask) {
+      break;
+    }
+    uint8x16_t vNext = vld1q_u8(data + i + 1);
+    uint8x16_t vMasked = vandq_u8(v, v1F);
+    uint8x16_t vNextMasked = vandq_u8(vNext, v3F);
+    uint16x8_t loAscii = vmovl_u8(vget_low_u8(v));
+    uint16x8_t loTwoB = vorrq_u16(
+        vshlq_n_u16(vmovl_u8(vget_low_u8(vMasked)), 6),
+        vmovl_u8(vget_low_u8(vNextMasked)));
+    uint16x8_t loLead16 =
+        vreinterpretq_u16_s16(vmovl_s8(vreinterpret_s8_u8(vget_low_u8(isLead))));
+    uint16x8_t loUnits = vbslq_u16(loLead16, loTwoB, loAscii);
+    uint16x8_t hiAscii = vmovl_high_u8(v);
+    uint16x8_t hiTwoB = vorrq_u16(
+        vshlq_n_u16(vmovl_high_u8(vMasked), 6),
+        vmovl_high_u8(vNextMasked));
+    uint16x8_t hiLead16 =
+        vreinterpretq_u16_s16(vmovl_high_s8(vreinterpretq_s8_u8(isLead)));
+    uint16x8_t hiUnits = vbslq_u16(hiLead16, hiTwoB, hiAscii);
+    uint8x16_t loPacked = vqtbl1q_u8(
+        vreinterpretq_u8_u16(loUnits), vld1q_u8(kUtf8MixCompact[contLo >> 1]));
+    uint8x16_t hiPacked = vqtbl1q_u8(
+        vreinterpretq_u8_u16(hiUnits), vld1q_u8(kUtf8MixCompact[contHi >> 1]));
+    if ((contHi & 1u) != 0) {
+      hiPacked = vextq_u8(hiPacked, vZero, 2);
+    }
+    const size_t loCount = 8u - static_cast<size_t>(__builtin_popcount(contLo));
+    const size_t hiCount = 8u - static_cast<size_t>(__builtin_popcount(contHi));
+    vst1q_u16(
+        reinterpret_cast<uint16_t*>(out + outLen),
+        vreinterpretq_u16_u8(loPacked));
+    vst1q_u16(
+        reinterpret_cast<uint16_t*>(out + outLen + loCount),
+        vreinterpretq_u16_u8(hiPacked));
+    outLen += loCount + hiCount;
+    i = nextI;
+  }
+}
+#endif
+
 // Decode WTF-8 bytes into UTF-16 code units (preserving lone surrogates).
 // Output buffer must have room for at least `len` char16_t elements.
 inline size_t decodeWtf8ToUtf16Buf(
@@ -85,16 +239,107 @@ inline size_t decodeWtf8ToUtf16Buf(
           } while (vmaxvq_u8(v) < 0x80);
           continue;
         }
+        if (vmaxv_u8(vget_low_u8(v)) < 0x80) {
+          vst1q_u16(
+              reinterpret_cast<uint16_t*>(out + outLen),
+              vmovl_u8(vget_low_u8(v)));
+          i += 8;
+          outLen += 8;
+          continue;
+        }
+        size_t savedI = i;
+        neonDecodeMixAscii2Byte(data, len, out, i, outLen);
+        if (i != savedI) {
+          continue;
+        }
+      } else if (i + 8 <= len) {
+        uint8x8_t v = vld1_u8(data + i);
+        if (vmaxv_u8(v) < 0x80) {
+          vst1q_u16(reinterpret_cast<uint16_t*>(out + outLen), vmovl_u8(v));
+          i += 8;
+          outLen += 8;
+          continue;
+        }
       }
 #endif
-      out[outLen++] = static_cast<char16_t>(b0);
-      i += 1;
+      do {
+        out[outLen++] = static_cast<char16_t>(b0);
+        i += 1;
+      } while (i < len && (b0 = data[i]) < 0x80);
     } else if ((b0 & 0xE0) == 0xC0 && i + 1 < len) {
-      uint32_t cp = (static_cast<uint32_t>(b0 & 0x1F) << 6) |
-          static_cast<uint32_t>(data[i + 1] & 0x3F);
-      out[outLen++] = static_cast<char16_t>(cp);
-      i += 2;
+#if defined(__aarch64__)
+      if (i + 16 <= len) {
+        uint8x8x2_t p = vld2_u8(data + i);
+        uint8x8_t bad0 = veor_u8(vand_u8(p.val[0], vdup_n_u8(0xE0)), vdup_n_u8(0xC0));
+        uint8x8_t bad1 = veor_u8(vand_u8(p.val[1], vdup_n_u8(0xC0)), vdup_n_u8(0x80));
+        if (vmaxv_u8(vorr_u8(bad0, bad1)) == 0) {
+          do {
+            uint16x8_t hi = vshlq_n_u16(
+                vmovl_u8(vand_u8(p.val[0], vdup_n_u8(0x1F))), 6);
+            uint16x8_t lo = vmovl_u8(vand_u8(p.val[1], vdup_n_u8(0x3F)));
+            vst1q_u16(
+                reinterpret_cast<uint16_t*>(out + outLen), vorrq_u16(hi, lo));
+            i += 16;
+            outLen += 8;
+            if (i + 16 > len) {
+              break;
+            }
+            p = vld2_u8(data + i);
+            bad0 = veor_u8(vand_u8(p.val[0], vdup_n_u8(0xE0)), vdup_n_u8(0xC0));
+            bad1 = veor_u8(vand_u8(p.val[1], vdup_n_u8(0xC0)), vdup_n_u8(0x80));
+          } while (vmaxv_u8(vorr_u8(bad0, bad1)) == 0);
+          continue;
+        }
+      }
+      if (i + 17 <= len) {
+        size_t savedI = i;
+        neonDecodeMixAscii2Byte(data, len, out, i, outLen);
+        if (i != savedI) {
+          continue;
+        }
+      }
+#endif
+      do {
+        uint32_t cp = (static_cast<uint32_t>(b0 & 0x1F) << 6) |
+            static_cast<uint32_t>(data[i + 1] & 0x3F);
+        out[outLen++] = static_cast<char16_t>(cp);
+        i += 2;
+        if (i + 1 >= len) {
+          break;
+        }
+        b0 = data[i];
+      } while ((b0 & 0xE0) == 0xC0);
     } else if ((b0 & 0xF0) == 0xE0 && i + 2 < len) {
+#if defined(__aarch64__)
+      if (i + 24 <= len) {
+        uint8x8x3_t p = vld3_u8(data + i);
+        uint8x8_t bad0 = veor_u8(vand_u8(p.val[0], vdup_n_u8(0xF0)), vdup_n_u8(0xE0));
+        uint8x8_t bad1 = veor_u8(vand_u8(p.val[1], vdup_n_u8(0xC0)), vdup_n_u8(0x80));
+        uint8x8_t bad2 = veor_u8(vand_u8(p.val[2], vdup_n_u8(0xC0)), vdup_n_u8(0x80));
+        if (vmaxv_u8(vorr_u8(bad0, vorr_u8(bad1, bad2))) == 0) {
+          do {
+            uint16x8_t h0 = vshlq_n_u16(
+                vmovl_u8(vand_u8(p.val[0], vdup_n_u8(0x0F))), 12);
+            uint16x8_t h1 = vshlq_n_u16(
+                vmovl_u8(vand_u8(p.val[1], vdup_n_u8(0x3F))), 6);
+            uint16x8_t h2 = vmovl_u8(vand_u8(p.val[2], vdup_n_u8(0x3F)));
+            vst1q_u16(
+                reinterpret_cast<uint16_t*>(out + outLen),
+                vorrq_u16(vorrq_u16(h0, h1), h2));
+            i += 24;
+            outLen += 8;
+            if (i + 24 > len) {
+              break;
+            }
+            p = vld3_u8(data + i);
+            bad0 = veor_u8(vand_u8(p.val[0], vdup_n_u8(0xF0)), vdup_n_u8(0xE0));
+            bad1 = veor_u8(vand_u8(p.val[1], vdup_n_u8(0xC0)), vdup_n_u8(0x80));
+            bad2 = veor_u8(vand_u8(p.val[2], vdup_n_u8(0xC0)), vdup_n_u8(0x80));
+          } while (vmaxv_u8(vorr_u8(bad0, vorr_u8(bad1, bad2))) == 0);
+          continue;
+        }
+      }
+#endif
       do {
         uint32_t cp = (static_cast<uint32_t>(b0 & 0x0F) << 12) |
             (static_cast<uint32_t>(data[i + 1] & 0x3F) << 6) |
@@ -131,6 +376,166 @@ inline size_t decodeWtf8ToUtf16Buf(
     }
   }
   return outLen;
+}
+
+// Encode UTF-16 code units into WTF-8 (when replaceLoneSurrogates == false) or valid UTF-8
+// (replacing lone surrogates with U+FFFD when replaceLoneSurrogates == true).
+// Returns cap + 1 if the encoded output would exceed cap.
+template <bool ReplaceLoneSurrogates>
+inline size_t encodeUtf16Bounded(
+    const char16_t* src,
+    size_t len,
+    uint8_t* dst,
+    size_t cap,
+    bool& outIsAscii) noexcept {
+  size_t i = 0;
+  size_t out = 0;
+  bool isAscii = true;
+  while (i < len) {
+#if defined(__aarch64__)
+    if (i + 8 <= len && out + 8 <= cap) {
+      uint16x8_t v = vld1q_u16(reinterpret_cast<const uint16_t*>(src + i));
+      uint16_t vmax = vmaxvq_u16(v);
+      if (vmax < 0x80u) {
+        do {
+          vst1_u8(dst + out, vmovn_u16(v));
+          i += 8;
+          out += 8;
+          if (i + 8 > len || out + 8 > cap) {
+            break;
+          }
+          v = vld1q_u16(reinterpret_cast<const uint16_t*>(src + i));
+        } while (vmaxvq_u16(v) < 0x80u);
+        continue;
+      }
+      if (vmax < 0x800u && out + 16 <= cap) {
+        isAscii = false;
+        if (vminvq_u16(v) >= 0x80u) {
+          do {
+            uint8x8_t b0 = vorr_u8(vdup_n_u8(0xC0u), vmovn_u16(vshrq_n_u16(v, 6)));
+            uint8x8_t b1 = vorr_u8(vdup_n_u8(0x80u), vand_u8(vmovn_u16(v), vdup_n_u8(0x3Fu)));
+            uint8x8x2_t pair = { { b0, b1 } };
+            vst2_u8(dst + out, pair);
+            i += 8;
+            out += 16;
+            if (i + 8 > len || out + 16 > cap) {
+              break;
+            }
+            v = vld1q_u16(reinterpret_cast<const uint16_t*>(src + i));
+          } while (vmaxvq_u16(v) < 0x800u && vminvq_u16(v) >= 0x80u);
+          continue;
+        }
+        static constexpr uint8_t kBits[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+        const uint8x8_t vBits = vld1_u8(kBits);
+        const uint16x8_t v80 = vdupq_n_u16(0x80u);
+        const uint8x8_t vC0 = vdup_n_u8(0xC0u);
+        const uint8x8_t v80b = vdup_n_u8(0x80u);
+        const uint8x8_t v3F = vdup_n_u8(0x3Fu);
+        do {
+          uint8x8_t asc = vmovn_u16(v);
+          uint8x8_t b0 = vorr_u8(vC0, vmovn_u16(vshrq_n_u16(v, 6)));
+          uint8x8_t b1 = vorr_u8(v80b, vand_u8(asc, v3F));
+          uint8x8_t is2 = vmovn_u16(vcgeq_u16(v, v80));
+          uint8x8_t first = vbsl_u8(is2, b0, asc);
+          uint32_t m = vaddv_u8(vand_u8(is2, vBits));
+          uint32_t mLo = m & 0xFu;
+          uint32_t mHi = m >> 4;
+          uint8x8_t loPacked = vtbl1_u8(vzip1_u8(first, b1), vld1_u8(kUtf16MixPack[mLo]));
+          uint8x8_t hiPacked = vtbl1_u8(vzip2_u8(first, b1), vld1_u8(kUtf16MixPack[mHi]));
+          const size_t loCount = 4u + static_cast<size_t>(__builtin_popcount(mLo));
+          const size_t hiCount = 4u + static_cast<size_t>(__builtin_popcount(mHi));
+          vst1_u8(dst + out, loPacked);
+          vst1_u8(dst + out + loCount, hiPacked);
+          out += loCount + hiCount;
+          i += 8;
+          if (i + 8 > len || out + 16 > cap) {
+            break;
+          }
+          v = vld1q_u16(reinterpret_cast<const uint16_t*>(src + i));
+        } while (vmaxvq_u16(v) < 0x800u);
+        continue;
+      }
+      if (vmax < 0xD800u && vminvq_u16(v) >= 0x800u && out + 24 <= cap) {
+        isAscii = false;
+        do {
+          uint8x8_t b0 = vorr_u8(vdup_n_u8(0xE0u), vmovn_u16(vshrq_n_u16(v, 12)));
+          uint8x8_t b1 = vorr_u8(vdup_n_u8(0x80u), vand_u8(vmovn_u16(vshrq_n_u16(v, 6)), vdup_n_u8(0x3Fu)));
+          uint8x8_t b2 = vorr_u8(vdup_n_u8(0x80u), vand_u8(vmovn_u16(v), vdup_n_u8(0x3Fu)));
+          uint8x8x3_t tri = { { b0, b1, b2 } };
+          vst3_u8(dst + out, tri);
+          i += 8;
+          out += 24;
+          if (i + 8 > len || out + 24 > cap) {
+            break;
+          }
+          v = vld1q_u16(reinterpret_cast<const uint16_t*>(src + i));
+        } while (vmaxvq_u16(v) < 0xD800u && vminvq_u16(v) >= 0x800u);
+        continue;
+      }
+    }
+#endif
+    uint32_t u = static_cast<uint32_t>(src[i]);
+    if (u < 0x80u) {
+      if (out + 1 > cap) return cap + 1;
+      dst[out++] = static_cast<uint8_t>(u);
+      i += 1;
+    } else if (u < 0x800u) {
+      isAscii = false;
+      if (out + 2 > cap) return cap + 1;
+      dst[out++] = static_cast<uint8_t>(0xC0u | (u >> 6));
+      dst[out++] = static_cast<uint8_t>(0x80u | (u & 0x3Fu));
+      i += 1;
+    } else if (u >= 0xD800u && u <= 0xDBFFu && i + 1 < len) {
+      isAscii = false;
+      uint32_t low = static_cast<uint32_t>(src[i + 1]);
+      if (low >= 0xDC00u && low <= 0xDFFFu) {
+        if (out + 4 > cap) return cap + 1;
+        uint32_t cp = 0x10000u + ((u - 0xD800u) << 10) + (low - 0xDC00u);
+        dst[out++] = static_cast<uint8_t>(0xF0u | (cp >> 18));
+        dst[out++] = static_cast<uint8_t>(0x80u | ((cp >> 12) & 0x3Fu));
+        dst[out++] = static_cast<uint8_t>(0x80u | ((cp >> 6) & 0x3Fu));
+        dst[out++] = static_cast<uint8_t>(0x80u | (cp & 0x3Fu));
+        i += 2;
+      } else {
+        if (out + 3 > cap) return cap + 1;
+        if constexpr (ReplaceLoneSurrogates) {
+          dst[out++] = 0xEFu;
+          dst[out++] = 0xBFu;
+          dst[out++] = 0xBDu;
+        } else {
+          dst[out++] = static_cast<uint8_t>(0xE0u | (u >> 12));
+          dst[out++] = static_cast<uint8_t>(0x80u | ((u >> 6) & 0x3Fu));
+          dst[out++] = static_cast<uint8_t>(0x80u | (u & 0x3Fu));
+        }
+        i += 1;
+      }
+    } else if (ReplaceLoneSurrogates && u >= 0xD800u && u <= 0xDFFFu) {
+      isAscii = false;
+      if (out + 3 > cap) return cap + 1;
+      dst[out++] = 0xEFu;
+      dst[out++] = 0xBFu;
+      dst[out++] = 0xBDu;
+      i += 1;
+    } else {
+      isAscii = false;
+      if (out + 3 > cap) return cap + 1;
+      dst[out++] = static_cast<uint8_t>(0xE0u | (u >> 12));
+      dst[out++] = static_cast<uint8_t>(0x80u | ((u >> 6) & 0x3Fu));
+      dst[out++] = static_cast<uint8_t>(0x80u | (u & 0x3Fu));
+      i += 1;
+    }
+  }
+  outIsAscii = isAscii;
+  return out;
+}
+
+inline bool wtf8HasLoneSurrogate(const uint8_t* ptr, size_t len) noexcept {
+  for (size_t i = 0; i + 2 < len; ++i) {
+    if (ptr[i] == 0xEDu && ptr[i + 1] >= 0xA0u) {
+      return true;
+    }
+  }
+  return false;
 }
 
 inline std::u16string decodeWtf8ToUtf16(const uint8_t* data, size_t len) {
@@ -1593,6 +1998,16 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   fjsi::PropNameID createPropNameIDFromUtf16(
       const char16_t* utf16,
       size_t length) override {
+    if (canUseInlineFastPath() && length <= kUtf8AtomMaxLen) {
+      uint8_t stackBuf[kUtf8AtomMaxLen];
+      bool isAscii = true;
+      size_t outLen = encodeUtf16Bounded<true>(
+          utf16, length, stackBuf, kUtf8AtomMaxLen, isAscii);
+      if (outLen <= kUtf8AtomMaxLen) {
+        uint32_t atom = internAtomUtf8Fast(stackBuf, outLen);
+        return make<fjsi::PropNameID>(pool_->allocPropNameID(atom));
+      }
+    }
     uint32_t atom = ops_.internAtomUtf16(
         swiftVm_, reinterpret_cast<const uint16_t*>(utf16), length);
     return make<fjsi::PropNameID>(pool_->allocPropNameID(atom));
@@ -1604,7 +2019,8 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       size_t len = 0;
       bool isAscii = false;
       if (readStringSpan(vmState_->cageBase, rawOf(str), ptr, len, isAscii) &&
-          isAscii && len <= kUtf8AtomMaxLen) {
+          len <= kUtf8AtomMaxLen &&
+          (isAscii || !wtf8HasLoneSurrogate(ptr, len))) {
         uint32_t atom = internAtomUtf8Fast(ptr, len);
         return make<fjsi::PropNameID>(pool_->allocPropNameID(atom));
       }
@@ -1824,6 +2240,23 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   fjsi::String createStringFromUtf16(
       const char16_t* utf16,
       size_t length) override {
+    if (__builtin_expect(canUseInlineFastPath() && length <= 4096, 1)) {
+      if (length == 0 || utf16 == nullptr) {
+        if (uint64_t fastRaw = tryAllocInlineStringFast(nullptr, 0, true)) {
+          return make<fjsi::String>(pool_->allocValue(fastRaw));
+        }
+      } else {
+        uint8_t stackBuf[4096];
+        bool isAscii = true;
+        size_t outLen = encodeUtf16Bounded<false>(
+            utf16, length, stackBuf, sizeof(stackBuf), isAscii);
+        if (outLen <= sizeof(stackBuf)) {
+          if (uint64_t fastRaw = tryAllocInlineStringFast(stackBuf, outLen, isAscii)) {
+            return make<fjsi::String>(pool_->allocValue(fastRaw));
+          }
+        }
+      }
+    }
     uint64_t outRaw = CH_ETAG_UNDEFINED;
     checkStatus(ops_.allocStringUtf16(
         swiftVm_, reinterpret_cast<const uint16_t*>(utf16), length, &outRaw));
@@ -1842,10 +2275,21 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   }
 
   std::u16string utf16(const fjsi::String& str) override {
+    const uint64_t strRaw = rawOf(str);
+    if (canUseInlineFastPath()) {
+      for (int slot = 0; slot < 2; ++slot) {
+        if (vmState_->utf16CacheKey[slot] == strRaw &&
+            vmState_->utf16CacheBuf[slot] != nullptr) {
+          return std::u16string(
+              reinterpret_cast<const char16_t*>(vmState_->utf16CacheBuf[slot]),
+              vmState_->utf16CacheLen[slot]);
+        }
+      }
+    }
     const uint8_t* ptr = nullptr;
     size_t len = 0;
     bool isAscii = false;
-    if (readStringSpan(vmState_->cageBase, rawOf(str), ptr, len, isAscii)) {
+    if (readStringSpan(vmState_->cageBase, strRaw, ptr, len, isAscii)) {
       if (len == 0 || !ptr) {
         return u"";
       }
@@ -1879,16 +2323,45 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       const fjsi::String& str,
       void* ctx,
       void (*cb)(void* ctx, bool ascii, const void* data, size_t num)) override {
+    const uint64_t strRaw = rawOf(str);
     const uint8_t* ptr = nullptr;
     size_t len = 0;
     bool isAscii = false;
-    if (!readStringSpan(vmState_->cageBase, rawOf(str), ptr, len, isAscii)) {
+    if (!readStringSpan(vmState_->cageBase, strRaw, ptr, len, isAscii)) {
       cb(ctx, true, "", 0);
       return;
     }
     if (isAscii) {
       cb(ctx, true, ptr, len);
-    } else if (len <= 1024) {
+      return;
+    }
+    if (canUseInlineFastPath()) {
+      for (int slot = 0; slot < 2; ++slot) {
+        if (vmState_->utf16CacheKey[slot] == strRaw &&
+            vmState_->utf16CacheBuf[slot] != nullptr) {
+          const uint32_t uLen = vmState_->utf16CacheLen[slot];
+          if (uLen <= 1024) {
+            char16_t stackBuf[1024];
+            if (uLen > 0) {
+              std::memcpy(
+                  stackBuf,
+                  vmState_->utf16CacheBuf[slot],
+                  static_cast<size_t>(uLen) * sizeof(char16_t));
+            }
+            cb(ctx, false, stackBuf, uLen);
+            return;
+          }
+          std::unique_ptr<char16_t[]> heapBuf(new char16_t[uLen]);
+          std::memcpy(
+              heapBuf.get(),
+              vmState_->utf16CacheBuf[slot],
+              static_cast<size_t>(uLen) * sizeof(char16_t));
+          cb(ctx, false, heapBuf.get(), uLen);
+          return;
+        }
+      }
+    }
+    if (len <= 1024) {
       char16_t stackBuf[1024];
       size_t outLen = decodeWtf8ToUtf16Buf(ptr, len, stackBuf);
       cb(ctx, false, stackBuf, outLen);
@@ -2162,8 +2635,9 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       uint64_t objRaw = rawOf(obj);
       if (ch_is_object(objRaw) &&
           readStringSpan(vmState_->cageBase, rawOf(name), ptr, len, isAscii) &&
-          isAscii && len <= kUtf8AtomMaxLen &&
-          (len == 0 || ptr[0] < '0' || ptr[0] > '9')) {
+          len <= kUtf8AtomMaxLen &&
+          (isAscii ? (len == 0 || ptr[0] < '0' || ptr[0] > '9')
+                   : !wtf8HasLoneSurrogate(ptr, len))) {
         uint32_t off = ch_as_ptr(objRaw);
         const uint8_t* cage = vmState_->cageBase;
         ChObjectCell oc;

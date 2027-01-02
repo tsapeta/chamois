@@ -62,22 +62,13 @@ public final class AtomTable {
         }
     }
 
-    /// Interns external UTF-8 bytes (such as from JSI). Fast-paths pure ASCII directly without
-    /// allocating a `String`; falls back to `String(decoding:as:)` for non-ASCII so invalid UTF-8
-    /// normalizes identically to Swift `String`.
+    /// Interns external UTF-8 bytes (such as from JSI). Fast-paths valid UTF-8 directly without
+    /// allocating a `String`; falls back to `String(decoding:as:)` only for malformed UTF-8 so
+    /// invalid sequences normalize identically to Swift `String`.
     @discardableResult
     public func internUntrustedUTF8(_ buf: UnsafeBufferPointer<UInt8>) -> UInt32 {
-        if let base = buf.baseAddress {
-            var ascii = true
-            var i = 0
-            let n = buf.count
-            while i < n {
-                if base[i] >= 0x80 { ascii = false; break }
-                i += 1
-            }
-            if ascii {
-                return internUTF8(buf)
-            }
+        if let base = buf.baseAddress, ch_utf8_is_valid(base, buf.count) != 0 {
+            return internUTF8(buf)
         }
         return intern(buf.isEmpty ? "" : String(decoding: buf, as: UTF8.self))
     }

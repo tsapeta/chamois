@@ -947,16 +947,16 @@ extension JSVM {
         clearSymbolForCache()
         clearUTF16DecodeCache()
 
-        if let buf = byValGetBuf {
+        if let buf = statePtr.pointee.byValGet {
             memset(buf, 0, Int(CH_BYVAL_CACHE_SIZE) * MemoryLayout<ChByValEntry>.stride)
         }
-        if let buf = byValSetBuf {
+        if let buf = statePtr.pointee.byValSet {
             memset(buf, 0, Int(CH_BYVAL_CACHE_SIZE) * MemoryLayout<ChByValEntry>.stride)
         }
         if let buf = statePtr.pointee.ownKeyCache {
             memset(buf, 0, Int(CH_OWNKEY_CACHE_SIZE) * MemoryLayout<ChOwnKeyEntry>.stride)
         }
-        if let buf = absentCacheBuf {
+        if let buf = statePtr.pointee.absentCache {
             memset(buf, 0, Int(CH_ABSENT_CACHE_SIZE) * MemoryLayout<ChAbsentCacheEntry>.stride)
         }
         if let buf = intAtomCacheBuf {
@@ -966,12 +966,13 @@ extension JSVM {
         if let buf = globalCacheBuf {
             memset(buf, 0, Int(CH_GLOBAL_CACHE_SIZE) * MemoryLayout<ChGlobalCacheEntry>.stride)
         }
-        if let buf = megaGetCacheBuf {
+        if let buf = statePtr.pointee.megaGetCache {
             memset(buf, 0, Int(CH_MEGA_GET_SIZE) * MemoryLayout<ChMegaGetEntry>.stride)
         }
-        if let buf = megaSetCacheBuf {
+        if let buf = statePtr.pointee.megaSetCache {
             memset(buf, 0, Int(CH_MEGA_SET_SIZE) * MemoryLayout<ChMegaSetEntry>.stride)
         }
+        ch_clear_proto_holders_in_pic(statePtr)
         if let buf = statePtr.pointee.objRestCache {
             memset(buf, 0, Int(CH_OBJ_REST_CACHE_SIZE) * MemoryLayout<ChObjRestEntry>.stride)
         }

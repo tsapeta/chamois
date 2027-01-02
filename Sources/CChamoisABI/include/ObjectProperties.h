@@ -27,10 +27,33 @@ int ch_get_prop_uncached(const ChVmState *vm, const uint8_t *cage, uint64_t objV
 /* `obj[key]` for a string `key` and an `obj` for which ch_elem_key_atom returns 0. Returns what ch_get_prop_uncached returns. */
 int ch_get_elem_uncached(const ChVmState *vm, const uint8_t *cage, uint64_t objVal, uint64_t key, uint64_t *outVal);
 
-/* `obj.name` and `obj.name = val` (or a definition of the property) of plain objects, for a function that has no inline
- * caches. ch_shape_get_prop_cold returns what ch_get_prop_uncached returns. */
+/* `obj.name` and `obj.name = val` (or a definition of the property) of plain objects.
+ * With `recordCache != 0`, populates megaGetCache / megaSetCache / absentCache and `ic` (when non-NULL)
+ * using the same invariants as JSVM.swift. `ch_shape_get_prop_cold` and `ch_shape_set_prop_cold` pass
+ * `ic = NULL, recordCache = 0` for cold functions without inline caches. */
+int ch_plain_get_prop_cached(
+    ChVmState *vm, const uint8_t *cage, uint64_t objVal, uint32_t globalAtom, ChPic4 *ic, int recordCache, uint64_t *outVal);
+int ch_plain_set_prop_cached(
+    ChVmState *vm, uint64_t objVal, uint32_t globalAtom, uint64_t val, int isDefine, ChPic4 *ic, int recordCache);
 int ch_shape_get_prop_cold(const ChVmState *vm, const uint8_t *cage, uint64_t objVal, uint32_t globalAtom, uint64_t *outVal);
 int ch_shape_set_prop_cold(ChVmState *vm, uint64_t objVal, uint32_t globalAtom, uint64_t val, int isDefine);
+
+/* Lazy allocation of shared property caches owned by ChVmState (freed in JSVM.deinit). */
+ChMegaGetEntry *ch_ensure_mega_get_cache(ChVmState *vm);
+ChMegaSetEntry *ch_ensure_mega_set_cache(ChVmState *vm);
+ChAbsentCacheEntry *ch_ensure_absent_cache(ChVmState *vm);
+ChByValEntry *ch_ensure_byval_get(ChVmState *vm);
+ChByValEntry *ch_ensure_byval_set(ChVmState *vm);
+
+/* Populate the 2-way ByVal string-key caches and stamp ASCII inline string pad atoms in C. */
+void ch_record_byval_get(ChVmState *vm, uint64_t objVal, uint64_t keyVal, uint32_t atom);
+void ch_record_byval_set(ChVmState *vm, uint32_t oldShape, uint64_t objVal, uint64_t keyVal, uint32_t atom);
+
+/* Prototype-holder tracking for the current picEpoch (shared by C and Swift PIC recording). */
+void ch_mark_proto_chain_in_pic(ChVmState *vm, uint32_t protoOff);
+int ch_is_proto_holder_in_pic(const ChVmState *vm, uint32_t off);
+void ch_clear_proto_holders_in_pic(ChVmState *vm);
+void ch_free_proto_holders_in_pic(ChVmState *vm);
 
 /* `hasOwnProperty` and `in`. The functions for a miss in ownKeyCache add the answers to the cache. */
 int ch_object_has_own_cold(ChVmState *vm, uint64_t objVal, uint64_t keyVal, uint64_t *out);
@@ -71,6 +94,17 @@ int ch_object_values(ChVmState *vm, uint64_t obj, uint64_t *out);
 int ch_object_entries(ChVmState *vm, uint64_t obj, uint64_t *out);
 /* The keys of a `for...in` loop, after a miss in forInCache. The loops share the array, so it is frozen. */
 int ch_object_for_in_keys_cold(ChVmState *vm, uint64_t obj, uint64_t *out);
+
+/* 2-entry C UTF-16 decode cache on ChVmState (cleared on every GC and snapshot reset, freed in JSVM.deinit). */
+void ch_utf16_cache_clear(ChVmState *vm);
+void ch_utf16_cache_free(ChVmState *vm);
+/* Looks up or decodes a string (>= 64 bytes) into the 2-entry cache. Returns 1 with (*outPtr, *outLen) on hit/fill,
+ * or 0 for non-strings, strings < 64 bytes, or allocation failure. Pointer is valid until next GC or cache write. */
+int ch_string_utf16_cached(ChVmState *vm, uint64_t strVal, const uint16_t **outPtr, uint32_t *outLen);
+/* Non-ASCII (and general string) charCodeAt, charAt / s[i], and String.prototype.at in C using the 2-entry cache. */
+int ch_string_char_code_at_c(ChVmState *vm, uint64_t strVal, uint64_t posVal, uint64_t *outVal);
+int ch_string_char_at_c(ChVmState *vm, uint64_t strVal, uint64_t posVal, int exactIndexOnly, uint64_t *outVal);
+int ch_string_at_c(ChVmState *vm, uint64_t strVal, uint64_t posVal, uint64_t *outVal);
 
 #ifdef __cplusplus
 }

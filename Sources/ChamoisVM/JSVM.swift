@@ -1128,24 +1128,16 @@ public final class JSVM: GCRootVisitor {
     let asciiCharStringsBuf: UnsafeMutablePointer<UInt64>
     /// ChVmState.ownKeyCache / absentCache / globalCache / megaGetCache / megaSetCache:
     /// lazily calloc-allocated on first write so cold VMs pay 0 bytes.
-    var ownKeyCacheBuf: UnsafeMutablePointer<ChOwnKeyEntry>? = nil
-    /// ChVmState.absentCache (see DispatchABI.h), filled by recordProtoAbsentPIC.
-    var absentCacheBuf: UnsafeMutablePointer<ChAbsentCacheEntry>? = nil
     /// ChVmState.intAtomCache (see DispatchABI.h), filled by recordIntKeyAtom.
     var intAtomCacheBuf: UnsafeMutablePointer<ChIntAtomEntry>? = nil
     /// Shared fixed-size caches for Cold tier (ics == NULL), megamorphic sites, and Symbol keys.
     var globalCacheBuf: UnsafeMutablePointer<ChGlobalCacheEntry>? = nil
-    var megaGetCacheBuf: UnsafeMutablePointer<ChMegaGetEntry>? = nil
-    var megaSetCacheBuf: UnsafeMutablePointer<ChMegaSetEntry>? = nil
     var weakObjectSlots: ContiguousArray<WeakObjectSlot> = []
     var freeWeakObjectSlots: ContiguousArray<UInt32> = []
     var activeWeakObjectCount: Int = 0 {
         didSet { if activeWeakObjectCount > 0 { heap.hasActiveWeakRefs = true } }
     }
 
-    /// The strings that `readStringUTF16` decoded last, newest first: the raw value of the string
-    /// and its UTF-16 code units. Key 0 marks an empty entry (no string has the raw value 0).
-    var utf16DecodeCache: ((key: UInt64, units: [UInt16]), (key: UInt64, units: [UInt16])) = ((0, []), (0, []))
     static let utf16DecodeCacheMinBytes = 64
 
     lazy var intlCache = IntlCache()
@@ -1291,14 +1283,6 @@ public final class JSVM: GCRootVisitor {
     }
     var oldGenRegExpCache: ContiguousArray<OldGenRegExpCacheEntry> = []
     var oldGenRegExpCacheEpoch: Int = -1
-    /// Old-gen `CH_CELL_OBJECT` offsets referenced as prototypes by any live PIC/cache entry in the
-    /// current `picEpoch` (cleared in `invalidatePICs()`). Lets `defineJSAccessor`, non-writable
-    /// `defineOwnProperty`, and `deleteProperty` skip full-VM `picEpoch` bumps on plain objects
-    /// (such as ES module `exports`) that are never used as prototypes.
-    var picPrototypeHolders: Set<UInt32> = []
-    /// True whenever `picPrototypeHolders` includes at least one nursery object (requires bumping
-    /// `picEpoch` on minor GC because cached prototype offsets relocate on minor scavenge).
-    var hasNurseryProtoInPIC = false
     /// The atom of `JSVM.symPrim`, the internal property of primitive wrapper objects.
     var symPrimAtom: UInt32 = 0
     /// The atom of `JSVM.lazyPropsAtomName`, the internal lazy-property table slot on `CH_CELL_OBJECT`.
@@ -1412,8 +1396,6 @@ public final class JSVM: GCRootVisitor {
     /// For each fast getter and setter: whether it accepts the Swift object. nil = the host gave no check.
     var fastGetterChecks: [FastReceiverCheck?] = []
     var fastSetterChecks: [FastReceiverCheck?] = []
-    var byValGetBuf: UnsafeMutablePointer<ChByValEntry>? = nil
-    var byValSetBuf: UnsafeMutablePointer<ChByValEntry>? = nil
     internal var freezeCacheBuf: UnsafeMutablePointer<ChFreezeCacheEntry>? = nil
     internal var regExpFastCacheBuf: UnsafeMutablePointer<ChRegExpFastEntry>? = nil
     /// Dense function ids whose ChFuncMeta.nameVal holds an old-gen cached `.name` string (major-GC roots).
@@ -1438,17 +1420,9 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.ownKeyCache ?? allocOwnKeyCache()
     }
 
-    @inline(never)
-    private func allocAbsentCache() -> UnsafeMutablePointer<ChAbsentCacheEntry> {
-        let buf = Self.allocZeroedCache(ChAbsentCacheEntry.self, count: Int(CH_ABSENT_CACHE_SIZE))
-        absentCacheBuf = buf
-        statePtr.pointee.absentCache = buf
-        return buf
-    }
-
     @inline(__always)
     func ensureAbsentCache() -> UnsafeMutablePointer<ChAbsentCacheEntry> {
-        absentCacheBuf ?? allocAbsentCache()
+        ch_ensure_absent_cache(statePtr)!
     }
 
     /// Keeps the atom of an integer key that was used on a plain object, for ChVmState.intAtomCache.
@@ -1491,56 +1465,24 @@ public final class JSVM: GCRootVisitor {
         globalCacheBuf ?? allocGlobalCache()
     }
 
-    @inline(never)
-    private func allocMegaGetCache() -> UnsafeMutablePointer<ChMegaGetEntry> {
-        let buf = Self.allocZeroedCache(ChMegaGetEntry.self, count: Int(CH_MEGA_GET_SIZE))
-        megaGetCacheBuf = buf
-        statePtr.pointee.megaGetCache = buf
-        return buf
-    }
-
     @inline(__always)
     func ensureMegaGetCache() -> UnsafeMutablePointer<ChMegaGetEntry> {
-        megaGetCacheBuf ?? allocMegaGetCache()
-    }
-
-    @inline(never)
-    private func allocMegaSetCache() -> UnsafeMutablePointer<ChMegaSetEntry> {
-        let buf = Self.allocZeroedCache(ChMegaSetEntry.self, count: Int(CH_MEGA_SET_SIZE))
-        megaSetCacheBuf = buf
-        statePtr.pointee.megaSetCache = buf
-        return buf
+        ch_ensure_mega_get_cache(statePtr)!
     }
 
     @inline(__always)
     func ensureMegaSetCache() -> UnsafeMutablePointer<ChMegaSetEntry> {
-        megaSetCacheBuf ?? allocMegaSetCache()
-    }
-
-    @inline(never)
-    private func allocByValGet() -> UnsafeMutablePointer<ChByValEntry> {
-        let buf = Self.allocZeroedCache(ChByValEntry.self, count: Int(CH_BYVAL_CACHE_SIZE))
-        byValGetBuf = buf
-        statePtr.pointee.byValGet = buf
-        return buf
+        ch_ensure_mega_set_cache(statePtr)!
     }
 
     @inline(__always)
     func ensureByValGet() -> UnsafeMutablePointer<ChByValEntry> {
-        byValGetBuf ?? allocByValGet()
-    }
-
-    @inline(never)
-    private func allocByValSet() -> UnsafeMutablePointer<ChByValEntry> {
-        let buf = Self.allocZeroedCache(ChByValEntry.self, count: Int(CH_BYVAL_CACHE_SIZE))
-        byValSetBuf = buf
-        statePtr.pointee.byValSet = buf
-        return buf
+        ch_ensure_byval_get(statePtr)!
     }
 
     @inline(__always)
     func ensureByValSet() -> UnsafeMutablePointer<ChByValEntry> {
-        byValSetBuf ?? allocByValSet()
+        ch_ensure_byval_set(statePtr)!
     }
 
     @inline(never)
@@ -2170,10 +2112,10 @@ public final class JSVM: GCRootVisitor {
         hostObjects.removeAll()
         loadedModules.removeAll()
         linkedModules.removeAll()
+        free(statePtr.pointee.byValGet)
         statePtr.pointee.byValGet = nil
-        if let buf = byValGetBuf { free(buf) }
+        free(statePtr.pointee.byValSet)
         statePtr.pointee.byValSet = nil
-        if let buf = byValSetBuf { free(buf) }
         free(statePtr.pointee.objRestCache)
         statePtr.pointee.objRestCache = nil
         free(statePtr.pointee.assignMergeCache)
@@ -2195,8 +2137,8 @@ public final class JSVM: GCRootVisitor {
         asciiCharStringsBuf.deallocate()
         free(statePtr.pointee.ownKeyCache)
         statePtr.pointee.ownKeyCache = nil
+        free(statePtr.pointee.absentCache)
         statePtr.pointee.absentCache = nil
-        if let buf = absentCacheBuf { free(buf) }
         if let pool = statePtr.pointee.randomPool { free(pool) }
         statePtr.pointee.randomPool = nil
         knownAtoms.deallocate()
@@ -2205,10 +2147,12 @@ public final class JSVM: GCRootVisitor {
         tempRoots.deallocate()
         statePtr.pointee.globalCache = nil
         if let buf = globalCacheBuf { free(buf) }
+        free(statePtr.pointee.megaGetCache)
         statePtr.pointee.megaGetCache = nil
-        if let buf = megaGetCacheBuf { free(buf) }
+        free(statePtr.pointee.megaSetCache)
         statePtr.pointee.megaSetCache = nil
-        if let buf = megaSetCacheBuf { free(buf) }
+        ch_free_proto_holders_in_pic(statePtr)
+        ch_utf16_cache_free(statePtr)
         if let buf = statePtr.pointee.shapeViewCache {
             statePtr.pointee.shapeViewCache = nil
             free(buf)
@@ -2443,21 +2387,17 @@ public final class JSVM: GCRootVisitor {
     @inline(__always)
     public func invalidatePICs() {
         statePtr.pointee.picEpoch &+= 1
-        if !picPrototypeHolders.isEmpty {
-            picPrototypeHolders.removeAll(keepingCapacity: true)
-        }
-        hasNurseryProtoInPIC = false
+        ch_clear_proto_holders_in_pic(statePtr)
         statePtr.pointee.hasNurseryMethodInPIC = 0
     }
 
     /// True when the object is a prototype that a live PIC or cache entry uses in the current
-    /// `picEpoch`. `markProtoChainInPIC` sets `CH_FLAG_PROTO_HOLDER` on each object that it puts in
-    /// `picPrototypeHolders`, and nothing clears the flag. So an object without the flag needs no
-    /// look at the set.
+    /// `picEpoch`. `ch_mark_proto_chain_in_pic` sets `CH_FLAG_PROTO_HOLDER` on each object that it
+    /// puts in `picProtoHolders`, and nothing clears the flag. So an object without the flag needs
+    /// no look at the set.
     @inline(__always)
     func isPICPrototypeHolder(_ ptr: HeapPtr32) -> Bool {
-        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
-        return (hdr.flags & UInt8(CH_FLAG_PROTO_HOLDER)) != 0 && picPrototypeHolders.contains(ptr.raw)
+        ch_is_proto_holder_in_pic(statePtr, ptr.raw) != 0
     }
 
     /// Marks every `CH_CELL_OBJECT` (nursery or old-gen) on the prototype chain starting at
@@ -2466,22 +2406,8 @@ public final class JSVM: GCRootVisitor {
     /// `hasNurseryProtoInPIC` if any holder is in the nursery so minor GC bumps `picEpoch`.
     @inline(__always)
     func markProtoChainInPIC(_ protoOff: UInt32) {
-        var cur = protoOff
-        var steps = 0
-        while cur != 0 && steps < 64 {
-            let raw = heap.rawPtr(HeapPtr32(unchecked: cur))
-            let hdr = raw.load(as: ChCellHeader.self)
-            // An object without the flag is not in the set (see `isPICPrototypeHolder`).
-            if (hdr.flags & UInt8(CH_FLAG_PROTO_HOLDER)) != 0, picPrototypeHolders.contains(cur) { return }
-            guard UInt32(hdr.kind) == CH_CELL_OBJECT else { return }
-            raw.assumingMemoryBound(to: ChCellHeader.self).pointee.flags |= UInt8(CH_FLAG_PROTO_HOLDER)
-            picPrototypeHolders.insert(cur)
-            if (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) == 0 {
-                hasNurseryProtoInPIC = true
-            }
-            cur = raw.load(as: ChObjectCell.self).proto
-            steps += 1
-        }
+        if isBootstrappingBuiltins { return }
+        ch_mark_proto_chain_in_pic(statePtr, protoOff)
     }
 
     /// The shape of `value` when it is a plain object (CH_CELL_OBJECT), else nil.
@@ -2768,7 +2694,7 @@ public final class JSVM: GCRootVisitor {
         let isMajor = ctx.pointee.isMajor != 0
         let skipPicInvalidate = ctx.pointee.skipPicInvalidate != 0
         clearForInCache()
-        if (!skipPicInvalidate && isMajor) || hasNurseryProtoInPIC || statePtr.pointee.hasNurseryMethodInPIC != 0 { invalidatePICs() }
+        if (!skipPicInvalidate && isMajor) || statePtr.pointee.hasNurseryProtoInPIC != 0 || statePtr.pointee.hasNurseryMethodInPIC != 0 { invalidatePICs() }
         clearObjectKeysCache()
         clearSymbolForCache()
         clearUTF16DecodeCache()
@@ -2820,7 +2746,7 @@ public final class JSVM: GCRootVisitor {
         // updating them.
         clearForInCache()
         // PIC entries hold prototype/holder offsets; invalidate on major GC (or minor GC if any nursery prototype was cached).
-        if isMajor || hasNurseryProtoInPIC || statePtr.pointee.hasNurseryMethodInPIC != 0 { invalidatePICs() }
+        if isMajor || statePtr.pointee.hasNurseryProtoInPIC != 0 || statePtr.pointee.hasNurseryMethodInPIC != 0 { invalidatePICs() }
         clearObjectKeysCache()
         clearSymbolForCache()
         clearUTF16DecodeCache()
