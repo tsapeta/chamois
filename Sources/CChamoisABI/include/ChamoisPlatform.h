@@ -58,10 +58,8 @@ uint64_t ch_monotonic_ns(void);
 int64_t ch_epoch_ms(void);
 /* The time since 1970-01-01 in seconds, with the precision of the system clock. */
 double ch_epoch_seconds(void);
-#if !defined(_WIN32)
 /* The seconds from UTC to the local time of the computer at a time. */
 int32_t ch_local_time_offset(int64_t secondsSince1970);
-#endif
 void ch_sleep_us(uint32_t microseconds);
 
 /* OS cryptographic random bytes and RFC 3174 / FIPS 180-4 SHA digests */

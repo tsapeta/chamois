@@ -89,6 +89,38 @@ int ch_ta_call_fast(
     uint64_t *out
 );
 
+/* ---- DataView Element Access (all 11 kinds including Float16, BigInt64, BigUint64) ---- */
+
+typedef enum {
+    CH_DV_U8 = 0,
+    CH_DV_I8 = 1,
+    CH_DV_I16 = 2,
+    CH_DV_U16 = 3,
+    CH_DV_I32 = 4,
+    CH_DV_U32 = 5,
+    CH_DV_F16 = 6,
+    CH_DV_F32 = 7,
+    CH_DV_F64 = 8,
+    CH_DV_BI64 = 9,
+    CH_DV_BU64 = 10
+} ChDataViewKind;
+
+uint32_t ch_dv_kind_width(uint8_t kind);
+double ch_dv_read_num(const uint8_t *p, uint8_t kind, int littleEndian);
+uint64_t ch_dv_read_u64(const uint8_t *p, int littleEndian);
+void ch_dv_write_num(uint8_t *p, uint8_t kind, double val, int littleEndian);
+void ch_dv_write_u64(uint8_t *p, uint64_t bits, int littleEndian);
+
+/* Interpreter/AOT fast-path dispatcher for all 22 CH_NATIVE_FAST_DV_{GET,SET}_* operations. */
+int ch_dv_call_fast(
+    ChVmState *vm,
+    uint32_t fastKind,
+    uint64_t thisVal,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out
+);
+
 #ifdef __cplusplus
 }
 #endif

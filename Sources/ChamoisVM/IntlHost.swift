@@ -151,15 +151,6 @@ enum IntlHost {
         }
     }
     #endif
-
-    /// The seconds from UTC to the local time of the computer at a time.
-    static func localTimeOffset(atSecondsSince1970 seconds: Double) -> Int {
-        #if os(Windows)
-        return TimeZone.current.secondsFromGMT(for: Date(timeIntervalSince1970: seconds))
-        #else
-        return Int(ch_local_time_offset(Int64(seconds.rounded(.down))))
-        #endif
-    }
 }
 
 // MARK: - Locale

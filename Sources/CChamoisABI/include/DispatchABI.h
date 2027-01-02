@@ -770,6 +770,16 @@ typedef struct {
 #define CH_NATIVE_FAST_ARRAY_FIND_LAST   238u
 #define CH_NATIVE_FAST_ARRAY_FIND_LAST_INDEX 239u
 #define CH_NATIVE_FAST_ARRAY_REDUCE_RIGHT 240u
+/* Date, Number formatting, and remaining DataView C fast paths */
+#define CH_NATIVE_FAST_DATE_TO_ISO       241u
+#define CH_NATIVE_FAST_NUMBER_TO_EXPONENTIAL 242u
+#define CH_NATIVE_FAST_NUMBER_TO_PRECISION 243u
+#define CH_NATIVE_FAST_DV_GET_F16        244u
+#define CH_NATIVE_FAST_DV_SET_F16        245u
+#define CH_NATIVE_FAST_DV_GET_BI64       246u
+#define CH_NATIVE_FAST_DV_SET_BI64       247u
+#define CH_NATIVE_FAST_DV_GET_BU64       248u
+#define CH_NATIVE_FAST_DV_SET_BU64       249u
 
 /* The atoms: one number for each property name. AtomStore.h has the functions. */
 typedef struct {

@@ -600,7 +600,34 @@ double ch_epoch_seconds(void) {
 #endif
 }
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+int32_t ch_local_time_offset(int64_t secondsSince1970) {
+    static __declspec(thread) struct { int64_t key; uint64_t end; int32_t offset; } last = { INT64_MIN, 0, 0 };
+    const int64_t key = secondsSince1970 >= 126230400 ? secondsSince1970 / 60 : -1 - (126230400 - secondsSince1970);
+    const uint64_t now = ch_monotonic_ns();
+    if (last.key == key && now < last.end) return last.offset;
+    int64_t offsetSec = 0;
+    /* FILETIME epoch is 1601-01-01 (-11644473600 s before 1970-01-01). Keep a 1-day margin on both ends. */
+    if (secondsSince1970 >= -11644387200LL && secondsSince1970 <= 253402214400LL) {
+        const uint64_t utcTicks = (uint64_t)(secondsSince1970 + 11644473600LL) * 10000000ULL;
+        FILETIME utcFt;
+        utcFt.dwLowDateTime = (DWORD)(utcTicks & 0xFFFFFFFFULL);
+        utcFt.dwHighDateTime = (DWORD)(utcTicks >> 32);
+        SYSTEMTIME utcSt, localSt;
+        FILETIME localFt;
+        if (FileTimeToSystemTime(&utcFt, &utcSt) &&
+            SystemTimeToTzSpecificLocalTimeEx(NULL, &utcSt, &localSt) &&
+            SystemTimeToFileTime(&localSt, &localFt)) {
+            const uint64_t localTicks = ((uint64_t)localFt.dwHighDateTime << 32) | (uint64_t)localFt.dwLowDateTime;
+            offsetSec = ((int64_t)localTicks - (int64_t)utcTicks) / 10000000LL;
+        }
+    }
+    last.key = key;
+    last.end = now + 100000000ULL;
+    last.offset = (int32_t)offsetSec;
+    return last.offset;
+}
+#else
 int32_t ch_local_time_offset(int64_t secondsSince1970) {
     // Scripts read many parts of one date. `localtime_r` takes about 100 ns, so this function keeps the last result for a
     // short time, because the time zone of the computer can change. Since 1974, the offsets of all time zones change only at

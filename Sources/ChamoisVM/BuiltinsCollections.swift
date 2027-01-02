@@ -2307,126 +2307,59 @@ extension JSVM {
             }
         }
 
-        enum DVKind: UInt8 {
-            case u8, i8, i16, u16, i32, u32, f16, f32, f64, bi64, bu64
-            var width: Int {
-                switch self {
-                case .u8, .i8: return 1
-                case .i16, .u16, .f16: return 2
-                case .i32, .u32, .f32: return 4
-                case .f64, .bi64, .bu64: return 8
-                }
-            }
-        }
-        func dvGet(_ vm: JSVM, _ tv: JSValue, _ args: UnsafeBufferPointer<JSValue>, kind: DVKind) throws -> JSValue {
+        func dvGet(_ vm: JSVM, _ tv: JSValue, _ args: UnsafeBufferPointer<JSValue>, kind: ChDataViewKind) throws -> JSValue {
             try requireDVReceiver(vm, tv)
             let mark = vm.pushTempRoot(tv)
-            let width = kind.width
+            let k = UInt8(kind.rawValue)
+            let width = Int(ch_dv_kind_width(k))
             let leIdx = (width > 1 && args.count > 1) ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
             let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
+            let le: Int32 = (leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))) ? 1 : 0
             let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: width)
-            switch kind {
-            case .u8: return .number(Double(p[0]))
-            case .i8: return .number(Double(Int8(bitPattern: p[0])))
-            case .i16, .u16, .f16:
-                var bits: UInt16 = 0; memcpy(&bits, p, 2)
-                let v = le ? UInt16(littleEndian: bits) : UInt16(bigEndian: bits)
-                if kind == .i16 { return .number(Double(Int16(bitPattern: v))) }
-                if kind == .u16 { return .number(Double(v)) }
-                return .number(Double(Float16(bitPattern: v)))
-            case .i32, .u32, .f32:
-                var bits: UInt32 = 0; memcpy(&bits, p, 4)
-                let v = le ? UInt32(littleEndian: bits) : UInt32(bigEndian: bits)
-                if kind == .i32 { return .number(Double(Int32(bitPattern: v))) }
-                if kind == .u32 { return .number(Double(v)) }
-                return .number(Double(Float(bitPattern: v)))
-            case .f64, .bi64, .bu64:
-                var bits: UInt64 = 0; memcpy(&bits, p, 8)
-                let v = le ? UInt64(littleEndian: bits) : UInt64(bigEndian: bits)
-                if kind == .f64 { return .number(Double(bitPattern: v)) }
-                if kind == .bi64 { return try vm.allocBigInt(int64: Int64(bitPattern: v)) }
-                return try vm.allocBigInt(uint64: v)
+            if kind == CH_DV_BI64 {
+                return try vm.allocBigInt(int64: Int64(bitPattern: ch_dv_read_u64(p, le)))
             }
+            if kind == CH_DV_BU64 {
+                return try vm.allocBigInt(uint64: ch_dv_read_u64(p, le))
+            }
+            return .number(ch_dv_read_num(p, k, le))
         }
-        func dvSet(_ vm: JSVM, _ tv: JSValue, _ args: UnsafeBufferPointer<JSValue>, kind: DVKind) throws -> JSValue {
+        func dvSet(_ vm: JSVM, _ tv: JSValue, _ args: UnsafeBufferPointer<JSValue>, kind: ChDataViewKind) throws -> JSValue {
             try requireMutableDVReceiver(vm, tv)
             let mark = vm.pushTempRoot(tv)
-            let width = kind.width
+            let k = UInt8(kind.rawValue)
+            let width = Int(ch_dv_kind_width(k))
             let vIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             let leIdx = (width > 1 && args.count > 2) ? vm.pushTempRoot(args[2]) : -1
             defer { vm.popTempRoots(to: mark) }
             let off = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid DataView offset")
-            switch kind {
-            case .u8:
-                let v = vIdx >= 0 ? ch_f64_to_u32(try vm.toNumberThrowing(vm.tempRoot(at: vIdx))) : 0
-                try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 1)[0] = UInt8(truncatingIfNeeded: v)
-            case .i8:
-                let v = vIdx >= 0 ? ch_f64_to_i32(try vm.toNumberThrowing(vm.tempRoot(at: vIdx))) : 0
-                try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 1)[0] = UInt8(bitPattern: Int8(truncatingIfNeeded: v))
-            case .i16, .u16, .f16:
-                let rawBits: UInt16
-                if kind == .i16 {
-                    let val = vIdx >= 0 ? Int16(truncatingIfNeeded: ch_f64_to_i32(try vm.toNumberThrowing(vm.tempRoot(at: vIdx)))) : 0
-                    rawBits = UInt16(bitPattern: val)
-                } else if kind == .u16 {
-                    rawBits = vIdx >= 0 ? UInt16(truncatingIfNeeded: ch_f64_to_u32(try vm.toNumberThrowing(vm.tempRoot(at: vIdx)))) : 0
-                } else {
-                    let num = vIdx >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: vIdx)) : Double.nan
-                    let f16 = Float16(num)
-                    rawBits = f16.isNaN ? 0x7E00 : f16.bitPattern
-                }
-                let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
-                let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 2)
-                var bits = le ? rawBits.littleEndian : rawBits.bigEndian
-                memcpy(p, &bits, 2)
-            case .i32, .u32, .f32:
-                let rawBits: UInt32
-                if kind == .i32 {
-                    let val = vIdx >= 0 ? ch_f64_to_i32(try vm.toNumberThrowing(vm.tempRoot(at: vIdx))) : 0
-                    rawBits = UInt32(bitPattern: val)
-                } else if kind == .u32 {
-                    rawBits = vIdx >= 0 ? ch_f64_to_u32(try vm.toNumberThrowing(vm.tempRoot(at: vIdx))) : 0
-                } else {
-                    let val = vIdx >= 0 ? Float(try vm.toNumberThrowing(vm.tempRoot(at: vIdx))) : Float.nan
-                    rawBits = val.bitPattern
-                }
-                let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
-                let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 4)
-                var bits = le ? rawBits.littleEndian : rawBits.bigEndian
-                memcpy(p, &bits, 4)
-            case .f64, .bi64, .bu64:
-                let rawBits: UInt64
-                if kind == .f64 {
-                    let val = vIdx >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: vIdx)) : Double.nan
-                    rawBits = val.bitPattern
-                } else if kind == .bi64 {
-                    let bi = try vm.toBigIntThrowing(vIdx >= 0 ? vm.tempRoot(at: vIdx) : .undefined)
-                    rawBits = UInt64(bitPattern: vm.bigIntToInt64Truncating(bi))
-                } else {
-                    let bi = try vm.toBigIntThrowing(vIdx >= 0 ? vm.tempRoot(at: vIdx) : .undefined)
-                    rawBits = vm.bigIntToUInt64Truncating(bi)
-                }
-                let le = leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))
+            if kind == CH_DV_BI64 || kind == CH_DV_BU64 {
+                let bi = try vm.toBigIntThrowing(vIdx >= 0 ? vm.tempRoot(at: vIdx) : .undefined)
+                let rawBits = kind == CH_DV_BI64 ? UInt64(bitPattern: vm.bigIntToInt64Truncating(bi)) : vm.bigIntToUInt64Truncating(bi)
+                let le: Int32 = (leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))) ? 1 : 0
                 let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: 8)
-                var bits = le ? rawBits.littleEndian : rawBits.bigEndian
-                memcpy(p, &bits, 8)
+                ch_dv_write_u64(p, rawBits, le)
+            } else {
+                let val = vIdx >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: vIdx)) : Double.nan
+                let le: Int32 = (leIdx >= 0 && vm.isTruthy(vm.tempRoot(at: leIdx))) ? 1 : 0
+                let p = try dvResolve(vm, vm.tempRoot(at: mark), byteOffset: off, width: width)
+                ch_dv_write_num(p, k, val, le)
             }
             return .undefined
         }
-        let dvSpecs: [(String, String, DVKind, UInt32, UInt32)] = [
-            ("getUint8", "setUint8", .u8, CH_NATIVE_FAST_DV_GET_U8, CH_NATIVE_FAST_DV_SET_U8),
-            ("getInt8", "setInt8", .i8, CH_NATIVE_FAST_DV_GET_I8, CH_NATIVE_FAST_DV_SET_I8),
-            ("getInt16", "setInt16", .i16, CH_NATIVE_FAST_DV_GET_I16, CH_NATIVE_FAST_DV_SET_I16),
-            ("getUint16", "setUint16", .u16, CH_NATIVE_FAST_DV_GET_U16, CH_NATIVE_FAST_DV_SET_U16),
-            ("getInt32", "setInt32", .i32, CH_NATIVE_FAST_DV_GET_I32, CH_NATIVE_FAST_DV_SET_I32),
-            ("getUint32", "setUint32", .u32, CH_NATIVE_FAST_DV_GET_U32, CH_NATIVE_FAST_DV_SET_U32),
-            ("getFloat16", "setFloat16", .f16, CH_NATIVE_FAST_NONE, CH_NATIVE_FAST_NONE),
-            ("getFloat32", "setFloat32", .f32, CH_NATIVE_FAST_DV_GET_F32, CH_NATIVE_FAST_DV_SET_F32),
-            ("getFloat64", "setFloat64", .f64, CH_NATIVE_FAST_DV_GET_F64, CH_NATIVE_FAST_DV_SET_F64),
-            ("getBigInt64", "setBigInt64", .bi64, CH_NATIVE_FAST_NONE, CH_NATIVE_FAST_NONE),
-            ("getBigUint64", "setBigUint64", .bu64, CH_NATIVE_FAST_NONE, CH_NATIVE_FAST_NONE),
+        let dvSpecs: [(String, String, ChDataViewKind, UInt32, UInt32)] = [
+            ("getUint8", "setUint8", CH_DV_U8, CH_NATIVE_FAST_DV_GET_U8, CH_NATIVE_FAST_DV_SET_U8),
+            ("getInt8", "setInt8", CH_DV_I8, CH_NATIVE_FAST_DV_GET_I8, CH_NATIVE_FAST_DV_SET_I8),
+            ("getInt16", "setInt16", CH_DV_I16, CH_NATIVE_FAST_DV_GET_I16, CH_NATIVE_FAST_DV_SET_I16),
+            ("getUint16", "setUint16", CH_DV_U16, CH_NATIVE_FAST_DV_GET_U16, CH_NATIVE_FAST_DV_SET_U16),
+            ("getInt32", "setInt32", CH_DV_I32, CH_NATIVE_FAST_DV_GET_I32, CH_NATIVE_FAST_DV_SET_I32),
+            ("getUint32", "setUint32", CH_DV_U32, CH_NATIVE_FAST_DV_GET_U32, CH_NATIVE_FAST_DV_SET_U32),
+            ("getFloat16", "setFloat16", CH_DV_F16, CH_NATIVE_FAST_DV_GET_F16, CH_NATIVE_FAST_DV_SET_F16),
+            ("getFloat32", "setFloat32", CH_DV_F32, CH_NATIVE_FAST_DV_GET_F32, CH_NATIVE_FAST_DV_SET_F32),
+            ("getFloat64", "setFloat64", CH_DV_F64, CH_NATIVE_FAST_DV_GET_F64, CH_NATIVE_FAST_DV_SET_F64),
+            ("getBigInt64", "setBigInt64", CH_DV_BI64, CH_NATIVE_FAST_DV_GET_BI64, CH_NATIVE_FAST_DV_SET_BI64),
+            ("getBigUint64", "setBigUint64", CH_DV_BU64, CH_NATIVE_FAST_DV_GET_BU64, CH_NATIVE_FAST_DV_SET_BU64),
         ]
         for (getName, setName, kind, getFast, setFast) in dvSpecs {
             let getFn = try registerNativeFunction({ vm, tv, args in

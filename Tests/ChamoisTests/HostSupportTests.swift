@@ -188,4 +188,50 @@ struct HostSupportTests {
         child.wait()
     }
     #endif
+
+    @Test("Pure-C IEEE-754 binary16 conversion matches exact rounding")
+    func float16RoundTrip() {
+        for raw in UInt16.min...UInt16.max {
+            let d = ch_f16_bits_to_f64(raw)
+            let isNaN = (raw & 0x7C00) == 0x7C00 && (raw & 0x03FF) != 0
+            if isNaN {
+                #expect(d.isNaN, "raw=0x\(String(raw, radix: 16))")
+                #expect(ch_f64_to_f16_bits(d) == 0x7E00)
+            } else {
+                let back = ch_f64_to_f16_bits(d)
+                #expect(back == raw, "raw=0x\(String(raw, radix: 16)) d=\(d) back=0x\(String(back, radix: 16))")
+            }
+            #if arch(arm64)
+            let hw = Double(Float16(bitPattern: raw))
+            if isNaN {
+                #expect(hw.isNaN)
+            } else {
+                #expect(d.bitPattern == hw.bitPattern, "raw=0x\(String(raw, radix: 16))")
+            }
+            #endif
+        }
+        // Boundary doubles for ties-to-even, subnormal underflow/rounding, and overflow (no double rounding via float32).
+        let edgeCases: [(Double, UInt16)] = [
+            (0.0, 0x0000),
+            (-0.0, 0x8000),
+            (.infinity, 0x7C00),
+            (-.infinity, 0xFC00),
+            (.nan, 0x7E00),
+            (65504.0, 0x7BFF),
+            (65519.99999999999, 0x7BFF),
+            (65520.0, 0x7C00),
+            (-65520.0, 0xFC00),
+            (scalbn(1.0, -25), 0x0000), // exact halfway to 0 (even)
+            (scalbn(1.0, -25).nextUp, 0x0001), // strictly above halfway -> smallest subnormal
+            (-scalbn(1.0, -25), 0x8000),
+            (-scalbn(1.0, -25).nextUp, 0x8001),
+            (scalbn(3.0, -25), 0x0002), // exact halfway between 1 (odd) and 2 (even) -> 2
+            (scalbn(1.0, -14) - scalbn(1.0, -25), 0x0400), // subnormal 1023.5 -> smallest normal 1024
+            (1.0 + scalbn(1.0, -11), 0x3C00), // exact halfway between 1.0 (even) and next -> 1.0
+            (1.0 + scalbn(1.0, -11) + scalbn(1.0, -52), 0x3C01), // strictly above halfway -> rounds up (catches float32 double-rounding)
+        ]
+        for (input, expectedBits) in edgeCases {
+            #expect(ch_f64_to_f16_bits(input) == expectedBits, "input=\(input)")
+        }
+    }
 }

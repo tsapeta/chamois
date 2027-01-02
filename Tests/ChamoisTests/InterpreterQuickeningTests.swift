@@ -2126,4 +2126,80 @@ struct InterpreterQuickeningTests {
             #expect(out == expected)
         }
     }
+
+    @Test("C Date, Number formatting, DataView Float16/BigInt64, and Math.f16round/sumPrecise fast paths and fallbacks")
+    func testCDateNumberDataViewAndMathBuiltins() throws {
+        let js = """
+        (function() {
+            // 1. Date.parse, Date.UTC, toISOString fast path, getters, setters, legacy parser
+            let iso = "";
+            const d0 = new Date(Date.UTC(2024, 1, 29, 12, 34, 56, 789));
+            for (let i = 0; i < 30; i++) iso = d0.toISOString();
+            const parsedIso = Date.parse(iso);
+            const parsedRfc = Date.parse("Thu, 29 Feb 2024 12:34:56 GMT");
+            const parsedExt = new Date("+010000-01-01T00:00:00.000Z").toISOString();
+            const parsedNeg = new Date("-000001-06-15T08:09:10.005Z").toISOString();
+            let invalidIsoRange = false;
+            try { new Date(NaN).toISOString(); } catch (e) { invalidIsoRange = e instanceof RangeError; }
+            const dMut = new Date(0);
+            dMut.setUTCFullYear(2026, 6, 4);
+            dMut.setUTCHours(9, 8, 7, 6);
+            const mutStr = dMut.toUTCString() + "|" + dMut.getUTCFullYear() + "-" + dMut.getUTCMonth() + "-" + dMut.getUTCDate() + "-" + dMut.getUTCDay();
+
+            // 2. Number.prototype.toFixed / toExponential / toPrecision fast paths + ties + edge cases
+            let nf = "", ne = "", np = "";
+            for (let i = 0; i < 30; i++) {
+                nf = (2.5).toFixed(0) + "," + (-2.5).toFixed(0) + "," + (1.125).toFixed(2) + "," + (1.005).toFixed(2) + "," + (-0).toFixed(2) + "," + (1e21).toFixed(0);
+                ne = (25).toExponential(0) + "," + (1000).toExponential() + "," + (-0).toExponential(2) + "," + (Infinity).toExponential(999);
+                np = (0).toPrecision(3) + "," + (123.456).toPrecision(4) + "," + (0.000000123).toPrecision(2) + "," + (NaN).toPrecision(5);
+            }
+            let rangeCount = 0;
+            try { (1).toFixed(101); } catch (e) { if (e instanceof RangeError) rangeCount++; }
+            try { (1).toExponential(101); } catch (e) { if (e instanceof RangeError) rangeCount++; }
+            try { (1).toPrecision(0); } catch (e) { if (e instanceof RangeError) rangeCount++; }
+
+            // 3. DataView Float16 / BigInt64 / BigUint64 fast paths (LE + BE)
+            const ab = new ArrayBuffer(32);
+            const dv = new DataView(ab);
+            let f16Res = "", biRes = "";
+            for (let i = 0; i < 30; i++) {
+                dv.setFloat16(0, 1.5, true);
+                dv.setFloat16(2, -0.0, false);
+                dv.setFloat16(4, 65520, true);
+                dv.setBigInt64(8, -0x123456789ABCDEF0n, true);
+                dv.setBigUint64(16, 0xFEDCBA9876543210n, false);
+                f16Res = dv.getFloat16(0, true) + "," + Object.is(dv.getFloat16(2, false), -0) + "," + dv.getFloat16(4, true);
+                biRes = dv.getBigInt64(8, true).toString() + "," + dv.getBigUint64(16, false).toString();
+            }
+
+            // 4. Math unary table, Math.f16round, and Math.sumPrecise
+            const f16r = Math.f16round(1.337) + "," + Math.f16round(65520) + "," + Object.is(Math.f16round(-0), -0) + "," + Math.clz32();
+            const sumP = Math.sumPrecise([1e20, 0.1, -1e20]) + "," + Object.is(Math.sumPrecise([-0, -0]), -0) + "," + Object.is(Math.sumPrecise([-0, 0]), 0) + "," + Number.isNaN(Math.sumPrecise([Infinity, -Infinity]));
+
+            return [
+                iso, parsedIso === d0.getTime(), parsedRfc === Date.UTC(2024, 1, 29, 12, 34, 56),
+                parsedExt, parsedNeg, invalidIsoRange, mutStr,
+                nf, ne, np, rangeCount,
+                f16Res, biRes,
+                f16r, sumP
+            ].join(" | ");
+        })();
+        """
+        let expected = [
+            "2024-02-29T12:34:56.789Z", "true", "true",
+            "+010000-01-01T00:00:00.000Z", "-000001-06-15T08:09:10.005Z", "true",
+            "Sat, 04 Jul 2026 09:08:07 GMT|2026-6-4-6",
+            "3,-3,1.13,1.00,0.00,1e+21",
+            "3e+1,1e+3,0.00e+0,Infinity",
+            "0.00,123.5,1.2e-7,NaN",
+            "3",
+            "1.5,true,Infinity",
+            "-1311768467463790320,18364758544493064720",
+            "1.3369140625,Infinity,true,32",
+            "0.1,true,true,true",
+        ].joined(separator: " | ")
+        for out in try runModes(js) {
+            #expect(out == expected)
+        }
+    }
 }

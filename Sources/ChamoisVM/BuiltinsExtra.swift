@@ -2529,6 +2529,15 @@ extension JSVM {
 
     // MARK: - Extended Number.prototype Methods
 
+    private func allocASCIIFromC(capacity: Int, _ body: (UnsafeMutablePointer<CChar>, Int) -> UInt32) throws -> JSValue {
+        try withUnsafeTemporaryAllocation(of: CChar.self, capacity: capacity) { buf in
+            let len = Int(body(buf.baseAddress!, capacity))
+            return try buf.withMemoryRebound(to: UInt8.self) { bytes in
+                try allocStringInline(bytes: UnsafeBufferPointer(start: bytes.baseAddress, count: len))
+            }
+        }
+    }
+
     private func installExtraNumberBuiltins() throws {
         let numProtoVal = JSValue.object(numberProto)
         func unwrapNum(_ vm: JSVM, _ thisVal: JSValue, _ method: String) throws -> Double {
@@ -2546,46 +2555,27 @@ extension JSVM {
             if digits < 0 || digits > 100 {
                 throw VMError.jsException("RangeError: toFixed() digits argument must be between 0 and 100")
             }
-            if !n.isFinite { return try vm.allocString(vm.toDisplayString(.number(n))) }
-            if fabs(n) >= 1e21 { return try vm.allocString(vm.toDisplayString(.number(n))) }
-            return try vm.allocString(fixedDecimalText(n == 0.0 ? 0.0 : n, digits: digits))
+            return try vm.allocASCIIFromC(capacity: 256) { ch_number_to_fixed(n, Int32(digits), $0, $1) }
         }, name: "toFixed", length: 1)
         setNativeFastKind(toFixedFn, CH_NATIVE_FAST_NUMBER_TO_FIXED)
         try defineBuiltin(numProtoVal, name: "toFixed", value: toFixedFn, attrs: .builtinMethod)
 
-        try defineMethod(numProtoVal, "toExponential", length: 1) { vm, thisVal, args in
+        let toExpFn = try registerNativeFunction({ vm, thisVal, args in
             let n = try unwrapNum(vm, thisVal, "toExponential")
             let hasDigits = !args.isEmpty && !args[0].isUndefined
             let dArg = hasDigits ? try vm.toNumberThrowing(args[0]) : 0.0
-            if !n.isFinite { return try vm.allocString(vm.toDisplayString(.number(n))) }
             let digits = extraBoundedInt(dArg, min: -1, max: 101)
-            if hasDigits && (digits < 0 || digits > 100) {
+            if n.isFinite && hasDigits && (digits < 0 || digits > 100) {
                 throw VMError.jsException("RangeError: toExponential() argument must be between 0 and 100")
             }
-            if n == 0.0 {
-                if !hasDigits || digits == 0 { return try vm.allocString("0e+0") }
-                return try vm.allocString("0." + String(repeating: "0", count: digits) + "e+0")
+            return try vm.allocASCIIFromC(capacity: 160) {
+                ch_number_to_exponential(n, Int32(digits), hasDigits ? 1 : 0, $0, $1)
             }
-            let sign = n < 0 ? "-" : ""
-            let mag = fabs(n)
-            if !hasDigits {
-                let (dStr, exp) = shortestDecimalDigits(mag: mag, displayStr: vm.toDisplayString(.number(mag)))
-                let expSign = exp >= 0 ? "+" : ""
-                if dStr.count == 1 {
-                    return try vm.allocString("\(sign)\(dStr)e\(expSign)\(exp)")
-                }
-                return try vm.allocString("\(sign)\(dStr.first!).\(dStr.dropFirst())e\(expSign)\(exp)")
-            }
-            let (dArr, exp) = exactSignificantDigits(mag: mag, count: digits + 1)
-            let dStr = String(dArr.map { Character(UnicodeScalar(48 + UInt32($0))!) })
-            let expSign = exp >= 0 ? "+" : ""
-            if digits == 0 {
-                return try vm.allocString("\(sign)\(dStr)e\(expSign)\(exp)")
-            }
-            return try vm.allocString("\(sign)\(dStr.first!).\(dStr.dropFirst())e\(expSign)\(exp)")
-        }
+        }, name: "toExponential", length: 1)
+        setNativeFastKind(toExpFn, CH_NATIVE_FAST_NUMBER_TO_EXPONENTIAL)
+        try defineBuiltin(numProtoVal, name: "toExponential", value: toExpFn, attrs: .builtinMethod)
 
-        try defineMethod(numProtoVal, "toPrecision", length: 1) { vm, thisVal, args in
+        let toPrecFn = try registerNativeFunction({ vm, thisVal, args in
             let n = try unwrapNum(vm, thisVal, "toPrecision")
             if args.isEmpty || args[0].isUndefined {
                 return try vm.allocString(vm.toDisplayString(.number(n)))
@@ -2596,30 +2586,10 @@ extension JSVM {
             if prec < 1 || prec > 100 {
                 throw VMError.jsException("RangeError: toPrecision() argument must be between 1 and 100")
             }
-            if n == 0.0 {
-                if prec == 1 { return try vm.allocString("0") }
-                return try vm.allocString("0." + String(repeating: "0", count: prec - 1))
-            }
-            let sign = n < 0 ? "-" : ""
-            let mag = fabs(n)
-            let (dArr, exp) = exactSignificantDigits(mag: mag, count: prec)
-            let dStr = String(dArr.map { Character(UnicodeScalar(48 + UInt32($0))!) })
-            if exp < -6 || exp >= prec {
-                let expSign = exp >= 0 ? "+" : ""
-                if prec == 1 {
-                    return try vm.allocString("\(sign)\(dStr)e\(expSign)\(exp)")
-                }
-                return try vm.allocString("\(sign)\(dStr.first!).\(dStr.dropFirst())e\(expSign)\(exp)")
-            }
-            if exp == prec - 1 {
-                return try vm.allocString("\(sign)\(dStr)")
-            }
-            if exp >= 0 {
-                let splitIdx = dStr.index(dStr.startIndex, offsetBy: exp + 1)
-                return try vm.allocString("\(sign)\(dStr[..<splitIdx]).\(dStr[splitIdx...])")
-            }
-            return try vm.allocString("\(sign)0." + String(repeating: "0", count: -exp - 1) + dStr)
-        }
+            return try vm.allocASCIIFromC(capacity: 160) { ch_number_to_precision(n, Int32(prec), $0, $1) }
+        }, name: "toPrecision", length: 1)
+        setNativeFastKind(toPrecFn, CH_NATIVE_FAST_NUMBER_TO_PRECISION)
+        try defineBuiltin(numProtoVal, name: "toPrecision", value: toPrecFn, attrs: .builtinMethod)
 
         try defineMethod(numProtoVal, "toLocaleString", length: 0) { vm, thisVal, args in
             let n = try unwrapNum(vm, thisVal, "toLocaleString")
@@ -2630,7 +2600,7 @@ extension JSVM {
         }
     }
 
-    // MARK: - Date Built-in
+    // MARK: - Date Built-in (backed by Date.c)
 
     private func installDateBuiltin() throws {
         let dateProtoVal = JSValue.object(dateProto)
@@ -2639,14 +2609,8 @@ extension JSVM {
         self.dateShapeId = dateShapeId
         self.statePtr.pointee.dateShapeId = dateShapeId
 
-        func timeClip(_ t: Double) -> Double {
-            if !t.isFinite || fabs(t) > 8.64e15 { return .nan }
-            let tr = trunc(t)
-            return tr == 0.0 ? 0.0 : tr
-        }
-
         func makeDateObj(_ vm: JSVM, ms: Double) throws -> JSValue {
-            let clamped = timeClip(ms)
+            let clamped = ch_date_time_clip(ms)
             let p = try vm.allocObjectCell(inlineCap: 4, proto: vm.dateProto)
             let mark = vm.pushTempRoot(.object(p))
             defer { vm.popTempRoots(to: mark) }
@@ -2689,7 +2653,7 @@ extension JSVM {
         }
 
         func setDateMs(_ vm: JSVM, thisRootIdx: Int, ms: Double) throws -> Double {
-            let clipped = timeClip(ms)
+            let clipped = ch_date_time_clip(ms)
             vm.syncFromC()
             let sv = try vm.heap.packSmallValue(.number(clipped), roots: vm)
             let curVal = vm.tempRoot(at: thisRootIdx)
@@ -2718,408 +2682,20 @@ extension JSVM {
             return clipped
         }
 
-        // Pure-integer Howard Hinnant Gregorian civil date <-> days since 1970-01-01
-        func daysFromCivil(year y0: Int64, month m0: Int64, day d: Int64) -> Int64 {
-            let y = y0 - (m0 <= 2 ? 1 : 0)
-            let era = (y >= 0 ? y : y - 399) / 400
-            let yoe = y - era * 400
-            let doy = (153 * (m0 + (m0 > 2 ? -3 : 9)) + 2) / 5 + d - 1
-            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
-            return era * 146097 + doe - 719468
-        }
-
-        func civilFromDays(_ z: Int64) -> (year: Int64, month0: Int64, day: Int64) {
-            let z1 = z + 719468
-            let era = (z1 >= 0 ? z1 : z1 - 146096) / 146097
-            let doe = z1 - era * 146097
-            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
-            let y = yoe + era * 400
-            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
-            let mp = (5 * doy + 2) / 153
-            let d = doy - (153 * mp + 2) / 5 + 1
-            let m1 = mp + (mp < 10 ? 3 : -9)
-            let year = y + (m1 <= 2 ? 1 : 0)
-            return (year, m1 - 1, d)
-        }
-
-        func weekdayFromDays(_ z: Int64) -> Int64 {
-            ((z + 4) % 7 + 7) % 7 // 0=Sun..6=Sat (1970-01-01 is Thu=4)
-        }
-
-        func splitDayAndTime(_ t: Double) -> (dayNum: Int64, timeWithinDay: Int64) {
-            guard t.isFinite && fabs(t) <= 8.7e15 else { return (0, 0) }
-            let ti = Int64(trunc(t))
-            let dayNum = ti >= 0 ? ti / 86_400_000 : (ti - 86_399_999) / 86_400_000
-            let tod = ti - dayNum * 86_400_000
-            return (dayNum, tod)
-        }
-
-        func isLeapYear(_ y: Int64) -> Bool {
-            (y % 4 == 0) && ((y % 100 != 0) || (y % 400 == 0))
-        }
-
-        func localOffsetMs(utcMs: Double) -> Double {
-            guard utcMs.isFinite && fabs(utcMs) <= 8.7e15 else { return 0.0 }
-            var queryMs = utcMs
-            // For timestamps far outside POSIX range, map to an equivalent year (2000..2027)
-            if fabs(utcMs) > 6.3e13 {
-                let (dayNum, tod) = splitDayAndTime(utcMs)
-                let (y, m0, d) = civilFromDays(dayNum)
-                let leap = isLeapYear(y)
-                let jan1Wd = weekdayFromDays(daysFromCivil(year: y, month: 1, day: 1))
-                // Equivalent years in 2000..2027 matching (leap, jan1Wd)
-                let nonLeapEquiv: [Int64] = [2017, 2018, 2019, 2014, 2015, 2021, 2022]
-                let leapEquiv: [Int64] = [2012, 2024, 2008, 2020, 2004, 2016, 2000]
-                let eqY = leap ? leapEquiv[Int(jan1Wd)] : nonLeapEquiv[Int(jan1Wd)]
-                let eqDay = daysFromCivil(year: eqY, month: m0 + 1, day: d)
-                queryMs = Double(eqDay) * 86_400_000.0 + Double(tod)
-            }
-            return Double(IntlHost.localTimeOffset(atSecondsSince1970: queryMs / 1000.0)) * 1000.0
-        }
-
-        func localTime(_ utcMs: Double) -> Double {
-            guard utcMs.isFinite else { return .nan }
-            return utcMs + localOffsetMs(utcMs: utcMs)
-        }
-
-        func utcFromLocal(_ localMs: Double) -> Double {
-            guard localMs.isFinite && fabs(localMs) <= 8.7e15 else { return .nan }
-            let off1 = localOffsetMs(utcMs: localMs)
-            let guess = localMs - off1
-            let off2 = localOffsetMs(utcMs: guess)
-            return localMs - off2
-        }
-
-        func makeTime(_ h: Double, _ m: Double, _ s: Double, _ ms: Double) -> Double {
-            guard h.isFinite && m.isFinite && s.isFinite && ms.isFinite else { return .nan }
-            return trunc(h) * 3_600_000.0 + trunc(m) * 60_000.0 + trunc(s) * 1_000.0 + trunc(ms)
-        }
-
-        func makeDay(_ year: Double, _ month: Double, _ date: Double) -> Double {
-            guard year.isFinite && month.isFinite && date.isFinite else { return .nan }
-            let y = trunc(year)
-            let m = trunc(month)
-            let dt = trunc(date)
-            let ym = y + floor(m / 12.0)
-            guard ym.isFinite && fabs(ym) <= 1e7 else { return .nan }
-            let mRem = m - floor(m / 12.0) * 12.0
-            let mn = ((Int64(mRem) % 12) + 12) % 12
-            let days = Double(daysFromCivil(year: Int64(ym), month: mn + 1, day: 1)) + dt - 1.0
-            return days
-        }
-
-        func makeDate(_ day: Double, _ time: Double) -> Double {
-            guard day.isFinite && time.isFinite else { return .nan }
-            return day * 86_400_000.0 + time
-        }
-
-        func makeCalendarMs(year: Double, month: Double, day: Double, hour: Double, min: Double, sec: Double, ms: Double, twoDigitYear: Bool) -> Double {
-            guard year.isFinite && month.isFinite && day.isFinite && hour.isFinite && min.isFinite && sec.isFinite && ms.isFinite else {
-                return .nan
-            }
-            var y = trunc(year)
-            if twoDigitYear && y >= 0.0 && y <= 99.0 { y += 1900.0 }
-            let d = makeDay(y, month, day)
-            let t = makeTime(hour, min, sec, ms)
-            return makeDate(d, t)
-        }
-
-        let dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-        let monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-
-        // These functions write the bytes directly: `String(format:)` takes about 500 ns for each call.
-        func appendYear(_ year: Int64, to out: inout WTF8Builder) {
-            if year < 0 { out.append("-") }
-            out.append(abs(year), width: 4)
-        }
-
-        func appendTime(_ tod: Int64, to out: inout WTF8Builder) {
-            out.append(tod / 3_600_000, width: 2)
-            out.append(":")
-            out.append((tod / 60_000) % 60, width: 2)
-            out.append(":")
-            out.append((tod / 1_000) % 60, width: 2)
-        }
-
-        func appendISO(_ ms: Double, to out: inout WTF8Builder) {
-            let (dayNum, tod) = splitDayAndTime(ms)
-            let (y, m0, d) = civilFromDays(dayNum)
-            if y < 0 || y > 9999 {
-                out.append(y < 0 ? "-" : "+")
-                out.append(abs(y), width: 6)
-            } else {
-                out.append(y, width: 4)
-            }
-            out.append("-")
-            out.append(m0 + 1, width: 2)
-            out.append("-")
-            out.append(d, width: 2)
-            out.append("T")
-            appendTime(tod, to: &out)
-            out.append(".")
-            out.append(tod % 1_000, width: 3)
-            out.append("Z")
-        }
-
-        func appendDateString(_ localMs: Double, to out: inout WTF8Builder) {
-            let (dayNum, _) = splitDayAndTime(localMs)
-            let (y, m0, d) = civilFromDays(dayNum)
-            out.append(dayNames[Int(weekdayFromDays(dayNum))])
-            out.append(" ")
-            out.append(monthNames[Int(m0)])
-            out.append(" ")
-            out.append(d, width: 2)
-            out.append(" ")
-            appendYear(y, to: &out)
-        }
-
-        func appendTimeString(_ localMs: Double, offsetMs: Double, to out: inout WTF8Builder) {
-            appendTime(splitDayAndTime(localMs).1, to: &out)
-            let totalMin = Int64(trunc(offsetMs / 60_000.0))
-            out.append(totalMin < 0 ? " GMT-" : " GMT+")
-            out.append(abs(totalMin) / 60, width: 2)
-            out.append(abs(totalMin) % 60, width: 2)
-        }
-
-        func appendToString(_ utcMs: Double, to out: inout WTF8Builder) {
-            guard utcMs.isFinite else { return out.append("Invalid Date") }
-            let off = localOffsetMs(utcMs: utcMs)
-            appendDateString(utcMs + off, to: &out)
-            out.append(" ")
-            appendTimeString(utcMs + off, offsetMs: off, to: &out)
-        }
-
-        func appendUTCString(_ utcMs: Double, to out: inout WTF8Builder) {
-            guard utcMs.isFinite else { return out.append("Invalid Date") }
-            let (dayNum, tod) = splitDayAndTime(utcMs)
-            let (y, m0, d) = civilFromDays(dayNum)
-            out.append(dayNames[Int(weekdayFromDays(dayNum))])
-            out.append(", ")
-            out.append(d, width: 2)
-            out.append(" ")
-            out.append(monthNames[Int(m0)])
-            out.append(" ")
-            appendYear(y, to: &out)
-            out.append(" ")
-            appendTime(tod, to: &out)
-            out.append(" GMT")
-        }
-
-        func parseMonthAbbr(_ s: Substring) -> Int64? {
-            switch s.lowercased() {
-            case "jan": return 1
-            case "feb": return 2
-            case "mar": return 3
-            case "apr": return 4
-            case "may": return 5
-            case "jun": return 6
-            case "jul": return 7
-            case "aug": return 8
-            case "sep": return 9
-            case "oct": return 10
-            case "nov": return 11
-            case "dec": return 12
-            default: return nil
+        func formatDate(_ vm: JSVM, ms: Double, kind: ChDateFormatKind) throws -> JSValue {
+            try vm.allocASCIIFromC(capacity: 64) { buf, _ in
+                ch_date_format(ms, Int32(kind.rawValue), buf)
             }
         }
 
-        func parseLegacyDateString(_ trimmed: String) -> Double {
-            // Strip parenthesized timezone name suffix, e.g. "(Central European Standard Time)"
-            var s = trimmed
-            if let parenIdx = s.firstIndex(of: "(") {
-                s = String(s[..<parenIdx]).trimmedSpaces()
-            }
-            let parts = s.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "," })
-            guard parts.count >= 3 else { return .nan }
-            var i = 0
-            let weekdays: Set<String> = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
-            if weekdays.contains(parts[0].lowercased()) { i = 1 }
-            guard i + 2 < parts.count else { return .nan }
-
-            let year: Int64
-            let month: Int64
-            let day: Int64
-            if let m = parseMonthAbbr(parts[i]), let d = Int64(parts[i + 1]), let y = Int64(parts[i + 2]) {
-                // "Jan 01 1970 ..." (Date.prototype.toString / toDateString)
-                month = m; day = d; year = y; i += 3
-            } else if let d = Int64(parts[i]), let m = parseMonthAbbr(parts[i + 1]), let y = Int64(parts[i + 2]) {
-                // "01 Jan 1970 ..." (RFC 2822 / Date.prototype.toUTCString)
-                day = d; month = m; year = y; i += 3
-            } else {
-                return .nan
-            }
-            guard (1...31).contains(day) else { return .nan }
-
-            var hh: Int64 = 0
-            var mm: Int64 = 0
-            var ss: Int64 = 0
-            var hasTz = false
-            var tzOffsetMs: Int64 = 0
-
-            if i < parts.count {
-                let tParts = parts[i].split(separator: ":")
-                if tParts.count >= 2, let hVal = Int64(tParts[0]), let mVal = Int64(tParts[1]),
-                   (0...24).contains(hVal), (0...59).contains(mVal) {
-                    hh = hVal; mm = mVal
-                    if tParts.count >= 3, let sVal = Int64(tParts[2]), (0...59).contains(sVal) {
-                        ss = sVal
-                    }
-                    i += 1
-                }
-            }
-            if i < parts.count {
-                let tz = String(parts[i]).uppercased()
-                if tz == "GMT" || tz == "UTC" || tz == "Z" {
-                    hasTz = true; tzOffsetMs = 0
-                } else if tz.hasPrefix("GMT+") || tz.hasPrefix("GMT-") || tz.hasPrefix("UTC+") || tz.hasPrefix("UTC-") {
-                    let sign: Int64 = tz.contains("-") ? -1 : 1
-                    let digits = tz.dropFirst(4).filter { $0.isNumber }
-                    if digits.count == 4, let tzh = Int64(digits.prefix(2)), let tzm = Int64(digits.suffix(2)) {
-                        hasTz = true; tzOffsetMs = sign * (tzh * 60 + tzm) * 60_000
-                    } else if digits.count == 2, let tzh = Int64(digits) {
-                        hasTz = true; tzOffsetMs = sign * tzh * 3_600_000
-                    }
-                } else if (tz.hasPrefix("+") || tz.hasPrefix("-")) && tz.count == 5,
-                          let tzh = Int64(tz.dropFirst(1).prefix(2)), let tzm = Int64(tz.suffix(2)) {
-                    let sign: Int64 = tz.hasPrefix("-") ? -1 : 1
-                    hasTz = true; tzOffsetMs = sign * (tzh * 60 + tzm) * 60_000
-                }
-            }
-
-            let days = daysFromCivil(year: year, month: month, day: day)
-            let baseMs = Double(days) * 86_400_000.0 + Double((hh * 3600 + mm * 60 + ss) * 1000)
-            if hasTz {
-                return timeClip(baseMs - Double(tzOffsetMs))
-            }
-            return timeClip(utcFromLocal(baseMs))
-        }
-
-        func parseISODateCString(_ cstr: UnsafePointer<CChar>, count: Int) -> Double {
-            var p = UnsafeRawPointer(cstr).assumingMemoryBound(to: UInt8.self)
-            var len = count
-            while len > 0 && (p[0] == 0x20 || p[0] == 0x09 || p[0] == 0x0A || p[0] == 0x0D) {
-                p += 1; len -= 1
-            }
-            while len > 0 && (p[len - 1] == 0x20 || p[len - 1] == 0x09 || p[len - 1] == 0x0A || p[len - 1] == 0x0D) {
-                len -= 1
-            }
-            guard len >= 4 else { return .nan }
-
-            @inline(__always)
-            func readDigits(_ idx: Int, _ count: Int) -> Int64? {
-                guard idx + count <= len else { return nil }
-                var v: Int64 = 0
-                for k in 0..<count {
-                    let b = p[idx + k]
-                    guard b >= 0x30 && b <= 0x39 else { return nil }
-                    v = v * 10 + Int64(b - 0x30)
-                }
-                return v
-            }
-
-            var idx = 0
-            let year: Int64
-            if p[0] == 0x2B || p[0] == 0x2D {
-                let neg = (p[0] == 0x2D)
-                guard let y6 = readDigits(1, 6) else { return .nan }
-                if neg && y6 == 0 { return .nan }
-                year = neg ? -y6 : y6
-                idx = 7
-            } else {
-                guard let y4 = readDigits(0, 4) else { return .nan }
-                year = y4
-                idx = 4
-            }
-
-            var month: Int64 = 1
-            var day: Int64 = 1
-            if idx < len && p[idx] == 0x2D {
-                guard let m = readDigits(idx + 1, 2), (1...12).contains(m) else { return .nan }
-                month = m
-                idx += 3
-                if idx < len && p[idx] == 0x2D {
-                    guard let d = readDigits(idx + 1, 2), (1...31).contains(d) else { return .nan }
-                    day = d
-                    idx += 3
-                }
-            }
-
-            if idx == len {
-                return timeClip(Double(daysFromCivil(year: year, month: month, day: day)) * 86_400_000.0)
-            }
-
-            guard p[idx] == 0x54 || p[idx] == 0x74 else { return .nan }
-            idx += 1
-            guard let hh = readDigits(idx, 2), idx + 2 < len, p[idx + 2] == 0x3A,
-                  let mm = readDigits(idx + 3, 2),
-                  (0...24).contains(hh), (0...59).contains(mm) else { return .nan }
-            idx += 5
-
-            var ss: Int64 = 0
-            var ms: Int64 = 0
-            if idx < len && p[idx] == 0x3A {
-                guard let sVal = readDigits(idx + 1, 2), (0...59).contains(sVal) else { return .nan }
-                ss = sVal
-                idx += 3
-                if idx < len && p[idx] == 0x2E {
-                    idx += 1
-                    var frac: Int64 = 0
-                    var digits = 0
-                    while idx < len && p[idx] >= 0x30 && p[idx] <= 0x39 {
-                        if digits < 3 {
-                            frac = frac * 10 + Int64(p[idx] - 0x30)
-                            digits += 1
-                        }
-                        idx += 1
-                    }
-                    if digits == 0 { return .nan }
-                    while digits < 3 { frac *= 10; digits += 1 }
-                    ms = frac
-                }
-            }
-            if hh == 24 && (mm != 0 || ss != 0 || ms != 0) { return .nan }
-
-            if idx < len {
-                var tzOffsetMs: Int64 = 0
-                if p[idx] == 0x5A || p[idx] == 0x7A {
-                    idx += 1
-                } else if p[idx] == 0x2B || p[idx] == 0x2D {
-                    let sign: Int64 = (p[idx] == 0x2D) ? -1 : 1
-                    idx += 1
-                    guard let tzh = readDigits(idx, 2), (0...23).contains(tzh) else { return .nan }
-                    idx += 2
-                    if idx < len && p[idx] == 0x3A { idx += 1 }
-                    guard let tzm = readDigits(idx, 2), (0...59).contains(tzm) else { return .nan }
-                    idx += 2
-                    tzOffsetMs = sign * (tzh * 60 + tzm) * 60_000
-                } else {
-                    return .nan
-                }
-                guard idx == len else { return .nan }
-                let days = daysFromCivil(year: year, month: month, day: day)
-                let utcMs = Double(days) * 86_400_000.0 + Double((hh * 3600 + mm * 60 + ss) * 1000 + ms - tzOffsetMs)
-                return timeClip(utcMs)
-            }
-
-            let days = daysFromCivil(year: year, month: month, day: day)
-            let localMs = Double(days) * 86_400_000.0 + Double((hh * 3600 + mm * 60 + ss) * 1000 + ms)
-            return timeClip(utcFromLocal(localMs))
-        }
-
-        // Fast zero-allocation ISO-8601 date string parser with legacy RFC 2822 / toString fallback
-        func parseJSDateString(_ raw: String) -> Double {
-            let count = raw.utf8.count
-            guard count > 0 else { return .nan }
-            let isoRes = raw.withCString { parseISODateCString($0, count: count) }
-            if isoRes.isFinite { return isoRes }
-            return parseLegacyDateString(raw.trimmedSpacesAndLines())
+        func parseDateVal(_ vm: JSVM, _ val: JSValue) throws -> Double {
+            let strVal = (val.isString && !vm.isSymbolValue(val)) ? val : try vm.toJSStringValue(val)
+            guard let bytes = vm.readStringBytes(strVal) else { return .nan }
+            return ch_date_parse_bytes(bytes.baseAddress, bytes.count)
         }
 
         let dateCtor = try registerNativeFunction({ vm, _, _ in
-            let nowMs = floor(ChamoisPlatform.millisecondsSince1970())
-            var out = WTF8Builder()
-            appendToString(nowMs, to: &out)
-            return try vm.allocString(out)
+            try formatDate(vm, ms: floor(ChamoisPlatform.millisecondsSince1970()), kind: CH_DATE_FMT_TO_STRING)
         }, name: "Date", length: 7, isConstructor: true, constructor: { vm, _, args in
             if args.isEmpty {
                 return try makeDateObj(vm, ms: floor(ChamoisPlatform.millisecondsSince1970()))
@@ -3127,29 +2703,26 @@ extension JSVM {
             if args.count == 1 {
                 let v = args[0]
                 if vm.isDateObject(v) {
-                    let n = try unwrapDateMs(vm, v)
-                    return try makeDateObj(vm, ms: n)
+                    return try makeDateObj(vm, ms: try unwrapDateMs(vm, v))
                 }
                 let prim = try vm.toPrimitiveThrowing(v, hint: .default)
-                if prim.isString && !vm.isSymbolValue(prim), let s = vm.readString(prim) {
-                    return try makeDateObj(vm, ms: parseJSDateString(s))
+                if prim.isString && !vm.isSymbolValue(prim) {
+                    return try makeDateObj(vm, ms: try parseDateVal(vm, prim))
                 }
-                let n = try vm.toNumberThrowing(prim)
-                return try makeDateObj(vm, ms: n)
+                return try makeDateObj(vm, ms: try vm.toNumberThrowing(prim))
             }
             let mark = vm.tempRoots.count
-            var roots: [Int] = []
-            for a in args { roots.append(vm.pushTempRoot(a)) }
+            let count = min(args.count, 7)
+            for i in 0..<count { _ = vm.pushTempRoot(args[i]) }
             defer { vm.popTempRoots(to: mark) }
-            let y = try vm.toNumberThrowing(vm.tempRoot(at: roots[0]))
-            let m = try vm.toNumberThrowing(vm.tempRoot(at: roots[1]))
-            let d = roots.count > 2 ? try vm.toNumberThrowing(vm.tempRoot(at: roots[2])) : 1.0
-            let h = roots.count > 3 ? try vm.toNumberThrowing(vm.tempRoot(at: roots[3])) : 0.0
-            let mi = roots.count > 4 ? try vm.toNumberThrowing(vm.tempRoot(at: roots[4])) : 0.0
-            let s = roots.count > 5 ? try vm.toNumberThrowing(vm.tempRoot(at: roots[5])) : 0.0
-            let ms = roots.count > 6 ? try vm.toNumberThrowing(vm.tempRoot(at: roots[6])) : 0.0
-            let localMs = makeCalendarMs(year: y, month: m, day: d, hour: h, min: mi, sec: s, ms: ms, twoDigitYear: true)
-            return try makeDateObj(vm, ms: utcFromLocal(localMs))
+            let y = try vm.toNumberThrowing(vm.tempRoot(at: mark))
+            let m = try vm.toNumberThrowing(vm.tempRoot(at: mark + 1))
+            let d = count > 2 ? try vm.toNumberThrowing(vm.tempRoot(at: mark + 2)) : 1.0
+            let h = count > 3 ? try vm.toNumberThrowing(vm.tempRoot(at: mark + 3)) : 0.0
+            let mi = count > 4 ? try vm.toNumberThrowing(vm.tempRoot(at: mark + 4)) : 0.0
+            let s = count > 5 ? try vm.toNumberThrowing(vm.tempRoot(at: mark + 5)) : 0.0
+            let ms = count > 6 ? try vm.toNumberThrowing(vm.tempRoot(at: mark + 6)) : 0.0
+            return try makeDateObj(vm, ms: ch_date_make_calendar_ms(y, m, d, h, mi, s, ms, 1, 1))
         }, prototype: dateProto)
 
         try defineMethod(dateCtor, "now", length: 0) { _, _, _ in
@@ -3159,22 +2732,21 @@ extension JSVM {
         try defineMethod(dateCtor, "UTC", length: 7) { vm, _, args in
             if args.isEmpty { return .nan }
             let mark = vm.tempRoots.count
-            var roots: [Int] = []
-            for a in args { roots.append(vm.pushTempRoot(a)) }
+            let count = min(args.count, 7)
+            for i in 0..<count { _ = vm.pushTempRoot(args[i]) }
             defer { vm.popTempRoots(to: mark) }
-            let y = try vm.toNumberThrowing(vm.tempRoot(at: roots[0]))
-            let m = roots.count > 1 ? try vm.toNumberThrowing(vm.tempRoot(at: roots[1])) : 0.0
-            let d = roots.count > 2 ? try vm.toNumberThrowing(vm.tempRoot(at: roots[2])) : 1.0
-            let h = roots.count > 3 ? try vm.toNumberThrowing(vm.tempRoot(at: roots[3])) : 0.0
-            let mi = roots.count > 4 ? try vm.toNumberThrowing(vm.tempRoot(at: roots[4])) : 0.0
-            let s = roots.count > 5 ? try vm.toNumberThrowing(vm.tempRoot(at: roots[5])) : 0.0
-            let ms = roots.count > 6 ? try vm.toNumberThrowing(vm.tempRoot(at: roots[6])) : 0.0
-            return .number(timeClip(makeCalendarMs(year: y, month: m, day: d, hour: h, min: mi, sec: s, ms: ms, twoDigitYear: true)))
+            let y = try vm.toNumberThrowing(vm.tempRoot(at: mark))
+            let m = count > 1 ? try vm.toNumberThrowing(vm.tempRoot(at: mark + 1)) : 0.0
+            let d = count > 2 ? try vm.toNumberThrowing(vm.tempRoot(at: mark + 2)) : 1.0
+            let h = count > 3 ? try vm.toNumberThrowing(vm.tempRoot(at: mark + 3)) : 0.0
+            let mi = count > 4 ? try vm.toNumberThrowing(vm.tempRoot(at: mark + 4)) : 0.0
+            let s = count > 5 ? try vm.toNumberThrowing(vm.tempRoot(at: mark + 5)) : 0.0
+            let ms = count > 6 ? try vm.toNumberThrowing(vm.tempRoot(at: mark + 6)) : 0.0
+            return .number(ch_date_time_clip(ch_date_make_calendar_ms(y, m, d, h, mi, s, ms, 1, 0)))
         }
         try defineMethod(dateCtor, "parse", length: 1) { vm, _, args in
             guard let a0 = args.first else { return .nan }
-            let s = try vm.toJSString(a0)
-            return .number(parseJSDateString(s))
+            return .number(try parseDateVal(vm, a0))
         }
         setNativeFastKind(getProperty(dateCtor, atomId: internAtom("parse")), CH_NATIVE_FAST_DATE_PARSE)
         self.defaultDateCtor = dateCtor
@@ -3195,39 +2767,30 @@ extension JSVM {
         setNativeFastKind(dateValueOfFn, CH_NATIVE_FAST_DATE_GET_TIME)
         try defineBuiltin(dateProtoVal, name: "valueOf", value: dateValueOfFn, attrs: .builtinMethod)
 
-        func addDateGetter(_ name: String, isUTC: Bool, extract: @escaping (Int64, Int64) -> Int64) throws {
+        let dateGetters: [(String, ChDateField, Int32)] = [
+            ("getFullYear", CH_DATE_FIELD_FULL_YEAR, 0),
+            ("getUTCFullYear", CH_DATE_FIELD_FULL_YEAR, 1),
+            ("getYear", CH_DATE_FIELD_YEAR, 0),
+            ("getMonth", CH_DATE_FIELD_MONTH, 0),
+            ("getUTCMonth", CH_DATE_FIELD_MONTH, 1),
+            ("getDate", CH_DATE_FIELD_DATE, 0),
+            ("getUTCDate", CH_DATE_FIELD_DATE, 1),
+            ("getDay", CH_DATE_FIELD_DAY, 0),
+            ("getUTCDay", CH_DATE_FIELD_DAY, 1),
+            ("getHours", CH_DATE_FIELD_HOURS, 0),
+            ("getUTCHours", CH_DATE_FIELD_HOURS, 1),
+            ("getMinutes", CH_DATE_FIELD_MINUTES, 0),
+            ("getUTCMinutes", CH_DATE_FIELD_MINUTES, 1),
+            ("getSeconds", CH_DATE_FIELD_SECONDS, 0),
+            ("getUTCSeconds", CH_DATE_FIELD_SECONDS, 1),
+            ("getMilliseconds", CH_DATE_FIELD_MILLISECONDS, 0),
+            ("getUTCMilliseconds", CH_DATE_FIELD_MILLISECONDS, 1),
+            ("getTimezoneOffset", CH_DATE_FIELD_TZ_OFFSET, 0),
+        ]
+        for (name, field, isUTC) in dateGetters {
             try defineBuiltin(dateProtoVal, name: name, value: try registerNativeFunction({ vm, thisVal, _ in
-                let ms = try unwrapDateMs(vm, thisVal)
-                guard ms.isFinite else { return .nan }
-                let t = isUTC ? ms : localTime(ms)
-                let (dayNum, tod) = splitDayAndTime(t)
-                return .number(Double(extract(dayNum, tod)))
+                .number(ch_date_get_field(try unwrapDateMs(vm, thisVal), Int32(field.rawValue), isUTC))
             }, name: name, length: 0), attrs: .builtinMethod)
-        }
-
-        try addDateGetter("getFullYear", isUTC: false) { dayNum, _ in civilFromDays(dayNum).year }
-        try addDateGetter("getUTCFullYear", isUTC: true) { dayNum, _ in civilFromDays(dayNum).year }
-        try addDateGetter("getYear", isUTC: false) { dayNum, _ in civilFromDays(dayNum).year - 1900 }
-        try addDateGetter("getMonth", isUTC: false) { dayNum, _ in civilFromDays(dayNum).month0 }
-        try addDateGetter("getUTCMonth", isUTC: true) { dayNum, _ in civilFromDays(dayNum).month0 }
-        try addDateGetter("getDate", isUTC: false) { dayNum, _ in civilFromDays(dayNum).day }
-        try addDateGetter("getUTCDate", isUTC: true) { dayNum, _ in civilFromDays(dayNum).day }
-        try addDateGetter("getDay", isUTC: false) { dayNum, _ in weekdayFromDays(dayNum) }
-        try addDateGetter("getUTCDay", isUTC: true) { dayNum, _ in weekdayFromDays(dayNum) }
-        try addDateGetter("getHours", isUTC: false) { _, tod in tod / 3_600_000 }
-        try addDateGetter("getUTCHours", isUTC: true) { _, tod in tod / 3_600_000 }
-        try addDateGetter("getMinutes", isUTC: false) { _, tod in (tod / 60_000) % 60 }
-        try addDateGetter("getUTCMinutes", isUTC: true) { _, tod in (tod / 60_000) % 60 }
-        try addDateGetter("getSeconds", isUTC: false) { _, tod in (tod / 1_000) % 60 }
-        try addDateGetter("getUTCSeconds", isUTC: true) { _, tod in (tod / 1_000) % 60 }
-        try addDateGetter("getMilliseconds", isUTC: false) { _, tod in tod % 1_000 }
-        try addDateGetter("getUTCMilliseconds", isUTC: true) { _, tod in tod % 1_000 }
-
-        try defineMethod(dateProtoVal, "getTimezoneOffset", length: 0) { vm, thisVal, _ in
-            let ms = try unwrapDateMs(vm, thisVal)
-            guard ms.isFinite else { return .nan }
-            let offMin = -localOffsetMs(utcMs: ms) / 60_000.0
-            return .number(offMin == 0.0 ? 0.0 : offMin)
         }
 
         // Setters (UTC & Local)
@@ -3239,126 +2802,83 @@ extension JSVM {
             return .number(try setDateMs(vm, thisRootIdx: mark, ms: t))
         }
 
-        func installTimeSetter(_ name: String, length: Int, isUTC: Bool, firstField: Int) throws {
-            // firstField: 0=hour, 1=min, 2=sec, 3=ms
+        let timeSetters: [(String, Int, Int32, Int32)] = [
+            ("setMilliseconds", 1, 0, 3),
+            ("setUTCMilliseconds", 1, 1, 3),
+            ("setSeconds", 2, 0, 2),
+            ("setUTCSeconds", 2, 1, 2),
+            ("setMinutes", 3, 0, 1),
+            ("setUTCMinutes", 3, 1, 1),
+            ("setHours", 4, 0, 0),
+            ("setUTCHours", 4, 1, 0),
+        ]
+        for (name, length, isUTC, firstField) in timeSetters {
+            let maxTake = Int(4 - firstField)
             try defineBuiltin(dateProtoVal, name: name, value: try registerNativeFunction({ vm, thisVal, args in
                 let rawMs = try unwrapDateMs(vm, thisVal)
                 let mark = vm.pushTempRoot(thisVal)
-                var argRoots: [Int] = []
-                let maxTake = 4 - firstField
-                for k in 0..<min(args.count, maxTake) { argRoots.append(vm.pushTempRoot(args[k])) }
+                let take = min(args.count, maxTake)
+                for k in 0..<take { _ = vm.pushTempRoot(args[k]) }
                 defer { vm.popTempRoots(to: mark) }
-
-                var nums: [Double] = []
-                nums.reserveCapacity(maxTake)
-                if argRoots.isEmpty {
-                    nums.append(.nan)
-                } else {
-                    for r in argRoots {
-                        nums.append(try vm.toNumberThrowing(vm.tempRoot(at: r)))
-                    }
+                var vals: (Double, Double, Double, Double) = (0, 0, 0, 0)
+                try withUnsafeMutableBytes(of: &vals) { rawBuf in
+                    let ptr = rawBuf.bindMemory(to: Double.self)
+                    for k in 0..<take { ptr[k] = try vm.toNumberThrowing(vm.tempRoot(at: mark + 1 + k)) }
                 }
-                guard rawMs.isFinite else {
-                    return .nan
+                guard rawMs.isFinite else { return .nan }
+                let outMs = withUnsafeBytes(of: &vals) { rawBuf in
+                    ch_date_set_time_fields(rawMs, isUTC, firstField, rawBuf.bindMemory(to: Double.self).baseAddress, UInt32(take))
                 }
-                let t = isUTC ? rawMs : localTime(rawMs)
-                let (dayNum, tod) = splitDayAndTime(t)
-                var f: [Double] = [
-                    Double(tod / 3_600_000),
-                    Double((tod / 60_000) % 60),
-                    Double((tod / 1_000) % 60),
-                    Double(tod % 1_000),
-                ]
-                for (offset, val) in nums.enumerated() {
-                    f[firstField + offset] = val
-                }
-                let newT = makeDate(Double(dayNum), makeTime(f[0], f[1], f[2], f[3]))
-                let outMs = isUTC ? newT : utcFromLocal(newT)
                 return .number(try setDateMs(vm, thisRootIdx: mark, ms: outMs))
             }, name: name, length: length), attrs: .builtinMethod)
         }
 
-        try installTimeSetter("setMilliseconds", length: 1, isUTC: false, firstField: 3)
-        try installTimeSetter("setUTCMilliseconds", length: 1, isUTC: true, firstField: 3)
-        try installTimeSetter("setSeconds", length: 2, isUTC: false, firstField: 2)
-        try installTimeSetter("setUTCSeconds", length: 2, isUTC: true, firstField: 2)
-        try installTimeSetter("setMinutes", length: 3, isUTC: false, firstField: 1)
-        try installTimeSetter("setUTCMinutes", length: 3, isUTC: true, firstField: 1)
-        try installTimeSetter("setHours", length: 4, isUTC: false, firstField: 0)
-        try installTimeSetter("setUTCHours", length: 4, isUTC: true, firstField: 0)
-
-        func installDateSetter(_ name: String, length: Int, isUTC: Bool, firstField: Int, allowNaNBase: Bool) throws {
-            // firstField: 0=year, 1=month, 2=date
+        let dateSetters: [(String, Int, Int32, Int32, Int32)] = [
+            ("setDate", 1, 0, 2, 0),
+            ("setUTCDate", 1, 1, 2, 0),
+            ("setMonth", 2, 0, 1, 0),
+            ("setUTCMonth", 2, 1, 1, 0),
+            ("setFullYear", 3, 0, 0, 1),
+            ("setUTCFullYear", 3, 1, 0, 1),
+        ]
+        for (name, length, isUTC, firstField, allowNaNBase) in dateSetters {
+            let maxTake = Int(3 - firstField)
             try defineBuiltin(dateProtoVal, name: name, value: try registerNativeFunction({ vm, thisVal, args in
                 let rawMs = try unwrapDateMs(vm, thisVal)
                 let mark = vm.pushTempRoot(thisVal)
-                var argRoots: [Int] = []
-                let maxTake = 3 - firstField
-                for k in 0..<min(args.count, maxTake) { argRoots.append(vm.pushTempRoot(args[k])) }
+                let take = min(args.count, maxTake)
+                for k in 0..<take { _ = vm.pushTempRoot(args[k]) }
                 defer { vm.popTempRoots(to: mark) }
-
-                var nums: [Double] = []
-                nums.reserveCapacity(maxTake)
-                if argRoots.isEmpty {
-                    nums.append(.nan)
-                } else {
-                    for r in argRoots {
-                        nums.append(try vm.toNumberThrowing(vm.tempRoot(at: r)))
-                    }
+                var vals: (Double, Double, Double) = (0, 0, 0)
+                try withUnsafeMutableBytes(of: &vals) { rawBuf in
+                    let ptr = rawBuf.bindMemory(to: Double.self)
+                    for k in 0..<take { ptr[k] = try vm.toNumberThrowing(vm.tempRoot(at: mark + 1 + k)) }
                 }
-                let t: Double
-                if !rawMs.isFinite {
-                    if !allowNaNBase {
-                        return .nan
-                    }
-                    t = 0.0
-                } else {
-                    t = isUTC ? rawMs : localTime(rawMs)
+                if !rawMs.isFinite && allowNaNBase == 0 { return .nan }
+                let outMs = withUnsafeBytes(of: &vals) { rawBuf in
+                    ch_date_set_date_fields(rawMs, isUTC, firstField, allowNaNBase, rawBuf.bindMemory(to: Double.self).baseAddress, UInt32(take))
                 }
-                let (dayNum, tod) = splitDayAndTime(t)
-                let (cy, cm0, cd) = civilFromDays(dayNum)
-                var f: [Double] = [Double(cy), Double(cm0), Double(cd)]
-                for (offset, val) in nums.enumerated() {
-                    f[firstField + offset] = val
-                }
-                let newT = makeDate(makeDay(f[0], f[1], f[2]), Double(tod))
-                let outMs = isUTC ? newT : utcFromLocal(newT)
                 return .number(try setDateMs(vm, thisRootIdx: mark, ms: outMs))
             }, name: name, length: length), attrs: .builtinMethod)
         }
-
-        try installDateSetter("setDate", length: 1, isUTC: false, firstField: 2, allowNaNBase: false)
-        try installDateSetter("setUTCDate", length: 1, isUTC: true, firstField: 2, allowNaNBase: false)
-        try installDateSetter("setMonth", length: 2, isUTC: false, firstField: 1, allowNaNBase: false)
-        try installDateSetter("setUTCMonth", length: 2, isUTC: true, firstField: 1, allowNaNBase: false)
-        try installDateSetter("setFullYear", length: 3, isUTC: false, firstField: 0, allowNaNBase: true)
-        try installDateSetter("setUTCFullYear", length: 3, isUTC: true, firstField: 0, allowNaNBase: true)
 
         try defineMethod(dateProtoVal, "setYear", length: 1) { vm, thisVal, args in
             let rawMs = try unwrapDateMs(vm, thisVal)
             let mark = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: mark) }
             let yNum = args.isEmpty ? Double.nan : try vm.toNumberThrowing(args[0])
-            if yNum.isNaN {
-                return .number(try setDateMs(vm, thisRootIdx: mark, ms: .nan))
-            }
-            let t = rawMs.isFinite ? localTime(rawMs) : 0.0
-            let (dayNum, tod) = splitDayAndTime(t)
-            let (_, cm0, cd) = civilFromDays(dayNum)
-            var y = trunc(yNum)
-            if y >= 0.0 && y <= 99.0 { y += 1900.0 }
-            let newT = makeDate(makeDay(y, Double(cm0), Double(cd)), Double(tod))
-            return .number(try setDateMs(vm, thisRootIdx: mark, ms: utcFromLocal(newT)))
+            return .number(try setDateMs(vm, thisRootIdx: mark, ms: ch_date_set_year(rawMs, yNum)))
         }
 
         // Formatters
-        try defineMethod(dateProtoVal, "toISOString", length: 0) { vm, thisVal, _ in
+        let toISOFn = try registerNativeFunction({ vm, thisVal, _ in
             let ms = try unwrapDateMs(vm, thisVal)
             guard ms.isFinite else { throw VMError.jsException("RangeError: Invalid time value") }
-            var out = WTF8Builder()
-            appendISO(ms, to: &out)
-            return try vm.allocString(out)
-        }
+            return try formatDate(vm, ms: ms, kind: CH_DATE_FMT_ISO)
+        }, name: "toISOString", length: 0)
+        setNativeFastKind(toISOFn, CH_NATIVE_FAST_DATE_TO_ISO)
+        try defineBuiltin(dateProtoVal, name: "toISOString", value: toISOFn, attrs: .builtinMethod)
+
         try defineMethod(dateProtoVal, "toJSON", length: 1) { vm, thisVal, _ in
             if thisVal.isNull || thisVal.isUndefined {
                 throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
@@ -3371,31 +2891,16 @@ extension JSVM {
             return try vm.call(toISO, thisVal: vm.tempRoot(at: mark), args: [])
         }
         try defineMethod(dateProtoVal, "toString", length: 0) { vm, thisVal, _ in
-            let ms = try unwrapDateMs(vm, thisVal)
-            var out = WTF8Builder()
-            appendToString(ms, to: &out)
-            return try vm.allocString(out)
+            try formatDate(vm, ms: try unwrapDateMs(vm, thisVal), kind: CH_DATE_FMT_TO_STRING)
         }
         try defineMethod(dateProtoVal, "toDateString", length: 0) { vm, thisVal, _ in
-            let ms = try unwrapDateMs(vm, thisVal)
-            guard ms.isFinite else { return try vm.allocString("Invalid Date") }
-            var out = WTF8Builder()
-            appendDateString(localTime(ms), to: &out)
-            return try vm.allocString(out)
+            try formatDate(vm, ms: try unwrapDateMs(vm, thisVal), kind: CH_DATE_FMT_DATE_STRING)
         }
         try defineMethod(dateProtoVal, "toTimeString", length: 0) { vm, thisVal, _ in
-            let ms = try unwrapDateMs(vm, thisVal)
-            guard ms.isFinite else { return try vm.allocString("Invalid Date") }
-            let off = localOffsetMs(utcMs: ms)
-            var out = WTF8Builder()
-            appendTimeString(ms + off, offsetMs: off, to: &out)
-            return try vm.allocString(out)
+            try formatDate(vm, ms: try unwrapDateMs(vm, thisVal), kind: CH_DATE_FMT_TIME_STRING)
         }
         let toUTCStringFn = try registerNativeFunction({ vm, thisVal, _ in
-            let ms = try unwrapDateMs(vm, thisVal)
-            var out = WTF8Builder()
-            appendUTCString(ms, to: &out)
-            return try vm.allocString(out)
+            try formatDate(vm, ms: try unwrapDateMs(vm, thisVal), kind: CH_DATE_FMT_UTC_STRING)
         }, name: "toUTCString", length: 0)
         try defineBuiltin(dateProtoVal, name: "toUTCString", value: toUTCStringFn, attrs: .builtinMethod)
         try defineBuiltin(dateProtoVal, name: "toGMTString", value: toUTCStringFn, attrs: .builtinMethod)
@@ -3466,197 +2971,4 @@ private func extraResolveRelativeIndex(_ d: Double, length: Int) -> Int {
         return shifted <= 0 ? 0 : Int(shifted)
     }
     return t >= Double(length) ? length : Int(t)
-}
-
-/// Exact unsigned big-integer arithmetic (base 2^32, little-endian limbs) for ES Number formatting.
-private struct DecimalBigInt {
-    var limbs: [UInt32]
-
-    init(_ v: UInt64) {
-        if v == 0 { limbs = [] }
-        else if v <= UInt64(UInt32.max) { limbs = [UInt32(v)] }
-        else { limbs = [UInt32(truncatingIfNeeded: v), UInt32(v >> 32)] }
-    }
-
-    mutating func trim() {
-        while let last = limbs.last, last == 0 { limbs.removeLast() }
-    }
-
-    mutating func mulSmall(_ m: UInt32) {
-        if limbs.isEmpty || m == 1 { return }
-        if m == 0 { limbs = []; return }
-        var carry: UInt64 = 0
-        let m64 = UInt64(m)
-        for i in 0..<limbs.count {
-            let prod = UInt64(limbs[i]) * m64 + carry
-            limbs[i] = UInt32(truncatingIfNeeded: prod)
-            carry = prod >> 32
-        }
-        if carry != 0 { limbs.append(UInt32(carry)) }
-    }
-
-    mutating func shl(_ bits: Int) {
-        if limbs.isEmpty || bits <= 0 { return }
-        let wordShift = bits >> 5
-        let bitShift = bits & 31
-        if bitShift == 0 {
-            limbs.insert(contentsOf: repeatElement(UInt32(0), count: wordShift), at: 0)
-            return
-        }
-        var carry: UInt32 = 0
-        for i in 0..<limbs.count {
-            let v = limbs[i]
-            limbs[i] = (v << bitShift) | carry
-            carry = v >> (32 - bitShift)
-        }
-        if carry != 0 { limbs.append(carry) }
-        if wordShift > 0 {
-            limbs.insert(contentsOf: repeatElement(UInt32(0), count: wordShift), at: 0)
-        }
-    }
-
-    mutating func mulPow5(_ exp: Int) {
-        var rem = exp
-        while rem >= 13 { mulSmall(1_220_703_125); rem -= 13 }
-        var p: UInt32 = 1
-        while rem > 0 { p &*= 5; rem -= 1 }
-        if p > 1 { mulSmall(p) }
-    }
-
-    static func compare(_ a: DecimalBigInt, _ b: DecimalBigInt) -> Int {
-        if a.limbs.count != b.limbs.count { return a.limbs.count < b.limbs.count ? -1 : 1 }
-        for i in stride(from: a.limbs.count - 1, through: 0, by: -1) {
-            if a.limbs[i] != b.limbs[i] { return a.limbs[i] < b.limbs[i] ? -1 : 1 }
-        }
-        return 0
-    }
-
-    mutating func subInPlace(_ b: DecimalBigInt) {
-        var borrow: Int64 = 0
-        for i in 0..<limbs.count {
-            let av = Int64(limbs[i])
-            let bv = i < b.limbs.count ? Int64(b.limbs[i]) : 0
-            var diff = av - bv - borrow
-            if diff < 0 {
-                diff += (Int64(1) << 32)
-                borrow = 1
-            } else {
-                borrow = 0
-            }
-            limbs[i] = UInt32(diff)
-        }
-        trim()
-    }
-}
-
-private func shortestDecimalDigits(mag: Double, displayStr: String) -> (digits: String, exp: Int) {
-    let s = displayStr.hasPrefix("-") ? String(displayStr.dropFirst()) : displayStr
-    let parts = s.split(separator: "e", maxSplits: 1)
-    let mantPart = String(parts[0])
-    let baseExp = parts.count == 2 ? (Int(parts[1]) ?? 0) : 0
-    var dotIdx = mantPart.count
-    var rawDigits: [Character] = []
-    rawDigits.reserveCapacity(mantPart.count)
-    for (i, ch) in mantPart.enumerated() {
-        if ch == "." { dotIdx = i }
-        else { rawDigits.append(ch) }
-    }
-    var exp = dotIdx - 1 + baseExp
-    var start = 0
-    while start < rawDigits.count && rawDigits[start] == "0" {
-        start += 1
-        exp -= 1
-    }
-    var end = rawDigits.count
-    while end > start + 1 && rawDigits[end - 1] == "0" {
-        end -= 1
-    }
-    if start >= end { return ("0", 0) }
-    return (String(rawDigits[start..<end]), exp)
-}
-
-/// The text of a finite number with `digits` decimals. When two results are equally near, JavaScript takes the one
-/// that is farther from zero, and `printf` takes the even one.
-// @ref LLP 0001#number-text -- printf rounds numbers in the middle of two results to the even result
-private func fixedDecimalText(_ n: Double, digits: Int) -> String {
-    // A number with `k` bits after the binary point has exactly `k` decimals, and the last one is 5. So the number is
-    // in the middle of two results only when it has one more bit after the binary point than the result has decimals.
-    let mantissa = n.isNormal ? n.significandBitPattern | (1 << 52) : n.significandBitPattern
-    let lowestBit = max(Int(n.exponentBitPattern), 1) - 1075 + mantissa.trailingZeroBitCount
-    guard mantissa != 0, -lowestBit == digits + 1 else { return fixedText(n, decimals: digits) }
-    var text = Array(fixedText(n, decimals: digits + 1).utf8.dropLast(digits == 0 ? 2 : 1))
-    var i = text.count - 1
-    while i >= 0 && text[i] != UInt8(ascii: "-") {
-        if text[i] == UInt8(ascii: "9") {
-            text[i] = UInt8(ascii: "0")
-        } else if text[i] != UInt8(ascii: ".") {
-            text[i] += 1
-            return String(decoding: text, as: UTF8.self)
-        }
-        i -= 1
-    }
-    text.insert(UInt8(ascii: "1"), at: i + 1)
-    return String(decoding: text, as: UTF8.self)
-}
-
-private func exactSignificantDigits(mag: Double, count k: Int) -> (digits: [UInt8], exp: Int) {
-    let bits = mag.bitPattern
-    let rawExp = Int((bits >> 52) & 0x7FF)
-    let frac = bits & ((UInt64(1) << 52) - 1)
-    let mant: UInt64 = rawExp == 0 ? frac : ((UInt64(1) << 52) | frac)
-    let binExp: Int = rawExp == 0 ? -1074 : (rawExp - 1075)
-
-    var e = Int(floor(log10(mag)))
-    let p2 = binExp - e
-    let p5 = -e
-    var num = DecimalBigInt(mant)
-    var den = DecimalBigInt(1)
-    if p2 >= 0 { num.shl(p2) } else { den.shl(-p2) }
-    if p5 >= 0 { num.mulPow5(p5) } else { den.mulPow5(-p5) }
-
-    while DecimalBigInt.compare(num, den) < 0 {
-        num.mulSmall(10)
-        e -= 1
-    }
-    var tenDen = den
-    tenDen.mulSmall(10)
-    while DecimalBigInt.compare(num, tenDen) >= 0 {
-        den = tenDen
-        tenDen.mulSmall(10)
-        e += 1
-    }
-
-    var digits = [UInt8]()
-    digits.reserveCapacity(k)
-    for i in 0..<k {
-        var d: UInt8 = 0
-        while DecimalBigInt.compare(num, den) >= 0 {
-            num.subInPlace(den)
-            d += 1
-        }
-        digits.append(d)
-        if i + 1 < k {
-            num.mulSmall(10)
-        }
-    }
-    // ES round-half-away-from-zero: round up when 2 * rem >= den
-    num.shl(1)
-    if DecimalBigInt.compare(num, den) >= 0 {
-        var carry = true
-        for i in stride(from: k - 1, through: 0, by: -1) {
-            if digits[i] < 9 {
-                digits[i] += 1
-                carry = false
-                break
-            } else {
-                digits[i] = 0
-            }
-        }
-        if carry {
-            e += 1
-            digits = [UInt8](repeating: 0, count: k)
-            digits[0] = 1
-        }
-    }
-    return (digits, e)
 }

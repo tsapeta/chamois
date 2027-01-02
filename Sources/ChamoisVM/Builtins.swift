@@ -685,26 +685,23 @@ extension JSVM {
             try defineBuiltin(mathObj, name: name, value: f, attrs: .builtinMethod)
         }
 
-        try addMathFn("abs", length: 1) { vm, _, args in
-            .number(fabs(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
-        try addMathFn("acos", length: 1) { vm, _, args in
-            .number(acos(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
-        try addMathFn("acosh", length: 1) { vm, _, args in
-            .number(acosh(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
-        try addMathFn("asin", length: 1) { vm, _, args in
-            .number(asin(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
-        try addMathFn("asinh", length: 1) { vm, _, args in
-            .number(asinh(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
-        try addMathFn("atan", length: 1) { vm, _, args in
-            .number(atan(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
-        try addMathFn("atanh", length: 1) { vm, _, args in
-            .number(atanh(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
+        let mathUnarySpecs: [(String, ChMathUnaryOp)] = [
+            ("abs", CH_MATH_OP_ABS), ("acos", CH_MATH_OP_ACOS), ("acosh", CH_MATH_OP_ACOSH),
+            ("asin", CH_MATH_OP_ASIN), ("asinh", CH_MATH_OP_ASINH), ("atan", CH_MATH_OP_ATAN),
+            ("atanh", CH_MATH_OP_ATANH), ("cbrt", CH_MATH_OP_CBRT), ("ceil", CH_MATH_OP_CEIL),
+            ("clz32", CH_MATH_OP_CLZ32), ("cos", CH_MATH_OP_COS), ("cosh", CH_MATH_OP_COSH),
+            ("exp", CH_MATH_OP_EXP), ("expm1", CH_MATH_OP_EXPM1), ("floor", CH_MATH_OP_FLOOR),
+            ("fround", CH_MATH_OP_FROUND), ("f16round", CH_MATH_OP_F16ROUND), ("log", CH_MATH_OP_LOG),
+            ("log1p", CH_MATH_OP_LOG1P), ("log10", CH_MATH_OP_LOG10), ("log2", CH_MATH_OP_LOG2),
+            ("round", CH_MATH_OP_ROUND), ("sign", CH_MATH_OP_SIGN), ("sin", CH_MATH_OP_SIN),
+            ("sinh", CH_MATH_OP_SINH), ("sqrt", CH_MATH_OP_SQRT), ("tan", CH_MATH_OP_TAN),
+            ("tanh", CH_MATH_OP_TANH), ("trunc", CH_MATH_OP_TRUNC),
+        ]
+        for (name, op) in mathUnarySpecs {
+            let opCode = Int32(op.rawValue)
+            try addMathFn(name, length: 1) { vm, _, args in
+                .number(ch_math_unary(opCode, args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
+            }
         }
         try addMathFn("atan2", length: 2) { vm, _, args in
             let mark = vm.tempRoots.count
@@ -713,44 +710,6 @@ extension JSVM {
             let y = args.count > 0 ? try vm.toNumberThrowing(vm.tempRoot(at: mark)) : .nan
             let x = args.count > 1 ? try vm.toNumberThrowing(vm.tempRoot(at: mark + 1)) : .nan
             return .number(atan2(y, x))
-        }
-        try addMathFn("cbrt", length: 1) { vm, _, args in
-            .number(cbrt(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
-        try addMathFn("ceil", length: 1) { vm, _, args in
-            .number(ceil(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
-        try addMathFn("clz32", length: 1) { vm, _, args in
-            let x = args.isEmpty ? 0.0 : try vm.toNumberThrowing(args[0])
-            let u = UInt32(bitPattern: ch_f64_to_i32(x))
-            return .number(Double(u.leadingZeroBitCount))
-        }
-        try addMathFn("cos", length: 1) { vm, _, args in
-            .number(cos(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
-        try addMathFn("cosh", length: 1) { vm, _, args in
-            .number(cosh(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
-        try addMathFn("exp", length: 1) { vm, _, args in
-            .number(exp(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
-        try addMathFn("expm1", length: 1) { vm, _, args in
-            .number(expm1(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
-        try addMathFn("floor", length: 1) { vm, _, args in
-            .number(floor(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
-        try addMathFn("fround", length: 1) { vm, _, args in
-            let x = args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])
-            return .number(Double(Float(x)))
-        }
-        try addMathFn("f16round", length: 1) { vm, _, args in
-            let x = args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])
-            #if arch(arm64)
-            return .number(Double(Float16(x)))
-            #else
-            return .number(Double(Float(x)))
-            #endif
         }
         try addMathFn("hypot", length: 2) { vm, _, args in
             if args.isEmpty { return .number(0.0) }
@@ -791,18 +750,6 @@ extension JSVM {
             let a = args.count > 0 ? ch_f64_to_i32(try vm.toNumberThrowing(args[0])) : 0
             let b = args.count > 1 ? ch_f64_to_i32(try vm.toNumberThrowing(args[1])) : 0
             return .number(Double(a &* b))
-        }
-        try addMathFn("log", length: 1) { vm, _, args in
-            .number(log(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
-        try addMathFn("log1p", length: 1) { vm, _, args in
-            .number(log1p(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
-        try addMathFn("log10", length: 1) { vm, _, args in
-            .number(log10(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
-        try addMathFn("log2", length: 1) { vm, _, args in
-            .number(log2(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
         }
         try addMathFn("max", length: 2) { vm, _, args in
             let mark = vm.tempRoots.count
@@ -846,29 +793,6 @@ extension JSVM {
         try addMathFn("random", length: 0) { _, _, _ in
             .number(Double.random(in: 0.0..<1.0))
         }
-        try addMathFn("round", length: 1) { vm, _, args in
-            let x = args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])
-            if !x.isFinite || x == 0.0 { return .number(x) }
-            if x < 0.0 && x >= -0.5 { return .number(-0.0) }
-            if x > 0.0 && x < 0.5 { return .number(0.0) }
-            let f = floor(x)
-            if x - f >= 0.5 { return .number(f + 1.0) }
-            return .number(f)
-        }
-        try addMathFn("sign", length: 1) { vm, _, args in
-            let x = args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])
-            if x.isNaN || x == 0.0 { return .number(x) }
-            return .number(x > 0.0 ? 1.0 : -1.0)
-        }
-        try addMathFn("sin", length: 1) { vm, _, args in
-            .number(sin(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
-        try addMathFn("sinh", length: 1) { vm, _, args in
-            .number(sinh(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
-        try addMathFn("sqrt", length: 1) { vm, _, args in
-            .number(sqrt(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
         try addMathFn("sumPrecise", length: 1) { vm, _, args in
             let items = args.first ?? .undefined
             if items.isNull || items.isUndefined {
@@ -877,153 +801,16 @@ extension JSVM {
             let mark = vm.pushTempRoot(items)
             defer { vm.popTempRoots(to: mark) }
             let (itIdx, nextIdx) = try vm.openIterator(itemsIdx: mark, notIterable: "Math.sumPrecise argument is not iterable")
-            var state: Int = 0 // 0 = -0.0, 1 = finite, 2 = +inf, 3 = -inf, 4 = NaN
-            // Exact 2176-bit (34 x UInt64) Kulisch superaccumulators for positive and negative finite doubles
-            var posLimbs = [UInt64](repeating: 0, count: 34)
-            var negLimbs = [UInt64](repeating: 0, count: 34)
-            @inline(__always)
-            func addMag(_ limbs: inout [UInt64], sig: UInt64, bitPos: Int) {
-                var word = bitPos >> 6
-                let shift = bitPos & 63
-                let lo = sig << shift
-                let hi = shift == 0 ? 0 : (sig >> (64 - shift))
-                let (s0, c0) = limbs[word].addingReportingOverflow(lo)
-                limbs[word] = s0
-                word += 1
-                var carry: UInt64 = c0 ? 1 : 0
-                if hi != 0 || carry != 0 {
-                    let (s1, c1) = limbs[word].addingReportingOverflow(hi)
-                    let (s2, c2) = s1.addingReportingOverflow(carry)
-                    limbs[word] = s2
-                    carry = (c1 ? 1 : 0) + (c2 ? 1 : 0)
-                    word += 1
-                    while carry != 0 && word < 34 {
-                        let (sn, cn) = limbs[word].addingReportingOverflow(carry)
-                        limbs[word] = sn
-                        carry = cn ? 1 : 0
-                        word += 1
-                    }
-                }
-            }
+            var acc = ChSumPreciseState()
+            ch_sum_precise_init(&acc)
             while let elem = try vm.iteratorStepValue(iterIdx: itIdx, nextIdx: nextIdx) {
                 guard let n = elem.asNumber else {
                     vm.iteratorCloseAbrupt(vm.tempRoot(at: itIdx))
                     throw VMError.jsException("TypeError: Math.sumPrecise element is not a number")
                 }
-                if state == 4 { continue }
-                if n.isNaN { state = 4; continue }
-                if n == .infinity {
-                    state = (state == 3) ? 4 : 2
-                    continue
-                }
-                if n == -.infinity {
-                    state = (state == 2) ? 4 : 3
-                    continue
-                }
-                if state == 2 || state == 3 { continue }
-                if n == 0.0 {
-                    if n.sign == .plus && state == 0 { state = 1 }
-                    continue
-                }
-                state = 1
-                let bits = n.bitPattern
-                let isNeg = (bits >> 63) != 0
-                let rawExp = Int((bits >> 52) & 0x7FF)
-                let frac = bits & ((UInt64(1) << 52) - 1)
-                let sig: UInt64 = rawExp == 0 ? frac : ((UInt64(1) << 52) | frac)
-                let bitPos = rawExp == 0 ? 0 : (rawExp - 1)
-                if isNeg {
-                    addMag(&negLimbs, sig: sig, bitPos: bitPos)
-                } else {
-                    addMag(&posLimbs, sig: sig, bitPos: bitPos)
-                }
+                ch_sum_precise_add(&acc, n)
             }
-            switch state {
-            case 0: return .number(-0.0)
-            case 2: return .number(.infinity)
-            case 3: return .number(-.infinity)
-            case 4: return .nan
-            default:
-                var cmp = 0
-                for idx in stride(from: 33, through: 0, by: -1) {
-                    if posLimbs[idx] != negLimbs[idx] {
-                        cmp = posLimbs[idx] > negLimbs[idx] ? 1 : -1
-                        break
-                    }
-                }
-                if cmp == 0 { return .number(0.0) }
-                let isNeg = cmp < 0
-                var diff = [UInt64](repeating: 0, count: 34)
-                var borrow: UInt64 = 0
-                for idx in 0..<34 {
-                    let a = isNeg ? negLimbs[idx] : posLimbs[idx]
-                    let b = isNeg ? posLimbs[idx] : negLimbs[idx]
-                    let (d1, b1) = a.subtractingReportingOverflow(b)
-                    let (d2, b2) = d1.subtractingReportingOverflow(borrow)
-                    diff[idx] = d2
-                    borrow = (b1 || b2) ? 1 : 0
-                }
-                var topWord = 33
-                while topWord > 0 && diff[topWord] == 0 { topWord -= 1 }
-                let topBit = topWord * 64 + (63 - diff[topWord].leadingZeroBitCount)
-                let msbExp = topBit - 1074
-                if msbExp > 1023 {
-                    return .number(isNeg ? -.infinity : .infinity)
-                }
-                let signBit: UInt64 = isNeg ? (UInt64(1) << 63) : 0
-                if topBit < 52 {
-                    return .number(Double(bitPattern: signBit | diff[0]))
-                }
-                let lsbPos = topBit - 52
-                let w = lsbPos >> 6
-                let sh = lsbPos & 63
-                var mant: UInt64 = (diff[w] >> sh)
-                if sh > 11 && w + 1 < 34 {
-                    mant |= (diff[w + 1] << (64 - sh))
-                }
-                mant &= (UInt64(1) << 53) - 1
-                var roundBit = false
-                var sticky = false
-                if lsbPos > 0 {
-                    let rPos = lsbPos - 1
-                    roundBit = ((diff[rPos >> 6] >> (rPos & 63)) & 1) != 0
-                    if rPos > 0 {
-                        let rw = rPos >> 6
-                        let rsh = rPos & 63
-                        if rsh > 0 && (diff[rw] & ((UInt64(1) << rsh) - 1)) != 0 {
-                            sticky = true
-                        }
-                        if !sticky {
-                            for k in 0..<rw {
-                                if diff[k] != 0 { sticky = true; break }
-                            }
-                        }
-                    }
-                }
-                if roundBit && (sticky || (mant & 1) != 0) {
-                    mant += 1
-                }
-                var exp = msbExp
-                if mant == (UInt64(1) << 53) {
-                    mant >>= 1
-                    exp += 1
-                    if exp > 1023 {
-                        return .number(isNeg ? -.infinity : .infinity)
-                    }
-                }
-                let biasedExp = UInt64(exp + 1023) << 52
-                let fracBits = mant & ((UInt64(1) << 52) - 1)
-                return .number(Double(bitPattern: signBit | biasedExp | fracBits))
-            }
-        }
-        try addMathFn("tan", length: 1) { vm, _, args in
-            .number(tan(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
-        try addMathFn("tanh", length: 1) { vm, _, args in
-            .number(tanh(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-        }
-        try addMathFn("trunc", length: 1) { vm, _, args in
-            .number(trunc(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
+            return .number(ch_sum_precise_finish(&acc))
         }
         try defineBuiltin(.object(globalObject), name: "Math", value: mathObj, attrs: .builtinMethod)
 

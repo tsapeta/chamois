@@ -12,6 +12,7 @@
 
 #include "include/TypedArrays.h"
 #include "include/BigInt.h"
+#include "include/Numbers.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1333,4 +1334,279 @@ int ch_ta_call_fast(
     default:
         return 0;
     }
+}
+
+/* ---- DataView Element Access ---- */
+
+uint32_t ch_dv_kind_width(uint8_t kind) {
+    switch (kind) {
+    case CH_DV_U8:
+    case CH_DV_I8:
+        return 1u;
+    case CH_DV_I16:
+    case CH_DV_U16:
+    case CH_DV_F16:
+        return 2u;
+    case CH_DV_I32:
+    case CH_DV_U32:
+    case CH_DV_F32:
+        return 4u;
+    case CH_DV_F64:
+    case CH_DV_BI64:
+    case CH_DV_BU64:
+        return 8u;
+    default:
+        return 0u;
+    }
+}
+
+static inline uint16_t ch_dv_load16(const uint8_t *p, int le) {
+    return le ? (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8))
+              : (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static inline void ch_dv_store16(uint8_t *p, uint16_t v, int le) {
+    if (le) { p[0] = (uint8_t)(v & 0xFFu); p[1] = (uint8_t)(v >> 8); }
+    else    { p[0] = (uint8_t)(v >> 8);    p[1] = (uint8_t)(v & 0xFFu); }
+}
+
+static inline uint32_t ch_dv_load32(const uint8_t *p, int le) {
+    uint32_t raw;
+    memcpy(&raw, p, 4u);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    if (le) raw = __builtin_bswap32(raw);
+#else
+    if (!le) raw = __builtin_bswap32(raw);
+#endif
+    return raw;
+}
+
+static inline void ch_dv_store32(uint8_t *p, uint32_t raw, int le) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    if (le) raw = __builtin_bswap32(raw);
+#else
+    if (!le) raw = __builtin_bswap32(raw);
+#endif
+    memcpy(p, &raw, 4u);
+}
+
+uint64_t ch_dv_read_u64(const uint8_t *p, int le) {
+    uint64_t raw;
+    memcpy(&raw, p, 8u);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    if (le) raw = __builtin_bswap64(raw);
+#else
+    if (!le) raw = __builtin_bswap64(raw);
+#endif
+    return raw;
+}
+
+void ch_dv_write_u64(uint8_t *p, uint64_t raw, int le) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    if (le) raw = __builtin_bswap64(raw);
+#else
+    if (!le) raw = __builtin_bswap64(raw);
+#endif
+    memcpy(p, &raw, 8u);
+}
+
+double ch_dv_read_num(const uint8_t *p, uint8_t kind, int littleEndian) {
+    switch (kind) {
+    case CH_DV_U8:  return (double)p[0];
+    case CH_DV_I8:  return (double)(int8_t)p[0];
+    case CH_DV_I16: return (double)(int16_t)ch_dv_load16(p, littleEndian);
+    case CH_DV_U16: return (double)ch_dv_load16(p, littleEndian);
+    case CH_DV_F16: return ch_f16_bits_to_f64(ch_dv_load16(p, littleEndian));
+    case CH_DV_I32: return (double)(int32_t)ch_dv_load32(p, littleEndian);
+    case CH_DV_U32: return (double)ch_dv_load32(p, littleEndian);
+    case CH_DV_F32: {
+        const uint32_t raw = ch_dv_load32(p, littleEndian);
+        float f;
+        memcpy(&f, &raw, 4u);
+        return (double)f;
+    }
+    case CH_DV_F64: {
+        const uint64_t raw = ch_dv_read_u64(p, littleEndian);
+        double d;
+        memcpy(&d, &raw, 8u);
+        return d;
+    }
+    default:
+        return NAN;
+    }
+}
+
+void ch_dv_write_num(uint8_t *p, uint8_t kind, double val, int littleEndian) {
+    switch (kind) {
+    case CH_DV_U8:
+        p[0] = (uint8_t)ch_f64_to_u32(val);
+        return;
+    case CH_DV_I8:
+        p[0] = (uint8_t)(int8_t)ch_f64_to_i32(val);
+        return;
+    case CH_DV_I16:
+        ch_dv_store16(p, (uint16_t)(int16_t)ch_f64_to_i32(val), littleEndian);
+        return;
+    case CH_DV_U16:
+        ch_dv_store16(p, (uint16_t)ch_f64_to_u32(val), littleEndian);
+        return;
+    case CH_DV_F16:
+        ch_dv_store16(p, ch_f64_to_f16_bits(val), littleEndian);
+        return;
+    case CH_DV_I32:
+        ch_dv_store32(p, (uint32_t)ch_f64_to_i32(val), littleEndian);
+        return;
+    case CH_DV_U32:
+        ch_dv_store32(p, ch_f64_to_u32(val), littleEndian);
+        return;
+    case CH_DV_F32: {
+        const float f = (float)val;
+        uint32_t raw;
+        memcpy(&raw, &f, 4u);
+        ch_dv_store32(p, raw, littleEndian);
+        return;
+    }
+    case CH_DV_F64: {
+        uint64_t raw;
+        memcpy(&raw, &val, 8u);
+        ch_dv_write_u64(p, raw, littleEndian);
+        return;
+    }
+    default:
+        return;
+    }
+}
+
+static inline int ch_dv_resolve_fast(
+    const ChVmState *vm, uint64_t thisVal, uint64_t offVal, uint32_t width, int isWrite, uint8_t **outPtr
+) {
+    if (!ch_is_object(thisVal)) return 0;
+    const uint32_t dvOffCell = ch_as_ptr(thisVal);
+    if (dvOffCell == 0u) return 0;
+    const uint8_t *cage = vm->cageBase;
+    ChDataViewCell dv;
+    memcpy(&dv, cage + dvOffCell, sizeof(dv));
+    if (dv.header.kind != CH_CELL_DATA_VIEW || dv.buffer == 0u) return 0;
+    ChArrayBufferCell ab;
+    memcpy(&ab, cage + dv.buffer, sizeof(ab));
+    if (ab.header.kind != CH_CELL_ARRAY_BUFFER || ab.data == NULL) return 0;
+    if ((ab.header.flags & CH_FLAG_DETACHED) != 0u) return 0;
+    if (isWrite && (ab.header.aux & CH_AB_AUX_IMMUTABLE) != 0u) return 0;
+    uint32_t off = 0u;
+    if (offVal != CH_ETAG_UNDEFINED) {
+        if (!ch_is_number(offVal)) return 0;
+        const double d = ch_u64_to_f64(offVal);
+        if (!isnan(d)) {
+            if (!isfinite(d)) return 0;
+            const double t = trunc(d);
+            if (t < 0.0 || t > (double)UINT32_MAX) return 0;
+            off = (uint32_t)t;
+        }
+    }
+    const uint64_t abLen = (uint64_t)ab.header.extra;
+    const uint64_t baseOff = (uint64_t)dv.byteOffset;
+    if (baseOff > abLen) return 0;
+    uint64_t dvLen;
+    if ((dv.header.flags & CH_FLAG_VIEW_AUTO_LEN) != 0u) {
+        dvLen = abLen - baseOff;
+    } else {
+        dvLen = (uint64_t)dv.header.extra;
+        if (baseOff + dvLen > abLen) return 0;
+    }
+    if ((uint64_t)off + (uint64_t)width > dvLen) return 0;
+    *outPtr = ab.data + baseOff + off;
+    return 1;
+}
+
+static inline int ch_dv_le_arg(const uint64_t *args, uint32_t argc, uint32_t idx, int *outLe) {
+    if (idx >= argc) { *outLe = 0; return 1; }
+    const uint64_t v = args[idx];
+    if (v == CH_ETAG_FALSE || v == CH_ETAG_UNDEFINED || v == CH_ETAG_NULL) { *outLe = 0; return 1; }
+    if (v == CH_ETAG_TRUE) { *outLe = 1; return 1; }
+    if (ch_is_number(v)) {
+        const double d = ch_u64_to_f64(v);
+        *outLe = (d != 0.0 && !isnan(d)) ? 1 : 0;
+        return 1;
+    }
+    return 0;
+}
+
+static inline int ch_dv_num_arg(const uint64_t *args, uint32_t argc, double *outVal) {
+    if (argc < 2u || args[1] == CH_ETAG_UNDEFINED) { *outVal = NAN; return 1; }
+    const uint64_t v = args[1];
+    if (ch_is_number(v)) { *outVal = ch_u64_to_f64(v); return 1; }
+    if (v == CH_ETAG_FALSE || v == CH_ETAG_NULL) { *outVal = 0.0; return 1; }
+    if (v == CH_ETAG_TRUE) { *outVal = 1.0; return 1; }
+    return 0;
+}
+
+int ch_dv_call_fast(
+    ChVmState *vm,
+    uint32_t fastKind,
+    uint64_t thisVal,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out
+) {
+    uint8_t dvKind;
+    int isWrite = 0;
+    switch (fastKind) {
+    case CH_NATIVE_FAST_DV_GET_U8:   dvKind = CH_DV_U8;   break;
+    case CH_NATIVE_FAST_DV_SET_U8:   dvKind = CH_DV_U8;   isWrite = 1; break;
+    case CH_NATIVE_FAST_DV_GET_I8:   dvKind = CH_DV_I8;   break;
+    case CH_NATIVE_FAST_DV_SET_I8:   dvKind = CH_DV_I8;   isWrite = 1; break;
+    case CH_NATIVE_FAST_DV_GET_U16:  dvKind = CH_DV_U16;  break;
+    case CH_NATIVE_FAST_DV_SET_U16:  dvKind = CH_DV_U16;  isWrite = 1; break;
+    case CH_NATIVE_FAST_DV_GET_I16:  dvKind = CH_DV_I16;  break;
+    case CH_NATIVE_FAST_DV_SET_I16:  dvKind = CH_DV_I16;  isWrite = 1; break;
+    case CH_NATIVE_FAST_DV_GET_F16:  dvKind = CH_DV_F16;  break;
+    case CH_NATIVE_FAST_DV_SET_F16:  dvKind = CH_DV_F16;  isWrite = 1; break;
+    case CH_NATIVE_FAST_DV_GET_U32:  dvKind = CH_DV_U32;  break;
+    case CH_NATIVE_FAST_DV_SET_U32:  dvKind = CH_DV_U32;  isWrite = 1; break;
+    case CH_NATIVE_FAST_DV_GET_I32:  dvKind = CH_DV_I32;  break;
+    case CH_NATIVE_FAST_DV_SET_I32:  dvKind = CH_DV_I32;  isWrite = 1; break;
+    case CH_NATIVE_FAST_DV_GET_F32:  dvKind = CH_DV_F32;  break;
+    case CH_NATIVE_FAST_DV_SET_F32:  dvKind = CH_DV_F32;  isWrite = 1; break;
+    case CH_NATIVE_FAST_DV_GET_F64:  dvKind = CH_DV_F64;  break;
+    case CH_NATIVE_FAST_DV_SET_F64:  dvKind = CH_DV_F64;  isWrite = 1; break;
+    case CH_NATIVE_FAST_DV_GET_BI64: dvKind = CH_DV_BI64; break;
+    case CH_NATIVE_FAST_DV_SET_BI64: dvKind = CH_DV_BI64; isWrite = 1; break;
+    case CH_NATIVE_FAST_DV_GET_BU64: dvKind = CH_DV_BU64; break;
+    case CH_NATIVE_FAST_DV_SET_BU64: dvKind = CH_DV_BU64; isWrite = 1; break;
+    default:
+        return 0;
+    }
+
+    const uint32_t width = ch_dv_kind_width(dvKind);
+    const uint64_t offVal = argc >= 1u ? args[0] : CH_ETAG_UNDEFINED;
+    uint8_t *p = NULL;
+
+    if (!isWrite) {
+        int le = 0;
+        if (width > 1u && !ch_dv_le_arg(args, argc, 1u, &le)) return 0;
+        if (!ch_dv_resolve_fast(vm, thisVal, offVal, width, 0, &p)) return 0;
+        if (dvKind == CH_DV_BI64 || dvKind == CH_DV_BU64) {
+            const uint64_t bits = ch_dv_read_u64(p, le);
+            return ch_ta_alloc_bigint64_nursery(vm, bits, dvKind == CH_DV_BI64, out);
+        }
+        *out = ch_f64_to_u64(ch_dv_read_num(p, dvKind, le));
+        return 1;
+    }
+
+    int le = 0;
+    if (width > 1u && !ch_dv_le_arg(args, argc, 2u, &le)) return 0;
+    if (dvKind == CH_DV_BI64 || dvKind == CH_DV_BU64) {
+        if (argc < 2u || !ch_bigint_is_cell(vm->cageBase, args[1])) return 0;
+        if (!ch_dv_resolve_fast(vm, thisVal, offVal, width, 1, &p)) return 0;
+        const uint64_t bits = ch_bigint_to_uint64_trunc(vm->cageBase, args[1]);
+        ch_dv_write_u64(p, bits, le);
+        *out = CH_ETAG_UNDEFINED;
+        return 1;
+    }
+    double dv = NAN;
+    if (!ch_dv_num_arg(args, argc, &dv)) return 0;
+    if (!ch_dv_resolve_fast(vm, thisVal, offVal, width, 1, &p)) return 0;
+    ch_dv_write_num(p, dvKind, dv, le);
+    *out = CH_ETAG_UNDEFINED;
+    return 1;
 }

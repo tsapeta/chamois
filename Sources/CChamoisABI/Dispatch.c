@@ -17,6 +17,8 @@
 #include "include/BigInt.h"
 #include "include/ChamoisPlatform.h"
 #include "include/Codecs.h"
+#include "include/Date.h"
+#include "include/Numbers.h"
 #include "include/ObjectProperties.h"
 #include "include/RegExpABI.h"
 #include "include/ShapeStore.h"
@@ -3303,142 +3305,6 @@ static inline int ch_interp_same_value_zero(const uint8_t *cage, uint64_t v, uin
     }
     if (ch_is_string(search)) return ch_is_string(v) && ch_str_eq_fast(cage, v, search);
     return v == search;
-}
-
-static inline int ch_parse_ascii_digits(const uint8_t *p, uint32_t len, uint32_t idx, uint32_t count, int64_t *outVal) {
-    if (idx + count > len) return 0;
-    int64_t v = 0;
-    for (uint32_t k = 0; k < count; k++) {
-        uint8_t b = p[idx + k];
-        if (b < '0' || b > '9') return 0;
-        v = v * 10 + (int64_t)(b - '0');
-    }
-    *outVal = v;
-    return 1;
-}
-
-static inline int64_t ch_days_from_civil(int64_t y0, int64_t m0, int64_t d) {
-    int64_t y = y0 - (m0 <= 2 ? 1 : 0);
-    int64_t era = (y >= 0 ? y : y - 399) / 400;
-    int64_t yoe = y - era * 400;
-    int64_t doy = (153 * (m0 + (m0 > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return era * 146097 + doe - 719468;
-}
-
-/* Fast ISO-8601 UTC / explicit-timezone parser matching BuiltinsExtra.parseISODateCString.
- * Returns 1 with *outMs set for valid UTC/offset ISO strings, else 0 (take Swift fallback). */
-static int ch_interp_date_parse_iso(const uint8_t *cage, uint64_t arg0, uint64_t *out) {
-    if (!ch_is_string(arg0)) return 0;
-    uint32_t off = ch_as_ptr(arg0);
-    if (off == 0) return 0;
-    ChCellHeader hdr;
-    memcpy(&hdr, cage + off, sizeof(hdr));
-    if ((hdr.flags & CH_FLAG_ASCII) == 0) return 0;
-    const uint8_t *p = NULL;
-    if (hdr.kind == CH_CELL_STRING_INLINE) {
-        p = cage + off + sizeof(ChStringInlineCell);
-    } else if (hdr.kind == CH_CELL_STRING_EXT) {
-        ChStringExternalCell ext;
-        memcpy(&ext, cage + off, sizeof(ext));
-        p = ext.ptr;
-    } else {
-        return 0;
-    }
-    if (p == NULL) return 0;
-    uint32_t len = hdr.extra;
-    while (len > 0 && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) { p++; len--; }
-    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t' || p[len - 1] == '\n' || p[len - 1] == '\r')) { len--; }
-    if (len < 4u) return 0;
-    uint32_t idx = 0;
-    int64_t year = 0;
-    if (p[0] == '+' || p[0] == '-') {
-        int neg = (p[0] == '-');
-        int64_t y6 = 0;
-        if (!ch_parse_ascii_digits(p, len, 1u, 6u, &y6)) return 0;
-        if (neg && y6 == 0) return 0;
-        year = neg ? -y6 : y6;
-        idx = 7u;
-    } else {
-        if (!ch_parse_ascii_digits(p, len, 0u, 4u, &year)) return 0;
-        idx = 4u;
-    }
-    int64_t month = 1;
-    int64_t day = 1;
-    if (idx < len && p[idx] == '-') {
-        if (!ch_parse_ascii_digits(p, len, idx + 1u, 2u, &month) || month < 1 || month > 12) return 0;
-        idx += 3u;
-        if (idx < len && p[idx] == '-') {
-            if (!ch_parse_ascii_digits(p, len, idx + 1u, 2u, &day) || day < 1 || day > 31) return 0;
-            idx += 3u;
-        }
-    }
-    if (idx == len) {
-        double ms = (double)ch_days_from_civil(year, month, day) * 86400000.0;
-        if (!isfinite(ms) || fabs(ms) > 8.64e15) {
-            *out = CH_CANONICAL_NAN_BITS;
-        } else {
-            double tr = trunc(ms);
-            *out = ch_f64_to_u64(tr == 0.0 ? 0.0 : tr);
-        }
-        return 1;
-    }
-    if (p[idx] != 'T' && p[idx] != 't') return 0;
-    idx += 1u;
-    int64_t hh = 0, mm = 0;
-    if (!ch_parse_ascii_digits(p, len, idx, 2u, &hh) || idx + 2u >= len || p[idx + 2u] != ':' ||
-        !ch_parse_ascii_digits(p, len, idx + 3u, 2u, &mm) || hh > 24 || mm > 59) {
-        return 0;
-    }
-    idx += 5u;
-    int64_t ss = 0, msPart = 0;
-    if (idx < len && p[idx] == ':') {
-        if (!ch_parse_ascii_digits(p, len, idx + 1u, 2u, &ss) || ss > 59) return 0;
-        idx += 3u;
-        if (idx < len && p[idx] == '.') {
-            idx += 1u;
-            int64_t frac = 0;
-            uint32_t digits = 0;
-            while (idx < len && p[idx] >= '0' && p[idx] <= '9') {
-                if (digits < 3u) {
-                    frac = frac * 10 + (int64_t)(p[idx] - '0');
-                    digits++;
-                }
-                idx++;
-            }
-            if (digits == 0) return 0;
-            while (digits < 3u) { frac *= 10; digits++; }
-            msPart = frac;
-        }
-    }
-    if (hh == 24 && (mm != 0 || ss != 0 || msPart != 0)) return 0;
-    if (idx >= len) return 0; /* Local time without timezone: let Swift resolve local TZ */
-    int64_t tzOffsetMs = 0;
-    if (p[idx] == 'Z' || p[idx] == 'z') {
-        idx += 1u;
-    } else if (p[idx] == '+' || p[idx] == '-') {
-        int64_t sign = (p[idx] == '-') ? -1 : 1;
-        idx += 1u;
-        int64_t tzh = 0, tzm = 0;
-        if (!ch_parse_ascii_digits(p, len, idx, 2u, &tzh) || tzh > 23) return 0;
-        idx += 2u;
-        if (idx < len && p[idx] == ':') idx += 1u;
-        if (!ch_parse_ascii_digits(p, len, idx, 2u, &tzm) || tzm > 59) return 0;
-        idx += 2u;
-        tzOffsetMs = sign * (tzh * 60 + tzm) * 60000;
-    } else {
-        return 0;
-    }
-    if (idx != len) return 0;
-    int64_t days = ch_days_from_civil(year, month, day);
-    double utcMs = (double)days * 86400000.0 + (double)((hh * 3600 + mm * 60 + ss) * 1000 + msPart - tzOffsetMs);
-    if (!isfinite(utcMs) || fabs(utcMs) > 8.64e15) {
-        *out = CH_CANONICAL_NAN_BITS;
-    } else {
-        double tr = trunc(utcMs);
-        *out = ch_f64_to_u64(tr == 0.0 ? 0.0 : tr);
-    }
-    return 1;
 }
 
 /* Fast BigInt(str) for ASCII decimal strings fitting in <= 18 decimal digits (1 uint64_t limb). */
@@ -7752,70 +7618,6 @@ static __attribute__((always_inline)) inline int ch_interp_str_replace_regexp_ex
     );
 }
 
-static __attribute__((noinline)) int ch_interp_number_to_fixed(
-    ChVmState *vm, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out
-) {
-    if (vm->gcStress != 0 || !ch_is_number(thisVal)) return 0;
-    int digits = 0;
-    if (argc > 0u && args[0] != CH_ETAG_UNDEFINED) {
-        if (!ch_is_number(args[0])) return 0;
-        const double da = ch_u64_to_f64(args[0]);
-        if (isnan(da)) {
-            digits = 0;
-        } else if (!isfinite(da)) {
-            return 0;
-        } else {
-            const double dt = trunc(da);
-            if (dt < 0.0 || dt > 6.0) return 0;
-            digits = (int)dt;
-        }
-    }
-    const double n = ch_u64_to_f64(thisVal);
-    if (!isfinite(n)) return 0;
-    const int neg = (n < 0.0);
-    const double mag = neg ? -n : n;
-    if (mag >= 1e11) return 0;
-    static const double kPow10[7] = { 1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0 };
-    const double scaled = mag * kPow10[digits];
-    if (scaled >= 1e12) return 0;
-    const double fl = floor(scaled);
-    const double frac = scaled - fl;
-    /* Keep exact parity with Swift fallback near half-way rounding boundaries. */
-    if (frac >= 0.499 && frac <= 0.501) return 0;
-    uint64_t val = (uint64_t)fl + (frac > 0.5 ? 1ULL : 0ULL);
-    char rev[40];
-    uint32_t len = 0u;
-    if (digits > 0) {
-        for (int i = 0; i < digits; i++) {
-            rev[len++] = (char)('0' + (val % 10ULL));
-            val /= 10ULL;
-        }
-        rev[len++] = '.';
-    }
-    if (val == 0ULL) {
-        rev[len++] = '0';
-    } else {
-        while (val > 0ULL) {
-            rev[len++] = (char)('0' + (val % 10ULL));
-            val /= 10ULL;
-        }
-    }
-    if (neg) rev[len++] = '-';
-    const uint32_t sz = (uint32_t)((sizeof(ChStringInlineCell) + (size_t)len + 7u) & ~(size_t)7u);
-    const uint32_t off = vm->nurseryPtr;
-    if (off + sz > vm->nurseryEnd || off + sz < off) return 0;
-    vm->nurseryPtr = off + sz;
-    uint8_t *cage = vm->cageBase;
-    ChStringInlineCell sc = { { CH_CELL_STRING_INLINE, (uint8_t)(CH_FLAG_ASCII | vm->allocFlags), 0, len }, 0, 0 };
-    memcpy(cage + off, &sc, sizeof(sc));
-    uint8_t *dst = cage + off + sizeof(ChStringInlineCell);
-    for (uint32_t i = 0u; i < len; i++) {
-        dst[i] = (uint8_t)rev[len - 1u - i];
-    }
-    *out = CH_PTAG_STRING | (uint64_t)off;
-    return 1;
-}
-
 #include "RegExpSplitMatch.h"
 
 static __attribute__((noinline)) int ch_interp_str_replace_fast_ex(
@@ -8372,208 +8174,6 @@ CH_NOINLINE CH_PRESERVE_MOST int ch_aot_str_replace_fast(
         return ch_interp_str_replace_regexp_ex(vm, discardResult, thisVal, arg0, arg1, outVal);
     }
     return ch_interp_str_replace_fast_ex(vm, discardResult, thisVal, arg0, arg1, outVal);
-}
-
-/* Fast C DataView.{get,set}{Uint8,Int8,Uint16,Int16,Uint32,Int32,Float32,Float64} operations. */
-static inline int ch_interp_dv_resolve(
-    const ChVmState *vm, uint64_t thisVal, uint64_t offVal, uint32_t width, int isWrite, uint8_t **outPtr
-) {
-    if (!ch_is_object(thisVal)) return 0;
-    const uint32_t dvOffCell = ch_as_ptr(thisVal);
-    if (dvOffCell == 0u) return 0;
-    const uint8_t *cage = vm->cageBase;
-    ChDataViewCell dv;
-    memcpy(&dv, cage + dvOffCell, sizeof(dv));
-    if (dv.header.kind != CH_CELL_DATA_VIEW || dv.buffer == 0u) return 0;
-    ChArrayBufferCell ab;
-    memcpy(&ab, cage + dv.buffer, sizeof(ab));
-    if (ab.header.kind != CH_CELL_ARRAY_BUFFER || ab.data == NULL) return 0;
-    if ((ab.header.flags & CH_FLAG_DETACHED) != 0u) return 0;
-    if (isWrite && (ab.header.aux & CH_AB_AUX_IMMUTABLE) != 0u) return 0;
-    uint32_t off = 0u;
-    if (offVal != CH_ETAG_UNDEFINED) {
-        if (!ch_is_number(offVal)) return 0;
-        const double d = ch_u64_to_f64(offVal);
-        if (!isnan(d)) {
-            if (!isfinite(d)) return 0;
-            const double t = trunc(d);
-            if (t < 0.0 || t > (double)UINT32_MAX) return 0;
-            off = (uint32_t)t;
-        }
-    }
-    const uint64_t abLen = (uint64_t)ab.header.extra;
-    const uint64_t baseOff = (uint64_t)dv.byteOffset;
-    if (baseOff > abLen) return 0;
-    uint64_t dvLen;
-    if ((dv.header.flags & CH_FLAG_VIEW_AUTO_LEN) != 0u) {
-        dvLen = abLen - baseOff;
-    } else {
-        dvLen = (uint64_t)dv.header.extra;
-        if (baseOff + dvLen > abLen) return 0;
-    }
-    if ((uint64_t)off + (uint64_t)width > dvLen) return 0;
-    *outPtr = ab.data + baseOff + off;
-    return 1;
-}
-
-static inline int ch_interp_dv_le_flag(const uint64_t *args, uint32_t argc, uint32_t idx, int *outLe) {
-    if (idx >= argc) { *outLe = 0; return 1; }
-    const uint64_t v = args[idx];
-    if (v == CH_ETAG_FALSE || v == CH_ETAG_UNDEFINED || v == CH_ETAG_NULL) { *outLe = 0; return 1; }
-    if (v == CH_ETAG_TRUE) { *outLe = 1; return 1; }
-    if (ch_is_number(v)) {
-        const double d = ch_u64_to_f64(v);
-        *outLe = (d != 0.0 && !isnan(d)) ? 1 : 0;
-        return 1;
-    }
-    return 0;
-}
-
-static inline int ch_interp_dv_num_arg(const uint64_t *args, uint32_t argc, double *outVal) {
-    if (argc < 2u || args[1] == CH_ETAG_UNDEFINED) { *outVal = NAN; return 1; }
-    const uint64_t v = args[1];
-    if (ch_is_number(v)) { *outVal = ch_u64_to_f64(v); return 1; }
-    if (v == CH_ETAG_FALSE || v == CH_ETAG_NULL) { *outVal = 0.0; return 1; }
-    if (v == CH_ETAG_TRUE) { *outVal = 1.0; return 1; }
-    return 0;
-}
-
-static __attribute__((noinline)) int ch_interp_dv_op(
-    ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out
-) {
-    const uint64_t offVal = argc >= 1u ? args[0] : CH_ETAG_UNDEFINED;
-    uint8_t *p = NULL;
-    switch (kind) {
-    case CH_NATIVE_FAST_DV_GET_U8:
-        if (!ch_interp_dv_resolve(vm, thisVal, offVal, 1u, 0, &p)) return 0;
-        *out = ch_f64_to_u64_nonan((double)p[0]);
-        return 1;
-    case CH_NATIVE_FAST_DV_SET_U8: {
-        double dv;
-        if (!ch_interp_dv_num_arg(args, argc, &dv)) return 0;
-        if (!ch_interp_dv_resolve(vm, thisVal, offVal, 1u, 1, &p)) return 0;
-        p[0] = (uint8_t)ch_f64_to_u32(dv);
-        *out = CH_ETAG_UNDEFINED;
-        return 1;
-    }
-    case CH_NATIVE_FAST_DV_GET_I8:
-        if (!ch_interp_dv_resolve(vm, thisVal, offVal, 1u, 0, &p)) return 0;
-        *out = ch_f64_to_u64_nonan((double)(int8_t)p[0]);
-        return 1;
-    case CH_NATIVE_FAST_DV_SET_I8: {
-        double dv;
-        if (!ch_interp_dv_num_arg(args, argc, &dv)) return 0;
-        if (!ch_interp_dv_resolve(vm, thisVal, offVal, 1u, 1, &p)) return 0;
-        p[0] = (uint8_t)(int8_t)ch_f64_to_i32(dv);
-        *out = CH_ETAG_UNDEFINED;
-        return 1;
-    }
-    case CH_NATIVE_FAST_DV_GET_U16:
-    case CH_NATIVE_FAST_DV_GET_I16: {
-        int le = 0;
-        if (!ch_interp_dv_le_flag(args, argc, 1u, &le)) return 0;
-        if (!ch_interp_dv_resolve(vm, thisVal, offVal, 2u, 0, &p)) return 0;
-        uint16_t raw = le ? (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8))
-                          : (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
-        *out = ch_f64_to_u64_nonan(kind == CH_NATIVE_FAST_DV_GET_U16 ? (double)raw : (double)(int16_t)raw);
-        return 1;
-    }
-    case CH_NATIVE_FAST_DV_SET_U16:
-    case CH_NATIVE_FAST_DV_SET_I16: {
-        double dv;
-        int le = 0;
-        if (!ch_interp_dv_num_arg(args, argc, &dv) || !ch_interp_dv_le_flag(args, argc, 2u, &le)) return 0;
-        if (!ch_interp_dv_resolve(vm, thisVal, offVal, 2u, 1, &p)) return 0;
-        uint16_t v = (kind == CH_NATIVE_FAST_DV_SET_U16) ? (uint16_t)ch_f64_to_u32(dv) : (uint16_t)(int16_t)ch_f64_to_i32(dv);
-        if (le) { p[0] = (uint8_t)(v & 0xffu); p[1] = (uint8_t)(v >> 8); }
-        else    { p[0] = (uint8_t)(v >> 8);    p[1] = (uint8_t)(v & 0xffu); }
-        *out = CH_ETAG_UNDEFINED;
-        return 1;
-    }
-    case CH_NATIVE_FAST_DV_GET_U32:
-    case CH_NATIVE_FAST_DV_GET_I32:
-    case CH_NATIVE_FAST_DV_GET_F32: {
-        int le = 0;
-        if (!ch_interp_dv_le_flag(args, argc, 1u, &le)) return 0;
-        if (!ch_interp_dv_resolve(vm, thisVal, offVal, 4u, 0, &p)) return 0;
-        uint32_t raw;
-        memcpy(&raw, p, 4);
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-        if (le) raw = __builtin_bswap32(raw);
-#else
-        if (!le) raw = __builtin_bswap32(raw);
-#endif
-        if (kind == CH_NATIVE_FAST_DV_GET_U32) {
-            *out = ch_f64_to_u64_nonan((double)raw);
-        } else if (kind == CH_NATIVE_FAST_DV_GET_I32) {
-            *out = ch_f64_to_u64_nonan((double)(int32_t)raw);
-        } else {
-            float f;
-            memcpy(&f, &raw, 4);
-            *out = ch_f64_to_u64((double)f);
-        }
-        return 1;
-    }
-    case CH_NATIVE_FAST_DV_SET_U32:
-    case CH_NATIVE_FAST_DV_SET_I32:
-    case CH_NATIVE_FAST_DV_SET_F32: {
-        double dv;
-        int le = 0;
-        if (!ch_interp_dv_num_arg(args, argc, &dv) || !ch_interp_dv_le_flag(args, argc, 2u, &le)) return 0;
-        if (!ch_interp_dv_resolve(vm, thisVal, offVal, 4u, 1, &p)) return 0;
-        uint32_t raw;
-        if (kind == CH_NATIVE_FAST_DV_SET_U32) {
-            raw = ch_f64_to_u32(dv);
-        } else if (kind == CH_NATIVE_FAST_DV_SET_I32) {
-            raw = (uint32_t)ch_f64_to_i32(dv);
-        } else {
-            float f = (float)dv;
-            memcpy(&raw, &f, 4);
-        }
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-        if (le) raw = __builtin_bswap32(raw);
-#else
-        if (!le) raw = __builtin_bswap32(raw);
-#endif
-        memcpy(p, &raw, 4);
-        *out = CH_ETAG_UNDEFINED;
-        return 1;
-    }
-    case CH_NATIVE_FAST_DV_GET_F64: {
-        int le = 0;
-        if (!ch_interp_dv_le_flag(args, argc, 1u, &le)) return 0;
-        if (!ch_interp_dv_resolve(vm, thisVal, offVal, 8u, 0, &p)) return 0;
-        uint64_t raw;
-        memcpy(&raw, p, 8);
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-        if (le) raw = __builtin_bswap64(raw);
-#else
-        if (!le) raw = __builtin_bswap64(raw);
-#endif
-        double d;
-        memcpy(&d, &raw, 8);
-        *out = ch_f64_to_u64(d);
-        return 1;
-    }
-    case CH_NATIVE_FAST_DV_SET_F64: {
-        double dv;
-        int le = 0;
-        if (!ch_interp_dv_num_arg(args, argc, &dv) || !ch_interp_dv_le_flag(args, argc, 2u, &le)) return 0;
-        if (!ch_interp_dv_resolve(vm, thisVal, offVal, 8u, 1, &p)) return 0;
-        uint64_t raw;
-        memcpy(&raw, &dv, 8);
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-        if (le) raw = __builtin_bswap64(raw);
-#else
-        if (!le) raw = __builtin_bswap64(raw);
-#endif
-        memcpy(p, &raw, 8);
-        *out = CH_ETAG_UNDEFINED;
-        return 1;
-    }
-    default:
-        return 0;
-    }
 }
 
 /* Fast C String.fromCharCode(c0, c1, ...) and String.fromCharCode.apply(null, packedArray). */
@@ -9211,8 +8811,13 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
 static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
     const uint32_t savedNP = vm->nurseryPtr;
     const int ok = ch_interp_call_builtin_body(vm, kind, thisVal, args, argc, out);
-    /* ch_interp_to_string_fast and ch_interp_number_to_fixed stamp vm->allocFlags on their one cell. */
-    if (__builtin_expect(vm->nurseryPtr != savedNP, 0) && kind != CH_NATIVE_FAST_TO_STRING && kind != CH_NATIVE_FAST_NUMBER_TO_FIXED) {
+    /* These single-cell nursery allocators stamp vm->allocFlags directly on their cell. */
+    if (__builtin_expect(vm->nurseryPtr != savedNP, 0) &&
+        kind != CH_NATIVE_FAST_TO_STRING &&
+        kind != CH_NATIVE_FAST_NUMBER_TO_FIXED &&
+        kind != CH_NATIVE_FAST_NUMBER_TO_EXPONENTIAL &&
+        kind != CH_NATIVE_FAST_NUMBER_TO_PRECISION &&
+        kind != CH_NATIVE_FAST_DATE_TO_ISO) {
         CH_MARK_DIRECT_UNSTAMPED(vm);
     }
     return ok;
@@ -9468,7 +9073,9 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
         return 1;
     }
     case CH_NATIVE_FAST_DATE_PARSE:
-        return argc >= 1u && ch_interp_date_parse_iso(cage, args[0], out);
+        return argc >= 1u && ch_date_parse_fast(cage, args[0], out);
+    case CH_NATIVE_FAST_DATE_TO_ISO:
+        return ch_date_to_iso_fast(vm, thisVal, out);
     case CH_NATIVE_FAST_BIGINT_CTOR:
         return argc >= 1u && ch_interp_bigint_from_str(vm, args[0], out);
     case CH_NATIVE_FAST_SYMBOL_FOR: {
@@ -9526,7 +9133,11 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
         *out = thisVal;
         return 1;
     case CH_NATIVE_FAST_NUMBER_TO_FIXED:
-        return ch_interp_number_to_fixed(vm, thisVal, args, argc, out);
+        return ch_number_to_fixed_fast(vm, thisVal, args, argc, out);
+    case CH_NATIVE_FAST_NUMBER_TO_EXPONENTIAL:
+        return ch_number_to_exponential_fast(vm, thisVal, args, argc, out);
+    case CH_NATIVE_FAST_NUMBER_TO_PRECISION:
+        return ch_number_to_precision_fast(vm, thisVal, args, argc, out);
     case CH_NATIVE_FAST_DV_GET_U8:
     case CH_NATIVE_FAST_DV_SET_U8:
     case CH_NATIVE_FAST_DV_GET_I8:
@@ -9535,6 +9146,8 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
     case CH_NATIVE_FAST_DV_SET_U16:
     case CH_NATIVE_FAST_DV_GET_I16:
     case CH_NATIVE_FAST_DV_SET_I16:
+    case CH_NATIVE_FAST_DV_GET_F16:
+    case CH_NATIVE_FAST_DV_SET_F16:
     case CH_NATIVE_FAST_DV_GET_U32:
     case CH_NATIVE_FAST_DV_SET_U32:
     case CH_NATIVE_FAST_DV_GET_I32:
@@ -9543,7 +9156,11 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
     case CH_NATIVE_FAST_DV_SET_F32:
     case CH_NATIVE_FAST_DV_GET_F64:
     case CH_NATIVE_FAST_DV_SET_F64:
-        return ch_interp_dv_op(vm, kind, thisVal, args, argc, out);
+    case CH_NATIVE_FAST_DV_GET_BI64:
+    case CH_NATIVE_FAST_DV_SET_BI64:
+    case CH_NATIVE_FAST_DV_GET_BU64:
+    case CH_NATIVE_FAST_DV_SET_BU64:
+        return ch_dv_call_fast(vm, kind, thisVal, args, argc, out);
     case CH_NATIVE_FAST_STR_FROM_CHAR_CODE:
         return ch_interp_str_from_char_code(vm, args, argc, out);
     case CH_NATIVE_FAST_MAP_GET:
