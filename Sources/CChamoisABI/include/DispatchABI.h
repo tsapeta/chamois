@@ -780,13 +780,17 @@ typedef struct {
 #define CH_NATIVE_FAST_DV_SET_BI64       247u
 #define CH_NATIVE_FAST_DV_GET_BU64       248u
 #define CH_NATIVE_FAST_DV_SET_BU64       249u
-/* Extended 16-bit fast-builtin families: low byte (250..253) indexes the 256-entry leaf dispatch
+/* Extended 16-bit fast-builtin families: low byte (250..254) indexes the 256-entry leaf dispatch
  * tables; high byte (kind >> 8) selects the sub-operation inside ch_interp_call_builtin. */
 #define CH_NATIVE_FAST_ATOMICS           250u
 #define CH_NATIVE_FAST_SET_OP            251u
 #define CH_NATIVE_FAST_MATH_UNARY        252u
 #define CH_NATIVE_FAST_CODEC             253u
+#define CH_NATIVE_FAST_PROMISE_EXT       254u
 #define CH_NATIVE_FAST_SUB(base, sub)    ((uint32_t)(base) | ((uint32_t)(sub) << 8))
+
+/* Sub-operations for CH_NATIVE_FAST_PROMISE_EXT (stored in kind >> 8). */
+#define CH_PROMISE_EXT_REJECT            0u
 
 /* The atoms: one number for each property name. AtomStore.h has the functions. */
 typedef struct {
@@ -2658,6 +2662,8 @@ struct ChVmState {
     uint16_t *utf16CacheBuf[2];
     uint32_t utf16CacheLen[2];
     uint32_t utf16CacheCap[2];
+    /* Lazily allocated C generational WeakObject table (JsiSupport.c), freed on VM teardown. */
+    struct ChWeakObjectTable *weakObjectTable;
 };
 
 /* ---- Call trees: the constants for the tables in the generated code (see the end of this file) ---- */

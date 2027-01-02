@@ -1,7 +1,7 @@
 import CChamoisABI
 import Chamois
 import ChamoisCore
-@testable import ChamoisVM
+@_spi(ChamoisInternal) @testable import ChamoisVM
 import Foundation
 import Testing
 
@@ -2379,6 +2379,112 @@ struct InterpreterQuickeningTests {
         ].joined(separator: " | ")
         for out in try runModes(js) {
             #expect(out == expected)
+        }
+    }
+
+    @Test("Priority 1 C paths: Promise.reject fast path, C WeakObject table, and JSI C support helpers")
+    func testPriority1PromisesAndJsiSupport() throws {
+        // 1. Promise.reject C fast path (warm loop), unhandled rejection tracking, and subclass fallback
+        let js = """
+        (async () => {
+            const out = [];
+            for (let i = 0; i < 40; i++) {
+                const v = await Promise.reject(i * 2).catch(e => e + 1);
+                if (i === 0 || i === 39) out.push(v);
+            }
+            const undefRej = await Promise.reject().catch(e => String(e));
+            out.push(undefRej);
+            const dblRej = await Promise.reject(3.25).catch(e => e * 4);
+            out.push(dblRej);
+            let subCalled = 0;
+            class SubP extends Promise {
+                constructor(exec) { subCalled++; super(exec); }
+            }
+            const subRej = await SubP.reject("sub").catch(e => e);
+            out.push(subRej + ":" + subCalled);
+            const wr = Promise.withResolvers();
+            wr.resolve("wr-ok");
+            out.push(await wr.promise);
+            return out.join("|");
+        })();
+        """
+        for withHooks in [false, true] {
+            for gcStress in [false, true] {
+                let vm = JSVM()
+                vm.heap.gcStress = gcStress
+                if withHooks {
+                    let _ = try vm.evaluate("globalThis.__rejCount = 0; globalThis.__hdlCount = 0; globalThis.__onRej = () => { __rejCount++; }; globalThis.__onHdl = () => { __hdlCount++; };")
+                    try vm.setPromiseRejectionHooks(onReject: vm.getGlobal("__onRej"), onHandle: vm.getGlobal("__onHdl"))
+                }
+                let p = try vm.evaluate(js)
+                try vm.drainMicrotasks()
+                let _ = try vm.evaluate("globalThis.__out = '';")
+                try vm.setGlobal("__p", p)
+                _ = try vm.evaluate("__p.then(v => { globalThis.__out = v; });")
+                try vm.drainMicrotasks()
+                let got = vm.readString(vm.getGlobal("__out")) ?? ""
+                #expect(got == "1|79|undefined|13|sub:3|wr-ok")
+                if withHooks {
+                    #expect((vm.getGlobal("__rejCount").asNumber ?? 0) >= 40)
+                    #expect((vm.getGlobal("__hdlCount").asNumber ?? 0) >= 40)
+                }
+            }
+        }
+
+        // 2. C WeakObject table (alloc, lock, minor+major GC survival & collection, release & generation bump)
+        do {
+            let vm = JSVM()
+            let survivor = try vm.evaluate("globalThis.__keep = { a: 1, b: 2 }; globalThis.__keep")
+            let dead = try vm.evaluate("({ temp: 99 })")
+            let hKeep = vm.allocWeakObject(survivor)
+            let hDead = vm.allocWeakObject(dead)
+            #expect(!vm.lockWeakObject(hKeep).isUndefined)
+            #expect(!vm.lockWeakObject(hDead).isUndefined)
+            try vm.collectMinorGC()
+            try vm.collectMajorGC()
+            let lockedKeep = vm.lockWeakObject(hKeep)
+            #expect(lockedKeep.isObject)
+            #expect(vm.getProperty(lockedKeep, atomId: vm.internAtom("b")).asNumber == 2)
+            #expect(vm.lockWeakObject(hDead).isUndefined)
+            vm.releaseWeakObject(hDead)
+            let hReuse = vm.allocWeakObject(lockedKeep)
+            #expect(hReuse.slot == hDead.slot)
+            #expect(hReuse.generation != hDead.generation)
+            #expect(vm.lockWeakObject(hDead).isUndefined)
+            #expect(!vm.lockWeakObject(hReuse).isUndefined)
+            vm.releaseWeakObject(hKeep)
+            vm.releaseWeakObject(hReuse)
+        }
+
+        // 3. JSI C support helpers: property names, array alloc/size/pushMany, shape lookup/keys, UTF-16/string atoms
+        do {
+            let vm = JSVM()
+            let obj = try vm.evaluate("({ b: 1, 10: 'ten', 2: 'two', a: 3 })")
+            let (stN, namesArr) = vm.jsiGetPropertyNames(obj)
+            #expect(stN == CH_DISPATCH_OK)
+            let (stS, len) = vm.jsiArraySize(namesArr)
+            #expect(stS == CH_DISPATCH_OK && len == 4)
+            try vm.setGlobal("__n", namesArr)
+            let joined = try vm.evaluate("__n.join(',')")
+            #expect(vm.readString(joined) == "2,10,b,a")
+
+            let (stA, arr) = vm.jsiAllocArray(length: 2)
+            #expect(stA == CH_DISPATCH_OK)
+            #expect(vm.jsiIsArray(arr))
+            let pushElems: [UInt64] = [JSValue.number(10).raw, JSValue.number(3.5).raw, JSValue.bool(true).raw]
+            let (stP, newLen) = pushElems.withUnsafeBufferPointer { vm.jsiArrayPushMany(arr, elements: $0) }
+            #expect(stP == CH_DISPATCH_OK && newLen == 5)
+            try vm.setGlobal("__a", arr)
+            let arrCheck = try vm.evaluate("__a.map(x => String(x)).join(',')")
+            #expect(vm.readString(arrCheck) == "undefined,undefined,10,3.5,true")
+
+            // UTF-16 + non-ASCII string atom interning (valid non-ASCII + lone surrogate UTF-16 replacement)
+            let units: [UInt16] = [0x0063, 0x0061, 0x0066, 0x00E9, 0xD800] // "café" + lone surrogate
+            let a16 = units.withUnsafeBufferPointer { vm.jsiInternAtom(utf16: $0) }
+            #expect(vm.jsiReadAtomUTF8(a16) == "caf\u{00E9}\u{FFFD}")
+            let jsStr = try vm.evaluate("'caf\\u00e9'")
+            let aStr = vm.jsiInternAtom(fromString: jsStr)
+            #expect(vm.jsiReadAtomUTF8(aStr) == "caf\u{00E9}")
         }
     }
 }

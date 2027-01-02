@@ -558,7 +558,16 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
 
     ops.readAtomUtf8 = { swiftVm, atomId, ctx, sink in
         guard let sink else { return CH_DISPATCH_OK }
-        var s = unwrapVM(swiftVm).jsiReadAtomUTF8(atomId)
+        let vm = unwrapVM(swiftVm)
+        if vm.configuration.threadSafety == .unchecked {
+            var ptr: UnsafePointer<UInt8>? = nil
+            var len: Int = 0
+            if ch_jsi_read_atom_utf8(vm.statePtr, atomId, &ptr, &len) != 0 {
+                sink(ctx, ptr, len)
+                return CH_DISPATCH_OK
+            }
+        }
+        var s = vm.jsiReadAtomUTF8(atomId)
         s.withUTF8 { buf in
             sink(ctx, buf.baseAddress, buf.count)
         }
@@ -754,14 +763,37 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
     }
 
     ops.lookupShapeSlot = { swiftVm, shapeId, atomId, outWritable in
-        let (slot, writable, hasLazyProps) = unwrapVM(swiftVm).jsiLookupShapeSlot(shapeId: shapeId, atomId: atomId)
+        let vm = unwrapVM(swiftVm)
+        if vm.configuration.threadSafety == .unchecked {
+            var flags: UInt8 = 0
+            let slot = ch_jsi_lookup_shape_slot(vm.statePtr, shapeId, atomId, &flags)
+            outWritable?.pointee = flags
+            return slot
+        }
+        let (slot, writable, hasLazyProps) = vm.jsiLookupShapeSlot(shapeId: shapeId, atomId: atomId)
         outWritable?.pointee = (writable ? 1 : 0) | (hasLazyProps ? 2 : 0)
         return slot
     }
 
     ops.readShapeEnumerableKeys = { swiftVm, shapeId, ctx, sink in
         guard let sink else { return }
-        guard let atoms = unwrapVM(swiftVm).jsiReadShapeEnumerableKeys(shapeId: shapeId) else {
+        let vm = unwrapVM(swiftVm)
+        if vm.configuration.threadSafety == .unchecked {
+            withUnsafeTemporaryAllocation(of: UInt32.self, capacity: 64) { stack in
+                var heapBuf: UnsafeMutablePointer<UInt32>? = nil
+                var count: Int = 0
+                let res = ch_jsi_read_shape_enum_keys(vm.statePtr, shapeId, stack.baseAddress, 64, &heapBuf, &count)
+                defer { if let h = heapBuf { free(h) } }
+                if res <= 0 {
+                    sink(ctx, nil, Int.max)
+                } else {
+                    let base: UnsafePointer<UInt32>? = heapBuf.map { UnsafePointer($0) } ?? UnsafePointer(stack.baseAddress)
+                    sink(ctx, base, count)
+                }
+            }
+            return
+        }
+        guard let atoms = vm.jsiReadShapeEnumerableKeys(shapeId: shapeId) else {
             sink(ctx, nil, Int.max)
             return
         }

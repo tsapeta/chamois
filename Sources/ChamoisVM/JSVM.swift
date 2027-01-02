@@ -1132,11 +1132,7 @@ public final class JSVM: GCRootVisitor {
     var intAtomCacheBuf: UnsafeMutablePointer<ChIntAtomEntry>? = nil
     /// Shared fixed-size caches for Cold tier (ics == NULL), megamorphic sites, and Symbol keys.
     var globalCacheBuf: UnsafeMutablePointer<ChGlobalCacheEntry>? = nil
-    var weakObjectSlots: ContiguousArray<WeakObjectSlot> = []
-    var freeWeakObjectSlots: ContiguousArray<UInt32> = []
-    var activeWeakObjectCount: Int = 0 {
-        didSet { if activeWeakObjectCount > 0 { heap.hasActiveWeakRefs = true } }
-    }
+    var activeWeakObjectCount: Int { Int(ch_weak_obj_active_count(statePtr)) }
 
     static let utf16DecodeCacheMinBytes = 64
 
@@ -1900,18 +1896,7 @@ public final class JSVM: GCRootVisitor {
                 }
                 self.hostIdentityMap = updated
             }
-            if self.activeWeakObjectCount > 0 {
-                for i in 0..<self.weakObjectSlots.count {
-                    if self.weakObjectSlots[i].occupied && !self.weakObjectSlots[i].target.isNull {
-                        let newOff = ch_gc_resolve_alive(resolveInfo, self.weakObjectSlots[i].target.raw)
-                        if newOff != 0 {
-                            self.weakObjectSlots[i].target = HeapPtr32(unchecked: newOff)
-                        } else {
-                            self.weakObjectSlots[i].target = .null
-                        }
-                    }
-                }
-            }
+            ch_weak_obj_sweep(self.statePtr, resolveInfo)
             self.updateCollectionWeakRefs(resolveInfo: resolveInfo)
             self.updateLazyPropertyWeakRefs(resolveInfo: resolveInfo)
             let hasEph = self.hasEphemeronCollections || !self.arrayExpandos.isEmpty || !self.finalizationRegistryBackings.isEmpty
@@ -2130,6 +2115,7 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.regExpFastCache = nil
         if let buf = regExpFastCacheBuf { free(buf) }
         ch_coll_destroy_all(statePtr)
+        ch_weak_obj_free(statePtr)
         statePtr.pointee.microtasks = nil
         statePtr.pointee.microtaskHead = 0
         statePtr.pointee.microtaskTail = 0

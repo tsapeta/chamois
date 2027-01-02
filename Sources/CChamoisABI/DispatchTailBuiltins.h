@@ -646,7 +646,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_bm_str_replace(CH_TC_PARAMS) {
 #define N ch_tc_bm_native
 #define L8 L, L, L, L, L, L, L, L
 #define L64 L8, L8, L8, L8, L8, L8, L8, L8
-_Static_assert(CH_NATIVE_FAST_CODEC < 256u, "ch_tc_bm_table has one entry for each kind");
+_Static_assert(CH_NATIVE_FAST_PROMISE_EXT < 256u, "ch_tc_bm_table has one entry for each kind");
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Winitializer-overrides"
 static const ChTcHandler ch_tc_bm_table[256] = {

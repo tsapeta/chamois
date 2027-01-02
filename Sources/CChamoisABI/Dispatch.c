@@ -15,6 +15,7 @@
 #include "include/DispatchABI.h"
 #include "include/AtomStore.h"
 #include "include/Atomics.h"
+#include "include/Promises.h"
 #include "include/BigInt.h"
 #include "include/ChamoisPlatform.h"
 #include "include/Codecs.h"
@@ -9758,6 +9759,8 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
             return ch_math_call_fast(kind >> 8, args, argc, out);
         case CH_NATIVE_FAST_CODEC:
             return ch_codec_call_fast(vm, kind >> 8, args, argc, out);
+        case CH_NATIVE_FAST_PROMISE_EXT:
+            return ch_promise_ext_call_fast(vm, kind >> 8, thisVal, args, argc, out);
         default:
             return 0;
         }
