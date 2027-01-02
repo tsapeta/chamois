@@ -11,6 +11,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "DispatchABI.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -119,6 +120,20 @@ double ch_str_parse_int(const uint8_t *bytes, size_t len, int32_t radix);
 
 /* Full ECMA-262 parseFloat on WTF-8 bytes. */
 double ch_str_parse_float(const uint8_t *bytes, size_t len);
+
+/* Interpreter/AOT fast-path sub-ops for CH_NATIVE_FAST_CODEC. */
+typedef enum {
+    CH_CODEC_OP_ENCODE_URI = 0,
+    CH_CODEC_OP_ENCODE_URI_COMPONENT = 1,
+    CH_CODEC_OP_DECODE_URI = 2,
+    CH_CODEC_OP_DECODE_URI_COMPONENT = 3,
+    CH_CODEC_OP_BTOA = 4,
+    CH_CODEC_OP_ATOB = 5,
+    CH_CODEC_OP_ESCAPE = 6,
+    CH_CODEC_OP_UNESCAPE = 7
+} ChCodecFastOp;
+
+int ch_codec_call_fast(ChVmState *vm, uint32_t subOp, const uint64_t *args, uint32_t argc, uint64_t *out);
 
 #ifdef __cplusplus
 }

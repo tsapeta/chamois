@@ -806,3 +806,69 @@ double ch_sum_precise_finish(const ChSumPreciseState *s) {
     memcpy(&d, &outBits, sizeof(d));
     return d;
 }
+
+double ch_math_hypot_arr(const double *vals, size_t count) {
+    if (count == 0u) return 0.0;
+    int hasInf = 0;
+    int hasNaN = 0;
+    double maxAbs = 0.0;
+    for (size_t i = 0u; i < count; i++) {
+        const double n = vals[i];
+        if (isinf(n)) {
+            hasInf = 1;
+        } else if (isnan(n)) {
+            hasNaN = 1;
+        } else {
+            const double av = fabs(n);
+            if (av > maxAbs) maxAbs = av;
+        }
+    }
+    if (hasInf) return INFINITY;
+    if (hasNaN) return NAN;
+    if (maxAbs == 0.0) return 0.0;
+    double sum = 0.0;
+    double comp = 0.0;
+    for (size_t i = 0u; i < count; i++) {
+        const double scaled = vals[i] / maxAbs;
+        const double sq = scaled * scaled;
+        const double y = sq - comp;
+        const double t = sum + y;
+        comp = (t - sum) - y;
+        sum = t;
+    }
+    return maxAbs * sqrt(sum);
+}
+
+int ch_math_call_fast(uint32_t op, const uint64_t *args, uint32_t argc, uint64_t *out) {
+    if (op <= (uint32_t)CH_MATH_OP_TRUNC) {
+        double x = NAN;
+        if (argc > 0u) {
+            if (!ch_is_number(args[0])) return 0;
+            x = ch_u64_to_f64(args[0]);
+        }
+        *out = ch_f64_to_u64(ch_math_unary((int32_t)op, x));
+        return 1;
+    }
+    if (op == (uint32_t)CH_MATH_OP_HYPOT) {
+        if (argc == 0u) {
+            *out = 0ULL; /* +0.0 */
+            return 1;
+        }
+        if (argc == 1u) {
+            if (!ch_is_number(args[0])) return 0;
+            const double a = ch_u64_to_f64(args[0]);
+            *out = ch_f64_to_u64(fabs(a));
+            return 1;
+        }
+        double stackVals[16];
+        double *vals = stackVals;
+        if (argc > 16u) return 0;
+        for (uint32_t i = 0u; i < argc; i++) {
+            if (!ch_is_number(args[i])) return 0;
+            vals[i] = ch_u64_to_f64(args[i]);
+        }
+        *out = ch_f64_to_u64(ch_math_hypot_arr(vals, (size_t)argc));
+        return 1;
+    }
+    return 0;
+}

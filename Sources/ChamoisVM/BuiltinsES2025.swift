@@ -1940,28 +1940,25 @@ extension JSVM {
     }
 
     private func installURIFunctions() throws {
-        try defineMethod(.object(globalObject), "encodeURI", length: 1) { vm, _, args in
-            try vm.runStringCodec(args.first ?? .undefined, errMsg: "URIError: URI malformed") { s, n, sb, sc, hb, op, ol in
-                ch_codec_uri_encode(s, n, 1, sb, sc, hb, op, ol)
-            }
-        }
-
-        try defineMethod(.object(globalObject), "encodeURIComponent", length: 1) { vm, _, args in
-            try vm.runStringCodec(args.first ?? .undefined, errMsg: "URIError: URI malformed") { s, n, sb, sc, hb, op, ol in
-                ch_codec_uri_encode(s, n, 0, sb, sc, hb, op, ol)
-            }
-        }
-
-        try defineMethod(.object(globalObject), "decodeURI", length: 1) { vm, _, args in
-            try vm.runStringCodec(args.first ?? .undefined, errMsg: "URIError: URI malformed") { s, n, sb, sc, hb, op, ol in
-                ch_codec_uri_decode(s, n, 1, sb, sc, hb, op, ol)
-            }
-        }
-
-        try defineMethod(.object(globalObject), "decodeURIComponent", length: 1) { vm, _, args in
-            try vm.runStringCodec(args.first ?? .undefined, errMsg: "URIError: URI malformed") { s, n, sb, sc, hb, op, ol in
-                ch_codec_uri_decode(s, n, 0, sb, sc, hb, op, ol)
-            }
+        let specs: [(String, ChCodecFastOp)] = [
+            ("encodeURI", CH_CODEC_OP_ENCODE_URI),
+            ("encodeURIComponent", CH_CODEC_OP_ENCODE_URI_COMPONENT),
+            ("decodeURI", CH_CODEC_OP_DECODE_URI),
+            ("decodeURIComponent", CH_CODEC_OP_DECODE_URI_COMPONENT),
+        ]
+        for (name, op) in specs {
+            let fn = try registerNativeFunction({ vm, _, args in
+                try vm.runStringCodec(args.first ?? .undefined, errMsg: "URIError: URI malformed") { s, n, sb, sc, hb, opOut, ol in
+                    switch op {
+                    case CH_CODEC_OP_ENCODE_URI: return ch_codec_uri_encode(s, n, 1, sb, sc, hb, opOut, ol)
+                    case CH_CODEC_OP_ENCODE_URI_COMPONENT: return ch_codec_uri_encode(s, n, 0, sb, sc, hb, opOut, ol)
+                    case CH_CODEC_OP_DECODE_URI: return ch_codec_uri_decode(s, n, 1, sb, sc, hb, opOut, ol)
+                    default: return ch_codec_uri_decode(s, n, 0, sb, sc, hb, opOut, ol)
+                    }
+                }
+            }, name: name, length: 1)
+            setNativeFastKind(fn, CH_NATIVE_FAST_CODEC | (op.rawValue << 8))
+            try defineBuiltin(.object(globalObject), name: name, value: fn, attrs: .builtinMethod)
         }
     }
 
@@ -1971,28 +1968,25 @@ extension JSVM {
     /// and `btoa` (HTML, forgiving-base64) and `escape` and `unescape` (ECMA-262 Annex B). The
     /// errors are plain `Error`s with the Hermes messages, as Hermes has no `DOMException`.
     private func installBase64AndEscapeFunctions() throws {
-        try defineMethod(.object(globalObject), "btoa", length: 1) { vm, _, args in
-            try vm.runStringCodec(args.first ?? .undefined, errMsg: "Error: Found invalid character when converting to base64") { s, n, sb, sc, hb, op, ol in
-                ch_codec_btoa(s, n, sb, sc, hb, op, ol)
-            }
-        }
-
-        try defineMethod(.object(globalObject), "atob", length: 1) { vm, _, args in
-            try vm.runStringCodec(args.first ?? .undefined, errMsg: "Error: Found invalid character when decoding base64 string") { s, n, sb, sc, hb, op, ol in
-                ch_codec_atob(s, n, sb, sc, hb, op, ol)
-            }
-        }
-
-        try defineMethod(.object(globalObject), "escape", length: 1) { vm, _, args in
-            try vm.runStringCodec(args.first ?? .undefined, errMsg: "Error: escape failed") { s, n, sb, sc, hb, op, ol in
-                ch_codec_escape(s, n, sb, sc, hb, op, ol)
-            }
-        }
-
-        try defineMethod(.object(globalObject), "unescape", length: 1) { vm, _, args in
-            try vm.runStringCodec(args.first ?? .undefined, errMsg: "Error: unescape failed") { s, n, sb, sc, hb, op, ol in
-                ch_codec_unescape(s, n, sb, sc, hb, op, ol)
-            }
+        let specs: [(String, ChCodecFastOp, String)] = [
+            ("btoa", CH_CODEC_OP_BTOA, "Error: Found invalid character when converting to base64"),
+            ("atob", CH_CODEC_OP_ATOB, "Error: Found invalid character when decoding base64 string"),
+            ("escape", CH_CODEC_OP_ESCAPE, "Error: escape failed"),
+            ("unescape", CH_CODEC_OP_UNESCAPE, "Error: unescape failed"),
+        ]
+        for (name, op, errMsg) in specs {
+            let fn = try registerNativeFunction({ vm, _, args in
+                try vm.runStringCodec(args.first ?? .undefined, errMsg: errMsg) { s, n, sb, sc, hb, opOut, ol in
+                    switch op {
+                    case CH_CODEC_OP_BTOA: return ch_codec_btoa(s, n, sb, sc, hb, opOut, ol)
+                    case CH_CODEC_OP_ATOB: return ch_codec_atob(s, n, sb, sc, hb, opOut, ol)
+                    case CH_CODEC_OP_ESCAPE: return ch_codec_escape(s, n, sb, sc, hb, opOut, ol)
+                    default: return ch_codec_unescape(s, n, sb, sc, hb, opOut, ol)
+                    }
+                }
+            }, name: name, length: 1)
+            setNativeFastKind(fn, CH_NATIVE_FAST_CODEC | (op.rawValue << 8))
+            try defineBuiltin(.object(globalObject), name: name, value: fn, attrs: .builtinMethod)
         }
     }
 

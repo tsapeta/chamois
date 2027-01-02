@@ -1836,6 +1836,9 @@ public final class JSVM: GCRootVisitor {
         self.statePtr.pointee.regExpProtoReplaceSlot = UInt32.max
         self.statePtr.pointee.defaultRegExpExecNativeId = UInt32.max
         self.statePtr.pointee.defaultRegExpReplaceNativeId = UInt32.max
+        self.statePtr.pointee.setProtoSizeSlot = UInt32.max
+        self.statePtr.pointee.setProtoHasSlot = UInt32.max
+        self.statePtr.pointee.setProtoKeysSlot = UInt32.max
         self.statePtr.pointee.ops = Self.makeSlowOps()
         Self.installIterationOp(self.statePtr)
 
@@ -2082,7 +2085,7 @@ public final class JSVM: GCRootVisitor {
         _eventLoop?.clearAll(on: self, markStopped: true)
         _eventLoop = nil
         cachedReference?.clear()
-        GlobalAtomicWaiterRegistry.shared.cleanup(vmId: vmId)
+        ch_atomics_cleanup_vm(vmId)
         heap.onReleaseHostObject = nil
         heap.onReleaseJsiHostObject = nil
         heap.onReleaseNativeState = nil
@@ -10924,7 +10927,8 @@ public final class JSVM: GCRootVisitor {
 
     /// Tags a builtin native function with a `CH_NATIVE_FAST_*` kind (`ChNativeFnCell` header.aux), so
     /// the interpreter runs its C version (`ch_interp_call_builtin`) for arguments that need no conversion.
-    func setNativeFastKind(_ fn: JSValue, _ kind: UInt32) {
+    @_spi(ChamoisInternal)
+    public func setNativeFastKind(_ fn: JSValue, _ kind: UInt32) {
         guard fn.isObject, let p = fn.asPtr, !p.isNull else { return }
         let hdr = heap.rawPtr(p).assumingMemoryBound(to: ChCellHeader.self)
         guard UInt32(hdr.pointee.kind) == CH_CELL_NATIVE_FN, (hdr.pointee.flags & UInt8(CH_FLAG_JSI_HOST_FN)) == 0 else { return }

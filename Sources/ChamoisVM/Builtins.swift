@@ -699,9 +699,11 @@ extension JSVM {
         ]
         for (name, op) in mathUnarySpecs {
             let opCode = Int32(op.rawValue)
-            try addMathFn(name, length: 1) { vm, _, args in
+            let f = try registerNativeFunction({ vm, _, args in
                 .number(ch_math_unary(opCode, args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
-            }
+            }, name: name, length: 1)
+            setNativeFastKind(f, mathFastKinds[name] ?? (CH_NATIVE_FAST_MATH_UNARY | (op.rawValue << 8)))
+            try defineBuiltin(mathObj, name: name, value: f, attrs: .builtinMethod)
         }
         try addMathFn("atan2", length: 2) { vm, _, args in
             let mark = vm.tempRoots.count
@@ -711,41 +713,20 @@ extension JSVM {
             let x = args.count > 1 ? try vm.toNumberThrowing(vm.tempRoot(at: mark + 1)) : .nan
             return .number(atan2(y, x))
         }
-        try addMathFn("hypot", length: 2) { vm, _, args in
+        let hypotFn = try registerNativeFunction({ vm, _, args in
             if args.isEmpty { return .number(0.0) }
             let mark = vm.tempRoots.count
             for a in args { _ = vm.pushTempRoot(a) }
             defer { vm.popTempRoots(to: mark) }
             var vals: [Double] = []
             vals.reserveCapacity(args.count)
-            var hasInf = false
-            var hasNaN = false
-            var maxAbs = 0.0
             for i in 0..<args.count {
-                let n = try vm.toNumberThrowing(vm.tempRoot(at: mark + i))
-                if n.isInfinite { hasInf = true }
-                else if n.isNaN { hasNaN = true }
-                else {
-                    let av = fabs(n)
-                    if av > maxAbs { maxAbs = av }
-                }
-                vals.append(n)
+                vals.append(try vm.toNumberThrowing(vm.tempRoot(at: mark + i)))
             }
-            if hasInf { return .number(.infinity) }
-            if hasNaN { return .nan }
-            if maxAbs == 0.0 { return .number(0.0) }
-            var sum = 0.0
-            var comp = 0.0
-            for v in vals {
-                let scaled = v / maxAbs
-                let sq = scaled * scaled
-                let y = sq - comp
-                let t = sum + y
-                comp = (t - sum) - y
-                sum = t
-            }
-            return .number(maxAbs * sqrt(sum))
-        }
+            return .number(vals.withUnsafeBufferPointer { ch_math_hypot_arr($0.baseAddress, $0.count) })
+        }, name: "hypot", length: 2)
+        setNativeFastKind(hypotFn, CH_NATIVE_FAST_MATH_UNARY | (CH_MATH_OP_HYPOT.rawValue << 8))
+        try defineBuiltin(mathObj, name: "hypot", value: hypotFn, attrs: .builtinMethod)
         try addMathFn("imul", length: 2) { vm, _, args in
             let a = args.count > 0 ? ch_f64_to_i32(try vm.toNumberThrowing(args[0])) : 0
             let b = args.count > 1 ? ch_f64_to_i32(try vm.toNumberThrowing(args[1])) : 0

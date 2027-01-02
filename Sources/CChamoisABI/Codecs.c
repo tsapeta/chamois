@@ -982,3 +982,92 @@ double ch_str_parse_float(const uint8_t *bytes, size_t len) {
     }
     return ch_parse_validated_decimal(p, i);
 }
+
+int ch_codec_call_fast(ChVmState *vm, uint32_t subOp, const uint64_t *args, uint32_t argc, uint64_t *out) {
+    if (vm->gcStress != 0 || argc == 0u || !ch_is_string(args[0])) return 0;
+    const uint32_t soff = ch_as_ptr(args[0]);
+    if (soff == 0u) return 0;
+    uint8_t *const cage = vm->cageBase;
+    ChCellHeader sh;
+    memcpy(&sh, cage + soff, sizeof(sh));
+    const uint8_t *src = NULL;
+    const size_t srcLen = (size_t)sh.extra;
+    if (sh.kind == CH_CELL_STRING_INLINE) {
+        src = cage + soff + sizeof(ChStringInlineCell);
+    } else if (sh.kind == CH_CELL_STRING_EXT) {
+        ChStringExternalCell ec;
+        memcpy(&ec, cage + soff, sizeof(ec));
+        if (ec.ptr == NULL && srcLen != 0u) return 0;
+        src = ec.ptr;
+    } else {
+        return 0;
+    }
+
+    uint8_t stackBuf[512];
+    uint8_t *heapBuf = NULL;
+    const uint8_t *outPtr = NULL;
+    size_t outLen = 0u;
+    ChCodecStatus st;
+    switch (subOp) {
+    case CH_CODEC_OP_ENCODE_URI:
+        st = ch_codec_uri_encode(src, srcLen, 1, stackBuf, sizeof(stackBuf), &heapBuf, &outPtr, &outLen);
+        break;
+    case CH_CODEC_OP_ENCODE_URI_COMPONENT:
+        st = ch_codec_uri_encode(src, srcLen, 0, stackBuf, sizeof(stackBuf), &heapBuf, &outPtr, &outLen);
+        break;
+    case CH_CODEC_OP_DECODE_URI:
+        st = ch_codec_uri_decode(src, srcLen, 1, stackBuf, sizeof(stackBuf), &heapBuf, &outPtr, &outLen);
+        break;
+    case CH_CODEC_OP_DECODE_URI_COMPONENT:
+        st = ch_codec_uri_decode(src, srcLen, 0, stackBuf, sizeof(stackBuf), &heapBuf, &outPtr, &outLen);
+        break;
+    case CH_CODEC_OP_BTOA:
+        st = ch_codec_btoa(src, srcLen, stackBuf, sizeof(stackBuf), &heapBuf, &outPtr, &outLen);
+        break;
+    case CH_CODEC_OP_ATOB:
+        st = ch_codec_atob(src, srcLen, stackBuf, sizeof(stackBuf), &heapBuf, &outPtr, &outLen);
+        break;
+    case CH_CODEC_OP_ESCAPE:
+        st = ch_codec_escape(src, srcLen, stackBuf, sizeof(stackBuf), &heapBuf, &outPtr, &outLen);
+        break;
+    case CH_CODEC_OP_UNESCAPE:
+        st = ch_codec_unescape(src, srcLen, stackBuf, sizeof(stackBuf), &heapBuf, &outPtr, &outLen);
+        break;
+    default:
+        return 0;
+    }
+
+    if (st != CH_CODEC_OK) {
+        free(heapBuf);
+        return 0;
+    }
+    if (outLen == 0u && vm->regExpEmptyStrOff != 0u) {
+        free(heapBuf);
+        *out = CH_PTAG_STRING | (uint64_t)vm->regExpEmptyStrOff;
+        return 1;
+    }
+    if (outLen > (size_t)UINT32_MAX - sizeof(ChStringInlineCell) - 8u) {
+        free(heapBuf);
+        return 0;
+    }
+    const uint32_t sz = (uint32_t)((sizeof(ChStringInlineCell) + outLen + 7u) & ~(size_t)7u);
+    const uint32_t off = vm->nurseryPtr;
+    if (off + sz > vm->nurseryEnd || off + sz < off) {
+        free(heapBuf);
+        return 0;
+    }
+    uint8_t asciiFlag = CH_FLAG_ASCII;
+    if (subOp == CH_CODEC_OP_DECODE_URI || subOp == CH_CODEC_OP_DECODE_URI_COMPONENT ||
+        subOp == CH_CODEC_OP_ATOB || subOp == CH_CODEC_OP_UNESCAPE) {
+        uint8_t acc = 0u;
+        for (size_t i = 0u; i < outLen; i++) acc |= outPtr[i];
+        if ((acc & 0x80u) != 0u) asciiFlag = 0u;
+    }
+    vm->nurseryPtr = off + sz;
+    ChStringInlineCell sc = { { CH_CELL_STRING_INLINE, (uint8_t)(vm->allocFlags | asciiFlag), 0u, (uint32_t)outLen }, 0u, 0u };
+    memcpy(cage + off, &sc, sizeof(sc));
+    if (outLen > 0u) memcpy(cage + off + sizeof(ChStringInlineCell), outPtr, outLen);
+    free(heapBuf);
+    *out = CH_PTAG_STRING | (uint64_t)off;
+    return 1;
+}

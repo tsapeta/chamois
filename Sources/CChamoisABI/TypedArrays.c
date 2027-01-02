@@ -161,6 +161,30 @@ static inline void ch_ta_write_num(uint8_t *base, uint16_t kind, size_t idx, dou
     }
 }
 
+double ch_ta_read_elem_num(const uint8_t *base, uint16_t kind, size_t idx) {
+    return ch_ta_read_num(base, kind, idx);
+}
+
+void ch_ta_write_elem_num(uint8_t *base, uint16_t kind, size_t idx, double val) {
+    ch_ta_write_num(base, kind, idx, val);
+}
+
+int ch_ta_is_oob(const uint8_t *cage, uint32_t taOff) {
+    if (taOff == 0u) return 1;
+    ChTypedArrayCell ta;
+    memcpy(&ta, cage + taOff, sizeof(ta));
+    if (ta.buffer == 0u) return 1;
+    ChCellHeader abHdr;
+    memcpy(&abHdr, cage + ta.buffer, sizeof(abHdr));
+    if ((abHdr.flags & CH_FLAG_DETACHED) != 0u) return 1;
+    if ((abHdr.flags & CH_FLAG_AB_RESIZABLE) == 0u) return 0;
+    const uint32_t abLen = abHdr.extra;
+    if (ta.byteOffset > abLen) return 1;
+    if ((ta.header.flags & CH_FLAG_VIEW_AUTO_LEN) != 0u) return 0;
+    const uint32_t elemSize = ch_typed_array_elem_size(ta.header.aux);
+    return (uint64_t)ta.byteOffset + (uint64_t)ta.header.extra * (uint64_t)elemSize > (uint64_t)abLen;
+}
+
 /* ---- Fill ---- */
 
 void ch_ta_fill_numeric(uint8_t *base, uint16_t kind, size_t start, size_t end, double val) {

@@ -6,6 +6,7 @@
 // @ref LLP 0002#collection-directory -- the directory owns the tables, and ids are used again after a collection dies
 
 #include "DispatchABI.h"
+#include "include/BigInt.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -686,4 +687,372 @@ ChCollTable *ch_coll_table_clone(const ChCollTable *src) {
         }
     }
     return dst;
+}
+
+/* ---- ES2025 Set Operations C Fast Path (CH_NATIVE_FAST_SET_OP) ---- */
+
+static inline int ch_coll_read_obj_slot(const uint8_t *cage, uint32_t objOff, uint32_t slot, uint32_t *outSv) {
+    ChObjectCell oc;
+    memcpy(&oc, cage + objOff, sizeof(oc));
+    if (oc.header.kind != CH_CELL_OBJECT) return 0;
+    if (slot < oc.header.aux) {
+        memcpy(outSv, cage + objOff + sizeof(ChObjectCell) + (size_t)slot * 4u, 4u);
+        return 1;
+    }
+    if (oc.overflow == 0u) return 0;
+    ChSmallValueArrayCell ov;
+    memcpy(&ov, cage + oc.overflow, sizeof(ov));
+    const uint32_t idx = slot - oc.header.aux;
+    if (idx >= ov.header.extra) return 0;
+    memcpy(outSv, cage + oc.overflow + sizeof(ChSmallValueArrayCell) + (size_t)idx * 4u, 4u);
+    return 1;
+}
+
+static ChCollTable *ch_coll_plain_set_table(const ChVmState *vm, uint64_t val, int requireSetProto) {
+    if (!ch_is_object(val) || vm->collCache == NULL || vm->collShape == 0u) return NULL;
+    const uint32_t off = ch_as_ptr(val);
+    if (off == 0u) return NULL;
+    const uint8_t *cage = vm->cageBase;
+    ChObjectCell oc;
+    memcpy(&oc, cage + off, sizeof(oc));
+    if (oc.header.kind != CH_CELL_OBJECT || oc.header.extra != vm->collShape || oc.header.aux == 0u) return NULL;
+    if (requireSetProto && oc.proto != vm->setProto) return NULL;
+    uint32_t idSv;
+    memcpy(&idSv, cage + off + sizeof(ChObjectCell), 4u);
+    if ((idSv & CH_STAG_MASK) != CH_STAG_SMI) return NULL;
+    const int32_t cid = ((int32_t)idSv) >> 3;
+    if (cid <= 0) return NULL;
+    const ChCollCacheEntry *ce = &vm->collCache[(uint32_t)cid & vm->collCacheMask];
+    if (ce->id != (uint32_t)cid || ce->table == NULL || ce->table->isSet != CH_COLL_KIND_SET) return NULL;
+    return ce->table;
+}
+
+/* Verifies that `other` is a plain native Set whose GetSetRecord(other) (`size`, `has`, `keys`),
+ * %SetIteratorPrototype%.next, and IteratorClose prototype chain are all completely pristine. */
+static ChCollTable *ch_coll_pristine_other_set(const ChVmState *vm, uint64_t otherVal) {
+    if (vm->setProto == 0u || vm->setProtoPristineShape == 0u ||
+        vm->setProtoSizeSlot == UINT32_MAX || vm->setProtoHasSlot == UINT32_MAX ||
+        vm->setProtoKeysSlot == UINT32_MAX || vm->setSizeGetterId == CH_NO_ACCESSOR_FN ||
+        vm->defaultSetValuesFn == 0u || vm->setIterProto == 0u ||
+        vm->setIterProtoPristineShape == 0u || vm->setIterProtoNextSlot == UINT32_MAX ||
+        vm->iteratorProto == 0u || vm->pristineIteratorProtoShape == 0u ||
+        vm->objectProto == 0u || vm->pristineObjectProtoShape == 0u) {
+        return NULL;
+    }
+    ChCollTable *other = ch_coll_plain_set_table(vm, otherVal, 1);
+    if (other == NULL) return NULL;
+
+    const uint8_t *cage = vm->cageBase;
+    ChObjectCell sp;
+    memcpy(&sp, cage + vm->setProto, sizeof(sp));
+    if (sp.header.kind != CH_CELL_OBJECT || sp.header.extra != vm->setProtoPristineShape) return NULL;
+
+    uint32_t sizeSv = 0u, hasSv = 0u, keysSv = 0u;
+    if (!ch_coll_read_obj_slot(cage, vm->setProto, vm->setProtoSizeSlot, &sizeSv) ||
+        !ch_coll_read_obj_slot(cage, vm->setProto, vm->setProtoHasSlot, &hasSv) ||
+        !ch_coll_read_obj_slot(cage, vm->setProto, vm->setProtoKeysSlot, &keysSv)) {
+        return NULL;
+    }
+    if ((sizeSv & CH_STAG_MASK) != CH_STAG_OBJECT || (sizeSv & ~7u) == 0u) return NULL;
+    ChAccessorCell acc;
+    memcpy(&acc, cage + (sizeSv & ~7u), sizeof(acc));
+    if (acc.header.kind != CH_CELL_ACCESSOR || (acc.header.aux & CH_ACC_AUX_JS_GETTER) != 0u ||
+        acc.getterFnId != vm->setSizeGetterId) {
+        return NULL;
+    }
+
+    if ((hasSv & CH_STAG_MASK) != CH_STAG_OBJECT || (hasSv & ~7u) == 0u) return NULL;
+    ChCellHeader hasHdr;
+    memcpy(&hasHdr, cage + (hasSv & ~7u), sizeof(hasHdr));
+    if (hasHdr.kind != CH_CELL_NATIVE_FN || (hasHdr.flags & CH_FLAG_JSI_HOST_FN) != 0u ||
+        hasHdr.aux != CH_NATIVE_FAST_SET_HAS) {
+        return NULL;
+    }
+    if (ch_unpack_sv(cage, keysSv) != vm->defaultSetValuesFn) return NULL;
+
+    ChObjectCell sip, ip, op;
+    memcpy(&sip, cage + vm->setIterProto, sizeof(sip));
+    if (sip.header.kind != CH_CELL_OBJECT || sip.header.extra != vm->setIterProtoPristineShape ||
+        sip.proto != vm->iteratorProto || vm->setIterProtoNextSlot >= sip.header.aux) {
+        return NULL;
+    }
+    uint32_t nextSv;
+    memcpy(&nextSv, cage + vm->setIterProto + sizeof(ChObjectCell) + (size_t)vm->setIterProtoNextSlot * 4u, 4u);
+    if ((nextSv & CH_STAG_MASK) != CH_STAG_OBJECT || (nextSv & ~7u) == 0u) return NULL;
+    ChCellHeader nextHdr;
+    memcpy(&nextHdr, cage + (nextSv & ~7u), sizeof(nextHdr));
+    if (nextHdr.kind != CH_CELL_NATIVE_FN || (nextHdr.flags & CH_FLAG_JSI_HOST_FN) != 0u ||
+        nextHdr.aux != CH_NATIVE_FAST_SET_ITER_NEXT) {
+        return NULL;
+    }
+    memcpy(&ip, cage + vm->iteratorProto, sizeof(ip));
+    memcpy(&op, cage + vm->objectProto, sizeof(op));
+    if (ip.header.kind != CH_CELL_OBJECT || ip.header.extra != vm->pristineIteratorProtoShape ||
+        ip.proto != vm->objectProto || op.header.kind != CH_CELL_OBJECT ||
+        op.header.extra != vm->pristineObjectProtoShape || op.proto != 0u) {
+        return NULL;
+    }
+    return other;
+}
+
+static inline int ch_coll_ensure_fresh(const ChVmState *vm, ChCollTable *t) {
+    if (t->addressKeys == 0u || t->validEpoch == vm->gcEpoch) return 1;
+    if (t->majorGCs != vm->majorGCs || (t->youngAddressKeys != 0u && t->minorGCs != vm->minorGCs)) {
+        return ch_coll_rebuild_index(vm, t);
+    }
+    t->minorGCs = vm->minorGCs;
+    t->validEpoch = vm->gcEpoch;
+    return 1;
+}
+
+static inline int ch_coll_str_bytes(const uint8_t *cage, uint64_t val, const uint8_t **outPtr, uint32_t *outLen) {
+    const uint32_t off = ch_as_ptr(val);
+    if (off == 0u) return 0;
+    ChCellHeader h;
+    memcpy(&h, cage + off, sizeof(h));
+    *outLen = h.extra;
+    if (h.kind == CH_CELL_STRING_INLINE) {
+        *outPtr = cage + off + sizeof(ChStringInlineCell);
+        return 1;
+    }
+    if (h.kind == CH_CELL_STRING_EXT) {
+        ChStringExternalCell ec;
+        memcpy(&ec, cage + off, sizeof(ec));
+        if (ec.ptr == NULL && h.extra != 0u) return 0;
+        *outPtr = ec.ptr;
+        return 1;
+    }
+    return 0;
+}
+
+static inline int ch_coll_keys_eq_any(const uint8_t *cage, uint64_t a, uint64_t b) {
+    if (a == b) return 1;
+    if (ch_is_string(a) && ch_is_string(b)) {
+        const uint8_t *pa = NULL, *pb = NULL;
+        uint32_t la = 0u, lb = 0u;
+        if (!ch_coll_str_bytes(cage, a, &pa, &la) || !ch_coll_str_bytes(cage, b, &pb, &lb) || la != lb) return 0;
+        return la == 0u || memcmp(pa, pb, la) == 0;
+    }
+    if (ch_is_number(a) && ch_is_number(b)) {
+        const double x = ch_u64_to_f64(a), y = ch_u64_to_f64(b);
+        return x == y || (x != x && y != y);
+    }
+    if (ch_is_cell(a) && ch_is_cell(b)) {
+        return ch_bigint_equals(cage, a, b);
+    }
+    return 0;
+}
+
+static inline int64_t ch_coll_find_hashed(const uint8_t *cage, const ChCollTable *t, uint64_t key, uint32_t hash, uint32_t *outSlot) {
+    if (t->slotCount == 0u || t->liveCount == 0u) return -1;
+    const uint32_t mask = t->slotCount - 1u;
+    const uint32_t *slots = t->slots;
+    const ChCollEntry *entries = t->entries;
+    uint32_t i = hash & mask;
+    for (;;) {
+        const uint32_t s = slots[i];
+        if (s == CH_COLL_EMPTY_SLOT) return -1;
+        if (s != CH_COLL_DELETED_SLOT) {
+            const ChCollEntry *e = &entries[s - 1u];
+            if (e->hash == hash && ch_coll_keys_eq_any(cage, e->key, key)) {
+                if (outSlot != NULL) *outSlot = i;
+                return (int64_t)(s - 1u);
+            }
+        }
+        i = (i + 1u) & mask;
+    }
+}
+
+static int ch_coll_alloc_nursery_set(ChVmState *vm, uint64_t *outObj, ChCollTable **outTable) {
+    if (vm->gcStress != 0 || vm->collCtorReady == 0u || vm->setProto == 0u ||
+        vm->collShape == 0u || vm->collYoungBytes > vm->collYoungLimit) {
+        return 0;
+    }
+    const uint32_t cap = CH_COLL_SET_INLINE_CAP;
+    const uint32_t size = (uint32_t)((sizeof(ChObjectCell) + (size_t)cap * 4u + 7u) & ~(size_t)7u);
+    const uint32_t off = vm->nurseryPtr;
+    if (off + size > vm->nurseryEnd || off + size < off) return 0;
+    ChCollTable *t = ch_coll_create(vm, CH_COLL_KIND_SET, off);
+    if (t == NULL) return 0;
+    vm->nurseryPtr = off + size;
+    uint8_t *cage = vm->cageBase;
+    const ChObjectCell oc = { { CH_CELL_OBJECT, vm->allocFlags, (uint16_t)cap, vm->collShape }, 0u, vm->setProto };
+    memcpy(cage + off, &oc, sizeof(oc));
+    ch_fill_undefined_slots(cage + off + sizeof(ChObjectCell), cap);
+    const uint32_t idSv = (t->id << 3) | CH_STAG_SMI;
+    memcpy(cage + off + sizeof(ChObjectCell), &idSv, 4u);
+    *outObj = CH_PTAG_OBJECT | (uint64_t)off;
+    *outTable = t;
+    return 1;
+}
+
+int ch_coll_set_op_fast(
+    ChVmState *vm,
+    uint32_t subOp,
+    uint64_t thisVal,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out
+) {
+    if (argc == 0u) return 0;
+    ChCollTable *a = ch_coll_plain_set_table(vm, thisVal, 0);
+    if (a == NULL) return 0;
+    ChCollTable *b = ch_coll_pristine_other_set(vm, args[0]);
+    if (b == NULL) return 0;
+
+    if (!ch_coll_ensure_fresh(vm, a)) return 0;
+    if (b != a && !ch_coll_ensure_fresh(vm, b)) return 0;
+
+    const uint8_t *cage = vm->cageBase;
+
+    switch (subOp) {
+    case CH_SET_OP_IS_SUBSET_OF: {
+        if (a == b) { *out = CH_ETAG_TRUE; return 1; }
+        if (a->liveCount > b->liveCount) { *out = CH_ETAG_FALSE; return 1; }
+        for (uint32_t i = a->firstLive; i < a->count; i++) {
+            const ChCollEntry e = a->entries[i];
+            if (e.alive == 0u) continue;
+            if (ch_coll_find_hashed(cage, b, e.key, e.hash, NULL) < 0) {
+                *out = CH_ETAG_FALSE;
+                return 1;
+            }
+        }
+        *out = CH_ETAG_TRUE;
+        return 1;
+    }
+    case CH_SET_OP_IS_SUPERSET_OF: {
+        if (a == b) { *out = CH_ETAG_TRUE; return 1; }
+        if (a->liveCount < b->liveCount) { *out = CH_ETAG_FALSE; return 1; }
+        for (uint32_t i = b->firstLive; i < b->count; i++) {
+            const ChCollEntry e = b->entries[i];
+            if (e.alive == 0u) continue;
+            if (ch_coll_find_hashed(cage, a, e.key, e.hash, NULL) < 0) {
+                *out = CH_ETAG_FALSE;
+                return 1;
+            }
+        }
+        *out = CH_ETAG_TRUE;
+        return 1;
+    }
+    case CH_SET_OP_IS_DISJOINT_FROM: {
+        if (a == b) {
+            *out = a->liveCount == 0u ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+            return 1;
+        }
+        const ChCollTable *small = a->liveCount <= b->liveCount ? a : b;
+        const ChCollTable *large = small == a ? b : a;
+        for (uint32_t i = small->firstLive; i < small->count; i++) {
+            const ChCollEntry e = small->entries[i];
+            if (e.alive == 0u) continue;
+            if (ch_coll_find_hashed(cage, large, e.key, e.hash, NULL) >= 0) {
+                *out = CH_ETAG_FALSE;
+                return 1;
+            }
+        }
+        *out = CH_ETAG_TRUE;
+        return 1;
+    }
+    case CH_SET_OP_UNION: {
+        uint64_t resObj = 0u;
+        ChCollTable *res = NULL;
+        if (!ch_coll_alloc_nursery_set(vm, &resObj, &res)) return 0;
+        if (!ch_coll_copy_entries(vm, res, a)) return 0;
+        if (b != a) {
+            for (uint32_t i = b->firstLive; i < b->count; i++) {
+                const ChCollEntry e = b->entries[i];
+                if (e.alive == 0u) continue;
+                if (ch_coll_find_hashed(cage, res, e.key, e.hash, NULL) < 0) {
+                    if (!ch_coll_append(vm, res, e.key, e.hash, (int)e.byAddress, CH_ETAG_UNDEFINED)) return 0;
+                }
+            }
+        }
+        *out = resObj;
+        return 1;
+    }
+    case CH_SET_OP_INTERSECTION: {
+        uint64_t resObj = 0u;
+        ChCollTable *res = NULL;
+        if (!ch_coll_alloc_nursery_set(vm, &resObj, &res)) return 0;
+        if (a == b) {
+            if (!ch_coll_copy_entries(vm, res, a)) return 0;
+            *out = resObj;
+            return 1;
+        }
+        /* Match ES2025 iteration order: iterate `this` when a.size <= b.size, else iterate `other`. */
+        const ChCollTable *iterTbl = a->liveCount <= b->liveCount ? a : b;
+        const ChCollTable *probeTbl = iterTbl == a ? b : a;
+        if (iterTbl->liveCount > 0u && probeTbl->liveCount > 0u) {
+            for (uint32_t i = iterTbl->firstLive; i < iterTbl->count; i++) {
+                const ChCollEntry e = iterTbl->entries[i];
+                if (e.alive == 0u) continue;
+                if (ch_coll_find_hashed(cage, probeTbl, e.key, e.hash, NULL) >= 0) {
+                    if (!ch_coll_append(vm, res, e.key, e.hash, (int)e.byAddress, CH_ETAG_UNDEFINED)) return 0;
+                }
+            }
+        }
+        *out = resObj;
+        return 1;
+    }
+    case CH_SET_OP_DIFFERENCE: {
+        uint64_t resObj = 0u;
+        ChCollTable *res = NULL;
+        if (!ch_coll_alloc_nursery_set(vm, &resObj, &res)) return 0;
+        if (a == b || a->liveCount == 0u) {
+            *out = resObj;
+            return 1;
+        }
+        if (b->liveCount == 0u) {
+            if (!ch_coll_copy_entries(vm, res, a)) return 0;
+            *out = resObj;
+            return 1;
+        }
+        if (a->liveCount <= b->liveCount) {
+            for (uint32_t i = a->firstLive; i < a->count; i++) {
+                const ChCollEntry e = a->entries[i];
+                if (e.alive == 0u) continue;
+                if (ch_coll_find_hashed(cage, b, e.key, e.hash, NULL) < 0) {
+                    if (!ch_coll_append(vm, res, e.key, e.hash, (int)e.byAddress, CH_ETAG_UNDEFINED)) return 0;
+                }
+            }
+        } else {
+            if (!ch_coll_copy_entries(vm, res, a)) return 0;
+            for (uint32_t i = b->firstLive; i < b->count; i++) {
+                const ChCollEntry e = b->entries[i];
+                if (e.alive == 0u) continue;
+                uint32_t slot = 0u;
+                const int64_t pos = ch_coll_find_hashed(cage, res, e.key, e.hash, &slot);
+                if (pos >= 0) ch_coll_remove(vm, res, (uint32_t)pos, slot);
+            }
+        }
+        *out = resObj;
+        return 1;
+    }
+    case CH_SET_OP_SYMMETRIC_DIFFERENCE: {
+        uint64_t resObj = 0u;
+        ChCollTable *res = NULL;
+        if (!ch_coll_alloc_nursery_set(vm, &resObj, &res)) return 0;
+        if (a == b) {
+            *out = resObj;
+            return 1;
+        }
+        if (!ch_coll_copy_entries(vm, res, a)) return 0;
+        /* Since `b` is a native Set with unique normalized entries, membership in `res`
+         * is identical to membership in `a`. */
+        for (uint32_t i = b->firstLive; i < b->count; i++) {
+            const ChCollEntry e = b->entries[i];
+            if (e.alive == 0u) continue;
+            uint32_t slot = 0u;
+            const int64_t pos = ch_coll_find_hashed(cage, res, e.key, e.hash, &slot);
+            if (pos >= 0) {
+                ch_coll_remove(vm, res, (uint32_t)pos, slot);
+            } else {
+                if (!ch_coll_append(vm, res, e.key, e.hash, (int)e.byAddress, CH_ETAG_UNDEFINED)) return 0;
+            }
+        }
+        *out = resObj;
+        return 1;
+    }
+    default:
+        return 0;
+    }
 }

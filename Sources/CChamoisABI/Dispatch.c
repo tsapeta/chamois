@@ -14,6 +14,7 @@
 #define CH_INTERP_FORCE_INLINE 1
 #include "include/DispatchABI.h"
 #include "include/AtomStore.h"
+#include "include/Atomics.h"
 #include "include/BigInt.h"
 #include "include/ChamoisPlatform.h"
 #include "include/Codecs.h"
@@ -3491,7 +3492,18 @@ static int ch_interp_coll_key(uint8_t *cage, uint64_t raw, uint64_t *key, uint32
         if ((raw & CH_PTAG_MASK) == CH_PTAG_CELL && off != 0) {
             ChCellHeader h;
             memcpy(&h, cage + off, sizeof(h));
-            if (h.kind == CH_CELL_BIGINT) return 0;
+            if (h.kind == CH_CELL_BIGINT) {
+                const uint32_t count = h.extra;
+                uint64_t bh = ((h.aux & 1u) != 0u && count > 0u) ? 0x43ULL : 0x42ULL;
+                const uint8_t *limbBytes = cage + off + sizeof(ChBigIntCell);
+                for (uint32_t i = 0u; i < count; i++) {
+                    uint64_t limb;
+                    memcpy(&limb, limbBytes + (size_t)i * 8u, 8u);
+                    bh = (bh * UINT64_C(0x00000100000001B3)) ^ limb;
+                }
+                *hash = ch_coll_mix(bh);
+                return 1;
+            }
         }
         *byAddress = off != 0;
     }
@@ -3499,7 +3511,7 @@ static int ch_interp_coll_key(uint8_t *cage, uint64_t raw, uint64_t *key, uint32
     return 1;
 }
 
-/* JSVM.collectionKeysEqual for a lookup key from ch_interp_coll_key (never a BigInt). */
+/* JSVM.collectionKeysEqual for a lookup key from ch_interp_coll_key (including BigInt). */
 static inline int ch_interp_coll_keys_equal(const uint8_t *cage, uint64_t a, uint64_t b) {
     if (a == b) return 1;
     if (ch_is_string(a) && ch_is_string(b)) {
@@ -3546,6 +3558,9 @@ static inline int ch_interp_coll_keys_equal(const uint8_t *cage, uint64_t a, uin
     if (ch_is_number(a) && ch_is_number(b)) {
         const double x = ch_u64_to_f64(a), y = ch_u64_to_f64(b);
         return x == y || (x != x && y != y);
+    }
+    if (ch_is_cell(a) && ch_is_cell(b)) {
+        return ch_bigint_equals(cage, a, b);
     }
     return 0;
 }
@@ -9734,7 +9749,18 @@ static int ch_interp_call_builtin_body(ChVmState *vm, uint32_t kind, uint64_t th
         return 1;
     }
     default:
-        return 0;
+        switch (kind & 0xffu) {
+        case CH_NATIVE_FAST_ATOMICS:
+            return ch_atomics_call_fast(vm, kind >> 8, args, argc, out);
+        case CH_NATIVE_FAST_SET_OP:
+            return ch_coll_set_op_fast(vm, kind >> 8, thisVal, args, argc, out);
+        case CH_NATIVE_FAST_MATH_UNARY:
+            return ch_math_call_fast(kind >> 8, args, argc, out);
+        case CH_NATIVE_FAST_CODEC:
+            return ch_codec_call_fast(vm, kind >> 8, args, argc, out);
+        default:
+            return 0;
+        }
     }
 }
 

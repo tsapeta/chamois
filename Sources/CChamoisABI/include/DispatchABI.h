@@ -780,6 +780,13 @@ typedef struct {
 #define CH_NATIVE_FAST_DV_SET_BI64       247u
 #define CH_NATIVE_FAST_DV_GET_BU64       248u
 #define CH_NATIVE_FAST_DV_SET_BU64       249u
+/* Extended 16-bit fast-builtin families: low byte (250..253) indexes the 256-entry leaf dispatch
+ * tables; high byte (kind >> 8) selects the sub-operation inside ch_interp_call_builtin. */
+#define CH_NATIVE_FAST_ATOMICS           250u
+#define CH_NATIVE_FAST_SET_OP            251u
+#define CH_NATIVE_FAST_MATH_UNARY        252u
+#define CH_NATIVE_FAST_CODEC             253u
+#define CH_NATIVE_FAST_SUB(base, sub)    ((uint32_t)(base) | ((uint32_t)(sub) << 8))
 
 /* The atoms: one number for each property name. AtomStore.h has the functions. */
 typedef struct {
@@ -2615,6 +2622,10 @@ struct ChVmState {
     /* The ids of the getters `size` of Map.prototype and Set.prototype. */
     uint32_t mapSizeGetterId;
     uint32_t setSizeGetterId;
+    /* Slots of `size`, `has`, and `keys` in setProtoPristineShape (UINT32_MAX until initialized). */
+    uint32_t setProtoSizeSlot;
+    uint32_t setProtoHasSlot;
+    uint32_t setProtoKeysSlot;
     /* 1 when `a.localeCompare(b)` compares ASCII strings in the root order (JSVM sets it at the first call). */
     uint32_t localeCompareIsAscii;
     /* The global atom id of "return", like nextAtom. */
@@ -2904,6 +2915,18 @@ void ch_coll_destroy_all(ChVmState *vm);
  * offset ctorOff) without items, with an array, or with a collection of the same kind. Returns 0 when
  * Swift must do it. */
 int ch_coll_construct(ChVmState *vm, uint32_t kind, uint32_t ctorOff, const uint64_t *args, uint32_t argc, uint64_t *outRet);
+/* ES2025 Set.prototype.{union,intersection,difference,symmetricDifference,isSubsetOf,isSupersetOf,isDisjointFrom}
+ * fast path for native Set receivers and pristine native Set arguments (subOp: 0..6). */
+typedef enum {
+    CH_SET_OP_UNION = 0,
+    CH_SET_OP_INTERSECTION = 1,
+    CH_SET_OP_DIFFERENCE = 2,
+    CH_SET_OP_SYMMETRIC_DIFFERENCE = 3,
+    CH_SET_OP_IS_SUBSET_OF = 4,
+    CH_SET_OP_IS_SUPERSET_OF = 5,
+    CH_SET_OP_IS_DISJOINT_FROM = 6
+} ChSetFastOp;
+int ch_coll_set_op_fast(ChVmState *vm, uint32_t subOp, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out);
 /* `new Promise(executor)` for the constructor at cage offset ctorOff. `fp` is the frame of the caller.
  * CH_DISPATCH_FALLBACK = Swift must do it (the executor did not run). */
 int32_t ch_promise_construct(ChVmState *vm, ChCallFrame *fp, uint32_t ctorOff, const uint64_t *args, uint32_t argc, uint64_t *outRet);

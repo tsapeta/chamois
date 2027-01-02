@@ -331,7 +331,7 @@ CH_AN_RUN(ch_an_json, 0, ch_interp_json_builtin(vm, fp, vm->curIp, ch_an_kind(vm
 #define L ch_an_leaf
 #define L8 L, L, L, L, L, L, L, L
 #define L64 L8, L8, L8, L8, L8, L8, L8, L8
-_Static_assert(CH_NATIVE_FAST_DV_SET_BU64 < 256u, "chamois_aot_native_table has one entry for each kind");
+_Static_assert(CH_NATIVE_FAST_CODEC < 256u, "chamois_aot_native_table has one entry for each kind");
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Winitializer-overrides"
 const ChAotNativeFn chamois_aot_native_table[256] = {

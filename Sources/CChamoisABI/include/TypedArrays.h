@@ -9,6 +9,11 @@
 extern "C" {
 #endif
 
+/* Element read/write/bounds helpers for numeric TypedArrays (shared with Swift). */
+double ch_ta_read_elem_num(const uint8_t *base, uint16_t kind, size_t idx);
+void ch_ta_write_elem_num(uint8_t *base, uint16_t kind, size_t idx, double val);
+int ch_ta_is_oob(const uint8_t *cage, uint32_t taOff);
+
 /* Fill elements [start, end) of a numeric TypedArray backing buffer with `val`. */
 void ch_ta_fill_numeric(uint8_t *base, uint16_t kind, size_t start, size_t end, double val);
 

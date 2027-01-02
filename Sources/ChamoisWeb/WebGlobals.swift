@@ -247,6 +247,7 @@ private extension JSVM {
         }, name: "btoa", length: 1)
         let btoaPin = pinRoot(btoaFn)
         defer { unpinRoot(btoaPin) }
+        setNativeFastKind(getRoot(btoaPin), CH_NATIVE_FAST_CODEC | (CH_CODEC_OP_BTOA.rawValue << 8))
         try defineBuiltin(.object(globalObject), name: "btoa", value: getRoot(btoaPin), attrs: .builtinMethod)
 
         let atobFn = try registerNativeFunction({ vm, _, args in
@@ -259,6 +260,7 @@ private extension JSVM {
         }, name: "atob", length: 1)
         let atobPin = pinRoot(atobFn)
         defer { unpinRoot(atobPin) }
+        setNativeFastKind(getRoot(atobPin), CH_NATIVE_FAST_CODEC | (CH_CODEC_OP_ATOB.rawValue << 8))
         try defineBuiltin(.object(globalObject), name: "atob", value: getRoot(atobPin), attrs: .builtinMethod)
     }
 }

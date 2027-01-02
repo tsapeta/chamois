@@ -2202,4 +2202,183 @@ struct InterpreterQuickeningTests {
             #expect(out == expected)
         }
     }
+
+    @Test("Wave 5 C fast paths: Atomics, ES2025 Set ops, BigInt Map/Set keys, extended Math, and string codecs")
+    func testWave5AtomicsSetOpsMathAndCodecs() throws {
+        let js = """
+        (function() {
+            // 1. Atomics across all 8 integer TypedArray kinds + edge cases + errors
+            const sab = new SharedArrayBuffer(64);
+            const i8 = new Int8Array(sab, 0, 4);
+            const u8 = new Uint8Array(sab, 4, 4);
+            const i16 = new Int16Array(sab, 8, 4);
+            const u16 = new Uint16Array(sab, 16, 4);
+            const i32 = new Int32Array(sab, 24, 4);
+            const u32 = new Uint32Array(sab, 40, 2);
+            const bi64 = new BigInt64Array(sab, 48, 1);
+            const bu64 = new BigUint64Array(sab, 56, 1);
+            let aSum = 0;
+            for (let k = 0; k < 30; k++) {
+                Atomics.store(i8, 0, -5);
+                aSum += Atomics.add(i8, 0, 3); // -5 -> -2
+                aSum += Atomics.load(i8, 0);   // -2
+                const stRet = Atomics.store(u8, 0, 300); // stores 44, returns 300
+                const stZero = Object.is(Atomics.store(u8, 1, -0), 0) ? 1 : 0;
+                const stInf = Atomics.store(u8, 2, Infinity) === Infinity && Atomics.load(u8, 2) === 0 ? 1 : 0;
+                aSum += (stRet === 300 ? 1 : 0) + stZero + stInf + Atomics.load(u8, 0);
+                Atomics.store(i16, 0, -100);
+                aSum += Atomics.sub(i16, 0, 20); // -100 -> -120
+                Atomics.store(u16, 0, 0xF0);
+                aSum += Atomics.and(u16, 0, 0x3C); // 0xF0 -> 0x30
+                aSum += Atomics.or(u16, 0, 0x05);  // 0x30 -> 0x35
+                aSum += Atomics.xor(u16, 0, 0xFF); // 0x35 -> 0xCA
+                aSum += Atomics.exchange(u16, 0, 7); // 0xCA -> 7
+                Atomics.store(i32, 0, 10);
+                const prevOk = Atomics.compareExchange(i32, 0, 10, 25);
+                const prevNo = Atomics.compareExchange(i32, 0, 10, 99);
+                aSum += prevOk + prevNo + Atomics.load(i32, 0);
+                Atomics.store(u32, 0, 0xFFFFFFFE);
+                aSum += Atomics.add(u32, 0, 3) === 4294967294 && Atomics.load(u32, 0) === 1 ? 1 : 0;
+                Atomics.store(bi64, 0, -2n);
+                const oldBi = Atomics.add(bi64, 0, 5n);
+                const cmpBi = Atomics.compareExchange(bi64, 0, 3n, -10n);
+                aSum += (oldBi === -2n && cmpBi === 3n && Atomics.load(bi64, 0) === -10n) ? 1 : 0;
+                Atomics.store(bu64, 0, 0xFFFFFFFFFFFFFFFFn);
+                const oldBu = Atomics.add(bu64, 0, 2n);
+                aSum += (oldBu === 0xFFFFFFFFFFFFFFFFn && Atomics.load(bu64, 0) === 1n) ? 1 : 0;
+            }
+            const lf = [Atomics.isLockFree(1), Atomics.isLockFree(1.9), Atomics.isLockFree(3), Atomics.isLockFree("4"), Atomics.isLockFree(8), Atomics.isLockFree()].join(",");
+            Atomics.pause();
+            Atomics.pause(0);
+            Atomics.pause(2);
+            let atomicErrs = 0;
+            try { Atomics.pause(1.5); } catch (e) { if (e instanceof TypeError) atomicErrs++; }
+            try { Atomics.load(new Float32Array(4), 0); } catch (e) { if (e instanceof TypeError) atomicErrs++; }
+            try { Atomics.load(new Uint8ClampedArray(4), 0); } catch (e) { if (e instanceof TypeError) atomicErrs++; }
+            try { Atomics.load(i32, 99); } catch (e) { if (e instanceof RangeError) atomicErrs++; }
+            try { Atomics.store(new Uint8Array(new ArrayBuffer(4).transferToImmutable()), 0, 1); } catch (e) { if (e instanceof TypeError) atomicErrs++; }
+
+            // 2. ES2025 Set C fast paths + BigInt keys in Map/Set + aliasing + mutation fallback
+            const obj1 = { a: 1 }, obj2 = { b: 2 };
+            const big1 = (1n << 80n) + 7n;
+            const big1Copy = (1n << 80n) + 3n + 4n;
+            const big2 = -((1n << 80n) + 9n);
+            const sA = new Set([1, "x", obj1, NaN, -0, big1]);
+            const sB = new Set(["x", obj2, NaN, 0, big1Copy, big2, 99]);
+            const sSub = new Set([1, big1Copy, NaN]);
+            const sDisj = new Set(["z", 42, big2]);
+            let setSummary = "";
+            for (let k = 0; k < 30; k++) {
+                // Allocate garbage inside loop to trigger GC epoch bumps for address-hashed keys
+                const g = { k };
+                void g;
+                const u = sA.union(sB);
+                const inter = sA.intersection(sB);
+                const interRev = sB.intersection(sA);
+                const diff = sA.difference(sB);
+                const diffBig = sB.difference(sSub);
+                const sym = sA.symmetricDifference(sB);
+                const selfCheck = sA.union(sA).size === 6 && sA.intersection(sA).size === 6 &&
+                    sA.difference(sA).size === 0 && sA.symmetricDifference(sA).size === 0 &&
+                    sA.isSubsetOf(sA) && sA.isSupersetOf(sA) && !sA.isDisjointFrom(sA) &&
+                    new Set().isDisjointFrom(new Set());
+                if (k === 29) {
+                    setSummary = [
+                        u.size, inter.size, interRev.size,
+                        [...inter].map(String).join(";"),
+                        [...interRev].map(String).join(";"),
+                        diff.size, diffBig.size, sym.size,
+                        sSub.isSubsetOf(sA), sA.isSupersetOf(sSub), sA.isDisjointFrom(sDisj),
+                        !sA.isDisjointFrom(sB), selfCheck
+                    ].join(",");
+                }
+            }
+            // Own-property override on Set argument MUST bypass C fast path
+            const customOther = new Set([1, 2]);
+            let customHasCalls = 0;
+            customOther.has = function(v) { customHasCalls++; return v === 1; };
+            const fallbackInter = new Set([1, 2]).intersection(customOther);
+            // Mutating Set.prototype.has MUST also bypass C fast path
+            let protoHasCalls = 0;
+            const origHas = Set.prototype.has;
+            let protoSubOk = false;
+            try {
+                Set.prototype.has = function(v) { protoHasCalls++; return origHas.call(this, v); };
+                protoSubOk = new Set([1]).isSubsetOf(new Set([1, 2]));
+            } finally {
+                Set.prototype.has = origHas;
+            }
+            // BigInt keys in Map
+            const bm = new Map();
+            let bmOk = true;
+            for (let k = 0; k < 30; k++) {
+                bm.set(big1, 100 + k);
+                bm.set(big2, -k);
+                if (!bm.has(big1Copy) || bm.get(big1Copy) !== 100 + k || bm.get(big2) !== -k) bmOk = false;
+            }
+            const bmDel = bm.delete(big1Copy) && !bm.has(big1);
+
+            // 3. Extended Math fast paths + hypot + fallback
+            let mathOut = "";
+            for (let k = 0; k < 30; k++) {
+                const v = [
+                    Math.cbrt(-27),
+                    Object.is(Math.sign(-0), -0),
+                    Math.sign(-42),
+                    Math.log2(1024),
+                    Math.log10(1000),
+                    Math.fround(1.5),
+                    Math.f16round(1.337),
+                    Math.hypot(),
+                    Math.hypot(-5),
+                    Math.hypot(3, 4),
+                    Math.hypot(Infinity, NaN) === Infinity,
+                    Math.round(Math.hypot(1e300, 1e300) / 1e299)
+                ].join(",");
+                if (k === 29) mathOut = v;
+            }
+            const mathCoerce = Math.cbrt({ valueOf() { return 8; } }) + Math.hypot({ valueOf() { return 3; } }, "4");
+
+            // 4. String codec C fast paths + Unicode + >512B heap path + errors
+            let codecOut = "";
+            const longAscii = "a b/c?".repeat(120);
+            for (let k = 0; k < 30; k++) {
+                const eu = encodeURI("https://a.b/c d?x=1");
+                const euc = encodeURIComponent("a&b=caf\\u00e9 \\uD83D\\uDE00");
+                const du = decodeURI(eu);
+                const duc = decodeURIComponent(euc);
+                const b = btoa("hello world!");
+                const a = atob(b);
+                const esc = escape("a+b \\u00e9");
+                const unesc = unescape(esc);
+                const longRound = decodeURIComponent(encodeURIComponent(longAscii)) === longAscii;
+                const emptyOk = encodeURIComponent("") === "" && btoa("") === "" && atob("") === "";
+                if (k === 29) codecOut = [eu, du, duc, b, a, esc, unesc, longRound, emptyOk].join(",");
+            }
+            let codecErrs = 0;
+            try { decodeURIComponent("%E0%A4%A"); } catch (e) { if (e instanceof URIError) codecErrs++; }
+            try { btoa("\\u0100"); } catch (e) { if (e instanceof Error) codecErrs++; }
+            try { atob("!!!"); } catch (e) { if (e instanceof Error) codecErrs++; }
+            const codecCoerce = encodeURIComponent(123) + "|" + btoa();
+
+            return [
+                aSum, lf, atomicErrs,
+                setSummary, fallbackInter.size, customHasCalls, protoHasCalls, protoSubOk, bmOk, bmDel,
+                mathOut, mathCoerce,
+                codecOut, codecErrs, codecCoerce
+            ].join(" | ");
+        })();
+        """
+        let expected = [
+            "16380", "true,true,false,true,true,false", "5",
+            "9,4,4,x;NaN;0;1208925819614629174706183,x;NaN;0;1208925819614629174706183,2,5,5,true,true,true,true,true",
+            "1", "2", "1", "true", "true", "true",
+            "-3,true,-1,10,3,1.5,1.3369140625,0,5,5,true,14", "7",
+            "https://a.b/c%20d?x=1,https://a.b/c d?x=1,a&b=caf\u{00E9} \u{1F600},aGVsbG8gd29ybGQh,hello world!,a+b%20%E9,a+b \u{00E9},true,true",
+            "3", "123|dW5kZWZpbmVk",
+        ].joined(separator: " | ")
+        for out in try runModes(js) {
+            #expect(out == expected)
+        }
+    }
 }

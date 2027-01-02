@@ -61,6 +61,10 @@ struct BuiltinFacts {
     var toPropKeyAtom: UInt32 = 0
     var mapSizeGetterId: UInt32 = CH_NO_ACCESSOR_FN
     var setSizeGetterId: UInt32 = CH_NO_ACCESSOR_FN
+    /// Not in the `.chsnap` file: `.max` there, and `apply` looks them up from `pristineSetProtoShape`.
+    var setProtoSizeSlot: UInt32 = .max
+    var setProtoHasSlot: UInt32 = .max
+    var setProtoKeysSlot: UInt32 = .max
 
     init() {}
 
@@ -112,6 +116,9 @@ struct BuiltinFacts {
         toPropKeyAtom = st.pointee.toPropKeyAtom
         mapSizeGetterId = st.pointee.mapSizeGetterId
         setSizeGetterId = st.pointee.setSizeGetterId
+        setProtoSizeSlot = st.pointee.setProtoSizeSlot
+        setProtoHasSlot = st.pointee.setProtoHasSlot
+        setProtoKeysSlot = st.pointee.setProtoKeysSlot
     }
 
     /// Call this after the restore of the heap, the atom table, and the shapes, and before `syncToC`.
@@ -163,6 +170,9 @@ struct BuiltinFacts {
         st.pointee.toPropKeyAtom = toPropKeyAtom
         st.pointee.mapSizeGetterId = mapSizeGetterId
         st.pointee.setSizeGetterId = setSizeGetterId
+        st.pointee.setProtoSizeSlot = setProtoSizeSlot != .max ? setProtoSizeSlot : (pristineSetProtoShape != 0 ? (vm.shapes.lookupSlot(shapeId: pristineSetProtoShape, atomId: vm.internAtom("size")) ?? .max) : .max)
+        st.pointee.setProtoHasSlot = setProtoHasSlot != .max ? setProtoHasSlot : (pristineSetProtoShape != 0 ? (vm.shapes.lookupSlot(shapeId: pristineSetProtoShape, atomId: vm.internAtom("has")) ?? .max) : .max)
+        st.pointee.setProtoKeysSlot = setProtoKeysSlot != .max ? setProtoKeysSlot : (pristineSetProtoShape != 0 ? (vm.shapes.lookupSlot(shapeId: pristineSetProtoShape, atomId: vm.internAtom("keys")) ?? .max) : .max)
     }
 
     /// Visits all fields in the order of the `.chsnap` file.

@@ -70,10 +70,13 @@ typedef enum {
     CH_MATH_OP_SQRT = 25,
     CH_MATH_OP_TAN = 26,
     CH_MATH_OP_TANH = 27,
-    CH_MATH_OP_TRUNC = 28
+    CH_MATH_OP_TRUNC = 28,
+    CH_MATH_OP_HYPOT = 29
 } ChMathUnaryOp;
 
 double ch_math_unary(int32_t op, double x);
+double ch_math_hypot_arr(const double *vals, size_t count);
+int ch_math_call_fast(uint32_t op, const uint64_t *args, uint32_t argc, uint64_t *out);
 
 /* ---- Math.sumPrecise Exact 2176-bit Kulisch Superaccumulator ---- */
 
